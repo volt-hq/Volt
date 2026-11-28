@@ -29,10 +29,12 @@
  * hosts and the client's kind, and the worker redeems it and serves the
  * stream: a phone's on the remote profile (`serve-phone.ts`), a TUI's on the
  * local profile (`serve-local.ts`). The phone's daemon-backed intents and
- * queries, its completion pushes, and its authority go to the daemon over
- * the worker's connection, scoped to that relay; a lost authority ends the
- * stream with its fatal code. A client's own structural intents redirect it,
- * the target's log written here and opened wherever it reconnects (for a
+ * queries, and its authority, go to the daemon over the worker's connection,
+ * scoped to that relay; a lost authority ends the stream with its fatal code.
+ * Its completion pushes go the same way, scoped to the conversation and the
+ * phone, so a run it started still notifies it once its relay closed. A
+ * client's own structural intents redirect it, the target's log written here
+ * and opened wherever it reconnects (for a
  * TUI, with the change's `session_start` reason its open carries); the moves
  * an extension command starts for it open here (D1), and so do all of an
  * in-memory conversation's (D15), whose logs exist nowhere else.
@@ -631,6 +633,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				});
 				return;
 			}
+			const phonePreamble = relay.preamble;
 			await servePhoneRelay({
 				host: target.host,
 				conversation,
@@ -638,7 +641,14 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				agentDir: request.agentDir,
 				daemon: {
 					forward: (frame) => client.forward(relayId, frame),
-					deliverNotification: (notification) => client.deliverNotification(relayId, notification),
+					deliverNotification: (notification) =>
+						client.deliverNotification(
+							{
+								sessionId: phonePreamble.resolvedTarget.sessionId,
+								clientNodeId: phonePreamble.authorization.clientNodeId,
+							},
+							notification,
+						),
 					// The daemon re-reads the relay's authority before each frame acts (D4).
 					revalidate: async () => (await client.authority(relayId)) === "current",
 					ownsSession: (sessionId) => client.sessionOwned(relayId, sessionId),

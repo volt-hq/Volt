@@ -280,14 +280,20 @@ export class WorkerDaemonClient {
 		}
 	}
 
+	/** Push `notification` to the phone `clientNodeId`, which the hosted conversation `sessionId` served; its relay may have closed. */
 	async deliverNotification(
-		relayId: string,
+		target: { readonly sessionId: string; readonly clientNodeId: string },
 		notification: IrohRemotePushNotificationIntent,
 	): Promise<IrohRemotePushNotificationDeliveryStatus> {
 		// The daemon admits only canonical intents; anything else fails without a round trip.
 		if (!ControlValidators.notification.Check(notification)) return "failed";
 		try {
-			const response = await this.request({ type: "worker_notification_delivery", relayId, notification });
+			const response = await this.request({
+				type: "worker_notification_delivery",
+				sessionId: target.sessionId,
+				clientNodeId: target.clientNodeId,
+				notification,
+			});
 			return response.type === "relay_push_delivery_result" ? response.status : "failed";
 		} catch {
 			return "failed";
