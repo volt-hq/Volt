@@ -199,7 +199,8 @@ const REQUESTS: ByType<ControlRequest> = {
 	worker_notification_delivery: {
 		type: "worker_notification_delivery",
 		id: "36",
-		relayId: "rl-1",
+		sessionId: "s-1",
+		clientNodeId: "phone-1",
 		notification: {
 			eventId: "review:one:completed",
 			hostNodeId: HOST_NODE_ID,
@@ -290,6 +291,11 @@ const INVALID_REQUESTS: { [K in ControlRequest["type"]]?: Array<Record<string, u
 		{ frame: { type: "register_push_target", intentId: "i-1", input: PUSH_TARGET, unexpected: true } },
 	],
 	worker_notification_delivery: [
+		// It names the hosted conversation and the phone it served, not a relay.
+		{ sessionId: undefined },
+		{ sessionId: "s 1" },
+		{ clientNodeId: undefined },
+		{ relayId: "rl-1" },
 		{ notification: { eventId: "e-1", kind: "conversation_completed", title: "Volt finished" } },
 		{ notification: { ...REVIEW_NOTIFICATION, planId: "plan-1" } },
 		{ notification: { ...REVIEW_NOTIFICATION, workId: undefined } },

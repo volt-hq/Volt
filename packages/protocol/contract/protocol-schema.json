@@ -2788,7 +2788,8 @@
 			"required": [
 				"type",
 				"id",
-				"relayId",
+				"sessionId",
+				"clientNodeId",
 				"notification"
 			],
 			"properties": {
@@ -2799,7 +2800,12 @@
 				"id": {
 					"type": "string"
 				},
-				"relayId": {
+				"sessionId": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"clientNodeId": {
 					"type": "string"
 				},
 				"notification": {

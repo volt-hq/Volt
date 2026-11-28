@@ -4947,7 +4947,7 @@ class IrohDaemonService {
 		};
 	}
 
-	/** A relayed phone's completion push, scoped to the relay's session and workspace. */
+	/** A phone's completion push, scoped to the session that served it and that session's workspace. */
 	private async deliverRelayNotification(
 		scope: { clientNodeId: string; workspaceName: string; sessionId: string },
 		notification: IrohRemotePushNotificationIntent,
@@ -5049,8 +5049,9 @@ class IrohDaemonService {
 	}
 
 	/**
-	 * The relay a worker's request names: one of its own, open. Every worker
-	 * service acts only on the worker's own relays (D3).
+	 * The relay a worker's request names: one of its own, open. Every relayed
+	 * phone's service acts only on the worker's own relays (D3); a completion
+	 * push acts on the conversations the worker hosts and the phones they served.
 	 */
 	private workerRelayOf(
 		connection: ControlConnection,
@@ -5104,13 +5105,45 @@ class IrohDaemonService {
 				return;
 			}
 			case "worker_notification_delivery": {
-				const relay = this.workerRelayOf(connection, request.relayId);
-				if (!relay.ok) return refuse(relay.code, relay.message);
-				if (getIrohRemoteAuthorizationLoss(this.services.state.getHostState(), relay.entry.authorization)) {
-					return refuse("revoked", "the relay's authority changed");
+				const workerId = this.workers.workerOf(connection.connectionId);
+				const key = workerId === undefined ? undefined : this.workers.keyOf(workerId);
+				// A push that never reaches the push relay is audited, so a missing notification has a recorded cause.
+				const refuseDelivery = async (code: string, message: string): Promise<void> => {
+					await this.logAudit({
+						type: "push_notification_refused",
+						clientNodeId: request.clientNodeId,
+						workspace: key?.workspaceName,
+						success: false,
+						error: message,
+						details: {
+							code,
+							sessionId: request.sessionId,
+							eventId: request.notification.eventId,
+							kind: request.notification.kind,
+						},
+					});
+					refuse(code, message);
+				};
+				if (workerId === undefined || key === undefined || !this.workers.workerHosts(workerId, request.sessionId)) {
+					return refuseDelivery("not_hosted", "the worker does not host that conversation");
 				}
-				const result = await this.deliverRelayNotification(relay.entry.relay, request.notification);
-				if (!result.ok) return refuse(result.code, result.message);
+				// Under the workspace registration the worker serves; a stopping worker's last turn still notifies.
+				const generation = this.services.state
+					.getHostState()
+					.workspaceGenerations.find((record) => record.workspaceName === key.workspaceName)?.generation;
+				if (generation !== key.workspaceGeneration) {
+					return refuseDelivery("not_current", "the worker no longer serves its workspace");
+				}
+				// Only a phone the conversation served a relay to, open or not: the run it started outlives its stream.
+				const served = this.conversationClients.get(conversationKey(key.workspaceName, request.sessionId));
+				if (!served?.has(request.clientNodeId)) {
+					return refuseDelivery("not_served", "the conversation served no such phone");
+				}
+				const result = await this.deliverRelayNotification(
+					{ clientNodeId: request.clientNodeId, workspaceName: key.workspaceName, sessionId: request.sessionId },
+					request.notification,
+				);
+				if (!result.ok) return refuseDelivery(result.code, result.message);
 				connection.send({ type: "relay_push_delivery_result", id: request.id, status: result.status });
 				return;
 			}

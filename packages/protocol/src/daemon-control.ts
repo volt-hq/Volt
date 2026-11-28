@@ -969,9 +969,14 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	 * relay's grant. Only for the worker's own relays.
 	 */
 	worker_forward: withId("worker_forward", { relayId: Type.String(), frame: ControlRelayFrameSchema }),
-	/** Worker: a relayed phone's completion push, for the worker's own relay. */
+	/**
+	 * Worker: a completion push for a phone a conversation it hosts served a
+	 * relay to. The relay may have closed since: a run the phone started still
+	 * notifies it.
+	 */
 	worker_notification_delivery: withId("worker_notification_delivery", {
-		relayId: Type.String(),
+		sessionId: LogSessionIdSchema,
+		clientNodeId: Type.String(),
 		notification: IrohRemotePushNotificationSchema,
 	}),
 	/** Worker: a relayed client moved from a conversation it hosts to `to`; the change association follows. */
