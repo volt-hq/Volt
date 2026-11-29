@@ -1,6 +1,6 @@
 {
 	"name": "volt-build-ios-apps",
-	"version": "0.3.0",
+	"version": "0.4.0",
 	"description": "Build, profile, debug, and refine iOS apps with SwiftUI and Xcode workflows.",
 	"type": "module",
 	"keywords": [
@@ -10,7 +10,7 @@
 		"swift",
 		"swiftui",
 		"xcode",
-		"xcodebuildmcp",
+		"mobilebuildmcp",
 		"mcp",
 		"volt-extension",
 		"app-intents",
@@ -31,14 +31,14 @@
 		"id": "build-ios-apps",
 		"displayName": "Build iOS Apps",
 		"description": "Build, profile, debug, and refine iOS apps with SwiftUI and Xcode workflows.",
-		"entry": "extensions/xcodebuildmcp.ts",
+		"entry": "extensions/mobilebuildmcp.ts",
 		"settings": {
 			"type": "object",
 			"properties": {
 				"workflows": {
 					"type": "string",
-					"title": "XcodeBuildMCP workflows",
-					"description": "Comma-separated workflows XcodeBuildMCP enables. Unset: XCODEBUILDMCP_ENABLED_WORKFLOWS, else simulator,ui-automation,debugging. Applies after /reload.",
+					"title": "MobileBuildMCP workflows",
+					"description": "Comma-separated workflows MobileBuildMCP enables. Unset: MOBILEBUILDMCP_ENABLED_WORKFLOWS, else simulator,ui-automation,debugging. Applies after /reload.",
 					"maxLength": 256,
 					"pattern": "[a-z0-9_,-]+"
 				}
@@ -54,6 +54,6 @@
 		]
 	},
 	"dependencies": {
-		"xcodebuildmcp": "2.6.2"
+		"mobilebuildmcp": "2.7.1"
 	}
 }

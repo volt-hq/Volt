@@ -4,7 +4,7 @@ Build, profile, debug, and refine iOS apps with SwiftUI and Xcode workflows.
 
 This package vendors OpenAI's `build-ios-apps` plugin payload from `openai/plugins` commit `015c0dff7475b7ee3cddc6cb06789ef302cfa4d6` and exposes its skills through Volt's package manifest.
 
-Volt also loads `extensions/xcodebuildmcp.ts`, which starts pinned `xcodebuildmcp@2.6.2` as a stdio MCP subprocess, discovers its `tools/list` response, and registers each XcodeBuildMCP tool as a native Volt tool. The preserved upstream `.mcp.json` is included for parity with the original plugin payload; Volt does not need it for the native tool path.
+Volt also loads `extensions/mobilebuildmcp.ts`, which starts pinned `mobilebuildmcp@2.7.1` (MobileBuildMCP, formerly XcodeBuildMCP) as a stdio MCP subprocess, discovers its `tools/list` response, and registers each MobileBuildMCP tool as a native Volt tool. The preserved upstream `.mcp.json` is included for parity with the original plugin payload; Volt does not need it for the native tool path.
 
 ## Install
 
@@ -38,12 +38,12 @@ volt install git:https://github.com/volt-hq/Volt@store/build-ios-apps
 - `xcodebuild`, `xcrun`, and relevant simulator runtimes installed.
 - Node.js available for the bundled native extension and helper scripts.
 - Optional workflow tools such as `serve-sim`, ETTrace, Instruments, and `leaks`, depending on the selected skill.
-- Optional: set the `workflows` setting (from `/extensions`, or `extensions.build-ios-apps.settings.workflows` in `settings.json`) to the comma-separated XcodeBuildMCP workflows to enable. Unset uses `XCODEBUILDMCP_ENABLED_WORKFLOWS`, else `simulator,ui-automation,debugging`; a change applies after `/reload`.
+- Optional: set the `workflows` setting (from `/extensions`, or `extensions.build-ios-apps.settings.workflows` in `settings.json`) to the comma-separated MobileBuildMCP workflows to enable. Unset uses `MOBILEBUILDMCP_ENABLED_WORKFLOWS`, else `simulator,ui-automation,debugging`; a change applies after `/reload`.
 
 ## Package Structure
 
-- `package.json`: Volt package manifest that enables the skills and native XcodeBuildMCP extension.
-- `extensions/`: Volt extension that forwards XcodeBuildMCP tools as native Volt tools.
+- `package.json`: Volt package manifest that enables the skills and native MobileBuildMCP extension.
+- `extensions/`: Volt extension that forwards MobileBuildMCP tools as native Volt tools.
 - `.codex-plugin/plugin.json`: upstream Codex plugin manifest, preserved for parity with the original package.
 - `.mcp.json`: upstream XcodeBuildMCP configuration, preserved with the plugin payload.
 - `agents/`: upstream plugin-level agent metadata.
