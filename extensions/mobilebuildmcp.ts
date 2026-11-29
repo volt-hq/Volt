@@ -19,7 +19,7 @@ type VoltContent = TextContent | ImageContent;
 
 /**
  * The settings the manifest declares (package.json `volt.settings`): the
- * workflows XcodeBuildMCP enables, edited from `/extensions`.
+ * workflows MobileBuildMCP enables, edited from `/extensions`.
  */
 type BuildIosSettings = {
 	readonly workflows?: string;
@@ -85,9 +85,9 @@ interface McpCallToolResult {
 	structuredContent?: unknown;
 }
 
-interface XcodeBuildMcpPackageJson {
+interface MobileBuildMcpPackageJson {
 	bin?: {
-		xcodebuildmcp?: string;
+		mobilebuildmcp?: string;
 	};
 }
 
@@ -110,7 +110,7 @@ function isJsonRpcResponse(value: unknown): value is JsonRpcResponse {
 
 function asToolsListResult(value: unknown): ToolsListResult {
 	if (!isRecord(value) || !Array.isArray(value.tools)) {
-		throw new Error("XcodeBuildMCP returned an invalid tools/list response");
+		throw new Error("MobileBuildMCP returned an invalid tools/list response");
 	}
 	const tools = value.tools.filter(
 		(tool): tool is McpTool => isRecord(tool) && typeof tool.name === "string",
@@ -184,25 +184,25 @@ function textFromContent(content: VoltContent[]): string {
 		.map((part) => part.text)
 		.join("\n")
 		.trim();
-	return text || "XcodeBuildMCP tool failed";
+	return text || "MobileBuildMCP tool failed";
 }
 
-function getXcodeBuildMcpCliPath(): string {
+function getMobileBuildMcpCliPath(): string {
 	const require = createRequire(import.meta.url);
-	const packageJsonPath = require.resolve("xcodebuildmcp/package.json");
+	const packageJsonPath = require.resolve("mobilebuildmcp/package.json");
 	const parsed = JSON.parse(
 		readFileSync(packageJsonPath, "utf8"),
-	) as XcodeBuildMcpPackageJson;
-	const binPath = parsed.bin?.xcodebuildmcp;
+	) as MobileBuildMcpPackageJson;
+	const binPath = parsed.bin?.mobilebuildmcp;
 	if (!binPath) {
 		throw new Error(
-			"xcodebuildmcp package does not expose an xcodebuildmcp binary",
+			"mobilebuildmcp package does not expose an mobilebuildmcp binary",
 		);
 	}
 	return resolve(dirname(packageJsonPath), binPath);
 }
 
-class XcodeBuildMcpClient {
+class MobileBuildMcpClient {
 	/**
 	 * The workflows setting as the extension loaded: every (re)start uses it,
 	 * so the server keeps the tools registered from it. Unset uses the
@@ -292,16 +292,16 @@ class XcodeBuildMcpClient {
 				}
 			}, 1_000).unref();
 		}
-		this.rejectPending(new Error("XcodeBuildMCP server stopped"));
+		this.rejectPending(new Error("MobileBuildMCP server stopped"));
 	}
 
 	private async start(cwd: string): Promise<void> {
-		const cliPath = getXcodeBuildMcpCliPath();
+		const cliPath = getMobileBuildMcpCliPath();
 		this.stderrTail = "";
 		const env = {
 			...process.env,
-			XCODEBUILDMCP_ENABLED_WORKFLOWS:
-				this.workflows ?? process.env.XCODEBUILDMCP_ENABLED_WORKFLOWS ?? DEFAULT_WORKFLOWS,
+			MOBILEBUILDMCP_ENABLED_WORKFLOWS:
+				this.workflows ?? process.env.MOBILEBUILDMCP_ENABLED_WORKFLOWS ?? DEFAULT_WORKFLOWS,
 		};
 
 		this.cwd = cwd;
@@ -328,7 +328,7 @@ class XcodeBuildMcpClient {
 			const suffix = stderr ? `\n${stderr}` : "";
 			this.rejectPending(
 				new Error(
-					`XcodeBuildMCP server exited (${signal ?? code ?? "unknown"}).${suffix}`,
+					`MobileBuildMCP server exited (${signal ?? code ?? "unknown"}).${suffix}`,
 				),
 			);
 		});
@@ -360,7 +360,7 @@ class XcodeBuildMcpClient {
 	): Promise<unknown> {
 		const proc = this.proc;
 		if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
-			return Promise.reject(new Error("XcodeBuildMCP server is not running"));
+			return Promise.reject(new Error("MobileBuildMCP server is not running"));
 		}
 
 		const id = this.nextId++;
@@ -426,16 +426,16 @@ class XcodeBuildMcpClient {
 }
 
 function createToolDefinition(
-	client: XcodeBuildMcpClient,
+	client: MobileBuildMcpClient,
 	tool: McpTool,
 ): ToolDefinition<TSchema, JsonRecord> {
 	const label = tool.annotations?.title ?? tool.name;
 	return {
 		name: tool.name,
 		label,
-		description: tool.description ?? `Forward ${tool.name} to XcodeBuildMCP.`,
+		description: tool.description ?? `Forward ${tool.name} to MobileBuildMCP.`,
 		promptSnippet:
-			tool.description ?? `Run the XcodeBuildMCP ${tool.name} tool.`,
+			tool.description ?? `Run the MobileBuildMCP ${tool.name} tool.`,
 		parameters: normalizeSchema(tool.inputSchema),
 		executionMode: "sequential",
 		async execute(
@@ -464,10 +464,10 @@ function createToolDefinition(
 	};
 }
 
-export default function xcodeBuildMcpExtension(
+export default function mobileBuildMcpExtension(
 	volt: ExtensionAPI<BuildIosSettings>,
 ): void {
-	const client = new XcodeBuildMcpClient(volt.settings.workflows);
+	const client = new MobileBuildMcpClient(volt.settings.workflows);
 	const registered = new Set<string>();
 
 	volt.on("session_start", async (_event, ctx) => {
@@ -479,12 +479,12 @@ export default function xcodeBuildMcpExtension(
 				volt.registerTool(createToolDefinition(client, tool));
 			}
 			ctx.ui.notify(
-				`XcodeBuildMCP registered ${tools.length} native Volt tools.`,
+				`MobileBuildMCP registered ${tools.length} native Volt tools.`,
 				"info",
 			);
 		} catch (error) {
 			ctx.ui.notify(
-				`XcodeBuildMCP tools unavailable: ${error instanceof Error ? error.message : String(error)}`,
+				`MobileBuildMCP tools unavailable: ${error instanceof Error ? error.message : String(error)}`,
 				"warning",
 			);
 		}
@@ -498,7 +498,7 @@ export default function xcodeBuildMcpExtension(
 	volt.on("settings_changed", (event, ctx) => {
 		if (event.settings.workflows === event.previous.workflows) return;
 		ctx.ui.notify(
-			"XcodeBuildMCP workflows changed: run /reload to load their tools.",
+			"MobileBuildMCP workflows changed: run /reload to load their tools.",
 			"info",
 		);
 	});
