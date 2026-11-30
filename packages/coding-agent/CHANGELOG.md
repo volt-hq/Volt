@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.9.1] - 2026-11-30
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- Paired devices can list a workspace's open GitHub pull requests to choose one for review.
+
+### Improvements
+
+- **tui:** Automatically close the plan view when execution completes, with the checklist still available through Alt+P or `/plan-details`.
+
+### Fixes
+
+- **daemon:** Fixed a daemon restarted in `disabled` (direct) or `development` relay mode still sending phone alerts, and repeatedly retrying a managed relay credential refresh, with a credential kept from an earlier managed-relay pairing. ([#1106](https://github.com/volt-hq/Volt/issues/1106))
+- **install:** The Windows installer no longer rejects supported Node.js versions in Windows PowerShell.
+- **models:** Mistral, OpenCode Zen, Cloudflare Workers AI, and Xiaomi MiMo now default to current models after their previous default models were retired.
+  The new defaults are `mistral-large-latest`, `kimi-k2.7-code`, `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, and `mimo-v2.6-pro`. The built-in model catalog is refreshed to match what each provider currently lists.
+- **remote:** Fixed phone notifications for a finished run arriving only after reopening the app; the notification is now sent when the run finishes, even if the phone has disconnected.
+
 ## [0.9.0] - 2026-11-17
 
 Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
