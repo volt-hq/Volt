@@ -1095,7 +1095,7 @@ class IrohDaemonService {
 		this.log = services.logger.child("iroh");
 		this.stateManager = services.stateManager;
 		this.trustStore = new ProjectTrustStore(services.agentDir);
-		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.managedRelayCredential?.accessToken);
+		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.activeManagedRelayCredential?.accessToken);
 		this.workers = services.workers;
 		// A worker that exited ends its relays (D19), after what it wrote: their clients reconnect with resume.
 		this.workers.onWorkerExited((workerId) => {
@@ -1656,6 +1656,15 @@ class IrohDaemonService {
 		return task;
 	}
 
+	/**
+	 * The managed credential as live authority. Outside production relay mode a credential kept from an
+	 * earlier managed-relay pairing is dormant: it authorizes no push delivery and is neither refreshed nor
+	 * expired. It stays loaded so a reset or a phone's unpairing can still revoke it at the broker.
+	 */
+	private get activeManagedRelayCredential(): IrohManagedRelayCredential | undefined {
+		return this.relayMode === "production" ? this.managedRelayCredential : undefined;
+	}
+
 	private currentRelayAuthToken(): string | undefined {
 		const credential = this.managedRelayCredential;
 		if (
@@ -2177,7 +2186,7 @@ class IrohDaemonService {
 			clearTimeout(this.relayCredentialExpiryTimer);
 			this.relayCredentialExpiryTimer = undefined;
 		}
-		const credential = this.managedRelayCredential;
+		const credential = this.activeManagedRelayCredential;
 		if (credential === undefined || !this.admission.isOpen || this.relayCredentialIsRevoking) return;
 		const expectedEpoch = this.relayCredentialEpoch;
 		const expire = () => {
@@ -2251,7 +2260,7 @@ class IrohDaemonService {
 
 	private scheduleManagedRelayCredentialRefresh(delayOverride?: number): void {
 		this.clearManagedRelayCredentialRefreshTimer();
-		const credential = this.managedRelayCredential;
+		const credential = this.activeManagedRelayCredential;
 		if (credential === undefined || !this.admission.isOpen || this.relayCredentialIsRevoking) return;
 		const expectedEpoch = this.relayCredentialEpoch;
 		const delay = Math.max(0, delayOverride ?? managedRelayCredentialRefreshAt(credential) - Date.now());
@@ -2320,6 +2329,11 @@ class IrohDaemonService {
 			({ ok: false, code: "relay_credential_check_unavailable", message }) as const;
 		if (this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined) {
 			return unavailable("A relay credential reset is pending. Retry the reset instead.");
+		}
+		if (this.relayMode !== "production") {
+			return unavailable(
+				`Managed relay access is not in use in ${this.relayMode} relay mode. Restart the daemon in production relay mode to use it.`,
+			);
 		}
 		if (this.relayCredentialServiceUrl === undefined || this.managedRelayCredential === undefined) {
 			return unavailable("No managed relay credential is configured. Pair a phone to set up relay access.");
@@ -2407,8 +2421,8 @@ class IrohDaemonService {
 			// Without the binding the daemon serves its control plane and workers, and no phone.
 			if (iroh === undefined) return;
 			if (
-				this.managedRelayCredential !== undefined &&
-				this.managedRelayCredential.accessTokenExpiresAt <= Date.now()
+				this.activeManagedRelayCredential !== undefined &&
+				this.activeManagedRelayCredential.accessTokenExpiresAt <= Date.now()
 			) {
 				// Never pass an expired JWT to Iroh. Publish the identity-bound endpoint
 				// without relay auth and let the fenced background refresh install a
