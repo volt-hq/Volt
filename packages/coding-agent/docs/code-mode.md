@@ -34,7 +34,7 @@ The setting adds `run_code` to a conversation's default active tools when the co
 - `--tools read,bash,run_code` activates it for one run. `--tools` replaces the default set, so list every tool you want.
 - `--exclude-tools run_code` and `--no-tools` remove it, whatever the setting says.
 - SDK callers pass `run_code` in `tools` (see [SDK](sdk.md)).
-- Conversations a paired phone opens do not get `run_code` under the default remote tool grant. A custom [`remote.allowTools`](settings.md#remote-access-daemon) list must include it. Phones can neither see nor change `codeMode.enabled`. A conversation a terminal opened keeps its tools, `run_code` included, for phone prompts.
+- Conversations a paired phone opens get `run_code` when the setting is on and the phone's tool grant names it. The default remote tool grant does; a custom grant, workspace ceiling, or [`remote.allowTools`](settings.md#remote-access-daemon) list must include it. With the setting off they have no `run_code`, even under a grant that names it. Phones can neither see nor change `codeMode.enabled`. A conversation a terminal opened keeps its tools, `run_code` included, for phone prompts.
 - Subagents inherit `run_code` with the parent's active tools unless their own tool policy leaves it out.
 - In Plan mode, `run_code` stays active only when Build mode would activate it and its scripts would be able to call at least one read-only tool. Scripts can then call only what the research profile allows: workspace and network reads, read-only `lsp` and `inspect` actions, and MCP tools configured as [trusted reads](mcp.md#trusted-reads-in-restricted-profiles).
 

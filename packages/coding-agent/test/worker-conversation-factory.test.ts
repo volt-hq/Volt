@@ -318,7 +318,7 @@ export default function (volt) {
 			).toEqual(["locks"]);
 			expect(runtime.conversation.session.getActiveToolNames()).toEqual(
 				DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").filter(
-					(name) => name !== "subagent_registry" && name !== "image_gen",
+					(name) => name !== "subagent_registry" && name !== "image_gen" && name !== "run_code",
 				),
 			);
 		} finally {
@@ -361,7 +361,7 @@ export default function (volt) {
 			expect(runtime.conversation.session.getActiveToolNames()).toEqual(
 				expect.arrayContaining([
 					...DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").filter(
-						(name) => name !== "subagent_registry" && name !== "image_gen",
+						(name) => name !== "subagent_registry" && name !== "image_gen" && name !== "run_code",
 					),
 					"remote_extension_tool",
 				]),
@@ -830,6 +830,34 @@ export default function (volt) {
 			expect(runtime.conversation.session.getActiveToolNames()).toEqual(["read"]);
 			expect(runtime.conversation.session.systemPrompt).not.toContain("remote_extension_tool");
 			expect(runtime.conversation.session.systemPrompt).not.toContain("remote_dynamic_tool");
+		} finally {
+			errorSpy.mockRestore();
+			await runtime?.host.close(runtime.conversation);
+		}
+	});
+
+	it.each([
+		{ name: "the default grant with code mode on", codeMode: true, tools: undefined, expected: true },
+		{ name: "the default grant with code mode off", codeMode: false, tools: undefined, expected: false },
+		{ name: "a grant naming it with code mode off", codeMode: false, tools: ["read", "run_code"], expected: false },
+		{ name: "a grant naming it with code mode on", codeMode: true, tools: ["read", "run_code"], expected: true },
+		{ name: "a grant not naming it with code mode on", codeMode: true, tools: ["read"], expected: false },
+	])("activates run_code only where the grant names it and code mode is on (#1110): $name", async (testCase) => {
+		writeRuntimeConfig({ codeMode: { enabled: testCase.codeMode } });
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+		try {
+			runtime = await createIrohRemoteAgentRuntime({
+				agentDir,
+				cwd,
+				...(testCase.tools === undefined
+					? {}
+					: { toolPolicy: { tools: testCase.tools, allowUnlistedExtensionTools: false } }),
+			});
+
+			expect(runtime.conversation.session.getActiveToolNames().includes("run_code")).toBe(testCase.expected);
+			expect(runtime.conversation.session.getActiveToolNames()).toContain("read");
 		} finally {
 			errorSpy.mockRestore();
 			await runtime?.host.close(runtime.conversation);
