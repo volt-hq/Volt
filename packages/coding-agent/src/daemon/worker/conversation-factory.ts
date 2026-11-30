@@ -346,7 +346,8 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 					services,
 					sessionManager: runtimeOptions.sessionManager,
 					sessionStartEvent: runtimeOptions.sessionStartEvent,
-					tools,
+					// A grant activates every tool it names, so it names `run_code` only where `codeMode.enabled` is on.
+					tools: settingsManager.getCodeModeEnabled() ? tools : tools.filter((name) => name !== "run_code"),
 					allowUnlistedExtensionTools,
 					subagentToolManager: subagentManager,
 					lspServerPool,
