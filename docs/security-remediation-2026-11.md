@@ -1,5 +1,7 @@
 # Dependency security remediation — November 2026
 
+Rechecked on 2026-11-30. The sections below are the November record as written; [Recheck 2026-11-30](#recheck-2026-11-30) has the current state.
+
 ## Baseline
 
 Captured 2026-11-03T18:28:07.907Z from [GitHub Dependabot](https://github.com/volt-hq/Volt/security/dependabot): **115 open alerts**, **57 distinct advisories**. Severity: 1 critical, 52 high, 48 medium, 14 low.
@@ -207,3 +209,68 @@ This is one advisory propagated to nine npm package records, not nine independen
 6. **Post-merge verification:** run the scheduled/manual audit workflow, inspect retained npm/Go/signature artifacts, and reconcile GitHub's default-branch alerts against the 115-alert baseline. Preserve unresolved alerts and documented metadata discrepancies instead of reporting an artificial zero-alert result.
 
 The existing `.changeset/patch-security-dependencies.md` remains the release fragment. Local audit evidence is retained; session-owned throwaway helper scripts are removed after report verification. Operational rollout and GitHub alert reconciliation remain pending.
+
+## Recheck 2026-11-30
+
+The recheck scheduled above, done for [#1114](https://github.com/volt-hq/Volt/issues/1114) on `57f6fecbf`. It takes the updates that clear findings without a major bump and leaves the rest visible. No deployment, publication, repository-setting change or alert dismissal was performed.
+
+### Updates taken
+
+| Package | Before | After | Graphs | Advisories no longer reported |
+| --- | --- | --- | --- | --- |
+| `@jimp/*` (six direct pins and their three shared packages) | 1.6.1 | 1.7.0 | root, shrinkwrap | [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5) through Jimp |
+| `zod` (MCP SDK and Mistral overrides) | 4.6.6 | 4.6.7 | root, shrinkwrap | None; follows Jimp's `^4.6.7` so one copy ships |
+| `hono` | 4.13.11 | 4.13.23 | root, shrinkwrap | [GHSA-4m76-xfj5-7975](https://github.com/advisories/GHSA-4m76-xfj5-7975), [GHSA-h7mg-cq63-vhpq](https://github.com/advisories/GHSA-h7mg-cq63-vhpq), [GHSA-46wx-v44x-9hh2](https://github.com/advisories/GHSA-46wx-v44x-9hh2), [GHSA-4h7h-rv7c-7m2v](https://github.com/advisories/GHSA-4h7h-rv7c-7m2v), [GHSA-3gg2-335m-rxc6](https://github.com/advisories/GHSA-3gg2-335m-rxc6) |
+| `@hono/node-server` | 2.1.3 | 2.1.11 | root, shrinkwrap | [GHSA-jpvv-r467-5p4w](https://github.com/advisories/GHSA-jpvv-r467-5p4w), [GHSA-qv5m-9pm6-hqp3](https://github.com/advisories/GHSA-qv5m-9pm6-hqp3) |
+| `@aws-sdk/xml-builder` | 3.972.24 | 3.972.43 | root, shrinkwrap | [GHSA-474x-hrwr-fgx4](https://github.com/advisories/GHSA-474x-hrwr-fgx4); the builder no longer depends on `fast-xml-parser` |
+| `fast-xml-parser` | 5.11.0, 5.11.1 | 5.12.1 | site, Firebase functions | [GHSA-474x-hrwr-fgx4](https://github.com/advisories/GHSA-474x-hrwr-fgx4) |
+| `node-forge` | 1.4.2 | 1.4.4 | root, Gondolin | [GHSA-6889-vf6x-f3g5](https://github.com/advisories/GHSA-6889-vf6x-f3g5), [GHSA-w4xr-hqv8-ch44](https://github.com/advisories/GHSA-w4xr-hqv8-ch44), [GHSA-j8rw-jp99-435v](https://github.com/advisories/GHSA-j8rw-jp99-435v), [GHSA-6cv4-p8m7-4r25](https://github.com/advisories/GHSA-6cv4-p8m7-4r25) |
+| `astro` | 7.3.5 | 7.4.13 | site | [GHSA-mh32-jxcr-mh9f](https://github.com/advisories/GHSA-mh32-jxcr-mh9f), [GHSA-r3h5-4585-7x3w](https://github.com/advisories/GHSA-r3h5-4585-7x3w) |
+
+Three of these reach further than the version in the table:
+
+- **Jimp 1.7.0 depends on Zod `^4.6.7`, not v3.** The shipped graph no longer contains Zod v3. The parent-scoped overrides stay and move to 4.6.7.
+- **The root `fast-xml-parser` could not be bumped directly.** `@aws-sdk/xml-builder` 3.972.24 pinned it at exactly 5.7.3. The newer builder is in range for `@aws-sdk/core`, removes `fast-xml-parser` and five packages only it used, and moves `@smithy/types` from 4.14.2 to 4.20.0.
+- **Astro 7.4.13 changes about 150 site lock entries**, including Vite 8.1.6 to 8.4.0, Rolldown 1.1.5 to 1.3.4 and Zod 4.6.6 to 4.6.7. Starlight 0.41.3 and Wrangler 4.142.0 are unchanged, and the lock still selects Undici 7.30.1 and Sharp 0.35.5 for Miniflare.
+
+No update adds an install script. The repository `.npmrc` (`min-release-age=2`) applied to every resolution; the site, Firebase and Gondolin locks were resolved from isolated manifest and lock snapshots.
+
+### npm results
+
+Affected-package counts, as in the November table. "Before" is `node scripts/audit-dependencies.mjs` on the unchanged locks on 2026-11-30; it matches the [2026-11-29 scheduled run](https://github.com/volt-hq/Volt/actions/runs/46284116342).
+
+| Graph | Before | After | Residual advisory |
+| --- | --- | --- | --- |
+| Root workspaces | 15 (10 high, 3 moderate, 2 low) | 2 high | Zod v3 through the sandbox runtime |
+| Shipped shrinkwrap | 13 (9 high, 2 moderate, 2 low) | 0 | None reported |
+| Sandbox standalone | 2 high | 2 high | Zod v3 through the sandbox runtime |
+| Firebase functions | 9 (8 moderate, 1 low) | 8 moderate | UUID propagation |
+| Site | 2 (1 moderate, 1 low) | 0 | None reported |
+| Gondolin standalone | 1 moderate | 0 | Forge metadata discrepancy, unchanged |
+| With-deps standalone | 0 | 0 | None reported |
+| Custom-provider-anthropic standalone | 0 | 0 | None reported |
+
+The scheduled audit still fails after this change: on the root, sandbox and Firebase graphs, and on the broker job.
+
+### Verification
+
+Run on macOS with Node 26.4.0 and npm 11.17.0.
+
+- `node scripts/generate-coding-agent-shrinkwrap.mjs`, then `--check`: passed, **274 packages, including 11 platform entries** (282 before).
+- From `packages/coding-agent`, the image, QR and MCP tests (`image-processing`, `image-resize-callers`, `prompt-image-attachments`, `remote-control-center`, `tool-call-row`, `code-mode/images`, `code-mode/render`, `code-mode/render-resize`, `mcp`, `mcp-auth-requests`, `mcp-transport-redirects`): **219 passed**.
+- From `packages/ai`, the four Mistral and six Bedrock test files: **52 passed, 1 skipped** (the Bedrock case that needs credentials).
+- Firebase functions: `npm ci --ignore-scripts`, `npm run check` and the **68** function tests passed. The manifest declares Node 22, so Node 22 validation is still outstanding.
+- Gondolin: an isolated `npm ci --ignore-scripts` passed. Against the installed `node-forge` 1.4.4, an RSA signature verified for the original message and failed for a changed one, and a self-signed certificate round-tripped. No VM was run.
+- Site: `npm ci --ignore-scripts` and `npm run build` passed, **39 pages**, with the six post-build spacing tests. This is the production build the November work skipped. Nothing was deployed.
+- `npm run check`: passed.
+
+### What remains
+
+Recheck these when upstream releases appear, or no later than **2026-12-30**.
+
+- **Zod v3 through `@anthropic-ai/sandbox-runtime`.** The latest release, 0.0.83, still depends on `zod ^3.25.0`, and the advisory covers every Zod v3 release, so npm reports no fix. It affects the root development graph and the sandbox example, not the shipped shrinkwrap. Upstream: [anthropics/sandbox-runtime#778](https://github.com/anthropics/sandbox-runtime/issues/778).
+- **Firebase UUID.** Unchanged. The only fix npm reports is `firebase-admin` 14.5.1, a major bump from 13.10.0 that also needs a newer `firebase-functions`. npm marks `gaxios` as fixable, but `npm audit fix` on an isolated copy cleared none of the eight records; 6.7.1 is the last `gaxios` 6.x release. Tracked in [#1116](https://github.com/volt-hq/Volt/issues/1116).
+- **Broker Go modules.** Not changed here and not rerun locally. The 2026-11-29 scheduled run on Go 1.27.4 reported 11 advisories: the `x/net`, `x/crypto` and `goldmark` findings above, plus [GO-2026-6974](https://pkg.go.dev/vuln/GO-2026-6974) and [GO-2026-6975](https://pkg.go.dev/vuln/GO-2026-6975) in OpenTelemetry v1.46.0. The standard-library findings no longer appear on that toolchain. Tracked in [#1115](https://github.com/volt-hq/Volt/issues/1115).
+- **Forge metadata.** [GHSA-86w9-cpqp-85rv](https://github.com/advisories/GHSA-86w9-cpqp-85rv) still lists `<= 1.4.0` with no patched version, and npm still does not report it for the installed release. [#845](https://github.com/volt-hq/Volt/issues/845) stays open. Gondolin 0.14.0 no longer depends on `node-forge`; that upgrade was not taken here.
+
+Reachability was not assessed for any advisory above. One narrow observation: nothing under `packages/*/src` imports `hono` or the MCP SDK's server modules.

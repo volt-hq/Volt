@@ -68,12 +68,12 @@
 		"@hansjm10/volt-iroh": "1.1.1-volt.2",
 		"@hansjm10/volt-protocol": "^0.9.1",
 		"@hansjm10/volt-tui": "^0.9.1",
-		"@jimp/core": "1.6.1",
-		"@jimp/js-bmp": "1.6.1",
-		"@jimp/js-gif": "1.6.1",
-		"@jimp/js-jpeg": "1.6.1",
-		"@jimp/js-png": "1.6.1",
-		"@jimp/plugin-resize": "1.6.1",
+		"@jimp/core": "1.7.0",
+		"@jimp/js-bmp": "1.7.0",
+		"@jimp/js-gif": "1.7.0",
+		"@jimp/js-jpeg": "1.7.0",
+		"@jimp/js-png": "1.7.0",
+		"@jimp/plugin-resize": "1.7.0",
 		"@modelcontextprotocol/sdk": "1.32.2",
 		"chalk": "5.6.2",
 		"clipboard-image": "0.1.0",
@@ -96,10 +96,10 @@
 	},
 	"overrides": {
 		"@mistralai/mistralai": {
-			"zod": "4.6.6"
+			"zod": "4.6.7"
 		},
 		"@modelcontextprotocol/sdk": {
-			"zod": "4.6.6"
+			"zod": "4.6.7"
 		},
 		"rimraf": "6.1.2",
 		"gaxios": {
