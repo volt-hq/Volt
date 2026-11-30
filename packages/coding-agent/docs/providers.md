@@ -269,7 +269,7 @@ For normal volt usage, prefer unified billing or stored BYOK. Inline BYOK requir
 ```bash
 export CLOUDFLARE_API_KEY=...           # or use /login
 export CLOUDFLARE_ACCOUNT_ID=...
-volt --provider cloudflare-workers-ai --model "@cf/moonshotai/kimi-k2.6"
+volt --provider cloudflare-workers-ai --model "@cf/deepseek-ai/deepseek-v4.1-flash-1017"
 ```
 
 Volt automatically sets `x-session-affinity` for [prefix caching](https://developers.cloudflare.com/workers-ai/features/prompt-caching/) discounts.
