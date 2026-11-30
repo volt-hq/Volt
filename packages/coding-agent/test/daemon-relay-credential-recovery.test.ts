@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import type { IrohBiStreamLike } from "../src/core/protocol/transport/iroh-transport.ts";
 import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
+import { DEFAULT_IROH_REMOTE_PUSH_RELAY_URL } from "../src/core/remote/iroh/push.ts";
 import { decodeIrohRemoteTicketPayload } from "../src/core/remote/iroh/ticket.ts";
 import { getDefaultSessionDir, SessionManager } from "../src/core/session-manager.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
@@ -1045,5 +1046,99 @@ describe("managed relay credential recovery", () => {
 				}
 			},
 		);
+	});
+
+	describe("retained credential outside production relay mode (#1106)", () => {
+		it.each([
+			{ mode: "disabled", config: { relayMode: "disabled" }, authorization: null },
+			{ mode: "development", config: { relayMode: "development" }, authorization: null },
+			{ mode: "production", config: undefined, authorization: "Bearer original.payload.signature" },
+		] satisfies Array<{ mode: string; config: IrohDaemonServiceConfig | undefined; authorization: string | null }>)(
+			"presents the retained access token to the managed push relay only in production relay mode ($mode)",
+			async ({ config, authorization }) => {
+				vi.stubEnv("VOLT_PUSH_RELAY_URL", undefined);
+				vi.stubEnv("VOLT_PUSH_RELAY_AUTH_TOKEN", undefined);
+				const state = createEmptyVoltdState();
+				state.settings.relayCredential = credential();
+				const access = createIrohRemotePresetAccess("coding");
+				state.clients = [
+					{
+						nodeId: OLD_PHONE,
+						label: "Existing phone",
+						allowedWorkspaces: [],
+						pairedAt: 1,
+						lastSeenAt: 2,
+						allowedTools: access.allowedTools,
+						rpcGrant: access.rpcGrant,
+						pushTargets: [
+							{
+								id: "push-target",
+								provider: "fcm",
+								platform: "ios",
+								pushTargetAuthToken: "push-target-token",
+								enabled: true,
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+					},
+				];
+				// Unpairing a phone is the daemon's cheapest request to the push relay; it carries the same
+				// authorization as a notification.
+				const pushRevokeUrl = `${DEFAULT_IROH_REMOTE_PUSH_RELAY_URL}/v1/push-targets/revoke`;
+				vi.mocked(fetch).mockImplementation(async (input) => {
+					if (String(input) !== pushRevokeUrl) throw new Error(`unexpected request ${String(input)}`);
+					return jsonResponse({ status: "revoked" });
+				});
+				const fixture = await startFixture({ state, config });
+				try {
+					expect(await fixture.control.request({ type: "client_revoke", clientNodeId: OLD_PHONE })).toMatchObject({
+						type: "ok",
+					});
+					const pushRequests = vi.mocked(fetch).mock.calls.filter(([input]) => String(input) === pushRevokeUrl);
+					expect(pushRequests).toHaveLength(1);
+					expect(new Headers(pushRequests[0]?.[1]?.headers).get("authorization")).toBe(authorization);
+				} finally {
+					await fixture.close();
+				}
+			},
+		);
+
+		it("neither refreshes nor expires the retained credential in disabled relay mode", async () => {
+			const state = createEmptyVoltdState();
+			// Expires right after startup, inside the refresh lead window.
+			state.settings.relayCredential = credential(300);
+			const broker = refreshBroker(renewedRefresh);
+			const fixture = await startFixture({ state, config: { relayMode: "disabled" } });
+			try {
+				await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+				// Past the token's expiry and the first failure backoff of a refresh that cannot install.
+				await new Promise((resolve) => setTimeout(resolve, 1_500));
+				const log = readFileSync(getDaemonPaths(fixture.agentDir).logPath, "utf8");
+				expect({
+					brokerRequests: broker.requests,
+					persistedAccessToken: fixture.readState().settings.relayCredential?.accessToken,
+					relayRemovals: fixture.native.removals,
+					relayReconnects: fixture.native.reconnects,
+					loggedRefreshFailure: log.includes("managed Iroh relay credential refresh failed"),
+					loggedExpiry: log.includes("managed Iroh relay credential expired"),
+				}).toEqual({
+					brokerRequests: [],
+					persistedAccessToken: "original.payload.signature",
+					relayRemovals: [],
+					relayReconnects: [],
+					loggedRefreshFailure: false,
+					loggedExpiry: false,
+				});
+				expect(await fixture.control.request({ type: "relay_credential_check" })).toMatchObject({
+					type: "error",
+					code: "relay_credential_check_unavailable",
+					message: expect.stringContaining("relay mode"),
+				});
+				expect(broker.requests).toEqual([]);
+			} finally {
+				await fixture.close();
+			}
+		});
 	});
 });
