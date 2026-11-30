@@ -86,10 +86,10 @@
 	"version": "0.1.0",
 	"overrides": {
 		"@mistralai/mistralai": {
-			"zod": "4.6.6"
+			"zod": "4.6.7"
 		},
 		"@modelcontextprotocol/sdk": {
-			"zod": "4.6.6"
+			"zod": "4.6.7"
 		},
 		"rimraf": "6.1.2",
 		"gaxios": {
