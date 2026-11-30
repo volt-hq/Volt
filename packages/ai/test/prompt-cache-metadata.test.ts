@@ -52,7 +52,9 @@ describe("generated prompt-cache metadata", () => {
 		expect(
 			getModel("fireworks", "accounts/fireworks/models/deepseek-v4p1-flash").promptCache?.retention.short,
 		).toEqual({});
-		expect(getModel("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6").promptCache?.retention.short).toEqual({});
+		expect(
+			getModel("cloudflare-workers-ai", "@cf/deepseek-ai/deepseek-v4.1-flash-1017").promptCache?.retention.short,
+		).toEqual({});
 		expect(getModel("openai-codex", "gpt-6.1-sol").promptCache?.retention.short).toEqual({});
 	});
 
