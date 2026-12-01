@@ -343,6 +343,13 @@ describe("run_code presenter", () => {
 		}));
 		const script = Array.from({ length: 4000 }, (_, index) => `const v${index} = "${wide.slice(0, 40)}";`).join("\n");
 		const output = Array.from({ length: 3000 }, (_, index) => `${index}: ${"x".repeat(4000)}`).join("\n");
+		// What fitting leaves of both: the start of the script and the newest line of the output, never a lone `…`.
+		const expectScriptAndOutput = (presented: ToolPresentation) => {
+			const code = node(presented.body, "script", "code").code;
+			expect(code.startsWith('const v0 = "')).toBe(true);
+			expect(code.endsWith("\n…")).toBe(true);
+			expect(plain(node(presented.body, "output", "terminal").lines.at(-1))).toMatch(/^2999: x+…$/);
+		};
 
 		const ended = forPairedDevice(
 			presentRunCode(
@@ -351,7 +358,7 @@ describe("run_code presenter", () => {
 		);
 		expect(serializedBytes(ended)).toBeLessThanOrEqual(PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
 		expect((node(ended.body, "calls", "progress") as Steps).steps.length).toBeGreaterThan(0);
-		expect(node(ended.body, "script", "code").code.endsWith("…")).toBe(true);
+		expectScriptAndOutput(ended);
 		expect(plain(ended.summary?.[0]?.type === "text" ? ended.summary[0].text : "")).toContain("Script error");
 
 		const live = forPairedDevice(
@@ -378,6 +385,7 @@ describe("run_code presenter", () => {
 			}),
 		);
 		expect(serializedBytes(live)).toBeLessThanOrEqual(PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		expectScriptAndOutput(live);
 		expect((node(live.summary, "recent", "progress") as Steps).steps.length).toBeGreaterThan(0);
 		expect((node(live.body, "calls", "progress") as Steps).steps.length).toBeGreaterThan(0);
 	});
