@@ -1,6 +1,6 @@
 # Dependency security remediation — November 2026
 
-Rechecked on 2026-11-30. The sections below are the November record as written; [Recheck 2026-11-30](#recheck-2026-11-30) has the current state.
+Rechecked on 2026-11-30. The sections below are the November record as written; [Recheck 2026-11-30](#recheck-2026-11-30) has the state at that date, and [Follow-up 2026-12-01](#follow-up-2026-12-01) clears the Firebase finding it left open.
 
 ## Baseline
 
@@ -274,3 +274,38 @@ Recheck these when upstream releases appear, or no later than **2026-12-30**.
 - **Forge metadata.** [GHSA-86w9-cpqp-85rv](https://github.com/advisories/GHSA-86w9-cpqp-85rv) still lists `<= 1.4.0` with no patched version, and npm still does not report it for the installed release. [#845](https://github.com/volt-hq/Volt/issues/845) stays open. Gondolin 0.14.0 no longer depends on `node-forge`; that upgrade was not taken here.
 
 Reachability was not assessed for any advisory above. One narrow observation: nothing under `packages/*/src` imports `hono` or the MCP SDK's server modules.
+
+## Follow-up 2026-12-01
+
+The Firebase UUID finding, done for [#1116](https://github.com/volt-hq/Volt/issues/1116) on `94a5d8b80`. Only the Firebase functions manifest and lock change. No deployment was performed.
+
+### Update taken
+
+| Package | Before | After |
+| --- | --- | --- |
+| `firebase-admin` | 13.10.0 | 14.5.1 |
+| `firebase-functions` | 7.2.5 | 7.3.0 |
+
+- **`firebase-functions` stops at 7.3.0.** It is the first release that accepts `firebase-admin` `^14.0.0`. 7.4.0 also moves Express from 4 to 5, which this advisory does not need; the lock keeps Express 4.22.3.
+- **The lock no longer contains `uuid`.** It goes from 252 packages to 219: 27 entries change version, 34 are removed and one is added (`@google-cloud/firestore-api`). The larger moves are `@google-cloud/firestore` 7.11.6 to 9.4.1, `@google-cloud/storage` 7.21.0 to 8.4.0, `google-auth-library` 10.7.0 and 9.15.1 to 11.3.4, `google-gax` 4.6.1 to 6.17.0, `jwks-rsa` 3.2.2 to 4.1.0 and `jose` 4.15.9 to 6.2.18.
+- No update adds an install script. The lock was resolved from an isolated manifest and lock snapshot with the repository `.npmrc` (`min-release-age=2`).
+
+`node scripts/audit-dependencies.mjs --graph firebase` goes from 8 moderate to **0**. The scheduled audit now fails on the root and sandbox graphs and on the broker job.
+
+### Reachability before the update
+
+The advisory covers `v3()`, `v5()` and `v6()` when the caller passes an output buffer. In the previous lock, three packages imported `uuid` 9.0.1: `gaxios` 6.7.1, `google-gax` 4.6.1 and `teeny-request` 9.0.0. Each called only `v4()` with no arguments, so the function was not exposed. The update clears the audit graph; it does not close a reachable flaw.
+
+### Verification
+
+Run on macOS with Node 22.23.5 and npm 10.9.9, the runtime the manifest declares, from an isolated copy of the functions directory.
+
+- `npm ci --ignore-scripts`, `npm run check` and the **68** function tests passed. `index.test.js` replaces every Firebase module with a stub, so these tests do not exercise the SDK.
+- Against the installed SDK, without stubs and without network access: `index.js` loads; the App Check, Messaging and Firestore entry points it calls exist, and `onRequest` accepts its options. Transaction and snapshot methods were not exercised.
+- `firebase-admin` 14 reworked its errors, and the function disables a push target on three `messaging/*` codes. `messaging/invalid-registration-token`, `messaging/mismatched-credential` and `messaging/registration-token-not-registered` are the same strings in 13.10.0 and 14.5.1, and synthetic FCM `UNREGISTERED` and `SENDER_ID_MISMATCH` responses map to the same codes in both.
+
+Not verified: Firestore, FCM and App Check against live services. That needs a deployment, with push delivery confirmed against the builds in `.github/ios-app-baseline.json`.
+
+### What remains
+
+The Zod, broker and Forge items above are unchanged, and so is the 2026-12-30 recheck date.
