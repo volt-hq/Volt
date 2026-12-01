@@ -832,6 +832,12 @@ function applyThinkingLevelMetadata(model: Model<any>): void {
 		// Volt's low/medium/high pass through verbatim; OpenRouter normalizes to Mercury's vocabulary.
 		mergeThinkingLevelMap(model, { off: null });
 	}
+	if ((model.provider === "openrouter" || model.provider === "vercel-ai-gateway") && model.id === "amazon/ergo-1.0") {
+		// Ergo always reasons. Bedrock rejects the none effort, and Vercel AI Gateway accepts
+		// thinking: disabled but reasons anyway (verified 2026-12-01).
+		// https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0-coding-tools.html
+		mergeThinkingLevelMap(model, { off: null });
+	}
 	if (model.provider === "opencode-go" && model.id === "kimi-k2.6") {
 		// OpenCode Go exposes Kimi K2.6 thinking as on/off, not distinct effort tiers.
 		mergeThinkingLevelMap(model, { minimal: null, low: null, medium: null });

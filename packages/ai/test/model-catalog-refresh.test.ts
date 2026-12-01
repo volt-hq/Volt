@@ -307,3 +307,38 @@ describe("current direct DeepSeek catalog", () => {
 		},
 	);
 });
+
+// https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+// https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0-coding-tools.html
+// Verified 2026-12-01. Ergo always reasons, and Bedrock rejects the none effort. These tests never send
+// provider requests.
+describe("Amazon Ergo 1.0 catalog", () => {
+	const models = [getModel("openrouter", "amazon/ergo-1.0"), getModel("vercel-ai-gateway", "amazon/ergo-1.0")];
+
+	it("lists the text-only reasoning model with its documented output limit and pricing", () => {
+		for (const model of models) {
+			expect(model, model.provider).toMatchObject({
+				reasoning: true,
+				input: ["text"],
+				maxTokens: 131_072,
+				cost: { input: 1, output: 3, cacheRead: 0.03 },
+			});
+		}
+	});
+
+	it("does not offer disabled thinking", () => {
+		for (const model of models) {
+			expect(getSupportedThinkingLevels(model), model.provider).toEqual(["minimal", "low", "medium", "high"]);
+			expect(clampThinkingLevel(model, "off"), model.provider).toBe("minimal");
+		}
+	});
+
+	it("sends no thinking control when no effort is requested", async () => {
+		for (const model of models) {
+			const payload = await capturePayload(model);
+			expect(payload.thinking, model.provider).toBeUndefined();
+			expect(payload.reasoning, model.provider).toBeUndefined();
+			expect(payload.reasoning_effort, model.provider).toBeUndefined();
+		}
+	});
+});
