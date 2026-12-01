@@ -296,24 +296,33 @@ export function normalizeMessagePresentation(
 // Fitting
 // ============================================================================
 
-/** A trimmable leaf in a presentation's trees, with how to cut `bytes` from it. */
+/** A trimmable leaf in a presentation's trees, with how to cut bytes from it. */
 interface Trimmable {
-	readonly bytes: number;
-	/** Cut at least `excess` bytes; how many bytes it cut, about (0 when nothing is left to cut). */
-	cut(excess: number): number;
+	/** Its serialized size now, in UTF-8 bytes. */
+	bytes(): number;
+	/** Makes the presentation at least `excess` bytes smaller, what marks the cut counted, or cuts all the leaf holds. */
+	cut(excess: number): void;
 }
 
-function trimmables(nodes: UiNode[] | undefined, found: Trimmable[]): void {
+/** A presentation's trimmable leaves, by what a cut costs a client that already holds the presentation. */
+interface Trimmables {
+	/** Terminal outputs: one that lost more of its oldest lines still reaches the client as appended lines. */
+	readonly terminals: Trimmable[];
+	/** Code and diffs: one cut at another line than before is sent again whole. */
+	readonly blocks: Trimmable[];
+}
+
+function trimmables(nodes: UiNode[] | undefined, found: Trimmables): void {
 	for (const node of nodes ?? []) {
 		switch (node.type) {
 			case "terminal":
-				found.push(terminalTrim(node));
+				found.terminals.push(terminalTrim(node));
 				break;
 			case "code":
-				found.push(codeTrim(node));
+				found.blocks.push(codeTrim(node));
 				break;
 			case "diff":
-				found.push(diffTrim(node));
+				found.blocks.push(diffTrim(node));
 				break;
 			case "list":
 				trimmables(node.items, found);
@@ -330,15 +339,15 @@ function trimmables(nodes: UiNode[] | undefined, found: Trimmable[]): void {
 /** Drops a terminal's oldest lines, counting them in `omittedLines`: what it keeps is still its newest output. */
 function terminalTrim(node: Extract<UiNode, { type: "terminal" }>): Trimmable {
 	return {
-		bytes: serializedBytes(node.lines),
+		bytes: () => serializedBytes(node.lines),
 		cut(excess) {
-			if (node.lines.length === 0) return 0;
+			if (node.lines.length === 0) return;
 			let removed = 0;
 			let drop = 0;
-			while (drop < node.lines.length && removed < excess) removed += serializedBytes(node.lines[drop++]) + 1;
+			// 24 bytes more, for `omittedLines` where there was none and for its count.
+			while (drop < node.lines.length && removed < excess + 24) removed += serializedBytes(node.lines[drop++]) + 1;
 			node.lines = node.lines.slice(drop);
 			node.omittedLines = (node.omittedLines ?? 0) + drop;
-			return removed;
 		},
 	};
 }
@@ -346,14 +355,15 @@ function terminalTrim(node: Extract<UiNode, { type: "terminal" }>): Trimmable {
 /** Cuts code from its end at a line, marking the cut. */
 function codeTrim(node: Extract<UiNode, { type: "code" }>): Trimmable {
 	return {
-		bytes: serializedBytes(node.code),
+		bytes: () => serializedBytes(node.code),
 		cut(excess) {
-			if (node.code.length === 0 || node.code === "…") return 0;
+			if (node.code.length === 0 || node.code === "…") return;
 			const lines = node.code.split("\n");
 			let removed = 0;
-			while (lines.length > 0 && removed < excess + 8) removed += serializedBytes(lines.pop()) + 1;
+			// A line goes with the line break before it, which takes the two bytes its quotes take when it is measured
+			// alone. 8 bytes more, for the mark.
+			while (lines.length > 0 && removed < excess + 8) removed += serializedBytes(lines.pop());
 			node.code = lines.length === 0 ? "…" : `${lines.join("\n")}\n…`;
-			return removed;
 		},
 	};
 }
@@ -361,33 +371,78 @@ function codeTrim(node: Extract<UiNode, { type: "code" }>): Trimmable {
 /** Cuts a diff's last lines, ending it with a `meta` line that says how many. */
 function diffTrim(node: Extract<UiNode, { type: "diff" }>): Trimmable {
 	return {
-		bytes: serializedBytes(node.lines),
+		bytes: () => serializedBytes(node.lines),
 		cut(excess) {
 			const marker = node.lines.at(-1)?.kind === "meta" && node.lines.at(-1)?.text.startsWith("… ");
 			const lines = marker ? node.lines.slice(0, -1) : [...node.lines];
-			if (lines.length === 0) return 0;
+			if (lines.length === 0) return;
 			let removed = 0;
 			let dropped = marker ? Number.parseInt(node.lines.at(-1)?.text.slice(2) ?? "0", 10) || 0 : 0;
-			while (lines.length > 0 && removed < excess + 40) {
+			// 48 bytes more, for the line that says how many.
+			while (lines.length > 0 && removed < excess + 48) {
 				removed += serializedBytes(lines.pop()) + 1;
 				dropped++;
 			}
 			node.lines = [...lines, { kind: "meta", text: `… ${dropped} more lines` }];
-			return removed;
 		},
 	};
 }
 
-/** Passes over a presentation's leaves `fitPresentation` makes at most, each measuring the whole once. */
+/**
+ * The size leaves of `sizes` are cut down to so that together they hold at
+ * most `budget` bytes. A leaf below it stays whole, and what it leaves of its
+ * share goes to the larger ones, which all keep the same.
+ */
+function sharedSize(sizes: readonly number[], budget: number): number {
+	const ascending = [...sizes].sort((left, right) => left - right);
+	let rest = budget;
+	for (let index = 0; index < ascending.length; index++) {
+		const share = Math.floor(rest / (ascending.length - index));
+		if (ascending[index] > share) return share;
+		rest -= ascending[index];
+	}
+	return Number.POSITIVE_INFINITY;
+}
+
+/** Cuts the leaves over the size they can share within `budget` down to it. */
+function cutToShare(leaves: readonly Trimmable[], sizes: readonly number[], budget: number): void {
+	const shared = sharedSize(sizes, budget);
+	for (const [index, leaf] of leaves.entries()) {
+		if (sizes[index] > shared) leaf.cut(sizes[index] - shared);
+	}
+}
+
+function total(sizes: readonly number[]): number {
+	return sizes.reduce((sum, bytes) => sum + bytes, 0);
+}
+
+/**
+ * Passes over a presentation's leaves `fitPresentation` makes at most. The
+ * first fits; the others are for a leaf that cannot be as small as its share.
+ */
 const FIT_PASSES = 3;
+/** Steps of the bound: what code and diffs beside terminal output keep is a whole number of them. */
+const FIT_STEPS = 16;
 
 /**
  * `presentation` within `maxBytes`: unchanged when it fits; otherwise a copy
- * whose largest terminal outputs lose their oldest lines and whose largest
- * code and diffs lose their end until it fits. Undefined when even that does
- * not fit. Deterministic, so successive streamed presentations trimmed alike
- * still differ by appended lines. Linear in the presentation's size: cuts
- * count what they removed, and the whole is measured once per pass.
+ * whose terminal outputs lose their oldest lines and whose code and diffs
+ * lose their end until it fits. Undefined when even that does not fit.
+ *
+ * The leaves share the cut: those over a common size are cut down to it and
+ * smaller ones stay whole. So no leaf is emptied while another has more to
+ * give, and a leaf that grows by a line changes what the others keep by
+ * about as much.
+ *
+ * Beside terminal output, code and diffs keep their share rounded down to a
+ * step of the bound, and the terminals take what that leaves. While a call
+ * streams, the rest of its presentation changes size with every update: the
+ * terminals then keep a little more or less of their oldest lines, and the
+ * code stays cut where it was, so the update still reaches a client as
+ * appended lines and not as the code again.
+ *
+ * Deterministic. Linear in the presentation's size: each pass measures the
+ * whole once and its leaves at most twice.
  */
 export function fitPresentation<T extends ToolPresentation | MessagePresentation>(
 	presentation: T,
@@ -396,16 +451,23 @@ export function fitPresentation<T extends ToolPresentation | MessagePresentation
 	let size = serializedBytes(presentation);
 	if (size <= maxBytes) return presentation;
 	const copy = structuredClone(presentation);
-	const found: Trimmable[] = [];
+	const found: Trimmables = { terminals: [], blocks: [] };
 	trimmables(copy.body, found);
 	trimmables(copy.summary, found);
-	found.sort((left, right) => right.bytes - left.bytes);
+	const { terminals, blocks } = found;
+	const step = Math.max(1, Math.floor(maxBytes / FIT_STEPS));
 	for (let pass = 0; pass < FIT_PASSES; pass++) {
-		let estimate = size;
-		for (const trimmable of found) {
-			if (estimate <= maxBytes) break;
-			estimate -= trimmable.cut(estimate - maxBytes);
-		}
+		const terminalSizes = terminals.map((leaf) => leaf.bytes());
+		const blockSizes = blocks.map((leaf) => leaf.bytes());
+		// What the leaves may hold: the bound, less what fitting cannot trim.
+		const budget = maxBytes - (size - total(terminalSizes) - total(blockSizes));
+		// The blocks' share beside the terminals, were every block long: a block that grows then keeps no less.
+		const share =
+			blocks.length * sharedSize([...terminalSizes, ...blocks.map(() => Number.POSITIVE_INFINITY)], budget);
+		// Without a terminal to take what rounding leaves, or below one step, the blocks keep their whole share.
+		const kept = terminals.length === 0 || share < step ? share : share - (share % step);
+		cutToShare(blocks, blockSizes, kept);
+		cutToShare(terminals, terminalSizes, budget - total(blocks.map((leaf) => leaf.bytes())));
 		size = serializedBytes(copy);
 		if (size <= maxBytes) return copy;
 	}
