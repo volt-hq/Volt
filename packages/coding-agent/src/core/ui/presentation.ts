@@ -352,7 +352,29 @@ function terminalTrim(node: Extract<UiNode, { type: "terminal" }>): Trimmable {
 	};
 }
 
-/** Cuts code from its end at a line, marking the cut. */
+/**
+ * The longest start of `text` whose serialized size is at most `maxBytes`,
+ * never ending between the halves of a surrogate pair.
+ */
+function startWithin(text: string, maxBytes: number): string {
+	const start = (end: number) => {
+		const last = text.charCodeAt(end - 1);
+		return text.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end);
+	};
+	let fits = 0;
+	let over = text.length + 1;
+	while (over - fits > 1) {
+		const middle = (fits + over) >> 1;
+		if (serializedBytes(start(middle)) <= maxBytes) fits = middle;
+		else over = middle;
+	}
+	return start(fits);
+}
+
+/**
+ * Cuts code from its end, marking the cut: at a line, or within its first
+ * line when that line alone is too long, so code that has a start keeps it.
+ */
 function codeTrim(node: Extract<UiNode, { type: "code" }>): Trimmable {
 	return {
 		bytes: () => serializedBytes(node.code),
@@ -362,8 +384,13 @@ function codeTrim(node: Extract<UiNode, { type: "code" }>): Trimmable {
 			let removed = 0;
 			// A line goes with the line break before it, which takes the two bytes its quotes take when it is measured
 			// alone. 8 bytes more, for the mark.
-			while (lines.length > 0 && removed < excess + 8) removed += serializedBytes(lines.pop());
-			node.code = lines.length === 0 ? "…" : `${lines.join("\n")}\n…`;
+			while (lines.length > 1 && removed < excess + 8) removed += serializedBytes(lines.pop());
+			if (removed >= excess + 8) {
+				node.code = `${lines.join("\n")}\n…`;
+				return;
+			}
+			const first = lines[0];
+			node.code = `${startWithin(first, serializedBytes(first) - (excess + 8 - removed))}…`;
 		},
 	};
 }
@@ -442,7 +469,8 @@ const FIT_STEPS = 16;
  * appended lines and not as the code again.
  *
  * Deterministic. Linear in the presentation's size: each pass measures the
- * whole once and its leaves at most twice.
+ * whole once and its leaves at most twice, and only a line that is cut
+ * within itself is measured more often, to find where.
  */
 export function fitPresentation<T extends ToolPresentation | MessagePresentation>(
 	presentation: T,

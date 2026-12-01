@@ -8,7 +8,10 @@
  *
  * The leaves now share the cut. Beside terminal output, code keeps a whole
  * number of steps of the bound, so the updates of a streaming call still reach
- * a client as appended lines and not as its code again.
+ * a client as appended lines and not as its code again. Code whose first line
+ * is longer than its share keeps the start of that line: sharing cuts code
+ * that used to stay whole beside a larger output, and a line that could only
+ * go whole would then be a lone `…` too.
  */
 
 import {
@@ -125,6 +128,25 @@ function bash(lines: number, output: string, state: "running" | "done" = "done")
 	return forPairedDevice(presentBash, "bash", toolInput({ command }, state, output));
 }
 
+/** A finished `run_code` call with 60 calls and 120 lines of output, as a paired device receives it. */
+function ranCode(code: string): ToolPresentation {
+	const details = {
+		status: "completed",
+		language: "javascript",
+		wallMs: 1200,
+		calls: CALLS.map((call, index) => ({ ...call, readOnly: true, startMs: index, durationMs: 12 })),
+		callTotals: { completed: CALLS.length, failed: 0, cancelled: 0, unsettled: 0 },
+		complete: true,
+		output: { truncated: false, items: 0, characters: 0 },
+		images: { shown: [], unshown: [] },
+	} satisfies RunCodeDetails;
+	return forPairedDevice(
+		presentRunCode,
+		"run_code",
+		toolInput({ code }, "done", outputLines(120).join("\n"), details),
+	);
+}
+
 function codeLines(node: Extract<UiNode, { type: "code" }>): number {
 	return node.code.split("\n").length;
 }
@@ -226,6 +248,69 @@ describe("regression #1111: fitting shares a cut between a presentation's leaves
 		expect(size(kept)).toBeGreaterThan(REMOTE / 3);
 		expect(size(output)).toBeGreaterThanOrEqual(size(kept));
 		expect(REMOTE - serializedBytes(mixed)).toBeLessThan(256);
+	});
+
+	it("keeps the start of a command or script that is one long line", () => {
+		const output = outputLines(300);
+		// Each of these reached the phone whole before the leaves shared the cut, at the cost of the output.
+		for (const size of [7_500, 9_000, 15_000, 20_000]) {
+			const command = `curl -s https://example.test/api -d '${"a".repeat(size)}'`;
+			const card = forPairedDevice(presentBash, "bash", toolInput({ command }, "done", output.join("\n")));
+			const code = leaf(card, "command", "code").code;
+			expect(code.startsWith("curl -s https://example.test/api -d 'aaaa"), `${size} bytes`).toBe(true);
+			expect(code.endsWith("a…"), `${size} bytes`).toBe(true);
+			expect(code.length, `${size} bytes`).toBeGreaterThan(6_000);
+			const terminal = leaf(card, "output", "terminal");
+			expect(terminal.lines.length, `${size} bytes`).toBeGreaterThan(50);
+			expect(terminal.lines.at(-1), `${size} bytes`).toBe(output.at(-1));
+		}
+
+		for (const code of [
+			// One line.
+			`return await Promise.all([${"tools.read({ path: 'a' }), ".repeat(220)}]);`,
+			// A long first line, then ordinary ones.
+			`const data = "${"d".repeat(5_000)}";\n${script(80)}`,
+		]) {
+			const card = ranCode(code);
+			const kept = leaf(card, "script", "code").code;
+			expect(kept.startsWith(code.slice(0, 40))).toBe(true);
+			expect(kept.endsWith("…")).toBe(true);
+			expect(kept).not.toContain("\n");
+			expect(kept.length).toBeGreaterThan(2_000);
+			const terminal = leaf(card, "output", "terminal");
+			expect(terminal.lines.length).toBeGreaterThan(40);
+			expect(terminal.lines.at(-1)).toBe(outputLines(120).at(-1));
+		}
+	});
+
+	it("cuts a long line at a character, to the byte", () => {
+		for (const [unit, whole] of [
+			["x", /^x+…$/u],
+			// Three bytes each.
+			["字", /^字+…$/u],
+			// A surrogate pair each: a cut between its halves would leave half a character.
+			["😀", /^(?:😀)+…$/u],
+			// Two bytes each once escaped.
+			['"', /^"+…$/u],
+			["\\", /^\\+…$/u],
+		] as const) {
+			const fitted = fitPresentation(
+				{ title: "t", body: [{ type: "code", key: "code", code: unit.repeat(40_000) }] },
+				REMOTE,
+			);
+			const node = fitted?.body?.[0];
+			const code = node?.type === "code" ? node.code : "";
+			expect(code, unit).toMatch(whole);
+			expect(serializedBytes(fitted), unit).toBeLessThanOrEqual(REMOTE);
+			expect(REMOTE - serializedBytes(fitted), unit).toBeLessThan(16);
+		}
+		// A bound with room for the mark and nothing of the line: the mark alone, as before.
+		const marked: ToolPresentation = { title: "t", body: [{ type: "code", key: "code", code: "…" }] };
+		const tiny = fitPresentation(
+			{ title: "t", body: [{ type: "code", key: "code", code: "x".repeat(400) }] },
+			serializedBytes(marked),
+		);
+		expect(tiny).toStrictEqual(marked);
 	});
 
 	it("does not send a streaming command again with every update of its output", () => {
