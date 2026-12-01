@@ -45,7 +45,7 @@ describe.skipIf(!API_KEY)("AgentSession compaction e2e", () => {
 	});
 
 	async function createSession(inMemory = false) {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 
 		sessionManager = inMemory ? SessionManager.inMemory() : await SessionManager.create(tempDir);
 		const settingsManager = SettingsManager.create(tempDir, tempDir);

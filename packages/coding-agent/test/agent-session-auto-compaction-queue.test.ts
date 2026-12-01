@@ -117,7 +117,7 @@ function createDeferred(): { promise: Promise<void>; resolve(): void } {
 	return { promise, resolve };
 }
 
-const model = getModel("anthropic", "claude-sonnet-4-5")!;
+const model = getModel("anthropic", "claude-haiku-4-5")!;
 
 /** A response from the session's model with `totalTokens` of usage. */
 function response(

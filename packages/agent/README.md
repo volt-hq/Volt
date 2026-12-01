@@ -41,7 +41,7 @@ const conversation = await Conversation.open({
   tools: [readFileTool],
 });
 
-const model = client.getModel("anthropic", "claude-sonnet-4-5");
+const model = client.getModel("anthropic", "claude-sonnet-5-5");
 if (!model) throw new Error("Unknown model");
 await conversation.setModel(model);
 
