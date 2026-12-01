@@ -38,7 +38,7 @@ export const defaultModelPerProvider: { [P in KnownProvider]: KnownModelId<P> } 
 	huggingface: "moonshotai/Kimi-K2.6",
 	fireworks: "accounts/fireworks/models/deepseek-v4p1-flash",
 	together: "moonshotai/Kimi-K3",
-	opencode: "kimi-k2.7-code",
+	opencode: "kimi-k3",
 	"opencode-go": "kimi-k3",
 	"kimi-coding": "kimi-for-coding",
 	"cloudflare-workers-ai": "@cf/deepseek-ai/deepseek-v4.1-flash-1017",

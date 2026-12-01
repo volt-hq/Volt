@@ -42,7 +42,7 @@ class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMe
 }
 
 // Stub responses name the session's model: the conversation takes its model from the latest assistant message.
-const MOCK_MODEL_ID = getModel("anthropic", "claude-sonnet-4-5")!.id;
+const MOCK_MODEL_ID = getModel("anthropic", "claude-haiku-4-5")!.id;
 
 function createAssistantMessage(text: string): AssistantMessage {
 	return {
@@ -86,7 +86,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	async function createSession() {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		let abortSignal: AbortSignal | undefined;
 
 		// Use a stream function that responds to abort
@@ -155,7 +155,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	it("rejects tree navigation at message_update so an active run keeps its persistence parent", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		let finishAssistant = (): void => {};
 		let notifyStreamStarted = (): void => {};
 		const streamStarted = new Promise<void>((resolve) => {
@@ -281,7 +281,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	it("should preserve extension-origin steering messages when the active run aborts", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		let abortSignal: AbortSignal | undefined;
 		let sawSteeringMessage = false;
 		let lastInputSource: string | undefined;
@@ -398,7 +398,7 @@ describe("AgentSession concurrent prompt guard", () => {
 
 	it("should allow prompt() after previous completes", async () => {
 		// Create session with a stream that completes immediately
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		const runtimeConfig = createTestAgentSessionRuntimeConfig({
 			model,
 			tools: [],
@@ -438,7 +438,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	it("should wait for queued agent events before emitting tool_call", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		const tool = {
 			name: "dummy",
 			description: "Dummy tool",
@@ -553,7 +553,7 @@ describe("AgentSession concurrent prompt guard", () => {
 	});
 
 	it("should persist message_end events in order with slow extension handlers", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		const tool = {
 			name: "dummy",
 			description: "Dummy tool",
