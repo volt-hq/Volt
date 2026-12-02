@@ -141,6 +141,21 @@ function assistantText(frames: readonly HostFrame[]): string[] {
 	);
 }
 
+/** The handshake and the daemon's worker/handshake audit, for a failed open's assertion message. */
+function openDiagnostics(harness: DaemonHarness, handshake: Record<string, unknown>): string {
+	return JSON.stringify({
+		handshake,
+		audit: harness
+			.audit()
+			.filter(
+				(event) =>
+					event.type === "handshake_rejected" ||
+					event.type === "runtime_failure" ||
+					event.type.startsWith("worker_"),
+			),
+	});
+}
+
 describe("conversation workers as processes", () => {
 	it(
 		"runs a worker in a process of its own with a private log, and keeps its token out of its argv, environment, and log",
@@ -449,7 +464,10 @@ describe.runIf(nativeIrohAvailable)("a phone's conversation in a worker process"
 			await vi.waitFor(async () => expect((await harness.status()).workers).toEqual([]), { timeout: 30_000 });
 
 			const second = await paired.openConversation({ target: "session", sessionId: ref.sessionId });
-			expect(second.handshake).toMatchObject({ success: true, sessionId: ref.sessionId });
+			expect(second.handshake, openDiagnostics(harness, second.handshake)).toMatchObject({
+				success: true,
+				sessionId: ref.sessionId,
+			});
 			const resumed = second.phone!;
 			await resumed.hello();
 			await resumed.subscribe(ref.sessionId);
