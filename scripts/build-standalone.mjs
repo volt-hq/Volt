@@ -22,10 +22,12 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import esbuild from "esbuild";
 import postject from "postject";
 import { smokeCodeMode } from "./code-mode-smoke.mjs";
 import { readPeCertificateTable, stripPeCertificateTable } from "./pe-certificate.mjs";
+import { brandWindowsExecutable, readWindowsVersionStrings } from "./windows-executable-branding.mjs";
 
 const SEA_SENTINEL_FUSE = "NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2";
 const ALLOWED_EXTERNAL_PACKAGES = new Set(["bufferutil", "supports-color", "utf-8-validate"]);
@@ -38,6 +40,8 @@ const runtimeConfigPath = join(repoRoot, "compliance", "standalone-runtime.json"
 const quickjsConfigPath = join(repoRoot, "compliance", "quickjs-wasi.json");
 // The code mode engine, loaded next to the executable; the only WASM file the standalone binary ships.
 const QUICKJS_WASM = "quickjs.wasm";
+// The icon Windows shows for volt.exe in Explorer and Task Manager.
+const WINDOWS_ICON_PATH = join(repoRoot, "site", "public", "volt-icon.png");
 const pythonCommand = process.env.VOLT_PYTHON || (process.platform === "win32" ? "python" : "python3");
 const cjsRequire = createRequire(import.meta.url);
 
@@ -779,10 +783,12 @@ async function build() {
 		assertRequiredFile(markedLicense);
 		copyFileSync(markedLicense, join(licensesDirectory, "marked-18.0.5-LICENSE.txt"));
 
+		const packageJson = JSON.parse(readFileSync(join(codingAgentRoot, "package.json"), "utf8"));
 		const standaloneExecutable = join(stageDirectory, target.startsWith("windows-") ? "volt.exe" : "volt");
 		copyFileSync(nodeExecutable, standaloneExecutable);
 		if (!target.startsWith("windows-")) chmodSync(standaloneExecutable, statSync(standaloneExecutable).mode | 0o111);
 		if (target.startsWith("darwin-")) run("codesign", ["--remove-signature", standaloneExecutable]);
+		let windowsVersionStrings;
 		if (target.startsWith("windows-")) {
 			const removed = stripPeCertificateTable(standaloneExecutable);
 			console.log(
@@ -790,6 +796,15 @@ async function build() {
 					? `Removed inherited Node.js certificate table (${removed.size} bytes at offset ${removed.offset})`
 					: "Node.js runtime has no certificate table to remove",
 			);
+			const licenseLines = readFileSync(join(codingAgentRoot, "LICENSE"), "utf8").split(/\r?\n/).map((line) => line.trim());
+			const copyrightLines = licenseLines.filter((line) => line.startsWith("Copyright "));
+			if (copyrightLines.length === 0) throw new Error("packages/coding-agent/LICENSE has no copyright line");
+			windowsVersionStrings = brandWindowsExecutable(standaloneExecutable, {
+				version: packageJson.version,
+				copyright: `${copyrightLines.join("; ")}. ${licenseLines[0]}`,
+				iconPng: readFileSync(WINDOWS_ICON_PATH),
+			});
+			console.log("Replaced the inherited Node.js version information and icon with Volt's");
 		}
 
 		const seaBlobPath = join(scratchDirectory, "sea-prep.blob");
@@ -824,8 +839,13 @@ async function build() {
 					`Unsigned Windows executable must have no certificate table; found ${certificateTable.size} bytes at offset ${certificateTable.offset}`,
 				);
 			}
+			const injectedVersionStrings = readWindowsVersionStrings(readFileSync(standaloneExecutable));
+			if (!isDeepStrictEqual(injectedVersionStrings, windowsVersionStrings)) {
+				throw new Error(
+					`SEA injection changed the Windows version information: ${JSON.stringify(injectedVersionStrings)}`,
+				);
+			}
 		}
-		const packageJson = JSON.parse(readFileSync(join(codingAgentRoot, "package.json"), "utf8"));
 		const standaloneVersion = run(standaloneExecutable, ["--version"], { capture: true });
 		if (standaloneVersion !== packageJson.version) {
 			throw new Error(`Standalone smoke test reported version ${standaloneVersion}, expected ${packageJson.version}`);
