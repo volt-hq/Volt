@@ -358,7 +358,7 @@ Add `"maxDurationMs": 1800000` to opt into a 30-minute total preparation cap per
 { "sessionDir": ".volt/sessions" }
 ```
 
-When multiple sources specify a session directory, precedence is `--session-dir`, `VOLT_CODING_AGENT_SESSION_DIR`, then `sessionDir` in settings.json.
+When multiple sources specify a session directory, precedence is `--session-dir`, `VOLT_CODING_AGENT_SESSION_DIR`, then `sessionDir` in settings.json. Project `sessionDir` applies only after project trust: startup reads user/global settings only, and in-process `--resume`, `--continue`, `--session`, `--fork`, and `--session-id` use a trusted project's store. An untrusted project's store is neither read nor written. Interactive sessions currently use only the CLI/env/user store, so a trusted project's `sessionDir` is not yet applied to them.
 
 ### Model Cycling
 
