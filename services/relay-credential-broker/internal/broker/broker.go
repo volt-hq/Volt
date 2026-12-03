@@ -398,7 +398,8 @@ func (b *Broker) ApprovePairingClaim(
 		return Approval{}, err
 	}
 	// A presented subscription is recorded whatever its status. Only an
-	// active one creates or moves a binding; pairing itself needs none.
+	// active one creates or moves a binding; otherwise the grant's current
+	// payer must be active.
 	var linking *entitlementRecord
 	if subscription != nil {
 		current, err := upsertAndLockEntitlement(ctx, transaction, *subscription, now)
@@ -525,6 +526,14 @@ func (b *Broker) ApprovePairingClaim(
 			return Approval{}, err
 		}
 	}
+	// Approval returns a relay JWT and the daemon's exchange needs an active
+	// payer, so a phone that links none pairs only while the grant's payer is
+	// active. A lapsed grant needs a phone presenting an active subscription.
+	if linking == nil && !claim.HasBootstrapHostRefresh {
+		if err := requireActiveGrantEntitlement(ctx, transaction, grant.ID, now); err != nil {
+			return Approval{}, err
+		}
+	}
 
 	// A phone pairing with this computer again replaces its earlier endpoint.
 	// The grant row lock serializes approvals, so no other active endpoint
@@ -613,6 +622,10 @@ func (b *Broker) retryApproval(
 	}
 	if grant.RevokedAt.Valid {
 		return Approval{}, endpointRecord{}, ErrGrantRevoked
+	}
+	// A retry issues a fresh JWT, so the payer must still be active.
+	if err := requireActiveGrantEntitlement(ctx, transaction, grant.ID, now); err != nil {
+		return Approval{}, endpointRecord{}, err
 	}
 	host, err := lockHostEndpoint(ctx, transaction, grant.ID)
 	if err != nil {

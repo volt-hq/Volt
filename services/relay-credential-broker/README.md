@@ -68,7 +68,7 @@ Each app can revoke itself. The host can revoke one app endpoint or the complete
 ### Later phone pairing
 
 1. The daemon creates a claim authenticated by its existing host refresh secret.
-2. The app approves with a new app endpoint node ID and app refresh-secret hash. It needs no subscription; an active one it presents becomes the grant's payer.
+2. The app approves with a new app endpoint node ID and app refresh-secret hash. It needs no subscription while the computer's payer is active; an active one it presents becomes the grant's payer, which is how a lapsed computer is relinked.
 3. The broker adds the app endpoint to the existing grant.
 4. Exchange returns the same host endpoint/grant IDs and identifies the newly approved app endpoint.
 
@@ -148,7 +148,7 @@ The service uses Application Default Credentials. Its runtime identity needs per
 | --- | --- | --- |
 | `POST /v1/pairing-claims` | None for bootstrap | Creates a claim from `{hostNodeId,claimSecretHash,hostRefreshTokenHash}`. |
 | `POST /v1/pairing-claims` | Host refresh bearer | Creates a later-pairing claim from `{claimSecretHash}` under the existing grant, whatever the grant's subscription status. |
-| `POST /v1/pairing-claims/{id}/approve` | Exactly one limited-use App Check header, Apple proof and App Attest assertion | Approves the request-bound fields described in [the design](../../packages/coding-agent/docs/managed-relay-credentials-design.md#approve-claim) and returns app endpoint metadata plus an access JWT. Bootstrap requires an active subscription proof; an active proof on a later pairing links it as the payer. A newer claim moves the subscription and revokes the previous grant. |
+| `POST /v1/pairing-claims/{id}/approve` | Exactly one limited-use App Check header, Apple proof and App Attest assertion | Approves the request-bound fields described in [the design](../../packages/coding-agent/docs/managed-relay-credentials-design.md#approve-claim) and returns app endpoint metadata plus an access JWT. Bootstrap requires an active subscription proof; an active proof on a later pairing links it as the payer, and a later pairing without one requires the grant's payer to be active. A newer claim moves the subscription and revokes the previous grant. |
 | `POST /v1/pairing-claims/{id}/exchange` | Claim-secret bearer | Returns `202` while pending, then host/app endpoint metadata plus a host access JWT. |
 | `POST /v1/app-store/notifications` | Apple-signed V2 payload | Verifies `{signedPayload}`, reconciles current Apple status, and durably updates the entitlement. Configure this as the App Store Server Notifications V2 URL. |
 | `POST /v1/tokens/refresh` | Endpoint refresh bearer | Extends inactivity and returns a new access JWT only while the bound subscription is active or in billing grace. Inactive subscriptions return `402 subscription_inactive` without deleting refresh authority, with `Retry-After: 15` regardless of suspension duration; Apple reconciliation retains its independent one-hour cooldown. Body must be empty. |
