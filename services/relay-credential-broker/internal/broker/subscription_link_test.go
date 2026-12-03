@@ -210,3 +210,40 @@ func grantPayer(t *testing.T, pool *pgxpool.Pool, grantID string) string {
 	}
 	return payer
 }
+
+// Re-presenting the current payer is a binding decision too: its newer fence
+// must stop an older claim from replacing the payer afterwards.
+func TestSamePayerApprovalAdvancesFence(t *testing.T) {
+	pool := testdatabase.Open(t)
+	now := time.Date(2026, time.December, 3, 12, 0, 0, 0, time.UTC)
+	service := newPostgresBroker(t, pool, &now)
+	ctx := context.Background()
+	hostRefresh := postgresTestSecret("vrr_", 131)
+	first := reapprovalBootstrap(t, service, now, hostRefresh, strings.Repeat("f", 64), postgresTestSecret("vrr_", 132))
+
+	now = now.Add(time.Minute)
+	stale, err := service.CreatePairingClaimForGrant(ctx, hostRefresh, postgresTestHash("claim-older"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	newer, err := service.CreatePairingClaimForGrant(ctx, hostRefresh, postgresTestHash("claim-same-payer"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	samePayer := postgresTestEntitlement(now, "subscription-1004")
+	if _, err := approvePostgresTestClaimPresenting(t, service, ctx, newer.ClaimID,
+		postgresTestAppCheck(now, "same-payer"), &samePayer, strings.Repeat("c", 64),
+		postgresTestHash(postgresTestSecret("vrr_", 133))); err != nil {
+		t.Fatal(err)
+	}
+	other := postgresTestEntitlement(now, "subscription-older-claim")
+	if _, err := approvePostgresTestClaimPresenting(t, service, ctx, stale.ClaimID,
+		postgresTestAppCheck(now, "older"), &other, strings.Repeat("d", 64),
+		postgresTestHash(postgresTestSecret("vrr_", 134))); err != nil {
+		t.Fatalf("older claim pairing: %v", err)
+	}
+	if payer := grantPayer(t, pool, first.GrantID); payer != "subscription-1004" {
+		t.Fatalf("payer = %q, want subscription-1004", payer)
+	}
+}

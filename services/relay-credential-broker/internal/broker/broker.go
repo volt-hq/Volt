@@ -1295,6 +1295,14 @@ func linkSubscription(
 	}
 	heldElsewhere := err == nil && holderGrantID != grantID
 	if err == nil && holderGrantID == grantID {
+		// The payer is unchanged, but this request is still a binding
+		// decision: record its fence so an older request cannot override it.
+		if _, err := transaction.Exec(ctx, `
+			UPDATE grant_entitlements SET fence_at = $2
+			WHERE grant_id = $1 AND fence_at < $2
+		`, grantID, fence); err != nil {
+			return fmt.Errorf("advance subscription fence: %w", err)
+		}
 		return nil
 	}
 	if heldElsewhere && holderFence.After(fence) {
