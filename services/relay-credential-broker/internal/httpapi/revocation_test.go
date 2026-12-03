@@ -92,17 +92,20 @@ func TestHostAppEndpointRevocationDoesNotRequireSubscription(t *testing.T) {
 			if _, err := service.handler.broker.RefreshAccessToken(context.Background(), appRefresh); !errors.Is(err, broker.ErrSubscriptionRequired) {
 				t.Fatalf("inactive app refresh error = %v", err)
 			}
+			// A suspended computer can still open a pairing, so a phone with an
+			// active subscription can relink it; it cannot mint a host token.
 			for _, request := range []struct {
 				path  string
 				body  string
 				token string
+				want  int
 			}{
-				{path: "/v1/pairing-claims", body: encodeBody(t, map[string]string{"claimSecretHash": secretHash(testSecret("vpc_", 9))}), token: hostRefresh},
-				{path: "/v1/pairing-claims/" + claim.ClaimID + "/exchange", token: claimSecret},
+				{path: "/v1/pairing-claims", body: encodeBody(t, map[string]string{"claimSecretHash": secretHash(testSecret("vpc_", 9))}), token: hostRefresh, want: http.StatusCreated},
+				{path: "/v1/pairing-claims/" + claim.ClaimID + "/exchange", token: claimSecret, want: http.StatusPaymentRequired},
 			} {
 				response := service.request(t, http.MethodPost, request.path, request.body, map[string]string{"Authorization": "Bearer " + request.token})
-				if response.Code != http.StatusPaymentRequired {
-					t.Fatalf("inactive %s status = %d, body = %s", request.path, response.Code, response.Body.String())
+				if response.Code != request.want {
+					t.Fatalf("inactive %s status = %d, want %d, body = %s", request.path, response.Code, request.want, response.Body.String())
 				}
 			}
 

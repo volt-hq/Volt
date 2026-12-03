@@ -47,15 +47,26 @@ const (
 	StatusInactive     Status = "inactive"
 )
 
+// Proof is installation evidence: a device-bound AppTransaction. It proves a
+// genuine Volt install on the requesting device, not who pays for Volt Pro.
 type Proof struct {
 	SignedAppTransaction string
 	DeviceVerificationID string
 }
 
+// Device is verified installation evidence. ProofHash commits request
+// signatures to the exact AppTransaction payload.
+type Device struct {
+	ID          string
+	Environment string
+	ProofHash   [sha256.Size]byte
+}
+
 type Entitlement struct {
-	AppTransactionID    string
-	ApprovalProofHash   [sha256.Size]byte
-	ProofCreatedAt      time.Time
+	AppTransactionID string
+	// ProofHash commits request signatures to the exact subscription
+	// Transaction payload. It is zero for reconciled or notified state.
+	ProofHash           [sha256.Size]byte
 	Environment         string
 	ProductID           string
 	SubscriptionGroupID string
@@ -76,7 +87,15 @@ type Notification struct {
 }
 
 type Verifier interface {
-	VerifyEntitlement(ctx context.Context, proof Proof) (Entitlement, error)
+	// VerifyDevice verifies installation evidence without contacting Apple.
+	VerifyDevice(ctx context.Context, proof Proof) (Device, error)
+	// VerifySubscription verifies a Volt Pro Transaction signed for the same
+	// device and environment, then reads authoritative status from Apple for
+	// the subscribing App Store identity.
+	VerifySubscription(ctx context.Context, device Device, signedTransaction string) (Entitlement, error)
+	// SubscriptionProofHash checks the same signed proof offline and returns
+	// the hash a request signature commits to, without contacting Apple.
+	SubscriptionProofHash(device Device, signedTransaction string) ([sha256.Size]byte, error)
 	ReconcileEntitlement(ctx context.Context, appTransactionID, environment string) (Entitlement, error)
 	VerifyNotification(ctx context.Context, signedPayload string) (Notification, error)
 }
@@ -113,6 +132,9 @@ type transactionPayload struct {
 	RevocationDate        int64  `json:"revocationDate"`
 	SignedDate            int64  `json:"signedDate"`
 	IsUpgraded            bool   `json:"isUpgraded"`
+	// Present only in a JWS that StoreKit produced on the device.
+	DeviceVerification      string `json:"deviceVerification"`
+	DeviceVerificationNonce string `json:"deviceVerificationNonce"`
 }
 
 type renewalPayload struct {
@@ -205,28 +227,68 @@ func (v *signedDataVerifier) verifyAppTransaction(
 	// verifySignedData validates the receipt's signed time and certificate chain.
 	// Installation evidence can be cached; the broker requires a fresh App Attest
 	// challenge and increasing assertion counter for every pairing approval.
+	if err := verifyDeviceDigest(payload.DeviceVerification, payload.DeviceVerificationNonce, deviceVerificationID); err != nil {
+		return appTransactionPayload{}, [sha256.Size]byte{}, err
+	}
+	hash, err := signedPayloadHash(signed)
+	if err != nil {
+		return appTransactionPayload{}, [sha256.Size]byte{}, err
+	}
+	return payload, hash, nil
+}
+
+// verifySubscriptionTransaction verifies a Transaction JWS that StoreKit signed
+// on the same device and in the same environment as the installation proof.
+// The transaction names the App Store identity that owns the subscription.
+func (v *signedDataVerifier) verifySubscriptionTransaction(
+	signed string,
+	device Device,
+) (transactionPayload, [sha256.Size]byte, error) {
+	transaction, err := v.verifyTransaction(signed, device.Environment)
+	if err != nil {
+		return transactionPayload{}, [sha256.Size]byte{}, err
+	}
+	if err := verifyDeviceDigest(transaction.DeviceVerification, transaction.DeviceVerificationNonce, device.ID); err != nil {
+		return transactionPayload{}, [sha256.Size]byte{}, err
+	}
+	hash, err := signedPayloadHash(signed)
+	if err != nil {
+		return transactionPayload{}, [sha256.Size]byte{}, err
+	}
+	return transaction, hash, nil
+}
+
+// verifyDeviceDigest checks Apple's SHA-384(nonce + device verification ID).
+func verifyDeviceDigest(encodedVerification, encodedNonce, deviceVerificationID string) error {
 	deviceID, ok := canonicalUUID(deviceVerificationID)
 	if !ok {
-		return appTransactionPayload{}, [sha256.Size]byte{}, ErrDeviceInvalid
+		return ErrDeviceInvalid
 	}
-	nonce, ok := canonicalUUID(payload.DeviceVerificationNonce)
+	nonce, ok := canonicalUUID(encodedNonce)
 	if !ok {
-		return appTransactionPayload{}, [sha256.Size]byte{}, ErrDeviceInvalid
+		return ErrDeviceInvalid
 	}
-	verification, err := decodeStandardBase64(payload.DeviceVerification)
+	verification, err := decodeStandardBase64(encodedVerification)
 	if err != nil || len(verification) != sha512.Size384 {
-		return appTransactionPayload{}, [sha256.Size]byte{}, ErrDeviceInvalid
+		return ErrDeviceInvalid
 	}
 	digest := sha512.Sum384([]byte(nonce + deviceID))
 	if !equalBytes(verification, digest[:]) {
-		return appTransactionPayload{}, [sha256.Size]byte{}, ErrDeviceInvalid
+		return ErrDeviceInvalid
 	}
+	return nil
+}
+
+func signedPayloadHash(signed string) ([sha256.Size]byte, error) {
 	segments := strings.Split(signed, ".")
+	if len(segments) != 3 {
+		return [sha256.Size]byte{}, ErrProofInvalid
+	}
 	payloadBytes, err := decodeBase64URL(segments[1], 32*1024)
 	if err != nil {
-		return appTransactionPayload{}, [sha256.Size]byte{}, ErrProofInvalid
+		return [sha256.Size]byte{}, ErrProofInvalid
 	}
-	return payload, sha256.Sum256(payloadBytes), nil
+	return sha256.Sum256(payloadBytes), nil
 }
 
 func (v *signedDataVerifier) verifyTransaction(

@@ -70,15 +70,28 @@ func (s *testService) attestedBody(t *testing.T, path, body string, headers map[
 	fields["keyId"] = base64.StdEncoding.EncodeToString(key)
 	fields["hostNodeId"] = host
 	fields["bundleVersion"] = "4"
-	entitlement, err := s.handler.appStore.VerifyEntitlement(context.Background(), appstore.Proof{SignedAppTransaction: fields["signedAppTransaction"], DeviceVerificationID: fields["appStoreDeviceVerificationId"]})
+	// The subscription defaults to the identity named by the installation
+	// proof; an explicitly empty value presents no subscription.
+	if subscription, present := fields["signedSubscriptionTransaction"]; !present {
+		fields["signedSubscriptionTransaction"] = fields["signedAppTransaction"]
+	} else if subscription == "" {
+		delete(fields, "signedSubscriptionTransaction")
+	}
+	device, err := s.handler.appStore.VerifyDevice(context.Background(), appstore.Proof{SignedAppTransaction: fields["signedAppTransaction"], DeviceVerificationID: fields["appStoreDeviceVerificationId"]})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var subscriptionProofHash [32]byte
+	if signed := fields["signedSubscriptionTransaction"]; signed != "" {
+		if subscriptionProofHash, err = s.handler.appStore.SubscriptionProofHash(device, signed); err != nil {
+			t.Fatal(err)
+		}
 	}
 	refresh, err := broker.ParseSecretHash(fields["appRefreshTokenHash"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := appattest.Request{Issuer: "https://credentials.volt.test", ClaimID: claimID, HostNodeID: host, AppNodeID: fields["appNodeId"], RefreshHash: [32]byte(refresh), ProofHash: entitlement.ApprovalProofHash, DeviceID: fields["appStoreDeviceVerificationId"], KeyID: fields["keyId"], AppCheckHash: sha256.Sum256([]byte(token)), BundleVersion: "4"}
+	r := appattest.Request{Issuer: "https://credentials.volt.test", Subject: claimID, HostNodeID: host, AppNodeID: fields["appNodeId"], RefreshHash: [32]byte(refresh), ProofHash: device.ProofHash, SubscriptionProofHash: subscriptionProofHash, DeviceID: fields["appStoreDeviceVerificationId"], KeyID: fields["keyId"], AppCheckHash: sha256.Sum256([]byte(token)), BundleVersion: "4"}
 	base := strings.TrimSuffix(path, "approve")
 	status := s.request(t, http.MethodPost, base+"attestation/status", encodeBody(t, fields), headers)
 	if status.Code != http.StatusOK || strings.Contains(status.Body.String(), "true") {

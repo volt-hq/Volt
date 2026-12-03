@@ -119,8 +119,11 @@ zero for the reviewed scope. Retain the applied scope and receipt in the deletio
 ledger before closing the case. Do not blindly retry after an ambiguous error:
 re-query first and preserve the failure/partial result in the case.
 
-The tool supports migrations 1–3. It rejects relationships crossing the reviewed
-scope and changes since the plan. Apply uses one transaction with brief table
+The tool supports exactly the schema through migration 6. App Attest keys belong
+to devices and are reached through the app endpoints they approved on the
+reviewed grants; a key that also approved an endpoint on another grant crosses
+scope. It rejects relationships crossing the reviewed scope and changes since
+the plan. Apply uses one transaction with brief table
 write locks (5-second lock timeout, 30-second statement timeout); arrange a
 maintenance window. Failed broker deletion rolls back. Firebase, logs, support
 and backup work are separate operations with separate outcomes.

@@ -33,14 +33,15 @@ func seed(t *testing.T) (*pgxpool.Pool, Scope) {
 	 VALUES('unbound-a',decode(repeat('01',32),'hex'),repeat('a',64),decode(repeat('02',32),'hex'),now(),now()+interval '10 minutes');
 	INSERT INTO app_store_entitlements(app_transaction_id,environment,status,source_signed_at,last_verified_at,updated_at)
 	 VALUES('transaction-a','Sandbox','inactive',now(),now(),now()),('transaction-b','Sandbox','inactive',now(),now(),now());
-	INSERT INTO grant_entitlements(grant_id,app_transaction_id,bound_claim_created_at,bound_at)
+	INSERT INTO grant_entitlements(grant_id,app_transaction_id,fence_at,bound_at)
 	 SELECT id,'transaction-'||left(host_node_id,1),now(),now() FROM grants;
 	INSERT INTO app_store_approval_proofs(proof_identity_hash,claim_id,app_transaction_id,proof_created_at,consumed_at)
 	 SELECT decode(repeat(left(host_node_id,1)||'1',32),'hex'),left(host_node_id,1),'transaction-'||left(host_node_id,1),now(),now() FROM grants;
 	INSERT INTO app_store_notifications(notification_uuid,app_transaction_id,source_signed_at,received_at)
 	 SELECT id::text,'transaction-'||left(host_node_id,1),now(),now() FROM grants;
-	INSERT INTO pairing_attestation_keys(key_id, public_key, registration_hash, app_transaction_id, device_id_hash, created_at, last_used_at)
-	 SELECT repeat(left(host_node_id,1),44),decode(repeat('04',65),'hex'),decode(repeat('05',32),'hex'),'transaction-'||left(host_node_id,1),decode(repeat('06',32),'hex'),now(),now() FROM grants;
+	INSERT INTO pairing_attestation_keys(key_id, public_key, registration_hash, device_id_hash, created_at, last_used_at)
+	 SELECT repeat(left(host_node_id,1),44),decode(repeat('04',65),'hex'),decode(repeat('05',32),'hex'),decode(repeat('06',32),'hex'),now(),now() FROM grants;
+	UPDATE endpoints SET attestation_key_id = repeat(left(node_id,1),44);
 	INSERT INTO pairing_attestation_challenges(nonce_hash,purpose,claim_id,key_id,request_hash,app_check_jti_hash,expires_at)
 	 SELECT decode(repeat(left(host_node_id,1)||'2',32),'hex'),'approve',left(host_node_id,1),repeat(left(host_node_id,1),44),decode(repeat('07',32),'hex'),decode(repeat(left(host_node_id,1)||'3',32),'hex'),now()+interval '2 minutes' FROM grants;
 	INSERT INTO consumed_app_check_tokens(jti_hash,expires_at,consumed_at)
@@ -119,6 +120,18 @@ func TestRegression349RefuseRelationshipsOutsideScope(t *testing.T) {
 	scope.AppTransactionIDs = []string{"transaction-a"}
 	if _, err := Preview(context.Background(), pool, scope); err == nil {
 		t.Fatal("transaction's unapproved grant crossed scope")
+	}
+}
+
+func TestRegression349RefuseDeviceKeySharedWithAnotherGrant(t *testing.T) {
+	pool, scope := seed(t)
+	// The same phone approved a pairing on grant B with the key in scope.
+	if _, err := pool.Exec(context.Background(), `
+		UPDATE endpoints SET attestation_key_id = repeat('a',44) WHERE grant_id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Preview(context.Background(), pool, scope); err == nil {
+		t.Fatal("device key shared with an unapproved grant crossed scope")
 	}
 }
 
