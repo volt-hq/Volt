@@ -122,7 +122,12 @@ re-query first and preserve the failure/partial result in the case.
 The tool supports exactly the schema through migration 6. App Attest keys belong
 to devices and are reached through the app endpoints they approved on the
 reviewed grants; a key that also approved an endpoint on another grant crosses
-scope. It rejects relationships crossing the reviewed scope and changes since
+scope. Keys that no endpoint references are out of scope: keys registered for
+pairings that were never approved, keys whose endpoint tombstones were deleted,
+and keys registered before migration 6 (whose endpoints record no key). The
+broker deletes such a key once it has been idle for 24 hours, when the next key
+is registered; it holds no subscription identity, only the public key,
+registration digest, device-ID digest and counter. It rejects relationships crossing the reviewed scope and changes since
 the plan. Apply uses one transaction with brief table
 write locks (5-second lock timeout, 30-second statement timeout); arrange a
 maintenance window. Failed broker deletion rolls back. Firebase, logs, support

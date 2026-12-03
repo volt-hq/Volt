@@ -32,6 +32,15 @@ var ErrAttestationCapacity = errors.New("pairing attestation capacity reached")
 const attestationCapacityLockID int64 = 8_606_146_524_991_413_124
 const attestationChallengeTTL = 2 * time.Minute
 
+// A key no endpoint references is deleted once idle this long. The app
+// replaces a key the broker reports unregistered, so pruning costs at most
+// a new attestation; a referenced key stays usable for linking.
+const attestationKeyIdleRetention = 24 * time.Hour
+
+// Registration needs no subscription, so each device may hold only a few
+// keys; otherwise one device could fill the global key capacity.
+const maxAttestationKeysPerDevice = 4
+
 type AttestationChallenge struct {
 	Challenge     string    `json:"challenge"`
 	ExpiresAt     time.Time `json:"expiresAt"`
@@ -206,7 +215,23 @@ func (b *Broker) RegisterAttestationKey(ctx context.Context, request appattest.R
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return err
 	}
-	// Keys are never pruned to forget a counter; capacity exhaustion fails closed.
+	// A pruned key cannot return: Apple attests a key once, and a fresh
+	// challenge is bound into every attestation, so no counter is forgotten.
+	if _, err = tx.Exec(ctx, `
+		DELETE FROM pairing_attestation_keys k
+		WHERE k.last_used_at <= $1
+		  AND NOT EXISTS (SELECT 1 FROM endpoints e WHERE e.attestation_key_id = k.key_id)
+	`, now.Add(-attestationKeyIdleRetention)); err != nil {
+		return fmt.Errorf("prune idle attestation keys: %w", err)
+	}
+	var deviceKeys int
+	if err = tx.QueryRow(ctx, "SELECT count(*) FROM pairing_attestation_keys WHERE device_id_hash = $1", deviceHash[:]).Scan(&deviceKeys); err != nil {
+		return err
+	}
+	if deviceKeys >= maxAttestationKeysPerDevice {
+		return ErrAttestationCapacity
+	}
+	// Capacity exhaustion fails closed.
 	var count int
 	if err = tx.QueryRow(ctx, "SELECT count(*) FROM pairing_attestation_keys").Scan(&count); err != nil {
 		return err

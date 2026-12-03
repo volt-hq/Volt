@@ -24,7 +24,6 @@ type linkingPhone struct {
 	hostNodeID string
 	appNodeID  string
 	keyID      string
-	counter    uint32
 	tokens     int
 }
 
@@ -174,7 +173,7 @@ func (s *testService) pairLinkingPhone(t *testing.T, subscriptionID string, fill
 	}
 	s.exchangeClaim(t, claim.ClaimID, claimSecret)
 	return &linkingPhone{refresh: appRefresh, endpointID: approval.EndpointID, hostNodeID: approval.HostNodeID,
-		appNodeID: approval.AppNodeID, keyID: fields["keyId"], counter: 1}, hostRefresh
+		appNodeID: approval.AppNodeID, keyID: fields["keyId"]}, hostRefresh
 }
 
 func (s *testService) link(t *testing.T, phone *linkingPhone, subscription string) *httptest.ResponseRecorder {
@@ -232,9 +231,13 @@ func (s *testService) linkRequest(t *testing.T, phone *linkingPhone, subscriptio
 	if err != nil {
 		t.Fatal(err)
 	}
-	phone.counter++
+	// The device's counter is shared by every use of its key.
+	var counter int64
+	if err := s.pool.QueryRow(context.Background(), `SELECT assertion_counter FROM pairing_attestation_keys WHERE key_id = $1`, phone.keyID).Scan(&counter); err != nil {
+		t.Fatal(err)
+	}
 	assertion := make([]byte, 36)
-	binary.BigEndian.PutUint32(assertion, phone.counter)
+	binary.BigEndian.PutUint32(assertion, uint32(counter+1))
 	copy(assertion[4:], digest[:])
 	var fields map[string]string
 	if err := json.Unmarshal([]byte(body), &fields); err != nil {
