@@ -66,6 +66,7 @@ const (
 	appStoreNotificationRetention       = 90 * 24 * time.Hour
 	claimCapacityLockID           int64 = 8_606_146_524_991_413_122
 	endpointCapacityLockID        int64 = 8_606_146_524_991_413_123
+	subscriptionBindingLockID     int64 = 8_606_146_524_991_413_125
 )
 
 const entitlementReconcileAttemptMinInterval = time.Hour
@@ -394,6 +395,11 @@ func (b *Broker) ApprovePairingClaim(
 		return Approval{}, fmt.Errorf("begin pairing approval: %w", err)
 	}
 	defer rollback(transaction)
+	if subscription != nil {
+		if err := lockSubscriptionBindings(ctx, transaction); err != nil {
+			return Approval{}, err
+		}
+	}
 	if err := consumeAppCheck(ctx, transaction, appCheck, now); err != nil {
 		return Approval{}, err
 	}
@@ -1268,8 +1274,19 @@ func upsertAndLockEntitlement(
 	return record, nil
 }
 
-// linkSubscription makes appTransactionID the payer for grantID. The newest
-// fence wins: a binding made with a later fence, on either the identity or the
+// lockSubscriptionBindings serializes operations that may move a
+// subscription. It must precede every grant lock: each caller locks its
+// target grant, and linkSubscription then locks the holder grant to revoke
+// it, so two crossed transfers would otherwise deadlock.
+func lockSubscriptionBindings(ctx context.Context, transaction pgx.Tx) error {
+	if _, err := transaction.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", subscriptionBindingLockID); err != nil {
+		return fmt.Errorf("lock subscription bindings: %w", err)
+	}
+	return nil
+}
+
+// linkSubscription makes appTransactionID the payer for grantID. Callers
+// hold lockSubscriptionBindings. The newest fence wins: a binding made with a later fence, on either the identity or the
 // grant, supersedes this one. Linking an identity held by another grant revokes
 // that grant, so one subscription serves one daemon. A grant's previous payer
 // is replaced, whatever its status. Every check precedes every mutation, so

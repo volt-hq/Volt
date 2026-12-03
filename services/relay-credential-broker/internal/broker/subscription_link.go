@@ -99,6 +99,9 @@ func (b *Broker) LinkSubscription(ctx context.Context, refreshToken string, appC
 		return SubscriptionLink{}, fmt.Errorf("begin subscription link: %w", err)
 	}
 	defer rollback(tx)
+	if err := lockSubscriptionBindings(ctx, tx); err != nil {
+		return SubscriptionLink{}, err
+	}
 	if err := consumeAppCheck(ctx, tx, appCheck, now); err != nil {
 		return SubscriptionLink{}, err
 	}
