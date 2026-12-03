@@ -449,7 +449,7 @@ describe("RemoteControlCenterComponent", () => {
 		["pairing", "Pairing in progress", false],
 		["active", "Active", true],
 		["expired", "Access expired", true],
-		["subscription_inactive", "Volt Pro subscription inactive", false],
+		["subscription_inactive", "Volt Pro inactive for this computer", false],
 		["revocation_pending", "Credential reset pending", false],
 	] as const)("explains %s relay access separately from endpoint readiness", async (state, label, canPair) => {
 		const backend = new FakeBackend({ kind: "online", status: status({ relayCredential: { state } }) });
@@ -464,7 +464,7 @@ describe("RemoteControlCenterComponent", () => {
 			state !== "unpaired",
 		);
 		if (state === "subscription_inactive") {
-			expect(text).toContain("Renew the existing subscription");
+			expect(text).toContain("renew or relink it");
 			expect(text).not.toContain("Restart voltd");
 		}
 	});
@@ -648,7 +648,7 @@ describe("RemoteControlCenterComponent", () => {
 			await component.start();
 			const text = component.render(120).lines.map(stripAnsi).join("\n");
 			expect(text).toContain("Checking relay access now");
-			expect(text).toContain("Renew the existing subscription");
+			expect(text).toContain("renew or relink it");
 		});
 
 		it("restores relay access after renewal without resetting or pairing", async () => {
