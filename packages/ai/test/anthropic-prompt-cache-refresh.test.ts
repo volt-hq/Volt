@@ -96,7 +96,7 @@ describe("Anthropic prompt-cache refresh", () => {
 	});
 
 	it("reports budget-based thinking as unsupported without sending a request", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-haiku-4-5");
 		const requests = captureRequests(sseResponse);
 
 		const result = await refreshPromptCacheAnthropic(model, context, {
@@ -109,7 +109,7 @@ describe("Anthropic prompt-cache refresh", () => {
 	});
 
 	it("reports which request options can be refreshed before any refresh runs", () => {
-		const budget = getModel("anthropic", "claude-sonnet-4-5");
+		const budget = getModel("anthropic", "claude-haiku-4-5");
 		const adaptive = getModel("anthropic", "claude-sonnet-5");
 
 		expect(testClient.supportsPromptCacheRefresh(budget)).toBe(true);

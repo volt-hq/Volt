@@ -7,7 +7,7 @@ import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { createTestAgentSessionRuntimeConfig, createTestResourceLoader } from "./utilities.ts";
 
-const model = getModel("anthropic", "claude-sonnet-4-5")!;
+const model = getModel("anthropic", "claude-haiku-4-5")!;
 
 function createUsage(totalTokens: number): Usage {
 	const cost = totalTokens / 1_000_000;

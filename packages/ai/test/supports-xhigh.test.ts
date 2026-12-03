@@ -28,7 +28,7 @@ describe("getSupportedThinkingLevels", () => {
 	});
 
 	it("does not include extended levels without explicit metadata", () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5");
+		const model = getModel("anthropic", "claude-haiku-4-5");
 		expect(model).toBeDefined();
 		expect(getSupportedThinkingLevels(model!)).not.toContain("xhigh");
 		expect(getSupportedThinkingLevels(model!)).not.toContain("max");

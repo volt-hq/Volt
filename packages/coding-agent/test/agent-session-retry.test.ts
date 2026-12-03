@@ -25,7 +25,7 @@ class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMe
 	}
 }
 
-const model = getModel("anthropic", "claude-sonnet-4-5")!;
+const model = getModel("anthropic", "claude-haiku-4-5")!;
 
 /** A response from the session's model: the conversation's active model is the one its latest response names. */
 function createAssistantMessage(text: string, overrides?: Partial<AssistantMessage>): AssistantMessage {

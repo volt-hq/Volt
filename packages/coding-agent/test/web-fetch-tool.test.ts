@@ -582,7 +582,7 @@ describe("web_fetch session integration", () => {
 		return createAgentSession({
 			cwd: tempDir,
 			agentDir,
-			model: getModel("anthropic", "claude-sonnet-4-5")!,
+			model: getModel("anthropic", "claude-haiku-4-5")!,
 			settingsManager,
 			sessionManager,
 			resourceLoader,
@@ -730,7 +730,7 @@ describe("web_fetch session integration", () => {
 	});
 
 	it("preserves trusted URL provenance after compaction removes the source message from model context", async () => {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		const { session } = await createSession({
 			seed: async (sessionManager) => {
 				await sessionManager.logWriter.appendMessage({
