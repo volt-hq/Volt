@@ -795,6 +795,10 @@ export interface MainOptions {
 }
 
 export async function main(args: string[], options?: MainOptions) {
+	// A terminal's Program Resume (OSC 7577) token: whoever holds it can register a command the terminal runs later
+	// as the user. The protocol has a program that runs tools keep it from what it starts, so it leaves this
+	// process's environment before anything inherits it: a daemon, a worker, a tool, an editor.
+	delete process.env.OSC7577_TOKEN;
 	resetTimings();
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.VOLT_OFFLINE);
 	if (offlineMode) {
