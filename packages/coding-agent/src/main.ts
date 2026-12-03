@@ -20,6 +20,7 @@ import { resolveTuiStartupTarget } from "./cli/tui-startup.ts";
 import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import {
 	type AgentSessionDiagnostic,
+	type AgentSessionServices,
 	createAgentSessionFromServices,
 	createAgentSessionServices,
 } from "./core/agent-session-services.ts";
@@ -27,7 +28,7 @@ import { formatNoModelsAvailableMessage } from "./core/auth-guidance.ts";
 import { AuthStorage } from "./core/auth-storage.ts";
 import { ConversationLockedError } from "./core/conversation-log/conversation-lock.ts";
 import { exportFromFile } from "./core/export-html/index.ts";
-import type { ExtensionDefinition, ExtensionMode } from "./core/extensions/types.ts";
+import type { ExtensionDefinition, ExtensionMode, LoadExtensionsResult } from "./core/extensions/types.ts";
 import { GitContextProviderPool } from "./core/git-context-provider-pool.ts";
 import { ConversationHost } from "./core/host/conversation-host.ts";
 import type { ConversationFactory } from "./core/host/hosted-conversation.ts";
@@ -36,11 +37,12 @@ import { LspServerPool } from "./core/lsp/server-pool.ts";
 import { resolveModelScope } from "./core/model-resolver.ts";
 import { restoreStdout, takeOverStdout } from "./core/output-guard.ts";
 import { type AppMode, resolveConversationProject, resolveProjectTrusted } from "./core/project-trust.ts";
+import { DefaultResourceLoader } from "./core/resource-loader.ts";
 import { getMissingSessionCwdIssue, MissingSessionCwdError } from "./core/session-cwd.ts";
 import { findLocalSessionByExactId, type ResolvedSession, resolveSessionArgument } from "./core/session-lookup.ts";
 import { assertValidSessionId, SessionManager } from "./core/session-manager.ts";
 import { SessionStoreError } from "./core/session-store/index.ts";
-import { SettingsManager } from "./core/settings-manager.ts";
+import { type DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { SubagentManager } from "./core/subagents/index.ts";
 import { initTheme, stopThemeWatcher } from "./core/theme/runtime.ts";
 import { printTimings, resetTimings, time } from "./core/timings.ts";
@@ -53,7 +55,7 @@ import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { DaemonConnector } from "./modes/interactive/daemon-connector.ts";
 import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
 import { handleStoreCommand } from "./store/store-cli.ts";
-import { normalizePath } from "./utils/paths.ts";
+import { normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupSelfUpdateQuarantine } from "./utils/self-update-native-quarantine.ts";
 
 /**
@@ -103,6 +105,261 @@ function resolveRequestedProfile(parsed: Args): string | undefined {
 	const profile = parsed.profile ?? process.env.VOLT_PROFILE;
 	const trimmed = profile?.trim();
 	return trimmed ? trimmed : undefined;
+}
+
+/** `--session-dir`, the environment's, or the settings': the store a session lookup or creation uses. */
+function resolveSessionDir(parsed: Args, settingsManager: Pick<SettingsManager, "getSessionDir">): string | undefined {
+	const envSessionDir = process.env[ENV_SESSION_DIR];
+	return (
+		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
+		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
+		settingsManager.getSessionDir()
+	);
+}
+
+/** Whether the user named the session store, in which case project trust cannot move it. */
+function hasExplicitSessionDir(parsed: Args): boolean {
+	return Boolean(parsed.sessionDir) || Boolean(process.env[ENV_SESSION_DIR]);
+}
+
+/** The trust facts of the project a conversation in `cwd` loads, before any hook decides it. */
+interface ProjectTrustState {
+	readonly projectCwd: string;
+	readonly trustPath: string | undefined;
+	readonly trustOverride: boolean | undefined;
+	readonly hasTrustRequiringResources: boolean;
+	readonly cachedProjectTrust: boolean | undefined;
+	readonly shouldResolveProjectTrust: boolean;
+	readonly projectTrusted: boolean;
+}
+
+function resolveProjectTrustState(
+	agentDir: string,
+	cwd: string,
+	requestedTrustOverride: boolean | undefined,
+	trustStore: ProjectTrustStore,
+	projectTrustByCwd: ReadonlyMap<string, boolean>,
+): ProjectTrustState {
+	const { projectCwd, trustPath } = resolveConversationProject(agentDir, cwd);
+	const trustOverride = trustPath === undefined && requestedTrustOverride ? undefined : requestedTrustOverride;
+	const cachedProjectTrust = trustPath === undefined ? undefined : projectTrustByCwd.get(trustPath);
+	const hasTrustRequiringResources = hasTrustRequiringProjectResources(projectCwd);
+	const shouldResolveProjectTrust =
+		trustOverride === undefined &&
+		cachedProjectTrust === undefined &&
+		hasTrustRequiringResources &&
+		trustPath !== undefined;
+	const projectTrusted = shouldResolveProjectTrust
+		? false
+		: (cachedProjectTrust ??
+			trustOverride ??
+			(!hasTrustRequiringResources || (trustPath !== undefined && trustStore.get(trustPath) === true)));
+	return {
+		projectCwd,
+		trustPath,
+		trustOverride,
+		hasTrustRequiringResources,
+		cachedProjectTrust,
+		shouldResolveProjectTrust,
+		projectTrusted,
+	};
+}
+
+function buildResourceLoaderOptions(parsed: Args, cwd: string, extensionFactories: ExtensionDefinition[] | undefined) {
+	return {
+		additionalExtensionPaths: resolveCliPaths(cwd, parsed.extensions),
+		additionalSkillPaths: resolveCliPaths(cwd, parsed.skills),
+		additionalPromptTemplatePaths: resolveCliPaths(cwd, parsed.promptTemplates),
+		additionalThemePaths: resolveCliPaths(cwd, parsed.themes),
+		noExtensions: parsed.noExtensions,
+		noSkills: parsed.noSkills,
+		noPromptTemplates: parsed.noPromptTemplates,
+		noThemes: parsed.noThemes,
+		noContextFiles: parsed.noContextFiles,
+		systemPrompt: parsed.systemPrompt,
+		appendSystemPrompt: parsed.appendSystemPrompt,
+		extensionFactories,
+	};
+}
+
+/**
+ * The trust of the project a `--resume`/`--session`/`--fork` lookup starts
+ * in, decided without loading the project's packages or resources: only the
+ * user/global/CLI extensions whose `project_trust` hooks may decide it, then
+ * the project's settings when it is trusted. The target session's cwd is not
+ * known until the lookup, so its own runtime resolves its trust later.
+ */
+interface LookupTrustPreflight {
+	readonly settingsManager: SettingsManager;
+	readonly projectCwd: string;
+	readonly trustPath: string | undefined;
+	readonly projectTrusted: boolean;
+}
+
+async function preflightLookupProjectTrust(options: {
+	cwd: string;
+	agentDir: string;
+	profile: string | undefined;
+	trustOverride: boolean | undefined;
+	trustStore: ProjectTrustStore;
+	projectTrustByCwd: Map<string, boolean>;
+	defaultProjectTrust: DefaultProjectTrust;
+	resourceLoaderOptions: ReturnType<typeof buildResourceLoaderOptions>;
+	trustPromptMode: AppMode;
+	trustContextSettingsManager: SettingsManager;
+	onExtensionError: (message: string) => void;
+}): Promise<LookupTrustPreflight> {
+	const state = resolveProjectTrustState(
+		options.agentDir,
+		options.cwd,
+		options.trustOverride,
+		options.trustStore,
+		options.projectTrustByCwd,
+	);
+	const settingsManager = SettingsManager.create(state.projectCwd, options.agentDir, {
+		projectTrusted: state.projectTrusted,
+		profile: options.profile,
+	});
+	if (!state.shouldResolveProjectTrust || state.trustPath === undefined) {
+		return {
+			settingsManager,
+			projectCwd: state.projectCwd,
+			trustPath: state.trustPath,
+			projectTrusted: state.projectTrusted,
+		};
+	}
+	const trustPath = state.trustPath;
+	const resourceLoader = new DefaultResourceLoader({
+		...options.resourceLoaderOptions,
+		cwd: state.projectCwd,
+		agentDir: options.agentDir,
+		settingsManager,
+	});
+	const extensionsResult = await resourceLoader.loadProjectTrustExtensions();
+	const projectTrusted = await resolveProjectTrusted({
+		cwd: trustPath,
+		resourcesCwd: state.projectCwd,
+		trustStore: options.trustStore,
+		trustOverride: state.trustOverride,
+		defaultProjectTrust: options.defaultProjectTrust,
+		extensionsResult,
+		projectTrustContext: createProjectTrustContext({
+			cwd: trustPath,
+			mode: options.trustPromptMode,
+			settingsManager: options.trustContextSettingsManager,
+			hasUI: options.trustPromptMode === "interactive",
+		}),
+		onExtensionError: options.onExtensionError,
+	});
+	// The runtime of a conversation in this project reuses the hook-aware decision.
+	options.projectTrustByCwd.set(trustPath, projectTrusted);
+	settingsManager.setProjectTrusted(projectTrusted);
+	return { settingsManager, projectCwd: state.projectCwd, trustPath, projectTrusted };
+}
+
+/**
+ * The cwd-bound services of a new/`--continue`/`--session-id conversation,
+ * created before its session manager so a trusted project's `sessionDir`
+ * decides where that session is stored. The initial runtime reuses them when
+ * it resolves to the same cwd, project, trust path, and profile.
+ */
+interface SessionServicesPreflight {
+	readonly services: AgentSessionServices;
+	readonly cwd: string;
+	readonly projectCwd: string;
+	readonly trustPath: string | undefined;
+	readonly profile: string | undefined;
+	readonly diagnostics: AgentSessionDiagnostic[];
+}
+
+async function preflightSessionServices(options: {
+	cwd: string;
+	agentDir: string;
+	profile: string | undefined;
+	trustOverride: boolean | undefined;
+	trustStore: ProjectTrustStore;
+	projectTrustByCwd: Map<string, boolean>;
+	defaultProjectTrust: DefaultProjectTrust;
+	authStorage: AuthStorage;
+	gitContextProviderPool: GitContextProviderPool;
+	extensionFlagValues: Map<string, boolean | string>;
+	resourceLoaderOptions: ReturnType<typeof buildResourceLoaderOptions>;
+	trustPromptMode: AppMode;
+	trustContextSettingsManager: SettingsManager;
+}): Promise<SessionServicesPreflight> {
+	const state = resolveProjectTrustState(
+		options.agentDir,
+		options.cwd,
+		options.trustOverride,
+		options.trustStore,
+		options.projectTrustByCwd,
+	);
+	const diagnostics: AgentSessionDiagnostic[] = [];
+	const trustPath = state.trustPath;
+	const resolveProjectTrust =
+		state.shouldResolveProjectTrust && trustPath !== undefined
+			? async ({ extensionsResult }: { extensionsResult: LoadExtensionsResult }): Promise<boolean> => {
+					const trusted = await resolveProjectTrusted({
+						cwd: trustPath,
+						resourcesCwd: state.projectCwd,
+						trustStore: options.trustStore,
+						trustOverride: state.trustOverride,
+						defaultProjectTrust: options.defaultProjectTrust,
+						extensionsResult,
+						projectTrustContext: createProjectTrustContext({
+							cwd: trustPath,
+							mode: options.trustPromptMode,
+							settingsManager: options.trustContextSettingsManager,
+							hasUI: options.trustPromptMode === "interactive",
+						}),
+						onExtensionError: (message) => diagnostics.push({ type: "warning", message }),
+					});
+					options.projectTrustByCwd.set(trustPath, trusted);
+					return trusted;
+				}
+			: undefined;
+	const settingsManager = SettingsManager.create(state.projectCwd, options.agentDir, {
+		projectTrusted: state.projectTrusted,
+		profile: options.profile,
+	});
+	const services = await createAgentSessionServices({
+		cwd: options.cwd,
+		projectCwd: state.projectCwd,
+		workRoot: options.cwd,
+		agentDir: options.agentDir,
+		authStorage: options.authStorage,
+		settingsManager,
+		gitContextProviderPool: options.gitContextProviderPool,
+		extensionFlagValues: options.extensionFlagValues,
+		resourceLoaderReloadOptions: resolveProjectTrust ? { resolveProjectTrust } : undefined,
+		resourceLoaderOptions: options.resourceLoaderOptions,
+	});
+	return {
+		services,
+		cwd: services.cwd,
+		projectCwd: state.projectCwd,
+		trustPath,
+		profile: options.profile,
+		diagnostics,
+	};
+}
+
+function canReuseSessionServicesPreflight(
+	preflight: SessionServicesPreflight,
+	cwd: string,
+	state: ProjectTrustState,
+	profile: string | undefined,
+): boolean {
+	return (
+		preflight.cwd === resolvePath(cwd) &&
+		preflight.projectCwd === state.projectCwd &&
+		preflight.trustPath === state.trustPath &&
+		preflight.profile === profile
+	);
+}
+
+function releaseSessionServicesPreflight(preflight: SessionServicesPreflight): void {
+	preflight.services.releaseGitContextProvider();
 }
 
 function stripCommandProfileArgs(args: readonly string[]): { args: string[]; profile?: string; error?: string } {
@@ -654,7 +911,12 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exit(1);
 	}
 
-	const startupSettingsManager = SettingsManager.create(cwd, agentDir, { profile: requestedProfile });
+	// Startup settings are user-only until project trust is decided: an untrusted
+	// project's settings must not choose the session store.
+	const startupSettingsManager = SettingsManager.create(cwd, agentDir, {
+		projectTrusted: false,
+		profile: requestedProfile,
+	});
 	reportDiagnostics(collectSettingsDiagnostics(startupSettingsManager, "startup session lookup"));
 
 	// Experimental first-time setup: theme choice and analytics opt-in.
@@ -664,17 +926,10 @@ export async function main(args: string[], options?: MainOptions) {
 		time("firstTimeSetup");
 	}
 
-	// Decide the final runtime cwd before creating cwd-bound runtime services.
-	// --session and --resume may select a session from another project, so project-local
-	// settings, resources, provider registrations, and models must be resolved only after
-	// the target session cwd is known. The startup-cwd settings manager is used only for
-	// sessionDir lookup during session selection.
-	const envSessionDir = process.env[ENV_SESSION_DIR];
-	const sessionDir =
-		(parsed.sessionDir ? normalizePath(parsed.sessionDir) : undefined) ??
-		(envSessionDir ? expandTildePath(envSessionDir) : undefined) ??
-		startupSettingsManager.getSessionDir();
-	// The interactive TUI is a client of a daemon worker: it opens no session itself.
+	// The interactive TUI is a client of a daemon worker: it opens no session itself, so it
+	// passes only the CLI/env/user store. The worker decides project trust; applying a trusted
+	// project's store to interactive sessions is a follow-up.
+	const sessionDir = resolveSessionDir(parsed, startupSettingsManager);
 	if (appMode === "interactive" && !parsed.help && parsed.listModels === undefined) {
 		await runInteractive(parsed, {
 			cwd,
@@ -687,10 +942,75 @@ export async function main(args: string[], options?: MainOptions) {
 		});
 		return;
 	}
+
+	const trustStore = new ProjectTrustStore(agentDir);
+	const projectTrustByCwd = new Map<string, boolean>();
+	const trustPromptMode: AppMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
+	const resourceLoaderOptions = buildResourceLoaderOptions(parsed, cwd, options?.extensionFactories);
+	// Every session this factory creates (root, subagents, replacements) shares language servers
+	// and, per cwd, Git context tracking.
+	const lspServerPool = new LspServerPool();
+	const gitContextProviderPool = new GitContextProviderPool();
+	let authStorage: AuthStorage;
+	try {
+		authStorage = AuthStorage.create();
+	} catch (error) {
+		console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+		process.exitCode = 1;
+		return;
+	}
+
+	// Decide the final runtime cwd before creating cwd-bound runtime services.
+	// --session and --resume may select a session from another project, so project-local
+	// settings, resources, provider registrations, and models must be resolved only after
+	// the target session cwd is known. The startup-cwd settings manager is used only for
+	// sessionDir lookup during session selection.
+	let effectiveSessionDir = sessionDir;
+	let sessionServicesPreflight: SessionServicesPreflight | undefined;
+	const startupTrustDiagnostics: AgentSessionDiagnostic[] = [];
+	const shouldPreflightSessionDir =
+		!hasExplicitSessionDir(parsed) && !parsed.noSession && !parsed.help && parsed.listModels === undefined;
+	if (shouldPreflightSessionDir) {
+		if (parsed.resume || parsed.session || parsed.fork) {
+			const lookup = await preflightLookupProjectTrust({
+				cwd,
+				agentDir,
+				profile: requestedProfile,
+				trustOverride: parsed.projectTrustOverride,
+				trustStore,
+				projectTrustByCwd,
+				defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
+				resourceLoaderOptions,
+				trustPromptMode,
+				trustContextSettingsManager: startupSettingsManager,
+				onExtensionError: (message) => startupTrustDiagnostics.push({ type: "warning", message }),
+			});
+			effectiveSessionDir = resolveSessionDir(parsed, lookup.settingsManager);
+		} else {
+			sessionServicesPreflight = await preflightSessionServices({
+				cwd,
+				agentDir,
+				profile: requestedProfile,
+				trustOverride: parsed.projectTrustOverride,
+				trustStore,
+				projectTrustByCwd,
+				defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
+				authStorage,
+				gitContextProviderPool,
+				extensionFlagValues: parsed.unknownFlags,
+				resourceLoaderOptions,
+				trustPromptMode,
+				trustContextSettingsManager: startupSettingsManager,
+			});
+			effectiveSessionDir = resolveSessionDir(parsed, sessionServicesPreflight.services.settingsManager);
+		}
+	}
+
 	let initialSessionManager: SessionManager;
 	try {
-		initialSessionManager = await createSessionManager(parsed, cwd, sessionDir, startupSettingsManager);
+		initialSessionManager = await createSessionManager(parsed, cwd, effectiveSessionDir, startupSettingsManager);
 	} catch (error) {
+		if (sessionServicesPreflight) releaseSessionServicesPreflight(sessionServicesPreflight);
 		// Another process has the session open for writing.
 		if (!(error instanceof ConversationLockedError)) throw error;
 		console.error(chalk.red(`Error: ${error.message}`));
@@ -704,10 +1024,12 @@ export async function main(args: string[], options?: MainOptions) {
 		await restoreLocalSessionWorktree(sessionManagerOwner.current, agentDir);
 		missingSessionCwdIssue = getMissingSessionCwdIssue(sessionManagerOwner.current, cwd);
 	} catch (error) {
+		if (sessionServicesPreflight) releaseSessionServicesPreflight(sessionServicesPreflight);
 		return await sessionManagerOwner.fail(error, "Session cwd validation failed and its manager could not be closed");
 	}
 	if (missingSessionCwdIssue) {
 		const error = new MissingSessionCwdError(missingSessionCwdIssue);
+		if (sessionServicesPreflight) releaseSessionServicesPreflight(sessionServicesPreflight);
 		try {
 			await sessionManagerOwner.close();
 		} catch (closeError) {
@@ -721,39 +1043,22 @@ export async function main(args: string[], options?: MainOptions) {
 		try {
 			await sessionManagerOwner.current.logWriter.appendSessionInfo(requestedSessionName);
 		} catch (error) {
+			if (sessionServicesPreflight) releaseSessionServicesPreflight(sessionServicesPreflight);
 			return await sessionManagerOwner.fail(error, "Session naming failed and its manager could not be closed");
 		}
 	}
 	time("createSessionManager");
 
-	let trustStore: ProjectTrustStore;
 	let sessionCwd: string;
-	let trustPromptMode: AppMode;
-	let resolvedExtensionPaths: string[] | undefined;
-	let resolvedSkillPaths: string[] | undefined;
-	let resolvedPromptTemplatePaths: string[] | undefined;
-	let resolvedThemePaths: string[] | undefined;
-	let authStorage: AuthStorage;
 	try {
-		trustStore = new ProjectTrustStore(agentDir);
 		sessionCwd = sessionManagerOwner.current.getCwd();
-		trustPromptMode = parsed.help || parsed.listModels !== undefined ? "print" : appMode;
-		resolvedExtensionPaths = resolveCliPaths(cwd, parsed.extensions);
-		resolvedSkillPaths = resolveCliPaths(cwd, parsed.skills);
-		resolvedPromptTemplatePaths = resolveCliPaths(cwd, parsed.promptTemplates);
-		resolvedThemePaths = resolveCliPaths(cwd, parsed.themes);
-		authStorage = AuthStorage.create();
 	} catch (error) {
+		if (sessionServicesPreflight) releaseSessionServicesPreflight(sessionServicesPreflight);
 		return await sessionManagerOwner.fail(
 			error,
 			"Session startup preparation failed and its manager could not be closed",
 		);
 	}
-	const projectTrustByCwd = new Map<string, boolean>();
-	// Every session this factory creates (root, subagents, replacements) shares language servers
-	// and, per cwd, Git context tracking.
-	const lspServerPool = new LspServerPool();
-	const gitContextProviderPool = new GitContextProviderPool();
 	const createRuntime: ConversationFactory = async (runtimeOptions) => {
 		const { cwd, agentDir, sessionManager, sessionStartEvent, projectTrustContext, subagentContext } = runtimeOptions;
 		const runtimeProfile = Object.hasOwn(runtimeOptions, "profile") ? runtimeOptions.profile : requestedProfile;
@@ -764,78 +1069,72 @@ export async function main(args: string[], options?: MainOptions) {
 		// path under ~/.volt/agent/worktrees, and a pull request review checkout loads its project there too.
 		// A checkout the daemon has no record of has no trust path: it runs untrusted, whatever `--approve` says,
 		// rather than prompting for (or persisting) the worktree path.
-		const { projectCwd, trustPath } = resolveConversationProject(agentDir, cwd);
-		const trustOverride =
-			trustPath === undefined && parsed.projectTrustOverride ? undefined : parsed.projectTrustOverride;
-		const cachedProjectTrust = trustPath === undefined ? undefined : projectTrustByCwd.get(trustPath);
-		const hasTrustRequiringResources = hasTrustRequiringProjectResources(projectCwd);
-		const shouldResolveProjectTrust =
-			trustOverride === undefined &&
-			cachedProjectTrust === undefined &&
-			hasTrustRequiringResources &&
-			trustPath !== undefined;
-		const projectTrusted = shouldResolveProjectTrust
-			? false
-			: (cachedProjectTrust ??
-				trustOverride ??
-				(!hasTrustRequiringResources || (trustPath !== undefined && trustStore.get(trustPath) === true)));
-		const runtimeSettingsManager = SettingsManager.create(projectCwd, agentDir, {
-			projectTrusted,
-			profile: runtimeProfile,
-		});
-		const services = await createAgentSessionServices({
-			cwd,
-			projectCwd,
-			// Its language servers run in the tree it works in, whatever its project.
-			workRoot: cwd,
+		const trustState = resolveProjectTrustState(
 			agentDir,
-			authStorage,
-			settingsManager: runtimeSettingsManager,
-			workspaceName: runtimeOptions.workspaceName,
-			baseRef: runtimeOptions.baseRef,
-			gitContextProviderPool,
-			extensionFlagValues: parsed.unknownFlags,
-			resourceLoaderReloadOptions:
-				shouldResolveProjectTrust && trustPath !== undefined
-					? {
-							resolveProjectTrust: async ({ extensionsResult }) => {
-								const trusted = await resolveProjectTrusted({
-									cwd: trustPath,
-									resourcesCwd: projectCwd,
-									trustStore,
-									trustOverride,
-									defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
-									extensionsResult,
-									projectTrustContext:
-										projectTrustContext ??
-										createProjectTrustContext({
-											cwd: trustPath,
-											mode: isInitialRuntime ? trustPromptMode : appMode,
-											settingsManager: startupSettingsManager,
-											hasUI: isInitialRuntime && trustPromptMode === "interactive",
-										}),
-									onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
-								});
-								projectTrustByCwd.set(trustPath, trusted);
-								return trusted;
-							},
-						}
-					: undefined,
-			resourceLoaderOptions: {
-				additionalExtensionPaths: resolvedExtensionPaths,
-				additionalSkillPaths: resolvedSkillPaths,
-				additionalPromptTemplatePaths: resolvedPromptTemplatePaths,
-				additionalThemePaths: resolvedThemePaths,
-				noExtensions: parsed.noExtensions,
-				noSkills: parsed.noSkills,
-				noPromptTemplates: parsed.noPromptTemplates,
-				noThemes: parsed.noThemes,
-				noContextFiles: parsed.noContextFiles,
-				systemPrompt: parsed.systemPrompt,
-				appendSystemPrompt: parsed.appendSystemPrompt,
-				extensionFactories: options?.extensionFactories,
-			},
-		});
+			cwd,
+			parsed.projectTrustOverride,
+			trustStore,
+			projectTrustByCwd,
+		);
+		const { projectCwd, trustPath, trustOverride, shouldResolveProjectTrust } = trustState;
+		let services: AgentSessionServices;
+		let preflightDiagnostics: AgentSessionDiagnostic[] = [];
+		const preflight = isInitialRuntime ? sessionServicesPreflight : undefined;
+		if (preflight && canReuseSessionServicesPreflight(preflight, cwd, trustState, runtimeProfile)) {
+			services = preflight.services;
+			preflightDiagnostics = preflight.diagnostics;
+			sessionServicesPreflight = undefined;
+		} else {
+			if (preflight) {
+				releaseSessionServicesPreflight(preflight);
+				sessionServicesPreflight = undefined;
+				projectTrustDiagnostics.push(...preflight.diagnostics);
+			}
+			const runtimeSettingsManager = SettingsManager.create(projectCwd, agentDir, {
+				projectTrusted: trustState.projectTrusted,
+				profile: runtimeProfile,
+			});
+			services = await createAgentSessionServices({
+				cwd,
+				projectCwd,
+				// Its language servers run in the tree it works in, whatever its project.
+				workRoot: cwd,
+				agentDir,
+				authStorage,
+				settingsManager: runtimeSettingsManager,
+				workspaceName: runtimeOptions.workspaceName,
+				baseRef: runtimeOptions.baseRef,
+				gitContextProviderPool,
+				extensionFlagValues: parsed.unknownFlags,
+				resourceLoaderReloadOptions:
+					shouldResolveProjectTrust && trustPath !== undefined
+						? {
+								resolveProjectTrust: async ({ extensionsResult }) => {
+									const trusted = await resolveProjectTrusted({
+										cwd: trustPath,
+										resourcesCwd: projectCwd,
+										trustStore,
+										trustOverride,
+										defaultProjectTrust: startupSettingsManager.getDefaultProjectTrust(),
+										extensionsResult,
+										projectTrustContext:
+											projectTrustContext ??
+											createProjectTrustContext({
+												cwd: trustPath,
+												mode: isInitialRuntime ? trustPromptMode : appMode,
+												settingsManager: startupSettingsManager,
+												hasUI: isInitialRuntime && trustPromptMode === "interactive",
+											}),
+										onExtensionError: (message) => projectTrustDiagnostics.push({ type: "warning", message }),
+									});
+									projectTrustByCwd.set(trustPath, trusted);
+									return trusted;
+								},
+							}
+						: undefined,
+				resourceLoaderOptions,
+			});
+		}
 		let subagentManager: SubagentManager | undefined;
 		try {
 			const { settingsManager, modelRegistry, resourceLoader } = services;
@@ -843,6 +1142,8 @@ export async function main(args: string[], options?: MainOptions) {
 				settingsManager.applyOverrides({ lsp: { enabled: true } });
 			}
 			const diagnostics: AgentSessionDiagnostic[] = [
+				...(isInitialRuntime ? startupTrustDiagnostics : []),
+				...preflightDiagnostics,
 				...projectTrustDiagnostics,
 				...services.diagnostics,
 				...collectSettingsDiagnostics(settingsManager, "runtime creation"),
@@ -933,7 +1234,17 @@ export async function main(args: string[], options?: MainOptions) {
 	};
 	time("createRuntime");
 	const host = new ConversationHost({ factory: createRuntime, agentDir, extensionMode: toExtensionMode(appMode) });
-	const opened = await host.open({ kind: "adopt", sessionManager: sessionManagerOwner.transfer(), cwd: sessionCwd });
+	let opened: Awaited<ReturnType<ConversationHost["open"]>>;
+	try {
+		opened = await host.open({ kind: "adopt", sessionManager: sessionManagerOwner.transfer(), cwd: sessionCwd });
+	} catch (error) {
+		if (sessionServicesPreflight) releaseSessionServicesPreflight(sessionServicesPreflight);
+		throw error;
+	}
+	if (sessionServicesPreflight) {
+		releaseSessionServicesPreflight(sessionServicesPreflight);
+		sessionServicesPreflight = undefined;
+	}
 	if (opened.cancelled) throw new Error("Startup session open was cancelled");
 	const conversation = opened.conversation;
 	time("openStartupConversation");
