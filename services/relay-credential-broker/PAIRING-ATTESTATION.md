@@ -118,6 +118,17 @@ Real App Store distribution acceptance, cold reconnect and ordinary credential
 refresh remain separate validation steps; the successful TestFlight pairing
 does not establish those results.
 
+### iOS 27 authenticator flags correction
+
+On 2026-12-04 canary registration failed with `stage=register
+reason=apple_authenticator_flags`, before and after the #1130 deployment. The
+verifier required flags exactly 0x40, but iOS 27 devices set ED (0xc0) when they
+append the extensions map, on attestations and assertions
+([report](https://github.com/vettid/vettid-vault/pull/118)). Apple's published
+sample attestation carries extensions with 0x40. The verifier now accepts 0x40
+or 0xc0, rejects ED without extension bytes, and rejects every other flag. The
+nonce and assertion signature still cover all authenticator bytes.
+
 ## Acceptance on the existing TestFlight installation
 
 Install the new TestFlight build through TestFlight, preserving app data. Record

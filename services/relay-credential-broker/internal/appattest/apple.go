@@ -166,7 +166,7 @@ func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte
 		return nil, ErrInvalid
 	}
 	stage = "authenticator_flags"
-	if att.AuthData[32] != 0x40 {
+	if !validFlags(att.AuthData[32]) {
 		return nil, ErrInvalid
 	}
 	stage = "initial_counter"
@@ -187,6 +187,10 @@ func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte
 	extensions, err := v.decode.UnmarshalFirst(att.AuthData[87:], &cose)
 	if err != nil || cose.Type != 2 || cose.Algorithm != -7 || cose.Curve != 1 ||
 		len(cose.X) != 32 || len(cose.Y) != 32 || !bytes.Equal(cose.X, publicBytes[1:33]) || !bytes.Equal(cose.Y, publicBytes[33:]) {
+		return nil, ErrInvalid
+	}
+	stage = "authenticator_flags"
+	if !flagsMatchExtensions(att.AuthData[32], extensions) {
 		return nil, ErrInvalid
 	}
 	if stage = v.extensionRejectionReason(extensions, bundleVersion); stage != "" {
@@ -240,9 +244,9 @@ func (v *Verifier) VerifyAssertion(publicKey, object []byte, clientDataHash [32]
 		return 0, ErrInvalid
 	}
 	stage = "assertion_flags"
-	// App Attest assertions retain Apple's 0x40 flags byte even though they
-	// omit the attested credential section. This is not a WebAuthn assertion.
-	if assertion.AuthData[32] != 0x40 {
+	// App Attest assertions retain Apple's AT flag even though they omit the
+	// attested credential section. This is not a WebAuthn assertion.
+	if !validFlags(assertion.AuthData[32]) || !flagsMatchExtensions(assertion.AuthData[32], assertion.AuthData[37:]) {
 		return 0, ErrInvalid
 	}
 	if stage = v.extensionRejectionReason(assertion.AuthData[37:], bundleVersion); stage != "" {
@@ -268,6 +272,23 @@ func (v *Verifier) VerifyAssertion(publicKey, object []byte, clientDataHash [32]
 		return 0, ErrInvalid
 	}
 	return counter, nil
+}
+
+// Apple sets AT (0x40) on attestations and assertions. iOS 27 devices also
+// set ED (0x80) when they append the extensions map, although Apple's
+// published sample carries extensions without ED. No other flag is accepted.
+const (
+	flagAttestedCredentialData = 0x40
+	flagExtensionData          = 0x80
+)
+
+func validFlags(flags byte) bool {
+	return flags&^flagExtensionData == flagAttestedCredentialData
+}
+
+// ED promises extension bytes, so it is rejected when none follow.
+func flagsMatchExtensions(flags byte, extensions []byte) bool {
+	return flags&flagExtensionData == 0 || len(extensions) > 0
 }
 
 func (v *Verifier) validExtensions(data []byte, bundleVersion string) bool {
