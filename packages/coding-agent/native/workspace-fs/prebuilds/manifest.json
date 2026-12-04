@@ -1,47 +1,47 @@
 {
   "schemaVersion": 1,
   "apiVersion": "volt-workspace-fs-v1",
-  "sourceFingerprint": "22d090ca591c69f40df9c89d5953995ed04172080b77fa72954b5481581cf427",
+  "sourceFingerprint": "f7cec51d9a77ffee74db3bc797e85ba2da70fe9d8d2cd09a811895a51d5c73dc",
   "artifacts": [
     {
       "target": "darwin-arm64",
       "path": "darwin-arm64/workspace-fs.node",
-      "sha256": "sha256:5ec2338736876cb559a421bab7bb1eb9e5dbf01961f0ab0be9d841c2c58df3fb"
+      "sha256": "sha256:d7a7885f778f16ad76eb5968b25946a308b1e7bb4f8ecd0ca6120d80835affce"
     },
     {
       "target": "darwin-x64",
       "path": "darwin-x64/workspace-fs.node",
-      "sha256": "sha256:49b5037c3743035a7e2762c77baa60a48c5ce75132122e6ca8014b827cc01ea2"
+      "sha256": "sha256:572dec62011cf5db0494272d857e84a1c70136bb7feceec0bb55d56720d31f63"
     },
     {
       "target": "linux-arm64-gnu",
       "path": "linux-arm64-gnu/workspace-fs.node",
-      "sha256": "sha256:c3461e42a1dd5b093958503cc31d7315bd559028df411192e0fd8aa9bfae862f"
+      "sha256": "sha256:046ff96660a2a83f178265ccbac6d7063c2b0049d22a027ec2fdd10088a035c7"
     },
     {
       "target": "linux-arm64-musl",
       "path": "linux-arm64-musl/workspace-fs.node",
-      "sha256": "sha256:ac28d23c806a77acc7c35a28dc418deef0fd8f4a048ec9537746a281013ba915"
+      "sha256": "sha256:18a70239e515bda1b212cf2e9fb0d5ba69262687e9ba3b52c4768ea6f83fa858"
     },
     {
       "target": "linux-x64-gnu",
       "path": "linux-x64-gnu/workspace-fs.node",
-      "sha256": "sha256:9e0e86add8c4a1681e68ba3b507a1310677ce88b083e52f92f389d50b28b4f13"
+      "sha256": "sha256:8a74662cb9598d21a15b64c5e85652f1512985b042adde4f269e188b69636e6a"
     },
     {
       "target": "linux-x64-musl",
       "path": "linux-x64-musl/workspace-fs.node",
-      "sha256": "sha256:6170afa7904ca814b2afae07480a489b2d9f882b8e39485340b317c5ba53def5"
+      "sha256": "sha256:e6df1ff5d9d67824e1c4bc70221ae0c0eeb26df0896cde3d0f5c258b89815fce"
     },
     {
       "target": "win32-arm64-msvc",
       "path": "win32-arm64-msvc/workspace-fs.node",
-      "sha256": "sha256:ca2576b1ed60a2226271a22d1da5ae2e2706ea17da2c4ae34cae90e03d75c33e"
+      "sha256": "sha256:90af1893adf37c814c1a5420ece664154f9ffd2bf218bbdfdf5034b5c60caac3"
     },
     {
       "target": "win32-x64-msvc",
       "path": "win32-x64-msvc/workspace-fs.node",
-      "sha256": "sha256:cb3266af6075afb619a4630c1b7c566d7ef0afb31057d72c1e6b658497a39278"
+      "sha256": "sha256:0e176da950d573d44c86cac5a8cdd950651625769ce32d8147d3b98b31e88773"
     }
   ]
 }
