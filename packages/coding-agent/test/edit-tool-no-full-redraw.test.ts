@@ -44,7 +44,6 @@ class FakeTerminal implements Terminal {
 	clearFromCursor(): void {}
 	clearScreen(): void {}
 	setTitle(_title: string): void {}
-	setProgress(_active: boolean): void {}
 	alert(): void {}
 	notify(_title: string, _body: string): void {}
 

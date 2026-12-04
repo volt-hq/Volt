@@ -203,6 +203,8 @@ export {
 	setCellDimensions,
 	type TerminalCapabilities,
 } from "./terminal-image.ts";
+// Progress state (OSC 9;4)
+export { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
 export {
 	type Component,
 	Container,

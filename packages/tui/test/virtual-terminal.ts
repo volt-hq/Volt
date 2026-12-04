@@ -1,6 +1,7 @@
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import xterm from "@xterm/headless";
 import { parseFocusEvent, type Terminal, type TerminalFocusState } from "../src/terminal.ts";
+import type { TerminalProgress } from "../src/terminal-progress.ts";
 
 // Extract Terminal class from the module
 const XtermTerminal = xterm.Terminal;
@@ -48,6 +49,8 @@ export class VirtualTerminal implements Terminal {
 	public onFocusChange?: (focused: boolean) => void;
 	/** OSC 7501 reports and OSC 133 A marks, in the order they were parsed. */
 	readonly programStatusEvents: ProgramStatusEvent[] = [];
+	/** OSC 9;4 progress reports (the text after `9;4;`), in the order they were parsed. */
+	readonly terminalProgressEvents: string[] = [];
 
 	constructor(columns = 80, rows = 24) {
 		this._columns = columns;
@@ -65,6 +68,11 @@ export class VirtualTerminal implements Terminal {
 			this.programStatusEvents.push({ type: "report", body: data });
 			return true;
 		});
+		this.xterm.parser.registerOscHandler(9, (data) => {
+			if (!data.startsWith("4;")) return false;
+			this.terminalProgressEvents.push(data.slice(2));
+			return true;
+		});
 		this.xterm.parser.registerOscHandler(133, (data) => {
 			if (data === "A" || data.startsWith("A;")) this.programStatusEvents.push({ type: "prompt" });
 			return false;
@@ -75,6 +83,16 @@ export class VirtualTerminal implements Terminal {
 	async programStatus(): Promise<ProgramStatusRecord | undefined> {
 		await this.flush();
 		return rootProgramStatus(this.programStatusEvents);
+	}
+
+	/** The OSC 9;4 progress state shown once every write was parsed: the last report's, none once cleared. */
+	async terminalProgress(): Promise<TerminalProgress | undefined> {
+		await this.flush();
+		const state = this.terminalProgressEvents.at(-1)?.split(";")[0];
+		if (state === "2") return "error";
+		if (state === "3") return "indeterminate";
+		if (state === "4") return "paused";
+		return undefined;
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
@@ -148,8 +166,6 @@ export class VirtualTerminal implements Terminal {
 		// OSC 0;title BEL - set terminal window title
 		this.xterm.write(`\x1b]0;${title}\x07`);
 	}
-
-	setProgress(_active: boolean): void {}
 
 	alert(): void {
 		this.xterm.write("\x07");
