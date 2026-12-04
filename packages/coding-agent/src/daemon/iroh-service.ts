@@ -150,6 +150,7 @@ import {
 	type IrohManagedRelayAppEndpoint,
 	type IrohManagedRelayCredential,
 	type IrohManagedRelayCredentialClaim,
+	IrohRelayCredentialRevokedError,
 	IrohRelayCredentialSubscriptionInactiveError,
 	managedRelayCredentialFailureRetryMs,
 	managedRelayCredentialPendingRetryMs,
@@ -216,6 +217,8 @@ const IROH_UNAUTHENTICATED_CONNECTION_TIMEOUT_MS = 15_000;
 const _SHUTDOWN_RUNTIME_IDLE_CAP_MS = 60_000;
 /** Local floor between broker refresh attempts started by a manual relay access check. */
 const RELAY_CREDENTIAL_CHECK_MIN_INTERVAL_MS = 5_000;
+const RELAY_CREDENTIAL_REVOKED_MESSAGE =
+	"The credential service revoked this computer's relay access. Run `volt remote credential revoke`, then pair a phone again.";
 /** Pinned direct-port bind attempts; covers a predecessor daemon still releasing the socket. */
 const DIRECT_PORT_BIND_ATTEMPTS = 3;
 const DIRECT_PORT_RETRY_DELAY_MS = 250;
@@ -223,6 +226,8 @@ const DIRECT_PORT_RETRY_DELAY_MS = 250;
 type ManagedRelayRefreshOutcome =
 	| { status: "refreshed" }
 	| { status: "subscription_inactive" }
+	/** The broker rejected the refresh secret; no further refresh is scheduled. */
+	| { status: "revoked" }
 	/** Fenced by reset, shutdown, or a newer credential; nothing was scheduled. */
 	| { status: "superseded" }
 	| { status: "failed"; message: string };
@@ -405,19 +410,22 @@ function createRelayCredentialStatus(
 	revocationPending = false,
 	subscriptionInactive = false,
 	nextRefreshAt?: number,
+	revoked = false,
 ): ControlRelayCredentialStatus {
 	const expiresAt = credential?.accessTokenExpiresAt;
 	const state = revocationPending
 		? "revocation_pending"
-		: subscriptionInactive
-			? "subscription_inactive"
-			: expiresAt !== undefined && expiresAt <= Date.now()
-				? "expired"
-				: claim !== undefined && (claim.expiresAt === undefined || claim.expiresAt > Date.now())
-					? "pairing"
-					: credential !== undefined
-						? "active"
-						: "unpaired";
+		: revoked
+			? "revoked"
+			: subscriptionInactive
+				? "subscription_inactive"
+				: expiresAt !== undefined && expiresAt <= Date.now()
+					? "expired"
+					: claim !== undefined && (claim.expiresAt === undefined || claim.expiresAt > Date.now())
+						? "pairing"
+						: credential !== undefined
+							? "active"
+							: "unpaired";
 	return {
 		state,
 		...(expiresAt === undefined ? {} : { expiresAt }),
@@ -914,6 +922,8 @@ class IrohDaemonService {
 	private relayCredentialEpoch = 0;
 	private relayCredentialIsRevoking = false;
 	private relayCredentialSubscriptionInactive = false;
+	/** The broker rejected the refresh secret; refresh stays stopped until reset or a new credential. */
+	private relayCredentialRevoked = false;
 	private readonly relayConfigWarning: string | undefined;
 	private readonly profile: string | undefined;
 	private readonly wrapperVersion: string | undefined;
@@ -1725,6 +1735,10 @@ class IrohDaemonService {
 		if (this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined) {
 			throw new Error("Relay credential reset is pending. Retry the reset before pairing.");
 		}
+		// Claims for an existing grant authenticate with its credential, which the broker rejects.
+		if (this.relayCredentialRevoked) {
+			throw new Error(RELAY_CREDENTIAL_REVOKED_MESSAGE);
+		}
 		if (
 			this.relayMode !== "production" ||
 			this.relayCredentialServiceUrl === undefined ||
@@ -2035,6 +2049,7 @@ class IrohDaemonService {
 				}
 			}
 			this.relayCredentialSubscriptionInactive = false;
+			this.relayCredentialRevoked = false;
 			this.relayCredentialRefreshFailureCount = 0;
 			installed = true;
 		});
@@ -2169,6 +2184,7 @@ class IrohDaemonService {
 			this.managedRelayCredentialRevocation = undefined;
 			this.managedRelayAppEndpoints = [];
 			this.relayCredentialSubscriptionInactive = false;
+			this.relayCredentialRevoked = false;
 			this.relayCredentialRefreshFailureCount = 0;
 		} catch (error) {
 			throw new Error(
@@ -2261,7 +2277,14 @@ class IrohDaemonService {
 	private scheduleManagedRelayCredentialRefresh(delayOverride?: number): void {
 		this.clearManagedRelayCredentialRefreshTimer();
 		const credential = this.activeManagedRelayCredential;
-		if (credential === undefined || !this.admission.isOpen || this.relayCredentialIsRevoking) return;
+		if (
+			credential === undefined ||
+			!this.admission.isOpen ||
+			this.relayCredentialIsRevoking ||
+			this.relayCredentialRevoked
+		) {
+			return;
+		}
 		const expectedEpoch = this.relayCredentialEpoch;
 		const delay = Math.max(0, delayOverride ?? managedRelayCredentialRefreshAt(credential) - Date.now());
 		this.relayCredentialNextRefreshAt = Date.now() + delay;
@@ -2292,6 +2315,18 @@ class IrohDaemonService {
 			})
 			.catch((error: unknown): ManagedRelayRefreshOutcome => {
 				if (isFenced()) return { status: "superseded" };
+				if (error instanceof IrohRelayCredentialRevokedError) {
+					// Retrying a rejected refresh secret cannot succeed: stop instead of polling the broker.
+					if (!this.relayCredentialRevoked) {
+						this.log("warn", "managed Iroh relay credential was revoked; relay refresh stopped", {
+							error: error.message,
+						});
+					}
+					this.relayCredentialRevoked = true;
+					this.relayCredentialSubscriptionInactive = false;
+					this.relayCredentialRefreshFailureCount = 0;
+					return { status: "revoked" };
+				}
 				const subscriptionInactive = error instanceof IrohRelayCredentialSubscriptionInactiveError;
 				const message = error instanceof Error ? error.message : String(error);
 				// The broker paces suspended hosts with short retries; log the suspension once.
@@ -2342,6 +2377,9 @@ class IrohDaemonService {
 		if (!this.admission.isOpen || this.endpoint === undefined) {
 			return unavailable("Phone transport is not running. Run `volt daemon status`.");
 		}
+		if (this.relayCredentialRevoked) {
+			return unavailable(RELAY_CREDENTIAL_REVOKED_MESSAGE);
+		}
 		const { state } = createRelayCredentialStatus(
 			this.managedRelayCredential,
 			this.managedRelayCredentialClaim,
@@ -2372,6 +2410,9 @@ class IrohDaemonService {
 		}
 		if (outcome.status === "superseded") {
 			return unavailable("Relay credentials changed during the check. Refresh status.");
+		}
+		if (outcome.status === "revoked") {
+			return { ok: false, code: "relay_credential_check_failed", message: RELAY_CREDENTIAL_REVOKED_MESSAGE };
 		}
 		return { ok: true };
 	}
@@ -5502,6 +5543,7 @@ class IrohDaemonService {
 							this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined,
 							this.relayCredentialSubscriptionInactive,
 							this.relayCredentialNextRefreshAt,
+							this.relayCredentialRevoked,
 						),
 					}),
 		};

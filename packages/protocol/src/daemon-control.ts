@@ -163,10 +163,22 @@ export const DaemonRemotePolicyStatusSchema = Type.Object(
 );
 export type DaemonRemotePolicyStatus = Static<typeof DaemonRemotePolicyStatusSchema>;
 
-/** Managed relay access, independent of local endpoint readiness. Never carries credentials. */
+/**
+ * Managed relay access, independent of local endpoint readiness. Never carries credentials.
+ * `revoked`: the credential service no longer accepts this computer's credential; refresh has
+ * stopped until the credentials are reset and a phone is paired again.
+ */
 export const ControlRelayCredentialStatusSchema = Type.Object(
 	{
-		state: stringEnum(["unpaired", "pairing", "active", "expired", "subscription_inactive", "revocation_pending"]),
+		state: stringEnum([
+			"unpaired",
+			"pairing",
+			"active",
+			"expired",
+			"subscription_inactive",
+			"revoked",
+			"revocation_pending",
+		]),
 		/** Current access-token expiry, when a token exists. */
 		expiresAt: Type.Optional(EpochMsSchema),
 		/** Next scheduled broker refresh; absent while a refresh runs or none is scheduled. */

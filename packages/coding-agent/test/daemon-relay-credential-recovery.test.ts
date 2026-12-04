@@ -799,6 +799,50 @@ describe("managed relay credential recovery", () => {
 		}
 	});
 
+	it("stops refreshing a credential the broker rejected and recovers through reset", async () => {
+		const state = createEmptyVoltdState();
+		state.settings.relayCredential = credential(-1);
+		const requests: string[] = [];
+		vi.mocked(fetch).mockImplementation(async (input) => {
+			const url = String(input);
+			requests.push(new URL(url).pathname);
+			if (url.endsWith("/v1/tokens/refresh")) return jsonResponse({ error: "refresh_token_invalid" }, 401);
+			// The broker already revoked the grant; revocation treats 401 as done.
+			if (url.endsWith("/v1/grant/revoke")) return jsonResponse({ error: "refresh_token_invalid" }, 401);
+			throw new Error(`unexpected broker request ${url}`);
+		});
+		const fixture = await startFixture({ state, dependencies: { relayCredentialCheckMinIntervalMs: 0 } });
+		try {
+			await registerPairingWorkspace(fixture);
+			await expect.poll(async () => (await status(fixture.control)).relayCredential?.state).toBe("revoked");
+			expect((await status(fixture.control)).relayCredential?.nextRefreshAt).toBeUndefined();
+			// A retryable failure would back off about 1s, then 2s; nothing is retried.
+			await new Promise((resolve) => setTimeout(resolve, 3_500));
+			expect(requests).toEqual(["/v1/tokens/refresh"]);
+
+			expect(await fixture.control.request({ type: "relay_credential_check" })).toMatchObject({
+				type: "error",
+				code: "relay_credential_check_unavailable",
+				message: expect.stringContaining("volt remote credential revoke"),
+			});
+			expect(await fixture.control.request({ type: "pair_request", workspaceName: "repo" })).toMatchObject({
+				type: "error",
+				code: "pair_failed",
+				message: expect.stringContaining("volt remote credential revoke"),
+			});
+			expect(requests).toEqual(["/v1/tokens/refresh"]);
+			const log = readFileSync(getDaemonPaths(fixture.agentDir).logPath, "utf8");
+			expect(log.split("relay refresh stopped")).toHaveLength(2);
+
+			expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
+			expect((await status(fixture.control)).relayCredential?.state).toBe("unpaired");
+			expect(fixture.readState().settings.relayCredential).toBeUndefined();
+			expect(requests).toEqual(["/v1/tokens/refresh", "/v1/grant/revoke"]);
+		} finally {
+			await fixture.close();
+		}
+	}, 15_000);
+
 	// Regression: #1100. Exercise the production 15-second poll after a long lapse.
 	it("restores an existing phone within one short poll after a multi-day subscription lapse", async () => {
 		const state = createEmptyVoltdState();
