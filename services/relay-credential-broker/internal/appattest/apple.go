@@ -117,9 +117,10 @@ func (v *Verifier) VerifyAttestation(keyID string, object []byte, clientDataHash
 // only the 32-byte independently computed request hash through VerifyAttestation.
 func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte, bundleVersion string) (_ []byte, resultErr error) {
 	stage := "object_size"
+	var observedCategory *uint32
 	defer func() {
 		if resultErr != nil {
-			resultErr = &rejection{reason: stage}
+			resultErr = &rejection{reason: stage, category: observedCategory}
 		}
 	}()
 	if len(object) == 0 || len(object) > maxAttestationBytes {
@@ -193,7 +194,7 @@ func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte
 	if !flagsMatchExtensions(att.AuthData[32], extensions) {
 		return nil, ErrInvalid
 	}
-	if stage = v.extensionRejectionReason(extensions, bundleVersion); stage != "" {
+	if stage, observedCategory = v.extensionRejectionReason(extensions, bundleVersion); stage != "" {
 		return nil, ErrInvalid
 	}
 	stage = "certificate_nonce"
@@ -226,9 +227,10 @@ func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte
 // enforce returnedCounter > persistedCounter and consume the challenge.
 func (v *Verifier) VerifyAssertion(publicKey, object []byte, clientDataHash [32]byte, bundleVersion string) (_ uint32, resultErr error) {
 	stage := "assertion_size"
+	var observedCategory *uint32
 	defer func() {
 		if resultErr != nil {
-			resultErr = &rejection{reason: stage}
+			resultErr = &rejection{reason: stage, category: observedCategory}
 		}
 	}()
 	if len(object) == 0 || len(object) > maxAssertionBytes || len(publicKey) != 65 {
@@ -249,7 +251,7 @@ func (v *Verifier) VerifyAssertion(publicKey, object []byte, clientDataHash [32]
 	if !validFlags(assertion.AuthData[32]) || !flagsMatchExtensions(assertion.AuthData[32], assertion.AuthData[37:]) {
 		return 0, ErrInvalid
 	}
-	if stage = v.extensionRejectionReason(assertion.AuthData[37:], bundleVersion); stage != "" {
+	if stage, observedCategory = v.extensionRejectionReason(assertion.AuthData[37:], bundleVersion); stage != "" {
 		return 0, ErrInvalid
 	}
 	stage = "assertion_zero_counter"
@@ -292,10 +294,12 @@ func flagsMatchExtensions(flags byte, extensions []byte) bool {
 }
 
 func (v *Verifier) validExtensions(data []byte, bundleVersion string) bool {
-	return v.extensionRejectionReason(data, bundleVersion) == ""
+	reason, _ := v.extensionRejectionReason(data, bundleVersion)
+	return reason == ""
 }
 
-func (v *Verifier) extensionRejectionReason(data []byte, bundleVersion string) string {
+// The returned category is set only for validation_category_mismatch.
+func (v *Verifier) extensionRejectionReason(data []byte, bundleVersion string) (string, *uint32) {
 	var extensions struct {
 		Category      []byte `cbor:"apple_validation_category_01"`
 		BundleVersion string `cbor:"apple_bundle_version_01"`
@@ -304,22 +308,22 @@ func (v *Verifier) extensionRejectionReason(data []byte, bundleVersion string) s
 		// Apple introduced these extensions in iOS 27. Earlier authenticators
 		// omit them; the nonce/signature still covers all authenticator bytes.
 		// Nonempty metadata must pass every check below, even if incomplete.
-		return ""
+		return "", nil
 	}
 	if len(data) > 256 {
-		return "metadata_size"
+		return "metadata_size", nil
 	}
 	if v.decode.Unmarshal(data, &extensions) != nil {
-		return "metadata_encoding"
+		return "metadata_encoding", nil
 	}
 	if len(extensions.Category) != 4 {
-		return "validation_category_missing"
+		return "validation_category_missing", nil
 	}
-	if binary.LittleEndian.Uint32(extensions.Category) != v.category {
-		return "validation_category_mismatch"
+	if category := binary.LittleEndian.Uint32(extensions.Category); category != v.category {
+		return "validation_category_mismatch", &category
 	}
 	if bundleVersion == "" || extensions.BundleVersion != bundleVersion {
-		return "bundle_version_mismatch"
+		return "bundle_version_mismatch", nil
 	}
-	return ""
+	return "", nil
 }
