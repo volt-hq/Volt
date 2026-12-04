@@ -2021,11 +2021,6 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
-	/**
-	 * The conversation's directory is sensitive and no workspace holds it
-	 * (D17): yes registers it shared with paired devices, no registers it
-	 * local to this host; dismissing it opens nothing.
-	 */
 	/** Report the TUI blocked on `kind` (none: not blocked) while `show` waits on the user. */
 	private async blockedWhile<T>(kind: ProgramStatusBlockedKind | undefined, show: () => Promise<T>): Promise<T> {
 		if (kind === undefined) return show();
@@ -2040,6 +2035,11 @@ export class InteractiveMode {
 		}
 	}
 
+	/**
+	 * The conversation's directory is sensitive and no workspace holds it
+	 * (D17): yes registers it shared with paired devices, no registers it
+	 * local to this host; dismissing it opens nothing.
+	 */
 	private async askWorkspaceRegistration(directory: string): Promise<"shared" | "local" | undefined> {
 		const local = "No, register it for this computer only";
 		const shared = "Yes, register it for paired devices too";
