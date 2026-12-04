@@ -16,7 +16,7 @@ func TestRegression387AttestationRejectionDiagnostics(t *testing.T) {
 	}{
 		{"app_identifier", func(v *Verifier, _ *attestationObject) { v.rpID[0]++ }},
 		{"attestation_environment", func(v *Verifier, _ *attestationObject) { v.aaguid[0]++ }},
-		{"validation_category_mismatch", func(v *Verifier, _ *attestationObject) { v.category = 4 }},
+		{"validation_category_mismatch", func(v *Verifier, _ *attestationObject) { v.categories = []uint32{4} }},
 		{"authenticator_flags", func(_ *Verifier, a *attestationObject) { a.AuthData[32] = 0xc1 }},
 		{"initial_counter", func(_ *Verifier, a *attestationObject) { a.AuthData[36] = 1 }},
 		// Stripping signed extensions cannot turn an attestation into the
@@ -121,7 +121,7 @@ func TestCategoryMismatchReportsObservedCategory(t *testing.T) {
 		t.Fatal(err)
 	}
 	production := *f.verifier
-	production.category = 4
+	production.categories = []uint32{4}
 	_, attestationErr := production.VerifyAttestation(f.keyID, f.object, f.hash, "4")
 	_, assertionErr := production.VerifyAssertion(public, f.assertion(t, 1, f.hash), f.hash, "4")
 	for name, err := range map[string]error{"attestation": attestationErr, "assertion": assertionErr} {

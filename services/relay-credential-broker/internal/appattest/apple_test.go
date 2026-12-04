@@ -26,7 +26,7 @@ func TestRegression387AppleAttestationAndAssertion(t *testing.T) {
 	}
 	for _, mutate := range []func(*Verifier){
 		func(v *Verifier) { v.rpID[0]++ }, func(v *Verifier) { v.aaguid[0]++ },
-		func(v *Verifier) { v.category = 4 }, func(v *Verifier) { v.now = func() time.Time { return fixture.now.Add(48 * time.Hour) } },
+		func(v *Verifier) { v.categories = []uint32{4} }, func(v *Verifier) { v.now = func() time.Time { return fixture.now.Add(48 * time.Hour) } },
 		func(v *Verifier) { v.roots = x509.NewCertPool() },
 	} {
 		changed := *fixture.verifier
@@ -133,7 +133,7 @@ func makeAttestationFixtureWithFlags(t *testing.T, extensions []byte, flags byte
 	rootTemplate := certificate(1, true)
 	root := issue(rootTemplate, rootTemplate, &rootKey.PublicKey, rootKey)
 	intermediate := issue(certificate(2, true), root, &intermediateKey.PublicKey, rootKey)
-	v, err := newVerifier(root, "1234567890.com.example.myapp", "production", 2, func() time.Time { return now })
+	v, err := newVerifier(root, "1234567890.com.example.myapp", "production", []uint32{2}, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}

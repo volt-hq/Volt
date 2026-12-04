@@ -23,7 +23,7 @@ func TestApplePublishedAttestationFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := func() time.Time { return time.Date(2026, 4, 21, 0, 0, 0, 0, time.UTC) }
-	v, err := newVerifier(root, "1234567890.com.example.myapp", "production", 1, now)
+	v, err := newVerifier(root, "1234567890.com.example.myapp", "production", []uint32{1}, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestApplePublishedAttestationFixture(t *testing.T) {
 	if _, err = v.verifyAttestation(keyID, data, challenge, "2"); err == nil {
 		t.Fatal("accepted incorrect bundle version")
 	}
-	production, err := NewAppleVerifier("1234567890.com.example.myapp", "production", 2, now)
+	production, err := NewAppleVerifier("1234567890.com.example.myapp", "production", []uint32{2}, now)
 	if err != nil {
 		t.Fatal(err)
 	}

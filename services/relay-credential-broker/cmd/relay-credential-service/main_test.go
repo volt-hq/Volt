@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -134,10 +135,10 @@ func setMinimumEnvironment(t *testing.T) {
 func TestRegression387AppAttestDeploymentAuthority(t *testing.T) {
 	for _, fixture := range []struct {
 		issuer, environment string
-		category            uint32
+		categories          []uint32
 	}{
-		{"https://credentials-canary.volt-cli.dev", "Sandbox", 2},
-		{"https://credentials.volt-cli.dev", "Production", 4},
+		{"https://credentials-canary.volt-cli.dev", "Sandbox", []uint32{2, 3}},
+		{"https://credentials.volt-cli.dev", "Production", []uint32{4}},
 	} {
 		t.Run(fixture.environment, func(t *testing.T) {
 			setMinimumEnvironment(t)
@@ -171,7 +172,7 @@ func TestRegression387AppAttestDeploymentAuthority(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.AppAttestEnvironment != "production" || cfg.AppAttestCategory != fixture.category {
+			if cfg.AppAttestEnvironment != "production" || !slices.Equal(cfg.AppAttestCategories, fixture.categories) {
 				t.Fatal("incorrect App Attest environment/category")
 			}
 			t.Setenv("VOLT_APP_STORE_ENVIRONMENTS", "Production,Sandbox")

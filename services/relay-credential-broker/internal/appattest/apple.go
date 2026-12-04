@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -27,12 +28,13 @@ const maxAttestationBytes = 24 * 1024
 const maxAssertionBytes = 1024
 
 type Verifier struct {
-	roots    *x509.CertPool
-	rpID     [32]byte
-	aaguid   [16]byte
-	decode   cbor.DecMode
-	now      func() time.Time
-	category uint32
+	roots  *x509.CertPool
+	rpID   [32]byte
+	aaguid [16]byte
+	decode cbor.DecMode
+	now    func() time.Time
+	// Launch validation categories accepted from iOS 27 metadata.
+	categories []uint32
 }
 
 type attestationObject struct {
@@ -59,8 +61,12 @@ type coseKey struct {
 
 // NewAppleVerifier accepts only the pinned Apple App Attestation root. Test
 // roots are injected through an unexported constructor in this package's tests.
-func NewAppleVerifier(appID, environment string, category uint32, now func() time.Time) (*Verifier, error) {
-	if (environment == "production" && category != 2 && category != 4) || (environment == "development" && category != 3) {
+//
+// Categories: 2 TestFlight, 3 developer-signed, 4 App Store. The production
+// environment accepts App Store alone or pre-release categories (2, 3), never
+// both; the development environment accepts only developer-signed builds.
+func NewAppleVerifier(appID, environment string, categories []uint32, now func() time.Time) (*Verifier, error) {
+	if !validCategories(environment, categories) {
 		return nil, ErrInvalid
 	}
 	block, rest := pem.Decode(appleRootPEM)
@@ -71,10 +77,31 @@ func NewAppleVerifier(appID, environment string, category uint32, now func() tim
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	return newVerifier(root, appID, environment, category, now)
+	return newVerifier(root, appID, environment, categories, now)
 }
 
-func newVerifier(root *x509.Certificate, appID, environment string, category uint32, now func() time.Time) (*Verifier, error) {
+func validCategories(environment string, categories []uint32) bool {
+	switch environment {
+	case "production":
+		if slices.Equal(categories, []uint32{4}) {
+			return true
+		}
+		if len(categories) == 0 {
+			return false
+		}
+		for index, category := range categories {
+			if (category != 2 && category != 3) || slices.Contains(categories[:index], category) {
+				return false
+			}
+		}
+		return true
+	case "development":
+		return slices.Equal(categories, []uint32{3})
+	}
+	return false
+}
+
+func newVerifier(root *x509.Certificate, appID, environment string, categories []uint32, now func() time.Time) (*Verifier, error) {
 	if root == nil || !root.IsCA || !regexp.MustCompile(`^[A-Z0-9]{10}\.[A-Za-z0-9.-]{1,200}$`).MatchString(appID) {
 		return nil, ErrInvalid
 	}
@@ -102,7 +129,7 @@ func newVerifier(root *x509.Certificate, appID, environment string, category uin
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
-	return &Verifier{roots: roots, rpID: sha256.Sum256([]byte(appID)), aaguid: aaguid, decode: decoder, now: now, category: category}, nil
+	return &Verifier{roots: roots, rpID: sha256.Sum256([]byte(appID)), aaguid: aaguid, decode: decoder, now: now, categories: slices.Clone(categories)}, nil
 }
 
 // VerifyAttestation implements Apple's attestation validation steps, including
@@ -319,7 +346,7 @@ func (v *Verifier) extensionRejectionReason(data []byte, bundleVersion string) (
 	if len(extensions.Category) != 4 {
 		return "validation_category_missing", nil
 	}
-	if category := binary.LittleEndian.Uint32(extensions.Category); category != v.category {
+	if category := binary.LittleEndian.Uint32(extensions.Category); !slices.Contains(v.categories, category) {
 		return "validation_category_mismatch", &category
 	}
 	if bundleVersion == "" || extensions.BundleVersion != bundleVersion {
