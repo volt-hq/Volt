@@ -80,8 +80,8 @@ func TestReconciliationMigrationPreservesExistingEntitlementData(t *testing.T) {
 	if !noAttempt {
 		t.Fatal("migration consumed an attempt for an existing entitlement")
 	}
-	if got := testdatabase.Count(t, pool, "schema_migrations"); got != 6 {
-		t.Fatalf("migration count=%d, want 6", got)
+	if got := testdatabase.Count(t, pool, "schema_migrations"); got != 7 {
+		t.Fatalf("migration count=%d, want 7", got)
 	}
 }
 
@@ -132,8 +132,8 @@ func TestMigrationsCreateAcceptedSchemaAndAreIdempotent(t *testing.T) {
 			t.Fatalf("tables = %v, want %v", tables, expected)
 		}
 	}
-	if got := testdatabase.Count(t, pool, "schema_migrations"); got != 6 {
-		t.Fatalf("migration row count = %d, want 6", got)
+	if got := testdatabase.Count(t, pool, "schema_migrations"); got != 7 {
+		t.Fatalf("migration row count = %d, want 7", got)
 	}
 	if _, err := pool.Exec(context.Background(), `
 		INSERT INTO schema_migrations (version, name, checksum)
@@ -143,6 +143,31 @@ func TestMigrationsCreateAcceptedSchemaAndAreIdempotent(t *testing.T) {
 	}
 	if err := database.Migrate(context.Background(), pool); err == nil {
 		t.Fatal("migration runner accepted a database migrated beyond this binary")
+	}
+}
+
+func TestEndpointAttestationKeyIndexMigrationUpgradesAppliedSchema(t *testing.T) {
+	pool := testdatabase.Open(t)
+	ctx := context.Background()
+	// A database that applied 0006 before the index existed.
+	if _, err := pool.Exec(ctx, `
+		DROP INDEX endpoints_attestation_key;
+		DELETE FROM schema_migrations WHERE version = 7;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var indexes int
+	if err := pool.QueryRow(ctx, `
+		SELECT count(*) FROM pg_indexes
+		WHERE schemaname = current_schema() AND indexname = 'endpoints_attestation_key'
+	`).Scan(&indexes); err != nil {
+		t.Fatal(err)
+	}
+	if indexes != 1 {
+		t.Fatalf("endpoints_attestation_key indexes = %d, want 1", indexes)
 	}
 }
 
@@ -161,7 +186,7 @@ func TestDeviceOwnedAttestationKeyMigrationKeepsRegisteredKeys(t *testing.T) {
 		ALTER TABLE pairing_attestation_keys ADD COLUMN app_transaction_id text NOT NULL
 			REFERENCES app_store_entitlements(app_transaction_id) ON DELETE CASCADE;
 		ALTER TABLE grant_entitlements RENAME COLUMN fence_at TO bound_claim_created_at;
-		DELETE FROM schema_migrations WHERE version = 6;
+		DELETE FROM schema_migrations WHERE version IN (6, 7);
 		INSERT INTO app_store_entitlements (
 			app_transaction_id, environment, status, source_signed_at, last_verified_at, updated_at
 		) VALUES ('subscription-key', 'Sandbox', 'expired', now(), now(), now());

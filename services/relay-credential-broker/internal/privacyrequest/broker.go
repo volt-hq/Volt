@@ -111,7 +111,7 @@ func preview(ctx context.Context, tx pgx.Tx, scope Scope) (Plan, error) {
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(version),0), count(*) FROM schema_migrations`).Scan(&version, &count); err != nil {
 		return Plan{}, err
 	}
-	if version != 6 || count != 6 {
+	if version != 7 || count != 7 {
 		return Plan{}, errors.New("unsupported schema; review the deletion queries against its migrations")
 	}
 	args := []interface{}{scope.GrantIDs, scope.AppTransactionIDs, scope.ClaimIDs}
