@@ -53,6 +53,7 @@ import type {
 	RenderSuspensionLease,
 	SlashCommand,
 	Terminal,
+	TerminalProgress,
 	TuiMainScreenRenderState,
 	TuiMode,
 } from "@hansjm10/volt-tui";
@@ -193,6 +194,7 @@ import {
 	type ProgramStatusOutcome,
 	programStatus,
 	programStatusOutcome,
+	terminalProgressOf,
 } from "./program-status.ts";
 import {
 	collectPromptImageAttachments,
@@ -677,10 +679,8 @@ export class InteractiveMode {
 	private retryCountdown: CountdownTimer | undefined = undefined;
 	/** The attempt start the retry indicator counts down to. */
 	private retryShownFor: number | undefined;
-	/** Whether the terminal shows progress for a run or compaction. */
-	private progressShown = false;
 
-	// Program status (OSC 7501)
+	// Program status (OSC 7501) and its progress state (OSC 9;4)
 	/** The host requests the TUI shows that wait on the user, one entry each. */
 	private readonly blockedRequests = new Set<{ readonly kind: ProgramStatusBlockedKind }>();
 	/** How the last run of the shown conversation ended while it showed; cleared when a run or compaction starts. */
@@ -691,6 +691,8 @@ export class InteractiveMode {
 	private heldProgramStatus: ProgramStatus | undefined;
 	/** The status the TUI reports now, handed to each renderer it starts. */
 	private reportedProgramStatus: ProgramStatus | undefined;
+	/** The progress state the TUI shows now, handed to each renderer it starts. */
+	private reportedTerminalProgress: TerminalProgress | undefined;
 	/** What the TUI reports as it stops: nothing (a clear) when it quits, an error when it fails. */
 	private exitProgramStatus: ProgramStatus | undefined;
 	/** The exit status was reported: nothing changes it anymore. */
@@ -3940,22 +3942,18 @@ export class InteractiveMode {
 		if (run !== undefined && run.startedAt !== wasRun?.startedAt) this.runStarted(run.startedAt);
 		if ((phase?.compaction === undefined) !== (previous?.compaction === undefined)) this.compactionChanged();
 		if (run === undefined && wasRun !== undefined) this.runEnded(showing);
-		const progress = run !== undefined || phase?.compaction !== undefined;
-		if (progress !== this.progressShown) {
-			this.progressShown = progress;
-			if (this.settingsManager.getShowTerminalProgress()) this.ui.terminal.setProgress(progress);
-		}
 		this.showPhaseIndicator(phase);
 		this.syncProgramStatus();
 		if (showing && previous?.busy === true && phase?.busy !== true) void this.settled();
 	}
 
 	/**
-	 * Report the TUI's status to the terminal (OSC 7501), when
-	 * `terminal.programStatus` is on: blocked while a host request waits on
-	 * the user, else, from the shown conversation, working, how its last run
-	 * ended, or idle. While none shows (the client moves or reconnects), the
-	 * last status stands.
+	 * Report the TUI's status to the terminal: blocked while a host request
+	 * waits on the user, else, from the shown conversation, working, how its
+	 * last run ended, or idle. While none shows (the client moves or
+	 * reconnects), the last status stands. It goes out as OSC 7501 when
+	 * `terminal.programStatus` is on, and as its OSC 9;4 progress state when
+	 * `terminal.showTerminalProgress` is on.
 	 */
 	private syncProgramStatus(): void {
 		if (this.programStatusFinal) return;
@@ -3977,6 +3975,10 @@ export class InteractiveMode {
 			held: this.heldProgramStatus,
 		});
 		this.reportProgramStatus(this.settingsManager.getProgramStatus() ? status : undefined);
+		this.reportedTerminalProgress = this.settingsManager.getShowTerminalProgress()
+			? terminalProgressOf(status)
+			: undefined;
+		this.ui.setTerminalProgress(this.reportedTerminalProgress);
 	}
 
 	private reportProgramStatus(status: ProgramStatus | undefined): void {
@@ -5170,7 +5172,7 @@ export class InteractiveMode {
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
-			this.switchTuiMode("regular", false, false);
+			this.switchTuiMode("regular", false);
 			this.activateView(this.conversationView, null, false);
 			const suspension = this.sessionRenderSuspension;
 			this.sessionRenderSuspension = undefined;
@@ -5185,7 +5187,7 @@ export class InteractiveMode {
 		this.ui.stop({ preserveScreen: this.renderer.mode === "fullscreen" });
 	}
 
-	private switchTuiMode(mode: TuiMode, restoreProgress = true, startRenderer = true): boolean {
+	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
 		if (previousUi.hasOverlayEntries) return false;
@@ -5221,14 +5223,12 @@ export class InteractiveMode {
 		this.options.tuiMode = mode;
 		this.activateView(this.activeView, focus, false);
 		nextUi.invalidate();
-		// The new renderer reports the status from its start on, and after its own prompt marks.
+		// The new renderer reports the status and its progress state from its start on, the status also after its own prompt marks.
 		nextUi.setProgramStatus(this.reportedProgramStatus);
+		nextUi.setTerminalProgress(this.reportedTerminalProgress);
 		if (startRenderer) nextUi.start();
 		this.setupGlobalInputRouting();
 		this.setupPlanPaneInputRouting();
-		if (startRenderer && restoreProgress && this.settingsManager.getShowTerminalProgress() && this.progressShown) {
-			terminal.setProgress(true);
-		}
 
 		if (previousSuspension) {
 			this.sessionRenderSuspension = nextSuspension;
@@ -5573,6 +5573,7 @@ export class InteractiveMode {
 					},
 					onShowTerminalProgressChange: (enabled) => {
 						settingsManager.setShowTerminalProgress(enabled);
+						this.syncProgramStatus();
 					},
 					onProgramStatusChange: (enabled) => {
 						settingsManager.setProgramStatus(enabled);
@@ -8064,9 +8065,6 @@ export class InteractiveMode {
 		this.clearWorkSummaryTimer();
 		this.stopWorkingElapsedTicker();
 		this.transcript.dispose();
-		if (this.settingsManager.getShowTerminalProgress()) {
-			this.ui.terminal.setProgress(false);
-		}
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
 			this.loadingAnimation = undefined;

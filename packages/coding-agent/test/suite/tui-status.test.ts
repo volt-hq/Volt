@@ -11,6 +11,7 @@
 import { join } from "node:path";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { PlanningState } from "@hansjm10/volt-protocol";
+import type { TerminalProgress } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionDefinition } from "../../src/core/extensions/index.ts";
@@ -535,5 +536,141 @@ describe("the TUI's program status (OSC 7501)", () => {
 		tui.mode.stop("resume-hint");
 		await tui.terminal.flush();
 		expect(tui.terminal.programStatusEvents.filter((event) => event.type === "report")).toEqual([]);
+	});
+});
+
+/** The OSC 9;4 progress state the terminal shows. */
+async function waitForTerminalProgress(tui: TuiModeFixture, expected: TerminalProgress | undefined): Promise<void> {
+	await vi.waitFor(async () => expect(await tui.terminal.terminalProgress()).toBe(expected), { timeout: 10_000 });
+}
+
+describe("the TUI's terminal progress (OSC 9;4)", () => {
+	const progressOn = { terminal: { showTerminalProgress: true } };
+	const failure = () =>
+		fauxAssistantMessage("", {
+			stopReason: "error",
+			error: { kind: "overloaded", retryable: false, message: "overloaded_error" },
+		});
+
+	it("shows indeterminate through a run and clears once it finishes", async () => {
+		const { harness, tui, session } = await start({ globalSettings: progressOn });
+		const reply = held("finished the work");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+
+		reply.release();
+		await run;
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+	});
+
+	it("clears after an interrupt, shows error after a failed turn, and indeterminate for the next run", async () => {
+		const { harness, tui, session } = await start({ globalSettings: { retry: { enabled: false }, ...progressOn } });
+		const interrupted = held("never shown");
+		harness.faux.setResponses([interrupted.step]);
+		const run = session.prompt("work for a while");
+		await interrupted.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+		tui.terminal.sendInput(ESCAPE);
+		interrupted.release();
+		await run;
+		await waitForTerminalProgress(tui, undefined);
+
+		harness.faux.setResponses([failure()]);
+		await session.prompt("fail now");
+		await waitForTerminalProgress(tui, "error");
+
+		const next = held("recovered");
+		harness.faux.setResponses([next.step]);
+		const retry = session.prompt("try again");
+		await next.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+		next.release();
+		await retry;
+		await waitForTerminalProgress(tui, undefined);
+	});
+
+	it("shows paused while request_user_input asks or an approval waits", async () => {
+		const { harness, tui, session } = await start({ globalSettings: progressOn });
+		const question = {
+			questions: [
+				{
+					id: "scope",
+					header: "Scope",
+					question: "Which clients should this cover?",
+					options: [
+						{ label: "CLI first", description: "Keep the first change focused." },
+						{ label: "All clients", description: "Include phone and RPC." },
+					],
+				},
+			],
+		};
+		harness.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("request_user_input", question), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Proceeding with CLI first."),
+		]);
+		const run = session.prompt("Ask me something");
+		await waitForScreen(tui, "Which clients should this cover?");
+		await waitForTerminalProgress(tui, "paused");
+		const paused = tui.terminal.terminalProgressEvents.length;
+		tui.terminal.sendInput(ENTER);
+		await run;
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.slice(paused), "the answered run works again").toContain("3");
+
+		const approval = harness.startup.session.hostActions.run(
+			{ action: "test.action", title: "Approve the action?" },
+			async () => ({ outcome: "completed" }),
+		);
+		await waitForScreen(tui, "Approve the action?");
+		await waitForTerminalProgress(tui, "paused");
+		tui.terminal.sendInput(ENTER);
+		await approval;
+		await waitForTerminalProgress(tui, undefined);
+	});
+
+	it("clears the bar when the TUI quits, even after a failed turn", async () => {
+		const { harness, tui, session } = await start({ globalSettings: { retry: { enabled: false }, ...progressOn } });
+		harness.faux.setResponses([failure()]);
+		await session.prompt("fail now");
+		await waitForTerminalProgress(tui, "error");
+
+		tui.mode.stop("resume-hint");
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+	});
+
+	it("writes no progress when terminal.showTerminalProgress is off", async () => {
+		const { tui, session } = await start();
+		await session.prompt("hello");
+		await waitForScreen(tui, "faux-1");
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.terminalProgressEvents).toEqual([]);
+	});
+
+	it("clears the bar when the setting is turned off during a run", async () => {
+		const { harness, tui, session } = await start({ globalSettings: progressOn });
+		const reply = held("finished the work");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+
+		// (A space would change the highlighted setting: the search is typed without one.)
+		void tui.submit("/settings");
+		await waitForScreen(tui, "Personality");
+		tui.terminal.sendInput("Terminalprogress");
+		await waitForScreen(tui, "Terminal progress");
+		tui.terminal.sendInput(ENTER);
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+		tui.terminal.sendInput(ESCAPE);
+
+		reply.release();
+		await run;
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
 	});
 });

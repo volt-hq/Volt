@@ -1,11 +1,12 @@
 /**
  * The TUI's program status (OSC 7501): what the terminal shows of Volt while
  * the user looks elsewhere. It follows the TUI's store and the host requests
- * the TUI shows; the TUI writes it through `TUI.setProgramStatus`.
+ * the TUI shows; the TUI writes it through `TUI.setProgramStatus`, and its
+ * OSC 9;4 progress state (`terminalProgressOf`) through `TUI.setTerminalProgress`.
  */
 
 import type { HostRequest } from "@hansjm10/volt-protocol";
-import type { ProgramStatus, ProgramStatusBlockedKind } from "@hansjm10/volt-tui";
+import type { ProgramStatus, ProgramStatusBlockedKind, TerminalProgress } from "@hansjm10/volt-tui";
 
 /** The `app` every report carries. */
 export const PROGRAM_STATUS_APP = "volt";
@@ -43,6 +44,24 @@ export function programStatus(input: ProgramStatusInput): ProgramStatus | undefi
 	if (input.shown === undefined) return input.held;
 	if (input.shown.working) return { state: "working", app: PROGRAM_STATUS_APP };
 	return { state: input.shown.outcome ?? "idle", app: PROGRAM_STATUS_APP };
+}
+
+/**
+ * The OSC 9;4 progress state of `status`: paused while blocked on the user,
+ * indeterminate while working, error after a failed run; nothing while idle
+ * or done, or with no status.
+ */
+export function terminalProgressOf(status: ProgramStatus | undefined): TerminalProgress | undefined {
+	switch (status?.state) {
+		case "blocked":
+			return "paused";
+		case "working":
+			return "indeterminate";
+		case "error":
+			return "error";
+		default:
+			return undefined;
+	}
 }
 
 /** How a run ended, from its last assistant message's stop reason: an interrupted run leaves no outcome. */

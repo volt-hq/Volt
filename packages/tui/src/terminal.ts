@@ -8,9 +8,6 @@ import { StdinBuffer } from "./stdin-buffer.ts";
 
 const moduleUrl: string | undefined = import.meta.url;
 
-const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
-const TERMINAL_PROGRESS_ACTIVE_SEQUENCE = "\x1b]9;4;3\x07";
-const TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1b]9;4;0;\x07";
 const TERMINAL_ALERT_SEQUENCE = "\x07";
 const MAX_NOTIFICATION_TEXT_LENGTH = 200;
 
@@ -212,9 +209,6 @@ export interface Terminal {
 	// Title operations
 	setTitle(title: string): void; // Set terminal window title
 
-	// Progress indicator (OSC 9;4)
-	setProgress(active: boolean): void;
-
 	// Terminal alert/bell
 	alert(): void;
 
@@ -252,7 +246,6 @@ export class ProcessTerminal implements Terminal {
 	private keyboardProtocolBufferFlushTimer: ReturnType<typeof setTimeout> | undefined;
 	private stdinBuffer: StdinBuffer | undefined;
 	private stdinDataHandler: ((data: string) => void) | undefined;
-	private progressInterval: ReturnType<typeof setInterval> | undefined;
 	private writeLogPath = (() => {
 		const { VOLT_TUI_WRITE_LOG: env = "" } = process.env;
 		if (!env) return "";
@@ -570,10 +563,6 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	stop(): void {
-		if (this.clearProgressInterval()) {
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-		}
-
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
 
@@ -678,22 +667,6 @@ export class ProcessTerminal implements Terminal {
 		process.stdout.write(`\x1b]0;${title}\x07`);
 	}
 
-	setProgress(active: boolean): void {
-		if (active) {
-			// OSC 9;4;3 - indeterminate progress
-			process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
-			if (!this.progressInterval) {
-				this.progressInterval = setInterval(() => {
-					process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
-				}, TERMINAL_PROGRESS_KEEPALIVE_MS);
-			}
-		} else {
-			this.clearProgressInterval();
-			// OSC 9;4;0 - clear progress
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-		}
-	}
-
 	alert(): void {
 		// BEL is the most portable terminal alert: local terminals, Windows Terminal,
 		// Apple Terminal, Linux terminal emulators, and tmux all handle or forward it.
@@ -702,12 +675,5 @@ export class ProcessTerminal implements Terminal {
 
 	notify(title: string, body: string): void {
 		process.stdout.write(buildNotificationSequence(title, body));
-	}
-
-	private clearProgressInterval(): boolean {
-		if (!this.progressInterval) return false;
-		clearInterval(this.progressInterval);
-		this.progressInterval = undefined;
-		return true;
 	}
 }
