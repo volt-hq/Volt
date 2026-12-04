@@ -140,6 +140,6 @@ func (s *Server) writeLinkError(writer http.ResponseWriter, stage string, err er
 		return
 	}
 	_, code, _ := brokerErrorResponse(err, "invalid_attestation_request")
-	s.logger.Warn("subscription link rejected", "stage", stage, "reason", broker.AttestationRejectionReason(err), "code", code)
+	s.logger.Warn("subscription link rejected", attestationRejectionAttributes(err, "stage", stage, "code", code)...)
 	s.writeBrokerError(writer, err, "invalid_attestation_request")
 }

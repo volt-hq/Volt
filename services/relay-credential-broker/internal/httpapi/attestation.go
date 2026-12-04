@@ -24,6 +24,16 @@ type registrationRequest struct {
 // builds the canonical request the App Attest assertion signs. A presented
 // subscription transaction is checked offline here; operations that act on
 // it read Apple's current status themselves.
+// attestationRejectionAttributes adds the bounded rejection reason and, for a
+// launch validation category mismatch, the category the device reported.
+func attestationRejectionAttributes(err error, attributes ...any) []any {
+	attributes = append(attributes, "reason", broker.AttestationRejectionReason(err))
+	if category, ok := appattest.RejectionCategory(err); ok {
+		attributes = append(attributes, "observedCategory", category)
+	}
+	return attributes
+}
+
 func (s *Server) verifyAttestationInput(writer http.ResponseWriter, request *http.Request, body approveClaimRequest) (appattest.Request, broker.AppCheckProof, appstore.Device, bool) {
 	fail := func() (appattest.Request, broker.AppCheckProof, appstore.Device, bool) {
 		return appattest.Request{}, broker.AppCheckProof{}, appstore.Device{}, false
@@ -107,7 +117,7 @@ func (s *Server) handleAttestationRegister(writer http.ResponseWriter, request *
 	}
 	if err = s.broker.RegisterAttestationKey(request.Context(), bound, body.Challenge, object, check, device); err != nil {
 		_, code, _ := brokerErrorResponse(err, "invalid_attestation_request")
-		s.logger.Warn("pairing attestation rejected", "stage", "register", "reason", broker.AttestationRejectionReason(err), "code", code)
+		s.logger.Warn("pairing attestation rejected", attestationRejectionAttributes(err, "stage", "register", "code", code)...)
 		s.writeBrokerError(writer, err, "invalid_attestation_request")
 		return
 	}

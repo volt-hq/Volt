@@ -114,6 +114,33 @@ func TestAuthenticatorFlags(t *testing.T) {
 	}
 }
 
+func TestCategoryMismatchReportsObservedCategory(t *testing.T) {
+	f := makeAttestationFixture(t) // signed metadata reports TestFlight (2)
+	public, err := f.verifier.VerifyAttestation(f.keyID, f.object, f.hash, "4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	production := *f.verifier
+	production.category = 4
+	_, attestationErr := production.VerifyAttestation(f.keyID, f.object, f.hash, "4")
+	_, assertionErr := production.VerifyAssertion(public, f.assertion(t, 1, f.hash), f.hash, "4")
+	for name, err := range map[string]error{"attestation": attestationErr, "assertion": assertionErr} {
+		// The broker wraps verifier errors before they reach the log.
+		wrapped := fmt.Errorf("%w: %w", errors.New("broker"), err)
+		category, ok := RejectionCategory(wrapped)
+		if RejectionReason(wrapped) != "validation_category_mismatch" || !ok || category != 2 {
+			t.Fatalf("%s: reason=%s category=%d ok=%v", name, RejectionReason(wrapped), category, ok)
+		}
+	}
+	_, err = f.verifier.VerifyAttestation(f.keyID, f.object, f.hash, "5")
+	if _, ok := RejectionCategory(err); RejectionReason(err) != "bundle_version_mismatch" || ok {
+		t.Fatal("category reported for another rejection")
+	}
+	if _, ok := RejectionCategory(errors.New("category=2")); ok {
+		t.Fatal("category reported for an arbitrary error")
+	}
+}
+
 func TestAssertionRejectionDiagnostics(t *testing.T) {
 	f := makeAttestationFixtureWithExtensions(t, nil)
 	public, err := f.verifier.VerifyAttestation(f.keyID, f.object, f.hash, "4")

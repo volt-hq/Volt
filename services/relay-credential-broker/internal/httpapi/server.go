@@ -355,7 +355,7 @@ func (s *Server) handleApproveClaim(writer http.ResponseWriter, request *http.Re
 		})
 	if err != nil {
 		_, code, _ := brokerErrorResponse(err, "invalid_app_node_id")
-		s.logger.Warn("pairing attestation rejected", "stage", "approve", "reason", broker.AttestationRejectionReason(err), "code", code)
+		s.logger.Warn("pairing attestation rejected", attestationRejectionAttributes(err, "stage", "approve", "code", code)...)
 		s.writeBrokerError(writer, err, "invalid_app_node_id")
 		return
 	}
