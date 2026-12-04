@@ -104,6 +104,7 @@ export interface SettingsConfig {
 	defaultProjectTrust: DefaultProjectTrust;
 	clearOnShrink: boolean;
 	showTerminalProgress: boolean;
+	programStatus: boolean;
 	turnDoneAlert?: TurnDoneAlert;
 	promptCacheKeepAlive?: PromptCacheKeepAliveConfig;
 	tuiMode: TuiMode;
@@ -163,6 +164,7 @@ export interface SettingsCallbacks {
 	onDefaultProjectTrustChange: (defaultProjectTrust: DefaultProjectTrust) => void;
 	onClearOnShrinkChange: (enabled: boolean) => void;
 	onShowTerminalProgressChange: (enabled: boolean) => void;
+	onProgramStatusChange: (enabled: boolean) => void;
 	onTurnDoneAlertChange?: (mode: TurnDoneAlert) => void;
 	/** `"off"`, or the idle window in minutes (0 = only while work runs). */
 	onPromptCacheKeepAliveChange?: (mode: "off" | number) => void;
@@ -655,6 +657,17 @@ export class SettingsSelectorComponent extends Container {
 			});
 		}
 
+		// Program status toggle (insert after terminal-progress)
+		const terminalProgressIndex = items.findIndex((item) => item.id === "terminal-progress");
+		items.splice(terminalProgressIndex + 1, 0, {
+			id: "program-status",
+			label: "Program status",
+			description:
+				"Tell terminals that support OSC 7501 whether Volt is idle, working, waiting on you, done, or failed",
+			currentValue: config.programStatus ? "true" : "false",
+			values: ["true", "false"],
+		});
+
 		if (callbacks.onPromptCacheKeepAliveChange && config.promptCacheKeepAlive) {
 			const httpIdleTimeoutIndex = items.findIndex((item) => item.id === "http-idle-timeout");
 			const currentValue = formatPromptCacheKeepAlive(config.promptCacheKeepAlive);
@@ -700,6 +713,7 @@ export class SettingsSelectorComponent extends Container {
 			"block-images": "Images",
 			"clear-on-shrink": "Terminal",
 			"terminal-progress": "Terminal",
+			"program-status": "Terminal",
 			"turn-done-alert": "Terminal",
 			"install-telemetry": "Privacy & trust",
 			"default-project-trust": "Privacy & trust",
@@ -812,6 +826,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "terminal-progress":
 						callbacks.onShowTerminalProgressChange(newValue === "true");
+						break;
+					case "program-status":
+						callbacks.onProgramStatusChange(newValue === "true");
 						break;
 					case "turn-done-alert":
 						callbacks.onTurnDoneAlertChange?.(newValue as TurnDoneAlert);

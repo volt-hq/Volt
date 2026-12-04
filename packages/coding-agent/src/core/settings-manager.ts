@@ -52,6 +52,7 @@ export interface TerminalSettings {
 	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
 	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
 	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
+	programStatus?: boolean; // default: true (OSC 7501 program status reports: idle, working, blocked, done, error)
 	turnDoneAlert?: TurnDoneAlert; // default: "off" (bell or desktop notification when a turn finishes while the terminal is unfocused)
 }
 
@@ -1987,6 +1988,23 @@ export class SettingsManager {
 				settings.terminal.showTerminalProgress = enabled;
 			},
 			"showTerminalProgress",
+		);
+	}
+
+	getProgramStatus(): boolean {
+		return this.settings.terminal?.programStatus ?? true;
+	}
+
+	setProgramStatus(enabled: boolean): void {
+		this.updateGlobalSettings(
+			"terminal",
+			(settings) => {
+				if (!settings.terminal) {
+					settings.terminal = {};
+				}
+				settings.terminal.programStatus = enabled;
+			},
+			"programStatus",
 		);
 	}
 
