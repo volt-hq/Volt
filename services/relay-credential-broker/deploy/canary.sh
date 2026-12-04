@@ -256,6 +256,13 @@ deploy_service() {
 		--labels 'service=relay-credential-broker,environment=canary' \
 		"$public_flag" \
 		--quiet
+	# A deploy ships this build, so route all traffic to the latest revision even
+	# if traffic was pinned to a named revision for testing or rollback. A revision
+	# that fails startup makes the deploy above fail, so it never takes traffic.
+	gcloud run services update-traffic "$SERVICE_NAME" \
+		--project "$PROJECT_ID" --region "$REGION" --platform managed \
+		--to-latest \
+		--quiet
 	printf 'deployed %s (%s)\n' "$SERVICE_NAME" "$public_flag"
 }
 
