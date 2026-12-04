@@ -9,7 +9,7 @@ import (
 )
 
 func TestRegression387AttestationDiagnosticBoundary(t *testing.T) {
-	v, err := appattest.NewAppleVerifier("FLCDL5CJU2.com.hansjm10.volt", "production", 2, nil)
+	v, err := appattest.NewAppleVerifier("FLCDL5CJU2.com.hansjm10.volt", "production", []uint32{2}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

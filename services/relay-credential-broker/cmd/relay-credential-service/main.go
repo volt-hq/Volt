@@ -46,7 +46,7 @@ type config struct {
 	AllowedFirebaseAppIDs      []string
 	AppAttestAppID             string
 	AppAttestEnvironment       string
-	AppAttestCategory          uint32
+	AppAttestCategories        []uint32
 	AppStoreMode               string
 	DevelopmentAppStoreProof   string
 	AppStoreRootCertificates   []*x509.Certificate
@@ -161,7 +161,7 @@ func main() {
 	var attestationVerifier broker.AttestationVerifier
 	if configuration.AppStoreMode == "apple" {
 		attestationVerifier, err = appattest.NewAppleVerifier(configuration.AppAttestAppID,
-			configuration.AppAttestEnvironment, configuration.AppAttestCategory, time.Now)
+			configuration.AppAttestEnvironment, configuration.AppAttestCategories, time.Now)
 		if err != nil {
 			logger.Error("configure App Attest verifier", "error", err)
 			os.Exit(2)
@@ -420,7 +420,7 @@ func loadConfig() (config, error) {
 
 	appAttestAppID := strings.TrimSpace(os.Getenv("VOLT_APP_ATTEST_APP_ID"))
 	appAttestEnvironment := "production"
-	var appAttestCategory uint32
+	var appAttestCategories []uint32
 	if appStoreMode == "apple" {
 		// App ID prefix is explicit: Apple's App ID prefix need not equal the
 		// developer Team ID. Do not infer it from a client or an attestation.
@@ -429,9 +429,10 @@ func loadConfig() (config, error) {
 		}
 		switch credentialIssuer {
 		case "https://credentials.volt-cli.dev":
-			appAttestCategory = 4
+			appAttestCategories = []uint32{4}
 		case "https://credentials-canary.volt-cli.dev":
-			appAttestCategory = 2
+			// Canary accepts TestFlight and developer-signed (Xcode) builds.
+			appAttestCategories = []uint32{2, 3}
 			if len(appStoreEnvironments) != 1 || appStoreEnvironments[0] != "Sandbox" {
 				return config{}, errors.New("canary credential issuer requires Sandbox-only App Store receipts")
 			}
@@ -458,7 +459,7 @@ func loadConfig() (config, error) {
 		AllowedFirebaseAppIDs:      allowedFirebaseAppIDs,
 		AppAttestAppID:             appAttestAppID,
 		AppAttestEnvironment:       appAttestEnvironment,
-		AppAttestCategory:          appAttestCategory,
+		AppAttestCategories:        appAttestCategories,
 		AppStoreMode:               appStoreMode,
 		DevelopmentAppStoreProof:   developmentAppStoreProof,
 		AppStoreRootCertificates:   appStoreRootCertificates,
