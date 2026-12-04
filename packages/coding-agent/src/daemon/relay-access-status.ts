@@ -14,7 +14,7 @@ const RELAY_ACCESS_LABELS: Readonly<Record<RelayAccessState, string>> = {
 /** Guidance for states where phones cannot reach this computer through the managed relay. */
 const RELAY_ACCESS_GUIDANCE: Readonly<Partial<Record<RelayAccessState, string>>> = {
 	subscription_inactive:
-		"Renew Volt Pro; Volt reconnects automatically. After renewing, use /remote → Check relay access now.",
+		"Open Volt on a phone with an active Volt Pro subscription to renew or relink it; Volt reconnects automatically. To check sooner, use /remote → Check relay access now.",
 	expired: "Volt retries automatically. Check this computer's network connection.",
 	revocation_pending: "Retry `volt remote credential revoke` when online, then pair again.",
 };

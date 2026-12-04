@@ -45,7 +45,7 @@ describe("relay access status", () => {
 		};
 		const formatted = formatRelayAccessStatus(relay, NOW);
 		expect(formatted.summary).toBe(summary);
-		expect(formatted.guidance).toContain("Renew Volt Pro");
+		expect(formatted.guidance).toContain("renew or relink");
 		expect(formatted.guidance).toContain("Check relay access now");
 	});
 

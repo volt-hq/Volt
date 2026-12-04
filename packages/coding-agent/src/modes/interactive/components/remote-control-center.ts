@@ -425,7 +425,7 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 	},
 	active: {
 		label: "Active",
-		guidance: "Pair another phone using the same subscription. Reset only to start a new enrollment.",
+		guidance: "Pair another phone; it does not need its own subscription. Reset only to start a new enrollment.",
 		tone: "success",
 	},
 	expired: {
@@ -435,9 +435,9 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 		tone: "warning",
 	},
 	subscription_inactive: {
-		label: "Volt Pro subscription inactive",
+		label: "Volt Pro inactive for this computer",
 		guidance:
-			"Renew the existing subscription, then choose Check relay access now; Volt also reconnects automatically. To enroll a different subscribed phone, reset credentials.",
+			"Open Volt on a phone with an active Volt Pro subscription to renew or relink it. Volt reconnects automatically, or choose Check relay access now to check sooner.",
 		tone: "warning",
 	},
 	revocation_pending: {

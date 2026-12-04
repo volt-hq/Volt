@@ -60,17 +60,21 @@ Each app can revoke itself. The host can revoke one app endpoint or the complete
 1. The daemon generates and durably stores a `vpc_` claim secret and `vrr_` host refresh secret.
 2. The daemon creates a bootstrap claim with its node ID and the SHA-256 hashes of those secrets. The broker returns only `claimId` and `expiresAt`.
 3. The reviewed app-facing pairing payload carries `claimId`, never either plaintext daemon secret.
-4. The app generates and stores its own `vrr_` refresh secret, obtains a limited-use App Check token, obtains an App Store-signed device-bound AppTransaction, and approves the claim with its endpoint node ID, refresh-secret hash, signed AppTransaction, and device-verification ID.
-5. The broker verifies Apple's certificate chain, receipt signed time and device digest; verifies a fresh request-bound App Attest assertion and atomically consumes its challenge/counter; queries the App Store Server API; and accepts only configured Volt Pro products in active or billing-grace state. Approval atomically moves the subscription to this daemon, revoking every refresh key on the previously bound daemon, then returns only the new app access JWT.
+4. The app generates and stores its own `vrr_` refresh secret, obtains a limited-use App Check token, obtains an App Store-signed device-bound AppTransaction and its device-signed Volt Pro Transaction, and approves the claim with its endpoint node ID, refresh-secret hash, both signed proofs, and device-verification ID.
+5. The broker verifies Apple's certificate chains, signed times and device digests; verifies a fresh request-bound App Attest assertion and atomically consumes its challenge/counter; queries the App Store Server API for the identity the Volt Pro Transaction names; and creates the grant only for configured Volt Pro products in active or billing-grace state. Approval atomically makes that subscription the new daemon's payer, revoking every refresh key on a daemon that previously held it, then returns only the new app access JWT.
 6. The daemon polls exchange with its claim secret and receives only a host access JWT. Its pre-persisted host refresh secret is now active, and it records the approved app node/endpoint.
 7. The daemon consumes the pairing secret only from that broker-approved app node. Each endpoint presents its own access JWT to the relay, which requires JWT `sub` to equal the Iroh-handshake-proven endpoint ID.
 
 ### Later phone pairing
 
 1. The daemon creates a claim authenticated by its existing host refresh secret.
-2. The app approves with a new app endpoint node ID and app refresh-secret hash.
+2. The app approves with a new app endpoint node ID and app refresh-secret hash. It needs no subscription while the computer's payer is active; an active one it presents becomes the grant's payer, which is how a lapsed computer is relinked.
 3. The broker adds the app endpoint to the existing grant.
 4. Exchange returns the same host endpoint/grant IDs and identifies the newly approved app endpoint.
+
+### Linking a subscription
+
+A paired phone can make its active Volt Pro subscription the computer's payer at any time, for example after renewing under another App Store account. It calls `/v1/grant/subscription` with its app refresh secret, a fresh App Attest assertion and its device-signed Volt Pro Transaction. The newest link or pairing wins; a daemon that held the subscription is revoked.
 
 Refresh never returns or changes the refresh secret. It issues a new access JWT and extends the endpoint's inactivity expiry. Suspended subscriptions record a no-JWT heartbeat so a running daemon does not lose pairing authority during a long lapse. Refresh also reconciles cached Apple status when inactive or past the configured freshness interval, recovering missed renewal, refund, or revocation notifications without putting Apple in the relay data path. A separate, fixed one-hour cooldown limits refresh-triggered reconciliation attempts per Apple identity across all endpoints, replicas, and restarts. PostgreSQL reserves each attempt before calling Apple; failures and cancelled requests consume the cooldown without changing successful-verification time. During cooldown, refresh skips Apple and uses cached entitlement state: active service retains normal JWT throttling, while inactive service returns `402` and records its no-JWT heartbeat. An admitted inactive attempt that encounters an Apple outage returns `503` after its heartbeat; subsequent cooldown requests return cached `402`. Renewal notifications can restore service immediately without waiting for cooldown expiry. Exact approval/exchange retries preserve endpoint and grant identity while issuing a fresh access JWT.
 
@@ -143,8 +147,8 @@ The service uses Application Default Credentials. Its runtime identity needs per
 | Route | Authorization | Result |
 | --- | --- | --- |
 | `POST /v1/pairing-claims` | None for bootstrap | Creates a claim from `{hostNodeId,claimSecretHash,hostRefreshTokenHash}`. |
-| `POST /v1/pairing-claims` | Host refresh bearer | Creates a later-pairing claim from `{claimSecretHash}` under the existing grant. |
-| `POST /v1/pairing-claims/{id}/approve` | Exactly one limited-use App Check header, Apple proof and App Attest assertion | Approves the request-bound fields described in [the design](../../packages/coding-agent/docs/managed-relay-credentials-design.md#approve-claim) and returns app endpoint metadata plus an access JWT. A newer daemon claim moves the subscription and revokes the previous grant. |
+| `POST /v1/pairing-claims` | Host refresh bearer | Creates a later-pairing claim from `{claimSecretHash}` under the existing grant, whatever the grant's subscription status. |
+| `POST /v1/pairing-claims/{id}/approve` | Exactly one limited-use App Check header, Apple proof and App Attest assertion | Approves the request-bound fields described in [the design](../../packages/coding-agent/docs/managed-relay-credentials-design.md#approve-claim) and returns app endpoint metadata plus an access JWT. Bootstrap requires an active subscription proof; an active proof on a later pairing links it as the payer, and a later pairing without one requires the grant's payer to be active. A newer claim moves the subscription and revokes the previous grant. |
 | `POST /v1/pairing-claims/{id}/exchange` | Claim-secret bearer | Returns `202` while pending, then host/app endpoint metadata plus a host access JWT. |
 | `POST /v1/app-store/notifications` | Apple-signed V2 payload | Verifies `{signedPayload}`, reconciles current Apple status, and durably updates the entitlement. Configure this as the App Store Server Notifications V2 URL. |
 | `POST /v1/tokens/refresh` | Endpoint refresh bearer | Extends inactivity and returns a new access JWT only while the bound subscription is active or in billing grace. Inactive subscriptions return `402 subscription_inactive` without deleting refresh authority, with `Retry-After: 15` regardless of suspension duration; Apple reconciliation retains its independent one-hour cooldown. Body must be empty. |
@@ -152,6 +156,8 @@ The service uses Application Default Credentials. Its runtime identity needs per
 | `POST /v1/tokens/revoke` | Endpoint refresh bearer | Idempotently revokes that app endpoint; a host endpoint revokes the complete grant. |
 | `POST /v1/grant/endpoints/revoke` | Host refresh bearer | Idempotently revokes one app `{endpointId}` in the host's grant. |
 | `POST /v1/grant/revoke` | Host refresh bearer | Idempotently revokes the complete daemon identity grant. Body must be empty. |
+| `POST /v1/grant/subscription/challenge` | App refresh bearer and exactly one limited-use App Check header | Issues a single-use `link` challenge for the bearer's endpoint. See [Link subscription](../../packages/coding-agent/docs/managed-relay-credentials-design.md#link-subscription). |
+| `POST /v1/grant/subscription` | App refresh bearer, exactly one limited-use App Check header, Apple proofs and App Attest assertion | Makes the presented active Volt Pro subscription the payer of the bearer's grant and returns `{subscriptionState,entitledUntil}`. |
 | `GET /.well-known/jwks.json` | Public | Returns active and retiring Ed25519 public verification keys. |
 | `GET /livez` | Public | Returns process liveness without checking dependencies. |
 | `GET /readyz` | Public | Returns readiness only while PostgreSQL is reachable. |

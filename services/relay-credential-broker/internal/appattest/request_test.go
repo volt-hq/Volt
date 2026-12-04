@@ -17,7 +17,8 @@ func TestRegression387RequestBinding(t *testing.T) {
 	}
 	mutations := []func(*Request){
 		func(r *Request) { r.Issuer = "https://credentials.volt-cli.dev" },
-		func(r *Request) { r.ClaimID = "another-claim" },
+		func(r *Request) { r.Subject = "another-claim" },
+		func(r *Request) { r.SubscriptionProofHash[1]++ },
 		func(r *Request) { r.HostNodeID = strings.Repeat("c", 64) },
 		func(r *Request) { r.AppNodeID = strings.Repeat("d", 64) },
 		func(r *Request) { r.RefreshHash[1]++ },
@@ -38,6 +39,16 @@ func TestRegression387RequestBinding(t *testing.T) {
 	registration, err := r.Hash("register", challenge)
 	if err != nil || registration == original {
 		t.Fatal("purpose not bound")
+	}
+	link, err := r.Hash("link", challenge)
+	if err != nil || link == original || link == registration {
+		t.Fatal("link purpose not bound")
+	}
+	absent := r
+	absent.SubscriptionProofHash = [32]byte{}
+	withoutSubscription, err := absent.Hash("approve", challenge)
+	if err != nil || withoutSubscription == original {
+		t.Fatal("subscription presence not bound")
 	}
 	other, err := r.Hash("approve", [32]byte{2})
 	if err != nil || other == original {
@@ -67,20 +78,42 @@ func TestRegression387RejectNoncanonicalRequest(t *testing.T) {
 	if _, err := r.Hash("other", [32]byte{1}); err == nil {
 		t.Fatal("accepted unknown purpose")
 	}
+	r.SubscriptionProofHash = [32]byte{}
+	if _, err := r.Hash("link", [32]byte{1}); err == nil {
+		t.Fatal("accepted link without a subscription proof")
+	}
+	if _, err := r.Hash("approve", [32]byte{1}); err != nil {
+		t.Fatalf("approval without a subscription proof: %v", err)
+	}
 }
 
 func testRequest() Request {
 	key := [32]byte{1}
-	return Request{Issuer: "https://credentials-canary.volt-cli.dev", ClaimID: "claim-one",
+	return Request{Issuer: "https://credentials-canary.volt-cli.dev", Subject: "claim-one",
 		HostNodeID: strings.Repeat("a", 64), AppNodeID: strings.Repeat("b", 64),
-		RefreshHash: [32]byte{1}, ProofHash: [32]byte{2}, AppCheckHash: [32]byte{3},
+		RefreshHash: [32]byte{1}, ProofHash: [32]byte{2}, SubscriptionProofHash: [32]byte{4}, AppCheckHash: [32]byte{3},
 		DeviceID: "11111111-1111-4111-8111-111111111111", KeyID: base64.StdEncoding.EncodeToString(key[:]), BundleVersion: "4"}
 }
 
 // This independently generated length-prefixed vector is also pinned in Swift.
 func TestRegression387CrossLanguageRequestVector(t *testing.T) {
-	digest, err := testRequest().Hash("approve", [32]byte{1})
-	if err != nil || fmt.Sprintf("%x", digest) != "e3af4426c781582e77826bc0a25ca98813cab89abd4286053df3eb514d0b6757" {
-		t.Fatalf("cross-language digest: %x %v", digest, err)
+	absent := testRequest()
+	absent.SubscriptionProofHash = [32]byte{}
+	link := testRequest()
+	link.Subject = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	for _, vector := range []struct {
+		name    string
+		request Request
+		purpose string
+		want    string
+	}{
+		{"approve with subscription", testRequest(), "approve", "e17e7c9e94d54b2e90df386017ca06be740b604527485a0c6e4502498936a02f"},
+		{"approve without subscription", absent, "approve", "395e976a50050497a43274b71b6075c716e537c84ceced7ae4925ddb519e3a4c"},
+		{"link", link, "link", "04e1660cc77b61441011ca65215e1a34a87a3e7c54d0828b66745facad73af7e"},
+	} {
+		digest, err := vector.request.Hash(vector.purpose, [32]byte{1})
+		if err != nil || fmt.Sprintf("%x", digest) != vector.want {
+			t.Errorf("%s cross-language digest: %x %v", vector.name, digest, err)
+		}
 	}
 }

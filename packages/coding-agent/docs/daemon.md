@@ -536,9 +536,12 @@ Volt Pro subscriptions, and pending credential resets separately from the
 local daemon endpoint. An endpoint marked ready does not mean relay access is
 active.
 
-Use **Pair a phone** for another phone using the same active subscription. If
-Volt Pro is inactive, renew the existing subscription; the daemon checks again
-automatically and reconnects existing phones without restarting or pairing again.
+Use **Pair a phone** for another phone; it does not need its own subscription.
+If Volt Pro is inactive for this computer, open Volt on a phone with an active
+Volt Pro subscription: renewing on a paired phone, or opening a paired phone
+whose Volt Pro belongs to a different App Store account, relinks that
+subscription to this computer. The daemon checks again automatically and
+reconnects existing phones without restarting or pairing again.
 Automatic checks run every 15 seconds while relay access is paused, regardless
 of how long the subscription has been inactive. **Relay access**
 shows when the next check runs. After renewing, choose **Check relay access now**

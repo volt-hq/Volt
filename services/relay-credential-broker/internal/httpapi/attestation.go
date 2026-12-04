@@ -20,9 +20,13 @@ type registrationRequest struct {
 	Attestation string `json:"attestation"`
 }
 
-func (s *Server) verifyAttestationInput(writer http.ResponseWriter, request *http.Request, body approveClaimRequest) (appattest.Request, broker.AppCheckProof, appstore.Entitlement, bool) {
-	fail := func() (appattest.Request, broker.AppCheckProof, appstore.Entitlement, bool) {
-		return appattest.Request{}, broker.AppCheckProof{}, appstore.Entitlement{}, false
+// verifyAttestationInput verifies App Check and installation evidence, then
+// builds the canonical request the App Attest assertion signs. A presented
+// subscription transaction is checked offline here; operations that act on
+// it read Apple's current status themselves.
+func (s *Server) verifyAttestationInput(writer http.ResponseWriter, request *http.Request, body approveClaimRequest) (appattest.Request, broker.AppCheckProof, appstore.Device, bool) {
+	fail := func() (appattest.Request, broker.AppCheckProof, appstore.Device, bool) {
+		return appattest.Request{}, broker.AppCheckProof{}, appstore.Device{}, false
 	}
 	check, err := s.appCheck.Verify(request)
 	if err != nil || !check.ReplayProtected {
@@ -35,21 +39,31 @@ func (s *Server) verifyAttestationInput(writer http.ResponseWriter, request *htt
 		writeError(writer, http.StatusBadRequest, "invalid_app_refresh_token_hash")
 		return fail()
 	}
-	entitlement, err := s.appStore.VerifyEntitlement(request.Context(), appstore.Proof{SignedAppTransaction: body.SignedAppTransaction, DeviceVerificationID: body.AppStoreDeviceVerificationID})
+	device, err := s.appStore.VerifyDevice(request.Context(), appstore.Proof{SignedAppTransaction: body.SignedAppTransaction, DeviceVerificationID: body.AppStoreDeviceVerificationID})
 	if err != nil {
 		s.writeAppStoreError(writer, err)
 		s.logger.Warn("pairing attestation rejected", "stage", "input", "reason", "app_store")
 		return fail()
 	}
+	var subscriptionProofHash [32]byte
+	if body.SignedSubscriptionTransaction != "" {
+		subscriptionProofHash, err = s.appStore.SubscriptionProofHash(device, body.SignedSubscriptionTransaction)
+		if err != nil {
+			s.writeAppStoreError(writer, err)
+			s.logger.Warn("pairing attestation rejected", "stage", "input", "reason", "app_store_subscription")
+			return fail()
+		}
+	}
 	token, _ := singleHeaderValue(request.Header, "X-Firebase-AppCheck")
-	bound := appattest.Request{Issuer: s.credentialIssuer, ClaimID: request.PathValue("claimID"), HostNodeID: body.HostNodeID,
-		AppNodeID: body.AppNodeID, RefreshHash: [32]byte(refreshHash), ProofHash: entitlement.ApprovalProofHash,
-		DeviceID: body.AppStoreDeviceVerificationID, KeyID: body.KeyID, AppCheckHash: sha256.Sum256([]byte(token)), BundleVersion: body.BundleVersion}
+	bound := appattest.Request{Issuer: s.credentialIssuer, Subject: request.PathValue("claimID"), HostNodeID: body.HostNodeID,
+		AppNodeID: body.AppNodeID, RefreshHash: [32]byte(refreshHash), ProofHash: device.ProofHash,
+		SubscriptionProofHash: subscriptionProofHash, DeviceID: body.AppStoreDeviceVerificationID, KeyID: body.KeyID,
+		AppCheckHash: sha256.Sum256([]byte(token)), BundleVersion: body.BundleVersion}
 	if bound.Validate() != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_attestation_request")
 		return fail()
 	}
-	return bound, broker.AppCheckProof{AppID: check.AppID, JTIHash: check.JTIHash, ExpiresAt: check.ExpiresAt, ReplayProtected: check.ReplayProtected}, entitlement, true
+	return bound, broker.AppCheckProof{AppID: check.AppID, JTIHash: check.JTIHash, ExpiresAt: check.ExpiresAt, ReplayProtected: check.ReplayProtected}, device, true
 }
 
 func (s *Server) handleAttestationChallenge(writer http.ResponseWriter, request *http.Request) {
@@ -87,11 +101,11 @@ func (s *Server) handleAttestationRegister(writer http.ResponseWriter, request *
 		writeError(writer, http.StatusBadRequest, "invalid_attestation_request")
 		return
 	}
-	bound, check, entitlement, ok := s.verifyAttestationInput(writer, request, body.approveClaimRequest)
+	bound, check, device, ok := s.verifyAttestationInput(writer, request, body.approveClaimRequest)
 	if !ok {
 		return
 	}
-	if err = s.broker.RegisterAttestationKey(request.Context(), bound, body.Challenge, object, check, entitlement); err != nil {
+	if err = s.broker.RegisterAttestationKey(request.Context(), bound, body.Challenge, object, check, device); err != nil {
 		_, code, _ := brokerErrorResponse(err, "invalid_attestation_request")
 		s.logger.Warn("pairing attestation rejected", "stage", "register", "reason", broker.AttestationRejectionReason(err), "code", code)
 		s.writeBrokerError(writer, err, "invalid_attestation_request")
@@ -120,11 +134,11 @@ func (s *Server) handleAttestationStatus(writer http.ResponseWriter, request *ht
 		writeError(writer, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	bound, check, entitlement, ok := s.verifyAttestationInput(writer, request, body)
+	bound, check, device, ok := s.verifyAttestationInput(writer, request, body)
 	if !ok {
 		return
 	}
-	registered, err := s.broker.AttestationKeyRegistered(request.Context(), bound, check, entitlement)
+	registered, err := s.broker.AttestationKeyRegistered(request.Context(), bound, check, device)
 	if err != nil {
 		s.writeBrokerError(writer, err, "invalid_attestation_request")
 		return

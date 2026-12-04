@@ -34,26 +34,46 @@ type testAppStoreVerifier struct {
 	now func() time.Time
 }
 
-func (v testAppStoreVerifier) VerifyEntitlement(
+// Test proofs are "<subscription ID>::<suffix>". A subscription ID starting
+// with "inactive-" resolves to an expired subscription.
+func (v testAppStoreVerifier) VerifyDevice(
 	_ context.Context,
 	proof appstore.Proof,
+) (appstore.Device, error) {
+	if _, _, ok := strings.Cut(proof.SignedAppTransaction, "::"); !ok {
+		return appstore.Device{}, appstore.ErrProofInvalid
+	}
+	return appstore.Device{
+		ID:          strings.ToLower(proof.DeviceVerificationID),
+		Environment: "Sandbox",
+		ProofHash:   sha256.Sum256([]byte("device\x00" + proof.SignedAppTransaction)),
+	}, nil
+}
+
+func (v testAppStoreVerifier) SubscriptionProofHash(
+	_ appstore.Device,
+	signedTransaction string,
+) ([32]byte, error) {
+	if _, _, ok := strings.Cut(signedTransaction, "::"); !ok {
+		return [32]byte{}, appstore.ErrProofInvalid
+	}
+	return sha256.Sum256([]byte("subscription\x00" + signedTransaction)), nil
+}
+
+func (v testAppStoreVerifier) VerifySubscription(
+	_ context.Context,
+	device appstore.Device,
+	signedTransaction string,
 ) (appstore.Entitlement, error) {
-	if strings.TrimSpace(proof.SignedAppTransaction) == "" {
-		return appstore.Entitlement{}, appstore.ErrProofInvalid
+	proofHash, err := v.SubscriptionProofHash(device, signedTransaction)
+	if err != nil {
+		return appstore.Entitlement{}, err
 	}
 	now := v.now().UTC()
-	appTransactionID, _, ok := strings.Cut(
-		proof.SignedAppTransaction,
-		"::",
-	)
-	if !ok {
-		return appstore.Entitlement{}, appstore.ErrProofInvalid
-	}
-	proofHash := sha256.Sum256([]byte(proof.SignedAppTransaction))
-	return appstore.Entitlement{
+	appTransactionID, _, _ := strings.Cut(signedTransaction, "::")
+	entitlement := appstore.Entitlement{
 		AppTransactionID:    appTransactionID,
-		ApprovalProofHash:   proofHash,
-		ProofCreatedAt:      now,
+		ProofHash:           proofHash,
 		Environment:         "Sandbox",
 		ProductID:           "com.hansjm10.volt.pro.annual",
 		SubscriptionGroupID: "test-group",
@@ -61,7 +81,12 @@ func (v testAppStoreVerifier) VerifyEntitlement(
 		EntitledUntil:       now.Add(24 * time.Hour),
 		SourceSignedAt:      now,
 		VerifiedAt:          now,
-	}, nil
+	}
+	if strings.HasPrefix(appTransactionID, "inactive-") {
+		entitlement.Status = appstore.StatusExpired
+		entitlement.EntitledUntil = time.Time{}
+	}
+	return entitlement, nil
 }
 
 func (v testAppStoreVerifier) ReconcileEntitlement(

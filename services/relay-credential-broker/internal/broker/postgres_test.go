@@ -230,7 +230,7 @@ func TestNewDaemonRevokesPreviousSubscriptionGrantAndFencesStaleClaim(t *testing
 		t.Fatal(err)
 	}
 	staleEntitlement := latestEntitlement
-	staleEntitlement.ApprovalProofHash = sha256.Sum256(
+	staleEntitlement.ProofHash = sha256.Sum256(
 		[]byte("stale-transfer-proof"),
 	)
 	if _, err := approvePostgresTestClaim(t, service,
@@ -498,8 +498,7 @@ func postgresTestEntitlement(now time.Time, id string) appstore.Entitlement {
 	proofHash := sha256.Sum256([]byte(id + now.String()))
 	return appstore.Entitlement{
 		AppTransactionID:    id,
-		ApprovalProofHash:   proofHash,
-		ProofCreatedAt:      now,
+		ProofHash:           proofHash,
 		Environment:         "Sandbox",
 		ProductID:           "com.hansjm10.volt.pro.annual",
 		SubscriptionGroupID: "test-group",
