@@ -309,3 +309,65 @@ Not verified: Firestore, FCM and App Check against live services. That needs a d
 ### What remains
 
 The Zod, broker and Forge items above are unchanged, and so is the 2026-12-30 recheck date.
+
+## Recheck 2026-12-04
+
+The recheck scheduled for 2026-12-30, done early for [#1118](https://github.com/volt-hq/Volt/issues/1118) on `cb9eea59c` because the [2026-12-03 scheduled run](https://github.com/volt-hq/Volt/actions/runs/47075060137) reported new findings in the shipped shrinkwrap. No deployment, publication, repository-setting change or alert dismissal was performed.
+
+### Updates taken
+
+| Package | Before | After | Graphs | Advisories no longer reported |
+| --- | --- | --- | --- | --- |
+| `cross-spawn` (direct pin) | 7.0.6 | 7.1.2 | root, shrinkwrap | [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) |
+| `cross-spawn` (under a development-only `execa` 1.0.0) | 6.0.6 | 6.0.10 | root | [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m) |
+| `glob` (direct pin) | 14.0.3 | 14.0.7 | root, shrinkwrap | [GHSA-qxr8-q827-836c](https://github.com/advisories/GHSA-qxr8-q827-836c) |
+| `minimatch` (direct pin) | 11.0.4 | 11.0.10 | root, shrinkwrap | [GHSA-cf2h-pxjq-68xw](https://github.com/advisories/GHSA-cf2h-pxjq-68xw), [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), [GHSA-hqmv-qgp3-jx75](https://github.com/advisories/GHSA-hqmv-qgp3-jx75) |
+| `ws` (through `openai`, `@google/genai`, `@mistralai/mistralai`) | 8.21.0 | 8.23.1 | root, shrinkwrap | [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr) |
+| `ws` (through `miniflare`, new parent-scoped override) | 8.21.0 | 8.23.1 | site | [GHSA-37g9-w4hg-h9qr](https://github.com/advisories/GHSA-37g9-w4hg-h9qr) |
+| `websocket-driver` (through `@firebase/database` and `faye-websocket`) | 0.7.5 | 0.8.3 | Firebase functions | [GHSA-c4gv-fww2-jp3r](https://github.com/advisories/GHSA-c4gv-fww2-jp3r), [GHSA-v36f-rjg3-3v46](https://github.com/advisories/GHSA-v36f-rjg3-3v46), [GHSA-9g4r-f5gq-qjrr](https://github.com/advisories/GHSA-9g4r-f5gq-qjrr), [GHSA-7487-9gcw-9w8w](https://github.com/advisories/GHSA-7487-9gcw-9w8w), [GHSA-v674-7268-hvqh](https://github.com/advisories/GHSA-v674-7268-hvqh), [GHSA-j7r2-xppq-m353](https://github.com/advisories/GHSA-j7r2-xppq-m353) |
+
+- **The released v0.9.1 contains all four shrinkwrap findings.** Its shrinkwrap pins `cross-spawn` 7.0.6, `glob` 14.0.3, `minimatch` 11.0.4 and `ws` 8.21.0. The fix reaches users with the next release.
+- **The new `minimatch` and `glob` pull in newer transitive packages.** `brace-expansion` moves from 5.0.12 to 5.1.2 and `@isaacs/nonrecursive-glob-match` from 1.0.3 to 1.1.0. Neither adds a dependency or an install script. The shrinkwrap stays at 274 packages.
+- **The site override is temporary.** Every `wrangler` release up to 4.170.0 resolves a `miniflare` that pins `ws` at exactly 8.21.0. `wrangler` 4.171.0 moves it to 8.23.1, but it was published on 2026-12-03 and `min-release-age=2` excludes it. The override sits next to the existing `undici` and `sharp` ones and only changes the one `ws` entry. Drop it when `wrangler` is next bumped.
+- **`websocket-driver` 0.8.3 also moves `websocket-extensions` from 0.1.4 to 0.3.0.** No other Firebase lock entry changes.
+
+No update adds an install script. The repository `.npmrc` (`min-release-age=2`) applied to every resolution. The site and Firebase locks were resolved from isolated manifest and lock snapshots.
+
+### npm results
+
+"Before" is the 2026-12-03 scheduled run; no lock changed between that run and `cb9eea59c`. "After" is `node scripts/audit-dependencies.mjs` on this change.
+
+| Graph | Before | After | Residual advisory |
+| --- | --- | --- | --- |
+| Root workspaces | 6 (1 critical, 4 high, 1 moderate) | 2 high | Zod v3 through the sandbox runtime |
+| Shipped shrinkwrap | 4 (1 critical, 2 high, 1 moderate) | 0 | None reported |
+| Sandbox standalone | 2 high | 2 high | Zod v3 through the sandbox runtime |
+| Firebase functions | 1 critical | 0 | None reported |
+| Site | 3 high | 0 | None reported |
+| Gondolin standalone | 0 | 0 | None reported |
+| With-deps standalone | 0 | 0 | None reported |
+| Custom-provider-anthropic standalone | 0 | 0 | None reported |
+
+The scheduled audit still fails on the root and sandbox graphs and on the broker job.
+
+### Verification
+
+Run on macOS with Node 26.4.0 and npm 11.17.0 unless noted.
+
+- `node scripts/generate-coding-agent-shrinkwrap.mjs`, then `--check`: passed, **274 packages, including 11 platform entries**.
+- From `packages/coding-agent`, the tests covering the `cross-spawn`, `glob` and `minimatch` callers (`child-process`, `model-resolver`, `package-manager`, `package-manager-script-policy`, `package-manager-stdio`, `store-inspector-plan`, `store-subprocess-env`, `review-state`, `review-work`): **237 passed**.
+- `ws`: nothing under `packages/*/src` imports it; the Codex WebSocket transport uses the global `WebSocket`. From the root install, `ws` 8.23.1 completed a local round trip with per-message deflate, and `openai/realtime/ws` loads.
+- Firebase functions, on Node 22.23.5 and npm 10.9.9 from an isolated copy: `npm ci --ignore-scripts`, `npm run check` and the **68** function tests passed. A local `faye-websocket` server and client exchanged a short and a 200,000-byte message over `websocket-driver` 0.8.3, and `@firebase/database-compat/standalone` loads. The function itself does not use Realtime Database.
+- Site: `npm ci --ignore-scripts` and `npm run build` passed, **39 pages**, with the six spacing tests. A Miniflare worker served a WebSocket upgrade and echoed a message through workerd with `ws` 8.23.1. Nothing was deployed.
+- `npm run check`: passed.
+
+### Follow-ups
+
+- **Zod v3 through `@anthropic-ai/sandbox-runtime`.** Unchanged. 0.0.83 is still the latest release and still depends on `zod ^3.25.0`; [anthropics/sandbox-runtime#778](https://github.com/anthropics/sandbox-runtime/issues/778) is open with no update since 2026-11-18. Not in the shipped shrinkwrap.
+- **Firebase UUID ([#1116](https://github.com/volt-hq/Volt/issues/1116)).** Closed on 2026-12-01 by the follow-up above. The `websocket-driver` finding is separate and reached the lock through `@firebase/database`.
+- **Broker Go modules ([#1115](https://github.com/volt-hq/Volt/issues/1115)).** Open, no pull request. The 2026-12-03 scheduled run on Go 1.27.4 reported 11 advisories, the same count as 2026-11-29, including [GO-2026-6974](https://pkg.go.dev/vuln/GO-2026-6974) and [GO-2026-6975](https://pkg.go.dev/vuln/GO-2026-6975). Not changed here.
+- **Forge metadata ([#845](https://github.com/volt-hq/Volt/issues/845)).** [GHSA-86w9-cpqp-85rv](https://github.com/advisories/GHSA-86w9-cpqp-85rv) was updated on 2026-12-01 and now lists `<= 1.4.0` as vulnerable with 1.4.1 patched, so the installed 1.4.4 is outside its range and the metadata discrepancy recorded above no longer holds. The Gondolin example still pins 0.12.0; 0.14.0 drops `node-forge` and was not taken here. Whether #845 can close is left to the maintainer.
+
+Reachability was not assessed for any advisory above.
+
+Recheck when upstream releases appear, or no later than **2027-01-04**.
