@@ -532,9 +532,15 @@ Registration updates the workspace list but does not move the current
 conversation or modify the parent workspace.
 
 For managed relays, **Relay access** reports enrollment, token expiry, inactive
-Volt Pro subscriptions, and pending credential resets separately from the
-local daemon endpoint. An endpoint marked ready does not mean relay access is
-active.
+Volt Pro subscriptions, revoked credentials, and pending credential resets
+separately from the local daemon endpoint. An endpoint marked ready does not
+mean relay access is active.
+
+If relay access shows **Revoked by the credential service**, the service no
+longer accepts this computer's relay credential (for example, its grant was
+revoked or unused for too long). Volt stops retrying. Choose **Reset credentials
+and pair again…** (or run `volt remote credential revoke`), then pair a phone
+with an active Volt Pro subscription.
 
 Use **Pair a phone** for another phone; it does not need its own subscription.
 If Volt Pro is inactive for this computer, open Volt on a phone with an active
@@ -827,8 +833,8 @@ supported.
   wrapper version when discoverable. For managed relays, `relayCredential.state`
   reports relay access and `relayCredential.nextRefreshAt` the next automatic
   check. Both daemon and remote status exit nonzero unless phone transport is
-  `ready` and managed relay access is not `expired`, `subscription_inactive`, or
-  `revocation_pending`, except that `volt daemon status` exits 0 when the build
+  `ready` and managed relay access is not `expired`, `subscription_inactive`,
+  `revoked`, or `revocation_pending`, except that `volt daemon status` exits 0 when the build
   has no phone transport (`native_binding_missing`); local daemon
   workspace/client maintenance remains available while it is not ready.
 - The TUI refuses to start because the daemon runs another Volt version → see

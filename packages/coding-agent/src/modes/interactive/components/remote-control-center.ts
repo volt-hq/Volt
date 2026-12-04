@@ -440,6 +440,11 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 			"Open Volt on a phone with an active Volt Pro subscription to renew or relink it. Volt reconnects automatically, or choose Check relay access now to check sooner.",
 		tone: "warning",
 	},
+	revoked: {
+		label: "Revoked by the credential service",
+		guidance: "Volt stopped retrying. Reset credentials, then pair a phone with an active Volt Pro subscription.",
+		tone: "error",
+	},
 	revocation_pending: {
 		label: "Credential reset pending",
 		guidance: "Retry the reset when online. Pairing is blocked until the old relay credentials are revoked.",
@@ -454,6 +459,7 @@ function relayAccessNeedsRecovery(status: RemoteStatus): boolean {
 function supportsSafePairing(status: RemoteStatus): boolean {
 	return (
 		status.relayCredential?.state !== "subscription_inactive" &&
+		status.relayCredential?.state !== "revoked" &&
 		status.relayCredential?.state !== "revocation_pending" &&
 		status.relayCredential?.state !== "pairing" &&
 		isRemoteTransportPairingAvailable(status.remoteTransport)

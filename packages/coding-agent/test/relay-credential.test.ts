@@ -8,6 +8,7 @@ import {
 	exchangeIrohManagedRelayCredentialClaim,
 	type IrohManagedRelayCredential,
 	type IrohManagedRelayCredentialClaim,
+	IrohRelayCredentialRevokedError,
 	IrohRelayCredentialSubscriptionInactiveError,
 	managedRelayCredentialFailureRetryMs,
 	managedRelayCredentialPendingRetryMs,
@@ -33,7 +34,13 @@ let responseMode:
 	| "subscription-inactive"
 	| "oversized"
 	| "redirect"
-	| "revoke" = "normal";
+	| "revoke"
+	| "refresh-error" = "normal";
+let refreshError: { status: number; contentType: string; body: string } = {
+	status: 401,
+	contentType: "application/json",
+	body: "{}",
+};
 let observedRequest: { url?: string; method?: string; authorization?: string; body: string } | undefined;
 let redirectedRequestCount = 0;
 
@@ -104,6 +111,11 @@ beforeAll(async () => {
 			if (responseMode === "revoke") {
 				response.writeHead(204);
 				response.end();
+				return;
+			}
+			if (responseMode === "refresh-error") {
+				response.writeHead(refreshError.status, { "content-type": refreshError.contentType });
+				response.end(refreshError.body);
 				return;
 			}
 			if (responseMode === "subscription-inactive") {
@@ -285,6 +297,36 @@ describe("managed relay credential lifecycle", () => {
 			expect((error as IrohRelayCredentialSubscriptionInactiveError).retryAfterMs).toBe(3_600_000);
 		}
 		expect(original.refreshToken).toBe(`vrr_${"d".repeat(43)}`);
+	});
+
+	it("treats only the broker's rejected-secret codes as a revoked credential", async () => {
+		responseMode = "refresh-error";
+		const json = "application/json";
+		for (const [status, error] of [
+			[401, "refresh_token_invalid"],
+			[410, "refresh_token_expired"],
+		] as const) {
+			refreshError = { status, contentType: json, body: JSON.stringify({ error }) };
+			await expect(refreshIrohManagedRelayCredential(credential())).rejects.toBeInstanceOf(
+				IrohRelayCredentialRevokedError,
+			);
+		}
+		// Anything else stays an ordinary, retryable failure.
+		for (const retryable of [
+			{ status: 401, contentType: json, body: JSON.stringify({ error: "refresh_token_required" }) },
+			{ status: 410, contentType: json, body: JSON.stringify({ error: "refresh_token_invalid" }) },
+			{ status: 401, contentType: "text/html", body: "<html>proxy</html>" },
+			{ status: 401, contentType: json, body: JSON.stringify({ error: "refresh_token_invalid", extra: 1 }) },
+			{ status: 403, contentType: json, body: JSON.stringify({ error: "refresh_token_invalid" }) },
+		]) {
+			refreshError = retryable;
+			const rejection = await refreshIrohManagedRelayCredential(credential()).then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(rejection).toBeInstanceOf(Error);
+			expect(rejection).not.toBeInstanceOf(IrohRelayCredentialRevokedError);
+		}
 	});
 
 	it("rejects an oversized chunked refresh response", async () => {

@@ -13,6 +13,17 @@ const RETRY_JITTER_RATIO = 0.2;
 const MAX_RATE_LIMIT_RETRY_AFTER_SECONDS = 60;
 const MAX_SUBSCRIPTION_RETRY_AFTER_SECONDS = 24 * 60 * 60;
 
+/**
+ * The credential service rejected the refresh secret as invalid or expired, so no
+ * retry can succeed. Relay access needs a credential reset and a new pairing.
+ */
+export class IrohRelayCredentialRevokedError extends Error {
+	constructor() {
+		super("The credential service no longer accepts this computer's relay credential");
+		this.name = "IrohRelayCredentialRevokedError";
+	}
+}
+
 export class IrohRelayCredentialSubscriptionInactiveError extends Error {
 	readonly retryAfterMs: number;
 
@@ -383,6 +394,24 @@ export async function refreshIrohManagedRelayCredential(
 			throw new Error("relay credential subscription response is invalid");
 		}
 		throw new IrohRelayCredentialSubscriptionInactiveError(retryAfterSeconds * 1000);
+	}
+	// Only the broker's exact codes are terminal; any other 401 or 410 stays retryable.
+	if (
+		(response.status === 401 || response.status === 410) &&
+		isJSONContentType(response.headers.get("content-type"))
+	) {
+		const body = expectExactRecord(
+			JSON.parse(await readBoundedResponse(response)),
+			["error"],
+			"relay credential refresh error response",
+		);
+		if (
+			(response.status === 401 && body.error === "refresh_token_invalid") ||
+			(response.status === 410 && body.error === "refresh_token_expired")
+		) {
+			throw new IrohRelayCredentialRevokedError();
+		}
+		throw new Error(`relay credential refresh failed with status ${response.status}`);
 	}
 	if (response.status !== 200 || !isJSONContentType(response.headers.get("content-type"))) {
 		await cancelResponseBody(response);

@@ -12,6 +12,7 @@ describe("relay access status", () => {
 		["active", true],
 		["expired", false],
 		["subscription_inactive", false],
+		["revoked", false],
 		["revocation_pending", false],
 	] as const)("treats %s relay access as ready=%s when transport is ready", (state, ready) => {
 		expect(isRemoteAccessReady({ remoteTransport: READY, relayCredential: { state } })).toBe(ready);
@@ -53,6 +54,11 @@ describe("relay access status", () => {
 		expect(formatRelayAccessStatus({ state: "expired", nextRefreshAt: NOW + 2_000 }, NOW)).toEqual({
 			summary: "expired · next check in 2s",
 			guidance: "Volt retries automatically. Check this computer's network connection.",
+		});
+		// A revoked credential is never retried, so no next check is shown.
+		expect(formatRelayAccessStatus({ state: "revoked", nextRefreshAt: NOW + 60_000 }, NOW)).toEqual({
+			summary: "revoked by the credential service",
+			guidance: expect.stringContaining("volt remote credential revoke"),
 		});
 		expect(formatRelayAccessStatus({ state: "revocation_pending" }, NOW)).toEqual({
 			summary: "credential reset pending",

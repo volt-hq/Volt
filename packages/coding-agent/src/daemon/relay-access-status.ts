@@ -8,6 +8,7 @@ const RELAY_ACCESS_LABELS: Readonly<Record<RelayAccessState, string>> = {
 	active: "active",
 	expired: "expired",
 	subscription_inactive: "subscription inactive",
+	revoked: "revoked by the credential service",
 	revocation_pending: "credential reset pending",
 };
 
@@ -16,12 +17,13 @@ const RELAY_ACCESS_GUIDANCE: Readonly<Partial<Record<RelayAccessState, string>>>
 	subscription_inactive:
 		"Open Volt on a phone with an active Volt Pro subscription to renew or relink it; Volt reconnects automatically. To check sooner, use /remote → Check relay access now.",
 	expired: "Volt retries automatically. Check this computer's network connection.",
+	revoked: "Volt stopped retrying. Run `volt remote credential revoke`, then pair a phone again.",
 	revocation_pending: "Retry `volt remote credential revoke` when online, then pair again.",
 };
 
 /**
  * Phone access is ready when local transport is ready and managed relay access,
- * if configured, is not expired, suspended, or awaiting a reset. Unpaired and
+ * if configured, is not expired, suspended, revoked, or awaiting a reset. Unpaired and
  * pairing are setup states and do not count as unavailable.
  */
 export function isRemoteAccessReady(status: {
