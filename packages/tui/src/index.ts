@@ -117,6 +117,8 @@ export {
 	parseKey,
 	setKittyProtocolActive,
 } from "./keys.ts";
+// Program status reports (OSC 7501)
+export { type ProgramStatus, type ProgramStatusBlockedKind, programStatusSequence } from "./program-status.ts";
 // Declarative spec-to-component reconciler
 export {
 	type ViewNode,

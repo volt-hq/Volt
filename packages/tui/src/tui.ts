@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { isKeyRelease } from "./keys.ts";
+import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
 import {
 	concatRenderFrames,
 	createRenderFrame,
@@ -267,6 +268,8 @@ export class Container implements Component {
  * TUI - Main class for managing terminal UI with differential rendering
  */
 const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
+const OSC133_PROMPT_MARK = /\x1b\]133;A(?:\x07|\x1b\\)/;
+const PROGRAM_STATUS_CLEAR = programStatusSequence(undefined);
 
 /** Composite overlay content into a terminal line at a fixed column. */
 export function compositeTuiLine(
@@ -328,6 +331,12 @@ export interface TUI extends Component {
 	hasOverlay(): boolean;
 	start(): void;
 	stop(options?: TuiStopOptions): void;
+	/**
+	 * Report `status` to the terminal (OSC 7501) while started, again on each
+	 * start and after any frame that draws an OSC 133 prompt mark;
+	 * `undefined` clears a status that was sent.
+	 */
+	setProgramStatus(status: ProgramStatus | undefined): void;
 	renderNow(force?: boolean): void;
 	requestRender(force?: boolean): void;
 	suspendRendering(): RenderSuspensionLease;
@@ -377,6 +386,10 @@ export abstract class TuiBase extends Container implements TUI {
 	private pendingOsc11BackgroundQueries: PendingOsc11BackgroundQuery[] = [];
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
+	private terminalStarted = false;
+	private programStatus: ProgramStatus | undefined;
+	/** The OSC 7501 report last written, the clear included; none before the first. */
+	private programStatusWritten: string | undefined;
 	private previousTerminalDeviceAttributes: ((attributes: readonly number[]) => void) | undefined;
 	private readonly terminalDeviceAttributesHandler = (attributes: readonly number[]): void => {
 		const capabilitiesChanged = applyDeviceAttributes(attributes);
@@ -449,6 +462,12 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	protected writeRenderBuffer(data: string): void {
+		// A terminal drops working and blocked records at a new prompt (OSC 133 A): restate the status in the same write.
+		if (this.programStatus !== undefined && OSC133_PROMPT_MARK.test(data)) {
+			const sequence = programStatusSequence(this.programStatus);
+			data += sequence;
+			this.programStatusWritten = sequence;
+		}
 		this.renderWriteCount++;
 		this.renderByteCount += Buffer.byteLength(data);
 		this.terminal.write(data);
@@ -818,6 +837,9 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}
+		this.terminalStarted = true;
+		// While stopped, a shell prompt or another program may have replaced the record.
+		this.writeProgramStatus(true);
 		this.queryCellSize();
 		this.requestRender();
 	}
@@ -860,9 +882,31 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminal.write("\x1b[16t");
 	}
 
+	setProgramStatus(status: ProgramStatus | undefined): void {
+		this.programStatus = status;
+		this.writeProgramStatus(false);
+	}
+
+	/** Write the status when it changed since the last report, or when `restate`; a clear only after a status was sent. */
+	private writeProgramStatus(restate: boolean): void {
+		if (!this.terminalStarted) return;
+		const written = this.programStatusWritten;
+		let sequence: string;
+		if (this.programStatus !== undefined) {
+			sequence = programStatusSequence(this.programStatus);
+			if (!restate && sequence === written) return;
+		} else {
+			if (written === undefined || written === PROGRAM_STATUS_CLEAR) return;
+			sequence = PROGRAM_STATUS_CLEAR;
+		}
+		this.programStatusWritten = sequence;
+		this.terminal.write(sequence);
+	}
+
 	stop(options: TuiStopOptions = {}): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		this.terminalStarted = false;
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
 		this.cancelRenderTimer();

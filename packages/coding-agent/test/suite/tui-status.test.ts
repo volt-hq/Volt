@@ -385,3 +385,155 @@ describe("extension panels from the store", () => {
 		},
 	);
 });
+
+type FatalAccess = { handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> };
+
+/** The root OSC 7501 record the terminal holds, as one following the protocol's drop rule at OSC 133 A keeps it. */
+async function waitForProgramStatus(tui: TuiModeFixture, expected: Record<string, string> | undefined): Promise<void> {
+	await vi.waitFor(async () => expect(await tui.terminal.programStatus()).toEqual(expected), { timeout: 10_000 });
+}
+
+describe("the TUI's program status (OSC 7501)", () => {
+	const app = "volt";
+
+	it("reports idle once the conversation shows, working through a run that draws prompt marks, then done", async () => {
+		const { harness, tui, session } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app });
+
+		const reply = held("finished the work");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForProgramStatus(tui, { state: "working", app });
+
+		// A full redraw draws every visible prompt mark again; a terminal drops working at each unless the status follows.
+		const reportedWorking = tui.terminal.programStatusEvents.length;
+		tui.ui.requestRender(true);
+		await tui.terminal.waitForRender();
+		expect(tui.terminal.programStatusEvents.slice(reportedWorking)).toContainEqual({ type: "prompt" });
+		expect(await tui.terminal.programStatus()).toEqual({ state: "working", app });
+
+		reply.release();
+		await run;
+		await waitForProgramStatus(tui, { state: "done", app });
+	});
+
+	it("reports idle after an interrupted run and error after a failed one", async () => {
+		const { harness, tui, session } = await start({ globalSettings: { retry: { enabled: false } } });
+		const reply = held("never shown");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForProgramStatus(tui, { state: "working", app });
+		tui.terminal.sendInput(ESCAPE);
+		reply.release();
+		await run;
+		await waitForProgramStatus(tui, { state: "idle", app });
+
+		harness.faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "overloaded", retryable: false, message: "overloaded_error" },
+			}),
+		]);
+		await session.prompt("fail now");
+		await waitForProgramStatus(tui, { state: "error", app });
+	});
+
+	it("reports blocked on a question while request_user_input asks, then done", async () => {
+		const { harness, tui, session } = await start();
+		const question = {
+			questions: [
+				{
+					id: "scope",
+					header: "Scope",
+					question: "Which clients should this cover?",
+					options: [
+						{ label: "CLI first", description: "Keep the first change focused." },
+						{ label: "All clients", description: "Include phone and RPC." },
+					],
+				},
+			],
+		};
+		harness.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("request_user_input", question), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Proceeding with CLI first."),
+		]);
+		const run = session.prompt("Ask me something");
+		await waitForScreen(tui, "Which clients should this cover?");
+		await waitForProgramStatus(tui, { state: "blocked", kind: "question", app });
+
+		tui.terminal.sendInput(ENTER);
+		await run;
+		await waitForProgramStatus(tui, { state: "done", app });
+	});
+
+	it("reports blocked on permission while an approval or an extension's confirmation waits", async () => {
+		const confirming: ExtensionDefinition = {
+			manifest: { id: "confirm-ext", displayName: "Confirm" },
+			factory: (volt) => {
+				volt.registerCommand("proceed", {
+					handler: async (_args, ctx) => {
+						await ctx.ui.confirm("Proceed?", "Continue with the change?");
+					},
+				});
+			},
+		};
+		const { harness, tui, session } = await start({ extensions: [confirming] });
+		await waitForProgramStatus(tui, { state: "idle", app });
+
+		const approval = harness.startup.session.hostActions.run(
+			{ action: "test.action", title: "Approve the action?" },
+			async () => ({ outcome: "completed" }),
+		);
+		await waitForScreen(tui, "Approve the action?");
+		await waitForProgramStatus(tui, { state: "blocked", kind: "permission", app });
+		tui.terminal.sendInput(ENTER);
+		await approval;
+		await waitForProgramStatus(tui, { state: "idle", app });
+
+		const proceeding = session.prompt("/proceed");
+		await waitForScreen(tui, "Continue with the change?");
+		await waitForProgramStatus(tui, { state: "blocked", kind: "permission", app });
+		tui.terminal.sendInput(ENTER);
+		await proceeding;
+		await waitForProgramStatus(tui, { state: "idle", app });
+	});
+
+	it("reports idle in the conversation the TUI moves to, not the outcome of the one it left", async () => {
+		const { harness, tui, session } = await start({ responses: ["first reply"] });
+		await session.prompt("first prompt");
+		await waitForProgramStatus(tui, { state: "done", app });
+
+		const ref = await harness.storeSession();
+		expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
+		await waitForProgramStatus(tui, { state: "idle", app });
+	});
+
+	it("clears the status when the TUI quits", async () => {
+		const { tui } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		tui.mode.stop("resume-hint");
+		await waitForProgramStatus(tui, undefined);
+		expect(tui.terminal.programStatusEvents.at(-1)).toEqual({ type: "report", body: "state=clear" });
+	});
+
+	it("leaves error when the TUI exits on a fatal error", async () => {
+		const { tui, access } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		await (access as unknown as FatalAccess).handleFatalRuntimeError("Volt lost its conversation", new Error("gone"));
+		await waitForProgramStatus(tui, { state: "error", app });
+		expect(process.exit).toHaveBeenCalledWith(1);
+	});
+
+	it("writes no program status when terminal.programStatus is off", async () => {
+		const { tui, session } = await start({ globalSettings: { terminal: { programStatus: false } } });
+		await session.prompt("hello");
+		await waitForScreen(tui, "faux-1");
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.programStatusEvents.filter((event) => event.type === "report")).toEqual([]);
+	});
+});
