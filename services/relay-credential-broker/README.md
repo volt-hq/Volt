@@ -247,6 +247,8 @@ cd services/relay-credential-broker
 
 Cloud Run is private by default. The deployed canary uses `VOLT_CREDENTIAL_CANARY_PUBLIC=1` after the original custom domain became certificate-ready and the single-instance public request budgets were active. Normal confirmed simulator enrollment, broker approval/exchange, relayed reconnect after app cold start, app endpoint revocation, and host grant revocation have passed against the deployed stack. The script never deletes infrastructure, rotates database authority, or changes DNS.
 
+Build and deploy from a clean checkout of the merged commit: the image tag is the checkout's `HEAD`, so building from a branch ships a pre-merge image. `deploy` replaces every environment variable, so it needs the `VOLT_APP_STORE_CANARY_*` identifiers and `VOLT_CREDENTIAL_CANARY_PUBLIC=1` for the public canary; copy the current values from the live revision. After `gcloud run deploy`, the script routes all traffic to the latest revision, overriding any pin to a named revision. A revision that fails startup fails the deploy and never takes traffic. To roll back, run `gcloud run services update-traffic relay-credential-broker-canary --region us-central1 --project volt-3fae7 --to-revisions <revision>=100`; the next deploy clears that pin. A binary that predates migrations a newer revision applied cannot start against that database.
+
 `credentials-canary.volt-cli.dev` maps to the canary Cloud Run service. Authoritative DNS for `credentials.volt-cli.dev` points to the separate production HTTPS load balancer. Cloud Run retains a dormant production-hostname mapping to the canary service as rollback metadata, but it is not in the authoritative DNS path. Each broker revision still has one scalar `VOLT_CREDENTIAL_ISSUER` and one scalar `VOLT_CREDENTIAL_AUDIENCE`; request hostname does not select claims, and dual issuer/audience operation is unsupported.
 
 The canary authority cutover completed on 2026-08-23:
@@ -270,6 +272,26 @@ The production authority cutover completed on 2026-08-23:
 - Fresh simulator enrollment passed explicit identity confirmation, temporary App Check debug-token approval and revocation, broker approval/exchange, independently verified node-bound 900-second EdDSA JWT claims, explicit refresh, cold app relaunch with fresh authenticated RPC connections, app endpoint revocation, host grant revocation, revoked-refresh denial, and local authority cleanup.
 
 Production rollback must retain the production database and key authority. DNS rollback to the canary service or restoring the pre-strict relay binary is invalid after production grants exist.
+
+### Production deploys
+
+There is no production deploy script. Deploy the exact image digest accepted on canary and change nothing else; production traffic stays pinned to a named revision.
+
+1. Check whether the image adds migrations (`internal/database/migrations`) the production database lacks. If it does, take an on-demand backup first: `gcloud sql backups create --instance volt-relay-credentials-production --project volt-3fae7 --description "pre-deploy <commit>"`. Once the new revision starts, earlier binaries cannot start against the migrated database, so rollback needs a restore.
+2. Create the revision without traffic, changing only the image:
+
+   ```sh
+   gcloud run services update relay-credential-broker-production \
+     --region us-central1 --project volt-3fae7 \
+     --image us-central1-docker.pkg.dev/volt-3fae7/relay-services/relay-credential-broker-canary@sha256:<digest> \
+     --revision-suffix prod-<commit> --no-traffic
+   ```
+
+3. Confirm the revision is Ready (startup runs migrations and fails on any mismatch) and that its issuer, audience, and KMS key version are unchanged.
+4. Move traffic: `gcloud run services update-traffic relay-credential-broker-production --region us-central1 --project volt-3fae7 --to-revisions relay-credential-broker-production-prod-<commit>=100`.
+5. Through `https://credentials.volt-cli.dev`, confirm `/readyz` and `/.well-known/jwks.json` return 200 with the production key and an unknown route returns 404.
+
+Revision `relay-credential-broker-production-prod-28d599d5a` (2026-12-04, migrations 0006 and 0007) followed this procedure after on-demand backup `1796392932543`.
 
 ### Production cost suspension
 
