@@ -9,9 +9,6 @@ ALTER TABLE pairing_attestation_keys DROP COLUMN app_transaction_id;
 ALTER TABLE endpoints
     ADD COLUMN attestation_key_id text
     REFERENCES pairing_attestation_keys(key_id) ON DELETE SET NULL;
--- Key pruning and privacy scoping look keys up by referencing endpoint.
-CREATE INDEX endpoints_attestation_key
-    ON endpoints (attestation_key_id) WHERE attestation_key_id IS NOT NULL;
 
 -- A challenge is bound either to a pairing claim (register, approve) or to the
 -- paired app endpoint that links a subscription to its grant (link).
