@@ -29,7 +29,7 @@ const directories: string[] = [];
 afterEach(async () => {
 	vi.restoreAllMocks();
 	// Newest first: a reopened session holds the log an earlier harness rereads.
-	for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	// Asynchronously, so handles Windows closes on the event loop (watchers, exited Git processes) are released.
 	for (const directory of directories.splice(0)) {
 		await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
