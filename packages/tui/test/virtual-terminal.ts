@@ -53,6 +53,8 @@ export class VirtualTerminal implements Terminal {
 	readonly terminalProgressEvents: string[] = [];
 	/** OSC 7577 report bodies (the text after `7577;`), in the order they were parsed. */
 	readonly programResumeReports: string[] = [];
+	/** OSC 7 working directory URLs (the text after `7;`), in the order they were parsed. */
+	readonly workingDirectoryReports: string[] = [];
 
 	constructor(columns = 80, rows = 24) {
 		this._columns = columns;
@@ -68,6 +70,10 @@ export class VirtualTerminal implements Terminal {
 		});
 		this.xterm.parser.registerOscHandler(7501, (data) => {
 			this.programStatusEvents.push({ type: "report", body: data });
+			return true;
+		});
+		this.xterm.parser.registerOscHandler(7, (data) => {
+			this.workingDirectoryReports.push(data);
 			return true;
 		});
 		this.xterm.parser.registerOscHandler(7577, (data) => {

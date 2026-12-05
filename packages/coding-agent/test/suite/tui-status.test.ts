@@ -9,7 +9,9 @@
  */
 
 import { createHash } from "node:crypto";
+import { hostname } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { PlanningState } from "@hansjm10/volt-protocol";
 import type { TerminalProgress } from "@hansjm10/volt-tui";
@@ -794,5 +796,33 @@ describe("the TUI's program resume (OSC 7577)", () => {
 		await waitForProgramStatus(tui, { state: "idle", app: "volt" });
 		await waitForScreen(tui, "faux-1");
 		expect(tui.terminal.programResumeReports).toEqual([]);
+	});
+});
+
+describe("the TUI's working directory (OSC 7)", () => {
+	/** The local path each OSC 7 report names; every report names this host. */
+	function reportedPaths(tui: TuiModeFixture): string[] {
+		const prefix = `file://${hostname()}/`;
+		return tui.terminal.workingDirectoryReports.map((href) => {
+			expect(href.startsWith(prefix)).toBe(true);
+			return fileURLToPath(`file:///${href.slice(prefix.length)}`);
+		});
+	}
+
+	it("reports the conversation's directory once it shows, and the process's own as it stops", async () => {
+		const { harness, tui } = await start();
+		await vi.waitFor(() => expect(reportedPaths(tui)).toEqual([harness.startup.cwd]), { timeout: 10_000 });
+
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(reportedPaths(tui)).toEqual([harness.startup.cwd, process.cwd()]);
+	});
+
+	it("reports nothing when terminal.reportWorkingDirectory is off", async () => {
+		const { tui } = await start({ globalSettings: { terminal: { reportWorkingDirectory: false } } });
+		await waitForScreen(tui, "faux-1");
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.workingDirectoryReports).toEqual([]);
 	});
 });

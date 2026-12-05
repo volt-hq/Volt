@@ -105,6 +105,7 @@ export interface SettingsConfig {
 	clearOnShrink: boolean;
 	showTerminalProgress: boolean;
 	programStatus: boolean;
+	reportWorkingDirectory: boolean;
 	turnDoneAlert?: TurnDoneAlert;
 	promptCacheKeepAlive?: PromptCacheKeepAliveConfig;
 	tuiMode: TuiMode;
@@ -165,6 +166,7 @@ export interface SettingsCallbacks {
 	onClearOnShrinkChange: (enabled: boolean) => void;
 	onShowTerminalProgressChange: (enabled: boolean) => void;
 	onProgramStatusChange: (enabled: boolean) => void;
+	onReportWorkingDirectoryChange: (enabled: boolean) => void;
 	onTurnDoneAlertChange?: (mode: TurnDoneAlert) => void;
 	/** `"off"`, or the idle window in minutes (0 = only while work runs). */
 	onPromptCacheKeepAliveChange?: (mode: "off" | number) => void;
@@ -669,6 +671,17 @@ export class SettingsSelectorComponent extends Container {
 			values: ["true", "false"],
 		});
 
+		// Working directory toggle (insert after program-status)
+		const programStatusIndex = items.findIndex((item) => item.id === "program-status");
+		items.splice(programStatusIndex + 1, 0, {
+			id: "report-working-directory",
+			label: "Report working directory",
+			description:
+				"Tell the terminal the conversation's directory (OSC 7), so a new tab or split opens there; Volt reports the shell's again when it quits or suspends",
+			currentValue: config.reportWorkingDirectory ? "true" : "false",
+			values: ["true", "false"],
+		});
+
 		if (callbacks.onPromptCacheKeepAliveChange && config.promptCacheKeepAlive) {
 			const httpIdleTimeoutIndex = items.findIndex((item) => item.id === "http-idle-timeout");
 			const currentValue = formatPromptCacheKeepAlive(config.promptCacheKeepAlive);
@@ -715,6 +728,7 @@ export class SettingsSelectorComponent extends Container {
 			"clear-on-shrink": "Terminal",
 			"terminal-progress": "Terminal",
 			"program-status": "Terminal",
+			"report-working-directory": "Terminal",
 			"turn-done-alert": "Terminal",
 			"install-telemetry": "Privacy & trust",
 			"default-project-trust": "Privacy & trust",
@@ -830,6 +844,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "program-status":
 						callbacks.onProgramStatusChange(newValue === "true");
+						break;
+					case "report-working-directory":
+						callbacks.onReportWorkingDirectoryChange(newValue === "true");
 						break;
 					case "turn-done-alert":
 						callbacks.onTurnDoneAlertChange?.(newValue as TurnDoneAlert);

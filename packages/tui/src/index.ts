@@ -236,3 +236,9 @@ export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
 export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";
 // Utilities
 export { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./utils.ts";
+// Working directory reports (OSC 7, OSC 9;9)
+export {
+	readsConEmuWorkingDirectory,
+	type WorkingDirectoryContext,
+	workingDirectorySequence,
+} from "./working-directory.ts";

@@ -32,6 +32,7 @@ import {
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
+import { type WorkingDirectoryContext, workingDirectorySequence } from "./working-directory.ts";
 
 /**
  * Component interface - all components must implement this
@@ -272,6 +273,11 @@ export class Container implements Component {
 const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
 const OSC133_PROMPT_MARK = /\x1b\]133;A(?:\x07|\x1b\\)/;
 const PROGRAM_STATUS_CLEAR = programStatusSequence(undefined);
+/** The host, platform, and terminal the reported directories belong to. */
+function workingDirectoryContext(): WorkingDirectoryContext {
+	return { hostname: os.hostname(), platform: process.platform, env: process.env };
+}
+
 /** Ghostty drops a progress state it has not heard about for about 15 seconds, and asks for an update at least once a second. */
 const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
 
@@ -349,6 +355,14 @@ export interface TUI extends Component {
 	 */
 	setProgramResume(resume: ProgramResume | undefined): void;
 	/**
+	 * Report `cwd` to the terminal as the directory a new tab or split opens in
+	 * (OSC 7, and OSC 9;9 where it is read) while started, again on each start;
+	 * `undefined` and `stop()` report the process's own directory again in
+	 * place of one that was reported, which a shell without integration never
+	 * corrects.
+	 */
+	setWorkingDirectory(cwd: string | undefined): void;
+	/**
 	 * Show `progress` in the terminal (OSC 9;4) while started, rewritten every
 	 * second (a terminal may drop a state it has not heard about) and on each
 	 * start; `undefined` and `stop()` clear a state that was shown.
@@ -410,6 +424,9 @@ export abstract class TuiBase extends Container implements TUI {
 	private programResume: ProgramResume | undefined;
 	/** The OSC 7577 command last reported; none before the first and once cleared. */
 	private programResumeWritten: ProgramResume | undefined;
+	private workingDirectory: string | undefined;
+	/** The directory last reported; none before the first, once the process's own was reported again, and while stopped. */
+	private workingDirectoryWritten: string | undefined;
 	/** The OSC 9;4 state to show while started. */
 	private terminalProgress: TerminalProgress | undefined;
 	/** The OSC 9;4 state the terminal shows; none before the first, once cleared, and while stopped. */
@@ -868,6 +885,8 @@ export abstract class TuiBase extends Container implements TUI {
 		this.writeProgramStatus(true);
 		// While stopped, another program the shell ran may have replaced the record.
 		this.writeProgramResume(true);
+		// Stopping reported the process's own directory again.
+		this.writeWorkingDirectory();
 		// Stopping cleared the progress state; show it again.
 		if (this.terminalProgress !== undefined) this.showTerminalProgress();
 		this.queryCellSize();
@@ -942,6 +961,31 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminal.write(programResumeSequence({ ...ownership, token: written.token, clear: true }));
 	}
 
+	setWorkingDirectory(cwd: string | undefined): void {
+		this.workingDirectory = cwd;
+		this.writeWorkingDirectory();
+	}
+
+	/** Report the directory when it differs from the last report; without one, the process's own in place of a report. */
+	private writeWorkingDirectory(): void {
+		if (!this.terminalStarted) return;
+		const cwd = this.workingDirectory;
+		if (cwd === this.workingDirectoryWritten) return;
+		if (cwd === undefined) {
+			this.restoreWorkingDirectory();
+			return;
+		}
+		this.workingDirectoryWritten = cwd;
+		this.terminal.write(workingDirectorySequence(cwd, workingDirectoryContext()));
+	}
+
+	/** Report the process's own directory again in place of one that was reported. */
+	private restoreWorkingDirectory(): void {
+		if (this.workingDirectoryWritten === undefined) return;
+		this.workingDirectoryWritten = undefined;
+		this.terminal.write(workingDirectorySequence(process.cwd(), workingDirectoryContext()));
+	}
+
 	setProgramStatus(status: ProgramStatus | undefined): void {
 		this.programStatus = status;
 		this.writeProgramStatus(false);
@@ -1009,6 +1053,9 @@ export abstract class TuiBase extends Container implements TUI {
 			if (this.terminalColorSchemeNotificationsEnabled) {
 				this.terminal.write("\x1b[?2031l");
 			}
+			// The shell (or the next program) runs in the process's directory, not the reported one. The next start reports it
+			// again.
+			this.restoreWorkingDirectory();
 			this.beforeTerminalStop(options);
 			this.terminal.showCursor();
 			this.terminal.stop();

@@ -713,6 +713,10 @@ export class InteractiveMode {
 	/** The TUI quit and cleared its resume command: nothing reports it again. */
 	private programResumeFinal = false;
 
+	// Working directory (OSC 7)
+	/** The directory the TUI reports now, handed to each renderer it starts. */
+	private reportedWorkingDirectory: string | undefined;
+
 	// Shutdown state
 	private shutdownRequested = false;
 	private turnDoneAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
@@ -845,6 +849,7 @@ export class InteractiveMode {
 		this.catalogs = new TuiCatalogs(this.store, () => {
 			this.updateTerminalTitle();
 			this.syncProgramResume();
+			this.syncWorkingDirectory();
 			this.ui.requestRender();
 		});
 		this.store.subscribe((change) => this.onStoreChange(change));
@@ -4055,6 +4060,25 @@ export class InteractiveMode {
 		this.ui.setProgramResume(this.reportedProgramResume);
 	}
 
+	/**
+	 * Report the shown conversation's directory to the terminal (OSC 7), so a
+	 * new tab or split opens there, when `terminal.reportWorkingDirectory` is
+	 * on: from the catalogs, read again after each move to another
+	 * conversation (`/resume`, `/worktree`). While the directory is unread, the
+	 * last report stands; the TUI reports the process's own directory again
+	 * when it stops (a quit or a suspend).
+	 */
+	private syncWorkingDirectory(): void {
+		if (this.settingsManager.getReportWorkingDirectory()) {
+			const cwd = this.catalogs.conversationInfo?.cwd;
+			if (cwd === undefined) return;
+			this.reportedWorkingDirectory = cwd;
+		} else {
+			this.reportedWorkingDirectory = undefined;
+		}
+		this.ui.setWorkingDirectory(this.reportedWorkingDirectory);
+	}
+
 	/** A run started: the working indicator times it from its start. */
 	private runStarted(startedAt: number): void {
 		this.quitConfirmation = undefined;
@@ -5301,6 +5325,7 @@ export class InteractiveMode {
 		// also after its own prompt marks.
 		nextUi.setProgramStatus(this.reportedProgramStatus);
 		nextUi.setProgramResume(this.reportedProgramResume);
+		nextUi.setWorkingDirectory(this.reportedWorkingDirectory);
 		nextUi.setTerminalProgress(this.reportedTerminalProgress);
 		if (startRenderer) nextUi.start();
 		this.setupGlobalInputRouting();
@@ -5507,6 +5532,7 @@ export class InteractiveMode {
 					clearOnShrink: settingsManager.getClearOnShrink(),
 					showTerminalProgress: settingsManager.getShowTerminalProgress(),
 					programStatus: settingsManager.getProgramStatus(),
+					reportWorkingDirectory: settingsManager.getReportWorkingDirectory(),
 					turnDoneAlert: settingsManager.getTurnDoneAlert(),
 					promptCacheKeepAlive: {
 						enabled: keepAlive !== "off",
@@ -5654,6 +5680,10 @@ export class InteractiveMode {
 					onProgramStatusChange: (enabled) => {
 						settingsManager.setProgramStatus(enabled);
 						this.syncProgramStatus();
+					},
+					onReportWorkingDirectoryChange: (enabled) => {
+						settingsManager.setReportWorkingDirectory(enabled);
+						this.syncWorkingDirectory();
 					},
 					onTurnDoneAlertChange: (mode) => {
 						settingsManager.setTurnDoneAlert(mode);
