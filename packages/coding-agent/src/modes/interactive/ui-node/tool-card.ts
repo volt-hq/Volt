@@ -110,6 +110,9 @@ const WORK_STATUS_TOKENS: Readonly<Record<string, UiNodeToken>> = {
 	interrupted: "muted",
 };
 
+/** Work statuses whose time still runs: their elapsed time shows in whole seconds, as the clock ticks it. */
+const LIVE_WORK_STATUSES: ReadonlySet<string> = new Set(["running", "cancelling", "suspended"]);
+
 /** The call's state as a glyph, as steps and work items show theirs. */
 function stateGlyph(state: ToolCardState, isError: boolean): string {
 	if (state === "done") return isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
@@ -147,7 +150,12 @@ function workNodes(work: ToolCardWork, expanded: boolean): UiNode[] {
 		{ text: ` · ${work.title.replace(/\s+/g, " ").trim()}` },
 		...(work.elapsedMs === undefined
 			? []
-			: [{ text: ` · ${formatDuration(work.elapsedMs)}`, token: "muted" as const }]),
+			: [
+					{
+						text: ` · ${formatDuration(work.elapsedMs, { wholeSeconds: LIVE_WORK_STATUSES.has(work.status) })}`,
+						token: "muted" as const,
+					},
+				]),
 	];
 	return [
 		{ type: "text", key: `work:${work.workId}`, text: line },
@@ -305,7 +313,10 @@ export class ToolCard implements Component {
 			presentation.showsDuration === true &&
 			elapsedMs !== undefined &&
 			(state === "running" || elapsedMs >= DURATION_DISPLAY_THRESHOLD_MS);
-		if (showsElapsed) meta.push(theme.fg("dim", `(${formatDuration(elapsedMs)})`));
+		// A running call's time ticks once a second, so it shows whole seconds; a finished one shows tenths.
+		if (showsElapsed) {
+			meta.push(theme.fg("dim", `(${formatDuration(elapsedMs, { wholeSeconds: state === "running" })})`));
+		}
 		if (meta.length === 0) return [truncateToWidth(glyph + this.title(titleWidth), width, "…")];
 		const suffix = meta.join(" ");
 		const fullWidth = styledTextWidth(presentation.title);

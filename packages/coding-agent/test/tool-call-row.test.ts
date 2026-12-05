@@ -199,7 +199,7 @@ describe("host-presented tool rows", () => {
 		];
 		component.invalidate();
 		let rendered = text(component);
-		expect(rendered).toContain("Running · npm test · 18.0s");
+		expect(rendered).toContain("Running · npm test · 18s");
 		expect(rendered).toContain("Tests 12 passed");
 		expect(rendered).not.toContain("old line");
 		component.setExpanded(true);
@@ -261,10 +261,10 @@ describe("host-presented tool rows", () => {
 		const { component } = row("steps", present, { args: {}, argsComplete: true, state: "running" });
 		let rendered = text(component);
 		expect(rendered).toContain("first  2.5s");
-		expect(rendered).toContain("second  busy · 2.0s");
+		expect(rendered).toContain("second  busy · 2s");
 		vi.setSystemTime(13_000);
 		rendered = text(component);
-		expect(rendered).toContain("second  busy · 5.0s");
+		expect(rendered).toContain("second  busy · 5s");
 		component.dispose();
 	});
 

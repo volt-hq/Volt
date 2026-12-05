@@ -127,7 +127,7 @@ describe("background job cards", () => {
 		card.invalidate();
 		rendered = text(card);
 		// Polling for the job's start advanced the fake clock a little past its start.
-		expect(rendered).toMatch(/Running · vitest --run test\/background-jobs\.test\.ts · 1\d\.\ds/);
+		expect(rendered).toMatch(/Running · vitest --run test\/background-jobs\.test\.ts · 1\ds/);
 		expect(rendered).toContain("Tests 12 passed (12)");
 		expect(rendered).not.toContain("old line");
 		card.setExpanded(true);
