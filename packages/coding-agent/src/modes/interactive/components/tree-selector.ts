@@ -773,7 +773,7 @@ class TreeList implements Component {
 			renderedRows.push({ gutter, body, anchorCol, bodyWidth: visibleWidth(body), isSelected });
 		}
 
-		lines.push(...renderHorizontalViewport(renderedRows, width));
+		for (const line of renderHorizontalViewport(renderedRows, width)) lines.push(line);
 		lines.push(
 			truncateToWidth(
 				theme.fg("muted", `  (${this.selectedIndex + 1}/${this.filteredNodes.length})${this.getStatusLabels()}`),
@@ -1203,12 +1203,12 @@ class TreeHelp implements Component {
 				continue;
 			}
 
-			lines.push(...wrapTextWithAnsi(currentLine.trimEnd(), availableWidth));
+			for (const line of wrapTextWithAnsi(currentLine.trimEnd(), availableWidth)) lines.push(line);
 			currentLine = visibleWidth(`${indent}${item}`) <= availableWidth ? `${indent}${item}` : item;
 		}
 
 		if (currentLine) {
-			lines.push(...wrapTextWithAnsi(currentLine.trimEnd(), availableWidth));
+			for (const line of wrapTextWithAnsi(currentLine.trimEnd(), availableWidth)) lines.push(line);
 		}
 
 		return createRenderFrame(lines.map((line) => theme.fg("muted", line)));
@@ -1299,7 +1299,9 @@ class LabelInput implements Component, Focusable {
 		const indent = "  ";
 		const availableWidth = width - indent.length;
 		lines.push(truncateToWidth(`${indent}${theme.fg("muted", "Label (empty to remove):")}`, width));
-		lines.push(...this.input.render(availableWidth).lines.map((line) => truncateToWidth(`${indent}${line}`, width)));
+		for (const line of this.input.render(availableWidth).lines) {
+			lines.push(truncateToWidth(`${indent}${line}`, width));
+		}
 		lines.push(
 			truncateToWidth(
 				`${indent}${keyHint("tui.select.confirm", "save")}  ${keyHint("tui.select.cancel", "cancel")}`,

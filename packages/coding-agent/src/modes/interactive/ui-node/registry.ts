@@ -136,7 +136,7 @@ class KeyValueView implements Component {
 			const prefix = truncateToWidth(`${label}: `, Math.max(1, Math.floor(width / 2)), "…");
 			const indent = visibleWidth(prefix);
 			const value = wrapStyledText(item.value, Math.max(1, width - indent), this.semantic);
-			lines.push(...value.map((line, index) => `${index === 0 ? prefix : " ".repeat(indent)}${line}`));
+			for (const [index, line] of value.entries()) lines.push(`${index === 0 ? prefix : " ".repeat(indent)}${line}`);
 		}
 		return createRenderFrame(lines);
 	}

@@ -61,7 +61,7 @@ export class DiffView implements Component {
 		const { lines, lineNumbers = true, wrap = false } = this.props;
 		const shown = this.props.maxLines === undefined ? lines : lines.slice(0, Math.max(0, this.props.maxLines));
 		const digits = lineNumbers
-			? Math.max(1, ...shown.map((line) => String(Math.max(line.oldLine ?? 0, line.newLine ?? 0)).length))
+			? shown.reduce((max, line) => Math.max(max, String(Math.max(line.oldLine ?? 0, line.newLine ?? 0)).length), 1)
 			: 0;
 		const gutterWidth = lineNumbers && width >= digits * 2 + 12 ? digits * 2 + 2 : 0;
 		const output: string[] = [];

@@ -68,7 +68,7 @@ export class Table implements Component {
 		const { columns, rows } = this.props;
 		if (columns.length === 0) return [];
 		const natural = columns.map((column, index) =>
-			Math.max(styledTextWidth(column.header), ...rows.map((row) => styledTextWidth(row[index] ?? ""))),
+			rows.reduce((max, row) => Math.max(max, styledTextWidth(row[index] ?? "")), styledTextWidth(column.header)),
 		);
 		const available = Math.max(columns.length, width - COLUMN_GAP.length * (columns.length - 1));
 		const minimums = columns.map((column, index) => Math.min(natural[index]!, Math.max(1, column.minWidth ?? 1)));

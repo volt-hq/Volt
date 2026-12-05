@@ -42,8 +42,9 @@ export function readCompactionOutcome(details: unknown): CompactionOutcome {
 		return Number.isSafeInteger(end) ? [{ start: request.startedAt, end }] : [];
 	});
 	if (timed.length > 0 && timed.length === records.length) {
-		const durationMs =
-			Math.max(...timed.map((request) => request.end)) - Math.min(...timed.map((request) => request.start));
+		const end = timed.reduce((max, request) => Math.max(max, request.end), timed[0]!.end);
+		const start = timed.reduce((min, request) => Math.min(min, request.start), timed[0]!.start);
+		const durationMs = end - start;
 		if (durationMs >= 1000) outcome.durationMs = durationMs;
 	}
 

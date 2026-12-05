@@ -320,7 +320,7 @@ export function prepareSixelRaster(raster: RgbaRaster): IndexedSixelRaster {
 			if (splitIndex === -1) break;
 			const split = splitColorBox(boxes[splitIndex]!);
 			if (!split) break;
-			boxes.splice(splitIndex, 1, ...split);
+			boxes.splice(splitIndex, 1, split[0], split[1]);
 		}
 		colors = boxes.map(representativeColor);
 	}

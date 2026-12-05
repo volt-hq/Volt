@@ -16,6 +16,12 @@
 			}
 		}
 	},
+	"overrides": [
+		{
+			"includes": ["packages/tui/src/**/*.ts", "packages/coding-agent/src/modes/interactive/**/*.ts"],
+			"plugins": ["./biome-plugins/no-spread-call-arguments.grit"]
+		}
+	],
 	"formatter": {
 		"enabled": true,
 		"formatWithErrors": false,
