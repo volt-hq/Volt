@@ -16,6 +16,33 @@ if [ $? -ne 0 ]; then
   exit 1
 fi
 
+# Release security tests are slow and read only release surfaces, so run them only when those change.
+# CI runs them on every pull request.
+RUN_RELEASE_SECURITY=0
+for file in $STAGED_FILES; do
+  case "$file" in
+    scripts/*|.github/*|.husky/*|package.json|package-lock.json|.npmrc|LICENSE|BETA-READINESS.md|\
+    site/*|compliance/*|services/*|packages/*/package.json|packages/*/LICENSE|\
+    packages/coding-agent/npm-shrinkwrap.json|packages/coding-agent/THIRD-PARTY-NOTICES.md|\
+    packages/coding-agent/BINARY-CAPABILITIES.md|packages/coding-agent/docs/*|packages/coding-agent/native/*|\
+    packages/coding-agent/examples/remote/firebase-push-relay/*|packages/coding-agent/src/core/remote/iroh/*|\
+    packages/coding-agent/src/daemon/relay-deployments.ts|packages/coding-agent/src/daemon/iroh-endpoint-ticket.ts|\
+    packages/protocol/contract/*)
+      RUN_RELEASE_SECURITY=1
+      break
+      ;;
+  esac
+done
+
+if [ $RUN_RELEASE_SECURITY -eq 1 ]; then
+  echo "Running release security checks..."
+  npm run check:release-security
+  if [ $? -ne 0 ]; then
+    echo "❌ Release security checks failed."
+    exit 1
+  fi
+fi
+
 RUN_BROWSER_SMOKE=0
 for file in $STAGED_FILES; do
   case "$file" in
