@@ -82,6 +82,8 @@ export interface WorktreeToolHost {
 	daemon(): SessionWorktreeDaemon | undefined;
 	/** Move the conversation's work to `target`, or home for undefined. Resolves once the runtime follows. */
 	move(target: WorkDirectoryEntryData | undefined): Promise<void>;
+	/** How many commands and background jobs of the conversation still run in the worktree at `root`. */
+	holders(root: string): number;
 }
 
 export interface WorktreeToolOptions {
@@ -253,6 +255,15 @@ async function exit(host: WorktreeToolHost, params: WorktreeToolInput): Promise<
 		return exitResult({ ...left, removed: false, kept: "this conversation did not create it" });
 	}
 	if (params.keep === true) return exitResult({ ...left, removed: false, kept: "keep was requested" });
+	const running = host.holders(worktreeRoot);
+	if (running > 0) {
+		const what = running === 1 ? "a command or background job" : `${running} commands or background jobs`;
+		return exitResult({
+			...left,
+			removed: false,
+			kept: `${what} of this conversation still run${running === 1 ? "s" : ""} there`,
+		});
+	}
 	const daemon = host.daemon();
 	if (daemon?.remove === undefined) {
 		return exitResult({ ...left, removed: false, kept: "the volt daemon is not reachable to remove it" });

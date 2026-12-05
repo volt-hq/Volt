@@ -31,13 +31,19 @@ export interface SessionWorkDirectoryHost {
 /**
  * The worktree the conversation works in, and what the session holds while it
  * does: the shared lock that keeps the daemon from removing it, and the lease
- * on its Git context provider. Every path that ends the session's hold on a
- * worktree goes through `moveTo` or `close`, so none can leave either behind.
+ * on its Git context provider. Commands and background jobs started in a
+ * worktree hold its lock too (`hold`), so it stays locked after the
+ * conversation leaves until they finish. Every path that ends the session's
+ * hold on a worktree goes through `moveTo`, a hold's release, or `close`, so
+ * none can leave either behind.
  */
 export class SessionWorkDirectory {
 	private readonly host: SessionWorkDirectoryHost;
 	private _state: WorkDirectoryEntryData | undefined;
+	/** The lock on the worktree the conversation works in. */
 	private lock: WorktreeLock | undefined;
+	/** The worktrees commands and jobs of the session still run in, by resolved root: one lock each, shared with `lock`. */
+	private readonly holds = new Map<string, { lock: WorktreeLock; count: number }>();
 	private lease: (GitContextProviderLease & { cwd: string; baseRef?: string }) | undefined;
 
 	constructor(host: SessionWorkDirectoryHost) {
@@ -62,27 +68,50 @@ export class SessionWorkDirectory {
 	lockFor(target: WorkDirectoryEntryData | undefined): WorktreeLock | undefined {
 		const root = target?.worktreeRoot;
 		if (root === undefined) return undefined;
-		const held = this.lock;
-		if (held !== undefined && resolvePath(held.root) === resolvePath(root)) return held;
-		let lock: FileLock | undefined;
-		try {
-			lock = tryAcquireWorktreeLock(this.host.agentDir, root, true);
-		} catch (error) {
-			throw new Error(`Cannot lock the worktree ${root}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-		if (lock === undefined) throw new Error(`The worktree ${root} is being removed.`);
-		return { root, lock };
+		return this.heldLock(root) ?? this.acquire(root);
 	}
 
 	/** Release a lock `lockFor` returned for a move that did not happen. */
 	discard(lock: WorktreeLock | undefined): void {
-		if (lock !== undefined && lock !== this.lock) lock.lock.close();
+		this.closeUnheld(lock);
+	}
+
+	/**
+	 * Keep the worktree at `root` locked while a command or background job of
+	 * the session runs there, also after the conversation leaves it. Throws
+	 * when the worktree is being removed. Returns the release, which is
+	 * idempotent. Nothing to hold for undefined (home).
+	 */
+	hold(root: string | undefined): () => void {
+		if (root === undefined) return () => {};
+		const key = resolvePath(root);
+		const lock = this.heldLock(root) ?? this.acquire(root);
+		const entry = this.holds.get(key);
+		if (entry === undefined) this.holds.set(key, { lock, count: 1 });
+		else entry.count++;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			const current = this.holds.get(key);
+			// `close` already released it.
+			if (current?.lock !== lock) return;
+			if (--current.count > 0) return;
+			this.holds.delete(key);
+			this.closeUnheld(lock);
+		};
+	}
+
+	/** How many commands and background jobs of the session still hold the worktree at `root`. */
+	holders(root: string): number {
+		return this.holds.get(resolvePath(root))?.count ?? 0;
 	}
 
 	/**
 	 * Point the cwd-bound runtime at `target` (home for undefined), holding
 	 * `lock` (by default, one taken here) on its worktree. A worktree it leaves
-	 * is unlocked once nothing of the session runs there any longer.
+	 * is unlocked once nothing of the session runs there any longer: at once,
+	 * or when the last `hold` on it is released.
 	 */
 	async moveTo(target: WorkDirectoryEntryData | undefined, lock = this.lockFor(target)): Promise<void> {
 		this._state = target === undefined || target.worktreeRoot === undefined ? undefined : { ...target };
@@ -93,26 +122,54 @@ export class SessionWorkDirectory {
 			this.host.retargetTools(state === undefined ? this.host.homeWorkRoot : state.path);
 			await this.retargetGitContext(state);
 		} finally {
-			if (previousLock !== undefined && previousLock !== lock) previousLock.lock.close();
+			if (previousLock !== lock) this.closeUnheld(previousLock);
 		}
 	}
 
 	/**
-	 * Release what the session holds on its worktree: the provider lease at
-	 * once, the lock once a provider the release disposed stopped its scans,
-	 * which hold the worktree as their cwd. The state stays. Idempotent.
+	 * Release what the session holds on worktrees: the provider lease at once,
+	 * the locks, those of commands and jobs still running included, once a
+	 * provider the release disposed stopped its scans, which hold the worktree
+	 * as their cwd. The state stays. Idempotent.
 	 */
 	async close(): Promise<void> {
 		const lease = this.lease;
-		const lock = this.lock;
+		const locks = new Set([this.lock, ...[...this.holds.values()].map((entry) => entry.lock)]);
 		this.lease = undefined;
 		this.lock = undefined;
+		this.holds.clear();
 		try {
 			lease?.release();
 			await lease?.provider.waitForClosed();
 		} finally {
-			lock?.lock.close();
+			for (const lock of locks) lock?.lock.close();
 		}
+	}
+
+	/** The lock the session holds on the worktree at `root`, for its work or a hold. */
+	private heldLock(root: string): WorktreeLock | undefined {
+		const key = resolvePath(root);
+		if (this.lock !== undefined && resolvePath(this.lock.root) === key) return this.lock;
+		return this.holds.get(key)?.lock;
+	}
+
+	/** A new shared lock on the worktree at `root`; throws when it is being removed. */
+	private acquire(root: string): WorktreeLock {
+		let lock: FileLock | undefined;
+		try {
+			lock = tryAcquireWorktreeLock(this.host.agentDir, root, true);
+		} catch (error) {
+			throw new Error(`Cannot lock the worktree ${root}: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (lock === undefined) throw new Error(`The worktree ${root} is being removed.`);
+		return { root, lock };
+	}
+
+	/** Close `lock` unless the conversation works there or a hold keeps it. */
+	private closeUnheld(lock: WorktreeLock | undefined): void {
+		if (lock === undefined || lock === this.lock) return;
+		if (this.holds.get(resolvePath(lock.root))?.lock === lock) return;
+		lock.lock.close();
 	}
 
 	/**

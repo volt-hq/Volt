@@ -21,6 +21,8 @@ import { SessionManager } from "../../src/core/session-manager.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
 import { SubagentManager } from "../../src/core/subagents/manager.ts";
+import type { BashOperations } from "../../src/core/tools/bash.ts";
+import * as nativeTools from "../../src/core/tools/index.ts";
 import type { ControlWorktreeStatus } from "../../src/daemon/control-protocol.ts";
 import type { SessionWorktreeCreateOptions, SessionWorktreeDaemon } from "../../src/daemon/session-worktree.ts";
 import { tryAcquireWorktreeLock } from "../../src/daemon/worktree-lock.ts";
@@ -116,6 +118,39 @@ function fakeDaemon(
 			removed.push(id);
 		},
 	};
+}
+
+/** Shell operations whose commands run until `finish` is called, recording the directory each ran in. */
+function waitingShell(): { operations: BashOperations; cwds: string[]; started: Promise<void>; finish: () => void } {
+	const cwds: string[] = [];
+	let markStarted!: () => void;
+	const started = new Promise<void>((resolve) => {
+		markStarted = resolve;
+	});
+	let finish!: () => void;
+	const finished = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const operations: BashOperations = {
+		exec: async (_command, cwd, options) => {
+			cwds.push(cwd);
+			markStarted();
+			await new Promise<void>((resolve) => {
+				void finished.then(resolve);
+				options.signal?.addEventListener("abort", () => resolve(), { once: true });
+			});
+			return { exitCode: 0 };
+		},
+	};
+	return { operations, cwds, started, finish };
+}
+
+/** The native bash tool runs its commands with `operations`; every other definition stays native. */
+function useShell(operations: BashOperations): void {
+	const createDefinitions = nativeTools.createAllToolDefinitions;
+	vi.spyOn(nativeTools, "createAllToolDefinitions").mockImplementation((cwd, options) =>
+		createDefinitions(cwd, { ...options, bash: { ...options?.bash, operations } }),
+	);
 }
 
 async function harnessIn(cwd: string, options: HarnessOptions = {}): Promise<Harness> {
@@ -582,6 +617,80 @@ describe("worktree tool", () => {
 			expect(exits[0]?.text).toContain("the daemon refused to remove it (checkout has changes)");
 			expect(exits[1]?.text).toContain("keep was requested");
 			expect(daemon.removed).toEqual([]);
+		});
+
+		it("keeps a worktree a background job still runs in, locked until the job finishes", async () => {
+			const { home, root } = repository();
+			const daemon = fakeDaemon(home, join(root, "managed"));
+			const shell = waitingShell();
+			useShell(shell.operations);
+			const harness = await harnessIn(home, { worktreeDaemon: daemon });
+			const worktree = join(root, "managed", "busy");
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "busy" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(fauxToolCall("bash", { command: "npm test", background: true }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+
+			await harness.session.prompt("test it in a new worktree, then leave");
+
+			await shell.started;
+			expect(shell.cwds).toEqual([worktree]);
+			const exited = toolResults(harness).at(-1);
+			expect(exited?.text).toContain(
+				`Kept the worktree ${worktree}: a command or background job of this conversation still runs there.`,
+			);
+			expect(daemon.removed).toEqual([]);
+			expect(harness.session.workDirectory).toBe(home);
+			// The conversation left, but the job still holds the worktree against removal.
+			expect(tryAcquireWorktreeLock(harness.tempDir, worktree, false)).toBeUndefined();
+
+			shell.finish();
+			await harness.session.work.waitForIdle();
+			const removal = tryAcquireWorktreeLock(harness.tempDir, worktree, false);
+			expect(removal).toBeDefined();
+			removal?.close();
+		});
+
+		it("keeps a worktree a ! command still runs in, locked until the command finishes", async () => {
+			const { home, root } = repository();
+			const daemon = fakeDaemon(home, join(root, "managed"));
+			const shell = waitingShell();
+			const harness = await harnessIn(home, { worktreeDaemon: daemon });
+			const worktree = join(root, "managed", "busy");
+			let command: Promise<unknown> | undefined;
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "busy" }), {
+					stopReason: "toolUse",
+				}),
+				// The user runs a command in the worktree while the turn goes on, and the agent leaves meanwhile.
+				async () => {
+					command = harness.session.runUserBash("npm run dev", { operations: shell.operations });
+					await shell.started;
+					return fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" });
+				},
+				fauxAssistantMessage("done"),
+			]);
+
+			await harness.session.prompt("work in a new worktree, then leave");
+
+			expect(shell.cwds).toEqual([worktree]);
+			expect(toolResults(harness).at(-1)?.text).toContain(
+				"a command or background job of this conversation still runs there",
+			);
+			expect(daemon.removed).toEqual([]);
+			expect(tryAcquireWorktreeLock(harness.tempDir, worktree, false)).toBeUndefined();
+
+			shell.finish();
+			await command;
+			const removal = tryAcquireWorktreeLock(harness.tempDir, worktree, false);
+			expect(removal).toBeDefined();
+			removal?.close();
 		});
 
 		it("keeps a managed worktree another conversation created", async () => {

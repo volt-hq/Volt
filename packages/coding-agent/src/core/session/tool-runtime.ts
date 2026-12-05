@@ -156,6 +156,8 @@ export interface SessionToolRuntimeHost {
 	workDirectory(): string;
 	/** What the `worktree` tool moves: the conversation's work directory. */
 	readonly worktree: WorktreeToolHost;
+	/** Keep the worktree at `root` locked while a background job runs there; returns the release. */
+	holdWorkDirectory(root: string): () => void;
 	/** Global config directory for session-owned artifacts. */
 	readonly agentDir: string;
 	/** Aborted when the session loses its log; in-flight extension tools are abandoned on it. */
@@ -1166,13 +1168,18 @@ export class SessionToolRuntime {
 				});
 
 		if (!this.baseToolsOverride) {
+			const worktreeRoot = this.host.worktree.state()?.worktreeRoot;
 			for (const name of ["bash", "subagent"] as const) {
 				const definition = baseToolDefinitions[name];
 				if (!definition) continue;
-				baseToolDefinitions[name] = this.host.jobs().wrapNativeTool(name, definition);
+				// A bash job keeps the worktree it runs in after the conversation leaves; a subagent child locks its own.
+				const hold =
+					name === "bash" && worktreeRoot !== undefined
+						? () => this.host.holdWorkDirectory(worktreeRoot)
+						: undefined;
+				baseToolDefinitions[name] = this.host.jobs().wrapNativeTool(name, definition, hold);
 			}
 			// In a worktree, a change that lands in the home checkout says so.
-			const worktreeRoot = this.host.worktree.state()?.worktreeRoot;
 			for (const name of ["edit", "write"] as const) {
 				const definition = baseToolDefinitions[name];
 				if (!definition) continue;

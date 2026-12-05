@@ -838,13 +838,16 @@ cannot widen its own permissions by editing them. Subagents run in the
 worktree with the starting directory's project too.
 
 While the conversation works in a worktree, Volt holds a shared lock on it, so
-`worktree remove` and automatic reclamation wait. An `edit` or `write` that
+`worktree remove` and automatic reclamation wait. Background `bash` jobs and
+`!` commands started there keep holding it after the conversation leaves,
+until they finish. An `edit` or `write` that
 lands in the starting checkout instead of the worktree says so in its result.
 
 `worktree exit` removes a managed worktree only when this conversation created
-it, it has no changes, and the agent did not pass `keep: true`. A worktree with
-changes, one another conversation or the user created, and one Volt does not
-manage are always kept; the result says which and why. Removal keeps the
+it, it has no changes, nothing the conversation started there is still
+running, and the agent did not pass `keep: true`. A worktree with changes or
+running commands, one another conversation or the user created, and one Volt
+does not manage are always kept; the result says which and why. Removal keeps the
 branch.
 
 The move is recorded in the session, so resuming it, or navigating the session

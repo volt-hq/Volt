@@ -29,6 +29,8 @@ export interface SessionBashHost {
 	readonly settingsManager: SettingsManager;
 	/** The directory the conversation works in now, where `!` commands run. */
 	workDirectory(): string;
+	/** Keep the worktree the conversation works in now locked while a command runs there; returns the release. */
+	holdWorkDirectory(): () => void;
 	/** The Git context of the directory the conversation works in. */
 	readonly gitContext: SessionGitContext;
 	readonly admissionGate: AdmissionGate;
@@ -286,16 +288,21 @@ export class SessionBash {
 		try {
 			const live = new LiveBashOutput(this.host.liveState, command, options.excludeFromContext === true);
 			let result: BashResult;
+			// The command keeps running where it started if the conversation moves meanwhile.
+			const cwd = this.host.workDirectory();
+			const releaseWorkDirectory = this.host.holdWorkDirectory();
 			try {
 				result = await executeBashWithOperations(
 					resolvedCommand,
-					this.host.workDirectory(),
+					cwd,
 					options.operations ?? createLocalBashOperations({ shellPath }),
 					{ onChunk: (chunk) => live.append(chunk), signal: this.abortController.signal },
 				);
 			} catch (error) {
 				live.clear();
 				throw error;
+			} finally {
+				releaseWorkDirectory();
 			}
 			await this.record(command, result, options, live);
 			return result;
