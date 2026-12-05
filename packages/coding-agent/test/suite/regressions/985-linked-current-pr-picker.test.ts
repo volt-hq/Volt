@@ -124,7 +124,7 @@ beforeEach(async () => {
 		throw new Error(`Unexpected fixture command: ${args.join(" ")}`);
 	});
 	const conversation = await harness.openStartup();
-	await conversation.session.gitContextProvider.refresh();
+	await conversation.session.gitContext.refresh();
 	// Served as a daemon worker serves a TUI: with the daemon's answer for the conversation's linked pull request.
 	const pair = createLoopbackRpcTransportPair();
 	const connection = serveConnection(pair.server, localProfile, {

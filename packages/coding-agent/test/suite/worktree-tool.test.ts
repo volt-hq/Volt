@@ -11,8 +11,10 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { GitContextObservationBinding } from "../../src/core/git-context-provider.ts";
 import type { ConversationFactory } from "../../src/core/host/hosted-conversation.ts";
+import { SessionClientInputs } from "../../src/core/session/client-inputs.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { SubagentManager } from "../../src/core/subagents/manager.ts";
 import type { ControlWorktreeStatus } from "../../src/daemon/control-protocol.ts";
@@ -25,6 +27,7 @@ const harnesses: Harness[] = [];
 const directories: string[] = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	// Newest first: a reopened session holds the log an earlier harness rereads.
 	for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
 	// Asynchronously, so handles Windows closes on the event loop (watchers, exited Git processes) are released.
@@ -178,11 +181,44 @@ describe("worktree tool", () => {
 		]);
 
 		await harness.session.prompt("enter");
-		const observed = await harness.session.gitContextProvider.refresh();
+		const observed = await harness.session.gitContext.refresh();
 
 		const head = observed.gitContext?.head;
 		expect(head?.kind === "branch" ? head.name : undefined).toBe("feature");
 		expect(branches).toContain("feature");
+	});
+
+	it("moves what observers hold on the conversation's Git context into the worktree with it", async () => {
+		const { home, worktree } = repository();
+		const harness = await harnessIn(home);
+		const branches: Array<string | undefined> = [];
+		// Bound once, as the daemon worker binds the branch it reports for a hosted conversation.
+		const binding = new GitContextObservationBinding(
+			(observation) => {
+				if (observation.status !== "definitive") return;
+				const head = observation.gitContext?.head;
+				branches.push(head?.kind === "branch" ? head.name : undefined);
+			},
+			{ monitor: true },
+		);
+		binding.bind(harness.session.gitContext);
+		try {
+			await harness.session.gitContext.refresh();
+			expect(branches.at(-1)).toBe("main");
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("done"),
+			]);
+
+			await harness.session.prompt("enter");
+			await harness.session.gitContext.refresh();
+
+			expect(branches.at(-1)).toBe("feature");
+		} finally {
+			binding.dispose();
+		}
 	});
 
 	it("refuses a directory of another repository and leaves the conversation where it works", async () => {
@@ -260,6 +296,36 @@ describe("worktree tool", () => {
 		// Before the move, the branch recorded no worktree: the conversation works at home there.
 		await reopened.session.navigateTree(beforeEnter);
 		expect(reopened.session.workDirectory).toBe(home);
+	});
+
+	it("releases the recorded worktree when the reopened conversation fails to open after moving there", async () => {
+		const { home, worktree } = repository();
+		const harness = await harnessIn(home, { log: "sqlite" });
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("entered"),
+		]);
+		await harness.session.prompt("enter");
+		const ref = harness.session.sessionRef!;
+		harness.session.dispose();
+		await harness.session.waitForClosed();
+		const agentDir = harness.tempDir;
+		const failure = new Error("injected failure after the worktree is restored");
+		let lockedAtFailure: boolean | undefined;
+		vi.spyOn(SessionClientInputs.prototype, "publishQueue").mockImplementationOnce(() => {
+			const removal = tryAcquireWorktreeLock(agentDir, worktree, false);
+			lockedAtFailure = removal === undefined;
+			removal?.close();
+			throw failure;
+		});
+
+		await expect(harnessIn(home, { agentDir, sessionManager: await SessionManager.open(ref) })).rejects.toBe(failure);
+
+		// The failed open had locked the worktree it restored, and unlocked it as it failed.
+		expect(lockedAtFailure).toBe(true);
+		const removal = tryAcquireWorktreeLock(agentDir, worktree, false);
+		expect(removal).toBeDefined();
+		removal?.close();
 	});
 
 	it("works at home again, and says so, when the recorded worktree is gone on reopen", async () => {

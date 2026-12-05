@@ -74,8 +74,8 @@ describe("Regression #47: one Git context tracker per cwd within a delegation tr
 		const pool = new GitContextProviderPool();
 		const parent = await createSession(repository, pool);
 		const subagent = await createSession(repository, pool);
-		const provider = parent.gitContextProvider;
-		expect(subagent.gitContextProvider).toBe(provider);
+		const provider = parent.gitContext.provider;
+		expect(subagent.gitContext.provider).toBe(provider);
 
 		await closeSession(parent);
 		expect(provider.isDisposed).toBe(false);
@@ -83,7 +83,7 @@ describe("Regression #47: one Git context tracker per cwd within a delegation tr
 		// refresh() may join a scan that started before the write, so poll for a later scan.
 		await expect
 			.poll(async () => {
-				const observation = await subagent.gitContextProvider.refresh();
+				const observation = await subagent.gitContext.refresh();
 				return observation.status === "definitive" ? observation.gitContext?.status.untracked : undefined;
 			})
 			.toBe(1);
@@ -96,10 +96,10 @@ describe("Regression #47: one Git context tracker per cwd within a delegation tr
 		const repository = createRepository();
 		const first = await createSession(repository);
 		const second = await createSession(repository);
-		expect(second.gitContextProvider).not.toBe(first.gitContextProvider);
+		expect(second.gitContext.provider).not.toBe(first.gitContext.provider);
 
 		await closeSession(first);
-		expect(first.gitContextProvider.isDisposed).toBe(true);
-		expect(second.gitContextProvider.isDisposed).toBe(false);
+		expect(first.gitContext.provider.isDisposed).toBe(true);
+		expect(second.gitContext.provider.isDisposed).toBe(false);
 	});
 });

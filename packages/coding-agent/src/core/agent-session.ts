@@ -30,7 +30,6 @@ import type { WorkNoticeDetails } from "@hansjm10/volt-protocol/entries";
 import type { RpcGitContext } from "@hansjm10/volt-protocol/git-context";
 import { getAgentDir } from "../config.ts";
 import type { SessionWorktreeDaemon } from "../daemon/session-worktree.ts";
-import { tryAcquireWorktreeLock } from "../daemon/worktree-lock.ts";
 import { resolvePath } from "../utils/paths.ts";
 import { BackgroundJobDiagnostics } from "./background-job-diagnostics.ts";
 import type { BashResult } from "./bash-executor.ts";
@@ -49,9 +48,8 @@ import type {
 import type { PolicyRegistration } from "./extensions/policy-registration.ts";
 import type { ExtensionRegistry } from "./extensions/registry.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
-import type { FileLock } from "./file-lock.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
-import type { GitContextProviderFactory, GitContextProviderLease } from "./git-context-provider-pool.ts";
+import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
 import type { LspServerStatus } from "./lsp/manager.ts";
@@ -81,6 +79,7 @@ import {
 	SessionExtensionBinding,
 } from "./session/extension-binding.ts";
 import { SessionExtensionServices } from "./session/extension-services.ts";
+import { SessionGitContext } from "./session/git-context.ts";
 import { HOST_ACTION_WORK_KIND, type HostActions, SessionHostActions } from "./session/host-actions.ts";
 import { SessionJobs } from "./session/jobs.ts";
 import { SessionLifecycle } from "./session/lifecycle.ts";
@@ -100,6 +99,7 @@ import {
 	type ToolCallDecision,
 	type TurnToolCall,
 } from "./session/turn-policy.ts";
+import { SessionWorkDirectory } from "./session/work-directory.ts";
 import { PRODUCT_SESSION_ENTRY_TYPES } from "./session-entry-types.ts";
 import type { SessionManager, SessionReference } from "./session-manager.ts";
 import { ConversationSessionWriter, type SessionWriter } from "./session-writer.ts";
@@ -381,12 +381,14 @@ export class AgentSessionConstructionCleanupError extends AggregateError {}
 export class AgentSession {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
+	/**
+	 * The Git context of the directory the conversation works in now (see
+	 * `workDirectory`). What is subscribed or retained through it follows the
+	 * conversation into a worktree and back.
+	 */
+	readonly gitContext: SessionGitContext;
 	/** The Git context provider of the home directory, held for the session's life. */
 	private readonly _homeGitContextProvider: GitContextProvider;
-	/** The leased Git context provider of the worktree the conversation works in, if it left home. */
-	private _worktreeGitContext: (GitContextProviderLease & { cwd: string; baseRef?: string }) | undefined;
-	/** Leases the Git context provider of a worktree. */
-	private readonly _gitContextProviderFor: GitContextProviderFactory;
 	/**
 	 * The conversation's live state: extension status, widgets, and title,
 	 * dialogs, approvals, and MCP authorization flows, the run phase, and
@@ -397,8 +399,6 @@ export class AgentSession {
 	private readonly _activityListeners = new Set<() => void>();
 	private readonly _reloadListeners = new Set<() => void>();
 	private readonly _releaseGitContextProvider: () => void;
-	/** The session's subscriptions to its current Git context provider; each is cleared once ended. */
-	private _gitContextSubscriptions: Array<(() => void) | undefined> = [];
 
 	/** The conversation kernel this session runs on, over its session manager's log. */
 	private _conversation!: Conversation<AgentTool>;
@@ -521,12 +521,10 @@ export class AgentSession {
 
 	private _resourceLoader: ResourceLoader;
 	private _cwd: string;
-	/** Where the conversation works when it left its home directory (see `workDirectory`); undefined at home. */
-	private _workDirectoryState: WorkDirectoryEntryData | undefined;
 	/** The language servers' project root at home; a worktree's is its work directory. */
 	private _homeWorkRoot: string;
-	/** The shared lock on the worktree the conversation works in, which keeps the daemon from removing it meanwhile. */
-	private _worktreeLock: { root: string; lock: FileLock } | undefined;
+	/** The worktree the conversation works in, and the lock and Git context lease the session holds on it. */
+	private readonly _workDirectory: SessionWorkDirectory;
 	private _agentDir: string;
 	private _disposed = false;
 
@@ -572,20 +570,29 @@ export class AgentSession {
 		const ownsGitContextProvider = config.gitContextProvider === undefined;
 		const gitContextProvider = config.gitContextProvider ?? new GitContextProvider(config.cwd);
 		this._homeGitContextProvider = gitContextProvider;
+		this.gitContext = new SessionGitContext(gitContextProvider);
 		this._releaseGitContextProvider =
 			ownsGitContextProvider || config.releaseGitContextProvider === undefined
 				? () => gitContextProvider.dispose()
 				: config.releaseGitContextProvider;
-		this._gitContextProviderFor =
-			config.gitContextProviderFor ??
-			(({ cwd, baseRef }) => {
-				const provider = new GitContextProvider(cwd, baseRef === undefined ? {} : { baseRef });
-				return { provider, release: () => provider.dispose() };
-			});
 		this._resourceLoader = config.resourceLoader;
 		this._cwd = resolvePath(config.cwd);
 		this._homeWorkRoot = resolvePath(config.workRoot ?? this._cwd);
 		this._agentDir = resolvePath(config.agentDir ?? getAgentDir());
+		this._workDirectory = new SessionWorkDirectory({
+			agentDir: this._agentDir,
+			homeWorkRoot: this._homeWorkRoot,
+			gitContext: this.gitContext,
+			homeGitContextProvider: gitContextProvider,
+			gitContextProviderFor:
+				config.gitContextProviderFor ??
+				(({ cwd, baseRef }) => {
+					const provider = new GitContextProvider(cwd, baseRef === undefined ? {} : { baseRef });
+					return { provider, release: () => provider.dispose() };
+				}),
+			retargetTools: (workRoot) => this._tools.retargetWorkDirectory(workRoot),
+			gitContextChanged: (gitContext) => this._events.emit({ type: "git_context_changed", gitContext }),
+		});
 		this._modelRegistry = config.modelRegistry;
 		this._planning = new SessionPlanning({
 			sessionManager: this.sessionManager,
@@ -642,7 +649,7 @@ export class AgentSession {
 			sessionManager: this.sessionManager,
 			settingsManager: this.settingsManager,
 			workDirectory: () => this.workDirectory,
-			gitContextProvider: () => this.gitContextProvider,
+			gitContext: this.gitContext,
 			admissionGate: this._admissionGate,
 			liveState: this.liveState,
 			conversation: () => this._conversation,
@@ -680,7 +687,7 @@ export class AgentSession {
 				worktree: {
 					homeDirectory: () => this._cwd,
 					workDirectory: () => this.workDirectory,
-					state: () => this._workDirectoryState,
+					state: () => this._workDirectory.state,
 					agentDir: this._agentDir,
 					daemon: () => config.worktreeDaemon,
 					move: (target) => this._applyWorkDirectory(target),
@@ -828,7 +835,7 @@ export class AgentSession {
 		});
 		if (subagentKind) this._work.register(subagentKind);
 		this._events = new SessionEvents({
-			gitContextProvider: () => this.gitContextProvider,
+			gitContext: this.gitContext,
 			toolProgressDiagnostics: this._toolProgressDiagnostics,
 			diagnostics: this._diagnostics,
 			retry: this._retry,
@@ -947,7 +954,7 @@ export class AgentSession {
 		const ownsGitContextProvider = config.gitContextProvider === undefined;
 		const gitContextSubscriptionFinalizers: Array<() => void> = [];
 		try {
-			if (ownsGitContextProvider) void this.gitContextProvider.refresh();
+			if (ownsGitContextProvider) void this.gitContext.refresh();
 			this._tools.attachMcpManagerEvents();
 			this._extensionServices = this._createExtensionServices(config.extensionServicesLimits);
 			await this._modelSettings.applyInitialSelection(config.model, config.thinkingLevel);
@@ -998,11 +1005,20 @@ export class AgentSession {
 					throw new AggregateError(cleanupErrors, "Git context subscription cleanup did not complete");
 				}
 			};
-			this._gitContextSubscriptions = this._subscribeGitContext(this.gitContextProvider);
-			for (let index = 0; index < this._gitContextSubscriptions.length; index++) {
-				gitContextSubscriptionFinalizers.push(() => this._endGitContextSubscription(index));
-			}
-			void this.gitContextProvider.refresh();
+			const sessionWriter = this._sessionWriter;
+			gitContextSubscriptionFinalizers.push(
+				this.gitContext.subscribeObservations((observation) => {
+					if (observation.status !== "definitive") return;
+					// Git replacement delivery remains independent from metadata persistence.
+					void sessionWriter.recordStartingGitContext(observation.gitContext).catch(() => {});
+				}),
+			);
+			gitContextSubscriptionFinalizers.push(
+				this.gitContext.subscribe((gitContext) => this._events.emit({ type: "git_context_changed", gitContext }), {
+					monitor: false,
+				}),
+			);
+			void this.gitContext.refresh();
 
 			// Work a previous runtime left open ends `interrupted`, unless it can resume.
 			await this._work.reconcile();
@@ -1046,7 +1062,14 @@ export class AgentSession {
 			this._unsubscribeSessionEntries = undefined;
 			const unsubscribeMcpManager = this._tools.takeMcpSubscription();
 			if (unsubscribeMcpManager) cleanup(unsubscribeMcpManager);
-			if (ownsGitContextProvider) cleanup(() => this.gitContextProvider.dispose());
+			cleanup(() => this.gitContext.close());
+			try {
+				// A worktree the branch records was locked, and its Git context leased, when the session moved there.
+				await this._workDirectory.close();
+			} catch (closeError) {
+				cleanupErrors.push(closeError);
+			}
+			if (ownsGitContextProvider) cleanup(() => this._homeGitContextProvider.dispose());
 			try {
 				// Closing the conversation hands the log back to an in-memory manager and closes a persisted one.
 				if (this._conversation) await this._conversation.close();
@@ -1098,51 +1121,6 @@ export class AgentSession {
 		return this._sessionWriter;
 	}
 
-	/** The Git context provider of the directory the conversation works in now (see `workDirectory`). */
-	get gitContextProvider(): GitContextProvider {
-		return this._worktreeGitContext?.provider ?? this._homeGitContextProvider;
-	}
-
-	/**
-	 * Subscribe the session to `provider`: its changes reach the session's
-	 * observers, and its first definitive observation records the session's
-	 * starting Git context.
-	 */
-	private _subscribeGitContext(provider: GitContextProvider): Array<(() => void) | undefined> {
-		const sessionWriter = this._sessionWriter;
-		return [
-			provider.subscribeObservations((observation) => {
-				if (observation.status !== "definitive") return;
-				// Git replacement delivery remains independent from metadata persistence.
-				void sessionWriter.recordStartingGitContext(observation.gitContext).catch(() => {});
-			}),
-			provider.subscribe((gitContext) => this._events.emit({ type: "git_context_changed", gitContext }), {
-				monitor: false,
-			}),
-		];
-	}
-
-	/** End the session's Git context subscription at `index`, once. */
-	private _endGitContextSubscription(index: number): void {
-		const unsubscribe = this._gitContextSubscriptions[index];
-		this._gitContextSubscriptions[index] = undefined;
-		unsubscribe?.();
-	}
-
-	/** End every Git context subscription of the session, newest first, collecting failures. */
-	private _endGitContextSubscriptions(): void {
-		const errors: unknown[] = [];
-		for (let index = this._gitContextSubscriptions.length - 1; index >= 0; index--) {
-			try {
-				this._endGitContextSubscription(index);
-			} catch (error) {
-				errors.push(error);
-			}
-		}
-		if (errors.length === 1) throw errors[0];
-		if (errors.length > 1) throw new AggregateError(errors, "Git context subscription cleanup did not complete");
-	}
-
 	/**
 	 * The directory the conversation works in: where its built-in tools resolve
 	 * relative paths and run commands, and what its Git context and language
@@ -1152,12 +1130,12 @@ export class AgentSession {
 	 * system prompt) stays with its home directory either way.
 	 */
 	get workDirectory(): string {
-		return this._workDirectoryState?.path ?? this._cwd;
+		return this._workDirectory.state?.path ?? this._cwd;
 	}
 
 	/** The worktree the conversation works in, as its log records it; undefined at home. */
 	get workDirectoryState(): Readonly<WorkDirectoryEntryData> | undefined {
-		return this._workDirectoryState;
+		return this._workDirectory.state;
 	}
 
 	/**
@@ -1166,16 +1144,16 @@ export class AgentSession {
 	 */
 	private async _applyWorkDirectory(target: WorkDirectoryEntryData | undefined): Promise<void> {
 		this._assertActive();
-		const lock = this._lockWorktreeFor(target);
+		const lock = this._workDirectory.lockFor(target);
 		const data: WorkDirectoryEntryData = target ?? { path: this._cwd, managed: false, created: false };
 		try {
 			await this._sessionWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, { ...data });
 			this._assertActive();
 		} catch (error) {
-			if (lock !== this._worktreeLock) lock?.lock.close();
+			this._workDirectory.discard(lock);
 			throw error;
 		}
-		await this._retargetWorkDirectory(target, lock);
+		await this._workDirectory.moveTo(target, lock);
 	}
 
 	/**
@@ -1188,17 +1166,17 @@ export class AgentSession {
 	private async _restoreWorkDirectory(): Promise<void> {
 		const recorded = foldWorkDirectory(this.sessionManager.getBranch());
 		const target = recorded?.worktreeRoot === undefined ? undefined : recorded;
-		const current = this._workDirectoryState;
+		const current = this._workDirectory.state;
 		if (
 			target?.path === current?.path &&
 			target?.worktreeRoot === current?.worktreeRoot &&
 			target?.baseRef === current?.baseRef
 		) {
-			if (target !== undefined) this._workDirectoryState = { ...target };
+			if (target !== undefined) this._workDirectory.updateState(target);
 			return;
 		}
 		if (target === undefined) {
-			await this._retargetWorkDirectory(undefined);
+			await this._workDirectory.moveTo(undefined);
 			return;
 		}
 		let problem: string | undefined;
@@ -1206,13 +1184,13 @@ export class AgentSession {
 			problem = "it no longer exists or is not a worktree of this repository";
 		} else {
 			try {
-				await this._retargetWorkDirectory(target);
+				await this._workDirectory.moveTo(target);
 				return;
 			} catch (error) {
 				problem = error instanceof Error ? error.message : String(error);
 			}
 		}
-		if (this._workDirectoryState !== undefined) await this._retargetWorkDirectory(undefined);
+		if (this._workDirectory.state !== undefined) await this._workDirectory.moveTo(undefined);
 		await this._sessionWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, {
 			path: this._cwd,
 			managed: false,
@@ -1224,86 +1202,6 @@ export class AgentSession {
 			true,
 			{ path: target.path, home: this._cwd },
 		);
-	}
-
-	/**
-	 * The shared lock on `target`'s worktree: the one the session holds when it
-	 * is the same, else a new one. Throws when the worktree is being removed.
-	 */
-	private _lockWorktreeFor(target: WorkDirectoryEntryData | undefined): { root: string; lock: FileLock } | undefined {
-		const root = target?.worktreeRoot;
-		if (root === undefined) return undefined;
-		const held = this._worktreeLock;
-		if (held !== undefined && resolvePath(held.root) === resolvePath(root)) return held;
-		let lock: FileLock | undefined;
-		try {
-			lock = tryAcquireWorktreeLock(this._agentDir, root, true);
-		} catch (error) {
-			throw new Error(`Cannot lock the worktree ${root}: ${error instanceof Error ? error.message : String(error)}`);
-		}
-		if (lock === undefined) throw new Error(`The worktree ${root} is being removed.`);
-		return { root, lock };
-	}
-
-	/**
-	 * Point the cwd-bound runtime at `target` (home for undefined) without
-	 * touching the log, holding `lock` (by default, one taken here) on its
-	 * worktree. A worktree it leaves is unlocked once nothing of the session
-	 * runs there any longer.
-	 */
-	private async _retargetWorkDirectory(
-		target: WorkDirectoryEntryData | undefined,
-		lock = this._lockWorktreeFor(target),
-	): Promise<void> {
-		this._workDirectoryState = target === undefined || target.worktreeRoot === undefined ? undefined : { ...target };
-		const state = this._workDirectoryState;
-		const previousLock = this._worktreeLock;
-		this._worktreeLock = lock;
-		try {
-			this._tools.retargetWorkDirectory(state === undefined ? this._homeWorkRoot : state.path);
-			await this._retargetGitContext(state);
-		} finally {
-			if (previousLock !== undefined && previousLock !== lock) previousLock.lock.close();
-		}
-	}
-
-	/**
-	 * Observe the Git context of the work directory `state` (home for
-	 * undefined): lease its provider, move the session's subscriptions and its
-	 * observers' observations there, and release the previous provider. Resolves
-	 * once a provider the release disposed stopped its scans, which hold its
-	 * directory as their cwd.
-	 */
-	private async _retargetGitContext(state: WorkDirectoryEntryData | undefined): Promise<void> {
-		const previous = this._worktreeGitContext;
-		const cwd = state === undefined ? undefined : resolvePath(state.path);
-		if (cwd === previous?.cwd && state?.baseRef === previous?.baseRef) return;
-		const next =
-			state === undefined || cwd === undefined
-				? undefined
-				: {
-						...this._gitContextProviderFor({
-							cwd,
-							...(state.baseRef === undefined ? {} : { baseRef: state.baseRef }),
-						}),
-						cwd,
-						...(state.baseRef === undefined ? {} : { baseRef: state.baseRef }),
-					};
-		let cleanupError: unknown;
-		try {
-			this._endGitContextSubscriptions();
-		} catch (error) {
-			cleanupError = error;
-		}
-		this._worktreeGitContext = next;
-		const provider = this.gitContextProvider;
-		this._gitContextSubscriptions = this._subscribeGitContext(provider);
-		this._events.moveGitObservations();
-		previous?.release();
-		this._events.emit({ type: "git_context_changed", gitContext: provider.getSnapshot() });
-		void provider.refresh();
-		if (previous?.provider.isDisposed) await previous.provider.waitForClosed();
-		if (cleanupError !== undefined) throw cleanupError;
 	}
 
 	/**
@@ -1637,29 +1535,15 @@ export class AgentSession {
 			releaseObservers: () => {
 				this._unsubscribeGitContext?.();
 				this._unsubscribeGitContext = undefined;
-				this._endGitContextSubscriptions();
 				this._events.releaseGitObservations();
-				const worktreeGitContext = this._worktreeGitContext;
-				this._worktreeGitContext = undefined;
-				worktreeGitContext?.release();
+				// What clients still hold through the session's Git context ends with it.
+				this.gitContext.close();
+				// Unlocks the worktree once a provider the release disposed stopped its scans there.
+				const worktreeClosed = this._workDirectory.close();
 				this._releaseGitContextProvider();
 				this._events.clearListeners();
 				this._navigation.clearListeners();
-				// A provider the release disposed may still be stopping a scan in the session's worktree.
-				const worktreeLock = this._worktreeLock;
-				this._worktreeLock = undefined;
-				return Promise.all([
-					this._homeGitContextProvider.waitForClosed(),
-					worktreeGitContext?.provider.waitForClosed(),
-				]).then(
-					() => {
-						worktreeLock?.lock.close();
-					},
-					(error: unknown) => {
-						worktreeLock?.lock.close();
-						throw error;
-					},
-				);
+				return Promise.all([this._homeGitContextProvider.waitForClosed(), worktreeClosed]).then(() => undefined);
 			},
 			closeDiagnostics: () => this._diagnostics.close(),
 		});

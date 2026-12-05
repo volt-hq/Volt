@@ -15,7 +15,6 @@ import type { AdmissionGate, AgentTool, Conversation } from "@hansjm10/volt-agen
 import { UI_NODE_LINE_MAX_CHARS, UI_NODE_TERMINAL_MAX_LINES, type UiPatchOp } from "@hansjm10/volt-protocol";
 import { type BashResult, executeBashWithOperations } from "../bash-executor.ts";
 import type { ExtensionRunner } from "../extensions/index.ts";
-import type { GitContextProvider } from "../git-context-provider.ts";
 import type { LiveState } from "../host/live-state.ts";
 import type { BashExecutionMessage } from "../messages.ts";
 import type { SessionManager } from "../session-manager.ts";
@@ -23,14 +22,15 @@ import type { SessionWriter } from "../session-writer.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import { type BashOperations, createLocalBashOperations } from "../tools/bash.ts";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
+import type { SessionGitContext } from "./git-context.ts";
 
 export interface SessionBashHost {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
 	/** The directory the conversation works in now, where `!` commands run. */
 	workDirectory(): string;
-	/** The Git context provider of the directory the conversation works in now. */
-	gitContextProvider(): GitContextProvider;
+	/** The Git context of the directory the conversation works in. */
+	readonly gitContext: SessionGitContext;
 	readonly admissionGate: AdmissionGate;
 	/** The conversation's live state, where the running command shows. */
 	readonly liveState: LiveState;
@@ -356,7 +356,7 @@ export class SessionBash {
 				live.clear();
 			}
 		}
-		this.host.gitContextProvider().scheduleRefresh();
+		this.host.gitContext.scheduleRefresh();
 	}
 
 	/** Cancel the running command. */

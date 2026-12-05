@@ -854,10 +854,13 @@ export class GitContextProvider {
 }
 
 /** A host-owned observation subscription that can follow replacement session providers. */
+/** What a {@link GitContextObservationBinding} observes: a provider, or a session's Git context that follows its moves. */
+export type ObservableGitContext = Pick<GitContextProvider, "subscribeObservations" | "retainObservation" | "refresh">;
+
 export class GitContextObservationBinding {
 	private readonly listener: GitContextObservationListener;
 	private readonly monitor: boolean;
-	private provider: GitContextProvider | undefined;
+	private provider: ObservableGitContext | undefined;
 	private unsubscribeObservation: (() => void) | undefined;
 	private releaseMonitor: (() => void) | undefined;
 
@@ -866,7 +869,7 @@ export class GitContextObservationBinding {
 		this.monitor = options.monitor === true;
 	}
 
-	bind(provider: GitContextProvider): void {
+	bind(provider: ObservableGitContext): void {
 		if (this.provider === provider) return;
 		this.clear();
 		this.provider = provider;

@@ -170,7 +170,7 @@ async function fixture(models?: FauxModelDefinition[]) {
 				modelRegistry: harness.session.modelRegistry,
 				settingsManager: harness.settingsManager,
 				resourceLoader: harness.session.resourceLoader,
-				gitContextProvider: created.session.gitContextProvider,
+				gitContextProvider: created.session.gitContext.provider,
 				releaseGitContextProvider: () => {},
 				diagnostics: [],
 			},

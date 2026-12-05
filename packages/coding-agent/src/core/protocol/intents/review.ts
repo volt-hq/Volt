@@ -305,9 +305,7 @@ async function currentBranchPullRequest(ctx: IntentContext): Promise<CurrentBran
 		changePullRequest &&
 		(await linkedPullRequests(conversation.id, () =>
 			changePullRequest()
-				.then((pullRequest) =>
-					linkedCurrentBranchPullRequest(cwd, session.gitContextProvider.getSnapshot(), pullRequest),
-				)
+				.then((pullRequest) => linkedCurrentBranchPullRequest(cwd, session.gitContext.getSnapshot(), pullRequest))
 				.catch(() => undefined),
 		));
 	return linked ?? currentPullRequest(cwd);

@@ -80,7 +80,7 @@ describe("#421 authoritative timing on reconnect", () => {
 					settingsManager: harness.settingsManager,
 					modelRegistry: harness.session.modelRegistry,
 					resourceLoader: harness.session.resourceLoader,
-					gitContextProvider: harness.session.gitContextProvider,
+					gitContextProvider: harness.session.gitContext.provider,
 					releaseGitContextProvider: () => {},
 					diagnostics: [],
 				},

@@ -103,7 +103,7 @@ export function createTestSession(sessionId: string, leafId: string | null) {
 		autoCompactionEnabled: false,
 		attachExtensionClient: vi.fn(() => ({ ready: Promise.resolve(), detach: () => {} })),
 		followUpMode: "all" as const,
-		gitContextProvider: {
+		gitContext: {
 			getSnapshot: () => null,
 			retainObservation: () => () => undefined,
 		},

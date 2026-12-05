@@ -33,7 +33,7 @@ type FakeSession = {
 	sessionManager: SessionManager;
 	liveState: LiveState;
 	presenters: SessionPresenters;
-	gitContextProvider: { retainObservation(): () => void };
+	gitContext: { retainObservation(): () => void };
 	waitForIdle: ReturnType<typeof vi.fn<() => Promise<void>>>;
 	state: { messages: AssistantMessage[] };
 	extensionRunner: FakeExtensionRunner;
@@ -96,7 +96,7 @@ function createHost(assistantMessage: AssistantMessage): FakeHost {
 		sessionManager,
 		liveState: new LiveState({ head: () => sessionManager.getOrdinal() }),
 		presenters: builtinSessionPresenters(),
-		gitContextProvider: { retainObservation: () => () => {} },
+		gitContext: { retainObservation: () => () => {} },
 		waitForIdle: vi.fn(async () => undefined),
 		state,
 		extensionRunner,

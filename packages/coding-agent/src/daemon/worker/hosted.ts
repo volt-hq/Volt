@@ -298,7 +298,7 @@ export class WorkerConversations {
 			{ monitor: true },
 		);
 		this.observations.set(sessionId, binding);
-		binding.bind(hosted.conversation.session.gitContextProvider);
+		binding.bind(hosted.conversation.session.gitContext);
 		const released = hosted.conversation.whenClosed().then(async () => {
 			stopCompactionLog();
 			stopWatching();

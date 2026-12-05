@@ -196,7 +196,7 @@ describe("conversation host client session lifecycle events", () => {
 		const unsubscribe = runtimeHost.session.subscribe((event) => events.push(event));
 		execFileSync("git", ["init", "--initial-branch=main"], { cwd: runtimeHost.cwd, stdio: "ignore" });
 
-		await runtimeHost.session.gitContextProvider.refresh();
+		await runtimeHost.session.gitContext.refresh();
 		expect(events).toContainEqual(
 			expect.objectContaining({
 				type: "git_context_changed",
@@ -205,7 +205,7 @@ describe("conversation host client session lifecycle events", () => {
 		);
 		expect(runtimeHost.session.sessionManager.getStartingGitContext()).toBeNull();
 
-		const scheduleRefresh = vi.spyOn(runtimeHost.session.gitContextProvider, "scheduleRefresh");
+		const scheduleRefresh = vi.spyOn(runtimeHost.session.gitContext, "scheduleRefresh");
 		await runtimeHost.session.runUserBash("touch changed", {
 			operations: bashResultOperations({ output: "", exitCode: 0 }),
 		});

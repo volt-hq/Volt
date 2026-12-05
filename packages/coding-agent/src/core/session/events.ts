@@ -33,7 +33,6 @@ import type {
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../extensions/index.ts";
-import type { GitContextProvider } from "../git-context-provider.ts";
 import { getClientMessageId } from "../messages.ts";
 import type { ToolProgressDiagnostics } from "../tool-progress-diagnostics.ts";
 import type { WorkRegistry } from "../work/registry.ts";
@@ -41,6 +40,7 @@ import type { SessionBash } from "./bash.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionCompaction } from "./compaction.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
+import type { SessionGitContext } from "./git-context.ts";
 import type { SessionJobs } from "./jobs.ts";
 import type { SessionPromptCache } from "./prompt-cache.ts";
 import type { SessionPrompting } from "./prompting.ts";
@@ -66,8 +66,8 @@ function isAgentEvent(event: { type: string }): event is AgentEvent {
 }
 
 export interface SessionEventsHost {
-	/** The Git context provider of the directory the conversation works in now. */
-	gitContextProvider(): GitContextProvider;
+	/** The Git context of the directory the conversation works in. */
+	readonly gitContext: SessionGitContext;
 	readonly toolProgressDiagnostics: ToolProgressDiagnostics;
 	readonly diagnostics: BackgroundJobDiagnostics;
 	readonly retry: SessionRetry;
@@ -105,8 +105,7 @@ export class SessionEvents {
 	private readonly host: SessionEventsHost;
 	private listeners: AgentSessionEventListener[] = [];
 	private readonly pacers = new Set<() => Promise<void> | void>();
-	/** The git context observation each observing listener holds on the current provider. */
-	private readonly listenerGitObservations = new Set<{ release: () => void }>();
+	private readonly listenerGitObservations = new Set<() => void>();
 	private streaming: AgentMessage | undefined;
 	private readonly toolExecutions = new Map<string, PendingToolExecution>();
 	private errorMessage: string | undefined;
@@ -231,7 +230,7 @@ export class SessionEvents {
 			});
 		}
 		if (event.type === "tool_execution_end" || event.type === "agent_settled") {
-			this.host.gitContextProvider().scheduleRefresh();
+			this.host.gitContext.scheduleRefresh();
 		}
 		if (event.type === "agent_settled") this.host.diagnostics.flush();
 		this.dispatch(event);
@@ -281,11 +280,9 @@ export class SessionEvents {
 	 */
 	subscribe(listener: AgentSessionEventListener, options: { monitorGitContext?: boolean } = {}): () => void {
 		this.listeners.push(listener);
-		const gitObservation =
-			options.monitorGitContext === false
-				? undefined
-				: { release: this.host.gitContextProvider().retainObservation() };
-		if (gitObservation) this.listenerGitObservations.add(gitObservation);
+		const releaseGitObservation =
+			options.monitorGitContext === false ? undefined : this.host.gitContext.retainObservation();
+		if (releaseGitObservation) this.listenerGitObservations.add(releaseGitObservation);
 		let unsubscribed = false;
 
 		// Return unsubscribe function for this specific listener
@@ -296,25 +293,17 @@ export class SessionEvents {
 			if (index !== -1) {
 				this.listeners.splice(index, 1);
 			}
-			if (gitObservation) {
-				this.listenerGitObservations.delete(gitObservation);
-				gitObservation.release();
+			if (releaseGitObservation) {
+				this.listenerGitObservations.delete(releaseGitObservation);
+				releaseGitObservation();
 			}
 		};
 	}
 
 	/** Release the git context observations session observers retained. */
 	releaseGitObservations(): void {
-		for (const observation of this.listenerGitObservations) observation.release();
+		for (const releaseObservation of this.listenerGitObservations) releaseObservation();
 		this.listenerGitObservations.clear();
-	}
-
-	/** Move the observers' git context observations to the session's current provider. */
-	moveGitObservations(): void {
-		for (const observation of this.listenerGitObservations) {
-			observation.release();
-			observation.release = this.host.gitContextProvider().retainObservation();
-		}
 	}
 
 	/** Drop every session observer. */

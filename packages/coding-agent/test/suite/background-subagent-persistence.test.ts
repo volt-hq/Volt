@@ -111,7 +111,7 @@ async function setup(withConfiguredAuth = true) {
 	fixture.setResponses([fauxAssistantMessage("parent baseline")]);
 	await session.prompt("prepare independent work");
 	// Settle one-time startup metadata before intercepting the parent transaction.
-	await session.gitContextProvider.refresh();
+	await session.gitContext.refresh();
 	await vi.waitFor(() => expect(parent.getStartingGitContext()).not.toBeUndefined());
 	const storeLease = await acquireSharedSQLiteSessionStore(parent.getSessionDir());
 	const jobs = session.state.tools.find((tool) => tool.name === "jobs")!;
