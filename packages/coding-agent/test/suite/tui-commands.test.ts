@@ -667,6 +667,34 @@ describe("TUI reviews", () => {
 		},
 	);
 
+	it("reports working to the terminal while /review runs, and done in the conversation of its findings", async () => {
+		const { harness, tui } = await start();
+		reviewRepository(harness.tempDir);
+		const discovery = Promise.withResolvers<void>();
+		const [candidates, verification] = quietReview();
+		harness.faux.setResponses([
+			async () => {
+				await discovery.promise;
+				return candidates!;
+			},
+			verification!,
+		]);
+		const source = tui.store.conversation;
+		const programStatus = async (expected: Record<string, string>): Promise<void> => {
+			await vi.waitFor(async () => expect(await tui.terminal.programStatus()).toEqual(expected), {
+				timeout: 10_000,
+			});
+		};
+
+		await tui.submit("/review uncommitted");
+		await waitForScreen(tui, "Discovery pass");
+		await programStatus({ state: "working", app: "volt" });
+		discovery.resolve();
+		await vi.waitFor(() => expect(tui.store.conversation).not.toBe(source), { timeout: 10_000 });
+		await waitForScreen(tui, "Uncommitted changes", "Static review only.");
+		await programStatus({ state: "done", app: "volt" });
+	});
+
 	it("leaves a completed review's findings to /work when the job list was closed before it ended", async () => {
 		const { harness, tui, access } = await start();
 		reviewRepository(harness.tempDir);

@@ -17,8 +17,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME } from "../../src/config.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionDefinition } from "../../src/core/extensions/index.ts";
+import { reviewWorkInput } from "../../src/core/review-work.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
+import type { WorkExecution } from "../../src/core/work/registry.ts";
 import { createTuiHarness, type TuiHarness, type TuiHarnessOptions, type TuiModeFixture } from "./tui-harness.ts";
 
 type ModeAccess = {
@@ -502,15 +504,45 @@ describe("the TUI's program status (OSC 7501)", () => {
 		await waitForProgramStatus(tui, { state: "blocked", kind: "permission", app });
 		tui.terminal.sendInput(ENTER);
 		await approval;
-		await waitForProgramStatus(tui, { state: "idle", app });
+		// The approved action is the conversation's work, and it completed.
+		await waitForProgramStatus(tui, { state: "done", app });
 
 		const proceeding = session.prompt("/proceed");
 		await waitForScreen(tui, "Continue with the change?");
 		await waitForProgramStatus(tui, { state: "blocked", kind: "permission", app });
 		tui.terminal.sendInput(ENTER);
 		await proceeding;
-		await waitForProgramStatus(tui, { state: "idle", app });
+		await waitForProgramStatus(tui, { state: "done", app });
 	});
+
+	it.each([
+		["a review", "review", reviewWorkInput("review.uncommitted", "changes")],
+		["a background subagent", "subagent", null],
+	] as const)(
+		"reports working while %s runs beside the conversation, then how it ended",
+		async (_name, kind, input) => {
+			const { tui, session } = await start(kind === "subagent" ? { subagents: [scout()] } : {});
+			await waitForProgramStatus(tui, { state: "idle", app });
+
+			const work = async (outcome: WorkExecution["outcome"]): Promise<void> => {
+				const release = Promise.withResolvers<void>();
+				const record = await session.work.start(kind, input, async () => {
+					await release.promise;
+					// No notice: a turn it wakes would report its own outcome.
+					return { outcome, deliver: false };
+				});
+				await waitForProgramStatus(tui, { state: "working", app });
+				release.resolve();
+				await session.work.settled(record.workId);
+			};
+			await work("completed");
+			await waitForProgramStatus(tui, { state: "done", app });
+			await work("failed");
+			await waitForProgramStatus(tui, { state: "error", app });
+			await work("cancelled");
+			await waitForProgramStatus(tui, { state: "idle", app });
+		},
+	);
 
 	it("reports idle in the conversation the TUI moves to, not the outcome of the one it left", async () => {
 		const { harness, tui, session } = await start({ responses: ["first reply"] });
