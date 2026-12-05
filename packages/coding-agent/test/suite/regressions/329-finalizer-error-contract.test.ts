@@ -21,7 +21,7 @@ function createServices(harness: Harness, cwd = harness.tempDir, agentDir = harn
 		settingsManager: harness.settingsManager,
 		modelRegistry: harness.session.modelRegistry,
 		resourceLoader: harness.session.resourceLoader,
-		gitContextProvider: harness.session.gitContextProvider,
+		gitContextProvider: harness.session.gitContext.provider,
 		releaseGitContextProvider: () => {},
 		diagnostics: [],
 	};
@@ -213,7 +213,7 @@ describe("PR #329 finalizer error contract", () => {
 			settingsManager: created.session.settingsManager,
 			modelRegistry: created.session.modelRegistry,
 			resourceLoader: created.session.resourceLoader,
-			gitContextProvider: created.session.gitContextProvider,
+			gitContextProvider: created.session.gitContext.provider,
 			releaseGitContextProvider: () => {},
 			diagnostics: [],
 		};

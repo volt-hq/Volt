@@ -201,6 +201,14 @@ export {
 	parseProviderContent,
 } from "./web-search-extract.ts";
 export {
+	createWorktreeTool,
+	createWorktreeToolDefinition,
+	type WorktreeToolDetails,
+	type WorktreeToolHost,
+	type WorktreeToolInput,
+	type WorktreeToolOptions,
+} from "./worktree.ts";
+export {
 	createWriteTool,
 	createWriteToolDefinition,
 	type WriteOperations,
@@ -239,6 +247,7 @@ import {
 } from "./subagent.ts";
 import { createWebFetchTool, createWebFetchToolDefinition, type WebFetchToolOptions } from "./web-fetch.ts";
 import { createWebSearchTool, createWebSearchToolDefinition, type WebSearchToolOptions } from "./web-search.ts";
+import { createWorktreeTool, createWorktreeToolDefinition, type WorktreeToolOptions } from "./worktree.ts";
 import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 
 export type Tool = AgentTool<any, any>;
@@ -257,7 +266,8 @@ export type CoreToolName =
 	| "inspect"
 	| "lsp"
 	| "jobs"
-	| "request_user_input";
+	| "request_user_input"
+	| "worktree";
 export type ToolName = CoreToolName | "subagent" | typeof SUBAGENT_REGISTRY_TOOL_NAME | "mcp" | "run_code";
 export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"request_user_input",
@@ -269,6 +279,7 @@ export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"image_gen",
 	"web_search",
 	"web_fetch",
+	"worktree",
 ];
 export const READ_ONLY_TOOL_NAMES: readonly CoreToolName[] = [
 	"read",
@@ -298,6 +309,7 @@ export const allToolNames: Set<ToolName> = new Set([
 	SUBAGENT_REGISTRY_TOOL_NAME,
 	"mcp",
 	"run_code",
+	"worktree",
 ]);
 
 export interface ToolsOptions {
@@ -319,6 +331,7 @@ export interface ToolsOptions {
 	subagentRegistry?: SubagentRegistryToolOptions;
 	mcp?: McpGatewayToolOptions;
 	runCode?: RunCodeToolOptions;
+	worktree?: WorktreeToolOptions;
 }
 
 export function createToolDefinition(toolName: ToolName, cwd: string, options?: ToolsOptions): ToolDef {
@@ -351,6 +364,8 @@ export function createToolDefinition(toolName: ToolName, cwd: string, options?: 
 			return createInspectionToolDefinition(cwd, options?.inspect);
 		case "lsp":
 			return createLspToolDefinition(cwd, options?.lsp);
+		case "worktree":
+			return createWorktreeToolDefinition(options?.worktree);
 		case "subagent":
 			if (!options?.subagent) {
 				throw new Error("Subagent tool requires SubagentToolOptions");
@@ -406,6 +421,8 @@ export function createTool(toolName: ToolName, cwd: string, options?: ToolsOptio
 			return createInspectionTool(cwd, options?.inspect);
 		case "lsp":
 			return createLspTool(cwd, options?.lsp);
+		case "worktree":
+			return createWorktreeTool(options?.worktree);
 		case "subagent":
 			if (!options?.subagent) {
 				throw new Error("Subagent tool requires SubagentToolOptions");
@@ -474,6 +491,7 @@ export function createAllToolDefinitions(
 		ls: createLsToolDefinition(cwd, options?.ls),
 		inspect: createInspectionToolDefinition(cwd, options?.inspect),
 		lsp: createLspToolDefinition(cwd, options?.lsp),
+		worktree: createWorktreeToolDefinition(options?.worktree),
 		...(options?.subagent ? { subagent: createSubagentToolDefinition(options.subagent) } : {}),
 		...(options?.subagentRegistry
 			? { [SUBAGENT_REGISTRY_TOOL_NAME]: createSubagentRegistryToolDefinition(options.subagentRegistry) }
@@ -526,6 +544,7 @@ export function createAllTools(
 		ls: createLsTool(cwd, options?.ls),
 		inspect: createInspectionTool(cwd, options?.inspect),
 		lsp: createLspTool(cwd, options?.lsp),
+		worktree: createWorktreeTool(options?.worktree),
 		...(options?.subagent ? { subagent: createSubagentTool(cwd, options.subagent) } : {}),
 		...(options?.subagentRegistry
 			? { [SUBAGENT_REGISTRY_TOOL_NAME]: createSubagentRegistryTool(cwd, options.subagentRegistry) }

@@ -88,16 +88,33 @@ export class SessionJobs {
 	 * A native bash or subagent tool that can run as a background job. It runs
 	 * in the session's job tool context; a job's settled result passes the
 	 * session's tool-result policy, unless the job outlived its branch or
-	 * extension generation.
+	 * extension generation. `hold`, when given, keeps what the job runs in
+	 * (its worktree) from its start until it finishes; it returns the release.
 	 */
-	wrapNativeTool(name: JobToolName, definition: ToolDef): ToolDef {
+	wrapNativeTool(name: JobToolName, definition: ToolDef, hold?: () => () => void): ToolDef {
 		const wrapped = withBackgroundJobs(definition, {
 			start: async (job) => {
 				this.host.admissionGate.assertOpen();
 				if (!this.host.isToolGranted("jobs") || !this.host.isToolGranted(job.tool)) {
 					throw new Error(`Background ${job.tool} requires both ${job.tool} and jobs to be active.`);
 				}
-				return await this.runtime.start(job);
+				if (hold === undefined) return await this.runtime.start(job);
+				const release = hold();
+				try {
+					return await this.runtime.start({
+						...job,
+						run: async (signal, update) => {
+							try {
+								return await job.run(signal, update);
+							} finally {
+								release();
+							}
+						},
+					});
+				} catch (error) {
+					release();
+					throw error;
+				}
 			},
 			finalize: async (toolName, toolCallId, input, result, signal) => {
 				this.assertToolContextCurrent(signal);

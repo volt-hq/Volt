@@ -7,7 +7,7 @@ import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import { AuthStorage } from "./auth-storage.ts";
 import type { SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
-import type { GitContextProviderPool } from "./git-context-provider-pool.ts";
+import type { GitContextProviderFactory, GitContextProviderPool } from "./git-context-provider-pool.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { ModelRegistry } from "./model-registry.ts";
 import type { AgentMode } from "./planning.ts";
@@ -111,6 +111,8 @@ export interface AgentSessionServices {
 	gitContextProvider: GitContextProvider;
 	/** Give up these services' hold on the provider. Disposes it unless another session shares it. */
 	releaseGitContextProvider: () => void;
+	/** Leases the Git context provider of a worktree the session moves its work into, from the shared pool when there is one. */
+	gitContextProviderFor?: GitContextProviderFactory;
 	workspaceName?: string;
 	baseRef?: string;
 	diagnostics: AgentSessionDiagnostic[];
@@ -189,6 +191,7 @@ export async function createAgentSessionServices(
 	await resourceLoader.reload(options.resourceLoaderReloadOptions);
 	// Fire-and-forget initial scan: session creation never waits for Git, and
 	// state reads serve null until the first scan lands.
+	const gitContextProviderPool = options.gitContextProviderPool;
 	const gitContextLease = options.gitContextProviderPool?.acquire({
 		cwd,
 		workspaceName: options.workspaceName,
@@ -231,6 +234,16 @@ export async function createAgentSessionServices(
 			resourceLoader,
 			gitContextProvider,
 			releaseGitContextProvider,
+			...(gitContextProviderPool === undefined
+				? {}
+				: {
+						gitContextProviderFor: ({ cwd: worktreeCwd, baseRef }: { cwd: string; baseRef?: string }) =>
+							gitContextProviderPool.acquire({
+								cwd: worktreeCwd,
+								workspaceName: options.workspaceName,
+								baseRef,
+							}),
+					}),
 			workspaceName: options.workspaceName,
 			baseRef: options.baseRef,
 			diagnostics,
@@ -273,6 +286,9 @@ export async function createAgentSessionFromServices(
 		resourceLoader: options.services.resourceLoader,
 		gitContextProvider: options.services.gitContextProvider,
 		releaseGitContextProvider: options.services.releaseGitContextProvider,
+		...(options.services.gitContextProviderFor === undefined
+			? {}
+			: { gitContextProviderFor: options.services.gitContextProviderFor }),
 		sessionManager: options.sessionManager,
 		model: options.model,
 		thinkingLevel: options.thinkingLevel,

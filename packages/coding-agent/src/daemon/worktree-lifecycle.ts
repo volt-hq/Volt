@@ -163,11 +163,17 @@ export class WorktreeLifecycle {
 				const sessionIds = [
 					...new Set([...record.sessionIds, ...(await this.options.storedSessionIds(current.workspace, record))]),
 				];
-				if (sessionIds.some((sessionId) => this.options.hasActiveSession?.(workspaceName, sessionId)))
+				// The conversation that created the checkout from elsewhere counts as one of its sessions,
+				// but is no binding: its cwd lives elsewhere, so the archived record does not bind it.
+				const holders =
+					record.createdBySessionId === undefined || sessionIds.includes(record.createdBySessionId)
+						? sessionIds
+						: [...sessionIds, record.createdBySessionId];
+				if (holders.some((sessionId) => this.options.hasActiveSession?.(workspaceName, sessionId)))
 					throw new Error("busy");
 				// An unbound checkout can still be awaiting its first agent attach.
-				if (sessionIds.length === 0) throw new Error("pending_launch");
-				release = this.options.reserveSessions?.(workspaceName, sessionIds);
+				if (holders.length === 0) throw new Error("pending_launch");
+				release = this.options.reserveSessions?.(workspaceName, holders);
 				if (!release) throw new Error("busy");
 				if (
 					current.allWorktrees.some(

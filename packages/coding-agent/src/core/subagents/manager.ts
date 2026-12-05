@@ -10,6 +10,7 @@ import type { ResourceDiagnostic } from "../diagnostics.ts";
 import { ConversationHost } from "../host/conversation-host.ts";
 import type { ConversationFactory, HostedConversation, SubagentRuntimeContext } from "../host/hosted-conversation.ts";
 import { openFork, openNewSession, openStoredSession } from "../host/session-intents.ts";
+import { sameFilesystemLocation } from "../host/session-summaries.ts";
 import type { HostClient } from "../host/targets.ts";
 import { parseModelPattern } from "../model-resolver.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
@@ -134,6 +135,12 @@ export interface SubagentRuntimeRegistration {
 export interface SubagentManagerOptions {
 	createRuntime: ConversationFactory;
 	cwd: string;
+	/**
+	 * The directory the parent's project was resolved from, when it is not the
+	 * parent's cwd (a conversation the `worktree` tool moved): children load
+	 * their project from it, wherever they run.
+	 */
+	projectCwd?: string;
 	agentDir: string;
 	workspaceName?: string;
 	baseRef?: string;
@@ -204,6 +211,8 @@ export interface SubagentWorkBinding {
 	work(): WorkRegistry;
 	/** The tool policy a resumed child is clamped to: the conversation's, as for a new start. */
 	allowedTools(): string[] | undefined;
+	/** The directory the conversation works in now: where a child runs unless its start names another. */
+	workDirectory?(): string;
 }
 
 /** How a manager runs one child beyond its start options. */
@@ -863,6 +872,7 @@ export class SubagentManager {
 	/** The hosts of this manager's child conversations, one per agent dir. */
 	private readonly childHosts = new Map<string, ConversationHost>();
 	private readonly cwd: string;
+	private readonly projectCwd?: string;
 	private readonly agentDir: string;
 	private readonly workspaceName?: string;
 	private readonly baseRef?: string;
@@ -895,6 +905,7 @@ export class SubagentManager {
 	constructor(options: SubagentManagerOptions) {
 		this.createRuntime = options.createRuntime;
 		this.cwd = options.cwd;
+		this.projectCwd = options.projectCwd;
 		this.agentDir = options.agentDir;
 		this.workspaceName = options.workspaceName;
 		this.baseRef = options.baseRef;
@@ -1657,7 +1668,15 @@ export class SubagentManager {
 		},
 		control: SubagentRunControl = {},
 	): Promise<LocalSubagentHandle> {
-		const cwd = options.cwd ?? this.cwd;
+		// A new child runs where its start names, else where the conversation works now, and then loads its project
+		// where the conversation does. A resumed child runs where its log records, which the conversation may have
+		// left since, and loads the project its first start chose.
+		const conversationProject = control.resume
+			? readSubagentWorkInput(control.resume.item.input).conversationProject === true
+			: options.cwd === undefined;
+		const resumedCwd = control.resume === undefined ? undefined : options.sessionManager?.getCwd();
+		const cwd = resumedCwd ?? options.cwd ?? this.workBinding?.workDirectory?.() ?? this.cwd;
+		const projectCwd = conversationProject ? (this.projectCwd ?? this.cwd) : this.projectCwd;
 		const agentDir = options.agentDir ?? this.agentDir;
 		if (!delegation) {
 			throw new Error("Subagent delegation scope is required");
@@ -1677,7 +1696,12 @@ export class SubagentManager {
 			);
 			sessionManager ??= await this.createDefaultChildSessionManager(cwd);
 			managerTransferred = true;
-			runtime = await this.openChild(childHost, { cwd, sessionManager, subagentContext });
+			runtime = await this.openChild(childHost, {
+				cwd,
+				...(projectCwd === undefined ? {} : { projectCwd }),
+				sessionManager,
+				subagentContext,
+			});
 		} catch (error) {
 			if (sessionManager && !managerTransferred) {
 				return await closeConsumedSessionManager(
@@ -1942,7 +1966,12 @@ export class SubagentManager {
 				const ref = childLog.getSessionRef();
 				await work.start(
 					SUBAGENT_WORK_KIND,
-					{ agent: definitionOptions?.definition.name ?? "subagent", task: message },
+					{
+						agent: definitionOptions?.definition.name ?? "subagent",
+						task: message,
+						// A resume loads the same project, wherever the conversation works then.
+						...(conversationProject ? { conversationProject: true } : {}),
+					},
 					(ctx) => runWork(ctx),
 					{
 						workId: id,
@@ -2524,13 +2553,21 @@ export class SubagentManager {
 	/** Open a child conversation over `sessionManager`, owned by this manager: no client can move away from it. */
 	private async openChild(
 		host: ConversationHost,
-		options: { cwd: string; sessionManager: SessionManager; subagentContext: SubagentRuntimeContext },
+		options: {
+			cwd: string;
+			projectCwd?: string;
+			sessionManager: SessionManager;
+			subagentContext: SubagentRuntimeContext;
+		},
 	): Promise<HostedConversation> {
 		const opened = await host.open(
 			{ kind: "adopt", sessionManager: options.sessionManager, cwd: options.cwd },
 			{
 				subagentContext: options.subagentContext,
 				lifetime: "owner",
+				...(options.projectCwd === undefined || sameFilesystemLocation(options.projectCwd, options.cwd)
+					? {}
+					: { projectCwd: options.projectCwd }),
 				...(this.workspaceName === undefined ? {} : { workspaceName: this.workspaceName }),
 				...(this.baseRef === undefined ? {} : { baseRef: this.baseRef }),
 			},

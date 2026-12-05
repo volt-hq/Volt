@@ -810,6 +810,64 @@ Downgrade caveat: older daemons drop the `worktrees` state collection on
 their next write. Checkouts survive on disk as orphans; re-upgrading and
 running `volt remote worktree prune` quarantines them.
 
+### The agent's `worktree` tool
+
+The agent can move the conversation it runs in into a worktree of the same
+repository, and back, without starting a new session. `worktree enter` takes
+`path` (an existing worktree, such as one made with `git worktree add`) or
+creates a new managed worktree (`name`, `branch`, `baseRef`; this needs the
+daemon, so it is available in conversations the daemon hosts). `worktree exit`
+moves the conversation back to where it started. Plan mode does not offer the
+tool. A `worktree` call must be the only tool call in its message: one made
+alongside other calls is refused, because those calls still run where the
+conversation works.
+
+What moves to the worktree, within the same turn:
+
+- relative paths of the built-in tools (`read`, `edit`, `write`, `grep`,
+  `find`, `ls`) and the directory `bash` commands and `!` commands run in;
+- the Git context, so the footer shows the worktree's branch and changes;
+- the language servers' project root;
+- the default directory of subagents the conversation starts.
+
+What stays with the directory the conversation started in: project trust,
+settings and permissions, extensions, skills, prompt templates, MCP servers,
+context files (`AGENTS.md`), the system prompt, and session storage. A
+worktree's own `.volt/` files and `AGENTS.md` are not loaded, so the agent
+cannot widen its own permissions by editing them. Subagents run in the
+worktree with the starting directory's project too.
+
+While the conversation works in a worktree, Volt holds a shared lock on it, so
+`worktree remove` and automatic reclamation wait. Background `bash` jobs and
+`!` commands started there keep holding it after the conversation leaves,
+until they finish. An `edit` or `write` that
+lands in the starting checkout instead of the worktree says so in its result.
+
+The daemon records which conversation created each managed worktree.
+`worktree exit` removes the managed worktrees this conversation created: the
+one it leaves, and any it moved away from earlier (entering another worktree
+removes nothing). Each goes only when it has no changes, nothing the
+conversation started there is still running, and the agent did not pass
+`keep: true`. A worktree with changes or running commands, one another
+conversation (a fork of this one included) or the user created, and one Volt
+does not manage are always kept; the result says which and why. Removal keeps
+the branch.
+
+A worktree the conversation created and never removed is not kept forever:
+once the conversation is idle, `retention` (see Cleanup policies above)
+reclaims it like any disposable checkout, when it is clean and its branch is
+merged into its base. The branch and its commits stay.
+
+The move is recorded in the session, so resuming it, or navigating the session
+tree, works in the worktree the branch recorded. The daemon restores the
+checkout of a worktree the conversation created if retention reclaimed it
+meanwhile. If the worktree is gone otherwise, the conversation works where it
+started again and a notice says so to the agent and every client.
+
+Limitations: extensions still see the starting directory as `ctx.cwd`, and the
+footer's path and the terminal title show the starting directory; only the
+branch follows the move.
+
 ## Optional: theme token push (experimental)
 
 With `VOLT_HOST_THEME_TOKENS=1` in the daemon's environment (or

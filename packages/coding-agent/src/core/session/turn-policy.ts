@@ -44,6 +44,7 @@ import {
 } from "../operation-authorization.ts";
 import type { PlanningState } from "../planning.ts";
 import type { SessionManager } from "../session-manager.ts";
+import { worktreeCallConflict } from "../tools/worktree.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
 import type { SessionJobs } from "./jobs.ts";
 import { subagentDetailsForAbortedCall } from "./lifecycle.ts";
@@ -259,11 +260,17 @@ export class SessionTurnPolicy {
 					headers: response.headers,
 				});
 			},
-			beforeToolCall: async ({ toolCall, args }, signal) =>
-				await reduceToolCall<TurnToolCall>(
+			beforeToolCall: async ({ assistantMessage, toolCall, args }, signal) => {
+				// Refused before hooks and approvals see it: siblings would keep the tools it replaces.
+				if (toolCall.name === "worktree" && this.host.tools().isTrustedBuiltin("worktree")) {
+					const conflict = worktreeCallConflict(assistantMessage);
+					if (conflict !== undefined) return { block: true, reason: conflict };
+				}
+				return await reduceToolCall<TurnToolCall>(
 					{ type: "tool_call", toolCallId: toolCall.id, toolName: toolCall.name, input: args },
 					this.toolCallPolicies(signal),
-				),
+				);
+			},
 			afterToolCall: async ({ toolCall, args, result, isError }, signal) => {
 				const details = result.details as JsonValue | undefined;
 				return await this.toolResult(

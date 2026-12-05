@@ -611,7 +611,7 @@ InteractiveMode uses 83 distinct `this.session.*` members (262 call sites) and 1
 | Cancellation | `abortCompaction`, `abortBranchSummary` |
 | Queue | `clearQueue` |
 | Session settings | `setPersonality`, `setTransport`, `setHostInteraction`, `promptCacheSettingsChanged` |
-| Introspection | `getContextUsage` (check `get_session_stats`), `getAllTools`, `getToolDefinition` (tool metadata for the tools view and for rendering), `systemPrompt`, `gitContextProvider` |
+| Introspection | `getContextUsage` (check `get_session_stats`), `getAllTools`, `getToolDefinition` (tool metadata for the tools view and for rendering), `systemPrompt`, `gitContext` |
 | Resources | `reload` (`/reload`), `resourceLoader` (9 uses: skills, prompt templates, themes, diagnostics) |
 | Import and export | `importFromJsonl`, `exportToJsonl` |
 | Settings | `settingsManager` (writes need classification per §6.8) |

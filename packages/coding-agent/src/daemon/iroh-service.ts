@@ -1143,6 +1143,17 @@ class IrohDaemonService {
 			if (worktree !== undefined) {
 				this.worktreeRetention.onRuntimeDisposed(worktree.workspaceName, worktree.worktreeId);
 			}
+			// So does the retention of the worktrees it created for itself with its `worktree` tool.
+			void this.stateManager
+				.listWorktrees(workspaceName)
+				.then((records) => {
+					for (const record of records) {
+						if (record.createdBySessionId === sessionId) {
+							this.worktreeRetention.onRuntimeDisposed(workspaceName, record.id);
+						}
+					}
+				})
+				.catch(() => {});
 		});
 		this.worktrees = new WorktreeManager({
 			agentDir: services.agentDir,
@@ -5310,8 +5321,8 @@ class IrohDaemonService {
 				const workerId = this.workers.workerOf(connection.connectionId);
 				const key = workerId === undefined ? undefined : this.workers.keyOf(workerId);
 				// Only a session the worker hosts (claimed before it opens), while the worker serves under its
-				// workspace's current authority. The worktree manager also requires the session's stored cwd to
-				// be `path` and the checkout to be one of the worker's workspace's.
+				// workspace's current authority. The worktree manager also requires the checkout to be one of the
+				// worker's workspace's, and `path` to be the session's stored cwd or in a worktree the session created.
 				if (workerId === undefined || key === undefined || !this.workers.isServing(workerId)) {
 					return refuse("not_current", "the worker no longer serves its workspace");
 				}
@@ -5400,12 +5411,17 @@ class IrohDaemonService {
 					});
 					return;
 				}
+				// Only a conversation the worker hosts is recorded as a worktree's creator.
+				if (request.sessionId !== undefined && !this.workers.workerHosts(workerId, request.sessionId)) {
+					return refuse("not_hosted", "the worker does not host that conversation");
+				}
 				const created = await this.worktrees.create(workspace, {
 					...(repository.workingDirectory === undefined ? {} : { workingDirectory: repository.workingDirectory }),
 					...(request.worktreeName === undefined ? {} : { id: request.worktreeName }),
 					...(request.branch === undefined ? {} : { branch: request.branch }),
 					...(request.baseRef === undefined ? {} : { baseRef: request.baseRef }),
 					...(request.reuseBranch === true ? { reuseBranch: true } : {}),
+					...(request.sessionId === undefined ? {} : { createdBySessionId: request.sessionId }),
 				});
 				if (!created.ok) return refuse(created.error, created.detail ?? created.error);
 				connection.send({

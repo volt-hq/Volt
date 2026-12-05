@@ -272,7 +272,7 @@ function createHost(): Host {
 		session: {
 			sessionManager: manager,
 			presenters: builtinSessionPresenters(),
-			gitContextProvider: { retainObservation: () => () => {} },
+			gitContext: { retainObservation: () => () => {} },
 		},
 		liveState: live,
 		closed: false,

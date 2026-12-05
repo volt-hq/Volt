@@ -64,6 +64,7 @@ import {
 } from "../tools/planning.ts";
 import { createToolDefinitionFromAgentTool } from "../tools/tool-definition-wrapper.ts";
 import { supportsClaudeSubscriptionSearch } from "../tools/web-search.ts";
+import { type WorktreeToolHost, warnOnHomeCheckoutWrites } from "../tools/worktree.ts";
 import { userInputFromClients } from "../user-input.ts";
 import type { SessionExtensionBinding } from "./extension-binding.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
@@ -149,8 +150,14 @@ export interface SessionToolRuntimeHost {
 	readonly settingsManager: SettingsManager;
 	readonly modelRegistry: ModelRegistry;
 	readonly resourceLoader: ResourceLoader;
-	/** The session's working directory. */
+	/** The session's working directory: its home, which the system prompt names. */
 	readonly cwd: string;
+	/** The directory the conversation works in now: where built-in tools resolve paths and run commands. */
+	workDirectory(): string;
+	/** What the `worktree` tool moves: the conversation's work directory. */
+	readonly worktree: WorktreeToolHost;
+	/** Keep the worktree at `root` locked while a background job runs there; returns the release. */
+	holdWorkDirectory(root: string): () => void;
 	/** Global config directory for session-owned artifacts. */
 	readonly agentDir: string;
 	/** Aborted when the session loses its log; in-flight extension tools are abandoned on it. */
@@ -208,7 +215,8 @@ export type SessionToolRuntimeOptions = Pick<
 export class SessionToolRuntime {
 	private readonly host: SessionToolRuntimeHost;
 	private readonly customTools: ToolDefinition<any, any>[];
-	private readonly workRoot: string;
+	/** The language servers' project root: the tree the conversation works in. */
+	private workRoot: string;
 	private readonly allowedToolNames?: Set<string>;
 	private readonly allowUnlistedExtensionTools: boolean;
 	private readonly excludedToolNames?: Set<string>;
@@ -948,6 +956,53 @@ export class SessionToolRuntime {
 		flagValues?: Map<string, boolean | string>;
 		includeAllExtensionTools?: boolean;
 	}): void {
+		const { subagentToolManager, directMcpToolDefinitions } = this.createBaseTools();
+
+		this.host.extensions().rebuildRunner(options.flagValues);
+
+		const defaultActiveToolNames = this.baseToolsOverride
+			? Object.keys(this.baseToolsOverride)
+			: [
+					...DEFAULT_ACTIVE_TOOL_NAMES,
+					...(subagentToolManager ? ["subagent"] : []),
+					...(this.mcpManager ? ["mcp"] : []),
+					...directMcpToolDefinitions.map((definition) => definition.name),
+					...(this.lspManager ? ["lsp"] : []),
+					...(this.host.settingsManager.getCodeModeEnabled() ? ["run_code"] : []),
+				];
+		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
+		this.refreshRegistry({
+			activeToolNames: baseActiveToolNames,
+			includeAllExtensionTools: options.includeAllExtensionTools,
+		});
+	}
+
+	/**
+	 * Point the cwd-bound runtime at the conversation's current work directory,
+	 * with `workRoot` as the language servers' project root: new language
+	 * servers and built-in tools, keeping the active tools, the extension
+	 * runner, and the system prompt as they are.
+	 */
+	retargetWorkDirectory(workRoot: string): void {
+		this.host.assertActive();
+		this.workRoot = workRoot;
+		this.createBaseTools();
+		// The prompt names the home directory and the same tools, and a subagent's appended definition stays in it.
+		const baseSystemPrompt = this.baseSystemPromptText;
+		this.refreshRegistry();
+		this.baseSystemPromptText = baseSystemPrompt;
+		this.applyTrustedPlanningInstructions();
+	}
+
+	/**
+	 * Create the language servers and the built-in, planning, and direct MCP
+	 * tool definitions for the current work directory.
+	 */
+	private createBaseTools(): {
+		subagentToolManager: SubagentToolManager | undefined;
+		directMcpToolDefinitions: ToolDefinition<any, any>[];
+	} {
+		const workDirectory = this.host.workDirectory();
 		const autoResizeImages = this.host.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.host.settingsManager.getShellCommandPrefix();
 		const shellPath = this.host.settingsManager.getShellPath();
@@ -958,7 +1013,7 @@ export class SessionToolRuntime {
 		// unchanged server settings keeps shared servers running.
 		const previousLspManager = this.lspManager;
 		this.lspManager = new LspManager({
-			cwd: this.host.cwd,
+			cwd: workDirectory,
 			projectCwd: this.workRoot,
 			config: lspConfig,
 			hostActions: this.host.hostActions,
@@ -994,7 +1049,7 @@ export class SessionToolRuntime {
 						createToolDefinitionFromAgentTool(tool),
 					]),
 				)
-			: createAllToolDefinitions(this.host.cwd, {
+			: createAllToolDefinitions(workDirectory, {
 					requestUserInput: {
 						ask: (request, signal) => userInputFromClients(this.host.liveState, request, signal),
 					},
@@ -1072,6 +1127,7 @@ export class SessionToolRuntime {
 						urlPolicy: { type: "conversation", urls: () => this.collectFetchableUrls() },
 					},
 					lsp: { provider: this.lspManager },
+					worktree: { host: this.host.worktree },
 					...(subagentToolManager
 						? {
 								subagent: {
@@ -1099,7 +1155,7 @@ export class SessionToolRuntime {
 						: {}),
 					runCode: {
 						bindingSources: () => this.codeModeBindingSources(),
-						dispatchHost: () => codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.cwd),
+						dispatchHost: () => codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.workDirectory()),
 						callIsReadOnly: (target, args) => this.codeModeCallIsReadOnly(target, args),
 						autoResizeImages,
 						storedValues: () => foldCodeModeStore(this.host.sessionManager.getBranch()),
@@ -1112,10 +1168,26 @@ export class SessionToolRuntime {
 				});
 
 		if (!this.baseToolsOverride) {
+			const worktreeRoot = this.host.worktree.state()?.worktreeRoot;
 			for (const name of ["bash", "subagent"] as const) {
 				const definition = baseToolDefinitions[name];
 				if (!definition) continue;
-				baseToolDefinitions[name] = this.host.jobs().wrapNativeTool(name, definition);
+				// A bash job keeps the worktree it runs in after the conversation leaves; a subagent child locks its own.
+				const hold =
+					name === "bash" && worktreeRoot !== undefined
+						? () => this.host.holdWorkDirectory(worktreeRoot)
+						: undefined;
+				baseToolDefinitions[name] = this.host.jobs().wrapNativeTool(name, definition, hold);
+			}
+			// In a worktree, a change that lands in the home checkout says so.
+			for (const name of ["edit", "write"] as const) {
+				const definition = baseToolDefinitions[name];
+				if (!definition) continue;
+				baseToolDefinitions[name] = warnOnHomeCheckoutWrites(definition, {
+					workDirectory,
+					homeDirectory: this.host.cwd,
+					worktreeRoot,
+				});
 			}
 		}
 
@@ -1130,24 +1202,7 @@ export class SessionToolRuntime {
 		for (const definition of directMcpToolDefinitions) {
 			this.baseToolDefinitions.set(definition.name, definition as ToolDefinition<any, any>);
 		}
-
-		this.host.extensions().rebuildRunner(options.flagValues);
-
-		const defaultActiveToolNames = this.baseToolsOverride
-			? Object.keys(this.baseToolsOverride)
-			: [
-					...DEFAULT_ACTIVE_TOOL_NAMES,
-					...(subagentToolManager ? ["subagent"] : []),
-					...(this.mcpManager ? ["mcp"] : []),
-					...directMcpToolDefinitions.map((definition) => definition.name),
-					...(this.lspManager ? ["lsp"] : []),
-					...(this.host.settingsManager.getCodeModeEnabled() ? ["run_code"] : []),
-				];
-		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
-		this.refreshRegistry({
-			activeToolNames: baseActiveToolNames,
-			includeAllExtensionTools: options.includeAllExtensionTools,
-		});
+		return { subagentToolManager, directMcpToolDefinitions };
 	}
 
 	/**

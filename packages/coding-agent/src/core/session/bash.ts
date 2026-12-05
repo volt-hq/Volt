@@ -15,7 +15,6 @@ import type { AdmissionGate, AgentTool, Conversation } from "@hansjm10/volt-agen
 import { UI_NODE_LINE_MAX_CHARS, UI_NODE_TERMINAL_MAX_LINES, type UiPatchOp } from "@hansjm10/volt-protocol";
 import { type BashResult, executeBashWithOperations } from "../bash-executor.ts";
 import type { ExtensionRunner } from "../extensions/index.ts";
-import type { GitContextProvider } from "../git-context-provider.ts";
 import type { LiveState } from "../host/live-state.ts";
 import type { BashExecutionMessage } from "../messages.ts";
 import type { SessionManager } from "../session-manager.ts";
@@ -23,11 +22,17 @@ import type { SessionWriter } from "../session-writer.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import { type BashOperations, createLocalBashOperations } from "../tools/bash.ts";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
+import type { SessionGitContext } from "./git-context.ts";
 
 export interface SessionBashHost {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
-	readonly gitContextProvider: GitContextProvider;
+	/** The directory the conversation works in now, where `!` commands run. */
+	workDirectory(): string;
+	/** Keep the worktree the conversation works in now locked while a command runs there; returns the release. */
+	holdWorkDirectory(): () => void;
+	/** The Git context of the directory the conversation works in. */
+	readonly gitContext: SessionGitContext;
 	readonly admissionGate: AdmissionGate;
 	/** The conversation's live state, where the running command shows. */
 	readonly liveState: LiveState;
@@ -241,7 +246,7 @@ export class SessionBash {
 			type: "user_bash",
 			command,
 			excludeFromContext,
-			cwd: this.host.sessionManager.getCwd(),
+			cwd: this.host.workDirectory(),
 		});
 		if (handled?.result) {
 			const result = extensionResult(handled.result);
@@ -283,16 +288,21 @@ export class SessionBash {
 		try {
 			const live = new LiveBashOutput(this.host.liveState, command, options.excludeFromContext === true);
 			let result: BashResult;
+			// The command keeps running where it started if the conversation moves meanwhile.
+			const cwd = this.host.workDirectory();
+			const releaseWorkDirectory = this.host.holdWorkDirectory();
 			try {
 				result = await executeBashWithOperations(
 					resolvedCommand,
-					this.host.sessionManager.getCwd(),
+					cwd,
 					options.operations ?? createLocalBashOperations({ shellPath }),
 					{ onChunk: (chunk) => live.append(chunk), signal: this.abortController.signal },
 				);
 			} catch (error) {
 				live.clear();
 				throw error;
+			} finally {
+				releaseWorkDirectory();
 			}
 			await this.record(command, result, options, live);
 			return result;
@@ -353,7 +363,7 @@ export class SessionBash {
 				live.clear();
 			}
 		}
-		this.host.gitContextProvider.scheduleRefresh();
+		this.host.gitContext.scheduleRefresh();
 	}
 
 	/** Cancel the running command. */

@@ -50,8 +50,14 @@ export interface IrohRemoteWorkspaceWorktree {
 		quarantinePath: string;
 		restoring?: boolean;
 	};
-	/** Sessions bound to this worktree (usually exactly one). */
+	/** Sessions bound to this worktree (usually exactly one): their stored cwd is in its checkout. */
 	sessionIds: string[];
+	/**
+	 * The conversation that created the worktree from elsewhere (its `worktree`
+	 * tool) and may work in it. Not a binding: the session's cwd stays where it
+	 * is. Reclamation and restoration treat it as one of the worktree's sessions.
+	 */
+	createdBySessionId?: string;
 	/** Host-only PR preparation receipts; at most 64 per checkout. */
 	prReviewLaunches?: PrReviewLaunch[];
 }
@@ -345,6 +351,9 @@ export function parseIrohRemoteWorkspaceWorktree(value: unknown): IrohRemoteWork
 		sessionIds: parseArray(worktree.sessionIds, "worktree sessionIds", (entry) =>
 			expectString(entry, "worktree session id"),
 		),
+		...(worktree.createdBySessionId === undefined
+			? {}
+			: { createdBySessionId: expectString(worktree.createdBySessionId, "worktree creator session id") }),
 	};
 }
 

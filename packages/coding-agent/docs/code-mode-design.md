@@ -533,6 +533,7 @@ Never bindable:
 - `jobs`. Background jobs belong to model turns and their completion wake-ups, not to a bounded script.
 - `subagent` and `subagent_registry` (section 5.3).
 - The code-mode tool itself.
+- `worktree`, which moves the conversation's work directory and so retargets the tools a running script holds.
 - The `mcp` gateway tool. Its management actions (connect, authenticate, enable) are lifecycle operations, and MCP tool calls get their own bindings.
 - MCP prompts, which are user-preview by design, and MCP resources, which the model reads directly through the gateway.
 

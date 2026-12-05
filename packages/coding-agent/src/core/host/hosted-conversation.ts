@@ -69,6 +69,8 @@ export type ConversationFactory = (options: {
 	subagentContext?: SubagentRuntimeContext;
 	workspaceName?: string;
 	baseRef?: string;
+	/** Load the project (trust, settings, and resources) from this directory instead of `cwd`. */
+	projectCwd?: string;
 }) => Promise<ConversationFactoryResult>;
 
 /**

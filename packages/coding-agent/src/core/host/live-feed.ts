@@ -425,7 +425,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 	updatePhase();
 	updateIntents();
 	updateUsage();
-	update("git", () => ({ kind: "git", gitContext: session.gitContextProvider.getSnapshot() }));
+	update("git", () => ({ kind: "git", gitContext: session.gitContext.getSnapshot() }));
 	update("prompt_cache", () => ({ kind: "prompt_cache", promptCache: session.getPromptCacheStatus() ?? null }));
 	// A subscription the conversation opens with is the `resources` query's to tell.
 	void usesAnthropicSubscription(session, session.model).then(

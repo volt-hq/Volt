@@ -615,6 +615,8 @@ export class WorktreeManager {
 			assertCurrent?: () => void;
 			/** Check out `branch` when it already exists locally, instead of failing; `baseRef` then only records the base. */
 			reuseBranch?: boolean;
+			/** The conversation creating the worktree for itself, recorded as its creator. */
+			createdBySessionId?: string;
 		} = {},
 	): Promise<WorktreeResult<{ worktree: IrohRemoteWorkspaceWorktree }>> {
 		const runGit = options.prReviewLaunch ? runPrReviewGit : this.runGit;
@@ -730,6 +732,7 @@ export class WorktreeManager {
 					createdAt: this.now(),
 					disposable: true,
 					sessionIds: [],
+					...(options.createdBySessionId === undefined ? {} : { createdBySessionId: options.createdBySessionId }),
 					...(options.prReviewLaunch ? { prReviewLaunches: [structuredClone(options.prReviewLaunch)] } : {}),
 				};
 				return { result: { ok: true, worktree }, worktree };
@@ -1537,7 +1540,11 @@ export class WorktreeManager {
 		return record?.checkoutArchive ? this.restoreForResume(workspaceName, record.id) : record;
 	}
 
-	/** Restore and publish a local runtime pin under the same lock used by reclamation. */
+	/**
+	 * Restore and publish a local runtime pin under the same lock used by
+	 * reclamation, for the checkout `cwd` of the session: its stored cwd, or a
+	 * directory of a worktree the session created and may work in.
+	 */
 	async acquireLocalSessionWorktree(
 		workspaceName: string,
 		sessionRef: SessionReference,
@@ -1552,9 +1559,7 @@ export class WorktreeManager {
 		} finally {
 			await session.closePersistence();
 		}
-		const cwdReal = await realpathOrResolve(storedCwd);
-		if (!isSamePath(cwdReal, await realpathOrResolve(cwd)))
-			throw new Error("Local session cwd does not match its stored cwd");
+		const cwdReal = await realpathOrResolve(cwd);
 		const worktrees = await this.stateManager.listWorktrees(workspaceName);
 		let record: IrohRemoteWorkspaceWorktree | undefined;
 		let matchedPathLength = -1;
@@ -1565,10 +1570,16 @@ export class WorktreeManager {
 				matchedPathLength = checkoutPath.length;
 			}
 		}
+		// The worktree the session created works for it wherever the session itself lives.
+		if (record?.createdBySessionId !== sessionRef.sessionId) {
+			if (!isSamePath(await realpathOrResolve(storedCwd), cwdReal))
+				throw new Error("Local session cwd does not match its stored cwd");
+			if (!record) throw new Error("The session cwd is not inside a daemon-managed worktree");
+			const bound = await this.stateManager.findWorktreeForSession(workspaceName, sessionRef.sessionId);
+			if (bound && bound.id !== record.id)
+				throw new Error("Stored session cwd does not match its managed worktree binding");
+		}
 		if (!record) throw new Error("The session cwd is not inside a daemon-managed worktree");
-		const bound = await this.stateManager.findWorktreeForSession(workspaceName, sessionRef.sessionId);
-		if (bound && bound.id !== record.id)
-			throw new Error("Stored session cwd does not match its managed worktree binding");
 		// Do not turn a store/generation-qualified local reference into an ID-only
 		// durable binding. This connection owns a checkout pin, not a conversation lease.
 		// Publish each shared pin after restoration is persisted, before releasing
@@ -2319,6 +2330,7 @@ export function toControlWorktreeStatus(
 		...(worktree.baseRef === undefined ? {} : { baseRef: worktree.baseRef }),
 		createdAt: worktree.createdAt,
 		sessionIds: [...worktree.sessionIds],
+		...(worktree.createdBySessionId === undefined ? {} : { createdBySessionId: worktree.createdBySessionId }),
 		...(available === undefined ? {} : { available }),
 		...(dirty === undefined ? {} : { dirty }),
 		...(worktree.aheadBehind === undefined ? {} : { aheadBehind: worktree.aheadBehind }),

@@ -58,6 +58,8 @@ export interface SessionNavigationHost {
 	extensionRunner(): ExtensionRunner;
 	extensionServices(): SessionExtensionServices;
 	planning(): SessionPlanning;
+	/** Move the conversation's work to the directory the active branch records. */
+	restoreWorkDirectory(): Promise<void>;
 	/** A turn holds the conversation, a prompt's reservation included. */
 	turnActive(): boolean;
 	isBashRunning(): boolean;
@@ -298,6 +300,7 @@ export class SessionNavigation {
 		// Restore branch-local runtime policy from the committed branch: model,
 		// thinking level, and fast mode come from it; the plan state follows it.
 		this.host.planning().restoreFromBranch();
+		await this.host.restoreWorkDirectory();
 		if (this.host.thinkingLevel() !== previousThinkingLevel) {
 			this.host.emit({ type: "thinking_level_changed", level: this.host.thinkingLevel() });
 			void this.host.extensionRunner().emit({

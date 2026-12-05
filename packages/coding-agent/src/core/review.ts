@@ -1390,7 +1390,7 @@ function reviewPassServices(
 		settingsManager: options.settingsManager,
 		modelRegistry: options.modelRegistry,
 		resourceLoader: options.resourceLoader,
-		gitContextProvider: session.gitContextProvider,
+		gitContextProvider: session.gitContext.provider,
 		// The pass's session owns its Git context provider and releases it as it closes.
 		releaseGitContextProvider: () => {},
 		diagnostics: [],

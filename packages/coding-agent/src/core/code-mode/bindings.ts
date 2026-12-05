@@ -35,6 +35,8 @@ const BUILTIN_TOOL_ELIGIBILITY = {
 	mcp: "never",
 	// The code-mode tool itself: scripts do not start scripts.
 	run_code: "never",
+	// Moving the conversation's work retargets the tools a running script holds.
+	worktree: "never",
 } as const satisfies Record<ToolName, "bindable" | "never">;
 
 /** Built-in tools scripts may call. Any other built-in is not bindable. */

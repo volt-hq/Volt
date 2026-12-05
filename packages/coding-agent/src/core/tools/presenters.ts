@@ -50,6 +50,7 @@ import {
 import { presentRunCode } from "./run-code-presenter.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "./truncate.ts";
 import { presentJobs, presentSubagent, presentSubagentRegistry } from "./work-presenters.ts";
+import { presentWorktree } from "./worktree-presenter.ts";
 
 /** Lines bash shows collapsed: the newest output. */
 const BASH_SUMMARY_LINES = 5;
@@ -636,6 +637,7 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["run_code", presentRunCode],
 	["request_user_input", presentRequestUserInput],
 	["jobs", presentJobs],
+	["worktree", presentWorktree],
 	["subagent", presentBackground(presentSubagent)],
 	[SUBAGENT_REGISTRY_TOOL_NAME, presentSubagentRegistry],
 	["update_plan", presentPlanning("update_plan")],

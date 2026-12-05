@@ -60,6 +60,7 @@ describe("regression #5109: exclude tools", () => {
 				"lsp",
 				"web_fetch",
 				"web_search",
+				"worktree",
 				"write",
 			]);
 			expect(harness.session.systemPrompt).not.toContain("- read:");

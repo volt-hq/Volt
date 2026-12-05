@@ -73,7 +73,7 @@ async function fixture() {
 				modelRegistry: h.session.modelRegistry,
 				settingsManager: h.settingsManager,
 				resourceLoader: h.session.resourceLoader,
-				gitContextProvider: h.session.gitContextProvider,
+				gitContextProvider: h.session.gitContext.provider,
 				releaseGitContextProvider: () => {},
 				diagnostics: [],
 			},

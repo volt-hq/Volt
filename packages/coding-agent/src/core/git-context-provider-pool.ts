@@ -18,6 +18,12 @@ export interface GitContextProviderLease {
 }
 
 /**
+ * Leases the Git context provider of a directory: what a session observes once
+ * the `worktree` tool moved its work into a worktree.
+ */
+export type GitContextProviderFactory = (options: { cwd: string; baseRef?: string }) => GitContextProviderLease;
+
+/**
  * Shares Git context providers between the sessions of one delegation tree: a
  * session, its subagents, and its replacements. Leases are keyed by cwd,
  * workspace name, and base ref; a provider is disposed when its last lease is

@@ -33,7 +33,6 @@ import type {
 	TurnEndEvent,
 	TurnStartEvent,
 } from "../extensions/index.ts";
-import type { GitContextProvider } from "../git-context-provider.ts";
 import { getClientMessageId } from "../messages.ts";
 import type { ToolProgressDiagnostics } from "../tool-progress-diagnostics.ts";
 import type { WorkRegistry } from "../work/registry.ts";
@@ -41,6 +40,7 @@ import type { SessionBash } from "./bash.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionCompaction } from "./compaction.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
+import type { SessionGitContext } from "./git-context.ts";
 import type { SessionJobs } from "./jobs.ts";
 import type { SessionPromptCache } from "./prompt-cache.ts";
 import type { SessionPrompting } from "./prompting.ts";
@@ -66,7 +66,8 @@ function isAgentEvent(event: { type: string }): event is AgentEvent {
 }
 
 export interface SessionEventsHost {
-	readonly gitContextProvider: GitContextProvider;
+	/** The Git context of the directory the conversation works in. */
+	readonly gitContext: SessionGitContext;
 	readonly toolProgressDiagnostics: ToolProgressDiagnostics;
 	readonly diagnostics: BackgroundJobDiagnostics;
 	readonly retry: SessionRetry;
@@ -229,7 +230,7 @@ export class SessionEvents {
 			});
 		}
 		if (event.type === "tool_execution_end" || event.type === "agent_settled") {
-			this.host.gitContextProvider.scheduleRefresh();
+			this.host.gitContext.scheduleRefresh();
 		}
 		if (event.type === "agent_settled") this.host.diagnostics.flush();
 		this.dispatch(event);
@@ -280,7 +281,7 @@ export class SessionEvents {
 	subscribe(listener: AgentSessionEventListener, options: { monitorGitContext?: boolean } = {}): () => void {
 		this.listeners.push(listener);
 		const releaseGitObservation =
-			options.monitorGitContext === false ? undefined : this.host.gitContextProvider.retainObservation();
+			options.monitorGitContext === false ? undefined : this.host.gitContext.retainObservation();
 		if (releaseGitObservation) this.listenerGitObservations.add(releaseGitObservation);
 		let unsubscribed = false;
 

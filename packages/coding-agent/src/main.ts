@@ -1082,7 +1082,7 @@ export async function main(args: string[], options?: MainOptions) {
 		// rather than prompting for (or persisting) the worktree path.
 		const trustState = resolveProjectTrustState(
 			agentDir,
-			cwd,
+			runtimeOptions.projectCwd ?? cwd,
 			parsed.projectTrustOverride,
 			trustStore,
 			projectTrustByCwd,
@@ -1191,6 +1191,7 @@ export async function main(args: string[], options?: MainOptions) {
 			subagentManager = new SubagentManager({
 				createRuntime,
 				cwd,
+				...(runtimeOptions.projectCwd === undefined ? {} : { projectCwd: runtimeOptions.projectCwd }),
 				agentDir,
 				workspaceName: services.workspaceName,
 				baseRef: services.baseRef,

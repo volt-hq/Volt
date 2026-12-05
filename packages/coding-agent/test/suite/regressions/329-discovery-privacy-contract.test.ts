@@ -147,7 +147,7 @@ function servicesForHarness(harness: Harness, cwd: string, agentDir = harness.te
 		settingsManager: harness.settingsManager,
 		modelRegistry: harness.session.modelRegistry,
 		resourceLoader: harness.session.resourceLoader,
-		gitContextProvider: harness.session.gitContextProvider,
+		gitContextProvider: harness.session.gitContext.provider,
 		releaseGitContextProvider: () => {},
 		diagnostics: [],
 	};

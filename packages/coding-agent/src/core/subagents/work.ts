@@ -40,6 +40,11 @@ const SUBAGENT_WORK_TASK_MAX_CHARS = 2_000;
 export interface SubagentWorkInput {
 	readonly agent: string;
 	readonly task?: string;
+	/**
+	 * The child started where the conversation worked, so it loads the
+	 * conversation's project, also when resumed after the conversation moved.
+	 */
+	readonly conversationProject?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -50,9 +55,13 @@ function boundTask(task: string): string {
 	return task.length <= SUBAGENT_WORK_TASK_MAX_CHARS ? task : `${task.slice(0, SUBAGENT_WORK_TASK_MAX_CHARS - 1)}…`;
 }
 
-/** The work input of a subagent running `agent` on `task`. */
-export function subagentWorkInput(agent: string, task: string): JsonValue {
-	return { agent, task: boundTask(task) };
+/** The work input the log keeps for `input`: its task bounded. */
+export function subagentWorkInput(input: SubagentWorkInput): JsonValue {
+	return {
+		agent: input.agent,
+		...(input.task === undefined ? {} : { task: boundTask(input.task) }),
+		...(input.conversationProject === true ? { conversationProject: true } : {}),
+	};
 }
 
 /** Longest activity line, in characters: what a subagent is doing now. */
@@ -107,7 +116,11 @@ export function subagentToolActivity(toolName: string, args: unknown): string {
 export function readSubagentWorkInput(input: JsonValue): SubagentWorkInput {
 	if (!isRecord(input)) return { agent: "subagent" };
 	const agent = typeof input.agent === "string" && input.agent.length > 0 ? input.agent : "subagent";
-	return typeof input.task === "string" ? { agent, task: input.task } : { agent };
+	return {
+		agent,
+		...(typeof input.task === "string" ? { task: input.task } : {}),
+		...(input.conversationProject === true ? { conversationProject: true } : {}),
+	};
 }
 
 export interface SubagentWorkKindOptions {
@@ -131,10 +144,7 @@ export function subagentWorkKind(options: SubagentWorkKindOptions): WorkKindDefi
 			const { agent, task } = readSubagentWorkInput(input);
 			return task === undefined ? agent : `${agent}: ${task}`;
 		},
-		redactInput: (input) => {
-			const { agent, task } = readSubagentWorkInput(input);
-			return task === undefined ? { agent } : subagentWorkInput(agent, task);
-		},
+		redactInput: (input) => subagentWorkInput(readSubagentWorkInput(input)),
 		open: async (item) => {
 			const id = item.child?.conversation;
 			const child = id === undefined ? undefined : options.childConversation(id);

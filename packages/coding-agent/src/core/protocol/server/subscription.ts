@@ -208,7 +208,7 @@ export class Subscription {
 		}
 		this.unsubscribeLog = sessionManager.subscribeOrdinal(() => this.pump());
 		if (this.options.live) {
-			this.releaseGit = this.conversation.session.gitContextProvider.retainObservation();
+			this.releaseGit = this.conversation.session.gitContext.retainObservation();
 			this.attachLive();
 		}
 		this.pump();
