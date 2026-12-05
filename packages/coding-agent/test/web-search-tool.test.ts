@@ -224,23 +224,47 @@ describe("web_search tool", () => {
 	});
 
 	it.each([undefined, "synthetic-claude-subscription-token"])(
-		"lists the available alternatives without sending Claude credentials",
+		"lists the available alternatives without sending non-subscription Claude credentials",
 		async (apiKey) => {
 			const fetcher = vi.fn<WebSearchFetcher>();
 			const operations = createDefaultWebSearchOperations({
 				env: {},
 				fetcher,
 				modelContext: () => ({
-					model: modelForSearch({ provider: "anthropic", api: "anthropic-messages" }),
+					model: modelForSearch({
+						provider: "anthropic",
+						api: "anthropic-messages",
+						baseUrl: "https://api.anthropic.com",
+					}),
 					apiKey,
 				}),
 			});
 			await expect(operations.search({ query: "volt", limit: 1 })).rejects.toThrow(
-				/Claude session.*VOLT_WEB_SEARCH_URL/,
+				/subscription login.*VOLT_WEB_SEARCH_URL/,
 			);
 			expect(fetcher).not.toHaveBeenCalled();
 		},
 	);
+
+	it("does not send Claude subscription credentials to a third-party Anthropic endpoint", async () => {
+		const fetcher = vi.fn<WebSearchFetcher>();
+		const operations = createDefaultWebSearchOperations({
+			env: {},
+			fetcher,
+			modelContext: () => ({
+				model: modelForSearch({
+					provider: "anthropic",
+					api: "anthropic-messages",
+					baseUrl: "https://anthropic-proxy.example.test",
+				}),
+				apiKey: "sk-ant-oat-synthetic-token",
+			}),
+		});
+		await expect(operations.search({ query: "volt", limit: 1 })).rejects.toThrow(
+			/unavailable for this Claude session's endpoint.*VOLT_WEB_SEARCH_URL/,
+		);
+		expect(fetcher).not.toHaveBeenCalled();
+	});
 
 	it("publishes Claude search URLs in tool details for citations and web_fetch", async () => {
 		const url = "https://example.test/releases";
