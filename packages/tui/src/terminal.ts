@@ -26,6 +26,11 @@ const FOCUS_REPORTING_DISABLE_SEQUENCE = "\x1b[?1004l";
 const FOCUS_IN_SEQUENCE = "\x1b[I";
 const FOCUS_OUT_SEQUENCE = "\x1b[O";
 
+// xterm title stack (XTWINOPS 22/23): save the icon and window title on start,
+// restore it on stop. Terminals without the stack ignore both.
+const TITLE_PUSH_SEQUENCE = "\x1b[22;0t";
+const TITLE_POP_SEQUENCE = "\x1b[23;0t";
+
 /**
  * Parse a focus reporting event sent by terminals when focus reporting
  * (DECSET 1004) is enabled. Returns undefined for any other sequence.
@@ -248,6 +253,9 @@ export class ProcessTerminal implements Terminal {
 	private _kittyProtocolActive = false;
 	private _modifyOtherKeysActive = false;
 	private _focusState: TerminalFocusState = "unknown";
+	private title: string | undefined;
+	private started = false;
+	private titlePushed = false;
 	public onFocusChange?: (focused: boolean) => void;
 	public onDeviceAttributes?: (attributes: readonly number[]) => void;
 	private keyboardProtocolPushed = false;
@@ -300,6 +308,15 @@ export class ProcessTerminal implements Terminal {
 		// Enable focus reporting - terminal sends \x1b[I / \x1b[O on focus changes.
 		// Terminals without support ignore this and focusState stays "unknown".
 		process.stdout.write(FOCUS_REPORTING_ENABLE_SEQUENCE);
+
+		// Save the current title so stop() can restore it, then apply Volt's
+		// title again after a suspend, external editor, or TUI mode switch.
+		process.stdout.write(TITLE_PUSH_SEQUENCE);
+		this.titlePushed = true;
+		if (this.title !== undefined) {
+			process.stdout.write(`\x1b]0;${this.title}\x07`);
+		}
+		this.started = true;
 
 		// Set up resize handler immediately
 		process.stdout.on("resize", this.resizeHandler);
@@ -579,6 +596,16 @@ export class ProcessTerminal implements Terminal {
 		process.stdout.write(FOCUS_REPORTING_DISABLE_SEQUENCE);
 		this._focusState = "unknown";
 
+		// Restore the title saved by start(). Pop only what was pushed: a TUI that
+		// never started still stops the terminal, and an extra pop would discard
+		// an entry saved by the shell or a multiplexer. The title is kept for the
+		// next start().
+		this.started = false;
+		if (this.titlePushed) {
+			process.stdout.write(TITLE_POP_SEQUENCE);
+			this.titlePushed = false;
+		}
+
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();
 
@@ -672,6 +699,11 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	setTitle(title: string): void {
+		// While stopped, the shell or an external editor owns the terminal, and the
+		// next start() would push Volt's title as the one to restore. Record the
+		// title and let start() apply it.
+		this.title = title;
+		if (!this.started) return;
 		// OSC 0;title BEL - set terminal window title
 		process.stdout.write(`\x1b]0;${title}\x07`);
 	}
