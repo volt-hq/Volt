@@ -596,7 +596,7 @@ describe("totalTokens field", () => {
 
 	describe.skipIf(!process.env.AI_GATEWAY_API_KEY)("Vercel AI Gateway", () => {
 		it(
-			"google/gemini-2.5-flash-lite - should return totalTokens equal to sum of components",
+			"google/gemini-2.5-flash - should return totalTokens equal to sum of components",
 			{ retry: 3, timeout: 60000 },
 			async () => {
 				const llm = getModel("vercel-ai-gateway", "google/gemini-2.5-flash");
