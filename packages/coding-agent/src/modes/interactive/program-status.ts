@@ -5,8 +5,10 @@
  * OSC 9;4 progress state (`terminalProgressOf`) through `TUI.setTerminalProgress`.
  */
 
+import type { StopReason } from "@hansjm10/volt-ai";
 import type { HostRequest, WorkOutcome } from "@hansjm10/volt-protocol";
 import type { ProgramStatus, ProgramStatusBlockedKind, TerminalProgress } from "@hansjm10/volt-tui";
+import { runOutcome } from "../../core/run-outcome.ts";
 
 /** The `app` every report carries. */
 export const PROGRAM_STATUS_APP = "volt";
@@ -64,10 +66,16 @@ export function terminalProgressOf(status: ProgramStatus | undefined): TerminalP
 	}
 }
 
-/** How a run ended, from its last assistant message's stop reason: an interrupted run leaves no outcome. */
-export function programStatusOutcome(stopReason: string | undefined): ProgramStatusOutcome | undefined {
-	if (stopReason === "aborted") return undefined;
-	return stopReason === "error" ? "error" : "done";
+/** How a run ended ({@link runOutcome}), from its last assistant message's stop reason: an interrupted run leaves no outcome. */
+export function programStatusOutcome(stopReason: StopReason | undefined): ProgramStatusOutcome | undefined {
+	switch (runOutcome(stopReason)) {
+		case "completed":
+			return "done";
+		case "failed":
+			return "error";
+		case "aborted":
+			return undefined;
+	}
 }
 
 /**

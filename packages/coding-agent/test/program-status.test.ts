@@ -1,3 +1,4 @@
+import type { StopReason } from "@hansjm10/volt-ai";
 import type { HostRequest, WorkOutcome } from "@hansjm10/volt-protocol";
 import type { ProgramStatus, ProgramStatusBlockedKind, TerminalProgress } from "@hansjm10/volt-tui";
 import { describe, expect, it } from "vitest";
@@ -68,7 +69,7 @@ describe("programStatus", () => {
 });
 
 describe("programStatusOutcome", () => {
-	it.each<[string | undefined, ProgramStatusOutcome | undefined]>([
+	it.each<[StopReason | undefined, ProgramStatusOutcome | undefined]>([
 		["stop", "done"],
 		["length", "done"],
 		["toolUse", "done"],

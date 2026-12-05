@@ -576,6 +576,41 @@ describe("Iroh remote completion notifications", () => {
 		expect(pushed).not.toContain("git diff");
 	});
 
+	test("emits plan-ready when a run ends with a ready plan in Build mode", async () => {
+		const { harness, conversation } = await setup();
+		let planning: PlanningState = { mode: "build", plan: null };
+		vi.spyOn(conversation.session, "getPlanningState").mockImplementation(() => planning);
+		harness.faux.setResponses([
+			() => {
+				// Switching to Build keeps a ready plan ready, and it can still be approved there.
+				planning = {
+					mode: "build",
+					plan: { id: "plan-build", revision: 2, phase: "ready", title: "Plan", steps: [] },
+				};
+				return fauxAssistantMessage("Done.");
+			},
+		]);
+		const stateManager = createStateManagerWithClient([createEnabledPushTarget()]);
+		const relayClient = createRelayClient();
+		const { phone } = await connectDevice(harness, conversation, {
+			notifications: {
+				hostNodeId: TEST_HOST_NODE_ID,
+				clientNodeId: "paired-client",
+				workspaceName: "volt-app",
+				delivery: createDispatcher(relayClient, stateManager),
+			},
+		});
+
+		await prompt(phone, "hello");
+		await idle(conversation);
+		await vi.waitFor(() =>
+			expect(relayClient.sendNotification).toHaveBeenCalledWith(
+				expect.objectContaining({ kind: "plan_ready", planId: "plan-build" }),
+			),
+		);
+		expect(relayClient.sendNotification).toHaveBeenCalledTimes(1);
+	});
+
 	test("sends failure notice instead of completion notification when a prompt ends with an assistant error", async () => {
 		const { harness, conversation } = await setup();
 		harness.faux.setResponses([
