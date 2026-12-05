@@ -6,7 +6,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -497,6 +497,36 @@ describe("worktree tool", () => {
 		expect(inHome?.text).toContain(
 			`Warning: ${join(home, "notes.txt")} is in the checkout this conversation started in (${home}), not in the worktree it works in (${worktree}).`,
 		);
+	});
+
+	it("refuses a move called beside other tools, which still run where the conversation works", async () => {
+		const { home, worktree } = repository();
+		const harness = await harnessIn(home);
+		const guidelines = harness.session.getAllTools().find((tool) => tool.name === "worktree")?.promptGuidelines;
+		expect(guidelines?.join("\n")).toContain("Call worktree on its own");
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("worktree", { action: "enter", path: worktree }),
+					fauxToolCall("write", { path: "notes.txt", content: "beside\n" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("move and write");
+
+		const [refused, wrote, entered] = toolResults(harness);
+		expect(refused).toMatchObject({ toolName: "worktree", isError: true });
+		expect(refused?.text).toContain("worktree must be the only tool call in its message");
+		// The sibling ran at home, where the conversation still worked, as the model expected when it wrote it.
+		expect(wrote).toMatchObject({ toolName: "write", isError: false });
+		expect(readFileSync(join(home, "notes.txt"), "utf8")).toBe("beside\n");
+		expect(existsSync(join(worktree, "notes.txt"))).toBe(false);
+		expect(entered).toMatchObject({ toolName: "worktree", isError: false });
+		expect(harness.session.workDirectory).toBe(worktree);
 	});
 
 	describe("managed worktrees", () => {

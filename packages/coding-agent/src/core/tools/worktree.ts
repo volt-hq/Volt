@@ -1,6 +1,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
+import type { AssistantMessage } from "@hansjm10/volt-ai";
 import { type Static, Type } from "typebox";
 import type { SessionWorktreeDaemon } from "../../daemon/session-worktree.ts";
 import { isPathInside } from "../../daemon/workspace-directory.ts";
@@ -276,9 +277,12 @@ export function createWorktreeToolDefinition(
 		promptGuidelines: [
 			"To work in a separate Git worktree, use worktree enter (with path for an existing one) instead of git worktree add followed by cd prefixes on every command; after enter, relative paths and bash run in the worktree.",
 			"Use worktree exit when the work in the worktree is done; a clean managed worktree this conversation created is removed, and anything with changes is kept.",
+			"Call worktree on its own, with no other tool calls in the same message; continue in the next message once it moved the conversation.",
 		],
 		parameters: worktreeSchema,
 		present: presentWorktree,
+		// It replaces the cwd-bound tools and language servers that sibling calls would otherwise hold while it runs.
+		executionMode: "sequential",
 		async execute(_toolCallId, params, signal): Promise<AgentToolResult<WorktreeToolDetails>> {
 			if (signal?.aborted) throw new Error("Operation aborted");
 			const host = options?.host;
@@ -286,6 +290,17 @@ export function createWorktreeToolDefinition(
 			return params.action === "enter" ? await enter(host, params) : await exit(host, params);
 		},
 	};
+}
+
+/**
+ * Why a `worktree` call in `assistantMessage` may not run, or undefined when
+ * it may: every call of a message runs with the tools of the request that
+ * produced it, so a sibling would still work where the conversation was.
+ */
+export function worktreeCallConflict(assistantMessage: AssistantMessage): string | undefined {
+	const calls = assistantMessage.content.filter((content) => content.type === "toolCall");
+	if (calls.length <= 1) return undefined;
+	return "worktree must be the only tool call in its message: the other calls in it still run in the directory the conversation works in now. Call worktree on its own, then continue in the next message.";
 }
 
 export function createWorktreeTool(

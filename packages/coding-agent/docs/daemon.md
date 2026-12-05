@@ -818,7 +818,9 @@ repository, and back, without starting a new session. `worktree enter` takes
 creates a new managed worktree (`name`, `branch`, `baseRef`; this needs the
 daemon, so it is available in conversations the daemon hosts). `worktree exit`
 moves the conversation back to where it started. Plan mode does not offer the
-tool.
+tool. A `worktree` call must be the only tool call in its message: one made
+alongside other calls is refused, because those calls still run where the
+conversation works.
 
 What moves to the worktree, within the same turn:
 
