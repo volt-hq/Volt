@@ -23,7 +23,7 @@ isolated directory outside the repository for local release testing.
 Options:
   --out <dir>          Output directory. Defaults to a new directory under ${tmpdir()}
   --force              Remove --out first if it already exists
-  --skip-check         Do not run npm run check before building
+  --skip-check         Do not run npm run check or check:release-security before building
   --skip-install       Only create tarballs; do not create isolated installs
   --help               Show this help
 `);
@@ -260,6 +260,7 @@ mkdirSync(tarballDirectory, { recursive: true });
 
 if (!options.skipCheck) {
 	run("npm", ["run", "check"], { cwd: repoRoot });
+	run("npm", ["run", "check:release-security"], { cwd: repoRoot });
 }
 
 for (const pkg of packages) {

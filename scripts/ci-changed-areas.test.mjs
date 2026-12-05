@@ -175,6 +175,14 @@ test("CI gates each job on its area and pushes to main select every area", () =>
 	assert.equal(workflow.jobs["build-check"].if, undefined, "build-check validates every change");
 });
 
+test("build-check runs the release security suite after npm run check", () => {
+	const runs = workflow.jobs["build-check"].steps.map((step) => step.run);
+	const check = runs.indexOf("npm run check");
+	const releaseSecurity = runs.indexOf("npm run check:release-security");
+	assert.notEqual(check, -1, "build-check runs npm run check");
+	assert.ok(releaseSecurity > check, "build-check runs npm run check:release-security after npm run check");
+});
+
 test("the required check fails closed unless change detection, build-check, and selected Linux shards pass", () => {
 	const job = workflow.jobs["build-check-test"];
 	assert.deepEqual(job.needs, ["changes", "build-check", "test-linux"]);
