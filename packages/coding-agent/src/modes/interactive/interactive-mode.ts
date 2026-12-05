@@ -2222,7 +2222,7 @@ export class InteractiveMode {
 		this.planDetails?.setFullscreenScrollbar(mode);
 	}
 
-	/** Apply the TUI's settings to what shows: the scrollbar, thinking blocks, cursor, and editor. */
+	/** Apply the TUI's settings to what shows: the scrollbar, thinking blocks, cursor, editor, and working directory report. */
 	private applyRuntimeSettings(): void {
 		const settingsManager = this.settingsManager;
 		this.applyFullscreenScrollbarSetting(settingsManager.getFullscreenScrollbar());
@@ -2233,6 +2233,7 @@ export class InteractiveMode {
 		const autocompleteMaxVisible = settingsManager.getAutocompleteMaxVisible();
 		this.defaultEditor.setPaddingX(editorPaddingX);
 		this.defaultEditor.setAutocompleteMaxVisible(autocompleteMaxVisible);
+		this.syncWorkingDirectory();
 	}
 
 	/** The TUI's settings where its settings scope says: the settings files of its cwd, for its trust and profile. */
