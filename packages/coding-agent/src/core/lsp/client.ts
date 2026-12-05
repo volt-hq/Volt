@@ -12,7 +12,6 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnProcess, spawnProcessSync } from "../../utils/child-process.ts";
-import { getSubprocessEnv } from "../../utils/process-env.ts";
 import type { LspLaunchSource } from "./command-resolver.ts";
 import { languageIdForExtension } from "./config.ts";
 import { isManagedLspObservation } from "./managed-observation.ts";
@@ -483,7 +482,7 @@ export class LspClient {
 		const child = (this.options.serverSpawner ?? spawnServer)(
 			this.options.command,
 			this.options.rootDir,
-			this.options.environment ?? getSubprocessEnv(),
+			this.options.environment ?? process.env,
 		);
 		this.child = child;
 		this.startupStderrDrained = waitForStartupStderrDrain(child);

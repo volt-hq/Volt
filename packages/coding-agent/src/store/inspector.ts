@@ -15,7 +15,6 @@ import { spawnProcess } from "../utils/child-process.ts";
 import { parseGitUrl } from "../utils/git.ts";
 import { addIgnoreRules, createIgnoreMatcher, type IgnoreMatcher } from "../utils/ignore-files.ts";
 import { resolvePath } from "../utils/paths.ts";
-import { getSubprocessEnv } from "../utils/process-env.ts";
 import type { StoreResourceType } from "./catalog.ts";
 
 /** A package's `volt` field: the extension manifest it declares and the resources it lists. */
@@ -573,11 +572,10 @@ function getNpmCommand(npmCommand?: string[]): { command: string; args: string[]
 
 function runCommandCapture(command: string, args: string[], options: CommandCaptureOptions = {}): Promise<string> {
 	return new Promise((resolvePromise, reject) => {
-		const baseEnv = getSubprocessEnv();
 		const child = spawnProcess(command, args, {
 			cwd: options.cwd,
 			stdio: ["ignore", "pipe", "pipe"],
-			env: options.env ? { ...baseEnv, ...options.env } : baseEnv,
+			env: options.env ? { ...process.env, ...options.env } : process.env,
 		}) as ChildProcessByStdio<null, Readable, Readable>;
 		let stdout = "";
 		let stderr = "";
