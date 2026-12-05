@@ -23,7 +23,7 @@ const finishes: Array<() => void> = [];
 
 afterEach(async () => {
 	for (const finish of finishes.splice(0)) finish();
-	for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	vi.restoreAllMocks();
 });
 
@@ -165,7 +165,7 @@ describe("#585 background job interrupted after a restart", () => {
 		const log = new InMemoryConversationLog("job-restart-close");
 		const first = await open(log);
 		const jobId = await startJob(first, started);
-		await first.cleanupAsync();
+		await first.cleanup();
 		harnesses.splice(harnesses.indexOf(first), 1);
 
 		const second = await open(await copyOf(log));

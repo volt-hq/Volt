@@ -13,7 +13,7 @@ let harness: Harness | undefined;
 
 afterEach(async () => {
 	try {
-		await harness?.cleanupAsync();
+		await harness?.cleanup();
 	} finally {
 		harness = undefined;
 		if (root) rmSync(root, { recursive: true, force: true });
@@ -33,7 +33,7 @@ describe("PR #329 canonical sequence integrity contract", () => {
 		);
 		const ref = manager.getSessionRef();
 		if (!ref) throw new Error("Expected a persisted session reference");
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		harness = undefined;
 
 		const database = new DatabaseSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME));

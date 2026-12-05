@@ -37,7 +37,7 @@ describe("regression #527: extension cleanup when a session ends", () => {
 	) {
 		const harness = await createHarness();
 		const eventBus = createEventBus();
-		cleanups.push(() => harness.cleanupAsync());
+		cleanups.push(() => harness.cleanup());
 		const lifecycle: string[] = [];
 		const resources: AbortController[] = [];
 		const errors: ExtensionError[] = [];

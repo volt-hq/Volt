@@ -167,9 +167,9 @@ async function setup(
 	});
 	cleanups.push(async () => {
 		// Join the parent's Git scans before another cleanup removes their working directory.
-		await parent.cleanupAsync();
+		await parent.cleanup();
 		await manager.dispose().catch(() => undefined);
-		for (const child of children) await child.cleanupAsync().catch(() => undefined);
+		for (const child of children) await child.cleanup().catch(() => undefined);
 	});
 	return { parent, manager, childCwds, children };
 }

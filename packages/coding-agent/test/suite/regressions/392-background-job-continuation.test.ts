@@ -108,7 +108,7 @@ async function settle(harness: Harness): Promise<void> {
 afterEach(async () => {
 	for (const harness of harnesses) harness.session.dispose();
 	for (const finish of finishes.splice(0)) finish();
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	vi.restoreAllMocks();
 });
 

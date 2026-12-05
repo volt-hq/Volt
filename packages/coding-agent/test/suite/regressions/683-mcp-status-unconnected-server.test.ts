@@ -20,7 +20,7 @@ const fixtures: Array<{ manager: McpManager; harness?: Harness; directory: strin
 afterEach(async () => {
 	for (const fixture of fixtures.splice(0)) {
 		await fixture.manager.dispose();
-		await fixture.harness?.cleanupAsync();
+		await fixture.harness?.cleanup();
 		rmSync(fixture.directory, { recursive: true, force: true });
 	}
 });

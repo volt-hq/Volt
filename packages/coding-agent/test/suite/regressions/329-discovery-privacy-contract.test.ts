@@ -284,7 +284,7 @@ afterEach(async () => {
 	}
 	for (const harness of harnesses.splice(0).reverse()) {
 		try {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		} catch (error) {
 			cleanupErrors.push(error);
 		}

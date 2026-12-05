@@ -104,7 +104,7 @@ async function createTestContext(options: {
 		registration,
 		async cleanup() {
 			await manager.dispose();
-			for (const child of children) child.cleanup();
+			for (const child of children) await child.cleanup();
 		},
 	};
 }

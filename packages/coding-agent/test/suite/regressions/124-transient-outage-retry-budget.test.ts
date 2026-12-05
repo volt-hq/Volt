@@ -5,8 +5,8 @@ import { createHarness, type Harness } from "../harness.ts";
 describe("issue #124: transient outage retry budget", () => {
 	let harness: Harness | undefined;
 
-	afterEach(() => {
-		harness?.cleanup();
+	afterEach(async () => {
+		await harness?.cleanup();
 	});
 
 	it("recovers after four consecutive transient failures with default max retries", async () => {

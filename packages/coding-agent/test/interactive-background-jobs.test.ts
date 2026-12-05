@@ -92,7 +92,7 @@ afterEach(async () => {
 		fixture.mode.stop("resume-hint");
 		fixture.finish();
 		await fixture.runtime.close();
-		for (const harness of fixture.harnesses) await harness.cleanupAsync();
+		for (const harness of fixture.harnesses) await harness.cleanup();
 	}
 	stopThemeWatcher();
 	vi.restoreAllMocks();

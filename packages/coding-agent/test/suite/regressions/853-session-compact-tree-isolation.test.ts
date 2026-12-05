@@ -17,10 +17,10 @@ function mutateEntry(entry: { id: string; parentId: string | null; summary: stri
 describe("regression #853: session_compact and session_tree handlers get their own entry", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		// Cleanup asserts that the fold of the session's log equals the session's view.
 		while (harnesses.length > 0) {
-			harnesses.pop()?.cleanup();
+			await harnesses.pop()?.cleanup();
 		}
 	});
 

@@ -17,7 +17,7 @@ describe("regression #609: before_agent_start image isolation", () => {
 	afterEach(async () => {
 		harness?.session.dispose();
 		if (harness) await harness.session.waitForClosed();
-		harness?.cleanup();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

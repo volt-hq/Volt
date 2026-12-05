@@ -15,7 +15,7 @@ import { createHarness, type Harness } from "../harness.ts";
 const harnesses: Harness[] = [];
 
 afterEach(async () => {
-	for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 });
 
 async function anthropicHarness(options: Parameters<typeof createHarness>[0] = {}) {

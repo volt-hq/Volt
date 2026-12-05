@@ -51,7 +51,7 @@ describe("regression #773: extension loop event handlers get their own copy", ()
 	afterEach(async () => {
 		harness?.session.dispose();
 		if (harness) await harness.session.waitForClosed();
-		harness?.cleanup();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

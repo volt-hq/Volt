@@ -21,7 +21,7 @@ const harnesses: Harness[] = [];
 const directories: string[] = [];
 afterEach(async () => {
 	vi.useRealTimers();
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 async function setup(options: HarnessOptions) {

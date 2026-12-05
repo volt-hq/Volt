@@ -11,7 +11,7 @@ import { createHarness, type Harness } from "./harness.ts";
 const harnesses: Harness[] = [];
 
 afterEach(async () => {
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 });
 
 describe("extension custom entries", () => {

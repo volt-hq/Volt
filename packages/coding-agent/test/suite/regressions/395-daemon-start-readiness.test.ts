@@ -73,7 +73,7 @@ afterEach(async () => {
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
 	process.exitCode = originalExitCode;
-	await harness.cleanupAsync();
+	await harness.cleanup();
 });
 
 describe("#395 detached daemon startup readiness", () => {

@@ -24,7 +24,7 @@ beforeEach(() => {
 
 afterEach(async () => {
 	for (const harness of harnesses.splice(0)) {
-		await harness.cleanupAsync().catch(() => {});
+		await harness.cleanup().catch(() => {});
 	}
 	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 	// Let late rejections of abandoned work surface before the check.
