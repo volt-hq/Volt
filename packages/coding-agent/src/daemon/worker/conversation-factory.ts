@@ -234,7 +234,9 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 		// A TUI's conversation reads its settings and resources from the project of the directory it runs in, as
 		// the CLI's do; a phone's, from the project the daemon resolved for it.
 		const project =
-			cli === undefined ? undefined : resolveConversationProject(runtimeOptions.agentDir, runtimeOptions.cwd);
+			cli === undefined
+				? undefined
+				: resolveConversationProject(runtimeOptions.agentDir, runtimeOptions.projectCwd ?? runtimeOptions.cwd);
 		const settingsCwd = project === undefined ? projectCwd : project.projectCwd;
 		const trust: ConversationTrust =
 			cli === undefined || project === undefined
@@ -319,6 +321,7 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 		const subagentManager = new SubagentManager({
 			createRuntime,
 			cwd: runtimeOptions.cwd,
+			...(runtimeOptions.projectCwd === undefined ? {} : { projectCwd: runtimeOptions.projectCwd }),
 			agentDir: runtimeOptions.agentDir,
 			workspaceName: services.workspaceName,
 			baseRef: services.baseRef,

@@ -66,7 +66,8 @@ function isAgentEvent(event: { type: string }): event is AgentEvent {
 }
 
 export interface SessionEventsHost {
-	readonly gitContextProvider: GitContextProvider;
+	/** The Git context provider of the directory the conversation works in now. */
+	gitContextProvider(): GitContextProvider;
 	readonly toolProgressDiagnostics: ToolProgressDiagnostics;
 	readonly diagnostics: BackgroundJobDiagnostics;
 	readonly retry: SessionRetry;
@@ -104,7 +105,8 @@ export class SessionEvents {
 	private readonly host: SessionEventsHost;
 	private listeners: AgentSessionEventListener[] = [];
 	private readonly pacers = new Set<() => Promise<void> | void>();
-	private readonly listenerGitObservations = new Set<() => void>();
+	/** The git context observation each observing listener holds on the current provider. */
+	private readonly listenerGitObservations = new Set<{ release: () => void }>();
 	private streaming: AgentMessage | undefined;
 	private readonly toolExecutions = new Map<string, PendingToolExecution>();
 	private errorMessage: string | undefined;
@@ -229,7 +231,7 @@ export class SessionEvents {
 			});
 		}
 		if (event.type === "tool_execution_end" || event.type === "agent_settled") {
-			this.host.gitContextProvider.scheduleRefresh();
+			this.host.gitContextProvider().scheduleRefresh();
 		}
 		if (event.type === "agent_settled") this.host.diagnostics.flush();
 		this.dispatch(event);
@@ -279,9 +281,11 @@ export class SessionEvents {
 	 */
 	subscribe(listener: AgentSessionEventListener, options: { monitorGitContext?: boolean } = {}): () => void {
 		this.listeners.push(listener);
-		const releaseGitObservation =
-			options.monitorGitContext === false ? undefined : this.host.gitContextProvider.retainObservation();
-		if (releaseGitObservation) this.listenerGitObservations.add(releaseGitObservation);
+		const gitObservation =
+			options.monitorGitContext === false
+				? undefined
+				: { release: this.host.gitContextProvider().retainObservation() };
+		if (gitObservation) this.listenerGitObservations.add(gitObservation);
 		let unsubscribed = false;
 
 		// Return unsubscribe function for this specific listener
@@ -292,17 +296,25 @@ export class SessionEvents {
 			if (index !== -1) {
 				this.listeners.splice(index, 1);
 			}
-			if (releaseGitObservation) {
-				this.listenerGitObservations.delete(releaseGitObservation);
-				releaseGitObservation();
+			if (gitObservation) {
+				this.listenerGitObservations.delete(gitObservation);
+				gitObservation.release();
 			}
 		};
 	}
 
 	/** Release the git context observations session observers retained. */
 	releaseGitObservations(): void {
-		for (const releaseObservation of this.listenerGitObservations) releaseObservation();
+		for (const observation of this.listenerGitObservations) observation.release();
 		this.listenerGitObservations.clear();
+	}
+
+	/** Move the observers' git context observations to the session's current provider. */
+	moveGitObservations(): void {
+		for (const observation of this.listenerGitObservations) {
+			observation.release();
+			observation.release = this.host.gitContextProvider().retainObservation();
+		}
 	}
 
 	/** Drop every session observer. */

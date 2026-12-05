@@ -99,6 +99,12 @@ export interface OpenConversationOptions {
 	readonly workspaceName?: string;
 	/** Managed-worktree base ref for the Git context. */
 	readonly baseRef?: string;
+	/**
+	 * Load the conversation's project (trust, settings, and resources) from
+	 * this directory instead of its cwd: a subagent of a conversation the
+	 * `worktree` tool moved runs in the worktree with its parent's project.
+	 */
+	readonly projectCwd?: string;
 	/** The `session_start` an adopted log reports; startup by default. */
 	readonly sessionStartEvent?: SessionStartEvent;
 }
@@ -561,6 +567,7 @@ export class ConversationHost {
 				...(subagentContext === undefined ? {} : { subagentContext }),
 				...(workspaceName === undefined ? {} : { workspaceName }),
 				...(baseRef === undefined ? {} : { baseRef }),
+				...(options.projectCwd === undefined ? {} : { projectCwd: options.projectCwd }),
 			});
 		} catch (error) {
 			return await closeOwnedSessionManager(

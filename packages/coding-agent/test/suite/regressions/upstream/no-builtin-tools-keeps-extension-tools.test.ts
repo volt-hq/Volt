@@ -95,6 +95,7 @@ describe("regression #3592: no-builtin-tools keeps extension tools enabled", () 
 			"run_code",
 			"web_fetch",
 			"web_search",
+			"worktree",
 			"write",
 		]);
 		expect(session.getActiveToolNames()).toEqual(["dynamic_tool"]);

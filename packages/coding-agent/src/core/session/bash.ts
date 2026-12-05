@@ -27,7 +27,10 @@ import { stripTerminalControls } from "../ui/ansi-tokens.ts";
 export interface SessionBashHost {
 	readonly sessionManager: SessionManager;
 	readonly settingsManager: SettingsManager;
-	readonly gitContextProvider: GitContextProvider;
+	/** The directory the conversation works in now, where `!` commands run. */
+	workDirectory(): string;
+	/** The Git context provider of the directory the conversation works in now. */
+	gitContextProvider(): GitContextProvider;
 	readonly admissionGate: AdmissionGate;
 	/** The conversation's live state, where the running command shows. */
 	readonly liveState: LiveState;
@@ -241,7 +244,7 @@ export class SessionBash {
 			type: "user_bash",
 			command,
 			excludeFromContext,
-			cwd: this.host.sessionManager.getCwd(),
+			cwd: this.host.workDirectory(),
 		});
 		if (handled?.result) {
 			const result = extensionResult(handled.result);
@@ -286,7 +289,7 @@ export class SessionBash {
 			try {
 				result = await executeBashWithOperations(
 					resolvedCommand,
-					this.host.sessionManager.getCwd(),
+					this.host.workDirectory(),
 					options.operations ?? createLocalBashOperations({ shellPath }),
 					{ onChunk: (chunk) => live.append(chunk), signal: this.abortController.signal },
 				);
@@ -353,7 +356,7 @@ export class SessionBash {
 				live.clear();
 			}
 		}
-		this.host.gitContextProvider.scheduleRefresh();
+		this.host.gitContextProvider().scheduleRefresh();
 	}
 
 	/** Cancel the running command. */

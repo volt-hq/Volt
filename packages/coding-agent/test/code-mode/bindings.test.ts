@@ -46,6 +46,7 @@ const DESIGN_NEVER = [
 	"subagent_registry",
 	"run_code",
 	"mcp",
+	"worktree",
 ];
 
 // Visibility under a grant depends only on the capability sets a resolver advertises, not on this authority.

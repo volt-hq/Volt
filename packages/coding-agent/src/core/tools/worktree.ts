@@ -1,0 +1,328 @@
+import { readFileSync, statSync } from "node:fs";
+import { join, relative, resolve } from "node:path";
+import type { AgentTool } from "@hansjm10/volt-agent-core";
+import { type Static, Type } from "typebox";
+import type { SessionWorktreeDaemon } from "../../daemon/session-worktree.ts";
+import { isPathInside } from "../../daemon/workspace-directory.ts";
+import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
+import { canonicalizePath } from "../../utils/paths.ts";
+import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
+import { discoverGitWorktree, type GitWorktreeLocation } from "../git-repository.ts";
+import type { WorkDirectoryEntryData } from "../work-directory.ts";
+import { resolveToCwd } from "./path-utils.ts";
+import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
+import { presentWorktree } from "./worktree-presenter.ts";
+
+const worktreeSchema = Type.Object(
+	{
+		action: Type.Union([Type.Literal("enter"), Type.Literal("exit")], {
+			description:
+				"enter: move this conversation's work into a Git worktree of the same repository. exit: move it back to the directory the conversation started in.",
+		}),
+		path: Type.Optional(
+			Type.String({
+				description:
+					"enter only: an existing worktree of this repository (absolute, or relative to the current work directory). Omit to create a new managed worktree.",
+			}),
+		),
+		name: Type.Optional(Type.String({ description: "enter only: name for a new managed worktree." })),
+		branch: Type.Optional(Type.String({ description: "enter only: branch for a new managed worktree." })),
+		baseRef: Type.Optional(
+			Type.String({ description: "enter only: ref a new managed worktree starts from (default: the daemon's)." }),
+		),
+		keep: Type.Optional(
+			Type.Boolean({
+				description:
+					"exit only: keep a worktree this conversation created even when it is clean. Worktrees with changes are always kept.",
+			}),
+		),
+	},
+	{ additionalProperties: false },
+);
+
+export type WorktreeToolInput = Static<typeof worktreeSchema>;
+
+/** What a `worktree` call did. */
+export type WorktreeToolDetails =
+	| {
+			readonly action: "enter";
+			/** The directory the conversation works in now. */
+			readonly path: string;
+			readonly worktreeRoot: string;
+			readonly branch?: string;
+			/** The call created the worktree. */
+			readonly created: boolean;
+			readonly managed: boolean;
+			/** The conversation already worked there. */
+			readonly unchanged?: boolean;
+	  }
+	| {
+			readonly action: "exit";
+			/** The directory the conversation works in now: its home. */
+			readonly path: string;
+			/** The worktree it left; absent when it already worked at home. */
+			readonly worktreeRoot?: string;
+			readonly removed: boolean;
+			/** Why the worktree stayed, when it did. */
+			readonly kept?: string;
+	  };
+
+/** What the `worktree` tool moves: its conversation's work directory. */
+export interface WorktreeToolHost {
+	/** The directory the conversation started in, where its project lives. */
+	homeDirectory(): string;
+	/** The directory the conversation works in now. */
+	workDirectory(): string;
+	/** The worktree the conversation works in, if it left home. */
+	state(): Readonly<WorkDirectoryEntryData> | undefined;
+	/** The user's agent directory, under which the daemon keeps its managed worktrees. */
+	readonly agentDir: string;
+	/** The daemon's managed worktrees, in a conversation the daemon hosts. */
+	daemon(): SessionWorktreeDaemon | undefined;
+	/** Move the conversation's work to `target`, or home for undefined. Resolves once the runtime follows. */
+	move(target: WorkDirectoryEntryData | undefined): Promise<void>;
+}
+
+export interface WorktreeToolOptions {
+	host?: WorktreeToolHost;
+}
+
+/** The branch `location` has checked out, or undefined when HEAD is detached or unreadable. */
+function branchOf(location: GitWorktreeLocation): string | undefined {
+	try {
+		const head = readFileSync(location.headPath, "utf8").trim();
+		return head.startsWith("ref: refs/heads/") ? head.slice("ref: refs/heads/".length) : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+function sameRepository(left: GitWorktreeLocation, right: GitWorktreeLocation): boolean {
+	return canonicalizePath(left.commonGitDir) === canonicalizePath(right.commonGitDir);
+}
+
+function samePath(left: string, right: string): boolean {
+	return canonicalizePath(resolve(left)) === canonicalizePath(resolve(right));
+}
+
+function isDirectory(path: string): boolean {
+	try {
+		return statSync(path).isDirectory();
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Where the conversation works in `worktreeRoot`: the directory it named
+ * inside the worktree, else the worktree's counterpart of the home
+ * directory's place in its checkout when the worktree has it, else the root.
+ */
+function workPathIn(worktreeRoot: string, home: GitWorktreeLocation, homeDirectory: string, named?: string): string {
+	if (named !== undefined && !samePath(named, worktreeRoot)) return resolve(named);
+	const inside = relative(home.worktreeRoot, resolve(homeDirectory));
+	if (inside === "" || !isPathInside(home.worktreeRoot, resolve(homeDirectory))) return worktreeRoot;
+	const counterpart = join(worktreeRoot, inside);
+	return isDirectory(counterpart) ? counterpart : worktreeRoot;
+}
+
+function enterResult(details: Extract<WorktreeToolDetails, { action: "enter" }>): AgentToolResult<WorktreeToolDetails> {
+	const where = `${details.path}${details.branch ? ` (branch ${details.branch})` : ""}`;
+	const lines = details.unchanged
+		? [`This conversation already works in ${where}.`]
+		: [
+				`${details.created ? "Created a managed worktree. " : ""}This conversation now works in ${where}.`,
+				"Relative paths in read, edit, write, grep, find, and ls, and bash commands, now resolve there, and so do the Git status and language servers. Do not prefix commands with cd to reach it.",
+				"Project instructions (AGENTS.md), settings, permissions, extensions, and trust stay with the directory the conversation started in; this worktree's own copies are not loaded.",
+				"Use worktree exit to move back when the work here is done.",
+			];
+	return { content: [{ type: "text", text: lines.join("\n") }], details };
+}
+
+function exitResult(details: Extract<WorktreeToolDetails, { action: "exit" }>): AgentToolResult<WorktreeToolDetails> {
+	const lines =
+		details.worktreeRoot === undefined
+			? [`This conversation already works in ${details.path}, where it started.`]
+			: [
+					`This conversation works in ${details.path} again, where it started.`,
+					details.removed
+						? `Removed the worktree ${details.worktreeRoot} (its branch is kept).`
+						: `Kept the worktree ${details.worktreeRoot}: ${details.kept ?? "it was not removed"}.`,
+				];
+	return { content: [{ type: "text", text: lines.join("\n") }], details };
+}
+
+function daemonError(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise<AgentToolResult<WorktreeToolDetails>> {
+	if (params.keep !== undefined) throw new Error("keep is valid only with worktree exit.");
+	const homeDirectory = host.homeDirectory();
+	const home = discoverGitWorktree(homeDirectory);
+	if (home === null) throw new Error(`The conversation's directory ${homeDirectory} is not in a Git repository.`);
+
+	if (params.path !== undefined) {
+		if (params.name !== undefined || params.branch !== undefined || params.baseRef !== undefined) {
+			throw new Error("Pass either path (an existing worktree) or name, branch, and baseRef (a new one), not both.");
+		}
+		const named = resolve(host.workDirectory(), params.path);
+		if (!isDirectory(named)) throw new Error(`${named} is not a directory.`);
+		const location = discoverGitWorktree(named);
+		if (location === null || !sameRepository(location, home)) {
+			throw new Error(`${named} is not a worktree of the repository at ${home.worktreeRoot}.`);
+		}
+		if (samePath(location.worktreeRoot, home.worktreeRoot)) {
+			throw new Error(`${named} is the conversation's own checkout; use worktree exit to work there.`);
+		}
+		const path = workPathIn(location.worktreeRoot, home, homeDirectory, named);
+		const branch = branchOf(location);
+		const current = host.state();
+		const base = {
+			path,
+			worktreeRoot: location.worktreeRoot,
+			...(branch === undefined ? {} : { branch }),
+		};
+		if (current !== undefined && samePath(current.path, path)) {
+			return enterResult({
+				action: "enter",
+				...base,
+				created: false,
+				managed: current.managed,
+				unchanged: true,
+			});
+		}
+		// Re-entering the worktree this conversation created keeps what leaving it may remove.
+		const own = current?.created === true && current.worktreeRoot !== undefined;
+		const same = own && current?.worktreeRoot !== undefined && samePath(current.worktreeRoot, location.worktreeRoot);
+		// One spelling of the path, as the worktrees root resolves the agent directory (Windows short names included).
+		const managed = isPathUnderWorktreesRoot(host.agentDir, canonicalizePath(location.worktreeRoot));
+		await host.move({
+			path,
+			worktreeRoot: location.worktreeRoot,
+			...(same && current?.worktreeId !== undefined ? { worktreeId: current.worktreeId } : {}),
+			managed,
+			created: same,
+			...(same && current?.baseRef !== undefined ? { baseRef: current.baseRef } : {}),
+		});
+		return enterResult({ action: "enter", ...base, created: false, managed });
+	}
+
+	const daemon = host.daemon();
+	if (daemon?.create === undefined) {
+		throw new Error(
+			"Creating a managed worktree needs the volt daemon, which this conversation does not run under. Create one with git worktree add, then enter it with path.",
+		);
+	}
+	const created = await daemon.create(homeDirectory, {
+		...(params.name === undefined ? {} : { name: params.name }),
+		...(params.branch === undefined ? {} : { branch: params.branch }),
+		...(params.baseRef === undefined ? {} : { baseRef: params.baseRef }),
+	});
+	const location = discoverGitWorktree(created.path);
+	const path = location === null ? created.path : workPathIn(location.worktreeRoot, home, homeDirectory);
+	const worktreeRoot = location?.worktreeRoot ?? created.path;
+	await host.move({
+		path,
+		worktreeRoot,
+		worktreeId: created.id,
+		managed: true,
+		created: true,
+		...(created.baseRef === undefined ? {} : { baseRef: created.baseRef }),
+	});
+	return enterResult({ action: "enter", path, worktreeRoot, branch: created.branch, created: true, managed: true });
+}
+
+async function exit(host: WorktreeToolHost, params: WorktreeToolInput): Promise<AgentToolResult<WorktreeToolDetails>> {
+	if (params.path !== undefined || params.name !== undefined || params.branch !== undefined) {
+		throw new Error("path, name, branch, and baseRef are valid only with worktree enter.");
+	}
+	if (params.baseRef !== undefined) throw new Error("baseRef is valid only with worktree enter.");
+	const state = host.state();
+	const homeDirectory = host.homeDirectory();
+	if (state === undefined || state.worktreeRoot === undefined) {
+		return exitResult({ action: "exit", path: homeDirectory, removed: false });
+	}
+	const worktreeRoot = state.worktreeRoot;
+	// Leave first: nothing of the conversation may hold the checkout as its cwd while it is removed.
+	await host.move(undefined);
+	const left = { action: "exit" as const, path: homeDirectory, worktreeRoot };
+	if (!state.managed) return exitResult({ ...left, removed: false, kept: "Volt does not manage it" });
+	if (!state.created || state.worktreeId === undefined) {
+		return exitResult({ ...left, removed: false, kept: "this conversation did not create it" });
+	}
+	if (params.keep === true) return exitResult({ ...left, removed: false, kept: "keep was requested" });
+	const daemon = host.daemon();
+	if (daemon?.remove === undefined) {
+		return exitResult({ ...left, removed: false, kept: "the volt daemon is not reachable to remove it" });
+	}
+	try {
+		await daemon.remove(homeDirectory, state.worktreeId);
+	} catch (error) {
+		return exitResult({ ...left, removed: false, kept: `the daemon refused to remove it (${daemonError(error)})` });
+	}
+	return exitResult({ ...left, removed: true });
+}
+
+export function createWorktreeToolDefinition(
+	options?: WorktreeToolOptions,
+): ToolDefinition<typeof worktreeSchema, WorktreeToolDetails> {
+	return {
+		name: "worktree",
+		label: "worktree",
+		description:
+			"Move this conversation's work into a Git worktree of the same repository, or back to where it started. enter takes path (an existing worktree) or creates a new managed worktree (name, branch, baseRef; needs the volt daemon). After enter, relative paths, bash commands, Git status, and language servers use the worktree; project instructions, settings, permissions, extensions, and trust stay with the starting directory. exit moves back and removes a managed worktree this conversation created when it is clean, unless keep is set.",
+		promptSnippet: "Move this conversation's work into a Git worktree and back",
+		promptGuidelines: [
+			"To work in a separate Git worktree, use worktree enter (with path for an existing one) instead of git worktree add followed by cd prefixes on every command; after enter, relative paths and bash run in the worktree.",
+			"Use worktree exit when the work in the worktree is done; a clean managed worktree this conversation created is removed, and anything with changes is kept.",
+		],
+		parameters: worktreeSchema,
+		present: presentWorktree,
+		async execute(_toolCallId, params, signal): Promise<AgentToolResult<WorktreeToolDetails>> {
+			if (signal?.aborted) throw new Error("Operation aborted");
+			const host = options?.host;
+			if (host === undefined) throw new Error("Worktree moves need a conversation that runs its tools.");
+			return params.action === "enter" ? await enter(host, params) : await exit(host, params);
+		},
+	};
+}
+
+export function createWorktreeTool(
+	options?: WorktreeToolOptions,
+): AgentTool<typeof worktreeSchema, WorktreeToolDetails> {
+	return wrapToolDefinition(createWorktreeToolDefinition(options));
+}
+
+/**
+ * `definition` (edit or write) warning, while the conversation works in the
+ * worktree at `worktreeRoot`, when a call changed a file of the home
+ * checkout instead: work meant for the worktree that landed where other
+ * sessions work. Unchanged at home.
+ */
+export function warnOnHomeCheckoutWrites<T extends ToolDefinition<any, any>>(
+	definition: T,
+	options: { workDirectory: string; homeDirectory: string; worktreeRoot: string | undefined },
+): T {
+	const { workDirectory, worktreeRoot } = options;
+	if (worktreeRoot === undefined) return definition;
+	const homeRoot = discoverGitWorktree(options.homeDirectory)?.worktreeRoot;
+	if (homeRoot === undefined || samePath(homeRoot, worktreeRoot)) return definition;
+	const execute = definition.execute.bind(definition);
+	return {
+		...definition,
+		async execute(toolCallId, params, signal, onUpdate, ctx) {
+			const result = await execute(toolCallId, params, signal, onUpdate, ctx);
+			const path = isRecord(params) && typeof params.path === "string" ? params.path : undefined;
+			if (path === undefined) return result;
+			const absolute = resolveToCwd(path, workDirectory);
+			if (!isPathInside(resolve(homeRoot), absolute) || isPathInside(resolve(worktreeRoot), absolute)) return result;
+			const warning = `Warning: ${absolute} is in the checkout this conversation started in (${homeRoot}), not in the worktree it works in (${worktreeRoot}). Make the change in the worktree unless the home checkout was meant.`;
+			return { ...result, content: [...result.content, { type: "text", text: warning }] };
+		},
+	};
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
