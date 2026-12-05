@@ -10,17 +10,22 @@ import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createAgentSessionFromServices, createAgentSessionServices } from "../../src/core/agent-session-services.ts";
 import { GitContextObservationBinding } from "../../src/core/git-context-provider.ts";
 import type { ConversationFactory } from "../../src/core/host/hosted-conversation.ts";
+import type { ResourceLoader } from "../../src/core/resource-loader.ts";
 import { SessionClientInputs } from "../../src/core/session/client-inputs.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
+import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
 import { SubagentManager } from "../../src/core/subagents/manager.ts";
 import type { ControlWorktreeStatus } from "../../src/daemon/control-protocol.ts";
 import type { SessionWorktreeCreateOptions, SessionWorktreeDaemon } from "../../src/daemon/session-worktree.ts";
 import { tryAcquireWorktreeLock } from "../../src/daemon/worktree-lock.ts";
 import { getWorktreesRoot } from "../../src/daemon/worktree-manager.ts";
+import { createTestResourceLoader } from "../utilities.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
 
 const harnesses: Harness[] = [];
@@ -117,6 +122,127 @@ async function harnessIn(cwd: string, options: HarnessOptions = {}): Promise<Har
 	const harness = await createHarness({ cwd, ...options });
 	harnesses.push(harness);
 	return harness;
+}
+
+const researcher: SubagentDefinition = {
+	name: "researcher",
+	description: "Research the task",
+	systemPrompt: "Research the task.",
+	source: "user",
+	sourceInfo: createSyntheticSourceInfo(join(tmpdir(), "researcher.md"), { source: "local", scope: "user" }),
+	filePath: join(tmpdir(), "researcher.md"),
+};
+
+function subagentResources(): ResourceLoader {
+	return {
+		...createTestResourceLoader({ systemPrompt: "You are a test assistant." }),
+		getSubagents: () => ({ definitions: [researcher], diagnostics: [] }),
+	};
+}
+
+/** A child response that runs until the child's run is aborted. */
+const runsUntilStopped: FauxResponseStep = async (_context, options) => {
+	const signal = options?.signal;
+	await new Promise<void>((resolve) => {
+		if (signal?.aborted) resolve();
+		signal?.addEventListener("abort", () => resolve(), { once: true });
+	});
+	return fauxAssistantMessage("", { stopReason: "aborted" });
+};
+
+interface SubagentRuntime {
+	readonly parent: Harness;
+	readonly manager: SubagentManager;
+	/** Where each child conversation the manager opened runs, and the project it loads when that is elsewhere. */
+	readonly opened: Array<{ cwd: string; projectCwd?: string }>;
+	/** How many model requests the children made. */
+	readonly childRequests: () => number;
+}
+
+/** One process: the parent conversation over `parentLog` in `home`, its subagent manager, and real children. */
+async function openSubagentRuntime(
+	home: string,
+	parentLog: SessionManager,
+	childResponses: FauxResponseStep[],
+): Promise<SubagentRuntime> {
+	const opened: Array<{ cwd: string; projectCwd?: string }> = [];
+	let requests = 0;
+	const createRuntime: ConversationFactory = async ({ cwd, projectCwd, sessionManager }) => {
+		opened.push({ cwd, ...(projectCwd === undefined ? {} : { projectCwd }) });
+		const child = await createHarness({ settings: { lsp: { enabled: false }, retry: { enabled: false } } });
+		harnesses.push(child);
+		child.setResponses(
+			childResponses.map((step): FauxResponseStep => {
+				return async (context, options, state, model) => {
+					requests += 1;
+					return typeof step === "function" ? await step(context, options, state, model) : step;
+				};
+			}),
+		);
+		const services = await createAgentSessionServices({
+			cwd,
+			agentDir: child.tempDir,
+			authStorage: child.authStorage,
+			resourceLoaderOptions: {
+				noExtensions: true,
+				noSkills: true,
+				noPromptTemplates: true,
+				noThemes: true,
+				noContextFiles: true,
+			},
+		});
+		services.modelRegistry.client.registerProvider(child.faux);
+		services.settingsManager.applyOverrides({ lsp: { enabled: false }, retry: { enabled: false } });
+		const created = await createAgentSessionFromServices({
+			services,
+			sessionManager,
+			model: child.getModel(),
+			noTools: "all",
+		});
+		return { ...created, services, diagnostics: services.diagnostics };
+	};
+	const manager = new SubagentManager({
+		createRuntime,
+		cwd: home,
+		agentDir: home,
+		resourceLoader: subagentResources(),
+		parentSessionManager: parentLog,
+	});
+	const parent = await harnessIn(home, {
+		sessionManager: parentLog,
+		subagentToolManager: manager,
+		resourceLoader: subagentResources(),
+		settings: { lsp: { enabled: false }, compaction: { enabled: false }, retry: { enabled: false } },
+	});
+	return { parent, manager, opened, childRequests: () => requests };
+}
+
+/** A persisted parent conversation in `home`; the children it starts are persisted beside it. */
+async function createParentLog(home: string, root: string): Promise<SessionManager> {
+	const sessionDir = join(root, "sessions");
+	mkdirSync(sessionDir, { recursive: true });
+	return await SessionManager.create(home, sessionDir);
+}
+
+/** Close the parent's runtime: the subagent it runs stops, and stays open in its log to resume. */
+async function closeParent(runtime: SubagentRuntime): Promise<void> {
+	runtime.parent.session.dispose();
+	await runtime.parent.session.waitForClosed();
+}
+
+async function moveParent(runtime: SubagentRuntime, args: { action: "enter" | "exit"; path?: string }): Promise<void> {
+	runtime.parent.setResponses([
+		fauxAssistantMessage(fauxToolCall("worktree", args), { stopReason: "toolUse" }),
+		fauxAssistantMessage("moved"),
+	]);
+	await runtime.parent.session.prompt("move");
+}
+
+async function resumeAndFinish(runtime: SubagentRuntime, workId: string): Promise<void> {
+	await runtime.parent.session.work.resume(workId);
+	await vi.waitFor(() => expect(runtime.parent.session.work.get(workId)?.outcome).toBe("completed"), {
+		timeout: 10_000,
+	});
 }
 
 function toolResults(harness: Harness): Array<{ toolName: string; text: string; isError: boolean }> {
@@ -489,6 +615,57 @@ describe("worktree tool", () => {
 		await expect(subagents.start()).rejects.toThrow("child recorded");
 
 		expect(opened).toEqual([{ cwd: worktree, projectCwd: home }]);
+	});
+
+	describe("resumed subagents", () => {
+		it("resume in the worktree a child inherited, with the conversation's project, after the conversation left it", async () => {
+			const { home, worktree, root } = repository();
+			const parentLog = await createParentLog(home, root);
+			const parentRef = parentLog.getSessionRef()!;
+			const first = await openSubagentRuntime(home, parentLog, [runsUntilStopped]);
+			await moveParent(first, { action: "enter", path: worktree });
+			const { workId } = await first.manager.startWork("researcher", "audit the feature");
+			await vi.waitFor(() => expect(first.childRequests()).toBe(1), { timeout: 10_000 });
+			expect(first.opened).toEqual([{ cwd: worktree, projectCwd: home }]);
+			expect(first.parent.session.work.get(workId)?.input).toEqual({
+				agent: "researcher",
+				task: "audit the feature",
+				conversationProject: true,
+			});
+			await closeParent(first);
+
+			const second = await openSubagentRuntime(home, await SessionManager.open(parentRef), [
+				fauxAssistantMessage("audited"),
+			]);
+			expect(second.parent.session.workDirectory).toBe(worktree);
+			await moveParent(second, { action: "exit" });
+			expect(second.parent.session.workDirectory).toBe(home);
+			await resumeAndFinish(second, workId);
+
+			expect(second.opened).toEqual([{ cwd: worktree, projectCwd: home }]);
+		});
+
+		it("resume a child started in a named directory there, with its own project, after the conversation moved", async () => {
+			const { home, worktree, root } = repository();
+			const app = join(home, "packages", "app");
+			const parentLog = await createParentLog(home, root);
+			const parentRef = parentLog.getSessionRef()!;
+			const first = await openSubagentRuntime(home, parentLog, [runsUntilStopped]);
+			const { workId } = await first.manager.startRun("researcher", "audit the app", { cwd: app });
+			await vi.waitFor(() => expect(first.childRequests()).toBe(1), { timeout: 10_000 });
+			expect(first.opened).toEqual([{ cwd: app }]);
+			expect(first.parent.session.work.get(workId)?.input).toEqual({ agent: "researcher", task: "audit the app" });
+			await closeParent(first);
+
+			const second = await openSubagentRuntime(home, await SessionManager.open(parentRef), [
+				fauxAssistantMessage("audited"),
+			]);
+			await moveParent(second, { action: "enter", path: worktree });
+			expect(second.parent.session.workDirectory).toBe(worktree);
+			await resumeAndFinish(second, workId);
+
+			expect(second.opened).toEqual([{ cwd: app }]);
+		});
 	});
 
 	it("moves back home on exit and keeps a worktree Volt does not manage", async () => {

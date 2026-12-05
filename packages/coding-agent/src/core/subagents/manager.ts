@@ -1668,9 +1668,15 @@ export class SubagentManager {
 		},
 		control: SubagentRunControl = {},
 	): Promise<LocalSubagentHandle> {
-		const cwd = options.cwd ?? this.workBinding?.workDirectory?.() ?? this.cwd;
-		// A child in the conversation's own work directory loads its project where the conversation does.
-		const projectCwd = options.cwd === undefined ? (this.projectCwd ?? this.cwd) : this.projectCwd;
+		// A new child runs where its start names, else where the conversation works now, and then loads its project
+		// where the conversation does. A resumed child runs where its log records, which the conversation may have
+		// left since, and loads the project its first start chose.
+		const conversationProject = control.resume
+			? readSubagentWorkInput(control.resume.item.input).conversationProject === true
+			: options.cwd === undefined;
+		const resumedCwd = control.resume === undefined ? undefined : options.sessionManager?.getCwd();
+		const cwd = resumedCwd ?? options.cwd ?? this.workBinding?.workDirectory?.() ?? this.cwd;
+		const projectCwd = conversationProject ? (this.projectCwd ?? this.cwd) : this.projectCwd;
 		const agentDir = options.agentDir ?? this.agentDir;
 		if (!delegation) {
 			throw new Error("Subagent delegation scope is required");
@@ -1960,7 +1966,12 @@ export class SubagentManager {
 				const ref = childLog.getSessionRef();
 				await work.start(
 					SUBAGENT_WORK_KIND,
-					{ agent: definitionOptions?.definition.name ?? "subagent", task: message },
+					{
+						agent: definitionOptions?.definition.name ?? "subagent",
+						task: message,
+						// A resume loads the same project, wherever the conversation works then.
+						...(conversationProject ? { conversationProject: true } : {}),
+					},
 					(ctx) => runWork(ctx),
 					{
 						workId: id,
