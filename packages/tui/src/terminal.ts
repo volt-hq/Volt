@@ -55,6 +55,15 @@ export function sanitizeNotificationText(text: string): string {
 }
 
 /**
+ * Whether the program runs inside a terminal multiplexer (tmux, screen),
+ * which drops unknown OSC sequences unless passthrough is configured.
+ */
+export function isInsideTerminalMultiplexer(env: NodeJS.ProcessEnv = process.env): boolean {
+	const { TERM: term = "", TERM_PROGRAM: termProgram = "", TMUX } = env;
+	return Boolean(TMUX) || termProgram === "tmux" || term.startsWith("screen") || term.startsWith("tmux");
+}
+
+/**
  * Pick the best desktop-notification escape protocol for the current terminal.
  *
  * - kitty → OSC 99 (kitty desktop notification protocol)
@@ -65,11 +74,11 @@ export function sanitizeNotificationText(text: string): string {
  *   dock bounce, or bell indicator and which multiplexers forward reliably.
  */
 export function detectNotificationProtocol(env: NodeJS.ProcessEnv = process.env): NotificationProtocol {
-	const { TERM: term = "", TERM_PROGRAM: termProgram = "", TMUX, KITTY_WINDOW_ID, ConEmuANSI } = env;
+	const { TERM: term = "", TERM_PROGRAM: termProgram = "", KITTY_WINDOW_ID, ConEmuANSI } = env;
 
 	// Multiplexers drop unknown OSC sequences by default (tmux needs
 	// allow-passthrough); BEL is always forwarded to the outer terminal.
-	if (TMUX || termProgram === "tmux" || term.startsWith("screen") || term.startsWith("tmux")) {
+	if (isInsideTerminalMultiplexer(env)) {
 		return "bell";
 	}
 

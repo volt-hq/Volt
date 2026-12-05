@@ -53,6 +53,7 @@ import { closeLocalSessionManager, restoreLocalSessionWorktree } from "./daemon/
 import { handleMcpCommand } from "./mcp-cli.ts";
 import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { DaemonConnector } from "./modes/interactive/daemon-connector.ts";
+import { programResumeToken } from "./modes/interactive/program-resume.ts";
 import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
 import { handleStoreCommand } from "./store/store-cli.ts";
 import { normalizePath, resolvePath } from "./utils/paths.ts";
@@ -696,6 +697,8 @@ interface InteractiveStartupContext {
 	readonly requestedProfile: string | undefined;
 	readonly requestedSessionName: string | undefined;
 	readonly extensionFactories: ExtensionDefinition[] | undefined;
+	/** The terminal's OSC 7577 token, when the TUI may report its resume command. */
+	readonly programResumeToken: string | undefined;
 }
 
 /**
@@ -767,6 +770,7 @@ async function runInteractive(parsed: Args, context: InteractiveStartupContext):
 		initialImages,
 		initialMessages: parsed.messages,
 		...(context.requestedSessionName === undefined ? {} : { sessionName: context.requestedSessionName }),
+		...(context.programResumeToken === undefined ? {} : { programResumeToken: context.programResumeToken }),
 		verbose: parsed.verbose,
 		...(parsed.tuiMode !== undefined ? { tuiMode: parsed.tuiMode } : {}),
 	});
@@ -797,7 +801,9 @@ export interface MainOptions {
 export async function main(args: string[], options?: MainOptions) {
 	// A terminal's Program Resume (OSC 7577) token: whoever holds it can register a command the terminal runs later
 	// as the user. The protocol has a program that runs tools keep it from what it starts, so it leaves this
-	// process's environment before anything inherits it: a daemon, a worker, a tool, an editor.
+	// process's environment before anything inherits it: a daemon, a worker, a tool, an editor. Only the
+	// interactive TUI keeps it, to report its own resume command.
+	const resumeToken = process.env.OSC7577_TOKEN;
 	delete process.env.OSC7577_TOKEN;
 	resetTimings();
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.VOLT_OFFLINE);
@@ -943,6 +949,7 @@ export async function main(args: string[], options?: MainOptions) {
 			requestedProfile,
 			requestedSessionName,
 			extensionFactories: options?.extensionFactories,
+			programResumeToken: programResumeToken(resumeToken, process.env, agentDir),
 		});
 		return;
 	}

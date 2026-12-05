@@ -117,6 +117,8 @@ export {
 	parseKey,
 	setKittyProtocolActive,
 } from "./keys.ts";
+// Program resume reports (OSC 7577)
+export { type ProgramResume, type ProgramResumeReport, programResumeSequence } from "./program-resume.ts";
 // Program status reports (OSC 7501)
 export { type ProgramStatus, type ProgramStatusBlockedKind, programStatusSequence } from "./program-status.ts";
 // Declarative spec-to-component reconciler
@@ -161,6 +163,7 @@ export {
 export {
 	buildNotificationSequence,
 	detectNotificationProtocol,
+	isInsideTerminalMultiplexer,
 	type NotificationProtocol,
 	ProcessTerminal,
 	parseFocusEvent,

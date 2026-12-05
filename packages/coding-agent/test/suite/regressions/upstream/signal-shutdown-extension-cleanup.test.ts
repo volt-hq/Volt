@@ -20,7 +20,14 @@ type ShutdownThis = {
 	unregisterSignalHandlers: () => void;
 	/** Closes the conversation, then hands the session back to the daemon. */
 	connector: { stopServing: () => void; dispose: () => Promise<void> };
-	ui: { terminal: { drainInput: (ms: number) => Promise<void> } };
+	ui: {
+		terminal: { drainInput: (ms: number) => Promise<void> };
+		/** Clears the resume command the TUI reported to the terminal (OSC 7577). */
+		setProgramResume: (resume: undefined) => void;
+	};
+	programResumeFinal: boolean;
+	/** The settings catalog: the resume hint names its profile. */
+	catalogs: { settings: { profile: string } | undefined };
 	stop: () => void;
 	settingsManager: { rememberActiveProfile: () => void; flush: () => Promise<void> };
 	/** The TUI's client connected; where the conversation's log lives comes through it. */
@@ -83,7 +90,12 @@ function createContext(order: string[], info = conversationInfo()): ShutdownThis
 					order.push("drainInput");
 				}),
 			},
+			setProgramResume: vi.fn(() => {
+				order.push("clearResume");
+			}),
 		},
+		programResumeFinal: false,
+		catalogs: { settings: undefined },
 		stop: vi.fn(() => {
 			order.push("stop");
 		}),
@@ -211,7 +223,7 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 
 		await callShutdown(context);
 
-		expect(order).toEqual(["drainInput", "stop", "dispose"]);
+		expect(order).toEqual(["drainInput", "clearResume", "stop", "dispose"]);
 	});
 
 	test("interactive quit prints a resume hint for persisted sessions", async () => {
@@ -227,7 +239,7 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 
 		await callShutdown(context);
 
-		expect(order).toEqual(["drainInput", "stop", "dispose"]);
+		expect(order).toEqual(["drainInput", "clearResume", "stop", "dispose"]);
 		expect(stdoutWrite).toHaveBeenCalledWith(
 			`${chalk.dim("To resume this session:")} ${APP_NAME} --session test-session\n`,
 		);
@@ -249,6 +261,40 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		for (const call of stdoutWrite.mock.calls) {
 			expect(call[0]).not.toContain("To resume this session:");
 		}
+	});
+
+	test("interactive quit clears the terminal's resume command and names the profile in the hint", async () => {
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new ProcessExitError();
+		}) as typeof process.exit);
+		const stdoutWrite = vi
+			.spyOn(process.stdout, "write")
+			.mockImplementation(completeStdoutWrite as typeof process.stdout.write);
+		setStdoutIsTTY(true);
+		const order: string[] = [];
+		const context = createContext(order, conversationInfo({ persisted: true }));
+		context.catalogs = { settings: { profile: "work" } };
+
+		await callShutdown(context);
+
+		expect(context.ui.setProgramResume).toHaveBeenCalledWith(undefined);
+		expect(context.programResumeFinal).toBe(true);
+		expect(stdoutWrite).toHaveBeenCalledWith(
+			`${chalk.dim("To resume this session:")} ${APP_NAME} --profile work --session test-session\n`,
+		);
+	});
+
+	test("signal-triggered shutdown leaves the terminal's resume command", async () => {
+		vi.spyOn(process, "exit").mockImplementation((() => {
+			throw new ProcessExitError();
+		}) as typeof process.exit);
+		const order: string[] = [];
+		const context = createContext(order, conversationInfo({ persisted: true }));
+
+		await callShutdown(context, { fromSignal: true });
+
+		expect(order).not.toContain("clearResume");
+		expect(context.ui.setProgramResume).not.toHaveBeenCalled();
 	});
 
 	test("re-entrant shutdown is a no-op", async () => {

@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { isKeyRelease } from "./keys.ts";
+import { type ProgramResume, programResumeSequence } from "./program-resume.ts";
 import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
 import {
 	concatRenderFrames,
@@ -341,6 +342,13 @@ export interface TUI extends Component {
 	 */
 	setProgramStatus(status: ProgramStatus | undefined): void;
 	/**
+	 * Report the command that resumes the program to the terminal (OSC 7577)
+	 * while started, built with the current time on every write, again on each
+	 * start; `undefined` clears a command that was sent. Stopping writes nothing:
+	 * a terminal that ends keeps the record.
+	 */
+	setProgramResume(resume: ProgramResume | undefined): void;
+	/**
 	 * Show `progress` in the terminal (OSC 9;4) while started, rewritten every
 	 * second (a terminal may drop a state it has not heard about) and on each
 	 * start; `undefined` and `stop()` clear a state that was shown.
@@ -399,6 +407,9 @@ export abstract class TuiBase extends Container implements TUI {
 	private programStatus: ProgramStatus | undefined;
 	/** The OSC 7501 report last written, the clear included; none before the first. */
 	private programStatusWritten: string | undefined;
+	private programResume: ProgramResume | undefined;
+	/** The OSC 7577 command last reported; none before the first and once cleared. */
+	private programResumeWritten: ProgramResume | undefined;
 	/** The OSC 9;4 state to show while started. */
 	private terminalProgress: TerminalProgress | undefined;
 	/** The OSC 9;4 state the terminal shows; none before the first, once cleared, and while stopped. */
@@ -855,6 +866,8 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminalStarted = true;
 		// While stopped, a shell prompt or another program may have replaced the record.
 		this.writeProgramStatus(true);
+		// While stopped, another program the shell ran may have replaced the record.
+		this.writeProgramResume(true);
 		// Stopping cleared the progress state; show it again.
 		if (this.terminalProgress !== undefined) this.showTerminalProgress();
 		this.queryCellSize();
@@ -897,6 +910,36 @@ export abstract class TuiBase extends Container implements TUI {
 		// Query terminal for cell size in pixels: CSI 16 t
 		// Response format: CSI 6 ; height ; width t
 		this.terminal.write("\x1b[16t");
+	}
+
+	setProgramResume(resume: ProgramResume | undefined): void {
+		this.programResume = resume;
+		this.writeProgramResume(false);
+	}
+
+	/** Report the command when it changed since the last report, or when `restate`; a clear only after a report. */
+	private writeProgramResume(restate: boolean): void {
+		if (!this.terminalStarted) return;
+		const resume = this.programResume;
+		const written = this.programResumeWritten;
+		const ownership = { pid: process.pid, time: Math.floor(Date.now() / 1000) };
+		if (resume !== undefined) {
+			const unchanged =
+				written !== undefined &&
+				written.token === resume.token &&
+				written.cwd === resume.cwd &&
+				written.argv.length === resume.argv.length &&
+				written.argv.every((arg, index) => arg === resume.argv[index]);
+			if (!restate && unchanged) return;
+			this.programResumeWritten = resume;
+			this.terminal.write(
+				programResumeSequence({ ...ownership, token: resume.token, argv: resume.argv, cwd: resume.cwd }),
+			);
+			return;
+		}
+		if (written === undefined) return;
+		this.programResumeWritten = undefined;
+		this.terminal.write(programResumeSequence({ ...ownership, token: written.token, clear: true }));
 	}
 
 	setProgramStatus(status: ProgramStatus | undefined): void {
