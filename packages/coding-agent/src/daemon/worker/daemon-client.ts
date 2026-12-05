@@ -369,6 +369,7 @@ export class WorkerDaemonClient {
 			...(options.branch === undefined ? {} : { branch: options.branch }),
 			...(options.baseRef === undefined ? {} : { baseRef: options.baseRef }),
 			...(options.reuseBranch === true ? { reuseBranch: true } : {}),
+			...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
 		});
 		if (response.type !== "worktree_result") throw new Error(`Unexpected ${response.type}`);
 		return response.worktree;

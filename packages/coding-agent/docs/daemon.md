@@ -843,17 +843,26 @@ While the conversation works in a worktree, Volt holds a shared lock on it, so
 until they finish. An `edit` or `write` that
 lands in the starting checkout instead of the worktree says so in its result.
 
-`worktree exit` removes a managed worktree only when this conversation created
-it, it has no changes, nothing the conversation started there is still
-running, and the agent did not pass `keep: true`. A worktree with changes or
-running commands, one another conversation or the user created, and one Volt
-does not manage are always kept; the result says which and why. Removal keeps the
-branch.
+The daemon records which conversation created each managed worktree.
+`worktree exit` removes the managed worktrees this conversation created: the
+one it leaves, and any it moved away from earlier (entering another worktree
+removes nothing). Each goes only when it has no changes, nothing the
+conversation started there is still running, and the agent did not pass
+`keep: true`. A worktree with changes or running commands, one another
+conversation (a fork of this one included) or the user created, and one Volt
+does not manage are always kept; the result says which and why. Removal keeps
+the branch.
+
+A worktree the conversation created and never removed is not kept forever:
+once the conversation is idle, `retention` (see Cleanup policies above)
+reclaims it like any disposable checkout, when it is clean and its branch is
+merged into its base. The branch and its commits stay.
 
 The move is recorded in the session, so resuming it, or navigating the session
-tree, works in the worktree the branch recorded. If that worktree is gone, the
-conversation works where it started again and a notice says so to the agent
-and every client.
+tree, works in the worktree the branch recorded. The daemon restores the
+checkout of a worktree the conversation created if retention reclaimed it
+meanwhile. If the worktree is gone otherwise, the conversation works where it
+started again and a notice says so to the agent and every client.
 
 Limitations: extensions still see the starting directory as `ctx.cwd`, and the
 footer's path and the terminal title show the starting directory; only the

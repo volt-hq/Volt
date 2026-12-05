@@ -13,6 +13,7 @@
  * Modes use this class and add their own I/O layer on top.
  */
 
+import { existsSync } from "node:fs";
 import type {
 	AgentAbortSource,
 	AgentEvent,
@@ -526,6 +527,8 @@ export class AgentSession {
 	/** The worktree the conversation works in, and the lock and Git context lease the session holds on it. */
 	private readonly _workDirectory: SessionWorkDirectory;
 	private _agentDir: string;
+	/** The conversation's route to the daemon's managed worktrees, in a conversation the daemon hosts. */
+	private readonly _worktreeDaemon: SessionWorktreeDaemon | undefined;
 	private _disposed = false;
 
 	// Model registry for API key resolution
@@ -579,6 +582,7 @@ export class AgentSession {
 		this._cwd = resolvePath(config.cwd);
 		this._homeWorkRoot = resolvePath(config.workRoot ?? this._cwd);
 		this._agentDir = resolvePath(config.agentDir ?? getAgentDir());
+		this._worktreeDaemon = config.worktreeDaemon;
 		this._workDirectory = new SessionWorkDirectory({
 			agentDir: this._agentDir,
 			homeWorkRoot: this._homeWorkRoot,
@@ -689,6 +693,7 @@ export class AgentSession {
 					homeDirectory: () => this._cwd,
 					workDirectory: () => this.workDirectory,
 					state: () => this._workDirectory.state,
+					sessionId: () => this.sessionManager.getSessionId(),
 					agentDir: this._agentDir,
 					daemon: () => config.worktreeDaemon,
 					move: (target) => this._applyWorkDirectory(target),
@@ -1148,7 +1153,7 @@ export class AgentSession {
 	private async _applyWorkDirectory(target: WorkDirectoryEntryData | undefined): Promise<void> {
 		this._assertActive();
 		const lock = this._workDirectory.lockFor(target);
-		const data: WorkDirectoryEntryData = target ?? { path: this._cwd, managed: false, created: false };
+		const data: WorkDirectoryEntryData = target ?? { path: this._cwd, managed: false };
 		try {
 			await this._sessionWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, { ...data });
 			this._assertActive();
@@ -1161,8 +1166,10 @@ export class AgentSession {
 
 	/**
 	 * Move the conversation's work to the directory its active branch records:
-	 * on open and after tree navigation. A recorded worktree that is gone, no
-	 * longer belongs to the repository, or is being removed leaves the
+	 * on open and after tree navigation. The daemon restores the checkout of a
+	 * managed worktree it archived meanwhile, as it does for a worktree the
+	 * conversation created once it is idle. A recorded worktree that is gone,
+	 * no longer belongs to the repository, or is being removed leaves the
 	 * conversation at home, which the branch then records with a notice the
 	 * model and every client see.
 	 */
@@ -1183,21 +1190,34 @@ export class AgentSession {
 			return;
 		}
 		let problem: string | undefined;
-		if (!isInWorktreeOfRepository(this._cwd, target.path)) {
-			problem = "it no longer exists or is not a worktree of this repository";
-		} else {
+		let unpin: (() => Promise<void>) | undefined;
+		const sessionRef = this.sessionManager.getSessionRef();
+		if (target.managed && !existsSync(target.path) && sessionRef !== undefined && this._worktreeDaemon) {
 			try {
-				await this._workDirectory.moveTo(target);
-				return;
+				unpin = await this._worktreeDaemon.restore(sessionRef, target.path);
 			} catch (error) {
-				problem = error instanceof Error ? error.message : String(error);
+				problem = `the daemon could not restore it (${error instanceof Error ? error.message : String(error)})`;
 			}
+		}
+		try {
+			if (problem === undefined && !isInWorktreeOfRepository(this._cwd, target.path)) {
+				problem = "it no longer exists or is not a worktree of this repository";
+			} else if (problem === undefined) {
+				try {
+					await this._workDirectory.moveTo(target);
+					return;
+				} catch (error) {
+					problem = error instanceof Error ? error.message : String(error);
+				}
+			}
+		} finally {
+			// The daemon's pin held a restored checkout until the session's own lock did.
+			await unpin?.();
 		}
 		if (this._workDirectory.state !== undefined) await this._workDirectory.moveTo(undefined);
 		await this._sessionWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, {
 			path: this._cwd,
 			managed: false,
-			created: false,
 		} satisfies WorkDirectoryEntryData);
 		await this._sessionWriter.appendCustomMessageEntry(
 			WORK_DIRECTORY_NOTICE_TYPE,

@@ -89,7 +89,7 @@ class ScriptedWorkerLauncher implements WorkerLauncher {
 }
 
 /** A daemon whose workspace is a Git checkout on `main`, and a worker the test plays serving a conversation of it. */
-async function fixture(): Promise<{ harness: DaemonHarness; worker: DaemonClient }> {
+async function fixture(): Promise<{ harness: DaemonHarness; worker: DaemonClient; sessionId: string }> {
 	const launcher = new ScriptedWorkerLauncher();
 	const harness = await createDaemonHarness({
 		workerLauncher: launcher,
@@ -101,7 +101,7 @@ async function fixture(): Promise<{ harness: DaemonHarness; worker: DaemonClient
 	await harness.openWorker(ref);
 	const [worker] = launcher.clients;
 	if (!worker) throw new Error("The scripted worker did not launch");
-	return { harness, worker: await worker };
+	return { harness, worker: await worker, sessionId: ref.sessionId };
 }
 
 describe("a worker's managed worktrees", () => {
@@ -451,6 +451,36 @@ describe("a worker's managed worktrees", () => {
 		},
 		60_000,
 	);
+
+	it("records the conversation that creates a worktree for itself, only one the worker hosts", async () => {
+		const { harness, worker, sessionId } = await fixture();
+		const cwd = harness.workspacePath;
+
+		const created = await worker.request({ type: "worker_worktree_create", cwd, worktreeName: "own", sessionId });
+		expect(created).toMatchObject({
+			type: "worktree_result",
+			worktree: { id: "own", createdBySessionId: sessionId, sessionIds: [] },
+		});
+		const unclaimed = await worker.request({ type: "worker_worktree_create", cwd, worktreeName: "extension" });
+		if (unclaimed.type !== "worktree_result") throw new Error(`not created: ${JSON.stringify(unclaimed)}`);
+		expect(unclaimed.worktree.createdBySessionId).toBeUndefined();
+		expect(await worker.request({ type: "worker_worktree_list", cwd })).toMatchObject({
+			type: "worktrees_result",
+			worktrees: [{ id: "own", createdBySessionId: sessionId }, { id: "extension" }],
+		});
+
+		// A stored conversation of the workspace the worker does not host is not recorded, and nothing is created.
+		const stranger = await harness.createSession();
+		expect(
+			await worker.request({
+				type: "worker_worktree_create",
+				cwd,
+				worktreeName: "stranger",
+				sessionId: stranger.sessionId,
+			}),
+		).toMatchObject({ type: "error", code: "not_hosted" });
+		expect(git(cwd, "branch", "--list", "volt/stranger")).toBe("");
+	}, 60_000);
 
 	it("serves the requests only to a worker", async () => {
 		const { harness } = await fixture();

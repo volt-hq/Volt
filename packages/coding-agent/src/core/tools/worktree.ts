@@ -3,6 +3,7 @@ import { join, relative, resolve } from "node:path";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import type { AssistantMessage } from "@hansjm10/volt-ai";
 import { type Static, Type } from "typebox";
+import type { ControlWorktreeStatus } from "../../daemon/control-protocol.ts";
 import type { SessionWorktreeDaemon } from "../../daemon/session-worktree.ts";
 import { isPathInside } from "../../daemon/workspace-directory.ts";
 import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
@@ -34,7 +35,7 @@ const worktreeSchema = Type.Object(
 		keep: Type.Optional(
 			Type.Boolean({
 				description:
-					"exit only: keep a worktree this conversation created even when it is clean. Worktrees with changes are always kept.",
+					"exit only: keep the worktrees this conversation created even when they are clean. Worktrees with changes are always kept.",
 			}),
 		),
 	},
@@ -66,6 +67,12 @@ export type WorktreeToolDetails =
 			readonly removed: boolean;
 			/** Why the worktree stayed, when it did. */
 			readonly kept?: string;
+			/** The other worktrees the conversation created, which it left earlier: removed or kept now too. */
+			readonly others?: ReadonlyArray<{
+				readonly worktreeRoot: string;
+				readonly removed: boolean;
+				readonly kept?: string;
+			}>;
 	  };
 
 /** What the `worktree` tool moves: its conversation's work directory. */
@@ -76,6 +83,8 @@ export interface WorktreeToolHost {
 	workDirectory(): string;
 	/** The worktree the conversation works in, if it left home. */
 	state(): Readonly<WorkDirectoryEntryData> | undefined;
+	/** The conversation's session id, which the daemon records as the creator of the worktrees it creates. */
+	sessionId(): string | undefined;
 	/** The user's agent directory, under which the daemon keeps its managed worktrees. */
 	readonly agentDir: string;
 	/** The daemon's managed worktrees, in a conversation the daemon hosts. */
@@ -152,6 +161,13 @@ function exitResult(details: Extract<WorktreeToolDetails, { action: "exit" }>): 
 						? `Removed the worktree ${details.worktreeRoot} (its branch is kept).`
 						: `Kept the worktree ${details.worktreeRoot}: ${details.kept ?? "it was not removed"}.`,
 				];
+	for (const other of details.others ?? []) {
+		lines.push(
+			other.removed
+				? `Removed the worktree ${other.worktreeRoot} it created earlier (its branch is kept).`
+				: `Kept the worktree ${other.worktreeRoot} it created earlier: ${other.kept ?? "it was not removed"}.`,
+		);
+	}
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
 
@@ -195,18 +211,14 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 				unchanged: true,
 			});
 		}
-		// Re-entering the worktree this conversation created keeps what leaving it may remove.
-		const own = current?.created === true && current.worktreeRoot !== undefined;
-		const same = own && current?.worktreeRoot !== undefined && samePath(current.worktreeRoot, location.worktreeRoot);
 		// One spelling of the path, as the worktrees root resolves the agent directory (Windows short names included).
 		const managed = isPathUnderWorktreesRoot(host.agentDir, canonicalizePath(location.worktreeRoot));
+		const baseRef = managed ? await managedBaseRef(host, homeDirectory, location.worktreeRoot) : undefined;
 		await host.move({
 			path,
 			worktreeRoot: location.worktreeRoot,
-			...(same && current?.worktreeId !== undefined ? { worktreeId: current.worktreeId } : {}),
 			managed,
-			created: same,
-			...(same && current?.baseRef !== undefined ? { baseRef: current.baseRef } : {}),
+			...(baseRef === undefined ? {} : { baseRef }),
 		});
 		return enterResult({ action: "enter", ...base, created: false, managed });
 	}
@@ -217,10 +229,14 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 			"Creating a managed worktree needs the volt daemon, which this conversation does not run under. Create one with git worktree add, then enter it with path.",
 		);
 	}
+	const sessionId = host.sessionId();
+	// The daemon records the conversation as the creator: exit may remove the worktree, and the daemon
+	// reclaims it once the conversation is idle, and restores it when the conversation reopens there.
 	const created = await daemon.create(homeDirectory, {
 		...(params.name === undefined ? {} : { name: params.name }),
 		...(params.branch === undefined ? {} : { branch: params.branch }),
 		...(params.baseRef === undefined ? {} : { baseRef: params.baseRef }),
+		...(sessionId === undefined ? {} : { sessionId }),
 	});
 	const location = discoverGitWorktree(created.path);
 	const path = location === null ? created.path : workPathIn(location.worktreeRoot, home, homeDirectory);
@@ -228,12 +244,70 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 	await host.move({
 		path,
 		worktreeRoot,
-		worktreeId: created.id,
 		managed: true,
-		created: true,
 		...(created.baseRef === undefined ? {} : { baseRef: created.baseRef }),
 	});
 	return enterResult({ action: "enter", path, worktreeRoot, branch: created.branch, created: true, managed: true });
+}
+
+/** The base ref the daemon records for its managed worktree at `worktreeRoot`, when it answers. */
+async function managedBaseRef(
+	host: WorktreeToolHost,
+	homeDirectory: string,
+	worktreeRoot: string,
+): Promise<string | undefined> {
+	try {
+		const worktrees = (await host.daemon()?.list?.(homeDirectory)) ?? [];
+		return worktrees.find((worktree) => samePath(worktree.path, worktreeRoot))?.baseRef;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The managed worktrees the daemon records this conversation created, with
+ * checkouts; undefined when the daemon cannot say (or remove them).
+ */
+async function createdWorktrees(
+	host: WorktreeToolHost,
+	homeDirectory: string,
+): Promise<ControlWorktreeStatus[] | undefined> {
+	const daemon = host.daemon();
+	const sessionId = host.sessionId();
+	if (daemon?.list === undefined || daemon.remove === undefined || sessionId === undefined) return undefined;
+	try {
+		return (await daemon.list(homeDirectory)).filter(
+			(worktree) => worktree.createdBySessionId === sessionId && worktree.available !== false,
+		);
+	} catch {
+		return undefined;
+	}
+}
+
+/** What leaving a worktree did to it: removed, or kept and why. */
+type Cleanup = { removed: true } | { removed: false; kept: string };
+
+/** Remove `worktree`, which the conversation created and no longer works in, unless something keeps it. */
+async function cleanUp(
+	host: WorktreeToolHost,
+	params: WorktreeToolInput,
+	worktree: ControlWorktreeStatus,
+	worktreeRoot: string,
+): Promise<Cleanup> {
+	if (params.keep === true) return { removed: false, kept: "keep was requested" };
+	const running = host.holders(worktreeRoot);
+	if (running > 0) {
+		const what = running === 1 ? "a command or background job" : `${running} commands or background jobs`;
+		return { removed: false, kept: `${what} of this conversation still run${running === 1 ? "s" : ""} there` };
+	}
+	const daemon = host.daemon();
+	if (daemon?.remove === undefined) return { removed: false, kept: "the volt daemon is not reachable to remove it" };
+	try {
+		await daemon.remove(host.homeDirectory(), worktree.id);
+	} catch (error) {
+		return { removed: false, kept: `the daemon refused to remove it (${daemonError(error)})` };
+	}
+	return { removed: true };
 }
 
 async function exit(host: WorktreeToolHost, params: WorktreeToolInput): Promise<AgentToolResult<WorktreeToolDetails>> {
@@ -243,37 +317,33 @@ async function exit(host: WorktreeToolHost, params: WorktreeToolInput): Promise<
 	if (params.baseRef !== undefined) throw new Error("baseRef is valid only with worktree enter.");
 	const state = host.state();
 	const homeDirectory = host.homeDirectory();
-	if (state === undefined || state.worktreeRoot === undefined) {
-		return exitResult({ action: "exit", path: homeDirectory, removed: false });
-	}
-	const worktreeRoot = state.worktreeRoot;
+	const worktreeRoot = state?.worktreeRoot;
 	// Leave first: nothing of the conversation may hold the checkout as its cwd while it is removed.
-	await host.move(undefined);
-	const left = { action: "exit" as const, path: homeDirectory, worktreeRoot };
+	if (worktreeRoot !== undefined) await host.move(undefined);
+	// The daemon's record, not the conversation's log, says what it created: a fork's log names its parent's.
+	const created = await createdWorktrees(host, homeDirectory);
+	const current =
+		worktreeRoot === undefined ? undefined : created?.find((worktree) => samePath(worktree.path, worktreeRoot));
+	const others: Array<{ worktreeRoot: string } & Cleanup> = [];
+	for (const worktree of created ?? []) {
+		if (worktree === current) continue;
+		// As its commands and jobs hold it: by the root Git reports for the checkout.
+		const root = discoverGitWorktree(worktree.path)?.worktreeRoot ?? worktree.path;
+		others.push({ worktreeRoot: root, ...(await cleanUp(host, params, worktree, root)) });
+	}
+	const also = others.length === 0 ? {} : { others };
+	if (state === undefined || worktreeRoot === undefined) {
+		return exitResult({ action: "exit", path: homeDirectory, removed: false, ...also });
+	}
+	const left = { action: "exit" as const, path: homeDirectory, worktreeRoot, ...also };
 	if (!state.managed) return exitResult({ ...left, removed: false, kept: "Volt does not manage it" });
-	if (!state.created || state.worktreeId === undefined) {
-		return exitResult({ ...left, removed: false, kept: "this conversation did not create it" });
-	}
-	if (params.keep === true) return exitResult({ ...left, removed: false, kept: "keep was requested" });
-	const running = host.holders(worktreeRoot);
-	if (running > 0) {
-		const what = running === 1 ? "a command or background job" : `${running} commands or background jobs`;
-		return exitResult({
-			...left,
-			removed: false,
-			kept: `${what} of this conversation still run${running === 1 ? "s" : ""} there`,
-		});
-	}
-	const daemon = host.daemon();
-	if (daemon?.remove === undefined) {
+	if (created === undefined) {
 		return exitResult({ ...left, removed: false, kept: "the volt daemon is not reachable to remove it" });
 	}
-	try {
-		await daemon.remove(homeDirectory, state.worktreeId);
-	} catch (error) {
-		return exitResult({ ...left, removed: false, kept: `the daemon refused to remove it (${daemonError(error)})` });
+	if (current === undefined) {
+		return exitResult({ ...left, removed: false, kept: "this conversation did not create it" });
 	}
-	return exitResult({ ...left, removed: true });
+	return exitResult({ ...left, ...(await cleanUp(host, params, current, worktreeRoot)) });
 }
 
 export function createWorktreeToolDefinition(
@@ -283,11 +353,11 @@ export function createWorktreeToolDefinition(
 		name: "worktree",
 		label: "worktree",
 		description:
-			"Move this conversation's work into a Git worktree of the same repository, or back to where it started. enter takes path (an existing worktree) or creates a new managed worktree (name, branch, baseRef; needs the volt daemon). After enter, relative paths, bash commands, Git status, and language servers use the worktree; project instructions, settings, permissions, extensions, and trust stay with the starting directory. exit moves back and removes a managed worktree this conversation created when it is clean, unless keep is set.",
+			"Move this conversation's work into a Git worktree of the same repository, or back to where it started. enter takes path (an existing worktree) or creates a new managed worktree (name, branch, baseRef; needs the volt daemon). After enter, relative paths, bash commands, Git status, and language servers use the worktree; project instructions, settings, permissions, extensions, and trust stay with the starting directory. exit moves back and removes the managed worktrees this conversation created that are clean, unless keep is set.",
 		promptSnippet: "Move this conversation's work into a Git worktree and back",
 		promptGuidelines: [
 			"To work in a separate Git worktree, use worktree enter (with path for an existing one) instead of git worktree add followed by cd prefixes on every command; after enter, relative paths and bash run in the worktree.",
-			"Use worktree exit when the work in the worktree is done; a clean managed worktree this conversation created is removed, and anything with changes is kept.",
+			"Use worktree exit when the work in the worktree is done; the clean managed worktrees this conversation created are removed, and anything with changes is kept.",
 			"Call worktree on its own, with no other tool calls in the same message; continue in the next message once it moved the conversation.",
 		],
 		parameters: worktreeSchema,

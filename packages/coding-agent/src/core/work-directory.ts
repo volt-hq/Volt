@@ -22,12 +22,12 @@ export interface WorkDirectoryEntryData {
 	path: string;
 	/** The root of the worktree checkout holding `path`; absent at home. */
 	worktreeRoot?: string;
-	/** The daemon's id of a managed worktree. */
-	worktreeId?: string;
-	/** The worktree is one the daemon manages. */
+	/**
+	 * The worktree is one the daemon manages. Which of those the conversation
+	 * created, and may remove, the daemon records, not the log: a move to
+	 * another worktree, or a fork, does not change it.
+	 */
 	managed: boolean;
-	/** This conversation created the worktree, so leaving it may remove it. */
-	created: boolean;
 	/** The managed worktree's trusted base ref, for the Git context's divergence. */
 	baseRef?: string;
 }
@@ -43,18 +43,16 @@ function optionalString(value: unknown): value is string | undefined {
 /** The entry data when `data` is well-formed, else undefined. */
 export function parseWorkDirectoryEntryData(data: unknown): WorkDirectoryEntryData | undefined {
 	if (!isRecord(data)) return undefined;
-	const { path, worktreeRoot, worktreeId, managed, created, baseRef } = data;
+	const { path, worktreeRoot, managed, baseRef } = data;
 	if (typeof path !== "string" || path.length === 0) return undefined;
-	if (!optionalString(worktreeRoot) || !optionalString(worktreeId) || !optionalString(baseRef)) return undefined;
-	if (typeof managed !== "boolean" || typeof created !== "boolean") return undefined;
-	// A managed or created worktree names its checkout.
-	if ((managed || created || worktreeId !== undefined) && worktreeRoot === undefined) return undefined;
+	if (!optionalString(worktreeRoot) || !optionalString(baseRef)) return undefined;
+	if (typeof managed !== "boolean") return undefined;
+	// A managed worktree names its checkout.
+	if (managed && worktreeRoot === undefined) return undefined;
 	return {
 		path,
 		...(worktreeRoot === undefined ? {} : { worktreeRoot }),
-		...(worktreeId === undefined ? {} : { worktreeId }),
 		managed,
-		created,
 		...(baseRef === undefined ? {} : { baseRef }),
 	};
 }

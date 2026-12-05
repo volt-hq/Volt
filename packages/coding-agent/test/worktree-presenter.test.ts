@@ -71,6 +71,24 @@ describe("worktree presenter", () => {
 		).toEqual(["Working in /repo", "Kept /wt/b: it has changes"]);
 	});
 
+	it("also shows the worktrees it created and left earlier, removed or kept", () => {
+		const others = [
+			{ worktreeRoot: "/wt/first", removed: true },
+			{ worktreeRoot: "/wt/second", removed: false, kept: "it has changes" },
+		];
+		expect(
+			summaryText(
+				done({ action: "exit" }, { action: "exit", path: "/repo", worktreeRoot: "/wt/a", removed: true, others }),
+			),
+		).toEqual(["Working in /repo", "Removed /wt/a", "Removed /wt/first", "Kept /wt/second: it has changes"]);
+		// Also when it already worked at home.
+		expect(summaryText(done({ action: "exit" }, { action: "exit", path: "/repo", removed: false, others }))).toEqual([
+			"Working in /repo",
+			"Removed /wt/first",
+			"Kept /wt/second: it has changes",
+		]);
+	});
+
 	it("shows a failed call's error", () => {
 		expect(summaryText(done({ action: "enter", path: "/elsewhere" }, undefined, true))).toEqual(["not a worktree"]);
 	});

@@ -1,6 +1,6 @@
 /**
  * How a `worktree` call presents: where the conversation works now, its
- * branch, and what happened to a worktree it left.
+ * branch, and what happened to the worktrees it left.
  */
 
 import type { ToolPresentation, UiNode, UiNodeStyledText } from "@hansjm10/volt-protocol";
@@ -49,6 +49,20 @@ export const presentWorktree: ToolPresenter = (input) => {
 						"muted",
 					),
 		);
+	}
+	if (details.action === "exit" && Array.isArray(details.others)) {
+		for (const [index, other] of details.others.entries()) {
+			if (!isRecord(other) || typeof other.worktreeRoot !== "string") continue;
+			summary.push(
+				other.removed === true
+					? textNode(`removed-${index}`, `Removed ${other.worktreeRoot}`, "success")
+					: textNode(
+							`kept-${index}`,
+							`Kept ${other.worktreeRoot}${typeof other.kept === "string" ? `: ${other.kept}` : ""}`,
+							"muted",
+						),
+			);
+		}
 	}
 	const presentation: ToolPresentation = { title, summary };
 	return presentation;

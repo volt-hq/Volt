@@ -26,6 +26,12 @@ export interface SessionWorktreeCreateOptions {
 	readonly baseRef?: string;
 	/** Check out `branch` when it already exists, instead of failing. */
 	readonly reuseBranch?: boolean;
+	/**
+	 * The conversation creating the worktree for itself. The daemon records it
+	 * as the creator: `list` reports it, and the daemon reclaims the worktree
+	 * once that conversation is idle and restores it when it reopens there.
+	 */
+	readonly sessionId?: string;
 }
 
 /**

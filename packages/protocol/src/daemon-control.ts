@@ -110,6 +110,8 @@ export const ControlWorktreeStatusSchema = Type.Object(
 		baseRef: Type.Optional(Type.String()),
 		createdAt: RpcEpochMillisecondsSchema,
 		sessionIds: Type.Array(Type.String()),
+		/** The conversation that created the worktree from elsewhere with its `worktree` tool, and may remove it. */
+		createdBySessionId: Type.Optional(Type.String()),
 		available: Type.Optional(Type.Boolean()),
 		dirty: Type.Optional(Type.Boolean()),
 		/** Branch commits vs the base ref (merge-back guidance). */
@@ -1032,8 +1034,9 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	}),
 	/**
 	 * Worker: restore the managed checkout `path` of a session of its
-	 * workspace, and pin it until `worker_worktree_release` or the end of the
-	 * connection. Answered by `worker_worktree_pinned`.
+	 * workspace (its stored cwd, or a worktree the session created), and pin it
+	 * until `worker_worktree_release` or the end of the connection. Answered by
+	 * `worker_worktree_pinned`.
 	 */
 	worker_worktree_restore: withId("worker_worktree_restore", {
 		path: codePoints(1, 4096),
@@ -1048,6 +1051,12 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	 */
 	worker_worktree_create: withId("worker_worktree_create", {
 		cwd: codePoints(1, 4096),
+		/**
+		 * The conversation, hosted by the worker, that creates the worktree for
+		 * itself: the daemon records it as the creator, which reclaims and
+		 * restores the worktree with that conversation.
+		 */
+		sessionId: Type.Optional(LogSessionIdSchema),
 		worktreeName: Type.Optional(Type.String({ maxLength: 128 })),
 		branch: Type.Optional(Type.String({ maxLength: 256 })),
 		baseRef: Type.Optional(Type.String({ maxLength: 256 })),

@@ -77,27 +77,36 @@ function repository(): { home: string; worktree: string; root: string } {
 }
 
 /**
- * A daemon route that checks managed worktrees out under `root` with Git, and
- * removes one only while it is clean, as the daemon refuses a checkout with changes.
+ * A daemon route that checks managed worktrees out under `root` with Git, records the conversation
+ * that created each, removes one only while it is clean, as the daemon refuses a checkout with
+ * changes, and restores the checkout of one it no longer has on disk, as it does an archived one.
  */
 function fakeDaemon(
 	home: string,
 	root: string,
-): SessionWorktreeDaemon & { created: SessionWorktreeCreateOptions[]; removed: string[] } {
+): SessionWorktreeDaemon & { created: SessionWorktreeCreateOptions[]; removed: string[]; restored: string[] } {
 	const created: SessionWorktreeCreateOptions[] = [];
 	const removed: string[] = [];
-	const paths = new Map<string, string>();
+	const restored: string[] = [];
+	const worktrees = new Map<string, ControlWorktreeStatus>();
 	return {
 		created,
 		removed,
-		restore: async () => async () => undefined,
+		restored,
+		restore: async (_sessionRef, cwd) => {
+			const worktree = [...worktrees.values()].find((candidate) => cwd.startsWith(candidate.path));
+			if (worktree !== undefined && !existsSync(worktree.path)) {
+				git(home, "worktree", "add", "-q", worktree.path, worktree.branch);
+				restored.push(worktree.id);
+			}
+			return async () => undefined;
+		},
 		create: async (_cwd, options) => {
 			created.push(options);
 			const id = options.name ?? `wt-${created.length}`;
 			const branch = options.branch ?? `volt/${id}`;
 			const path = join(root, id);
 			git(home, "worktree", "add", "-q", "-b", branch, path);
-			paths.set(id, path);
 			const status: ControlWorktreeStatus = {
 				id,
 				workspaceName: "repo",
@@ -106,15 +115,19 @@ function fakeDaemon(
 				baseRef: "main",
 				createdAt: 1,
 				sessionIds: [],
+				...(options.sessionId === undefined ? {} : { createdBySessionId: options.sessionId }),
 			};
+			worktrees.set(id, status);
 			return status;
 		},
-		list: async () => [],
+		list: async () =>
+			[...worktrees.values()].map((worktree) => ({ ...worktree, available: existsSync(worktree.path) })),
 		remove: async (_cwd, id) => {
-			const path = paths.get(id);
+			const path = worktrees.get(id)?.path;
 			if (path === undefined) throw new Error(`unknown worktree ${id}`);
 			if (git(path, "status", "--porcelain") !== "") throw new Error("checkout has changes");
 			git(home, "worktree", "remove", path);
+			worktrees.delete(id);
 			removed.push(id);
 		},
 	};
@@ -584,7 +597,8 @@ describe("worktree tool", () => {
 			await harness.session.prompt("fix it in a new worktree");
 
 			const [entered, branch, exited] = toolResults(harness);
-			expect(daemon.created).toEqual([{ name: "fix-login", baseRef: "main" }]);
+			// The daemon records the conversation as the worktree's creator.
+			expect(daemon.created).toEqual([{ name: "fix-login", baseRef: "main", sessionId: harness.session.sessionId }]);
 			expect(entered?.text).toContain(`Created a managed worktree. This conversation now works in ${worktree}`);
 			expect(branch?.text.trim()).toBe("volt/fix-login");
 			expect(exited?.text).toContain(`Removed the worktree ${worktree} (its branch is kept).`);
@@ -691,6 +705,69 @@ describe("worktree tool", () => {
 			const removal = tryAcquireWorktreeLock(harness.tempDir, worktree, false);
 			expect(removal).toBeDefined();
 			removal?.close();
+		});
+
+		it("keeps the worktree it created when it moves to another, and removes both on exit", async () => {
+			const { home, root } = repository();
+			const daemon = fakeDaemon(home, join(root, "managed"));
+			const harness = await harnessIn(home, { worktreeDaemon: daemon });
+			const first = join(root, "managed", "first");
+			const second = join(root, "managed", "second");
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "first" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "second" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("moved"),
+			]);
+			await harness.session.prompt("work in one worktree, then another");
+
+			// Moving on deleted nothing.
+			expect(harness.session.workDirectory).toBe(second);
+			expect(existsSync(first)).toBe(true);
+			expect(daemon.removed).toEqual([]);
+
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("leave");
+
+			const exited = toolResults(harness).at(-1);
+			expect(exited?.text).toContain(`Removed the worktree ${second} (its branch is kept).`);
+			expect(exited?.text).toContain(`Removed the worktree ${first} it created earlier (its branch is kept).`);
+			expect(daemon.removed.toSorted()).toEqual(["first", "second"]);
+			expect(harness.session.workDirectory).toBe(home);
+		});
+
+		it("works in the worktree it created again when the daemon archived it while the conversation was closed", async () => {
+			const { home, root } = repository();
+			const daemon = fakeDaemon(home, join(root, "managed"));
+			const worktree = join(root, "managed", "parked");
+			const harness = await harnessIn(home, { log: "sqlite", worktreeDaemon: daemon });
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "parked" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("entered"),
+			]);
+			await harness.session.prompt("enter");
+			const ref = harness.session.sessionRef!;
+			harness.session.dispose();
+			await harness.session.waitForClosed();
+			// The daemon reclaimed the clean checkout of the idle conversation, keeping its branch.
+			git(home, "worktree", "remove", worktree);
+
+			const reopened = await harnessIn(home, {
+				sessionManager: await SessionManager.open(ref),
+				worktreeDaemon: daemon,
+			});
+
+			expect(daemon.restored).toEqual(["parked"]);
+			expect(reopened.session.workDirectory).toBe(worktree);
+			expect(reopened.session.messages.some((message) => message.role === "custom")).toBe(false);
 		});
 
 		it("keeps a managed worktree another conversation created", async () => {

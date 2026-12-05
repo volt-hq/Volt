@@ -15,8 +15,7 @@ function custom(customType: string, data: unknown): SessionEntry {
 	} as SessionEntry;
 }
 
-const worktree = (path: string) =>
-	custom(WORK_DIRECTORY_ENTRY_TYPE, { path, worktreeRoot: path, managed: false, created: false });
+const worktree = (path: string) => custom(WORK_DIRECTORY_ENTRY_TYPE, { path, worktreeRoot: path, managed: false });
 
 describe("foldWorkDirectory", () => {
 	it("is undefined for a branch that never moved", () => {
@@ -28,20 +27,19 @@ describe("foldWorkDirectory", () => {
 			path: "/wt/b",
 			worktreeRoot: "/wt/b",
 			managed: false,
-			created: false,
 		});
 		// Moving home records the home directory without a worktree.
-		const home = custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "/repo", managed: false, created: false });
-		expect(foldWorkDirectory([worktree("/wt/a"), home])).toEqual({ path: "/repo", managed: false, created: false });
+		const home = custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "/repo", managed: false });
+		expect(foldWorkDirectory([worktree("/wt/a"), home])).toEqual({ path: "/repo", managed: false });
 	});
 
 	it("skips entries that are not well-formed", () => {
 		const malformed = [
 			custom(WORK_DIRECTORY_ENTRY_TYPE, undefined),
-			custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "", managed: false, created: false }),
-			custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "/wt/c", managed: "no", created: false }),
-			// A created or managed worktree names its checkout.
-			custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "/wt/d", managed: true, created: true }),
+			custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "", managed: false }),
+			custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "/wt/c", managed: "no" }),
+			// A managed worktree names its checkout.
+			custom(WORK_DIRECTORY_ENTRY_TYPE, { path: "/wt/d", managed: true }),
 		];
 		expect(foldWorkDirectory([worktree("/wt/a"), ...malformed])?.path).toBe("/wt/a");
 	});
