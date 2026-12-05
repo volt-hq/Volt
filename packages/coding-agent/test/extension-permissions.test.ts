@@ -331,7 +331,7 @@ describe("volt.setModel", () => {
 			expect(harness.session.model?.baseUrl).toBe(model.baseUrl);
 			expect(await api!.setModel({ ...model, id: "not-in-the-catalog" })).toBe(false);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 });

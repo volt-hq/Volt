@@ -425,7 +425,7 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 	},
 	active: {
 		label: "Active",
-		guidance: "Pair another phone using the same subscription. Reset only to start a new enrollment.",
+		guidance: "Pair another phone; it does not need its own subscription. Reset only to start a new enrollment.",
 		tone: "success",
 	},
 	expired: {
@@ -435,10 +435,15 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 		tone: "warning",
 	},
 	subscription_inactive: {
-		label: "Volt Pro subscription inactive",
+		label: "Volt Pro inactive for this computer",
 		guidance:
-			"Renew the existing subscription, then choose Check relay access now; Volt also reconnects automatically. To enroll a different subscribed phone, reset credentials.",
+			"Open Volt on a phone with an active Volt Pro subscription to renew or relink it. Volt reconnects automatically, or choose Check relay access now to check sooner.",
 		tone: "warning",
+	},
+	revoked: {
+		label: "Revoked by the credential service",
+		guidance: "Volt stopped retrying. Reset credentials, then pair a phone with an active Volt Pro subscription.",
+		tone: "error",
 	},
 	revocation_pending: {
 		label: "Credential reset pending",
@@ -454,6 +459,7 @@ function relayAccessNeedsRecovery(status: RemoteStatus): boolean {
 function supportsSafePairing(status: RemoteStatus): boolean {
 	return (
 		status.relayCredential?.state !== "subscription_inactive" &&
+		status.relayCredential?.state !== "revoked" &&
 		status.relayCredential?.state !== "revocation_pending" &&
 		status.relayCredential?.state !== "pairing" &&
 		isRemoteTransportPairingAvailable(status.remoteTransport)
@@ -1552,7 +1558,7 @@ export class RemoteControlCenterComponent implements Component {
 				qrError = error instanceof Error ? error.message : String(error);
 			}
 		}
-		const qrWidth = qrLines === undefined ? 0 : Math.max(...qrLines.map((line) => visibleWidth(line)));
+		const qrWidth = (qrLines ?? []).reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
 		const qrHeight = (qrLines?.length ?? 0) + PAIRING_QR_RESERVED_ROWS;
 		const qrFits = qrLines !== undefined && qrHeight <= height && qrWidth <= width;
 		const qrSizeWarning = `QR needs ${qrWidth} columns × ${qrHeight} rows; available: ${width} × ${height}.`;
@@ -1584,12 +1590,9 @@ export class RemoteControlCenterComponent implements Component {
 					rows.push({ text: label, tone: "dim" });
 					for (const item of typeof value === "string" ? [value] : value) {
 						const safeValue = stripAnsi(item).replace(UNSAFE_TERMINAL_CHARACTERS, "");
-						rows.push(
-							...wrapTextWithAnsi(safeValue, Math.max(1, width - 2)).map((line) => ({
-								text: line,
-								tone: "text" as const,
-							})),
-						);
+						for (const line of wrapTextWithAnsi(safeValue, Math.max(1, width - 2))) {
+							rows.push({ text: line, tone: "text" });
+						}
 					}
 				};
 				addDetail("Fingerprint", details.hostFingerprint);

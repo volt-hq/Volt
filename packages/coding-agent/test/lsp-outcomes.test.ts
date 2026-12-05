@@ -288,7 +288,7 @@ it("persists failed explicit calls and successful writes with bounded evidence a
 		await harness.session.prompt("Run the fixture checks");
 		expect(readFileSync(path, "utf8")).toBe("SECRET-SOURCE\n");
 	} finally {
-		await harness.cleanupAsync();
+		await harness.cleanup();
 	}
 	const reopened = await SessionManager.open(ref);
 	try {

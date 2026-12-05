@@ -15,7 +15,7 @@ afterEach(async () => {
 
 async function fixture() {
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	const agentDir = realpathSync(harness.tempDir);
 	const checkout = join(agentDir, "worktrees", "workspace", "checkout");
 	mkdirSync(checkout, { recursive: true });

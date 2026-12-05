@@ -69,11 +69,15 @@ func (s Scope) Validate() error {
 const scopeSQL = `WITH scope AS (SELECT COALESCE($1::uuid[], '{}') AS grants, COALESCE($2::text[], '{}') AS transactions, COALESCE($3::text[], '{}') AS claims) `
 const selectedClaims = `(SELECT c.id FROM pairing_claims c, scope s WHERE c.grant_id = ANY(s.grants) OR c.id = ANY(s.claims))`
 
+// App Attest keys belong to devices. A key is in scope through the app
+// endpoints it approved on the selected grants.
+const selectedKeys = `(SELECT e.attestation_key_id FROM endpoints e, scope s WHERE e.grant_id = ANY(s.grants) AND e.attestation_key_id IS NOT NULL)`
+
 // Delete in dependency order; each predicate is also used to fingerprint the
 // exact rows. Row contents, including credential hashes, never leave the plan.
 var tables = []struct{ name, predicate string }{
-	{"pairing_attestation_challenges", `t.claim_id IN ` + selectedClaims + ` OR t.key_id IN (SELECT k.key_id FROM pairing_attestation_keys k, scope s WHERE k.app_transaction_id = ANY(s.transactions))`},
-	{"pairing_attestation_keys", `t.app_transaction_id = ANY(s.transactions)`},
+	{"pairing_attestation_challenges", `t.claim_id IN ` + selectedClaims + ` OR t.endpoint_id IN (SELECT e.id FROM endpoints e, scope s WHERE e.grant_id = ANY(s.grants)) OR t.key_id IN ` + selectedKeys},
+	{"pairing_attestation_keys", `t.key_id IN ` + selectedKeys},
 	{"app_store_approval_proofs", `t.app_transaction_id = ANY(s.transactions) OR t.claim_id IN ` + selectedClaims},
 	{"app_store_notifications", `t.app_transaction_id = ANY(s.transactions)`},
 	{"grant_entitlements", `t.grant_id = ANY(s.grants) OR t.app_transaction_id = ANY(s.transactions)`},
@@ -107,7 +111,7 @@ func preview(ctx context.Context, tx pgx.Tx, scope Scope) (Plan, error) {
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(max(version),0), count(*) FROM schema_migrations`).Scan(&version, &count); err != nil {
 		return Plan{}, err
 	}
-	if version != 5 || count != 5 {
+	if version != 7 || count != 7 {
 		return Plan{}, errors.New("unsupported schema; review the deletion queries against its migrations")
 	}
 	args := []interface{}{scope.GrantIDs, scope.AppTransactionIDs, scope.ClaimIDs}
@@ -122,7 +126,9 @@ func preview(ctx context.Context, tx pgx.Tx, scope Scope) (Plan, error) {
 	 OR EXISTS(SELECT 1 FROM app_store_approval_proofs p, scope s WHERE
 	   (p.claim_id IN `+selectedClaims+`) <> (p.app_transaction_id = ANY(s.transactions)))
 	 OR EXISTS(SELECT 1 FROM pairing_claims c JOIN endpoints e ON e.id=c.approved_app_endpoint_id, scope s
-	   WHERE (c.id IN `+selectedClaims+`) <> (e.grant_id = ANY(s.grants)))`, args...).Scan(&crossesScope)
+	   WHERE (c.id IN `+selectedClaims+`) <> (e.grant_id = ANY(s.grants)))
+	 OR EXISTS(SELECT 1 FROM endpoints a JOIN endpoints b ON b.attestation_key_id = a.attestation_key_id, scope s
+	   WHERE a.grant_id = ANY(s.grants) AND NOT (b.grant_id = ANY(s.grants)))`, args...).Scan(&crossesScope)
 	if err != nil {
 		return Plan{}, err
 	}

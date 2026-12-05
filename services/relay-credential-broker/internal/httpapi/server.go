@@ -122,6 +122,9 @@ type approveClaimRequest struct {
 	AppRefreshTokenHash          string `json:"appRefreshTokenHash"`
 	SignedAppTransaction         string `json:"signedAppTransaction"`
 	AppStoreDeviceVerificationID string `json:"appStoreDeviceVerificationId"`
+	// SignedSubscriptionTransaction is the device-signed Volt Pro Transaction
+	// JWS, or empty when the phone presents no subscription.
+	SignedSubscriptionTransaction string `json:"signedSubscriptionTransaction,omitempty"`
 }
 
 type appStoreNotificationRequest struct {
@@ -202,6 +205,8 @@ func NewServer(
 	mux.HandleFunc("POST /v1/tokens/revoke", server.handleRevoke)
 	mux.HandleFunc("POST /v1/grant/endpoints/revoke", server.handleRevokeAppEndpoint)
 	mux.HandleFunc("POST /v1/grant/revoke", server.handleRevokeGrant)
+	mux.HandleFunc("POST /v1/grant/subscription/challenge", server.handleLinkChallenge)
+	mux.HandleFunc("POST /v1/grant/subscription", server.handleLinkSubscription)
 	server.handler = server.securityHeaders(server.limitConcurrency(mux))
 	return server, nil
 }
@@ -324,7 +329,7 @@ func (s *Server) handleApproveClaim(writer http.ResponseWriter, request *http.Re
 		writeError(writer, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	bound, check, entitlement, ok := s.verifyAttestationInput(writer, request, body)
+	bound, check, device, ok := s.verifyAttestationInput(writer, request, body)
 	if !ok {
 		return
 	}
@@ -333,13 +338,24 @@ func (s *Server) handleApproveClaim(writer http.ResponseWriter, request *http.Re
 		writeError(writer, http.StatusBadRequest, "invalid_attestation_request")
 		return
 	}
-	approval, err := s.broker.ApprovePairingClaim(request.Context(), bound.ClaimID, check,
-		entitlement, bound.AppNodeID, broker.SecretHash(bound.RefreshHash), broker.ApprovalAttestation{
+	// Pairing needs no subscription; the broker decides whether a presented
+	// one must, may, or cannot become this daemon's payer.
+	var subscription *appstore.Entitlement
+	if body.SignedSubscriptionTransaction != "" {
+		entitlement, err := s.appStore.VerifySubscription(request.Context(), device, body.SignedSubscriptionTransaction)
+		if err != nil {
+			s.writeAppStoreError(writer, err)
+			return
+		}
+		subscription = &entitlement
+	}
+	approval, err := s.broker.ApprovePairingClaim(request.Context(), bound.Subject, check,
+		device, subscription, bound.AppNodeID, broker.SecretHash(bound.RefreshHash), broker.ApprovalAttestation{
 			Request: bound, Challenge: body.Challenge, Assertion: assertion,
 		})
 	if err != nil {
 		_, code, _ := brokerErrorResponse(err, "invalid_app_node_id")
-		s.logger.Warn("pairing attestation rejected", "stage", "approve", "reason", broker.AttestationRejectionReason(err), "code", code)
+		s.logger.Warn("pairing attestation rejected", attestationRejectionAttributes(err, "stage", "approve", "code", code)...)
 		s.writeBrokerError(writer, err, "invalid_app_node_id")
 		return
 	}

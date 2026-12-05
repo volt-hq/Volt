@@ -20,6 +20,7 @@ import {
 	type AuthProvider,
 	type ClientQueuedInput,
 	type ClientState,
+	type ClientWorkItem,
 	type ConversationInfo,
 	HOST_NOTICE_SOURCE,
 	type HostPromptRequest,
@@ -48,9 +49,13 @@ import type {
 	Keybinding,
 	MarkdownTheme,
 	OverlayHandle,
+	ProgramResume,
+	ProgramStatus,
+	ProgramStatusBlockedKind,
 	RenderSuspensionLease,
 	SlashCommand,
 	Terminal,
+	TerminalProgress,
 	TuiMainScreenRenderState,
 	TuiMode,
 } from "@hansjm10/volt-tui";
@@ -185,6 +190,16 @@ import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
+import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
+import {
+	blockedKindOf,
+	PROGRAM_STATUS_APP,
+	type ProgramStatusOutcome,
+	programStatus,
+	programStatusOutcome,
+	terminalProgressOf,
+	workRunOutcome,
+} from "./program-status.ts";
 import {
 	collectPromptImageAttachments,
 	MAX_PROMPT_IMAGE_ATTACHMENTS,
@@ -377,17 +392,13 @@ function quoteIfNeeded(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The command that resumes the conversation `info` describes, when its log is stored and stdout is a terminal. */
-export function formatResumeCommand(info: ConversationInfo): string | undefined {
+/**
+ * The command that resumes the conversation `info` describes in the settings
+ * profile `profile`, when its log is stored and stdout is a terminal.
+ */
+export function formatResumeCommand(info: ConversationInfo, profile?: string): string | undefined {
 	if (!process.stdout.isTTY) return undefined;
-	if (!info.persisted) return undefined;
-
-	const args = [APP_NAME];
-	if (!info.defaultSessionDir) {
-		args.push("--session-dir", quoteIfNeeded(info.sessionDir));
-	}
-	args.push("--session", info.id);
-	return args.join(" ");
+	return resumeCommandArgs(info, profile)?.map(quoteIfNeeded).join(" ");
 }
 
 /**
@@ -432,6 +443,11 @@ export interface InteractiveModeOptions {
 	verbose?: boolean;
 	/** TUI layout mode for this invocation. */
 	tuiMode?: TuiMode;
+	/**
+	 * The terminal's Program Resume (OSC 7577) token: with it, the TUI reports
+	 * the command that resumes its conversation. Never written anywhere.
+	 */
+	programResumeToken?: string;
 }
 
 interface InteractiveTuiOptions {
@@ -668,8 +684,34 @@ export class InteractiveMode {
 	private retryCountdown: CountdownTimer | undefined = undefined;
 	/** The attempt start the retry indicator counts down to. */
 	private retryShownFor: number | undefined;
-	/** Whether the terminal shows progress for a run or compaction. */
-	private progressShown = false;
+
+	// Program status (OSC 7501) and its progress state (OSC 9;4)
+	/** The host requests the TUI shows that wait on the user, one entry each. */
+	private readonly blockedRequests = new Set<{ readonly kind: ProgramStatusBlockedKind }>();
+	/** How the last run of the shown conversation ended while it showed; cleared when a run or compaction starts. */
+	private runOutcome: ProgramStatusOutcome | undefined;
+	/** The conversation `runOutcome` belongs to. */
+	private runOutcomeConversation: string | undefined;
+	/** The newest work finish of the shown conversation that `runOutcome` took account of, by its ordinal. */
+	private workFinishedOrdinal = 0;
+	/** How the run whose findings the TUI opens ended: the conversation they open in starts with it. */
+	private openingRunOutcome: ProgramStatusOutcome | undefined;
+	/** The status computed while a conversation last showed, blocked aside: it stands while none shows. */
+	private heldProgramStatus: ProgramStatus | undefined;
+	/** The status the TUI reports now, handed to each renderer it starts. */
+	private reportedProgramStatus: ProgramStatus | undefined;
+	/** The progress state the TUI shows now, handed to each renderer it starts. */
+	private reportedTerminalProgress: TerminalProgress | undefined;
+	/** What the TUI reports as it stops: nothing (a clear) when it quits, an error when it fails. */
+	private exitProgramStatus: ProgramStatus | undefined;
+	/** The exit status was reported: nothing changes it anymore. */
+	private programStatusFinal = false;
+
+	// Program resume (OSC 7577)
+	/** The resume command the TUI reports now, handed to each renderer it starts. */
+	private reportedProgramResume: ProgramResume | undefined;
+	/** The TUI quit and cleared its resume command: nothing reports it again. */
+	private programResumeFinal = false;
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -802,6 +844,7 @@ export class InteractiveMode {
 		});
 		this.catalogs = new TuiCatalogs(this.store, () => {
 			this.updateTerminalTitle();
+			this.syncProgramResume();
 			this.ui.requestRender();
 		});
 		this.store.subscribe((change) => this.onStoreChange(change));
@@ -1235,8 +1278,10 @@ export class InteractiveMode {
 					this.lostCause = error;
 				},
 				onStatus: (status) => this.showHostWait({ open: status }),
-				askWorkspaceRegistration: (directory) => this.askWorkspaceRegistration(directory),
-				askHostRequest: (request, signal) => this.askOpenRequest(request, signal),
+				askWorkspaceRegistration: (directory) =>
+					this.blockedWhile("permission", () => this.askWorkspaceRegistration(directory)),
+				askHostRequest: (request, signal) =>
+					this.blockedWhile("permission", () => this.askOpenRequest(request, signal)),
 				onReconnecting: (attempt) => {
 					this.showHostWait({
 						reconnect:
@@ -1994,6 +2039,20 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	/** Report the TUI blocked on `kind` (none: not blocked) while `show` waits on the user. */
+	private async blockedWhile<T>(kind: ProgramStatusBlockedKind | undefined, show: () => Promise<T>): Promise<T> {
+		if (kind === undefined) return show();
+		const entry = { kind };
+		this.blockedRequests.add(entry);
+		this.syncProgramStatus();
+		try {
+			return await show();
+		} finally {
+			this.blockedRequests.delete(entry);
+			this.syncProgramStatus();
+		}
+	}
+
 	/**
 	 * The conversation's directory is sensitive and no workspace holds it
 	 * (D17): yes registers it shared with paired devices, no registers it
@@ -2486,6 +2545,8 @@ export class InteractiveMode {
 		const message = error instanceof Error ? error.message : String(error);
 		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
+		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
+		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
 		this.stop();
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
@@ -2767,8 +2828,11 @@ export class InteractiveMode {
 
 	private createLiveView(): TuiLiveView {
 		return new TuiLiveView({
-			showRequest: (request, signal) => this.showLiveRequest(request, signal),
-			showProviderAuth: (request, signal) => this.showProviderAuth(request, signal),
+			showRequest: (request, signal) =>
+				this.blockedWhile(blockedKindOf(request, this.signIn !== undefined), () =>
+					this.showLiveRequest(request, signal),
+				),
+			showProviderAuth: (request, signal) => this.blockedWhile("auth", () => this.showProviderAuth(request, signal)),
 			answer: (requestId, response) => this.store.client.answer(requestId, response),
 			setPanel: (key, panel) => this.setExtensionPanel(key, panel),
 			setTitle: (title) => {
@@ -3894,13 +3958,101 @@ export class InteractiveMode {
 		if (run !== undefined && run.startedAt !== wasRun?.startedAt) this.runStarted(run.startedAt);
 		if ((phase?.compaction === undefined) !== (previous?.compaction === undefined)) this.compactionChanged();
 		if (run === undefined && wasRun !== undefined) this.runEnded(showing);
-		const progress = run !== undefined || phase?.compaction !== undefined;
-		if (progress !== this.progressShown) {
-			this.progressShown = progress;
-			if (this.settingsManager.getShowTerminalProgress()) this.ui.terminal.setProgress(progress);
-		}
 		this.showPhaseIndicator(phase);
+		this.syncProgramStatus();
 		if (showing && previous?.busy === true && phase?.busy !== true) void this.settled();
+	}
+
+	/**
+	 * Report the TUI's status to the terminal: blocked while a host request
+	 * waits on the user, else, from the shown conversation, working (a run,
+	 * compaction, or work is active), how its last run or work ended, or
+	 * idle. While none shows (the client moves or reconnects), the last status
+	 * stands. It goes out as OSC 7501 when
+	 * `terminal.programStatus` is on, and as its OSC 9;4 progress state when
+	 * `terminal.showTerminalProgress` is on.
+	 */
+	private syncProgramStatus(): void {
+		if (this.programStatusFinal) return;
+		const conversation = this.store.conversation;
+		if (conversation !== undefined && conversation !== this.runOutcomeConversation) {
+			// A run that ended in another conversation is not this one's, unless this one opens what it found.
+			this.runOutcomeConversation = conversation;
+			this.runOutcome = this.openingRunOutcome;
+			this.openingRunOutcome = undefined;
+			// Work that finished before it showed is no news.
+			this.workFinishedOrdinal = this.newestWorkFinish();
+		}
+		if (conversation !== undefined) this.followFinishedWork();
+		const phase = conversation === undefined ? undefined : this.store.phase;
+		const workRunning = conversation !== undefined && this.input.workRunning();
+		const shown =
+			conversation === undefined
+				? undefined
+				: {
+						working: phase?.run !== undefined || phase?.compaction !== undefined || workRunning,
+						outcome: this.runOutcome,
+					};
+		if (shown !== undefined) this.heldProgramStatus = programStatus({ blocked: [], shown, held: undefined });
+		const status = programStatus({
+			blocked: Array.from(this.blockedRequests, (request) => request.kind),
+			shown,
+			held: this.heldProgramStatus,
+		});
+		this.reportProgramStatus(this.settingsManager.getProgramStatus() ? status : undefined);
+		this.reportedTerminalProgress = this.settingsManager.getShowTerminalProgress()
+			? terminalProgressOf(status)
+			: undefined;
+		this.ui.setTerminalProgress(this.reportedTerminalProgress);
+	}
+
+	/**
+	 * Work of the shown conversation (a review, a background job, a subagent,
+	 * an approved host action) that finished since the last look sets how the
+	 * last run ended, the newest finish deciding.
+	 */
+	private followFinishedWork(): void {
+		let newest: ClientWorkItem | undefined;
+		for (const item of this.store.state.work.values()) {
+			const finished = item.finishedOrdinal;
+			if (item.outcome === undefined || finished === undefined || finished <= this.workFinishedOrdinal) continue;
+			if (newest === undefined || finished > (newest.finishedOrdinal ?? 0)) newest = item;
+		}
+		if (newest?.outcome === undefined) return;
+		this.workFinishedOrdinal = newest.finishedOrdinal ?? this.workFinishedOrdinal;
+		this.runOutcome = workRunOutcome(newest.outcome);
+	}
+
+	/** The newest work finish of the shown conversation, by its ordinal; 0 with none. */
+	private newestWorkFinish(): number {
+		let newest = 0;
+		for (const item of this.store.state.work.values()) newest = Math.max(newest, item.finishedOrdinal ?? 0);
+		return newest;
+	}
+
+	private reportProgramStatus(status: ProgramStatus | undefined): void {
+		this.reportedProgramStatus = status;
+		this.ui.setProgramStatus(status);
+	}
+
+	/**
+	 * Report the command that resumes the shown conversation to the terminal
+	 * (OSC 7577), when the terminal gave the TUI its token: from the catalogs,
+	 * read again after each store reset (a move to another conversation) and
+	 * each settings change (another profile). A conversation that is not stored
+	 * clears it; while a catalog is unread, the last report stands.
+	 */
+	private syncProgramResume(): void {
+		const token = this.options.programResumeToken;
+		if (token === undefined || this.programResumeFinal) return;
+		const update = programResumeOf({
+			info: this.catalogs.conversationInfo,
+			settings: this.catalogs.settings,
+			token,
+		});
+		if (update.type === "keep") return;
+		this.reportedProgramResume = update.type === "report" ? update.resume : undefined;
+		this.ui.setProgramResume(this.reportedProgramResume);
 	}
 
 	/** A run started: the working indicator times it from its start. */
@@ -3908,6 +4060,7 @@ export class InteractiveMode {
 		this.quitConfirmation = undefined;
 		this.lastSigintTime = 0;
 		this.turnStartedAt = startedAt;
+		this.runOutcome = undefined;
 		this.clearWorkSummaryTimer();
 		this.workSummary = { startedAt, aborted: false };
 		this.startWorkingElapsedTicker();
@@ -3919,7 +4072,9 @@ export class InteractiveMode {
 		this.stopWorkingElapsedTicker();
 		this.turnStartedAt = undefined;
 		if (showing) {
-			const aborted = this.lastAssistantStopReason() === "aborted";
+			const stopReason = this.lastAssistantStopReason();
+			this.runOutcome = programStatusOutcome(stopReason);
+			const aborted = stopReason === "aborted";
 			if (this.workSummary) this.workSummary.aborted = aborted;
 			this.scheduleTurnDoneAlert(aborted);
 		}
@@ -3939,6 +4094,8 @@ export class InteractiveMode {
 
 	/** A compaction started or ended: how it ended shows as the host's notice, its summary once its entry commits (showCompacted). */
 	private compactionChanged(): void {
+		// A compaction that starts after a run leaves nothing of its outcome unseen: it ends idle.
+		if (this.shownPhase?.compaction !== undefined) this.runOutcome = undefined;
 		this.quitConfirmation = undefined;
 		this.lastSigintTime = 0;
 		this.clearWorkSummaryTimer();
@@ -4275,14 +4432,19 @@ export class InteractiveMode {
 		// Drain any in-flight Kitty key release events before stopping.
 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
 		await this.ui.terminal.drainInput(1000);
-		// Where the conversation's log lives, read while its host still serves it: the resume hint names it.
+		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
+		// hint names both.
 		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
+		const profile = this.catalogs.settings?.profile;
 
+		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
+		this.programResumeFinal = true;
+		this.ui.setProgramResume(undefined);
 		this.stop();
 		await this.disposeRuntimeHost();
 		await rememberActiveProfile();
 
-		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info);
+		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
 		if (this.leftRunning) process.stdout.write(`${chalk.dim("The turn keeps running in the background.")}\n`);
 		if (resumeCommand) {
 			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
@@ -4324,6 +4486,12 @@ export class InteractiveMode {
 		} catch {}
 		try {
 			killTrackedDetachedChildren();
+		} catch {}
+		try {
+			if (this.settingsManager.getProgramStatus()) {
+				this.programStatusFinal = true;
+				this.ui.setProgramStatus({ state: "error", app: PROGRAM_STATUS_APP });
+			}
 		} catch {}
 		try {
 			this.ui.stop();
@@ -5078,7 +5246,7 @@ export class InteractiveMode {
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
-			this.switchTuiMode("regular", false, false);
+			this.switchTuiMode("regular", false);
 			this.activateView(this.conversationView, null, false);
 			const suspension = this.sessionRenderSuspension;
 			this.sessionRenderSuspension = undefined;
@@ -5093,7 +5261,7 @@ export class InteractiveMode {
 		this.ui.stop({ preserveScreen: this.renderer.mode === "fullscreen" });
 	}
 
-	private switchTuiMode(mode: TuiMode, restoreProgress = true, startRenderer = true): boolean {
+	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
 		if (previousUi.hasOverlayEntries) return false;
@@ -5129,12 +5297,14 @@ export class InteractiveMode {
 		this.options.tuiMode = mode;
 		this.activateView(this.activeView, focus, false);
 		nextUi.invalidate();
+		// The new renderer reports the status, the resume command, and the progress state from its start on, the status
+		// also after its own prompt marks.
+		nextUi.setProgramStatus(this.reportedProgramStatus);
+		nextUi.setProgramResume(this.reportedProgramResume);
+		nextUi.setTerminalProgress(this.reportedTerminalProgress);
 		if (startRenderer) nextUi.start();
 		this.setupGlobalInputRouting();
 		this.setupPlanPaneInputRouting();
-		if (startRenderer && restoreProgress && this.settingsManager.getShowTerminalProgress() && this.progressShown) {
-			terminal.setProgress(true);
-		}
 
 		if (previousSuspension) {
 			this.sessionRenderSuspension = nextSuspension;
@@ -5336,6 +5506,7 @@ export class InteractiveMode {
 					quietStartup: settingsManager.getQuietStartup(),
 					clearOnShrink: settingsManager.getClearOnShrink(),
 					showTerminalProgress: settingsManager.getShowTerminalProgress(),
+					programStatus: settingsManager.getProgramStatus(),
 					turnDoneAlert: settingsManager.getTurnDoneAlert(),
 					promptCacheKeepAlive: {
 						enabled: keepAlive !== "off",
@@ -5478,6 +5649,11 @@ export class InteractiveMode {
 					},
 					onShowTerminalProgressChange: (enabled) => {
 						settingsManager.setShowTerminalProgress(enabled);
+						this.syncProgramStatus();
+					},
+					onProgramStatusChange: (enabled) => {
+						settingsManager.setProgramStatus(enabled);
+						this.syncProgramStatus();
 					},
 					onTurnDoneAlertChange: (mode) => {
 						settingsManager.setTurnDoneAlert(mode);
@@ -7916,12 +8092,16 @@ export class InteractiveMode {
 
 	private async openReviewFindings(workId: string): Promise<void> {
 		this.dismissWorkInspector?.();
+		// The review completed: the terminal keeps showing it done in the conversation of its findings.
+		this.openingRunOutcome = workRunOutcome("completed");
 		try {
 			const opened = await this.store.client.intent("review_open_session", { runId: workId });
 			if (opened.conversation !== undefined) await this.store.showing(opened.conversation);
 			else this.showStatus("Opening the review's findings was cancelled; open them from /work.");
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.openingRunOutcome = undefined;
 		}
 	}
 
@@ -7948,6 +8128,11 @@ export class InteractiveMode {
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		// What the terminal keeps of Volt once it stops: nothing when it quits, the error when it fails.
+		if (!this.programStatusFinal) {
+			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
+			this.programStatusFinal = true;
+		}
 		this.dismissWorkInspector?.();
 		this.stopWorkTicker();
 		this.workRowsCoalescer.dispose();
@@ -7960,9 +8145,6 @@ export class InteractiveMode {
 		this.clearWorkSummaryTimer();
 		this.stopWorkingElapsedTicker();
 		this.transcript.dispose();
-		if (this.settingsManager.getShowTerminalProgress()) {
-			this.ui.terminal.setProgress(false);
-		}
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
 			this.loadingAnimation = undefined;

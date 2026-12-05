@@ -116,7 +116,7 @@ export class Card implements Component, Focusable, FocusScope {
 			if (section.title !== undefined) {
 				lines.push(createRenderFrame([this.theme.bold(truncateStyledText(section.title, innerWidth, this.theme))]));
 			}
-			lines.push(...section.children.map((child) => child.render(innerWidth)));
+			for (const child of section.children) lines.push(child.render(innerWidth));
 			blocks.push(concatRenderFrames(lines));
 		}
 		if ((this.props.actions?.length ?? 0) > 0) blocks.push(this.actionBar.render(innerWidth));

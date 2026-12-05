@@ -26,7 +26,7 @@ func TestRegression387AppleAttestationAndAssertion(t *testing.T) {
 	}
 	for _, mutate := range []func(*Verifier){
 		func(v *Verifier) { v.rpID[0]++ }, func(v *Verifier) { v.aaguid[0]++ },
-		func(v *Verifier) { v.category = 4 }, func(v *Verifier) { v.now = func() time.Time { return fixture.now.Add(48 * time.Hour) } },
+		func(v *Verifier) { v.categories = []uint32{4} }, func(v *Verifier) { v.now = func() time.Time { return fixture.now.Add(48 * time.Hour) } },
 		func(v *Verifier) { v.roots = x509.NewCertPool() },
 	} {
 		changed := *fixture.verifier
@@ -102,6 +102,11 @@ func makeAttestationFixture(t *testing.T) attestationFixture {
 
 func makeAttestationFixtureWithExtensions(t *testing.T, extensions []byte) attestationFixture {
 	t.Helper()
+	return makeAttestationFixtureWithFlags(t, extensions, fixtureFlags(extensions))
+}
+
+func makeAttestationFixtureWithFlags(t *testing.T, extensions []byte, flags byte) attestationFixture {
+	t.Helper()
 	now := time.Date(2026, 9, 11, 15, 0, 0, 0, time.UTC)
 	generate := func() *ecdsa.PrivateKey {
 		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -128,14 +133,14 @@ func makeAttestationFixtureWithExtensions(t *testing.T, extensions []byte) attes
 	rootTemplate := certificate(1, true)
 	root := issue(rootTemplate, rootTemplate, &rootKey.PublicKey, rootKey)
 	intermediate := issue(certificate(2, true), root, &intermediateKey.PublicKey, rootKey)
-	v, err := newVerifier(root, "1234567890.com.example.myapp", "production", 2, func() time.Time { return now })
+	v, err := newVerifier(root, "1234567890.com.example.myapp", "production", []uint32{2}, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
 	public := elliptic.Marshal(key.Curve, key.X, key.Y)
 	keyHash := sha256.Sum256(public)
 	auth := append([]byte(nil), v.rpID[:]...)
-	auth = append(auth, 0x40, 0, 0, 0, 0)
+	auth = append(auth, flags, 0, 0, 0, 0)
 	auth = append(auth, v.aaguid[:]...)
 	auth = append(auth, 0, 32)
 	auth = append(auth, keyHash[:]...)
@@ -169,6 +174,14 @@ func makeAttestationFixtureWithExtensions(t *testing.T, extensions []byte) attes
 	return attestationFixture{verifier: v, key: key, keyID: base64.StdEncoding.EncodeToString(keyHash[:]), object: encoded, hash: hash, now: now}
 }
 
+// Real devices set AT, plus ED on iOS 27 when the extensions map follows.
+func fixtureFlags(extensions []byte) byte {
+	if len(extensions) > 0 {
+		return 0xc0
+	}
+	return 0x40
+}
+
 func fixtureExtensions(t *testing.T) []byte {
 	t.Helper()
 	data, err := cbor.Marshal(map[string]interface{}{"apple_validation_category_01": []byte{2, 0, 0, 0}, "apple_bundle_version_01": "4"})
@@ -185,8 +198,13 @@ func (f attestationFixture) assertion(t *testing.T, counter uint32, hash [32]byt
 
 func (f attestationFixture) assertionWithExtensions(t *testing.T, counter uint32, hash [32]byte, extensions []byte) []byte {
 	t.Helper()
+	return f.assertionWithFlags(t, counter, hash, extensions, fixtureFlags(extensions))
+}
+
+func (f attestationFixture) assertionWithFlags(t *testing.T, counter uint32, hash [32]byte, extensions []byte, flags byte) []byte {
+	t.Helper()
 	auth := append([]byte(nil), f.verifier.rpID[:]...)
-	auth = append(auth, 0x40, 0, 0, 0, 0)
+	auth = append(auth, flags, 0, 0, 0, 0)
 	binary.BigEndian.PutUint32(auth[33:], counter)
 	auth = append(auth, extensions...)
 	nonce := sha256.Sum256(append(append([]byte(nil), auth...), hash[:]...))

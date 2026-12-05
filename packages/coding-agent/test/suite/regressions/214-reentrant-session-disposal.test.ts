@@ -23,7 +23,7 @@ describe("regression #214: reentrant session disposal", () => {
 			const harness = harnesses.pop()!;
 			harness.session.dispose();
 			await harness.session.waitForClosed();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 

@@ -9,7 +9,7 @@ describe("regression #417: incremental approved plan progress", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
-		while (harnesses.length > 0) await harnesses.pop()?.cleanupAsync();
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
 	it.each([false, true])("delivers boundary guidance and intermediate progress (compaction: %s)", async (compact) => {

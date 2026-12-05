@@ -453,7 +453,7 @@ describe("LSP install readiness (#399)", () => {
 					?.resolvedExecutable,
 			).toBe(explicit);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 });

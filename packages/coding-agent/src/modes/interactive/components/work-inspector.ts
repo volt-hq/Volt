@@ -151,14 +151,15 @@ export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "susp
 	return theme.fg(style.color, style.glyph);
 }
 
-/** How long an item ran or runs; empty for suspended work, and when the log has no start time. */
+/** How long an item ran or runs (in whole seconds while it runs); empty for suspended work, and when the log has no start time. */
 export function workTiming(
 	view: Pick<WorkItemView, "startedAt" | "finishedAt" | "item" | "suspended">,
 	now = Date.now(),
 ): string {
 	if (view.startedAt === undefined || view.suspended) return "";
-	const end = view.item.outcome === undefined ? now : (view.finishedAt ?? now);
-	return formatDuration(Math.max(0, end - view.startedAt));
+	if (view.item.outcome === undefined)
+		return formatDuration(Math.max(0, now - view.startedAt), { wholeSeconds: true });
+	return formatDuration(Math.max(0, (view.finishedAt ?? now) - view.startedAt));
 }
 
 /** The title on one line. */
@@ -260,7 +261,8 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 			if (!isRecord(block)) continue;
 			if (block.type === "text" && typeof block.text === "string" && block.text.trim()) {
 				lines.push("");
-				lines.push(...new Markdown(workDisplayText(block.text), 0, 0, getMarkdownTheme()).render(width).lines);
+				const markdown = new Markdown(workDisplayText(block.text), 0, 0, getMarkdownTheme());
+				for (const line of markdown.render(width).lines) lines.push(line);
 			} else if (block.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string") {
 				const glyph = failed.has(block.id)
 					? theme.fg("error", "✗")
@@ -277,7 +279,9 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 			}
 		}
 		if (typeof message.errorMessage === "string" && message.errorMessage) {
-			lines.push(...wrapTextWithAnsi(theme.fg("error", workDisplayText(message.errorMessage)), width));
+			for (const line of wrapTextWithAnsi(theme.fg("error", workDisplayText(message.errorMessage)), width)) {
+				lines.push(line);
+			}
 		}
 	}
 	return lines;
@@ -640,7 +644,9 @@ export class WorkInspector implements Component {
 			default:
 				({ lines, footer } = this.renderList(items, view, innerWidth, height));
 		}
-		if (this.notice) lines.push(...wrapTextWithAnsi(theme.fg("warning", this.notice), innerWidth));
+		if (this.notice) {
+			for (const line of wrapTextWithAnsi(theme.fg("warning", this.notice), innerWidth)) lines.push(line);
+		}
 		// Fixed-height framing keeps the overlay stationary as work reports progress; controls are reserved first.
 		if (height < 6 || width < 8) {
 			return createRenderFrame([...lines, ...footer].slice(-height).map((line) => truncateToWidth(line, width)));
@@ -715,10 +721,10 @@ export class WorkInspector implements Component {
 			this.notice = undefined;
 		};
 		this.list.onSelect = (item) => this.showDetail(item.value);
-		lines.push(...this.list.render(width).lines);
+		for (const line of this.list.render(width).lines) lines.push(line);
 		if (selected) {
 			lines.push("", this.heading(selected), truncateToWidth(workTitle(selected.item), width));
-			lines.push(...this.summaryLines(selected, width).slice(0, 4));
+			for (const line of this.summaryLines(selected, width).slice(0, 4)) lines.push(line);
 		}
 		return { lines, footer };
 	}
@@ -729,12 +735,17 @@ export class WorkInspector implements Component {
 		const lines: string[] = [];
 		const progress = progressOf(view).progress;
 		if (item.outcome === undefined && progress?.text) {
-			lines.push(...wrapTextWithAnsi(theme.fg("muted", workDisplayText(progress.text)), width));
+			for (const line of wrapTextWithAnsi(theme.fg("muted", workDisplayText(progress.text)), width))
+				lines.push(line);
 		}
 		if (item.result?.summary) {
-			lines.push(...wrapTextWithAnsi(theme.fg("text", workDisplayText(item.result.summary)), width));
+			for (const line of wrapTextWithAnsi(theme.fg("text", workDisplayText(item.result.summary)), width)) {
+				lines.push(line);
+			}
 		}
-		if (item.error) lines.push(...wrapTextWithAnsi(theme.fg("error", workDisplayText(item.error)), width));
+		if (item.error) {
+			for (const line of wrapTextWithAnsi(theme.fg("error", workDisplayText(item.error)), width)) lines.push(line);
+		}
 		return lines;
 	}
 
@@ -761,9 +772,15 @@ export class WorkInspector implements Component {
 			this.detailView.dispose();
 			detail = [];
 		}
-		if (detail.length > 0) lines.push("", ...detail);
+		if (detail.length > 0) {
+			lines.push("");
+			for (const line of detail) lines.push(line);
+		}
 		const summary = view.item.outcome === undefined ? [] : this.summaryLines(view, width);
-		if (summary.length > 0) lines.push("", ...summary);
+		if (summary.length > 0) {
+			lines.push("");
+			for (const line of summary) lines.push(line);
+		}
 		const output = this.output?.workId === view.item.workId ? this.output.tail : undefined;
 		const text = output ? workDisplayText(output.text).trimEnd() : "";
 		const outputLines = text ? text.split("\n").flatMap((line) => wrapTextWithAnsi(line, width)) : [];
@@ -787,11 +804,9 @@ export class WorkInspector implements Component {
 				`${this.follow ? "Following latest" : "Scroll paused"}${output?.truncated ? " · older output dropped" : output?.partial ? " · newest part" : ""} · lines ${this.scrollTop + 1}-${Math.min(this.scrollTop + this.viewportRows, outputLines.length)} / ${outputLines.length}`,
 			),
 		);
-		kept.push(
-			...outputLines
-				.slice(this.scrollTop, this.scrollTop + this.viewportRows)
-				.map((line) => theme.fg("toolOutput", line)),
-		);
+		for (const line of outputLines.slice(this.scrollTop, this.scrollTop + this.viewportRows)) {
+			kept.push(theme.fg("toolOutput", line));
+		}
 		return { lines: kept, footer };
 	}
 

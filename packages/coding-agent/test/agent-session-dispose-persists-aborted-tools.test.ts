@@ -85,7 +85,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 			});
 			expect(toolResults[0]?.content).toEqual([{ type: "text", text: "Operation aborted" }]);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -184,7 +184,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 				},
 			});
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -199,7 +199,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 			const after = harness.sessionManager.getConversationState().context.messages.length;
 			expect(after).toBe(before);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -244,7 +244,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 			expect(hangResults).toHaveLength(1);
 			expect(hangResults[0]?.isError).toBe(true);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -292,7 +292,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 			expect(harness.sessionManager.getConversationState().context.messages).toEqual(disposedMessages);
 		} finally {
 			releaseAssistant();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -334,7 +334,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 				diagnostics: [expect.objectContaining({ type: "runtime_abort", details: { source: "disposal" } })],
 			});
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -361,7 +361,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 			).toEqual([]);
 		} finally {
 			receipt.release();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -393,7 +393,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 			expect(settled).toBe(true);
 		} finally {
 			releaseFlush();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -426,7 +426,7 @@ describe("AgentSession dispose with in-flight tool calls", () => {
 				.context.messages.filter((message) => message.role === "toolResult");
 			expect(results.map((message) => message.toolCallId)).toEqual([interrupted.id, dangling.id]);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 });

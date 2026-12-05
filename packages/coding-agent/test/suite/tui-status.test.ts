@@ -8,14 +8,19 @@
  * the keyboard from an empty editor and send their actions as intents.
  */
 
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { PlanningState } from "@hansjm10/volt-protocol";
+import type { TerminalProgress } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { APP_NAME } from "../../src/config.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionDefinition } from "../../src/core/extensions/index.ts";
+import { reviewWorkInput } from "../../src/core/review-work.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
+import type { WorkExecution } from "../../src/core/work/registry.ts";
 import { createTuiHarness, type TuiHarness, type TuiHarnessOptions, type TuiModeFixture } from "./tui-harness.ts";
 
 type ModeAccess = {
@@ -38,12 +43,21 @@ afterEach(async () => {
 });
 
 async function start(
-	options: TuiHarnessOptions & { tuiMode?: "regular" | "fullscreen"; columns?: number } = {},
+	options: TuiHarnessOptions & {
+		tuiMode?: "regular" | "fullscreen";
+		columns?: number;
+		programResumeToken?: string;
+	} = {},
 ): Promise<{ harness: TuiHarness; tui: TuiModeFixture; access: ModeAccess; session: AgentSession }> {
-	const { tuiMode, columns, globalSettings, ...harnessOptions } = options;
+	const { tuiMode, columns, globalSettings, programResumeToken, ...harnessOptions } = options;
 	const harness = await createTuiHarness({ globalSettings: { ...SETTINGS, ...globalSettings }, ...harnessOptions });
 	harnesses.push(harness);
-	const tui = await harness.startMode({ tuiMode: tuiMode ?? "regular", columns: columns ?? 110, rows: 40 });
+	const tui = await harness.startMode({
+		tuiMode: tuiMode ?? "regular",
+		columns: columns ?? 110,
+		rows: 40,
+		...(programResumeToken === undefined ? {} : { programResumeToken }),
+	});
 	return { harness, tui, access: tui.mode as unknown as ModeAccess, session: harness.startup.session };
 }
 
@@ -384,4 +398,401 @@ describe("extension panels from the store", () => {
 			expect(tui.ui.getFocusedComponent()).toBe(editor);
 		},
 	);
+});
+
+type FatalAccess = { handleFatalRuntimeError(prefix: string, error: unknown): Promise<never> };
+
+/** The root OSC 7501 record the terminal holds, as one following the protocol's drop rule at OSC 133 A keeps it. */
+async function waitForProgramStatus(tui: TuiModeFixture, expected: Record<string, string> | undefined): Promise<void> {
+	await vi.waitFor(async () => expect(await tui.terminal.programStatus()).toEqual(expected), { timeout: 10_000 });
+}
+
+describe("the TUI's program status (OSC 7501)", () => {
+	const app = "volt";
+
+	it("reports idle once the conversation shows, working through a run that draws prompt marks, then done", async () => {
+		const { harness, tui, session } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app });
+
+		const reply = held("finished the work");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForProgramStatus(tui, { state: "working", app });
+
+		// A full redraw draws every visible prompt mark again; a terminal drops working at each unless the status follows.
+		const reportedWorking = tui.terminal.programStatusEvents.length;
+		tui.ui.requestRender(true);
+		await tui.terminal.waitForRender();
+		expect(tui.terminal.programStatusEvents.slice(reportedWorking)).toContainEqual({ type: "prompt" });
+		expect(await tui.terminal.programStatus()).toEqual({ state: "working", app });
+
+		reply.release();
+		await run;
+		await waitForProgramStatus(tui, { state: "done", app });
+	});
+
+	it("reports idle after an interrupted run and error after a failed one", async () => {
+		const { harness, tui, session } = await start({ globalSettings: { retry: { enabled: false } } });
+		const reply = held("never shown");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForProgramStatus(tui, { state: "working", app });
+		tui.terminal.sendInput(ESCAPE);
+		reply.release();
+		await run;
+		await waitForProgramStatus(tui, { state: "idle", app });
+
+		harness.faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "overloaded", retryable: false, message: "overloaded_error" },
+			}),
+		]);
+		await session.prompt("fail now");
+		await waitForProgramStatus(tui, { state: "error", app });
+	});
+
+	it("reports blocked on a question while request_user_input asks, then done", async () => {
+		const { harness, tui, session } = await start();
+		const question = {
+			questions: [
+				{
+					id: "scope",
+					header: "Scope",
+					question: "Which clients should this cover?",
+					options: [
+						{ label: "CLI first", description: "Keep the first change focused." },
+						{ label: "All clients", description: "Include phone and RPC." },
+					],
+				},
+			],
+		};
+		harness.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("request_user_input", question), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Proceeding with CLI first."),
+		]);
+		const run = session.prompt("Ask me something");
+		await waitForScreen(tui, "Which clients should this cover?");
+		await waitForProgramStatus(tui, { state: "blocked", kind: "question", app });
+
+		tui.terminal.sendInput(ENTER);
+		await run;
+		await waitForProgramStatus(tui, { state: "done", app });
+	});
+
+	it("reports blocked on permission while an approval or an extension's confirmation waits", async () => {
+		const confirming: ExtensionDefinition = {
+			manifest: { id: "confirm-ext", displayName: "Confirm" },
+			factory: (volt) => {
+				volt.registerCommand("proceed", {
+					handler: async (_args, ctx) => {
+						await ctx.ui.confirm("Proceed?", "Continue with the change?");
+					},
+				});
+			},
+		};
+		const { harness, tui, session } = await start({ extensions: [confirming] });
+		await waitForProgramStatus(tui, { state: "idle", app });
+
+		const approval = harness.startup.session.hostActions.run(
+			{ action: "test.action", title: "Approve the action?" },
+			async () => ({ outcome: "completed" }),
+		);
+		await waitForScreen(tui, "Approve the action?");
+		await waitForProgramStatus(tui, { state: "blocked", kind: "permission", app });
+		tui.terminal.sendInput(ENTER);
+		await approval;
+		// The approved action is the conversation's work, and it completed.
+		await waitForProgramStatus(tui, { state: "done", app });
+
+		const proceeding = session.prompt("/proceed");
+		await waitForScreen(tui, "Continue with the change?");
+		await waitForProgramStatus(tui, { state: "blocked", kind: "permission", app });
+		tui.terminal.sendInput(ENTER);
+		await proceeding;
+		await waitForProgramStatus(tui, { state: "done", app });
+	});
+
+	it.each([
+		["a review", "review", reviewWorkInput("review.uncommitted", "changes")],
+		["a background subagent", "subagent", null],
+	] as const)(
+		"reports working while %s runs beside the conversation, then how it ended",
+		async (_name, kind, input) => {
+			const { tui, session } = await start(kind === "subagent" ? { subagents: [scout()] } : {});
+			await waitForProgramStatus(tui, { state: "idle", app });
+
+			const work = async (outcome: WorkExecution["outcome"]): Promise<void> => {
+				const release = Promise.withResolvers<void>();
+				const record = await session.work.start(kind, input, async () => {
+					await release.promise;
+					// No notice: a turn it wakes would report its own outcome.
+					return { outcome, deliver: false };
+				});
+				await waitForProgramStatus(tui, { state: "working", app });
+				release.resolve();
+				await session.work.settled(record.workId);
+			};
+			await work("completed");
+			await waitForProgramStatus(tui, { state: "done", app });
+			await work("failed");
+			await waitForProgramStatus(tui, { state: "error", app });
+			await work("cancelled");
+			await waitForProgramStatus(tui, { state: "idle", app });
+		},
+	);
+
+	it("reports idle in the conversation the TUI moves to, not the outcome of the one it left", async () => {
+		const { harness, tui, session } = await start({ responses: ["first reply"] });
+		await session.prompt("first prompt");
+		await waitForProgramStatus(tui, { state: "done", app });
+
+		const ref = await harness.storeSession();
+		expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
+		await waitForProgramStatus(tui, { state: "idle", app });
+	});
+
+	it("clears the status when the TUI quits", async () => {
+		const { tui } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		tui.mode.stop("resume-hint");
+		await waitForProgramStatus(tui, undefined);
+		expect(tui.terminal.programStatusEvents.at(-1)).toEqual({ type: "report", body: "state=clear" });
+	});
+
+	it("leaves error when the TUI exits on a fatal error", async () => {
+		const { tui, access } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		await (access as unknown as FatalAccess).handleFatalRuntimeError("Volt lost its conversation", new Error("gone"));
+		await waitForProgramStatus(tui, { state: "error", app });
+		expect(process.exit).toHaveBeenCalledWith(1);
+	});
+
+	it("writes no program status when terminal.programStatus is off", async () => {
+		const { tui, session } = await start({ globalSettings: { terminal: { programStatus: false } } });
+		await session.prompt("hello");
+		await waitForScreen(tui, "faux-1");
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.programStatusEvents.filter((event) => event.type === "report")).toEqual([]);
+	});
+});
+
+/** The OSC 9;4 progress state the terminal shows. */
+async function waitForTerminalProgress(tui: TuiModeFixture, expected: TerminalProgress | undefined): Promise<void> {
+	await vi.waitFor(async () => expect(await tui.terminal.terminalProgress()).toBe(expected), { timeout: 10_000 });
+}
+
+describe("the TUI's terminal progress (OSC 9;4)", () => {
+	const progressOn = { terminal: { showTerminalProgress: true } };
+	const failure = () =>
+		fauxAssistantMessage("", {
+			stopReason: "error",
+			error: { kind: "overloaded", retryable: false, message: "overloaded_error" },
+		});
+
+	it("shows indeterminate through a run and clears once it finishes", async () => {
+		const { harness, tui, session } = await start({ globalSettings: progressOn });
+		const reply = held("finished the work");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+
+		reply.release();
+		await run;
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+	});
+
+	it("clears after an interrupt, shows error after a failed turn, and indeterminate for the next run", async () => {
+		const { harness, tui, session } = await start({ globalSettings: { retry: { enabled: false }, ...progressOn } });
+		const interrupted = held("never shown");
+		harness.faux.setResponses([interrupted.step]);
+		const run = session.prompt("work for a while");
+		await interrupted.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+		tui.terminal.sendInput(ESCAPE);
+		interrupted.release();
+		await run;
+		await waitForTerminalProgress(tui, undefined);
+
+		harness.faux.setResponses([failure()]);
+		await session.prompt("fail now");
+		await waitForTerminalProgress(tui, "error");
+
+		const next = held("recovered");
+		harness.faux.setResponses([next.step]);
+		const retry = session.prompt("try again");
+		await next.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+		next.release();
+		await retry;
+		await waitForTerminalProgress(tui, undefined);
+	});
+
+	it("shows paused while request_user_input asks or an approval waits", async () => {
+		const { harness, tui, session } = await start({ globalSettings: progressOn });
+		const question = {
+			questions: [
+				{
+					id: "scope",
+					header: "Scope",
+					question: "Which clients should this cover?",
+					options: [
+						{ label: "CLI first", description: "Keep the first change focused." },
+						{ label: "All clients", description: "Include phone and RPC." },
+					],
+				},
+			],
+		};
+		harness.faux.setResponses([
+			fauxAssistantMessage(fauxToolCall("request_user_input", question), { stopReason: "toolUse" }),
+			fauxAssistantMessage("Proceeding with CLI first."),
+		]);
+		const run = session.prompt("Ask me something");
+		await waitForScreen(tui, "Which clients should this cover?");
+		await waitForTerminalProgress(tui, "paused");
+		const paused = tui.terminal.terminalProgressEvents.length;
+		tui.terminal.sendInput(ENTER);
+		await run;
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.slice(paused), "the answered run works again").toContain("3");
+
+		const approval = harness.startup.session.hostActions.run(
+			{ action: "test.action", title: "Approve the action?" },
+			async () => ({ outcome: "completed" }),
+		);
+		await waitForScreen(tui, "Approve the action?");
+		await waitForTerminalProgress(tui, "paused");
+		tui.terminal.sendInput(ENTER);
+		await approval;
+		await waitForTerminalProgress(tui, undefined);
+	});
+
+	it("clears the bar when the TUI quits, even after a failed turn", async () => {
+		const { harness, tui, session } = await start({ globalSettings: { retry: { enabled: false }, ...progressOn } });
+		harness.faux.setResponses([failure()]);
+		await session.prompt("fail now");
+		await waitForTerminalProgress(tui, "error");
+
+		tui.mode.stop("resume-hint");
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+	});
+
+	it("writes no progress when terminal.showTerminalProgress is off", async () => {
+		const { tui, session } = await start();
+		await session.prompt("hello");
+		await waitForScreen(tui, "faux-1");
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.terminalProgressEvents).toEqual([]);
+	});
+
+	it("clears the bar when the setting is turned off during a run", async () => {
+		const { harness, tui, session } = await start({ globalSettings: progressOn });
+		const reply = held("finished the work");
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForTerminalProgress(tui, "indeterminate");
+
+		// (A space would change the highlighted setting: the search is typed without one.)
+		void tui.submit("/settings");
+		await waitForScreen(tui, "Personality");
+		tui.terminal.sendInput("Terminalprogress");
+		await waitForScreen(tui, "Terminal progress");
+		tui.terminal.sendInput(ENTER);
+		await waitForTerminalProgress(tui, undefined);
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+		tui.terminal.sendInput(ESCAPE);
+
+		reply.release();
+		await run;
+		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+	});
+});
+
+/** An OSC 7577 report the terminal received, its mac verified: the command and directory, or a clear. */
+type ResumeReport = { readonly argv: string[]; readonly cwd: string } | { readonly clear: true };
+
+/** The OSC 7577 reports the terminal received so far, each mac verified against `token`. */
+async function resumeReports(tui: TuiModeFixture, token: string): Promise<ResumeReport[]> {
+	await tui.terminal.flush();
+	return tui.terminal.programResumeReports.map((body) => {
+		const separator = body.lastIndexOf(":mac=");
+		const mac = createHash("sha256")
+			.update(`${body.slice(0, separator)}:${token}`)
+			.digest("hex");
+		expect(body.slice(separator + ":mac=".length)).toBe(mac);
+		const fields = new Map(
+			body
+				.slice(0, separator)
+				.split(":")
+				.map((pair) => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)] as const),
+		);
+		const decode = (value: string) => Buffer.from(value, "base64").toString("utf8");
+		if (fields.get("clear") === "1") return { clear: true };
+		return { argv: (fields.get("argv") ?? "").split(",").map(decode), cwd: decode(fields.get("cwd") ?? "") };
+	});
+}
+
+async function waitForResumeReport(tui: TuiModeFixture, token: string, expected: ResumeReport): Promise<void> {
+	await vi.waitFor(async () => expect((await resumeReports(tui, token)).at(-1)).toEqual(expected), {
+		timeout: 10_000,
+	});
+}
+
+describe("the TUI's program resume (OSC 7577)", () => {
+	const token = "resume-token-for-tests-0123";
+
+	it("reports the conversation's resume command once it shows, and stopping leaves it", async () => {
+		const { harness, tui } = await start({ programResumeToken: token });
+		await waitForResumeReport(tui, token, {
+			argv: [APP_NAME, "--session", harness.startup.session.sessionId],
+			cwd: harness.startup.cwd,
+		});
+
+		// Stopping without a quit (a signal, a fatal error) leaves the record for the terminal to resume.
+		const reported = tui.terminal.programResumeReports.length;
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.programResumeReports.length).toBe(reported);
+	});
+
+	it("reports the conversation the TUI moves to", async () => {
+		const { harness, tui } = await start({ programResumeToken: token });
+		await waitForResumeReport(tui, token, {
+			argv: [APP_NAME, "--session", harness.startup.session.sessionId],
+			cwd: harness.startup.cwd,
+		});
+
+		const ref = await harness.storeSession();
+		expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
+		await waitForResumeReport(tui, token, { argv: [APP_NAME, "--session", ref.sessionId], cwd: harness.startup.cwd });
+	});
+
+	it("names the profile the conversation switches to", async () => {
+		const { harness, tui } = await start({ programResumeToken: token });
+		const id = harness.startup.session.sessionId;
+		await waitForResumeReport(tui, token, { argv: [APP_NAME, "--session", id], cwd: harness.startup.cwd });
+
+		await tui.store.client.intent("set_profile", { name: "work", create: true });
+		await waitForResumeReport(tui, token, {
+			argv: [APP_NAME, "--profile", "work", "--session", id],
+			cwd: harness.startup.cwd,
+		});
+	});
+
+	it("reports nothing without the terminal's token", async () => {
+		const { tui } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app: "volt" });
+		await waitForScreen(tui, "faux-1");
+		expect(tui.terminal.programResumeReports).toEqual([]);
+	});
 });

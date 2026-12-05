@@ -134,7 +134,7 @@ process.exitCode = result.status ?? 1;
 
 afterEach(async () => {
 	for (const snapshot of snapshots.splice(0)) await snapshot.dispose();
-	await harness.cleanupAsync();
+	await harness.cleanup();
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });

@@ -11,8 +11,9 @@
  * path): detached from any terminal, in the conversation's working
  * directory, with the environment of the client whose open spawned it (a
  * TUI's, carried by `conversation_open`; the daemon's own for a phone's),
- * less the daemon's relay credentials (`DAEMON_ONLY_ENVIRONMENT`), and its
- * stdout and stderr in `daemon/workers/<workerId>.log` (0600). Its token,
+ * less the daemon's relay credentials (`DAEMON_ONLY_ENVIRONMENT`) and a
+ * terminal's resume token, and its stdout and stderr in
+ * `daemon/workers/<workerId>.log` (0600). Its token,
  * worker id, and the socket travel on its stdin, never in its argv or
  * environment, and are never logged; what it opens follows its hello over
  * the socket. Its environment's values are never logged either: the worker
@@ -44,7 +45,7 @@ import { ensurePrivateDirectorySync } from "../utils/private-files.ts";
 import { getWorkerLogDirectory } from "./paths.ts";
 import { ProcessTreeHold } from "./process-tree.ts";
 import { resolveDaemonCliInvocation } from "./spawn.ts";
-import { withoutDaemonCredentials } from "./worker-spawn-options.ts";
+import { withoutWorkerExclusions } from "./worker-spawn-options.ts";
 
 /** Why a worker exited. */
 export type WorkerExitReason =
@@ -166,13 +167,14 @@ const MAX_WORKER_LOGS = 50;
 
 /**
  * A worker's environment: `base` (its opener's; the daemon's own by default)
- * without the daemon's credentials, for the agent directory `agentDir`.
+ * without the daemon's credentials and a terminal's resume token, for the
+ * agent directory `agentDir`.
  */
 export function workerEnvironment(
 	agentDir: string,
 	base: Readonly<Record<string, string | undefined>> = process.env,
 ): NodeJS.ProcessEnv {
-	return { ...withoutDaemonCredentials(base), [ENV_AGENT_DIR]: agentDir };
+	return { ...withoutWorkerExclusions(base), [ENV_AGENT_DIR]: agentDir };
 }
 
 /** Conversation workers as processes of their own. */

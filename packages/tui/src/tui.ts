@@ -6,6 +6,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { performance } from "node:perf_hooks";
 import { isKeyRelease } from "./keys.ts";
+import { type ProgramResume, programResumeSequence } from "./program-resume.ts";
+import { type ProgramStatus, programStatusSequence } from "./program-status.ts";
 import {
 	concatRenderFrames,
 	createRenderFrame,
@@ -28,6 +30,7 @@ import {
 	isImageLine,
 	setCellDimensions,
 } from "./terminal-image.ts";
+import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 
 /**
@@ -267,6 +270,10 @@ export class Container implements Component {
  * TUI - Main class for managing terminal UI with differential rendering
  */
 const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
+const OSC133_PROMPT_MARK = /\x1b\]133;A(?:\x07|\x1b\\)/;
+const PROGRAM_STATUS_CLEAR = programStatusSequence(undefined);
+/** Ghostty drops a progress state it has not heard about for about 15 seconds, and asks for an update at least once a second. */
+const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
 
 /** Composite overlay content into a terminal line at a fixed column. */
 export function compositeTuiLine(
@@ -328,6 +335,25 @@ export interface TUI extends Component {
 	hasOverlay(): boolean;
 	start(): void;
 	stop(options?: TuiStopOptions): void;
+	/**
+	 * Report `status` to the terminal (OSC 7501) while started, again on each
+	 * start and after any frame that draws an OSC 133 prompt mark;
+	 * `undefined` clears a status that was sent.
+	 */
+	setProgramStatus(status: ProgramStatus | undefined): void;
+	/**
+	 * Report the command that resumes the program to the terminal (OSC 7577)
+	 * while started, built with the current time on every write, again on each
+	 * start; `undefined` clears a command that was sent. Stopping writes nothing:
+	 * a terminal that ends keeps the record.
+	 */
+	setProgramResume(resume: ProgramResume | undefined): void;
+	/**
+	 * Show `progress` in the terminal (OSC 9;4) while started, rewritten every
+	 * second (a terminal may drop a state it has not heard about) and on each
+	 * start; `undefined` and `stop()` clear a state that was shown.
+	 */
+	setTerminalProgress(progress: TerminalProgress | undefined): void;
 	renderNow(force?: boolean): void;
 	requestRender(force?: boolean): void;
 	suspendRendering(): RenderSuspensionLease;
@@ -377,6 +403,19 @@ export abstract class TuiBase extends Container implements TUI {
 	private pendingOsc11BackgroundQueries: PendingOsc11BackgroundQuery[] = [];
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
+	private terminalStarted = false;
+	private programStatus: ProgramStatus | undefined;
+	/** The OSC 7501 report last written, the clear included; none before the first. */
+	private programStatusWritten: string | undefined;
+	private programResume: ProgramResume | undefined;
+	/** The OSC 7577 command last reported; none before the first and once cleared. */
+	private programResumeWritten: ProgramResume | undefined;
+	/** The OSC 9;4 state to show while started. */
+	private terminalProgress: TerminalProgress | undefined;
+	/** The OSC 9;4 state the terminal shows; none before the first, once cleared, and while stopped. */
+	private terminalProgressShown: TerminalProgress | undefined;
+	/** Rewrites the shown state while there is one. */
+	private terminalProgressKeepalive: NodeJS.Timeout | undefined;
 	private previousTerminalDeviceAttributes: ((attributes: readonly number[]) => void) | undefined;
 	private readonly terminalDeviceAttributesHandler = (attributes: readonly number[]): void => {
 		const capabilitiesChanged = applyDeviceAttributes(attributes);
@@ -449,6 +488,12 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	protected writeRenderBuffer(data: string): void {
+		// A terminal drops working and blocked records at a new prompt (OSC 133 A): restate the status in the same write.
+		if (this.programStatus !== undefined && OSC133_PROMPT_MARK.test(data)) {
+			const sequence = programStatusSequence(this.programStatus);
+			data += sequence;
+			this.programStatusWritten = sequence;
+		}
 		this.renderWriteCount++;
 		this.renderByteCount += Buffer.byteLength(data);
 		this.terminal.write(data);
@@ -818,6 +863,13 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}
+		this.terminalStarted = true;
+		// While stopped, a shell prompt or another program may have replaced the record.
+		this.writeProgramStatus(true);
+		// While stopped, another program the shell ran may have replaced the record.
+		this.writeProgramResume(true);
+		// Stopping cleared the progress state; show it again.
+		if (this.terminalProgress !== undefined) this.showTerminalProgress();
 		this.queryCellSize();
 		this.requestRender();
 	}
@@ -860,9 +912,86 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminal.write("\x1b[16t");
 	}
 
+	setProgramResume(resume: ProgramResume | undefined): void {
+		this.programResume = resume;
+		this.writeProgramResume(false);
+	}
+
+	/** Report the command when it changed since the last report, or when `restate`; a clear only after a report. */
+	private writeProgramResume(restate: boolean): void {
+		if (!this.terminalStarted) return;
+		const resume = this.programResume;
+		const written = this.programResumeWritten;
+		const ownership = { pid: process.pid, time: Math.floor(Date.now() / 1000) };
+		if (resume !== undefined) {
+			const unchanged =
+				written !== undefined &&
+				written.token === resume.token &&
+				written.cwd === resume.cwd &&
+				written.argv.length === resume.argv.length &&
+				written.argv.every((arg, index) => arg === resume.argv[index]);
+			if (!restate && unchanged) return;
+			this.programResumeWritten = resume;
+			this.terminal.write(
+				programResumeSequence({ ...ownership, token: resume.token, argv: resume.argv, cwd: resume.cwd }),
+			);
+			return;
+		}
+		if (written === undefined) return;
+		this.programResumeWritten = undefined;
+		this.terminal.write(programResumeSequence({ ...ownership, token: written.token, clear: true }));
+	}
+
+	setProgramStatus(status: ProgramStatus | undefined): void {
+		this.programStatus = status;
+		this.writeProgramStatus(false);
+	}
+
+	/** Write the status when it changed since the last report, or when `restate`; a clear only after a status was sent. */
+	private writeProgramStatus(restate: boolean): void {
+		if (!this.terminalStarted) return;
+		const written = this.programStatusWritten;
+		let sequence: string;
+		if (this.programStatus !== undefined) {
+			sequence = programStatusSequence(this.programStatus);
+			if (!restate && sequence === written) return;
+		} else {
+			if (written === undefined || written === PROGRAM_STATUS_CLEAR) return;
+			sequence = PROGRAM_STATUS_CLEAR;
+		}
+		this.programStatusWritten = sequence;
+		this.terminal.write(sequence);
+	}
+
+	setTerminalProgress(progress: TerminalProgress | undefined): void {
+		this.terminalProgress = progress;
+		if (this.terminalStarted && progress !== this.terminalProgressShown) this.showTerminalProgress();
+	}
+
+	/** Write the state to show (a clear when there is none) and keep it alive while there is one. */
+	private showTerminalProgress(): void {
+		const progress = this.terminalProgress;
+		this.terminalProgressShown = progress;
+		this.terminal.write(terminalProgressSequence(progress));
+		if (progress === undefined) {
+			this.stopTerminalProgressKeepalive();
+		} else if (this.terminalProgressKeepalive === undefined) {
+			this.terminalProgressKeepalive = setInterval(() => {
+				this.terminal.write(terminalProgressSequence(this.terminalProgress));
+			}, TERMINAL_PROGRESS_KEEPALIVE_MS);
+			this.terminalProgressKeepalive.unref();
+		}
+	}
+
+	private stopTerminalProgressKeepalive(): void {
+		clearInterval(this.terminalProgressKeepalive);
+		this.terminalProgressKeepalive = undefined;
+	}
+
 	stop(options: TuiStopOptions = {}): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		this.terminalStarted = false;
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
 		this.cancelRenderTimer();
@@ -871,6 +1000,12 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		this.timedOutOsc11BackgroundReplies = 0;
 		try {
+			// No progress state outlives the TUI: nothing would clear it. The next start shows it again.
+			this.stopTerminalProgressKeepalive();
+			if (this.terminalProgressShown !== undefined) {
+				this.terminalProgressShown = undefined;
+				this.terminal.write(terminalProgressSequence(undefined));
+			}
 			if (this.terminalColorSchemeNotificationsEnabled) {
 				this.terminal.write("\x1b[?2031l");
 			}

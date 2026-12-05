@@ -92,7 +92,7 @@ afterEach(async () => {
 		fixture.mode.stop("resume-hint");
 		fixture.finish();
 		await fixture.runtime.close();
-		for (const harness of fixture.harnesses) await harness.cleanupAsync();
+		for (const harness of fixture.harnesses) await harness.cleanup();
 	}
 	stopThemeWatcher();
 	vi.restoreAllMocks();
@@ -467,7 +467,7 @@ describe("interactive background jobs", () => {
 			expect(statusRow).toBeGreaterThan(editorRow);
 			expect(viewport.join("\n")).toContain("Keep the plan visible");
 			expect(viewport.filter((line) => line.includes("Work · ● running"))).toHaveLength(1);
-			expect(viewport[statusRow]).toMatch(/Run focused integration checks · (?:\d+\.\ds · )?first live output/);
+			expect(viewport[statusRow]).toMatch(/Run focused integration checks · (?:\d+s · )?first live output/);
 			// The output shows only as the work line's progress: not in the transcript or the plan pane.
 			expect(viewport.filter((line) => line.includes("first live output"))).toEqual([viewport[statusRow]]);
 			expect(access.workStatus.render(80).lines).toHaveLength(1);

@@ -51,7 +51,7 @@ describe("regression #211: delivery payload isolation", () => {
 	let harness: Harness | undefined;
 
 	afterEach(async () => {
-		await harness?.cleanupAsync();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

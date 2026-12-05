@@ -361,7 +361,7 @@ class ResourceList implements Component, Focusable {
 		const lines: string[] = [];
 
 		// Search input
-		lines.push(...this.searchInput.render(width).lines);
+		for (const line of this.searchInput.render(width).lines) lines.push(line);
 		lines.push("");
 
 		if (this.filteredItems.length === 0) {

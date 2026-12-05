@@ -93,8 +93,10 @@ export function ensurePrivateDirectorySync(directoryPath: string, options: { har
  * record locks that another part of this process (such as SQLite) holds on it.
  * A file that is already owner-only is left untouched: a chmod, even to the
  * same mode, is an attribute change a directory watch reports, and readers
- * harden on every read. Returns the validated lstat identity for callers that
- * need a later identity check.
+ * harden on every read. Windows has no owner-only mode: a chmod there can only
+ * clear the read-only attribute, and the mode never reads back as 0o600, so the
+ * file is left untouched unless it is read-only. Returns the validated lstat
+ * identity for callers that need a later identity check.
  */
 export function hardenPrivateRegularFileSync(filePath: string): Stats {
 	const stat = lstatSync(filePath);
@@ -104,7 +106,8 @@ export function hardenPrivateRegularFileSync(filePath: string): Stats {
 	if (stat.nlink !== 1) {
 		throw new Error(`Refusing to use multiply-linked private file: ${filePath}`);
 	}
-	if ((stat.mode & 0o777) !== PRIVATE_FILE_MODE) chmodSync(filePath, PRIVATE_FILE_MODE);
+	const changes = process.platform === "win32" ? (stat.mode & 0o200) === 0 : (stat.mode & 0o777) !== PRIVATE_FILE_MODE;
+	if (changes) chmodSync(filePath, PRIVATE_FILE_MODE);
 	return stat;
 }
 

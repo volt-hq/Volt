@@ -178,11 +178,18 @@ export class ExtensionRemoteCommandsComponent implements Component, Focusable {
 		const declared = commands.filter((command) => command.access === "extension");
 		if (declared.length > 0) {
 			const names = declared.map((command) => `/${sanitizeText(command.name)}`).join(", ");
-			lines.push(...wrap(theme.fg("muted", `Always allowed by the extension: ${names}`)));
+			for (const line of wrap(theme.fg("muted", `Always allowed by the extension: ${names}`))) lines.push(line);
 		}
-		if (commands.length === 0) lines.push("", ...wrap(theme.fg("muted", "This extension registers no commands.")));
-		else if (!this.form)
-			lines.push("", ...wrap(theme.fg("muted", "The extension allows every command it registers.")));
+		const notice =
+			commands.length === 0
+				? "This extension registers no commands."
+				: this.form
+					? undefined
+					: "The extension allows every command it registers.";
+		if (notice !== undefined) {
+			lines.push("");
+			for (const line of wrap(theme.fg("muted", notice))) lines.push(line);
+		}
 		return lines;
 	}
 

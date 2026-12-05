@@ -11,10 +11,10 @@ function call(id: string, name: "read" | "edit" | "write", path: string): ToolCa
 describe("regression #953: file tracking stays cumulative across extension summaries", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		// Cleanup asserts that the fold of the session's log equals the session's view.
 		while (harnesses.length > 0) {
-			harnesses.pop()?.cleanup();
+			await harnesses.pop()?.cleanup();
 		}
 	});
 

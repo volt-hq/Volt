@@ -3,10 +3,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createHarness } from "./suite/harness.ts";
 import { createTestSession } from "./utilities.ts";
 
-const cleanups: Array<() => void> = [];
+const cleanups: Array<() => Promise<void>> = [];
 
-afterEach(() => {
-	for (const cleanup of cleanups.splice(0)) cleanup();
+afterEach(async () => {
+	for (const cleanup of cleanups.splice(0)) await cleanup();
 });
 
 describe("test factory system prompts", () => {

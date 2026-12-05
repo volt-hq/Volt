@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/fxamacker/cbor/v2"
@@ -27,12 +28,13 @@ const maxAttestationBytes = 24 * 1024
 const maxAssertionBytes = 1024
 
 type Verifier struct {
-	roots    *x509.CertPool
-	rpID     [32]byte
-	aaguid   [16]byte
-	decode   cbor.DecMode
-	now      func() time.Time
-	category uint32
+	roots  *x509.CertPool
+	rpID   [32]byte
+	aaguid [16]byte
+	decode cbor.DecMode
+	now    func() time.Time
+	// Launch validation categories accepted from iOS 27 metadata.
+	categories []uint32
 }
 
 type attestationObject struct {
@@ -59,8 +61,12 @@ type coseKey struct {
 
 // NewAppleVerifier accepts only the pinned Apple App Attestation root. Test
 // roots are injected through an unexported constructor in this package's tests.
-func NewAppleVerifier(appID, environment string, category uint32, now func() time.Time) (*Verifier, error) {
-	if (environment == "production" && category != 2 && category != 4) || (environment == "development" && category != 3) {
+//
+// Categories: 2 TestFlight, 3 developer-signed, 4 App Store. The production
+// environment accepts App Store alone or pre-release categories (2, 3), never
+// both; the development environment accepts only developer-signed builds.
+func NewAppleVerifier(appID, environment string, categories []uint32, now func() time.Time) (*Verifier, error) {
+	if !validCategories(environment, categories) {
 		return nil, ErrInvalid
 	}
 	block, rest := pem.Decode(appleRootPEM)
@@ -71,10 +77,31 @@ func NewAppleVerifier(appID, environment string, category uint32, now func() tim
 	if err != nil {
 		return nil, ErrInvalid
 	}
-	return newVerifier(root, appID, environment, category, now)
+	return newVerifier(root, appID, environment, categories, now)
 }
 
-func newVerifier(root *x509.Certificate, appID, environment string, category uint32, now func() time.Time) (*Verifier, error) {
+func validCategories(environment string, categories []uint32) bool {
+	switch environment {
+	case "production":
+		if slices.Equal(categories, []uint32{4}) {
+			return true
+		}
+		if len(categories) == 0 {
+			return false
+		}
+		for index, category := range categories {
+			if (category != 2 && category != 3) || slices.Contains(categories[:index], category) {
+				return false
+			}
+		}
+		return true
+	case "development":
+		return slices.Equal(categories, []uint32{3})
+	}
+	return false
+}
+
+func newVerifier(root *x509.Certificate, appID, environment string, categories []uint32, now func() time.Time) (*Verifier, error) {
 	if root == nil || !root.IsCA || !regexp.MustCompile(`^[A-Z0-9]{10}\.[A-Za-z0-9.-]{1,200}$`).MatchString(appID) {
 		return nil, ErrInvalid
 	}
@@ -102,7 +129,7 @@ func newVerifier(root *x509.Certificate, appID, environment string, category uin
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
-	return &Verifier{roots: roots, rpID: sha256.Sum256([]byte(appID)), aaguid: aaguid, decode: decoder, now: now, category: category}, nil
+	return &Verifier{roots: roots, rpID: sha256.Sum256([]byte(appID)), aaguid: aaguid, decode: decoder, now: now, categories: slices.Clone(categories)}, nil
 }
 
 // VerifyAttestation implements Apple's attestation validation steps, including
@@ -117,9 +144,10 @@ func (v *Verifier) VerifyAttestation(keyID string, object []byte, clientDataHash
 // only the 32-byte independently computed request hash through VerifyAttestation.
 func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte, bundleVersion string) (_ []byte, resultErr error) {
 	stage := "object_size"
+	var observedCategory *uint32
 	defer func() {
 		if resultErr != nil {
-			resultErr = &rejection{reason: stage}
+			resultErr = &rejection{reason: stage, category: observedCategory}
 		}
 	}()
 	if len(object) == 0 || len(object) > maxAttestationBytes {
@@ -166,7 +194,7 @@ func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte
 		return nil, ErrInvalid
 	}
 	stage = "authenticator_flags"
-	if att.AuthData[32] != 0x40 {
+	if !validFlags(att.AuthData[32]) {
 		return nil, ErrInvalid
 	}
 	stage = "initial_counter"
@@ -189,7 +217,11 @@ func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte
 		len(cose.X) != 32 || len(cose.Y) != 32 || !bytes.Equal(cose.X, publicBytes[1:33]) || !bytes.Equal(cose.Y, publicBytes[33:]) {
 		return nil, ErrInvalid
 	}
-	if stage = v.extensionRejectionReason(extensions, bundleVersion); stage != "" {
+	stage = "authenticator_flags"
+	if !flagsMatchExtensions(att.AuthData[32], extensions) {
+		return nil, ErrInvalid
+	}
+	if stage, observedCategory = v.extensionRejectionReason(extensions, bundleVersion); stage != "" {
 		return nil, ErrInvalid
 	}
 	stage = "certificate_nonce"
@@ -222,9 +254,10 @@ func (v *Verifier) verifyAttestation(keyID string, object, clientDataHash []byte
 // enforce returnedCounter > persistedCounter and consume the challenge.
 func (v *Verifier) VerifyAssertion(publicKey, object []byte, clientDataHash [32]byte, bundleVersion string) (_ uint32, resultErr error) {
 	stage := "assertion_size"
+	var observedCategory *uint32
 	defer func() {
 		if resultErr != nil {
-			resultErr = &rejection{reason: stage}
+			resultErr = &rejection{reason: stage, category: observedCategory}
 		}
 	}()
 	if len(object) == 0 || len(object) > maxAssertionBytes || len(publicKey) != 65 {
@@ -240,12 +273,12 @@ func (v *Verifier) VerifyAssertion(publicKey, object []byte, clientDataHash [32]
 		return 0, ErrInvalid
 	}
 	stage = "assertion_flags"
-	// App Attest assertions retain Apple's 0x40 flags byte even though they
-	// omit the attested credential section. This is not a WebAuthn assertion.
-	if assertion.AuthData[32] != 0x40 {
+	// App Attest assertions retain Apple's AT flag even though they omit the
+	// attested credential section. This is not a WebAuthn assertion.
+	if !validFlags(assertion.AuthData[32]) || !flagsMatchExtensions(assertion.AuthData[32], assertion.AuthData[37:]) {
 		return 0, ErrInvalid
 	}
-	if stage = v.extensionRejectionReason(assertion.AuthData[37:], bundleVersion); stage != "" {
+	if stage, observedCategory = v.extensionRejectionReason(assertion.AuthData[37:], bundleVersion); stage != "" {
 		return 0, ErrInvalid
 	}
 	stage = "assertion_zero_counter"
@@ -270,11 +303,30 @@ func (v *Verifier) VerifyAssertion(publicKey, object []byte, clientDataHash [32]
 	return counter, nil
 }
 
-func (v *Verifier) validExtensions(data []byte, bundleVersion string) bool {
-	return v.extensionRejectionReason(data, bundleVersion) == ""
+// Apple sets AT (0x40) on attestations and assertions. iOS 27 devices also
+// set ED (0x80) when they append the extensions map, although Apple's
+// published sample carries extensions without ED. No other flag is accepted.
+const (
+	flagAttestedCredentialData = 0x40
+	flagExtensionData          = 0x80
+)
+
+func validFlags(flags byte) bool {
+	return flags&^flagExtensionData == flagAttestedCredentialData
 }
 
-func (v *Verifier) extensionRejectionReason(data []byte, bundleVersion string) string {
+// ED promises extension bytes, so it is rejected when none follow.
+func flagsMatchExtensions(flags byte, extensions []byte) bool {
+	return flags&flagExtensionData == 0 || len(extensions) > 0
+}
+
+func (v *Verifier) validExtensions(data []byte, bundleVersion string) bool {
+	reason, _ := v.extensionRejectionReason(data, bundleVersion)
+	return reason == ""
+}
+
+// The returned category is set only for validation_category_mismatch.
+func (v *Verifier) extensionRejectionReason(data []byte, bundleVersion string) (string, *uint32) {
 	var extensions struct {
 		Category      []byte `cbor:"apple_validation_category_01"`
 		BundleVersion string `cbor:"apple_bundle_version_01"`
@@ -283,22 +335,22 @@ func (v *Verifier) extensionRejectionReason(data []byte, bundleVersion string) s
 		// Apple introduced these extensions in iOS 27. Earlier authenticators
 		// omit them; the nonce/signature still covers all authenticator bytes.
 		// Nonempty metadata must pass every check below, even if incomplete.
-		return ""
+		return "", nil
 	}
 	if len(data) > 256 {
-		return "metadata_size"
+		return "metadata_size", nil
 	}
 	if v.decode.Unmarshal(data, &extensions) != nil {
-		return "metadata_encoding"
+		return "metadata_encoding", nil
 	}
 	if len(extensions.Category) != 4 {
-		return "validation_category_missing"
+		return "validation_category_missing", nil
 	}
-	if binary.LittleEndian.Uint32(extensions.Category) != v.category {
-		return "validation_category_mismatch"
+	if category := binary.LittleEndian.Uint32(extensions.Category); !slices.Contains(v.categories, category) {
+		return "validation_category_mismatch", &category
 	}
 	if bundleVersion == "" || extensions.BundleVersion != bundleVersion {
-		return "bundle_version_mismatch"
+		return "bundle_version_mismatch", nil
 	}
-	return ""
+	return "", nil
 }

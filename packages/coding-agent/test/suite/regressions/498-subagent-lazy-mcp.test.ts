@@ -82,7 +82,7 @@ describe("Regression #498: subagents skip eager MCP startup", () => {
 			await session.waitForClosed();
 		}
 		vi.restoreAllMocks();
-		harness.cleanup();
+		await harness.cleanup();
 	});
 
 	async function createSession(options: { subagent: boolean }): Promise<AgentSession> {

@@ -304,7 +304,7 @@ describe("review command controls", () => {
 				/at most 500 UTF-8 bytes/,
 			);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -340,7 +340,7 @@ describe("review command controls", () => {
 			expect(listReviewRuns(harness.session.sessionManager!).runs).toEqual([]);
 			expect(reviewWork(harness)).toMatchObject([{ kind: "review", outcome: "cancelled" }]);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -393,7 +393,7 @@ describe("review command controls", () => {
 			expect(newSession).not.toHaveBeenCalled();
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -426,7 +426,7 @@ describe("review command controls", () => {
 			expect(harness.session.work.get(workId)).toMatchObject({ state: "cancelling", outcome: "cancelled" });
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -472,7 +472,7 @@ describe("review command controls", () => {
 			expect(newSession).not.toHaveBeenCalled();
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -521,7 +521,7 @@ describe("review command controls", () => {
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
 			releasePrepared();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -552,7 +552,7 @@ describe("review command controls", () => {
 			expect(harness.session.work.running()).toEqual([]);
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -598,7 +598,7 @@ describe("review command controls", () => {
 			}
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -640,7 +640,7 @@ describe("review command controls", () => {
 		} finally {
 			blocking.resolve({ outcome: "cancelled" });
 			await harness.session.work.waitForIdle();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -678,7 +678,7 @@ describe("review command controls", () => {
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
 			detach();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -694,7 +694,7 @@ describe("review command controls", () => {
 			expect(commandCapable).toContain("review_changed_files");
 		} finally {
 			await snapshot.dispose();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 });
@@ -717,7 +717,7 @@ describe("review pipeline", () => {
 			for (const snapshot of snapshots.splice(0)) await snapshot.dispose();
 			await managerOwner.drain();
 			vi.restoreAllMocks();
-			for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+			for (const harness of harnesses.splice(0)) await harness.cleanup();
 		}),
 	);
 
@@ -2991,7 +2991,7 @@ describe("review presentation and repository helpers", () => {
 			expect(await listRecentCommits(harness.tempDir, 1)).toMatchObject([{ subject: "initial value" }]);
 		} finally {
 			// Drain background Git/session shutdown before removing the Windows fixture.
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -3009,7 +3009,7 @@ describe("review presentation and repository helpers", () => {
 			).toBe(harness.getModel().id);
 			expect(harness.settingsManager.getReviewVerifierModel()).toContain(harness.getModel().id);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 });

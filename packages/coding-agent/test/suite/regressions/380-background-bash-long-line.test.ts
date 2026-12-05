@@ -103,7 +103,7 @@ describe("background Bash long-line snapshots", () => {
 				expect(harness.session.jobs.get(terminal.id)).toEqual(terminal);
 			}
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 			if (fullOutputPath) await rm(fullOutputPath, { force: true });
 		}
 	});

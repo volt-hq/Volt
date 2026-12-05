@@ -18,6 +18,7 @@
 		},
 		"./anthropic": {
 			"types": "./dist/providers/anthropic.d.ts",
+			"volt-source": "./src/providers/anthropic.ts",
 			"import": "./dist/providers/anthropic.js"
 		},
 		"./azure-openai-responses": {

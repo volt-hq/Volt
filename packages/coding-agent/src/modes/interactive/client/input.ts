@@ -448,7 +448,7 @@ export class TuiInput {
 
 	/** Resolves once the store applied the entries at `ordinals`, or shows another conversation. */
 	private applied(ordinals: readonly number[]): Promise<void> {
-		const target = Math.max(0, ...ordinals);
+		const target = ordinals.reduce((max, ordinal) => Math.max(max, ordinal), 0);
 		const conversation = this.store.conversation;
 		const done = (): boolean => this.store.state.ordinal >= target || this.store.conversation !== conversation;
 		if (done()) return Promise.resolve();

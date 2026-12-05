@@ -23,7 +23,7 @@ afterEach(async () => {
 	try {
 		for (const check of checks) check();
 	} finally {
-		for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	}
 });
 

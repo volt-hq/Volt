@@ -13,7 +13,7 @@ describe("automatic read-only plan revision", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
-		for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	});
 
 	async function approved() {

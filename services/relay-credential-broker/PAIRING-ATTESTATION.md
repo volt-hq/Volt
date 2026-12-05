@@ -57,8 +57,9 @@ Before deploying the broker:
 
 Canary uses Sandbox purchases but **production App Attest**. Production uses
 Production purchases and production App Attest. When signed extensions are
-present, the broker requires validation category 2 (TestFlight) for canary or 4
-(App Store) for production, and an exact matching build version. Nonempty but
+present, the broker requires validation category 2 (TestFlight) or 3
+(developer-signed, installed from Xcode) for canary, or 4 (App Store) for
+production, and an exact matching build version. Nonempty but
 malformed, partial or incompatible metadata fails closed.
 
 Apple introduced these extensions in iOS 27; valid attestations and assertions
@@ -117,6 +118,23 @@ new migration. Earlier deployment records below describe the initial rollout.
 Real App Store distribution acceptance, cold reconnect and ordinary credential
 refresh remain separate validation steps; the successful TestFlight pairing
 does not establish those results.
+
+### iOS 27 authenticator flags correction
+
+On 2026-12-04 canary registration failed with `stage=register
+reason=apple_authenticator_flags`, before and after the #1130 deployment. The
+verifier required flags exactly 0x40, but iOS 27 devices set ED (0xc0) when they
+append the extensions map, on attestations and assertions
+([report](https://github.com/vettid/vettid-vault/pull/118)). Apple's published
+sample attestation carries extensions with 0x40. The verifier now accepts 0x40
+or 0xc0, rejects ED without extension bytes, and rejects every other flag. The
+nonce and assertion signature still cover all authenticator bytes.
+
+The next attempt, from a build installed through Xcode, failed with
+`validation_category_mismatch` and logged `observedCategory=3`. The user
+approved canary also accepting developer-signed category 3. Only builds signed
+for the pinned App ID can produce it. Production still accepts only App Store
+category 4, and the verifier refuses to combine 4 with categories 2 or 3.
 
 ## Acceptance on the existing TestFlight installation
 

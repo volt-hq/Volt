@@ -415,10 +415,10 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source);
 		expect(text(status)).toMatch(
-			/^Work · ● running · job · npm run check · 12\.0s · PASS 12 of 40\s+(?:Alt|Option)\+J$/,
+			/^Work · ● running · job · npm run check · 12s · PASS 12 of 40\s+(?:Alt|Option)\+J$/,
 		);
 		vi.setSystemTime(101_000);
-		expect(text(status)).toContain("npm run check · 13.0s · PASS 12 of 40");
+		expect(text(status)).toContain("npm run check · 13s · PASS 12 of 40");
 		// Past a minute, minutes and hours instead of seconds.
 		vi.setSystemTime(88_000 + 2_832_000);
 		expect(text(status)).toContain("npm run check · 47m 12s · PASS 12 of 40");
@@ -491,21 +491,21 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source, { terminalRows: () => 24 });
 		expect(text(status)).toMatch(
-			/^Work · ● running · subagent · scout 1 · 8\.0s · read a\.ts · \+2\s+(?:Alt|Option)\+J$/,
+			/^Work · ● running · subagent · scout 1 · 8s · read a\.ts · \+2\s+(?:Alt|Option)\+J$/,
 		);
 		// The counts and the rows take the same state.
 		source.views.push(view(item("job-1", { title: "npm test", startedOrdinal: 4 })));
 		expect(text(status).split("\n")).toEqual([
 			expect.stringMatching(/^Work · 2 running\s+(?:Alt|Option)\+J$/),
-			"  ● · subagent · scout 1 · 8.0s · read a.ts · +2",
+			"  ● · subagent · scout 1 · 8s · read a.ts · +2",
 			"  ● · job · npm test",
 		]);
 		// Cancelling only the oldest child leaves the group running.
 		source.views = [child(1, { state: "cancelling" }), child(2)];
-		expect(text(status)).toMatch(/^Work · ● running · subagent · scout 1 · 8\.0s\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ● running · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
 		// Cancelling counts before suspended.
 		source.views = [child(1, {}, { suspended: true }), child(2, { state: "cancelling" })];
-		expect(text(status)).toMatch(/^Work · ◌ cancelling · subagent · scout 1 · 8\.0s\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ◌ cancelling · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
 	});
 
 	it("shows several groups as counts per state, then one row each", () => {
@@ -533,7 +533,7 @@ describe("work status list", () => {
 		expect(lines[0]).toMatch(/^Work · 2 running · 1 awaiting approval\s+/);
 		expect(lines[0]).toMatch(HINT);
 		expect(lines.slice(1)).toEqual([
-			"  ● · job · sleep 120 · 5.0s",
+			"  ● · job · sleep 120 · 5s",
 			"  ● · job · audit · grep TODO",
 			"  ? awaiting approval · host_action · Install rust-analyzer",
 		]);

@@ -61,7 +61,7 @@ describe("AgentSession prompt-cache keepalive", () => {
 	});
 
 	afterEach(async () => {
-		for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 		vi.useRealTimers();
 		for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 	});
@@ -169,7 +169,7 @@ describe("AgentSession prompt-cache keepalive", () => {
 		expect(harness.session.getPromptCacheStatus()).not.toHaveProperty("keepAliveUntil");
 
 		harnesses.splice(harnesses.indexOf(harness), 1);
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		const auditDirectory = join(agentDir, PROMPT_CACHE_AUDIT_DIRECTORY);
 		const records = readdirSync(auditDirectory).flatMap((name) =>
 			readFileSync(join(auditDirectory, name), "utf8")

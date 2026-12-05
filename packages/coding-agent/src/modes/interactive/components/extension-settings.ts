@@ -339,16 +339,18 @@ export class ExtensionSettingsComponent implements Component, Focusable {
 				"…",
 			),
 		];
-		if (detail.description) lines.push(...wrap(theme.fg("muted", sanitizeText(detail.description))));
+		if (detail.description) {
+			for (const line of wrap(theme.fg("muted", sanitizeText(detail.description)))) lines.push(line);
+		}
 		if (detail.permissions.length === 0) {
-			lines.push(...wrap(theme.fg("muted", "Permissions: none")));
+			for (const line of wrap(theme.fg("muted", "Permissions: none"))) lines.push(line);
 		} else {
 			const state = detail.permissionsAcknowledged
 				? theme.fg("success", "acknowledged")
 				: theme.fg("warning", "not acknowledged");
-			lines.push(...wrap(`Permissions (${state}${theme.fg("text", ")")}`));
+			for (const line of wrap(`Permissions (${state}${theme.fg("text", ")")}`)) lines.push(line);
 			for (const permission of describePermissions(detail.permissions)) {
-				lines.push(...wrap(theme.fg("muted", `  ${permission}`)));
+				for (const line of wrap(theme.fg("muted", `  ${permission}`))) lines.push(line);
 			}
 		}
 		return lines;

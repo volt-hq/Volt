@@ -7,7 +7,7 @@ import { createHarness, type Harness } from "../harness.ts";
 
 const harnesses: Harness[] = [];
 afterEach(async () => {
-	while (harnesses.length) await harnesses.pop()!.cleanupAsync();
+	while (harnesses.length) await harnesses.pop()!.cleanup();
 });
 
 describe("regression #343: canonical workspace identity", () => {

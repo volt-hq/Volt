@@ -20,7 +20,7 @@ const clients: TestClient[] = [];
 
 afterEach(async () => {
 	for (const client of clients.splice(0)) await client.dispose();
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 });
 
 function services(harness: Harness): AgentSessionServices {

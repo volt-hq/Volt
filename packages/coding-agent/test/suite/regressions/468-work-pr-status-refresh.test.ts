@@ -107,7 +107,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	await harness.cleanupAsync();
+	await harness.cleanup();
 });
 
 describe("#468 Work PR status refresh", () => {

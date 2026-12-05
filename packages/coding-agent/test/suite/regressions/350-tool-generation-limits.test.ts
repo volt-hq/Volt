@@ -7,8 +7,8 @@ import { createHarness, type Harness } from "../harness.ts";
 
 describe("issue #350 bounded tool argument generation", () => {
 	const harnesses: Harness[] = [];
-	afterEach(() => {
-		for (const harness of harnesses.splice(0)) harness.cleanup();
+	afterEach(async () => {
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	});
 
 	async function setup() {

@@ -43,7 +43,7 @@ describe("sequential approved-plan progress", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
-		for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	});
 
 	async function approved(steps = layouts[0]!.steps, options: Pick<HarnessOptions, "log" | "settings"> = {}) {

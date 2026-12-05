@@ -44,7 +44,7 @@ afterEach(async () => {
 	for (const manager of openedManagers.splice(0).reverse()) await manager.closePersistence();
 	for (const runtime of runtimes.splice(0).reverse()) await runtime.host.dispose();
 	for (const lease of storeLeases.splice(0).reverse()) await lease.release();
-	for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 });
 
 async function createRuntimeFixture(options: { persisted?: boolean } = {}): Promise<RuntimeFixture> {

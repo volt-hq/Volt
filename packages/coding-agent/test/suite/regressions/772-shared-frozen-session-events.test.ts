@@ -50,7 +50,7 @@ describe("regression #772: session events are copied once, not once per listener
 	afterEach(async () => {
 		harness?.session.dispose();
 		if (harness) await harness.session.waitForClosed();
-		harness?.cleanup();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

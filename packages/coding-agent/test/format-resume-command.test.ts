@@ -80,6 +80,15 @@ describe("formatResumeCommand", () => {
 		);
 	});
 
+	it("names the settings profile, quoted when needed", () => {
+		setStdoutIsTTY(true);
+		const info = conversationInfo({ sessionId: "test-session" });
+
+		expect(formatResumeCommand(info, "work")).toBe(`${APP_NAME} --profile work --session test-session`);
+		expect(formatResumeCommand(info, "my work")).toBe(`${APP_NAME} --profile 'my work' --session test-session`);
+		expect(formatResumeCommand(info, "")).toBe(`${APP_NAME} --session test-session`);
+	});
+
 	it("returns undefined when stdout is not a TTY", () => {
 		setStdoutIsTTY(false);
 		const info = conversationInfo({});

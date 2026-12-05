@@ -69,7 +69,7 @@ afterEach(async () => {
 	for (const finish of finishes.splice(0)) finish();
 	vi.useRealTimers();
 	for (const runtime of runtimes.splice(0)) await runtime.close();
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });

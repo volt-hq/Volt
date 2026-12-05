@@ -1018,7 +1018,7 @@ describe("#414 prepared PR checkouts", () => {
 			expect(await f.manager.prepare(f.workspace, f.request, f.authority)).toEqual(prepared);
 			expect(readFileSync(join(f.source, "value.txt"), "utf8")).toBe("base\n");
 			const harness = await createHarness({ sessionManager: reopened, settings: { lsp: { enabled: false } } });
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		},
 	);
 

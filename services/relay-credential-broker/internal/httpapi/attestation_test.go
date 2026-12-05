@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/volt-hq/Volt/services/relay-credential-broker/internal/appattest"
 	"github.com/volt-hq/Volt/services/relay-credential-broker/internal/appstore"
 	"github.com/volt-hq/Volt/services/relay-credential-broker/internal/broker"
@@ -61,30 +63,66 @@ func (s *testService) attestedBody(t *testing.T, path, body string, headers map[
 	if err := s.pool.QueryRow(context.Background(), "SELECT host_node_id FROM pairing_claims WHERE id=$1", claimID).Scan(&host); err != nil {
 		t.Fatal(err)
 	}
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
+	// Like the app, a device keeps its registered key and attests a new one
+	// only when the broker has none for it.
+	deviceHash := sha256.Sum256([]byte(fields["appStoreDeviceVerificationId"]))
+	var keyID string
+	var counter int64
+	err := s.pool.QueryRow(context.Background(), `
+		SELECT key_id, assertion_counter FROM pairing_attestation_keys
+		WHERE device_id_hash = $1 ORDER BY created_at DESC LIMIT 1
+	`, deviceHash[:]).Scan(&keyID, &counter)
+	registered := err == nil
+	if errors.Is(err, pgx.ErrNoRows) {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			t.Fatal(err)
+		}
+		keyID = base64.StdEncoding.EncodeToString(key)
+	} else if err != nil {
 		t.Fatal(err)
 	}
-	token := developmentAppCheckToken + base64.RawURLEncoding.EncodeToString(key)
+	tokenID := make([]byte, 32)
+	if _, err := rand.Read(tokenID); err != nil {
+		t.Fatal(err)
+	}
+	token := developmentAppCheckToken + base64.RawURLEncoding.EncodeToString(tokenID)
 	headers = map[string]string{"X-Firebase-AppCheck": token}
-	fields["keyId"] = base64.StdEncoding.EncodeToString(key)
+	fields["keyId"] = keyID
 	fields["hostNodeId"] = host
 	fields["bundleVersion"] = "4"
-	entitlement, err := s.handler.appStore.VerifyEntitlement(context.Background(), appstore.Proof{SignedAppTransaction: fields["signedAppTransaction"], DeviceVerificationID: fields["appStoreDeviceVerificationId"]})
+	// The subscription defaults to the identity named by the installation
+	// proof; an explicitly empty value presents no subscription.
+	if subscription, present := fields["signedSubscriptionTransaction"]; !present {
+		fields["signedSubscriptionTransaction"] = fields["signedAppTransaction"]
+	} else if subscription == "" {
+		delete(fields, "signedSubscriptionTransaction")
+	}
+	device, err := s.handler.appStore.VerifyDevice(context.Background(), appstore.Proof{SignedAppTransaction: fields["signedAppTransaction"], DeviceVerificationID: fields["appStoreDeviceVerificationId"]})
 	if err != nil {
 		t.Fatal(err)
+	}
+	var subscriptionProofHash [32]byte
+	if signed := fields["signedSubscriptionTransaction"]; signed != "" {
+		if subscriptionProofHash, err = s.handler.appStore.SubscriptionProofHash(device, signed); err != nil {
+			t.Fatal(err)
+		}
 	}
 	refresh, err := broker.ParseSecretHash(fields["appRefreshTokenHash"])
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := appattest.Request{Issuer: "https://credentials.volt.test", ClaimID: claimID, HostNodeID: host, AppNodeID: fields["appNodeId"], RefreshHash: [32]byte(refresh), ProofHash: entitlement.ApprovalProofHash, DeviceID: fields["appStoreDeviceVerificationId"], KeyID: fields["keyId"], AppCheckHash: sha256.Sum256([]byte(token)), BundleVersion: "4"}
+	r := appattest.Request{Issuer: "https://credentials.volt.test", Subject: claimID, HostNodeID: host, AppNodeID: fields["appNodeId"], RefreshHash: [32]byte(refresh), ProofHash: device.ProofHash, SubscriptionProofHash: subscriptionProofHash, DeviceID: fields["appStoreDeviceVerificationId"], KeyID: fields["keyId"], AppCheckHash: sha256.Sum256([]byte(token)), BundleVersion: "4"}
 	base := strings.TrimSuffix(path, "approve")
 	status := s.request(t, http.MethodPost, base+"attestation/status", encodeBody(t, fields), headers)
-	if status.Code != http.StatusOK || strings.Contains(status.Body.String(), "true") {
-		t.Fatalf("new key status: %d %s", status.Code, status.Body.String())
+	if status.Code != http.StatusOK || strings.Contains(status.Body.String(), "true") != registered {
+		t.Fatalf("key status (registered=%v): %d %s", registered, status.Code, status.Body.String())
 	}
-	for _, purpose := range []string{"register", "approve"} {
+	purposes := []string{"register", "approve"}
+	if registered {
+		purposes = purposes[1:]
+	}
+	for _, purpose := range purposes {
 		fields["purpose"] = purpose
 		response := s.request(t, http.MethodPost, base+"attestation/challenge", encodeBody(t, fields), headers)
 		if response.Code != http.StatusOK {
@@ -112,7 +150,7 @@ func (s *testService) attestedBody(t *testing.T, path, body string, headers map[
 			delete(fields, "challenge")
 		} else {
 			assertion := make([]byte, 36)
-			binary.BigEndian.PutUint32(assertion, 1)
+			binary.BigEndian.PutUint32(assertion, uint32(counter+1))
 			copy(assertion[4:], hash[:])
 			fields["assertion"] = base64.StdEncoding.EncodeToString(assertion)
 		}

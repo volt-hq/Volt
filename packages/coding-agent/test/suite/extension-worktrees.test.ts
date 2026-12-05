@@ -14,8 +14,8 @@ import { createHarness, type Harness } from "./harness.ts";
 
 const harnesses: Harness[] = [];
 
-afterEach(() => {
-	for (const harness of harnesses.splice(0)) harness.cleanup();
+afterEach(async () => {
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 });
 
 const issue12: ControlWorktreeStatus = {

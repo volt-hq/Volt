@@ -36,7 +36,7 @@ describe("native structured questions", () => {
 	const harnesses: Harness[] = [];
 	beforeAll(() => initTheme("dark"));
 	afterEach(async () => {
-		while (harnesses.length) await harnesses.pop()!.cleanupAsync();
+		while (harnesses.length) await harnesses.pop()!.cleanup();
 	});
 
 	async function setup(options: HarnessOptions = {}): Promise<Harness> {

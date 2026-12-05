@@ -136,7 +136,7 @@ class KeyValueView implements Component {
 			const prefix = truncateToWidth(`${label}: `, Math.max(1, Math.floor(width / 2)), "…");
 			const indent = visibleWidth(prefix);
 			const value = wrapStyledText(item.value, Math.max(1, width - indent), this.semantic);
-			lines.push(...value.map((line, index) => `${index === 0 ? prefix : " ".repeat(indent)}${line}`));
+			for (const [index, line] of value.entries()) lines.push(`${index === 0 ? prefix : " ".repeat(indent)}${line}`);
 		}
 		return createRenderFrame(lines);
 	}
@@ -276,11 +276,13 @@ export function isRenderVolatile(nodes: readonly UiNode[]): boolean {
 	});
 }
 
-/** How long a step ran, or runs so far while active; undefined for an untimed step. */
+/** How long a step ran, or runs so far while active (in whole seconds); undefined for an untimed step. */
 function stepDuration(step: ProgressStep, now: number): string | undefined {
 	if (step.startedAt === undefined) return undefined;
-	const end = step.endedAt ?? (step.status === "active" ? now : undefined);
-	return end === undefined ? undefined : formatDuration(Math.max(0, end - step.startedAt));
+	if (step.endedAt !== undefined) return formatDuration(Math.max(0, step.endedAt - step.startedAt));
+	return step.status === "active"
+		? formatDuration(Math.max(0, now - step.startedAt), { wholeSeconds: true })
+		: undefined;
 }
 
 function barProps(node: Extract<UiProgressNode, { kind: "determinate" }>) {

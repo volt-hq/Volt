@@ -1,5 +1,5 @@
 import type * as fs from "node:fs";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -31,6 +31,13 @@ function storeWithSidecars(): string {
 	return database;
 }
 
+/** Make `path` the delete-pending file; on Windows hardening chmods only a read-only file, so it is one. */
+function deletePending(path: string, platform: NodeJS.Platform): void {
+	if (platform === "win32") chmodSync(path, 0o444);
+	fixture.deletePending = path;
+	setPlatform(platform);
+}
+
 function setPlatform(value: NodeJS.Platform): void {
 	Object.defineProperty(process, "platform", { configurable: true, value });
 }
@@ -44,22 +51,19 @@ afterEach(() => {
 describe("session store hardening of delete-pending sidecars", () => {
 	it("treats EPERM on a sidecar as a sidecar going away on Windows", () => {
 		const database = storeWithSidecars();
-		fixture.deletePending = `${database}-shm`;
-		setPlatform("win32");
+		deletePending(`${database}-shm`, "win32");
 		expect(() => hardenSessionStoreFiles(database)).not.toThrow();
 	});
 
 	it("still rejects EPERM on a sidecar elsewhere", () => {
 		const database = storeWithSidecars();
-		fixture.deletePending = `${database}-shm`;
-		setPlatform("linux");
+		deletePending(`${database}-shm`, "linux");
 		expect(() => hardenSessionStoreFiles(database)).toThrow(expect.objectContaining({ code: "EPERM" }));
 	});
 
 	it("still rejects EPERM on the database itself on Windows", () => {
 		const database = storeWithSidecars();
-		fixture.deletePending = database;
-		setPlatform("win32");
+		deletePending(database, "win32");
 		expect(() => hardenSessionStoreFiles(database)).toThrow(expect.objectContaining({ code: "EPERM" }));
 	});
 });

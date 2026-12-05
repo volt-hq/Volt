@@ -105,7 +105,7 @@ describe("#418 explicit current-directory registration", () => {
 	afterEach(async () => {
 		await backend?.close();
 		await server?.close();
-		await harness?.cleanupAsync();
+		await harness?.cleanup();
 		expect(status.workspaces.find((workspace) => workspace.name === parent.name)).toEqual(parent);
 		expect(status.workers).toEqual(initialWorkers);
 		expect(

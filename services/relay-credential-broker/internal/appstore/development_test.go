@@ -11,12 +11,14 @@ import (
 )
 
 const developmentTestSecret = "development-app-store-proof-at-least-32-bytes"
+const developmentTestDevice = "11111111-1111-4111-8111-111111111111"
 
 func TestDevelopmentVerifierRejectsInvalidProofs(t *testing.T) {
 	verifier, err := NewDevelopmentVerifier(developmentTestSecret, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	device := Device{ID: developmentTestDevice, Environment: "Sandbox"}
 	nonce := strings.Repeat("ab", 32)
 	for name, signed := range map[string]string{
 		"empty":             "",
@@ -35,14 +37,24 @@ func TestDevelopmentVerifierRejectsInvalidProofs(t *testing.T) {
 		"secret whitespace": nonce + ". " + developmentTestSecret,
 	} {
 		t.Run(name, func(t *testing.T) {
-			entitlement, err := verifier.VerifyEntitlement(context.Background(), Proof{
+			verified, err := verifier.VerifyDevice(context.Background(), Proof{
 				SignedAppTransaction: signed,
-				DeviceVerificationID: "11111111-1111-4111-8111-111111111111",
+				DeviceVerificationID: developmentTestDevice,
 			})
+			if !errors.Is(err, ErrProofInvalid) || verified != (Device{}) {
+				t.Fatalf("invalid device proof returned device=%+v, error=%v", verified, err)
+			}
+			entitlement, err := verifier.VerifySubscription(context.Background(), device, signed)
 			if !errors.Is(err, ErrProofInvalid) || entitlement != (Entitlement{}) {
-				t.Fatalf("invalid proof returned entitlement=%+v, error=%v", entitlement, err)
+				t.Fatalf("invalid subscription proof returned entitlement=%+v, error=%v", entitlement, err)
 			}
 		})
+	}
+	if _, err := verifier.VerifyDevice(context.Background(), Proof{
+		SignedAppTransaction: nonce + "." + developmentTestSecret,
+		DeviceVerificationID: "not-a-device",
+	}); !errors.Is(err, ErrDeviceInvalid) {
+		t.Fatalf("malformed device error = %v, want %v", err, ErrDeviceInvalid)
 	}
 }
 
@@ -53,23 +65,29 @@ func TestDevelopmentVerifierAcceptsVerbatimSecretAndPreservesEntitlement(t *test
 	if err != nil {
 		t.Fatal(err)
 	}
-	deviceID := "11111111-1111-4111-8111-111111111111"
-	entitlement, err := verifier.VerifyEntitlement(context.Background(), Proof{
-		SignedAppTransaction: strings.Repeat("01", 32) + "." + secret,
-		DeviceVerificationID: deviceID,
+	signed := strings.Repeat("01", 32) + "." + secret
+	device, err := verifier.VerifyDevice(context.Background(), Proof{
+		SignedAppTransaction: signed,
+		DeviceVerificationID: strings.ToUpper(developmentTestDevice),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	deviceHash := sha256.Sum256([]byte(deviceID))
+	if device.ID != developmentTestDevice || device.Environment != "Sandbox" || device.ProofHash == ([sha256.Size]byte{}) {
+		t.Fatalf("unexpected development device: %+v", device)
+	}
+	entitlement, err := verifier.VerifySubscription(context.Background(), device, signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceHash := sha256.Sum256([]byte(developmentTestDevice))
 	if entitlement.AppTransactionID != base64.RawURLEncoding.EncodeToString(deviceHash[:]) ||
-		entitlement.ApprovalProofHash == ([sha256.Size]byte{}) ||
+		entitlement.ProofHash == ([sha256.Size]byte{}) || entitlement.ProofHash == device.ProofHash ||
 		entitlement.Environment != "Sandbox" ||
 		entitlement.ProductID != "com.hansjm10.volt.pro.annual" ||
 		entitlement.SubscriptionGroupID != "development" ||
 		entitlement.Status != StatusActive || !entitlement.Active(now) ||
 		!entitlement.EntitledUntil.Equal(now.Add(24*time.Hour)) ||
-		!entitlement.ProofCreatedAt.Equal(now) ||
 		!entitlement.SourceSignedAt.Equal(now) || !entitlement.VerifiedAt.Equal(now) {
 		t.Fatalf("unexpected development entitlement: %+v", entitlement)
 	}
@@ -78,8 +96,7 @@ func TestDevelopmentVerifierAcceptsVerbatimSecretAndPreservesEntitlement(t *test
 		t.Fatal(err)
 	}
 	wantReconciled := entitlement
-	wantReconciled.ApprovalProofHash = [sha256.Size]byte{}
-	wantReconciled.ProofCreatedAt = time.Time{}
+	wantReconciled.ProofHash = [sha256.Size]byte{}
 	if reconciled != wantReconciled {
 		t.Fatalf("reconciliation = %+v, want %+v", reconciled, wantReconciled)
 	}
@@ -96,12 +113,21 @@ func TestDevelopmentVerifierProofIdentitySurvivesRetriesAndRecreation(t *testing
 	}
 	proof := Proof{
 		SignedAppTransaction: strings.Repeat("ab", 32) + "." + developmentTestSecret,
-		DeviceVerificationID: "11111111-1111-4111-8111-111111111111",
+		DeviceVerificationID: developmentTestDevice,
 	}
-	first, err := verifier.VerifyEntitlement(context.Background(), proof)
-	if err != nil {
-		t.Fatal(err)
+	verify := func() (Device, Entitlement) {
+		t.Helper()
+		device, err := verifier.VerifyDevice(context.Background(), proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entitlement, err := verifier.VerifySubscription(context.Background(), device, proof.SignedAppTransaction)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return device, entitlement
 	}
+	firstDevice, firstEntitlement := verify()
 	for _, recreate := range []bool{false, true} {
 		now = now.Add(time.Minute)
 		if recreate {
@@ -110,22 +136,16 @@ func TestDevelopmentVerifierProofIdentitySurvivesRetriesAndRecreation(t *testing
 				t.Fatal(err)
 			}
 		}
-		retry, err := verifier.VerifyEntitlement(context.Background(), proof)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if retry.ApprovalProofHash != first.ApprovalProofHash || retry.AppTransactionID != first.AppTransactionID {
+		device, entitlement := verify()
+		if device != firstDevice || entitlement.ProofHash != firstEntitlement.ProofHash ||
+			entitlement.AppTransactionID != firstEntitlement.AppTransactionID {
 			t.Fatalf("retry changed proof or subscription identity (recreate=%v)", recreate)
-		}
-		if !retry.ProofCreatedAt.Equal(now) {
-			t.Fatalf("retry proof time = %v, want %v", retry.ProofCreatedAt, now)
 		}
 	}
 }
 
 func TestDevelopmentVerifierDistinguishesProofInstances(t *testing.T) {
 	now := time.Date(2026, time.September, 5, 12, 0, 0, 0, time.UTC)
-	firstDevice := "11111111-1111-4111-8111-111111111111"
 	secondDevice := "22222222-2222-4222-8222-222222222222"
 	firstNonce := strings.Repeat("ab", 32)
 	seen := make(map[[sha256.Size]byte]bool)
@@ -136,30 +156,37 @@ func TestDevelopmentVerifierDistinguishesProofInstances(t *testing.T) {
 		device string
 		nonce  string
 	}{
-		{"first", developmentTestSecret, firstDevice, firstNonce},
-		{"fresh nonce", developmentTestSecret, firstDevice, strings.Repeat("cd", 32)},
+		{"first", developmentTestSecret, developmentTestDevice, firstNonce},
+		{"fresh nonce", developmentTestSecret, developmentTestDevice, strings.Repeat("cd", 32)},
 		{"different device", developmentTestSecret, secondDevice, firstNonce},
-		{"different configured secret", developmentTestSecret + "-other", firstDevice, firstNonce},
+		{"different configured secret", developmentTestSecret + "-other", developmentTestDevice, firstNonce},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			verifier, err := NewDevelopmentVerifier(test.secret, func() time.Time { return now })
 			if err != nil {
 				t.Fatal(err)
 			}
-			entitlement, err := verifier.VerifyEntitlement(context.Background(), Proof{
-				SignedAppTransaction: test.nonce + "." + test.secret,
+			signed := test.nonce + "." + test.secret
+			device, err := verifier.VerifyDevice(context.Background(), Proof{
+				SignedAppTransaction: signed,
 				DeviceVerificationID: test.device,
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if entitlement.ApprovalProofHash == ([sha256.Size]byte{}) || seen[entitlement.ApprovalProofHash] {
-				t.Fatal("distinct proof instance did not produce a unique nonzero identity")
+			entitlement, err := verifier.VerifySubscription(context.Background(), device, signed)
+			if err != nil {
+				t.Fatal(err)
 			}
-			seen[entitlement.ApprovalProofHash] = true
+			for _, hash := range [][sha256.Size]byte{device.ProofHash, entitlement.ProofHash} {
+				if hash == ([sha256.Size]byte{}) || seen[hash] {
+					t.Fatal("distinct proof instance did not produce a unique nonzero identity")
+				}
+				seen[hash] = true
+			}
 			if test.name == "first" {
 				firstAppTransactionID = entitlement.AppTransactionID
-			} else if (entitlement.AppTransactionID == firstAppTransactionID) != (test.device == firstDevice) {
+			} else if (entitlement.AppTransactionID == firstAppTransactionID) != (test.device == developmentTestDevice) {
 				t.Fatal("subscription identity must depend only on device identity")
 			}
 		})

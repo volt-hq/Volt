@@ -20,6 +20,11 @@ function collectTypescriptFiles(directory) {
 	}
 }
 
+// Cheap superset of the AST check: a quoted literal starting with ./ or ../ and ending in .js.
+// Only files that match are parsed, so comments and strings that merely look like imports
+// still pass.
+const candidateSpecifierPattern = /['"`]\.\.?\/[^'"`]*\.js(?:[?#][^'"`]*)?['"`]/;
+
 function isRelativeJavaScriptSpecifier(specifier) {
 	return /^\.\.?\//.test(specifier) && /\.js(?:[?#].*)?$/.test(specifier);
 }
@@ -36,6 +41,7 @@ collectTypescriptFiles(".");
 
 for (const file of files.sort()) {
 	const sourceText = readFileSync(file, "utf8");
+	if (!candidateSpecifierPattern.test(sourceText)) continue;
 	const sourceFile = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true);
 
 	function checkSpecifier(node) {

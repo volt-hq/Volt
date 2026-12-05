@@ -8,9 +8,6 @@ import { StdinBuffer } from "./stdin-buffer.ts";
 
 const moduleUrl: string | undefined = import.meta.url;
 
-const TERMINAL_PROGRESS_KEEPALIVE_MS = 1000;
-const TERMINAL_PROGRESS_ACTIVE_SEQUENCE = "\x1b]9;4;3\x07";
-const TERMINAL_PROGRESS_CLEAR_SEQUENCE = "\x1b]9;4;0;\x07";
 const TERMINAL_ALERT_SEQUENCE = "\x07";
 const MAX_NOTIFICATION_TEXT_LENGTH = 200;
 
@@ -28,6 +25,11 @@ const FOCUS_REPORTING_ENABLE_SEQUENCE = "\x1b[?1004h";
 const FOCUS_REPORTING_DISABLE_SEQUENCE = "\x1b[?1004l";
 const FOCUS_IN_SEQUENCE = "\x1b[I";
 const FOCUS_OUT_SEQUENCE = "\x1b[O";
+
+// xterm title stack (XTWINOPS 22/23): save the icon and window title on start,
+// restore it on stop. Terminals without the stack ignore both.
+const TITLE_PUSH_SEQUENCE = "\x1b[22;0t";
+const TITLE_POP_SEQUENCE = "\x1b[23;0t";
 
 /**
  * Parse a focus reporting event sent by terminals when focus reporting
@@ -58,6 +60,15 @@ export function sanitizeNotificationText(text: string): string {
 }
 
 /**
+ * Whether the program runs inside a terminal multiplexer (tmux, screen),
+ * which drops unknown OSC sequences unless passthrough is configured.
+ */
+export function isInsideTerminalMultiplexer(env: NodeJS.ProcessEnv = process.env): boolean {
+	const { TERM: term = "", TERM_PROGRAM: termProgram = "", TMUX } = env;
+	return Boolean(TMUX) || termProgram === "tmux" || term.startsWith("screen") || term.startsWith("tmux");
+}
+
+/**
  * Pick the best desktop-notification escape protocol for the current terminal.
  *
  * - kitty → OSC 99 (kitty desktop notification protocol)
@@ -68,11 +79,11 @@ export function sanitizeNotificationText(text: string): string {
  *   dock bounce, or bell indicator and which multiplexers forward reliably.
  */
 export function detectNotificationProtocol(env: NodeJS.ProcessEnv = process.env): NotificationProtocol {
-	const { TERM: term = "", TERM_PROGRAM: termProgram = "", TMUX, KITTY_WINDOW_ID, ConEmuANSI } = env;
+	const { TERM: term = "", TERM_PROGRAM: termProgram = "", KITTY_WINDOW_ID, ConEmuANSI } = env;
 
 	// Multiplexers drop unknown OSC sequences by default (tmux needs
 	// allow-passthrough); BEL is always forwarded to the outer terminal.
-	if (TMUX || termProgram === "tmux" || term.startsWith("screen") || term.startsWith("tmux")) {
+	if (isInsideTerminalMultiplexer(env)) {
 		return "bell";
 	}
 
@@ -212,9 +223,6 @@ export interface Terminal {
 	// Title operations
 	setTitle(title: string): void; // Set terminal window title
 
-	// Progress indicator (OSC 9;4)
-	setProgress(active: boolean): void;
-
 	// Terminal alert/bell
 	alert(): void;
 
@@ -245,6 +253,9 @@ export class ProcessTerminal implements Terminal {
 	private _kittyProtocolActive = false;
 	private _modifyOtherKeysActive = false;
 	private _focusState: TerminalFocusState = "unknown";
+	private title: string | undefined;
+	private started = false;
+	private titlePushed = false;
 	public onFocusChange?: (focused: boolean) => void;
 	public onDeviceAttributes?: (attributes: readonly number[]) => void;
 	private keyboardProtocolPushed = false;
@@ -252,7 +263,6 @@ export class ProcessTerminal implements Terminal {
 	private keyboardProtocolBufferFlushTimer: ReturnType<typeof setTimeout> | undefined;
 	private stdinBuffer: StdinBuffer | undefined;
 	private stdinDataHandler: ((data: string) => void) | undefined;
-	private progressInterval: ReturnType<typeof setInterval> | undefined;
 	private writeLogPath = (() => {
 		const { VOLT_TUI_WRITE_LOG: env = "" } = process.env;
 		if (!env) return "";
@@ -298,6 +308,15 @@ export class ProcessTerminal implements Terminal {
 		// Enable focus reporting - terminal sends \x1b[I / \x1b[O on focus changes.
 		// Terminals without support ignore this and focusState stays "unknown".
 		process.stdout.write(FOCUS_REPORTING_ENABLE_SEQUENCE);
+
+		// Save the current title so stop() can restore it, then apply Volt's
+		// title again after a suspend, external editor, or TUI mode switch.
+		process.stdout.write(TITLE_PUSH_SEQUENCE);
+		this.titlePushed = true;
+		if (this.title !== undefined) {
+			process.stdout.write(`\x1b]0;${this.title}\x07`);
+		}
+		this.started = true;
 
 		// Set up resize handler immediately
 		process.stdout.on("resize", this.resizeHandler);
@@ -570,16 +589,22 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	stop(): void {
-		if (this.clearProgressInterval()) {
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-		}
-
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
 
 		// Disable focus reporting
 		process.stdout.write(FOCUS_REPORTING_DISABLE_SEQUENCE);
 		this._focusState = "unknown";
+
+		// Restore the title saved by start(). Pop only what was pushed: a TUI that
+		// never started still stops the terminal, and an extra pop would discard
+		// an entry saved by the shell or a multiplexer. The title is kept for the
+		// next start().
+		this.started = false;
+		if (this.titlePushed) {
+			process.stdout.write(TITLE_POP_SEQUENCE);
+			this.titlePushed = false;
+		}
 
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();
@@ -674,24 +699,13 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	setTitle(title: string): void {
+		// While stopped, the shell or an external editor owns the terminal, and the
+		// next start() would push Volt's title as the one to restore. Record the
+		// title and let start() apply it.
+		this.title = title;
+		if (!this.started) return;
 		// OSC 0;title BEL - set terminal window title
 		process.stdout.write(`\x1b]0;${title}\x07`);
-	}
-
-	setProgress(active: boolean): void {
-		if (active) {
-			// OSC 9;4;3 - indeterminate progress
-			process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
-			if (!this.progressInterval) {
-				this.progressInterval = setInterval(() => {
-					process.stdout.write(TERMINAL_PROGRESS_ACTIVE_SEQUENCE);
-				}, TERMINAL_PROGRESS_KEEPALIVE_MS);
-			}
-		} else {
-			this.clearProgressInterval();
-			// OSC 9;4;0 - clear progress
-			process.stdout.write(TERMINAL_PROGRESS_CLEAR_SEQUENCE);
-		}
 	}
 
 	alert(): void {
@@ -702,12 +716,5 @@ export class ProcessTerminal implements Terminal {
 
 	notify(title: string, body: string): void {
 		process.stdout.write(buildNotificationSequence(title, body));
-	}
-
-	private clearProgressInterval(): boolean {
-		if (!this.progressInterval) return false;
-		clearInterval(this.progressInterval);
-		this.progressInterval = undefined;
-		return true;
 	}
 }
