@@ -7,7 +7,7 @@ import type {
 	RawMessageStreamEvent,
 	RefusalStopDetails,
 } from "@anthropic-ai/sdk/resources/messages.js";
-import { calculateCost, clampThinkingLevel } from "../models.ts";
+import { calculateCost, clampThinkingLevel, getModel } from "../models.ts";
 import {
 	classifyProviderCode,
 	classifyProviderError,
@@ -40,6 +40,7 @@ import { ANTHROPIC_OAUTH_BETA, ANTHROPIC_OAUTH_USER_AGENT } from "../utils/oauth
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 
 import { canRefreshAnthropicPromptCache, supportsAnthropicPerMessageEffort } from "./anthropic-capabilities.ts";
+import { extractAnthropicSearchSources } from "./anthropic-web-search.ts";
 import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { resolvePromptCacheRetention, supportsPromptCacheMode } from "./prompt-cache.ts";
@@ -565,6 +566,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 		};
 		let nextContentIndex = 0;
 		const blocksByRawIndex = new Map<number, { contentIndex: number; kind: AnthropicBlockKind }>();
+		const serverToolIndices = new Set<number>();
 		const toolArgumentSeeds = new Map<number, string>();
 		const registerBlock = (rawIndex: number, kind: AnthropicBlockKind) => {
 			const block = { contentIndex: nextContentIndex, kind };
@@ -618,6 +620,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						thinkingSignature: event.content_block.data,
 						redacted: true,
 					});
+				} else if (event.content_block.type === "server_tool_use") {
+					// Server tools stream input_json_delta too, but have no local content slot.
+					serverToolIndices.add(event.index);
 				} else if (event.content_block.type === "tool_use") {
 					const contentIndex = registerBlock(event.index, "toolCall");
 					sink.push({
@@ -644,6 +649,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					const contentIndex = resolveBlock(event.index, "thinking");
 					sink.push({ type: "thinking_delta", contentIndex, delta: event.delta.thinking });
 				} else if (event.delta.type === "input_json_delta") {
+					if (serverToolIndices.has(event.index)) continue;
 					const contentIndex = resolveBlock(event.index, "toolCall");
 					if (event.delta.partial_json.length > 0) toolArgumentSeeds.delete(contentIndex);
 					sink.push({
@@ -906,6 +912,55 @@ function anthropicUsage(model: Model<"anthropic-messages">, counts: Omit<Usage, 
 		totalTokens: counts.input + counts.output + counts.cacheRead + counts.cacheWrite,
 		cost: calculateCost(model, counts),
 	};
+}
+
+/** One isolated Messages request on the user's Claude subscription. Only structured
+ * result blocks and citations are returned; no local tools or session history are sent. */
+export async function searchAnthropicWeb(
+	request: { query: string; domains?: string[]; recencyDays?: number },
+	options: {
+		subscriptionToken: string;
+		signal?: AbortSignal;
+		sessionId?: string;
+		stream?: boolean;
+		fetch?: typeof globalThis.fetch;
+	},
+): Promise<ReturnType<typeof extractAnthropicSearchSources>> {
+	if (!options.subscriptionToken.startsWith("sk-ant-oat"))
+		throw new Error("Claude subscription authentication required");
+	const model = getModel("anthropic", "claude-haiku-4-5");
+	const context: Context = {
+		messages: [
+			{
+				role: "user",
+				content: `Use web search once for the following query${request.recencyDays ? `, preferring results from the last ${request.recencyDays} days` : ""}. Cite the sources briefly.\n\n${request.query}`,
+				timestamp: Date.now(),
+			},
+		],
+	};
+	const requestOptions: AnthropicOptions = {
+		apiKey: options.subscriptionToken,
+		sessionId: options.sessionId,
+		maxTokens: 512,
+		cacheRetention: "none",
+	};
+	const { client, isOAuthToken } = createRequestClient(model, context, requestOptions);
+	const params = buildParams(model, context, isOAuthToken, requestOptions);
+	params.tools = [
+		{
+			type: "web_search_20250305",
+			name: "web_search",
+			max_uses: 1,
+			...(request.domains?.length && { allowed_domains: request.domains }),
+		},
+	];
+	const transport = options.fetch ? client.withOptions({ fetch: options.fetch }) : client;
+	const http = { signal: options.signal, maxRetries: 0, fetchOptions: { redirect: "error" as const } };
+	const message =
+		options.stream === false
+			? await transport.messages.create({ ...params, stream: false }, http)
+			: await transport.messages.stream(params, http).finalMessage();
+	return extractAnthropicSearchSources(message);
 }
 
 function isOAuthToken(apiKey: string): boolean {

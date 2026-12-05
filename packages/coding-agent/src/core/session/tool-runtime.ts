@@ -63,6 +63,7 @@ import {
 	type PlanningToolController,
 } from "../tools/planning.ts";
 import { createToolDefinitionFromAgentTool } from "../tools/tool-definition-wrapper.ts";
+import { supportsClaudeSubscriptionSearch } from "../tools/web-search.ts";
 import { userInputFromClients } from "../user-input.ts";
 import type { SessionExtensionBinding } from "./extension-binding.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
@@ -1040,6 +1041,16 @@ export class SessionToolRuntime {
 								const model = this.host.model();
 								if (!model) {
 									return undefined;
+								}
+								if (supportsClaudeSubscriptionSearch(model)) {
+									// Resolve only the stored subscription, never a paid API-key fallback.
+									const registry = this.host.modelRegistry;
+									if (!registry.isUsingOAuth(model)) return { model };
+									const apiKey = await registry.authStorage.getApiKey(model.provider, {
+										oauthProvider: registry.client.getOAuthProvider(model.provider),
+										includeFallback: false,
+									});
+									return { model, apiKey, sessionId: this.host.sessionManager.getSessionId() };
 								}
 								if (model.provider !== "openai" && model.provider !== "openai-codex") {
 									return { model };

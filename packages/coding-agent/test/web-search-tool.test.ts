@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import type { Api, Model } from "@hansjm10/volt-ai";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	createDefaultWebSearchOperations,
 	createWebSearchTool,
@@ -221,6 +221,124 @@ describe("web_search tool", () => {
 		await expect(operations.search({ query: "volt", limit: 5 })).rejects.toThrow(
 			"web_search is not configured. Use an authenticated OpenAI/OpenAI Codex model, set VOLT_WEB_SEARCH_URL, or set BRAVE_SEARCH_API_KEY.",
 		);
+	});
+
+	it.each([undefined, "synthetic-claude-subscription-token"])(
+		"lists the available alternatives without sending Claude credentials",
+		async (apiKey) => {
+			const fetcher = vi.fn<WebSearchFetcher>();
+			const operations = createDefaultWebSearchOperations({
+				env: {},
+				fetcher,
+				modelContext: () => ({
+					model: modelForSearch({ provider: "anthropic", api: "anthropic-messages" }),
+					apiKey,
+				}),
+			});
+			await expect(operations.search({ query: "volt", limit: 1 })).rejects.toThrow(
+				/Claude session.*VOLT_WEB_SEARCH_URL/,
+			);
+			expect(fetcher).not.toHaveBeenCalled();
+		},
+	);
+
+	it("publishes Claude search URLs in tool details for citations and web_fetch", async () => {
+		const url = "https://example.test/releases";
+		const events = [
+			{
+				type: "message_start",
+				message: {
+					id: "msg_1",
+					role: "assistant",
+					model: "test",
+					content: [],
+					usage: { input_tokens: 1, output_tokens: 0 },
+				},
+			},
+			{
+				type: "content_block_start",
+				index: 0,
+				content_block: {
+					type: "web_search_tool_result",
+					tool_use_id: "srvtoolu_1",
+					content: [
+						{
+							type: "web_search_result",
+							url,
+							title: "Releases",
+							page_age: "today",
+							encrypted_content: "private",
+						},
+					],
+				},
+			},
+			{ type: "content_block_stop", index: 0 },
+			{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 1 } },
+			{ type: "message_stop" },
+		];
+		const operations = createDefaultWebSearchOperations({
+			env: {},
+			modelContext: () => ({
+				model: modelForSearch({
+					api: "anthropic-messages",
+					provider: "anthropic",
+					baseUrl: "https://api.anthropic.com",
+				}),
+				apiKey: "sk-ant-oat-test",
+			}),
+			fetcher: async () =>
+				new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), {
+					headers: { "content-type": "text/event-stream" },
+				}),
+		});
+		const answer = await createWebSearchTool(process.cwd(), { operations }).execute("id", { query: "releases" });
+		expect(answer.details).toMatchObject({
+			provider: "anthropic",
+			results: [{ url, title: "Releases", publishedAt: "today" }],
+		});
+		expect(getTextOutput(answer)).toContain(url);
+		expect(JSON.stringify(answer)).not.toContain("private");
+	});
+
+	it.each([401, 403])("uses configured Brave fallback after Claude rejects auth (%i)", async (status) => {
+		const fetcher: WebSearchFetcher = async (url, init) => {
+			if (new URL(url).origin === "https://api.anthropic.com")
+				return Response.json({ error: { type: "authentication_error" } }, { status });
+			expect(new URL(url).origin).toBe("https://api.search.brave.com");
+			expect(new Headers(init.headers).get("authorization")).toBeNull();
+			return Response.json({ web: { results: [] } });
+		};
+		const modelContext = () => ({
+			model: modelForSearch({
+				api: "anthropic-messages",
+				provider: "anthropic",
+				baseUrl: "https://api.anthropic.com",
+			}),
+			apiKey: "sk-ant-oat-test",
+		});
+		const request = { query: "test", limit: 1 };
+		const search = createDefaultWebSearchOperations({
+			env: { BRAVE_SEARCH_API_KEY: "synthetic-brave" },
+			modelContext,
+			fetcher,
+		});
+		expect((await search.search(request)).provider).toBe("brave");
+		await expect(
+			createDefaultWebSearchOperations({ env: {}, modelContext, fetcher }).search(request),
+		).rejects.toThrow(/denied.*\/login/);
+	});
+
+	it("prefers the configured custom endpoint without resolving model credentials", async () => {
+		const modelContext = vi.fn(() => {
+			throw new Error("unexpected model lookup");
+		});
+		const search = createDefaultWebSearchOperations({
+			env: { VOLT_WEB_SEARCH_URL: "https://custom.test" },
+			modelContext,
+			fetcher: async () => Response.json({ results: [] }),
+		});
+		expect((await search.search({ query: "test", limit: 1 })).provider).toBe("custom");
+		expect(modelContext).not.toHaveBeenCalled();
 	});
 
 	it("uses OpenAI alpha search for authenticated OpenAI models", async () => {
@@ -480,12 +598,17 @@ describe("web_search tool", () => {
 		const fetcher: WebSearchFetcher = async (input, init) => {
 			const url = new URL(input);
 			expect(`${url.origin}${url.pathname}`).toBe("https://api.search.brave.com/res/v1/web/search");
+			expect(getHeader(init.headers, "authorization")).toBeUndefined();
 			subscriptionToken = getHeader(init.headers, "X-Subscription-Token");
 			return new Response(JSON.stringify({ web: { results: [] } }), { status: 200 });
 		};
 		const operations = createDefaultWebSearchOperations({
 			env: {},
 			fetcher,
+			modelContext: () => ({
+				model: modelForSearch({ provider: "anthropic", api: "anthropic-messages" }),
+				apiKey: "synthetic-claude-subscription-token",
+			}),
 			fallbackBraveApiKey: async () => "stored-brave-key",
 		});
 

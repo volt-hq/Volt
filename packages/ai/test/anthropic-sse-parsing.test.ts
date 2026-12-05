@@ -122,6 +122,63 @@ describe("Anthropic raw SSE parsing", () => {
 		}
 	});
 
+	it("never emits a local tool call for server-side web search arguments", async () => {
+		const events = [
+			{
+				type: "content_block_start",
+				index: 0,
+				content_block: { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: {} },
+			},
+			{
+				type: "content_block_delta",
+				index: 0,
+				delta: { type: "input_json_delta", partial_json: '{"query":"Volt"}' },
+			},
+			{ type: "content_block_stop", index: 0 },
+			{
+				type: "content_block_start",
+				index: 1,
+				content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [] },
+			},
+			{ type: "content_block_stop", index: 1 },
+			{
+				type: "content_block_start",
+				index: 2,
+				content_block: { type: "tool_use", id: "toolu_2", name: "read", input: {} },
+			},
+			{
+				type: "content_block_delta",
+				index: 2,
+				delta: { type: "input_json_delta", partial_json: '{"path":"README.md"}' },
+			},
+			{ type: "content_block_stop", index: 2 },
+			{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 5 } },
+			{ type: "message_stop" },
+		];
+		const stream = streamAnthropic(
+			getModel("anthropic", "claude-haiku-4-5"),
+			{ messages: [] },
+			{
+				client: createFakeAnthropicClient(
+					createSseResponse([
+						minimalAnthropicEvents[0],
+						...events.map((event) => ({ event: event.type, data: JSON.stringify(event) })),
+					]),
+				),
+			},
+		);
+		const calls = [];
+		for await (const event of stream) {
+			if (event.type === "toolcall_start") calls.push(event.name);
+		}
+		expect(calls).toEqual(["read"]);
+		const result = await stream.result();
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content).toEqual([
+			{ type: "toolCall", id: "toolu_2", name: "read", arguments: { path: "README.md" } },
+		]);
+	});
+
 	it("rejects malformed SSE JSON instead of repairing authoritative tool input", async () => {
 		const model = getModel("anthropic", "claude-haiku-4-5");
 		const context: Context = {
