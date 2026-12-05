@@ -1,6 +1,5 @@
 import { accessSync, constants, statSync } from "node:fs";
 import { posix, win32 } from "node:path";
-import { getSubprocessEnv } from "../../utils/process-env.ts";
 import { defaultLspLocatorHost, type LspLocatorHost, type LspToolchainLocator } from "./toolchain-locator.ts";
 
 export type LspLaunchSource = "absolute" | "project-relative" | "path" | "toolchain";
@@ -24,7 +23,7 @@ export interface LspLaunchDescriptor {
 export interface ResolveLspLaunchOptions {
 	/** Canonical project workspace used for explicit relative commands and relative PATH entries. */
 	projectCwd: string;
-	/** Exact environment inherited by the launched server. Defaults to getSubprocessEnv(). */
+	/** Exact environment inherited by the launched server. Defaults to process.env. */
 	environment?: NodeJS.ProcessEnv;
 	/** Injectable for deterministic cross-platform tests. */
 	platform?: NodeJS.Platform;
@@ -131,7 +130,7 @@ export function resolveLspLaunch(
 	}
 	const platform = options.platform ?? process.platform;
 	const pathApi = platform === "win32" ? win32 : posix;
-	const environment = options.environment ?? getSubprocessEnv();
+	const environment = options.environment ?? process.env;
 	const probeExecutable = options.probeExecutable ?? defaultProbeExecutable;
 	const requestedExecutable = configuredCommand[0];
 	const explicitRelative = requestedExecutable.includes("/") || requestedExecutable.includes("\\");

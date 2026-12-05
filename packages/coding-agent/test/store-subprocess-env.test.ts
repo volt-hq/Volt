@@ -20,6 +20,11 @@ const subprocessState = vi.hoisted(() => ({
 	calls: [] as CapturedSpawnCall[],
 }));
 
+// Set before the store modules load: a copy of the environment taken at import would still hold it.
+vi.hoisted(() => {
+	process.env.OSC7577_TOKEN = "terminal-resume-token";
+});
+
 const osState = vi.hoisted(() => ({
 	tempDir:
 		process.env.TMPDIR ??
@@ -103,46 +108,47 @@ afterEach(() => {
 	subprocessState.calls.length = 0;
 });
 
-function clearProcessEnv(): void {
-	process.env = {};
+/** The environment as `main()` leaves it: without the terminal's resume token, with a change made at run time. */
+function prepareRuntimeEnv(): void {
+	delete process.env.OSC7577_TOKEN;
+	process.env.VOLT_STORE_ENV_PROBE = "runtime";
 }
 
-function expectRecoveredPath(env: NodeJS.ProcessEnv | undefined): void {
-	const expectedPath = originalEnv.PATH ?? originalEnv.Path;
-	expect(expectedPath).toBeTruthy();
-	expect(env?.PATH ?? env?.Path).toBe(expectedPath);
+function expectRuntimeEnv(env: NodeJS.ProcessEnv | undefined): void {
+	expect(env?.VOLT_STORE_ENV_PROBE).toBe("runtime");
+	expect(env).not.toHaveProperty("OSC7577_TOKEN");
 }
 
 describe("store subprocess environment", () => {
-	it("preserves the recovered environment for npm package inspection", async () => {
-		clearProcessEnv();
+	it("runs npm package inspection with the process's current environment", async () => {
+		prepareRuntimeEnv();
 
 		await inspectStorePackage({ source: "npm:env-probe@1.0.0", cwd: ".", npmCommand: ["npm"] });
 
 		const npmCall = subprocessState.calls.find((call) => call.command === "npm" && call.args[0] === "view");
 		expect(npmCall).toBeDefined();
-		expectRecoveredPath(npmCall?.env);
+		expectRuntimeEnv(npmCall?.env);
 	});
 
-	it("preserves the recovered environment for git package inspection", async () => {
-		clearProcessEnv();
+	it("runs git package inspection with the process's current environment", async () => {
+		prepareRuntimeEnv();
 
 		await inspectStorePackage({ source: "git:https://github.com/user/repo@main", cwd: "." });
 
 		const cloneCall = subprocessState.calls.find((call) => call.command === "git" && call.args[0] === "clone");
 		expect(cloneCall).toBeDefined();
 		expect(cloneCall?.env?.GIT_TERMINAL_PROMPT).toBe("0");
-		expectRecoveredPath(cloneCall?.env);
+		expectRuntimeEnv(cloneCall?.env);
 	});
 
-	it("preserves the recovered environment when resolving git HEAD", async () => {
-		clearProcessEnv();
+	it("resolves git HEAD with the process's current environment", async () => {
+		prepareRuntimeEnv();
 
 		await resolveStoreSource({ input: "https://github.com/user/repo", catalog });
 
 		const lsRemoteCall = subprocessState.calls.find((call) => call.command === "git" && call.args[0] === "ls-remote");
 		expect(lsRemoteCall).toBeDefined();
 		expect(lsRemoteCall?.env?.GIT_TERMINAL_PROMPT).toBe("0");
-		expectRecoveredPath(lsRemoteCall?.env);
+		expectRuntimeEnv(lsRemoteCall?.env);
 	});
 });
