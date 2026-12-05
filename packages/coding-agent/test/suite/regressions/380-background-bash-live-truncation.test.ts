@@ -134,7 +134,7 @@ describe("background Bash live truncation", () => {
 						if (fullOutputPath) await rm(fullOutputPath, { force: true });
 					}
 				} finally {
-					await harness.cleanupAsync();
+					await harness.cleanup();
 				}
 			}
 		}

@@ -123,7 +123,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	await harness.cleanupAsync();
+	await harness.cleanup();
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 });

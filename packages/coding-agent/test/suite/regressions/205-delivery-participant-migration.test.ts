@@ -25,7 +25,7 @@ describe("regression #205: coding-agent delivery on the conversation kernel", ()
 	let harness: Harness | undefined;
 
 	afterEach(async () => {
-		await harness?.cleanupAsync();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

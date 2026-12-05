@@ -67,8 +67,8 @@ function createBuildMarkerTool(): AgentTool {
 describe("regression #199: approved plan finalization", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
-		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	afterEach(async () => {
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
 	it("leaves a rolled-back first delivery without planning state or checkpoint side effects", async () => {

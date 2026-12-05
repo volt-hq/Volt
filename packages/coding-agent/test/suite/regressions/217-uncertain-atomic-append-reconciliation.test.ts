@@ -166,7 +166,7 @@ describe("regression #217: commits whose outcome is unknown", () => {
 		while (harnesses.length > 0)
 			await harnesses
 				.pop()!
-				.cleanupAsync()
+				.cleanup()
 				.catch(() => {});
 		while (managers.length > 0) await managers.pop()!.closePersistence();
 		vi.restoreAllMocks();

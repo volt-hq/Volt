@@ -293,7 +293,7 @@ async function fixture(nested = false, workspaceName = "project") {
 	}
 	cleanups.push(async () => {
 		for (const worker of [...workers]) await stop(worker);
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		await audit.flush();
 		// Windows can release a stopped Git command's hold on a worktree after it exited. Unlike
 		// rmSync, which retries only a directory it found non-empty, rm retries that EBUSY.

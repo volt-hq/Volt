@@ -66,10 +66,10 @@ function snapshot(session: ReadonlySessionManager): string {
 describe("regression #855: extensions read copies of the session's entries through ctx.sessionManager", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		// Cleanup asserts that the fold of the session's log equals the session's view.
 		while (harnesses.length > 0) {
-			harnesses.pop()?.cleanup();
+			await harnesses.pop()?.cleanup();
 		}
 	});
 

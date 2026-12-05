@@ -6,8 +6,8 @@ import { createHarness, type Harness } from "../harness.ts";
 describe("regression #1067: a long response to a slow consumer", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
-		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	afterEach(async () => {
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
 	it("completes when every loop event waits a macrotask", async () => {

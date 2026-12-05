@@ -152,7 +152,7 @@ describe("issue #24", () => {
 			});
 			expect(result.details.usage?.cost).toBeCloseTo(0.35);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 });

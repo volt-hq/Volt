@@ -50,7 +50,7 @@ describe("tool argument processing (#354)", () => {
 				);
 			expect(deltas.join("")).toBe(JSON.stringify({ path, oldText: "before", newText }));
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 

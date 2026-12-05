@@ -182,7 +182,7 @@ describe("AgentSession background jobs", () => {
 	afterEach(async () => {
 		while (modes.length) modes.pop()!.stop("resume-hint");
 		stopThemeWatcher();
-		while (harnesses.length) await harnesses.pop()!.cleanupAsync();
+		while (harnesses.length) await harnesses.pop()!.cleanup();
 		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		setKeybindings(new KeybindingsManager());

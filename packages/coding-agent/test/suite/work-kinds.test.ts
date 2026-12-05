@@ -24,7 +24,7 @@ const harnesses: Harness[] = [];
 const hostHarnesses: HostHarness[] = [];
 
 afterEach(async () => {
-	for (const harness of harnesses.splice(0)) harness.cleanup();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	for (const harness of hostHarnesses.splice(0)) await harness.cleanup();
 });
 

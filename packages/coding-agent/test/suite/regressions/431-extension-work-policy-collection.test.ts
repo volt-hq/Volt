@@ -140,7 +140,7 @@ describe("managed context collection policy fence (#431)", () => {
 			} finally {
 				releaseB();
 				vi.useRealTimers();
-				await harness.cleanupAsync();
+				await harness.cleanup();
 			}
 		},
 	);

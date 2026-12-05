@@ -153,8 +153,8 @@ async function setup(
 			if (options.retainRuntimeOnDispose) {
 				for (const runtime of runtimes) await runtime.host.close(runtime.conversation);
 			}
-			for (const child of children) await child.cleanupAsync();
-			await parentFixture.cleanupAsync();
+			for (const child of children) await child.cleanup();
+			await parentFixture.cleanup();
 		},
 	};
 }

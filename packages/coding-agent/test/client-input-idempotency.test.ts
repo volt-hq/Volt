@@ -207,7 +207,7 @@ describe("durable client input idempotency", () => {
 		while (harnesses.length > 0)
 			await harnesses
 				.pop()!
-				.cleanupAsync()
+				.cleanup()
 				.catch(() => {});
 		await managerOwner.drain();
 		vi.restoreAllMocks();

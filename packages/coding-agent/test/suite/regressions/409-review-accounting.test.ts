@@ -77,7 +77,7 @@ async function harness() {
 	const h = await createHarness({
 		settings: { retry: { enabled: false }, compaction: { enabled: false }, lsp: { enabled: false } },
 	});
-	cleanups.push(() => h.cleanupAsync());
+	cleanups.push(() => h.cleanup());
 	return h;
 }
 async function fixture() {

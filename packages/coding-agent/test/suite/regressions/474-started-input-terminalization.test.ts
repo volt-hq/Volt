@@ -49,7 +49,7 @@ describe("#474 live pre-commit client input failures are terminal", () => {
 		while (harnesses.length > 0)
 			await harnesses
 				.pop()!
-				.cleanupAsync()
+				.cleanup()
 				.catch(() => {});
 		await managerOwner.drain();
 		while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });

@@ -7,6 +7,7 @@ Rules:
 - Use the faux provider from `packages/ai/src/providers/faux.ts`
 - Do not use real provider APIs, real API keys, network calls, or paid tokens
 - Keep these tests CI-safe and deterministic
+- Always `await harness.cleanup()` in teardown: it waits for the session to close before removing the temp directory
 
 Organization:
 - Put broad lifecycle and characterization tests directly under `test/suite/`

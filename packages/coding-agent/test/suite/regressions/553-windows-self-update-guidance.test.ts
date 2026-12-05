@@ -69,7 +69,7 @@ afterEach(async () => {
 	process.argv[1] = originalArgv1;
 	process.chdir(originalCwd);
 	process.exitCode = originalExitCode;
-	await harness.cleanupAsync();
+	await harness.cleanup();
 });
 
 describe("#553 volt update on Windows for installs it cannot self-update", () => {

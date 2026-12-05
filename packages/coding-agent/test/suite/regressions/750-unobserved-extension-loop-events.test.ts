@@ -28,7 +28,7 @@ describe("regression #750: extension loop events no extension handles", () => {
 	afterEach(async () => {
 		harness?.session.dispose();
 		if (harness) await harness.session.waitForClosed();
-		harness?.cleanup();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

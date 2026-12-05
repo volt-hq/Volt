@@ -109,7 +109,7 @@ describe("#433 provider handoff diagnostics", () => {
 				expect(harness.faux.state.callCount).toBe(1);
 				expect(JSON.stringify(harness.session.messages)).not.toContain("prepared suggestion");
 			} finally {
-				await harness.cleanupAsync();
+				await harness.cleanup();
 			}
 		},
 	);
@@ -227,7 +227,7 @@ describe("#433 managed task result exposure", () => {
 			expect(harness.faux.state.callCount).toBe(1);
 		} finally {
 			release.resolve();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 });
@@ -273,7 +273,7 @@ describe("#433 host policy ownership", () => {
 			expect(() => registration.update(policy)).toThrow("removed");
 			expect(() => registration.invalidate()).toThrow("removed");
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 });
@@ -475,7 +475,7 @@ describe.each(["collection", "final validation"] as const)("#433 policy authoriz
 			release.resolve();
 			releaseB.resolve();
 			vi.useRealTimers();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 });

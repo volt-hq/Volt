@@ -26,7 +26,7 @@ const runtimes: TestClient[] = [];
 afterEach(async () => {
 	for (const runtime of runtimes.splice(0).reverse()) await runtime.dispose();
 	for (const manager of managers.splice(0).reverse()) await manager.closePersistence();
-	for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 });
 
 async function persistedHarness(): Promise<Harness> {

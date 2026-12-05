@@ -100,7 +100,7 @@ afterEach(async () => {
 		session.dispose();
 		await session.waitForClosed();
 	}
-	for (const item of harnesses.splice(0)) await item.cleanupAsync();
+	for (const item of harnesses.splice(0)) await item.cleanup();
 	for (const manager of managers.splice(0)) await manager.closePersistence();
 	vi.restoreAllMocks();
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });

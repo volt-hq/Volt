@@ -32,7 +32,7 @@ describe("regression #536: cooperative cancellation retains tool output", () => 
 				},
 			});
 			const harness = await createHarness({ tools: [bash] });
-			cleanups.push(() => harness.cleanupAsync());
+			cleanups.push(() => harness.cleanup());
 			cleanups.push(() => finishCleanup.resolve());
 			harness.setResponses([
 				fauxAssistantMessage(

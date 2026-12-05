@@ -65,7 +65,7 @@ describe("regression #5109: exclude tools", () => {
 			expect(harness.session.systemPrompt).not.toContain("- read:");
 			expect(harness.session.systemPrompt).not.toContain("ask_question");
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -84,7 +84,7 @@ describe("regression #5109: exclude tools", () => {
 			expect(harness.session.systemPrompt).not.toContain("- read:");
 			expect(harness.session.systemPrompt).not.toContain("ask_question");
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -97,7 +97,7 @@ describe("regression #5109: exclude tools", () => {
 			expect(harness.session.getActiveToolNames()).not.toContain("read");
 			expect(harness.session.systemPrompt).not.toContain("- read:");
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 });
