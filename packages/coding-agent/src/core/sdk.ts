@@ -17,6 +17,7 @@ import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefinition } from "./extensions/index.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
+import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
 import { accountInference, type InferenceAccounting } from "./inference-accounting.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { McpAuditLogger } from "./mcp/audit.ts";
@@ -158,6 +159,8 @@ export interface CreateAgentSessionOptions {
 	 * disposed, e.g. to release a pooled provider. Ignored when no provider is supplied.
 	 */
 	releaseGitContextProvider?: () => void;
+	/** Leases the Git context provider of a worktree the session moves its work into. A new provider by default. */
+	gitContextProviderFor?: GitContextProviderFactory;
 
 	/** Settings profile to apply when creating the default SettingsManager. */
 	profile?: string;
@@ -718,6 +721,7 @@ async function createAgentSessionWithTrackedResources(
 		...(options.gitContextProvider === undefined || options.releaseGitContextProvider === undefined
 			? {}
 			: { releaseGitContextProvider: options.releaseGitContextProvider }),
+		...(options.gitContextProviderFor === undefined ? {} : { gitContextProviderFor: options.gitContextProviderFor }),
 		cwd,
 		workRoot,
 		agentDir,

@@ -225,8 +225,10 @@ export interface SessionExtensionBindingHost {
 	readonly modelRegistry: ModelRegistry;
 	readonly modelSettings: ModelSettings;
 	readonly resourceLoader: ResourceLoader;
-	/** The session's working directory. */
+	/** The session's working directory: its home, which extensions see as `ctx.cwd`. */
 	readonly cwd: string;
+	/** The directory the conversation works in now (see `AgentSession.workDirectory`). */
+	workDirectory(): string;
 	/** The user's agent directory, where permission acknowledgments are stored. */
 	readonly agentDir: string;
 	/** The daemon's managed worktrees, in a conversation the daemon hosts. */
@@ -578,8 +580,9 @@ export class SessionExtensionBinding {
 
 	/**
 	 * The directory an extension's subagent runs in, canonical: inside the
-	 * conversation's working directory, or inside a managed worktree of the
-	 * conversation's repository (the same Git common directory).
+	 * conversation's working directory or the directory it works in now, or
+	 * inside a managed worktree of the conversation's repository (the same Git
+	 * common directory).
 	 */
 	private subagentCwd(cwd: unknown): string {
 		if (typeof cwd !== "string" || !isAbsolute(cwd)) {
@@ -594,6 +597,7 @@ export class SessionExtensionBinding {
 		}
 		if (!directory) throw new Error(`ctx.subagents.start: cwd ${JSON.stringify(cwd)} is not a directory`);
 		if (isPathInside(canonicalizePath(this.host.cwd), resolved)) return resolved;
+		if (isPathInside(canonicalizePath(this.host.workDirectory()), resolved)) return resolved;
 		const repository = (path: string): string | undefined => {
 			const commonGitDir = discoverGitWorktree(path)?.commonGitDir;
 			return commonGitDir === undefined ? undefined : canonicalizePath(commonGitDir);

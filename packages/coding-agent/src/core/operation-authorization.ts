@@ -79,6 +79,7 @@ const STATIC_RESOLVERS = new Map<string, ToolOperationResolver>([
 	["web_fetch", staticResolver("network.read")],
 	["edit", staticResolver("workspace.write")],
 	["write", staticResolver("workspace.write")],
+	["worktree", staticResolver("workspace.write")],
 	["bash", staticResolver("process.execute")],
 	["subagent", staticResolver("delegation.spawn")],
 	["update_plan", staticResolver("session.plan")],
