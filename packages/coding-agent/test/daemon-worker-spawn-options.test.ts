@@ -129,7 +129,8 @@ describe("TUI spawn options", () => {
 				{ HOME: "/home/user", PATH: "/bin" },
 			),
 		).toBe(key);
-		// Options left at their defaults are the same options; the daemon's credentials are never inputs.
+		// Options left at their defaults are the same options; the daemon's credentials and a terminal's resume
+		// token are never inputs.
 		expect(
 			workerCompatibilityKey(
 				tuiSpec({ config: { tools: ["read"], extensions: ["/ext/a.ts"], noExtensions: false, flags: {} } }),
@@ -137,6 +138,7 @@ describe("TUI spawn options", () => {
 					PATH: "/bin",
 					HOME: "/home/user",
 					VOLT_IROH_RELAY_AUTH_TOKEN: "secret",
+					OSC7577_TOKEN: "terminal",
 				},
 			),
 		).toBe(key);
@@ -199,13 +201,14 @@ describe("TUI spawn options", () => {
 		expect(differingSpawnOnlyOptions({}, tuiSpec({ config: { trust: false } }))).toEqual(["trust"]);
 	});
 
-	it("runs a worker with its opener's environment less the daemon's credentials, in the daemon's agent directory", () => {
+	it("runs a worker with its opener's environment less the daemon's credentials and a terminal's resume token, in the daemon's agent directory", () => {
 		expect(
 			workerEnvironment("/agent", {
 				PATH: "/bin",
 				VOLT_CODING_AGENT_DIR: "/elsewhere",
 				VOLT_IROH_RELAY_AUTH_TOKEN: "relay",
 				VOLT_PUSH_RELAY_AUTH_TOKEN: "push",
+				OSC7577_TOKEN: "terminal",
 			}),
 		).toEqual({ PATH: "/bin", VOLT_CODING_AGENT_DIR: "/agent" });
 	});

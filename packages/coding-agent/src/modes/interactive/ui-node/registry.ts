@@ -65,6 +65,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { getMarkdownTheme, highlightCode, theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
+import { railPrefix } from "../components/rail.ts";
 import { formSubmitIntent, type UiIntentSink } from "./intents.ts";
 import { TUI_SEMANTIC_THEME } from "./semantic-theme.ts";
 
@@ -77,6 +78,8 @@ export interface UiNodeViewOptions {
 	readonly imageWidthCells?: number;
 	/** Show every line of terminal nodes instead of their newest 12, as tool cards do. */
 	readonly fullTerminals?: boolean;
+	/** Most rows one terminal line wraps to; the rest of a longer line is cut. Defaults to no bound. */
+	readonly terminalRowsPerLine?: number;
 	/** How the views style semantic tokens; the TUI theme's tokens by default. */
 	readonly semanticTheme?: SemanticTheme;
 }
@@ -133,7 +136,7 @@ class KeyValueView implements Component {
 			const prefix = truncateToWidth(`${label}: `, Math.max(1, Math.floor(width / 2)), "…");
 			const indent = visibleWidth(prefix);
 			const value = wrapStyledText(item.value, Math.max(1, width - indent), this.semantic);
-			lines.push(...value.map((line, index) => `${index === 0 ? prefix : " ".repeat(indent)}${line}`));
+			for (const [index, line] of value.entries()) lines.push(`${index === 0 ? prefix : " ".repeat(indent)}${line}`);
 		}
 		return createRenderFrame(lines);
 	}
@@ -273,11 +276,13 @@ export function isRenderVolatile(nodes: readonly UiNode[]): boolean {
 	});
 }
 
-/** How long a step ran, or runs so far while active; undefined for an untimed step. */
+/** How long a step ran, or runs so far while active (in whole seconds); undefined for an untimed step. */
 function stepDuration(step: ProgressStep, now: number): string | undefined {
 	if (step.startedAt === undefined) return undefined;
-	const end = step.endedAt ?? (step.status === "active" ? now : undefined);
-	return end === undefined ? undefined : formatDuration(Math.max(0, end - step.startedAt));
+	if (step.endedAt !== undefined) return formatDuration(Math.max(0, step.endedAt - step.startedAt));
+	return step.status === "active"
+		? formatDuration(Math.max(0, now - step.startedAt), { wholeSeconds: true })
+		: undefined;
 }
 
 function barProps(node: Extract<UiProgressNode, { kind: "determinate" }>) {
@@ -323,7 +328,7 @@ class CodeView implements Component {
 
 	render(width: number): RenderFrame {
 		if (this.cache?.width === width) return this.cache.frame;
-		const gutter = theme.fg("mdCodeBlockBorder", "│ ");
+		const gutter = railPrefix("mdCodeBlockBorder");
 		const code = this.node.code.replace(/\t/g, "   ");
 		const lines = highlightCode(code, this.node.language)
 			.flatMap((line) => wrapTextWithAnsi(line, Math.max(1, width - 2)))
@@ -561,12 +566,13 @@ class FormView extends Form {
 	}
 }
 
-function terminalProps(node: UiTerminalNode, full: boolean) {
+function terminalProps(node: UiTerminalNode, full: boolean, rowsPerLine: number | undefined) {
 	return {
 		lines: node.lines,
 		omittedLines: node.omittedLines,
 		maxLines: UI_NODE_TERMINAL_MAX_LINES,
 		...(full ? {} : { maxVisibleRows: TERMINAL_VISIBLE_ROWS }),
+		...(rowsPerLine === undefined ? {} : { maxRowsPerLine: rowsPerLine }),
 	};
 }
 
@@ -585,6 +591,7 @@ export function createUiNodeRegistry(options: UiNodeViewOptions = {}): ViewRegis
 	const showImages = options.showImages ?? true;
 	const imageWidthCells = Math.max(1, Math.floor(options.imageWidthCells ?? IMAGE_MAX_WIDTH_CELLS));
 	const fullTerminals = options.fullTerminals === true;
+	const { terminalRowsPerLine } = options;
 	const registry = new ViewRegistry<UiNode>();
 	registry.register("text", {
 		create: (node) => new StyledTextView(semantic, node.text, textToken(node)),
@@ -638,10 +645,14 @@ export function createUiNodeRegistry(options: UiNodeViewOptions = {}): ViewRegis
 	});
 	registry.register("terminal", {
 		create: (node) =>
-			new TitledView(semantic, new TerminalOutput(semantic, terminalProps(node, fullTerminals)), node.title),
+			new TitledView(
+				semantic,
+				new TerminalOutput(semantic, terminalProps(node, fullTerminals, terminalRowsPerLine)),
+				node.title,
+			),
 		update: (view, node) => {
 			view.setTitle(node.title);
-			view.body.setProps(terminalProps(node, fullTerminals));
+			view.body.setProps(terminalProps(node, fullTerminals, terminalRowsPerLine));
 		},
 	});
 	registry.register("code", {

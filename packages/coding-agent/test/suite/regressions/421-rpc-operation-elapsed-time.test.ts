@@ -29,7 +29,7 @@ afterEach(async () => {
 	vi.useRealTimers();
 	for (const client of clients.splice(0)) await client.stop();
 	for (const target of hosts.splice(0)) await target.host.dispose();
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	vi.restoreAllMocks();
 });
 
@@ -74,7 +74,7 @@ describe("#421 authoritative timing on reconnect", () => {
 				{
 					cwd: harness.tempDir,
 					projectCwd: harness.tempDir,
-					lexicalProjectCwd: harness.tempDir,
+					workRoot: harness.tempDir,
 					agentDir: harness.tempDir,
 					authStorage: harness.authStorage,
 					settingsManager: harness.settingsManager,

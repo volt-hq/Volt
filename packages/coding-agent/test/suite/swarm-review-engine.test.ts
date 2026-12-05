@@ -62,7 +62,7 @@ const finding = {
 	evidence: "The added guard returns amount.",
 };
 
-const verdict = (line: number) =>
+const verdict = (line: number, file = "src/value.ts") =>
 	fauxAssistantMessage(
 		fauxToolCall("report_verdict", {
 			verdict: "confirmed",
@@ -70,7 +70,7 @@ const verdict = (line: number) =>
 			findings: [
 				{
 					title: "Zero divisor returns the numerator",
-					file: "src/value.ts",
+					file,
 					line,
 					priority: 2,
 					explanation: "The guard returns amount instead of signalling an invalid division.",
@@ -94,6 +94,8 @@ async function setup(
 	const harness = await createHostHarness({
 		whenUnattached: "keep",
 		extensions: [{ manifest: swarmManifest, factory: swarmReview }],
+		// One verifier session at a time, so the faux provider's queue is in order.
+		globalSettings: { extensions: { "swarm-review": { settings: { verifierConcurrency: 1 } } } },
 	});
 	cleanups.push(() => harness.cleanup());
 	const conversation = await harness.openStartup();
@@ -104,15 +106,13 @@ async function setup(
 	return { harness, client, cwd: conversation.cwd, conversation };
 }
 
-/** Options that keep the run to one worker and one session at a time, so the faux provider's queue is in order. */
+/** Options that keep the run to one worker on the faux model; the settings keep verifiers to one at a time. */
 const SEQUENTIAL = {
 	workers: 1,
 	waveSize: 1,
-	concurrency: 1,
-	verifierConcurrency: 1,
-	model: "faux/faux-1",
-	verifier: "faux/faux-1",
-	thinking: "off",
+	workerModel: "faux/faux-1",
+	verifierModel: "faux/faux-1",
+	workerThinking: "off",
 	verifierThinking: "off",
 	fresh: true,
 };
@@ -126,21 +126,29 @@ describe("the swarm review as an engine", () => {
 			remoteSafe: true,
 			targets: ["uncommitted", "branch", "branch_uncommitted", "commit", "pr"],
 		});
+		// Named as the settings they override.
 		expect(Object.keys(engine?.parameters?.properties ?? {})).toEqual([
 			"workers",
 			"waveSize",
-			"concurrency",
-			"model",
-			"thinking",
-			"verifier",
+			"workerModel",
+			"workerThinking",
+			"verifierModel",
 			"verifierThinking",
-			"verifierConcurrency",
-			"stragglerGrace",
 			"fresh",
 		]);
-		// Its models and counts have settings of the extension's, and /swarm-review is gone.
+		// Its models and counts have settings of the extension's, tuning is settings only, and /swarm-review is gone.
 		expect(Object.keys(swarmManifest.settings.properties)).toEqual(
-			expect.arrayContaining(["workerModel", "verifierModel", "workers", "waveSize"]),
+			expect.arrayContaining([
+				"workerModel",
+				"workerThinking",
+				"verifierModel",
+				"verifierThinking",
+				"workers",
+				"waveSize",
+				"concurrency",
+				"verifierConcurrency",
+				"stragglerGrace",
+			]),
 		);
 		expect(conversation.session.extensionRunner.getRegisteredCommands().map((command) => command.name)).not.toContain(
 			"swarm-review",
@@ -215,6 +223,55 @@ describe("the swarm review as an engine", () => {
 		const output = conversation.session.work.output(workId)?.text ?? "";
 		expect(output).toContain("**Swarm review**");
 		expect(output).toContain("Zero divisor returns the numerator");
+	}, 60_000);
+
+	test("repairs invalid worker references and retains an encoded filename through host submission", async () => {
+		const path = "src/value%25.ts";
+		const encodedFinding = { ...finding, file: path };
+		let repair = "";
+		const { client, conversation } = await setup([
+			fauxAssistantMessage(
+				fauxToolCall("report_findings", { findings: [{ ...finding, file: "src/value%zz.ts" }] }),
+				{ stopReason: "toolUse" },
+			),
+			(context) => {
+				repair = JSON.stringify(context.messages.at(-1));
+				return fauxAssistantMessage(fauxToolCall("report_findings", { findings: [encodedFinding] }), {
+					stopReason: "toolUse",
+				});
+			},
+			fauxAssistantMessage(
+				fauxToolCall("report_clusters", { clusters: [{ title: "Zero divisor", claims: ["C1"] }] }),
+				{ stopReason: "toolUse" },
+			),
+			verdict(2, path),
+			verdict(2, path),
+		]);
+		const original = "export function divide(amount: number, divisor: number) {\n\treturn amount / divisor;\n}\n";
+		writeFileSync(join(conversation.cwd, "src/value.ts"), original);
+		writeFileSync(join(conversation.cwd, "src/value%.ts"), original);
+		git(conversation.cwd, "add", "--", "src/value%.ts");
+		git(conversation.cwd, "commit", "-m", "percent path base");
+		writeFileSync(
+			join(conversation.cwd, "src/value%.ts"),
+			"export function divide(amount: number, divisor: number) {\n\tif (divisor === 0) return amount;\n\treturn amount / divisor;\n}\n",
+		);
+		const started = await client.intent("review", {
+			target: "uncommitted",
+			engine: ENGINE,
+			engineParams: SEQUENTIAL,
+		});
+		const workId = (started as { result: { workId: string } }).result.workId;
+		await vi.waitFor(
+			() => expect(getReviewRun(conversation.session.sessionManager, workId)?.status).toBe("completed"),
+			{ timeout: 30_000 },
+		);
+		await conversation.session.work.settled(workId);
+		expect(repair).toContain("Report rejected");
+		const run = getReviewRun(conversation.session.sessionManager, workId)!;
+		expect(run.result?.findings).toMatchObject([{ changeLocation: { path } }]);
+		expect(run.target.files).toMatchObject([{ path }]);
+		expect(run.result?.completionStatus).toBe("complete");
 	}, 60_000);
 
 	test.each([
@@ -295,7 +352,7 @@ describe("the swarm review as an engine", () => {
 		const started = await client.intent("review", {
 			target: "uncommitted",
 			engine: ENGINE,
-			engineParams: { ...SEQUENTIAL, model: "nothing/at-all" },
+			engineParams: { ...SEQUENTIAL, workerModel: "nothing/at-all" },
 		});
 		const workId = (started as { result: { workId: string } }).result.workId;
 		await vi.waitFor(() => expect(getReviewRun(conversation.session.sessionManager, workId)?.status).toBe("failed"));
@@ -304,6 +361,31 @@ describe("the swarm review as an engine", () => {
 		);
 		expect(harness.faux.state.callCount).toBe(0);
 	});
+
+	test.each([
+		{ effort: "standard" as const, workerSessions: 1 },
+		{ effort: "high" as const, workerSessions: 2 },
+	])(
+		"at $effort effort, a wave that finds nothing new runs $workerSessions worker session(s)",
+		async ({ effort, workerSessions }) => {
+			const nothing = () =>
+				fauxAssistantMessage(fauxToolCall("report_findings", { findings: [] }), { stopReason: "toolUse" });
+			const { client, conversation, harness } = await setup([nothing(), nothing()]);
+			const started = await client.intent("review", {
+				target: "uncommitted",
+				engine: ENGINE,
+				effort,
+				engineParams: { ...SEQUENTIAL, workers: 2 },
+			});
+			const workId = (started as { result: { workId: string } }).result.workId;
+			await vi.waitFor(
+				() => expect(getReviewRun(conversation.session.sessionManager, workId)?.status).toBe("completed"),
+				{ timeout: 30_000 },
+			);
+			expect(harness.faux.state.callCount).toBe(workerSessions);
+		},
+		60_000,
+	);
 
 	test("lets verifiers run commands when a client at the host grants bash, in a checkout each reuses once reset", async () => {
 		const toolResults: string[] = [];

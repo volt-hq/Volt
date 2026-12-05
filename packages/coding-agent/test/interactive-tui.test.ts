@@ -103,7 +103,7 @@ describe("createInteractiveTui", () => {
 		stableUi = createInteractiveTuiReference(() => context.renderer);
 		context.ui = stableUi;
 		const prototype = InteractiveMode.prototype as unknown as {
-			switchTuiMode(this: typeof context, mode: TuiMode, restoreProgress?: boolean): boolean;
+			switchTuiMode(this: typeof context, mode: TuiMode, startRenderer?: boolean): boolean;
 			stopInteractiveTui(this: typeof context, output: "transcript" | "resume-hint"): void;
 		};
 
@@ -111,7 +111,7 @@ describe("createInteractiveTui", () => {
 		await terminal.waitForRender();
 		invalidatedModes.length = 0;
 		context.sessionRenderSuspension = stableUi.suspendRendering();
-		expect(prototype.switchTuiMode.call(context, "fullscreen", false)).toBe(true);
+		expect(prototype.switchTuiMode.call(context, "fullscreen")).toBe(true);
 		await terminal.waitForRender();
 
 		expect(stableUi.mode).toBe("fullscreen");
@@ -176,7 +176,7 @@ describe("createInteractiveTui", () => {
 				focus: Component | null,
 				forceRender?: boolean,
 			): void;
-			switchTuiMode(this: typeof context, mode: TuiMode, restoreProgress?: boolean): boolean;
+			switchTuiMode(this: typeof context, mode: TuiMode, startRenderer?: boolean): boolean;
 		};
 
 		renderer.addChild(image);
@@ -185,7 +185,7 @@ describe("createInteractiveTui", () => {
 			await terminal.waitForRender();
 			prototype.activateView.call(context, temporaryView, null);
 			await terminal.waitForRender();
-			expect(prototype.switchTuiMode.call(context, "fullscreen", false)).toBe(true);
+			expect(prototype.switchTuiMode.call(context, "fullscreen")).toBe(true);
 			await terminal.waitForRender();
 
 			let writeStart = terminal.writes.length;
@@ -197,7 +197,7 @@ describe("createInteractiveTui", () => {
 
 			prototype.activateView.call(context, temporaryView, null);
 			await terminal.waitForRender();
-			expect(prototype.switchTuiMode.call(context, "regular", false)).toBe(true);
+			expect(prototype.switchTuiMode.call(context, "regular")).toBe(true);
 			await terminal.waitForRender();
 
 			writeStart = terminal.writes.length;
@@ -271,7 +271,7 @@ describe("createInteractiveTui", () => {
 		});
 		context.ui = createInteractiveTuiReference(() => context.renderer);
 		const prototype = InteractiveMode.prototype as unknown as {
-			switchTuiMode(this: typeof context, mode: TuiMode, restoreProgress?: boolean): boolean;
+			switchTuiMode(this: typeof context, mode: TuiMode, startRenderer?: boolean): boolean;
 		};
 
 		previousRenderer.start();
@@ -281,7 +281,7 @@ describe("createInteractiveTui", () => {
 			expect(previousRenderer.hasOverlay()).toBe(initiallyVisible);
 			expect(previousRenderer.hasOverlayEntries).toBe(true);
 
-			const switched = prototype.switchTuiMode.call(context, "fullscreen", false);
+			const switched = prototype.switchTuiMode.call(context, "fullscreen");
 			await terminal.waitForRender();
 			makeVisible();
 

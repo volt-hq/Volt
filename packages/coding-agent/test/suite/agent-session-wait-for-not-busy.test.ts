@@ -40,7 +40,7 @@ describe("AgentSession.waitForNotBusy", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
-		for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	});
 
 	async function create(options: Parameters<typeof createHarness>[0] = {}): Promise<Harness> {

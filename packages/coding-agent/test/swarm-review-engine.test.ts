@@ -1,19 +1,45 @@
 /**
- * The swarm review engine's pure parts: how it packs the host's hunks into shards, maps verified findings onto the
- * host's report shapes, resolves its options, and reads base files through the host. The engine as a whole runs in
- * test/suite/swarm-review-engine.test.ts.
+ * The swarm review engine's pure parts: how it lays out the host's hunks for each worker, what its workers reviewed,
+ * how it maps verified findings onto the host's report shapes, resolves its options, writes its report, and reads
+ * base files through the host. The engine as a whole runs in test/suite/swarm-review-engine.test.ts.
  */
 
-import type { ReviewEngineChangedFile, ReviewEngineContext } from "@hansjm10/volt-coding-agent";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { ReviewEngineChangedFile, ReviewEngineContext, ToolDefinition } from "@hansjm10/volt-coding-agent";
 import { Check } from "typebox/value";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { createBaseReader } from "../../../.volt/extensions/swarm-review/base.ts";
+import { loadContextFiles } from "../../../.volt/extensions/swarm-review/context-files.ts";
 import { resolveOptions } from "../../../.volt/extensions/swarm-review/index.ts";
-import type { ReportedFinding } from "../../../.volt/extensions/swarm-review/report.ts";
+import { loadDismissals, recordDismissals } from "../../../.volt/extensions/swarm-review/memory.ts";
+import {
+	buildReport,
+	discoveryCoverage,
+	type ReportedFinding,
+	reportSummary,
+} from "../../../.volt/extensions/swarm-review/report.ts";
 import { buildSubmission, candidateFor, slug } from "../../../.volt/extensions/swarm-review/submit.ts";
-import { MAX_SHARD_BYTES, packShards } from "../../../.volt/extensions/swarm-review/target.ts";
-import type { Candidate, Cluster, SwarmState } from "../../../.volt/extensions/swarm-review/types.ts";
+import {
+	DIFF_PAGE_BYTES,
+	layoutDiff,
+	MAX_INLINE_BYTES,
+	pageCount,
+} from "../../../.volt/extensions/swarm-review/target.ts";
+import { canonicalHeadPath, createRepositoryTools } from "../../../.volt/extensions/swarm-review/tools.ts";
+import type {
+	Candidate,
+	Cluster,
+	PassState,
+	ReviewTarget,
+	SwarmSetup,
+	SwarmState,
+	WorkerState,
+} from "../../../.volt/extensions/swarm-review/types.ts";
 import { ReviewCandidateReportSchema, ReviewVerificationReportSchema } from "../src/core/review-report.ts";
+import { type ReviewSnapshot, resolveReviewSnapshot } from "../src/core/review-snapshot.ts";
+import { createByteReviewRepository, BYTE_REVIEW_PATHS as P } from "./utilities/byte-review-repository.ts";
 
 function file(
 	path: string,
@@ -38,12 +64,15 @@ function file(
 	};
 }
 
-describe("packing the host's hunks into shards", () => {
-	it("keeps a small change in one shard, with each file's hunks and sizes", () => {
-		const { shards, fileHunks, hunkBytes } = packShards([file("a.ts", [100, 200]), file("b.ts", [50])]);
-		expect(shards).toEqual([
-			{ index: 0, files: ["a.ts", "b.ts"], hunkIds: ["a.ts#0", "a.ts#1", "b.ts#0"], partialFiles: [] },
+describe("laying out the change for every worker", () => {
+	it("carries a small change in the prompt whole, with each file's hunks and sizes", () => {
+		const { hunkIds, inlineHunkIds, pagedFiles, fileHunks, hunkBytes } = layoutDiff([
+			file("a.ts", [100, 200]),
+			file("b.ts", [50]),
 		]);
+		expect(hunkIds).toEqual(["a.ts#0", "a.ts#1", "b.ts#0"]);
+		expect(inlineHunkIds).toEqual(hunkIds);
+		expect(pagedFiles).toEqual([]);
 		expect(fileHunks).toEqual(
 			new Map([
 				["a.ts", ["a.ts#0", "a.ts#1"]],
@@ -53,29 +82,68 @@ describe("packing the host's hunks into shards", () => {
 		expect(hunkBytes.get("a.ts#1")).toBe(200);
 	});
 
-	it("starts a new shard when the next hunk would not fit, and splits a file's hunks across shards", () => {
-		const half = MAX_SHARD_BYTES / 2 - 600;
-		const { shards } = packShards([file("a.ts", [half, half]), file("b.ts", [half, half])]);
-		expect(shards.map((shard) => shard.hunkIds)).toEqual([
-			["a.ts#0", "a.ts#1"],
-			["b.ts#0", "b.ts#1"],
-		]);
-		const split = packShards([file("a.ts", [half, half, half])]);
-		expect(split.shards.map((shard) => shard.hunkIds)).toEqual([["a.ts#0", "a.ts#1"], ["a.ts#2"]]);
-		expect(split.shards.map((shard) => shard.files)).toEqual([["a.ts"], ["a.ts"]]);
+	it("pages a file that no longer fits whole, and keeps carrying later files that do", () => {
+		const half = MAX_INLINE_BYTES / 2 - 600;
+		const layout = layoutDiff([file("a.ts", [half]), file("b.ts", [half, half]), file("c.ts", [half - 1_000])]);
+		// Every worker reviews every hunk; only how they reach it differs.
+		expect(layout.hunkIds).toEqual(["a.ts#0", "b.ts#0", "b.ts#1", "c.ts#0"]);
+		expect(layout.inlineHunkIds).toEqual(["a.ts#0", "c.ts#0"]);
+		expect(layout.pagedFiles).toEqual(["b.ts"]);
 	});
 
-	it("gives a hunk too large for any shard a shard of its own and marks its file partial", () => {
-		const { shards } = packShards([file("a.ts", [10]), file("big.ts", [MAX_SHARD_BYTES + 1]), file("c.ts", [10])]);
-		expect(shards.map((shard) => ({ files: shard.files, partial: shard.partialFiles }))).toEqual([
-			{ files: ["a.ts"], partial: [] },
-			{ files: ["big.ts"], partial: ["big.ts"] },
-			{ files: ["c.ts"], partial: [] },
-		]);
+	it("pages a file with a hunk larger than the prompt's budget", () => {
+		const layout = layoutDiff([file("a.ts", [10]), file("big.ts", [MAX_INLINE_BYTES + 1]), file("c.ts", [10])]);
+		expect(layout.inlineHunkIds).toEqual(["a.ts#0", "c.ts#0"]);
+		expect(layout.pagedFiles).toEqual(["big.ts"]);
+	});
+
+	it("counts the review_diff pages it takes to read files whole, each file on its own", () => {
+		const layout = layoutDiff([file("big.ts", [DIFF_PAGE_BYTES * 2]), file("small.ts", [10])]);
+		expect(pageCount(layout, ["big.ts"])).toBe(3);
+		expect(pageCount(layout, ["small.ts"])).toBe(1);
+		expect(pageCount(layout, ["big.ts", "small.ts"])).toBe(4);
+		expect(pageCount(layout, [])).toBe(0);
 	});
 
 	it("holds nothing for no files", () => {
-		expect(packShards([]).shards).toEqual([]);
+		expect(layoutDiff([])).toMatchObject({ hunkIds: [], inlineHunkIds: [], pagedFiles: [] });
+	});
+});
+
+describe("what the workers reviewed", () => {
+	const layout = layoutDiff([file("a.ts", [1, 1]), file("b.ts", [1])]);
+	const worker = (status: WorkerState["status"], missedHunks: string[]): WorkerState => ({
+		index: 0,
+		wave: 1,
+		missedHunks,
+		status,
+		toolCalls: 0,
+		turns: 0,
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 },
+		candidates: [],
+		dropped: 0,
+	});
+
+	it("counts a finished worker that read every hunk as a full review", () => {
+		expect(discoveryCoverage(layout, [worker("done", []), worker("done", ["b.ts#0"])])).toEqual({
+			completed: 2,
+			fullReviews: 1,
+			unreviewedFiles: [],
+		});
+	});
+
+	it("counts no full review when workers read the change only between them", () => {
+		expect(discoveryCoverage(layout, [worker("done", ["a.ts#1"]), worker("done", ["b.ts#0"])])).toEqual({
+			completed: 2,
+			fullReviews: 0,
+			unreviewedFiles: [],
+		});
+	});
+
+	it("names the files with a hunk no finished worker read, ignoring workers that did not finish", () => {
+		const workers = [worker("done", ["b.ts#0"]), worker("done", ["a.ts#0", "b.ts#0"]), worker("failed", [])];
+		expect(discoveryCoverage(layout, workers)).toEqual({ completed: 2, fullReviews: 0, unreviewedFiles: ["b.ts"] });
+		expect(discoveryCoverage(layout, [worker("failed", [])]).unreviewedFiles).toEqual(["a.ts", "b.ts"]);
 	});
 });
 
@@ -218,7 +286,7 @@ describe("a verified finding as the host's candidate", () => {
 
 const context = {
 	summary: "1 confirmed finding(s).",
-	shardCount: 1,
+	fullReviews: 2,
 	unreviewedFiles: [],
 	completedWorkers: 2,
 	limitations: [],
@@ -263,19 +331,25 @@ describe("the result the engine submits", () => {
 		expect(result.verification).toMatchObject({ assessment: "complete", decisions: [] });
 	});
 
-	it("is incomplete, naming what was left open, when verifiers disagreed or part of the diff had no worker", () => {
+	it("is incomplete, naming what was left open, when verifiers disagreed or no worker reviewed the whole change", () => {
 		const open = (outcome: Cluster["outcome"]) => cluster({ id: outcome, outcome });
 		const result = buildSubmission(
 			state([open("disputed"), open("uncertain"), open("unverified")], {
 				waves: [{ wave: 2, workers: 3, candidates: 0, newClusters: 0, clusteringFallback: false, failed: true }],
 			}),
 			[],
-			{ ...context, shardCount: 3, unreviewedFiles: ["a.ts", "b.ts"] },
+			{ ...context, fullReviews: 0, unreviewedFiles: ["a.ts", "b.ts"] },
 		);
 		expect(result.verification.assessment).toBe("incomplete");
 		expect(result.verification.challenge).toBe(
-			"Left open: 1 cluster(s) where the verifiers disagreed; 1 cluster(s) the verifiers could not settle; 1 cluster(s) no verifier finished; every worker in wave 2 failed; 2 file(s) in a part of the diff (of 3) had no successful worker.",
+			"Left open: 1 cluster(s) where the verifiers disagreed; 1 cluster(s) the verifiers could not settle; 1 cluster(s) no verifier finished; every worker in wave 2 failed; no successful worker reviewed the whole change; 2 file(s) had diff no successful worker read.",
 		);
+		// Workers that read the change only between them are no independent review of all of it.
+		const between = buildSubmission(state([]), [], { ...context, fullReviews: 0 });
+		expect(between.verification).toMatchObject({
+			assessment: "incomplete",
+			challenge: "Left open: no successful worker reviewed the whole change.",
+		});
 		expect(Check(ReviewVerificationReportSchema, result.verification)).toBe(true);
 		// A cluster the verifiers rejected or the memory suppressed settles nothing open.
 		const settled = buildSubmission(state([open("rejected"), open("suppressed"), open("single")]), [], context);
@@ -322,7 +396,7 @@ describe("the result the engine submits", () => {
 describe("the options of a run", () => {
 	const engine = (
 		params: Record<string, string | boolean | number>,
-		controls: { focus?: string; scope?: string[] } = {},
+		controls: { focus?: string; scope?: string[]; effort?: string } = {},
 		tools: string[] = [],
 	) =>
 		({
@@ -343,6 +417,7 @@ describe("the options of a run", () => {
 			fresh: false,
 			scope: [],
 		});
+		expect(resolveOptions(engine({}), {})).not.toHaveProperty("stragglerGrace");
 		expect(
 			resolveOptions(engine({}), { workers: 12, waveSize: 4, workerThinking: "low", verifierConcurrency: 3 }),
 		).toMatchObject({
@@ -356,24 +431,44 @@ describe("the options of a run", () => {
 
 	it("lets a parameter win over a setting, and keeps the wave within the workers", () => {
 		expect(
-			resolveOptions(
-				engine({
-					workers: 3,
-					waveSize: 20,
-					concurrency: 2,
-					thinking: "high",
-					fresh: true,
-					stragglerGrace: 40,
-				}),
-				{ workers: 12 },
-			),
+			resolveOptions(engine({ workers: 3, waveSize: 20, workerThinking: "high", fresh: true }), { workers: 12 }),
 		).toMatchObject({
 			workers: 3,
 			waveSize: 3,
-			concurrency: 2,
 			thinking: "high",
 			fresh: true,
+		});
+	});
+
+	it("takes concurrency and straggler grace from settings only", () => {
+		expect(resolveOptions(engine({}), { concurrency: 2, verifierConcurrency: 1, stragglerGrace: 40 })).toMatchObject({
+			concurrency: 2,
+			verifierConcurrency: 1,
 			stragglerGrace: 40,
+		});
+		expect(resolveOptions(engine({ concurrency: 2, verifierConcurrency: 1, stragglerGrace: 40 }), {})).toMatchObject({
+			concurrency: 10,
+			verifierConcurrency: 6,
+		});
+		expect(resolveOptions(engine({ stragglerGrace: 40 }), {})).not.toHaveProperty("stragglerGrace");
+	});
+
+	it("runs one wave at low effort unless the run sets the workers, and every wave at high effort", () => {
+		expect(resolveOptions(engine({}), {})).toMatchObject({ workers: 30, waveSize: 10, stopWhenSaturated: true });
+		expect(resolveOptions(engine({}, { effort: "low" }), {})).toMatchObject({
+			workers: 10,
+			waveSize: 10,
+			stopWhenSaturated: true,
+		});
+		// Low effort never raises a smaller budget, and an explicit worker count still wins.
+		expect(resolveOptions(engine({}, { effort: "low" }), { workers: 6 })).toMatchObject({ workers: 6, waveSize: 6 });
+		expect(resolveOptions(engine({ workers: 20 }, { effort: "low" }), {})).toMatchObject({
+			workers: 20,
+			waveSize: 10,
+		});
+		expect(resolveOptions(engine({}, { effort: "high" }), {})).toMatchObject({
+			workers: 30,
+			stopWhenSaturated: false,
 		});
 	});
 
@@ -396,10 +491,212 @@ describe("the options of a run", () => {
 			workers: 30,
 			thinking: "max",
 		});
-		expect(resolveOptions(engine({ model: "faux/faux-1", verifier: "" }), {})).toMatchObject({
+		expect(resolveOptions(engine({ workerModel: "faux/faux-1", verifierModel: "" }), {})).toMatchObject({
 			model: "faux/faux-1",
 		});
-		expect(resolveOptions(engine({ verifier: "" }), {})).not.toHaveProperty("verifier");
+		expect(resolveOptions(engine({ verifierModel: "" }), {})).not.toHaveProperty("verifier");
+	});
+});
+
+describe("the report", () => {
+	const usage = (cost: number) => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost });
+	const pass = (cost: number): PassState => ({ status: "done", toolCalls: 0, turns: 1, usage: usage(cost) });
+	const worker = (index: number, cost: number, missedHunks: string[] = []): WorkerState => ({
+		...pass(cost),
+		index,
+		wave: 1,
+		missedHunks,
+		candidates: [],
+		dropped: 0,
+	});
+	const confirmed = cluster({
+		verifiers: [pass(1), pass(1.5)],
+		verdicts: [
+			{ verdict: "confirmed", reason: "Guard returns amount.", findings: [reported()] },
+			{ verdict: "confirmed", reason: "Read the branch.", findings: [reported()] },
+		],
+	});
+	const rejected = cluster({
+		id: "K2",
+		title: "Overflow",
+		outcome: "rejected",
+		verdicts: [
+			{ verdict: "rejected", reason: "Bounded input.", findings: [] },
+			{ verdict: "rejected", reason: "Bounded input.", findings: [] },
+		],
+	});
+	const suppressed = cluster({
+		id: "K3",
+		title: "Old issue",
+		outcome: "suppressed",
+		verdicts: [],
+		suppressedBy: { title: "Old issue", reason: "Intended." },
+	});
+	const setup = {
+		options: { workers: 2, waveSize: 2, thinking: "max", verifierThinking: "high", exec: false },
+		target: {
+			description: "uncommitted changes",
+			scope: [],
+			...layoutDiff([file("src/value.ts", [100])]),
+			submodules: false,
+		},
+		workerModel: { provider: "faux", id: "worker" },
+		verifierModel: { provider: "faux", id: "verifier" },
+		engine: { target: { controls: { includeOptional: true } } },
+	} as unknown as SwarmSetup;
+
+	it("counts only the outcomes some cluster had, leads the cost with its total, and says how to undo the memory", () => {
+		const run = state([confirmed, rejected, suppressed], {
+			workers: [worker(0, 0.5), worker(1, 0.5)],
+			clusterPasses: [pass(0.25)],
+			waves: [{ wave: 1, workers: 2, candidates: 2, newClusters: 2, clusteringFallback: false }],
+		});
+		const { markdown, findings } = buildReport(setup, run, 65_000, 2);
+		expect(findings).toHaveLength(1);
+		expect(markdown).toContain(": **1 confirmed finding(s)**, 1 rejected, 1 suppressed");
+		expect(markdown).not.toContain("disputed");
+		expect(markdown).not.toContain("uncertain");
+		expect(markdown).toContain("Estimated cost: $3.75 (workers $1.00 · clustering $0.25 · verifiers $2.50) · 1m 5s");
+		expect(markdown).toContain("Rerun with `--fresh` to verify them again.");
+		expect(markdown).toContain("Remembered 2 rejected issue(s) for future reviews; `--fresh` ignores them.");
+	});
+
+	it("says how many workers reviewed the whole change, and names what none of them read", () => {
+		const paged = {
+			...setup,
+			target: { ...setup.target, ...layoutDiff([file("big.ts", [MAX_INLINE_BYTES + 1])]) },
+		} as SwarmSetup;
+		const whole = buildReport(paged, state([], { workers: [worker(0, 0), worker(1, 0, ["big.ts#0"])] }), 1_000, 0);
+		expect(whole.markdown).toContain(
+			"1 of 2 workers reviewed the whole change; the diffs of 1 file(s) did not fit the prompt and were paged.",
+		);
+		expect(whole.markdown).not.toContain("Not reviewed");
+		const none = buildReport(paged, state([], { workers: [worker(0, 0, ["big.ts#0"])] }), 1_000, 0);
+		expect(none.markdown).toContain(
+			"**Not reviewed:** no finished worker read the whole diff of 1 file(s) (big.ts).",
+		);
+		// A change every worker's prompt carries whole needs no word on it.
+		const inline = buildReport(setup, state([], { workers: [worker(0, 0)] }), 1_000, 0);
+		expect(inline.markdown).not.toContain("reviewed the whole change");
+	});
+
+	it("summarizes without the outcomes no cluster had", () => {
+		expect(reportSummary(state([]), [])).toBe("0 confirmed finding(s).");
+		expect(reportSummary(state([confirmed, rejected]), [reported()])).toBe(
+			"1 confirmed finding(s), 1 rejected.\n1. [P2] Zero returns the numerator (src/value.ts:2)",
+		);
+	});
+});
+
+describe("swarm canonical path boundaries", () => {
+	const directories: string[] = [];
+	const snapshots: ReviewSnapshot[] = [];
+	afterEach(async () => {
+		for (const snapshot of snapshots.splice(0)) await snapshot.dispose();
+		for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
+	});
+	function target(checkout: string): ReviewTarget {
+		return {
+			repoRoot: checkout,
+			checkout,
+			description: "paths",
+			stat: "",
+			scope: [],
+			...layoutDiff([]),
+			submodules: false,
+			commonDir: join(checkout, ".git"),
+			readBase: async () => undefined,
+		};
+	}
+
+	it("validates a reported path against the head through the host, and names the reference of a checkout filename", async () => {
+		const repository = mkdtempSync(join(tmpdir(), "volt-swarm-byte-host-"));
+		directories.push(repository);
+		const sha = createByteReviewRepository(repository);
+		const snapshot = await resolveReviewSnapshot({ kind: "commit", sha }, repository, {
+			maxCommitRefBytes: 1024,
+			maxPullRequestNumber: 2147483647,
+		});
+		if ("error" in snapshot) throw new Error(snapshot.error);
+		snapshots.push(snapshot);
+		// The host's answer, as its engine context gives it: whether the snapshot has a text file there.
+		const engine: Pick<ReviewEngineContext, "hasTextFile"> = {
+			hasTextFile: async (path, side) => {
+				const file = await snapshot.readFile(side, path);
+				return file?.available === true && !file.binary;
+			},
+		};
+		// None of these has a file of its name in any checkout on this system; the head has them all.
+		for (const path of [P.fe, P.ff, P.replacement, P.literal])
+			await expect(canonicalHeadPath(engine, path)).resolves.toBe(path);
+		await expect(canonicalHeadPath(engine, "collision-%ff.txt")).rejects.toThrow(/uppercase/);
+		await expect(canonicalHeadPath(engine, P.deleted)).rejects.toThrow(/does not exist/);
+		await expect(canonicalHeadPath(engine, `./${P.shared}`)).rejects.toThrow(
+			`Report the canonical snapshot path reference ${P.shared}.`,
+		);
+		// A reviewer that read the file with a checkout tool may report the name it saw there.
+		await expect(canonicalHeadPath(engine, "back\\slash.txt")).rejects.toThrow(`Report ${P.backslash}.`);
+	});
+
+	it("opens the checkout's own filenames, never a name decoded from a reference", async () => {
+		const checkout = mkdtempSync(join(tmpdir(), "volt-swarm-byte-checkout-"));
+		directories.push(checkout);
+		writeFileSync(join(checkout, "100%.ts"), "actual percent\n");
+		writeFileSync(join(checkout, "100%25.ts"), "literal escape spelling\n");
+		const tools: ToolDefinition[] = createRepositoryTools(target(checkout), checkout);
+		const read = tools.find((tool) => tool.name === "read");
+		if (!read) throw new Error("Expected read tool");
+		const percent = await read.execute("read", { path: "100%.ts" }, undefined, undefined, {} as never);
+		expect(percent.content).toEqual([{ type: "text", text: expect.stringContaining("actual percent") }]);
+		// A string spelled like the reference of 100%.ts is the name of another file here.
+		const literal = await read.execute("read", { path: "100%25.ts" }, undefined, undefined, {} as never);
+		expect(literal.content).toEqual([{ type: "text", text: expect.stringContaining("literal escape spelling") }]);
+		await expect(read.execute("read", { path: "../outside" }, undefined, undefined, {} as never)).rejects.toThrow(
+			/outside the repository/,
+		);
+	});
+
+	it("looks up the scoped policy of a working directory by its review path", async () => {
+		const repository = realpathSync(mkdtempSync(join(tmpdir(), "volt-swarm-context-")));
+		directories.push(repository);
+		mkdirSync(join(repository, "100%"));
+		// The base's policy files under the directory named 100%, by their review paths.
+		const base: Record<string, string> = {
+			"100%25/AGENTS.md": "SCOPED AGENT POLICY\n",
+			"100%25/REVIEW.md": "SCOPED REVIEW POLICY\n",
+		};
+		const asked: string[] = [];
+		const files = await loadContextFiles(
+			repository,
+			async (path) => {
+				asked.push(path);
+				return base[path];
+			},
+			join(repository, "100%"),
+			new AbortController().signal,
+		);
+		expect(files.filter((file) => file.path.startsWith("base:"))).toEqual([
+			{ path: "base:100%25/AGENTS.md", content: "SCOPED AGENT POLICY\n" },
+			{ path: "base:100%25/REVIEW.md", content: "SCOPED REVIEW POLICY\n" },
+		]);
+		expect(asked.some((path) => path.startsWith("100%/"))).toBe(false);
+	});
+
+	it("keeps canonical dismissal identity while reading the actual percent filename", async () => {
+		const checkout = mkdtempSync(join(tmpdir(), "volt-swarm-byte-memory-"));
+		directories.push(checkout);
+		writeFileSync(join(checkout, "100%.ts"), "anchored source\ncontext\n");
+		const review = target(checkout);
+		await expect(
+			recordDismissals(review, [
+				cluster({
+					outcome: "rejected",
+					candidates: [claim({ file: "100%25.ts", line: 1 })],
+					verdicts: [{ verdict: "rejected", reason: "Intended", findings: [] }],
+				}),
+			]),
+		).resolves.toBe(1);
+		expect(loadDismissals(review)).toMatchObject([{ file: "100%25.ts", reason: "Intended" }]);
 	});
 });
 

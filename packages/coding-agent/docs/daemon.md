@@ -258,6 +258,15 @@ own display settings with the trust the worker decided. `--approve` and
 `--no-approve` decide trust for the startup conversation's project without
 asking.
 
+A conversation in a daemon-managed worktree takes its project trust from the
+repository in its workspace, as the daemon records the worktree. A managed
+checkout the daemon has no record of is trusted only while nothing in it needs
+trust: nothing is asked or saved for it, and `--approve` does not apply. The
+package, config, store, and MCP commands (`volt install`, `volt remove`,
+`volt update`, `volt list`, `volt config`, `volt store`, `volt mcp`) run in a
+managed worktree follow the same rules, and in a pull request review checkout
+they read and write the project config of the workspace's repository.
+
 A decision for this session only applies to that project in the same
 worker, for the same TUI's later conversations, never to another terminal's.
 It is asked again after the worker exits or crashes, or when the
@@ -523,15 +532,24 @@ Registration updates the workspace list but does not move the current
 conversation or modify the parent workspace.
 
 For managed relays, **Relay access** reports enrollment, token expiry, inactive
-Volt Pro subscriptions, and pending credential resets separately from the
-local daemon endpoint. An endpoint marked ready does not mean relay access is
-active.
+Volt Pro subscriptions, revoked credentials, and pending credential resets
+separately from the local daemon endpoint. An endpoint marked ready does not
+mean relay access is active.
 
-Use **Pair a phone** for another phone using the same active subscription. If
-Volt Pro is inactive, renew the existing subscription; the daemon checks again
-automatically and reconnects existing phones without restarting or pairing again.
-Automatic checks run every 15 seconds for a computer that lost relay access less
-than a day ago, every 5 minutes for up to a week, then hourly. **Relay access**
+If relay access shows **Revoked by the credential service**, the service no
+longer accepts this computer's relay credential (for example, its grant was
+revoked or unused for too long). Volt stops retrying. Choose **Reset credentials
+and pair again…** (or run `volt remote credential revoke`), then pair a phone
+with an active Volt Pro subscription.
+
+Use **Pair a phone** for another phone; it does not need its own subscription.
+If Volt Pro is inactive for this computer, open Volt on a phone with an active
+Volt Pro subscription: renewing on a paired phone, or opening a paired phone
+whose Volt Pro belongs to a different App Store account, relinks that
+subscription to this computer. The daemon checks again automatically and
+reconnects existing phones without restarting or pairing again.
+Automatic checks run every 15 seconds while relay access is paused, regardless
+of how long the subscription has been inactive. **Relay access**
 shows when the next check runs. After renewing, choose **Check relay access now**
 to check immediately. If the renewal is not recognized yet, Volt keeps checking;
 if Apple's renewal notification is missed, confirmation can take up to about an
@@ -633,6 +651,13 @@ Otherwise it creates a dedicated worktree and local branch at the verified PR
 head, including fork PRs. It never switches, resets or stashes the parent
 checkout, installs dependencies, or runs checkout hooks or filters.
 
+Conversations in a review checkout work on the PR's files but load project
+settings, extensions, skills, prompts, MCP servers, and context files
+(`AGENTS.md`) from the same repository in the workspace, with its trust, never
+from the PR head. A pull request's own `.volt`, `.mcp.json`, or
+`.agents/skills` changes therefore never run on the host, from the app or from
+a terminal, print, JSON, or RPC conversation in that checkout.
+
 The app keeps one session ID for each launch intent. Preparation durably binds
 that ID to its checkout; identical retries retain the placement across daemon
 restarts. Only after preparation succeeds does the app attach and configure
@@ -659,10 +684,13 @@ conversation's association when it is a stored session the workspace owns (see
 workspace or its worktrees is. Phone input and
 `sessions` queries cannot choose an association or start provider discovery.
 
-For trusted workspaces, the daemon uses configured Git remotes plus the local
-authenticated `gh` CLI to match the exact head repository, branch, and object
-ID. Provider failure remains distinct from “no pull request,” ambiguous matches
-are not guessed, and configured/default base branches such as `main` are not
+For trusted workspaces, the daemon uses configured Git remotes plus the code
+host to match the exact head repository, branch, and object ID: the local
+authenticated `gh` CLI for GitHub, and the Azure DevOps REST API for Azure
+DevOps, with the credentials [PR review](usage.md#code-review) uses. Azure
+DevOps pull requests from forks are not matched. Provider failure remains
+distinct from “no pull request,” ambiguous matches are not guessed, and
+configured/default base branches such as `main` are not
 grouped across sessions. A positive PR match is sticky: later checkouts,
 refresh failures, branch reuse, or a newer PR do not silently move the session
 to another change. Set `remote.pullRequestDiscovery: false` to disable provider
@@ -670,19 +698,22 @@ calls.
 
 Once a PR is linked, the daemon keeps its status current in the background,
 whether or not the session is still on the PR branch or open in a worker,
-and across daemon restarts. It refreshes every linked open or draft PR with one
-batched `gh api graphql` query per GitHub host: about every minute while any
-client stream is open or was open in the last few minutes, and about every 15
-minutes otherwise. It also refreshes right away on daemon start, when a session
+and across daemon restarts. It refreshes every linked open or draft PR, with one
+batched `gh api graphql` query per GitHub host and one read per Azure DevOps
+pull request: about every minute while any client stream is open or was open
+in the last few minutes, and about every 15 minutes otherwise. It also refreshes right away on daemon start, when a session
 leaves a PR branch, and when a session's conversation closes. A PR stops being
 refreshed once it is merged or closed. A closed PR that is later reopened is
 picked up again only when a session returns to its branch. Reads never wait on
-GitHub; they return the stored status.
+the code host; they return the stored status. The `/review` target selector of a
+conversation still on its linked PR's branch offers that PR from this stored
+association, without a code-host lookup.
 
 Associations are stored separately in private `changes.json`. The file uses
 opaque local IDs and a salted hash of the common Git directory, and stores each
-linked PR's repository host, owner, and name so its status can be refreshed
-after the branch is gone. Checkout paths, repository identities, credentials,
+linked PR's repository host and path (`owner/name` on GitHub,
+`organization/project/repository` on Azure DevOps) so its status can
+be refreshed after the branch is gone. Checkout paths, repository identities, credentials,
 raw provider output, and provider diagnostics are not projected to phones. A
 `sessions` entry's `changeContext` contains only the opaque change ID,
 repository display name, effective branch, resolution state, and bounded PR
@@ -708,7 +739,9 @@ Key behaviors:
   a TUI resuming the session) land back in the worktree checkout.
 - **Policy inheritance.** A worktree conversation uses exactly the parent
   workspace's trust decision and tool allowlist — never wider. Trust is never
-  prompted for or persisted on worktree paths.
+  prompted for or persisted on worktree paths. A pull-request review checkout
+  loads its project resources from the workspace's repository instead of the
+  checkout (see [App-started pull-request reviews](#app-started-pull-request-reviews)).
 - **Branch layout.** Each worktree gets its own branch (default
   `volt/<id>`) off the recorded base ref (default: the checkout's current
   branch). `volt remote worktree list` shows dirtiness and ahead/behind counts
@@ -800,8 +833,8 @@ supported.
   wrapper version when discoverable. For managed relays, `relayCredential.state`
   reports relay access and `relayCredential.nextRefreshAt` the next automatic
   check. Both daemon and remote status exit nonzero unless phone transport is
-  `ready` and managed relay access is not `expired`, `subscription_inactive`, or
-  `revocation_pending`, except that `volt daemon status` exits 0 when the build
+  `ready` and managed relay access is not `expired`, `subscription_inactive`,
+  `revoked`, or `revocation_pending`, except that `volt daemon status` exits 0 when the build
   has no phone transport (`native_binding_missing`); local daemon
   workspace/client maintenance remains available while it is not ready.
 - The TUI refuses to start because the daemon runs another Volt version → see

@@ -8,6 +8,7 @@
 import type { Duplex } from "node:stream";
 import type { ControlRelayFrame, ControlRelayOutcome, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { VERSION } from "../../config.ts";
+import type { CodeHostLinkedPullRequest } from "../../core/code-host/types.ts";
 import type { IrohRemoteHostHandshakeFailureOutcome } from "../../core/remote/iroh/protocol.ts";
 import type {
 	IrohRemotePushNotificationDeliveryStatus,
@@ -279,14 +280,20 @@ export class WorkerDaemonClient {
 		}
 	}
 
+	/** Push `notification` to the phone `clientNodeId`, which the hosted conversation `sessionId` served; its relay may have closed. */
 	async deliverNotification(
-		relayId: string,
+		target: { readonly sessionId: string; readonly clientNodeId: string },
 		notification: IrohRemotePushNotificationIntent,
 	): Promise<IrohRemotePushNotificationDeliveryStatus> {
 		// The daemon admits only canonical intents; anything else fails without a round trip.
 		if (!ControlValidators.notification.Check(notification)) return "failed";
 		try {
-			const response = await this.request({ type: "worker_notification_delivery", relayId, notification });
+			const response = await this.request({
+				type: "worker_notification_delivery",
+				sessionId: target.sessionId,
+				clientNodeId: target.clientNodeId,
+				notification,
+			});
 			return response.type === "relay_push_delivery_result" ? response.status : "failed";
 		} catch {
 			return "failed";
@@ -300,6 +307,16 @@ export class WorkerDaemonClient {
 			return response.type === "worker_authority_result" ? response.authority : "revoked";
 		} catch {
 			return "revoked";
+		}
+	}
+
+	/** The pull request the daemon linked `sessionId` to while it is on that change's branch; none when it cannot say. */
+	async changePullRequest(sessionId: string): Promise<CodeHostLinkedPullRequest | undefined> {
+		try {
+			const response = await this.request({ type: "worker_change_pull_request", sessionId });
+			return response.type === "worker_change_pull_request_result" ? response.pullRequest : undefined;
+		} catch {
+			return undefined;
 		}
 	}
 

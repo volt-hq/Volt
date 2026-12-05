@@ -37,7 +37,7 @@ func TestIndependentPublishedIOSAssertions(t *testing.T) {
 	}
 	for _, f := range fixtures {
 		t.Run(f.Name, func(t *testing.T) {
-			v, err := NewAppleVerifier(f.AppID, "production", 2, nil)
+			v, err := NewAppleVerifier(f.AppID, "production", []uint32{2}, nil)
 			if err != nil {
 				t.Fatal(err)
 			}

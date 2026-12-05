@@ -24,7 +24,7 @@ describe("regression #781: input image isolation", () => {
 	afterEach(async () => {
 		harness?.session.dispose();
 		if (harness) await harness.session.waitForClosed();
-		harness?.cleanup();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

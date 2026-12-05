@@ -595,7 +595,7 @@ describe("SQLite-backed SessionManager", () => {
 		const manager = await own(SessionManager.create(cwd, sessionDir));
 		const harness = await createHarness({ sessionManager: manager });
 
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		rmSync(root, { recursive: true });
 		roots.splice(roots.indexOf(root), 1);
 	});

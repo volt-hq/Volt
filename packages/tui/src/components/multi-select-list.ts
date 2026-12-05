@@ -83,7 +83,7 @@ export class MultiSelectList implements Component, Focusable {
 		if (items.length === 0) return createRenderFrame([this.theme.muted(truncateToWidth("  No items", width, ""))]);
 		const { start, end } = visibleRange(this.cursor, items.length, this.maxVisible());
 		const labelWidth = Math.min(
-			Math.max(...items.map((item) => styledTextWidth(item.label))),
+			items.reduce((max, item) => Math.max(max, styledTextWidth(item.label)), 0),
 			Math.max(1, Math.floor((width - 6) * 0.6)),
 		);
 		const lines: string[] = [];

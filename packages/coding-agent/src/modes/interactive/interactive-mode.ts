@@ -20,9 +20,8 @@ import {
 	type AuthProvider,
 	type ClientQueuedInput,
 	type ClientState,
+	type ClientWorkItem,
 	type ConversationInfo,
-	type ExtensionState,
-	type ExtensionSummary,
 	HOST_NOTICE_SOURCE,
 	type HostPromptRequest,
 	type HostRequest,
@@ -39,6 +38,7 @@ import {
 	type RpcCatalogModel,
 	type RpcReviewEngine,
 	type ScopedModel,
+	type UiNodeFormField,
 	type UiNodeStyledText,
 	type WithdrawnInput,
 } from "@hansjm10/volt-protocol";
@@ -49,9 +49,13 @@ import type {
 	Keybinding,
 	MarkdownTheme,
 	OverlayHandle,
+	ProgramResume,
+	ProgramStatus,
+	ProgramStatusBlockedKind,
 	RenderSuspensionLease,
 	SlashCommand,
 	Terminal,
+	TerminalProgress,
 	TuiMainScreenRenderState,
 	TuiMode,
 } from "@hansjm10/volt-tui";
@@ -88,6 +92,7 @@ import {
 	formatIntentCommand,
 	type IntentCommand,
 	type IntentCommandInput,
+	type IntentCommandValue,
 	intentCommandFlagValue,
 	intentCommandForm,
 	intentCommandFormInput,
@@ -99,6 +104,7 @@ import {
 	findReviewEngine,
 	type ReviewEngineStart,
 	reviewEngineInput,
+	reviewEngineParameterNames,
 	reviewEngineWord,
 	reviewEngineWords,
 	STANDARD_ENGINE_WORD,
@@ -115,18 +121,13 @@ import {
 	VERSION,
 } from "../../config.ts";
 import type { ExtensionUIDialogOptions } from "../../core/extensions/index.ts";
-import {
-	ExtensionPermissionStore,
-	type PackagePermissionOutcome,
-	permissionRequestLines,
-	reviewPackagePermissions,
-} from "../../core/extensions/permissions.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, formatHttpIdleTimeoutMs } from "../../core/http-dispatcher.ts";
 import { type AppKeybinding, KeybindingsManager } from "../../core/keybindings.ts";
 import { createCompactionSummaryMessage } from "../../core/messages.ts";
 import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
-import { type ConfiguredPackage, DefaultPackageManager } from "../../core/package-manager.ts";
+import { DefaultPackageManager } from "../../core/package-manager.ts";
 import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanState } from "../../core/planning.ts";
+import { resolveConversationProject } from "../../core/project-trust.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
 import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "../../core/review.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
@@ -137,34 +138,7 @@ import { formatDuration } from "../../core/tools/render-utils.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
 import type { UserInputResponse } from "../../core/user-input.ts";
-import { isPathUnderWorktreesRoot, resolveWorktreeParentCheckout } from "../../daemon/worktree-manager.ts";
-import {
-	findCatalogPackage,
-	loadDefaultStoreCatalog,
-	STORE_CATALOG_SCHEMA_VERSION,
-	type StoreCatalog,
-	type StoreCatalogPackage,
-	searchCatalogPackages,
-} from "../../store/catalog.ts";
-import { inspectStorePackage } from "../../store/inspector.ts";
-import { buildStoreInstallPlan, type StoreInstallScope } from "../../store/install-plan.ts";
-import {
-	formatStoreInstallPlanTarget,
-	formatStoreProgressMessage,
-	formatStoreSourceSummary,
-	renderCatalogSearch,
-	renderStoreInstallPlan,
-	renderStoreShow,
-} from "../../store/render.ts";
-import { resolveStoreSource } from "../../store/resolver.ts";
-import {
-	chooseStoreRemoveTarget,
-	chooseStoreUpdateTarget,
-	findStoreCatalogRevision,
-	type StoreScopeTarget,
-	storeReviewSource,
-	storeUpdateTouches,
-} from "../../store/targets.ts";
+import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { getChangelogPath, getNewEntries, normalizeChangelogLinks, parseChangelog } from "../../utils/changelog.ts";
 import { copyToClipboard, readClipboardText } from "../../utils/clipboard.ts";
 import { extensionForImageMimeType, readClipboardImage } from "../../utils/clipboard-image.ts";
@@ -201,19 +175,31 @@ import { DynamicBorder } from "./components/dynamic-border.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
-import { ExtensionSettingsComponent } from "./components/extension-settings.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
+import { LoadingScreenComponent } from "./components/loading-screen.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
 import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
 import { createRemoteControlBackend, RemoteControlCenterComponent } from "./components/remote-control-center.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { VoltAnnouncementComponent } from "./components/volt-announcement.ts";
+import type { ConversationPresenter, SelectorFactory } from "./conversation-presenter.ts";
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
+import { PackageCommands } from "./package-commands.ts";
+import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
+import {
+	blockedKindOf,
+	PROGRAM_STATUS_APP,
+	type ProgramStatusOutcome,
+	programStatus,
+	programStatusOutcome,
+	terminalProgressOf,
+	workRunOutcome,
+} from "./program-status.ts";
 import {
 	collectPromptImageAttachments,
 	MAX_PROMPT_IMAGE_ATTACHMENTS,
@@ -251,6 +237,7 @@ import {
 	keyDisplayText,
 	keyHint,
 	keyText,
+	PLAN_MODE_EDITOR_LABEL,
 	rawKeyHint,
 } from "./components/keybinding-hints.ts";
 import { LoginDialogComponent } from "./components/login-dialog.ts";
@@ -335,7 +322,10 @@ interface ActiveViewDescriptor {
 	fullscreenRoot: Component;
 }
 
-/** Where the TUI reads its own settings: a conversation's cwd, its project trust, and the settings profile. */
+/**
+ * Where the TUI reads its own settings: the directory a conversation loads its project from (its cwd, or for a
+ * pull request review checkout the repository in its workspace), its project trust, and the settings profile.
+ */
 export interface TuiSettingsScope {
 	readonly cwd: string;
 	readonly projectTrusted: boolean;
@@ -356,6 +346,8 @@ const TURN_DONE_ALERT_BUSY_RETRY_MS = 250;
 /** Idle time after settlement before the transcript records when work finished. */
 const WORK_SUMMARY_IDLE_MS = 60_000;
 const STDOUT_FLUSH_TIMEOUT_MS = 1000;
+/** How long the loading screen shows at least: until the bolt's first snap has joined its halves and rested. */
+const LOADING_MIN_VISIBLE_MS = 1100;
 /** How long "Stop turn and quit" waits for the stopped turn to settle before the TUI quits anyway. */
 const STOP_TURN_WAIT_MS = 60_000;
 /**
@@ -366,18 +358,22 @@ const STOP_TURN_WAIT_MS = 60_000;
  */
 const TUI_REQUEST_TIMEOUT_MS = 2_147_483_647;
 /** Width of fullscreen's panel sidebar, in columns. */
-/** How `/extensions` shows an extension's state. */
-const EXTENSION_STATE_LABELS: Readonly<Record<ExtensionState, string>> = {
-	active: "enabled",
-	disabled: "disabled",
-	failed: "failed",
-	activating: "enabling",
-	deactivating: "disabling",
-};
-
 const PANEL_SIDEBAR_COLUMNS = 40;
 /** Narrowest terminal that shows the panel sidebar; narrower ones show sidebar panels above the editor. */
 const PANEL_SIDEBAR_MIN_TERMINAL_COLUMNS = 100;
+
+/** The review options the `/review` launcher remembers besides an engine's own: focus and scope follow the target. */
+const REMEMBERED_REVIEW_OPTIONS: readonly string[] = ["effort", "includeOptional", "scopeMode"];
+/** The launcher's review model option that leaves `reviewModel` unset: reviews use the conversation's model. */
+const SESSION_MODEL_OPTION = "session";
+/** The launcher's verifier model option that leaves `reviewVerifierModel` unset: reviews verify with the review model. */
+const REVIEW_MODEL_OPTION = "review";
+
+/** The review models the host's settings name; null where a review falls back. */
+interface ReviewModels {
+	readonly reviewModel: string | null;
+	readonly reviewVerifierModel: string | null;
+}
 
 /** Local wall-clock time, e.g. "3:42 PM". */
 function formatClockTime(ms: number): string {
@@ -396,17 +392,13 @@ function quoteIfNeeded(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The command that resumes the conversation `info` describes, when its log is stored and stdout is a terminal. */
-export function formatResumeCommand(info: ConversationInfo): string | undefined {
+/**
+ * The command that resumes the conversation `info` describes in the settings
+ * profile `profile`, when its log is stored and stdout is a terminal.
+ */
+export function formatResumeCommand(info: ConversationInfo, profile?: string): string | undefined {
 	if (!process.stdout.isTTY) return undefined;
-	if (!info.persisted) return undefined;
-
-	const args = [APP_NAME];
-	if (!info.defaultSessionDir) {
-		args.push("--session-dir", quoteIfNeeded(info.sessionDir));
-	}
-	args.push("--session", info.id);
-	return args.join(" ");
+	return resumeCommandArgs(info, profile)?.map(quoteIfNeeded).join(" ");
 }
 
 /**
@@ -432,9 +424,9 @@ export interface InteractiveModeOptions {
 	/**
 	 * Where the TUI reads its own settings until its client says where the
 	 * conversation runs and how its host decided its project trust
-	 * (`conversation_info`): the startup conversation's cwd, the trust known
-	 * before it opened, and the settings profile. By default the process's
-	 * cwd, untrusted, without a profile.
+	 * (`conversation_info`): the startup conversation's project directory, the
+	 * trust known before it opened, and the settings profile. By default the
+	 * process's cwd, untrusted, without a profile.
 	 */
 	settingsScope?: TuiSettingsScope;
 	/** A name for the conversation the TUI opens (`--name`). */
@@ -451,6 +443,11 @@ export interface InteractiveModeOptions {
 	verbose?: boolean;
 	/** TUI layout mode for this invocation. */
 	tuiMode?: TuiMode;
+	/**
+	 * The terminal's Program Resume (OSC 7577) token: with it, the TUI reports
+	 * the command that resumes its conversation. Never written anywhere.
+	 */
+	programResumeToken?: string;
 }
 
 interface InteractiveTuiOptions {
@@ -535,6 +532,31 @@ export class InteractiveMode {
 	private inputDiagnostics: readonly InputDiagnostic[] = [];
 	/** What the session commands send through the TUI's client, and read of the conversation from the store. */
 	private readonly sessions = new TuiSessions(this.store);
+	/** What the TUI's commands show in the conversation: notices, text, dialogs, and selectors. */
+	private readonly presenter: ConversationPresenter = {
+		showStatus: (message) => this.showStatus(message),
+		showWarning: (message) => this.showWarning(message),
+		showError: (message) => this.showError(message),
+		showText: (text) => {
+			this.chatContainer.addChild(new Spacer(1));
+			this.chatContainer.addChild(new Text(text, 1, 0));
+			this.ui.requestRender();
+		},
+		select: (title, options) => this.showExtensionSelector(title, options),
+		confirm: (title, message) => this.showExtensionConfirm(title, message),
+		input: (title, placeholder) => this.showExtensionInput(title, placeholder),
+		showSelector: (create) => this.showSelector(create),
+		requestRender: () => this.ui.requestRender(),
+	};
+	/** The `/store` and `/extensions` commands, acting on the conversation the TUI shows. */
+	private readonly packageCommands = new PackageCommands({
+		presenter: this.presenter,
+		connected: () => this.clientConnected.promise,
+		client: () => this.store.client,
+		settings: () => this.settingsManager,
+		cwd: () => this.settingsScope.cwd,
+		reload: () => this.handleReloadCommand(),
+	});
 	/** The resources the conversation loaded, as the `resources` query answered at startup and after a reload. */
 	private resources: Resources | undefined;
 	/** The TUI's client connected: the store's conversation shows from then on. */
@@ -579,6 +601,11 @@ export class InteractiveMode {
 	private fullscreenConversationRoot: VStack;
 	private conversationView: ActiveViewDescriptor;
 	private activeView: ActiveViewDescriptor;
+	/** The full-screen loading animation: while the TUI starts, moves to a new session, or reloads. */
+	private readonly loadingScreen: LoadingScreenComponent;
+	private readonly loadingView: ActiveViewDescriptor;
+	/** The load the loading screen shows for, with when it showed: none while it does not show. */
+	private loading: { readonly since: number } | undefined;
 	private planStatus: PlanStatusComponent;
 	private planDetails: PlanDetailsComponent | undefined;
 	private planInspector: PlanInspectorComponent;
@@ -587,8 +614,10 @@ export class InteractiveMode {
 	private planPaneInputUnsubscribe: (() => void) | undefined;
 	private globalInputUnsubscribe: (() => void) | undefined;
 	private readyPlanFocusKey: string | undefined;
-	/** Last plan identity/phase rendered, used to announce a live active-to-completed transition once. */
+	/** Last observed plan identity/phase, used to announce a live active-to-completed transition once. */
 	private lastObservedPlan: { id: string; phase: PlanPhase } | undefined;
+	/** Completed plans stay in the client fold but are only shown on request. */
+	private revealedCompletedPlanId: string | undefined;
 	private defaultEditor: CustomEditor;
 	private editor: EditorComponent;
 	private fdPath: string | undefined;
@@ -655,8 +684,34 @@ export class InteractiveMode {
 	private retryCountdown: CountdownTimer | undefined = undefined;
 	/** The attempt start the retry indicator counts down to. */
 	private retryShownFor: number | undefined;
-	/** Whether the terminal shows progress for a run or compaction. */
-	private progressShown = false;
+
+	// Program status (OSC 7501) and its progress state (OSC 9;4)
+	/** The host requests the TUI shows that wait on the user, one entry each. */
+	private readonly blockedRequests = new Set<{ readonly kind: ProgramStatusBlockedKind }>();
+	/** How the last run of the shown conversation ended while it showed; cleared when a run or compaction starts. */
+	private runOutcome: ProgramStatusOutcome | undefined;
+	/** The conversation `runOutcome` belongs to. */
+	private runOutcomeConversation: string | undefined;
+	/** The newest work finish of the shown conversation that `runOutcome` took account of, by its ordinal. */
+	private workFinishedOrdinal = 0;
+	/** How the run whose findings the TUI opens ended: the conversation they open in starts with it. */
+	private openingRunOutcome: ProgramStatusOutcome | undefined;
+	/** The status computed while a conversation last showed, blocked aside: it stands while none shows. */
+	private heldProgramStatus: ProgramStatus | undefined;
+	/** The status the TUI reports now, handed to each renderer it starts. */
+	private reportedProgramStatus: ProgramStatus | undefined;
+	/** The progress state the TUI shows now, handed to each renderer it starts. */
+	private reportedTerminalProgress: TerminalProgress | undefined;
+	/** What the TUI reports as it stops: nothing (a clear) when it quits, an error when it fails. */
+	private exitProgramStatus: ProgramStatus | undefined;
+	/** The exit status was reported: nothing changes it anymore. */
+	private programStatusFinal = false;
+
+	// Program resume (OSC 7577)
+	/** The resume command the TUI reports now, handed to each renderer it starts. */
+	private reportedProgramResume: ProgramResume | undefined;
+	/** The TUI quit and cleared its resume command: nothing reports it again. */
+	private programResumeFinal = false;
 
 	// Shutdown state
 	private shutdownRequested = false;
@@ -789,6 +844,7 @@ export class InteractiveMode {
 		});
 		this.catalogs = new TuiCatalogs(this.store, () => {
 			this.updateTerminalTitle();
+			this.syncProgramResume();
 			this.ui.requestRender();
 		});
 		this.store.subscribe((change) => this.onStoreChange(change));
@@ -808,13 +864,13 @@ export class InteractiveMode {
 		this.defaultEditor = new CustomEditor(this.ui, getEditorTheme(), this.keybindings, {
 			paddingX: editorPaddingX,
 			autocompleteMaxVisible,
-			topBorderLabel: this.planning().mode === "plan" ? "PLAN · AGENT READ-ONLY" : "ASK VOLT · BUILD",
+			topBorderLabel: this.planning().mode === "plan" ? PLAN_MODE_EDITOR_LABEL : "ASK VOLT · BUILD",
 			placeholder: "Type a request or / for commands",
 		});
 		this.editor = this.defaultEditor;
 		this.editorContainer = new Container();
 		this.editorContainer.addChild(this.editor as Component);
-		this.planStatus = new PlanStatusComponent(this.planning());
+		this.planStatus = new PlanStatusComponent(this.planning(), { getTerminalRows: () => this.ui.terminal.rows });
 		this.planStatusContainer.addChild(this.planStatus);
 		this.planInspector = new PlanInspectorComponent({
 			planning: this.planning(),
@@ -911,6 +967,8 @@ export class InteractiveMode {
 			fullscreenRoot: this.mainView.getFullscreenLayout(),
 		};
 		this.activeView = this.conversationView;
+		this.loadingScreen = new LoadingScreenComponent(this.ui);
+		this.loadingView = this.createDedicatedView(this.loadingScreen);
 
 		// Load hide thinking block setting
 		this.hideThinkingBlock = this.settingsManager.getHideThinkingBlock();
@@ -1099,9 +1157,10 @@ export class InteractiveMode {
 		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
 		this.fdPath = fdPath;
 
-		// Mount the conversation through the renderer-aware view descriptor.
+		// The loading screen shows until the conversation does. The editor keeps the keyboard, so what is
+		// typed meanwhile waits in it. The first frame is not forced: it leaves the terminal's scrollback.
 		this.renderWidgets(); // Initialize with default spacer
-		this.activateView(this.conversationView, this.editor, false);
+		const loaded = this.showLoadingScreen(`Starting ${APP_TITLE}`, this.editor, false);
 
 		this.setupKeyHandlers();
 		this.setupPlanPaneInputRouting();
@@ -1178,6 +1237,10 @@ export class InteractiveMode {
 		this.ui.requestRender();
 
 		await this.connect();
+		// Startup ends here. The loading screen leaves once the conversation's host finished starting too (a
+		// daemon brings its phone transport up after it serves the TUI), and its own first snap has shown.
+		const hostStarted = this.connector.started?.({ onStatus: (status) => this.showHostWait({ open: status }) });
+		void (hostStarted ?? Promise.resolve()).then(() => loaded());
 
 		// Set up theme file watcher
 		onThemeChange(() => {
@@ -1215,8 +1278,10 @@ export class InteractiveMode {
 					this.lostCause = error;
 				},
 				onStatus: (status) => this.showHostWait({ open: status }),
-				askWorkspaceRegistration: (directory) => this.askWorkspaceRegistration(directory),
-				askHostRequest: (request, signal) => this.askOpenRequest(request, signal),
+				askWorkspaceRegistration: (directory) =>
+					this.blockedWhile("permission", () => this.askWorkspaceRegistration(directory)),
+				askHostRequest: (request, signal) =>
+					this.blockedWhile("permission", () => this.askOpenRequest(request, signal)),
 				onReconnecting: (attempt) => {
 					this.showHostWait({
 						reconnect:
@@ -1395,8 +1460,9 @@ export class InteractiveMode {
 		}
 
 		try {
+			// Where its settings are read: the conversation's project, not always the directory it runs in.
 			const packageManager = new DefaultPackageManager({
-				cwd: (await this.sessions.info()).cwd,
+				cwd: this.settingsScope.cwd,
 				agentDir: getAgentDir(),
 				settingsManager: this.settingsManager,
 			});
@@ -1942,7 +2008,13 @@ export class InteractiveMode {
 			const waited = Date.now() - (this.hostWaitLoader?.startedAt ?? Date.now());
 			return `${label}...${waited >= 2_000 ? ` (${formatDuration(waited, { wholeSeconds: true })})` : ""}`;
 		};
+		// The loading screen covers the status area: it shows the wait under its message.
+		const show = (loader: Loader): void => {
+			loader.setMessage(text() ?? "");
+			this.loadingScreen.setDetail(text());
+		};
 		if (text() === undefined) {
+			this.loadingScreen.setDetail(undefined);
 			if (!shown) return;
 			this.hostWaitLoader = undefined;
 			clearInterval(shown.timer);
@@ -1958,13 +2030,27 @@ export class InteractiveMode {
 				(message) => theme.fg("muted", message),
 				"",
 			);
-			const timer = setInterval(() => loader.setMessage(text() ?? ""), 1_000);
+			const timer = setInterval(() => show(loader), 1_000);
 			timer.unref?.();
 			this.hostWaitLoader = { loader, startedAt: Date.now(), timer };
 			this.statusContainer.addChild(loader);
 		}
-		this.hostWaitLoader?.loader.setMessage(text() ?? "");
+		if (this.hostWaitLoader) show(this.hostWaitLoader.loader);
 		this.ui.requestRender();
+	}
+
+	/** Report the TUI blocked on `kind` (none: not blocked) while `show` waits on the user. */
+	private async blockedWhile<T>(kind: ProgramStatusBlockedKind | undefined, show: () => Promise<T>): Promise<T> {
+		if (kind === undefined) return show();
+		const entry = { kind };
+		this.blockedRequests.add(entry);
+		this.syncProgramStatus();
+		try {
+			return await show();
+		} finally {
+			this.blockedRequests.delete(entry);
+			this.syncProgramStatus();
+		}
 	}
 
 	/**
@@ -2015,7 +2101,7 @@ export class InteractiveMode {
 			return confirm ? { confirmed: outcome.option === "Yes" } : { value: outcome.option };
 		} finally {
 			// Still moving: rendering waits for the conversation again.
-			if (this.store.moving !== undefined) this.sessionRenderSuspension ??= this.ui.suspendRendering();
+			if (this.store.moving !== undefined) this.holdRendering();
 		}
 	}
 
@@ -2154,17 +2240,17 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Where the conversation the store shows runs, as its client tells: its
-	 * cwd and the project trust its host decided for it (`conversation_info`),
-	 * and the settings profile (`settings`); undefined when the client could
-	 * not tell.
+	 * Where the conversation the store shows loads its project, as its client
+	 * tells: the project of its cwd, as its host resolves it, and the project
+	 * trust its host decided for it (`conversation_info`), and the settings
+	 * profile (`settings`); undefined when the client could not tell.
 	 */
 	private async readSettingsScope(): Promise<TuiSettingsScope | undefined> {
 		const client = this.store.client;
 		try {
 			const [info, settings] = await Promise.all([client.query("conversation_info"), client.query("settings")]);
 			return {
-				cwd: info.cwd,
+				cwd: resolveConversationProject(getAgentDir(), info.cwd).projectCwd,
 				projectTrusted: info.projectTrusted,
 				...(settings.profile === "" ? {} : { profile: settings.profile }),
 			};
@@ -2326,6 +2412,7 @@ export class InteractiveMode {
 		this.closePlanDetails();
 		// A conversation the TUI moved to is a fresh presentation, so a ready plan is offered again.
 		this.readyPlanFocusKey = undefined;
+		this.revealedCompletedPlanId = undefined;
 		this.shownFold = this.store.state;
 		this.refreshPlanningUi();
 		this.syncStatus();
@@ -2344,7 +2431,7 @@ export class InteractiveMode {
 	 * showed for the conversation's extensions and work is released.
 	 */
 	private leaveConversation(): void {
-		this.sessionRenderSuspension ??= this.ui.suspendRendering();
+		this.holdRendering();
 		this.dismissWorkInspector?.();
 		this.unsubscribeWorkSource?.();
 		this.unsubscribeWorkSource = undefined;
@@ -2353,6 +2440,44 @@ export class InteractiveMode {
 		this.syncStatus();
 		this.shownFold = undefined;
 		this.resetExtensionUI();
+	}
+
+	/**
+	 * Hold rendering until the next conversation shows, so the one the TUI
+	 * leaves is not drawn half released. The loading screen covers it instead,
+	 * and goes on animating.
+	 */
+	private holdRendering(): void {
+		if (this.loading === undefined) this.sessionRenderSuspension ??= this.ui.suspendRendering();
+	}
+
+	/**
+	 * Show the full-screen loading animation over `message`, with the keyboard
+	 * on `focus`. The function it returns ends the load: the conversation
+	 * shows again, with the keyboard on the editor unless told otherwise, once
+	 * the animation has shown its first snap. A dialog opened meanwhile stays,
+	 * and returns to the conversation.
+	 */
+	private showLoadingScreen(
+		message: string,
+		focus: Component,
+		forceRender = true,
+	): (focus?: Component) => Promise<void> {
+		const load = { since: Date.now() };
+		this.loading = load;
+		this.loadingScreen.start(message);
+		this.activateView(this.loadingView, focus, forceRender);
+		return async (restoreFocus) => {
+			const remaining = LOADING_MIN_VISIBLE_MS - (Date.now() - load.since);
+			if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining).unref());
+			// A later load took the screen over, or the TUI stopped.
+			if (this.loading !== load) return;
+			this.loading = undefined;
+			this.loadingScreen.stop();
+			if (this.activeView === this.loadingView) {
+				this.activateView(this.conversationView, restoreFocus ?? this.editor);
+			}
+		};
 	}
 
 	/**
@@ -2420,6 +2545,8 @@ export class InteractiveMode {
 		const message = error instanceof Error ? error.message : String(error);
 		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
+		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
+		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
 		this.stop();
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
@@ -2701,8 +2828,11 @@ export class InteractiveMode {
 
 	private createLiveView(): TuiLiveView {
 		return new TuiLiveView({
-			showRequest: (request, signal) => this.showLiveRequest(request, signal),
-			showProviderAuth: (request, signal) => this.showProviderAuth(request, signal),
+			showRequest: (request, signal) =>
+				this.blockedWhile(blockedKindOf(request, this.signIn !== undefined), () =>
+					this.showLiveRequest(request, signal),
+				),
+			showProviderAuth: (request, signal) => this.blockedWhile("auth", () => this.showProviderAuth(request, signal)),
 			answer: (requestId, response) => this.store.client.answer(requestId, response),
 			setPanel: (key, panel) => this.setExtensionPanel(key, panel),
 			setTitle: (title) => {
@@ -3530,9 +3660,10 @@ export class InteractiveMode {
 				const mode = text === "/plan" ? "plan" : "build";
 				try {
 					await this.clientConnected.promise;
-					// The plan UI follows the mode as the client fold applies it.
+					const unchanged = this.planning().mode === mode;
+					// The plan UI follows the mode as the client fold applies it; the transcript marks the switch.
 					await this.store.client.intent("set_agent_mode", { mode });
-					this.showStatus(mode === "plan" ? "Plan mode: agent tools are read-only" : "Build mode");
+					if (unchanged) this.showStatus(mode === "plan" ? "Already in Plan mode" : "Already in Build mode");
 				} catch (error: unknown) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				}
@@ -3664,13 +3795,13 @@ export class InteractiveMode {
 			if (text === "/store" || text.startsWith("/store ")) {
 				const args = text === "/store" ? "" : text.slice(7).trim();
 				this.editor.setText("");
-				await this.handleStoreInteractiveCommand(args);
+				await this.packageCommands.handleStoreInteractiveCommand(args);
 				return;
 			}
 			if (text === "/extensions" || text.startsWith("/extensions ")) {
 				const extensionId = text.slice("/extensions".length).trim();
 				this.editor.setText("");
-				await this.handleExtensionsInteractiveCommand(extensionId);
+				await this.packageCommands.handleExtensionsInteractiveCommand(extensionId);
 				return;
 			}
 			if (text === "/login") {
@@ -3827,13 +3958,101 @@ export class InteractiveMode {
 		if (run !== undefined && run.startedAt !== wasRun?.startedAt) this.runStarted(run.startedAt);
 		if ((phase?.compaction === undefined) !== (previous?.compaction === undefined)) this.compactionChanged();
 		if (run === undefined && wasRun !== undefined) this.runEnded(showing);
-		const progress = run !== undefined || phase?.compaction !== undefined;
-		if (progress !== this.progressShown) {
-			this.progressShown = progress;
-			if (this.settingsManager.getShowTerminalProgress()) this.ui.terminal.setProgress(progress);
-		}
 		this.showPhaseIndicator(phase);
+		this.syncProgramStatus();
 		if (showing && previous?.busy === true && phase?.busy !== true) void this.settled();
+	}
+
+	/**
+	 * Report the TUI's status to the terminal: blocked while a host request
+	 * waits on the user, else, from the shown conversation, working (a run,
+	 * compaction, or work is active), how its last run or work ended, or
+	 * idle. While none shows (the client moves or reconnects), the last status
+	 * stands. It goes out as OSC 7501 when
+	 * `terminal.programStatus` is on, and as its OSC 9;4 progress state when
+	 * `terminal.showTerminalProgress` is on.
+	 */
+	private syncProgramStatus(): void {
+		if (this.programStatusFinal) return;
+		const conversation = this.store.conversation;
+		if (conversation !== undefined && conversation !== this.runOutcomeConversation) {
+			// A run that ended in another conversation is not this one's, unless this one opens what it found.
+			this.runOutcomeConversation = conversation;
+			this.runOutcome = this.openingRunOutcome;
+			this.openingRunOutcome = undefined;
+			// Work that finished before it showed is no news.
+			this.workFinishedOrdinal = this.newestWorkFinish();
+		}
+		if (conversation !== undefined) this.followFinishedWork();
+		const phase = conversation === undefined ? undefined : this.store.phase;
+		const workRunning = conversation !== undefined && this.input.workRunning();
+		const shown =
+			conversation === undefined
+				? undefined
+				: {
+						working: phase?.run !== undefined || phase?.compaction !== undefined || workRunning,
+						outcome: this.runOutcome,
+					};
+		if (shown !== undefined) this.heldProgramStatus = programStatus({ blocked: [], shown, held: undefined });
+		const status = programStatus({
+			blocked: Array.from(this.blockedRequests, (request) => request.kind),
+			shown,
+			held: this.heldProgramStatus,
+		});
+		this.reportProgramStatus(this.settingsManager.getProgramStatus() ? status : undefined);
+		this.reportedTerminalProgress = this.settingsManager.getShowTerminalProgress()
+			? terminalProgressOf(status)
+			: undefined;
+		this.ui.setTerminalProgress(this.reportedTerminalProgress);
+	}
+
+	/**
+	 * Work of the shown conversation (a review, a background job, a subagent,
+	 * an approved host action) that finished since the last look sets how the
+	 * last run ended, the newest finish deciding.
+	 */
+	private followFinishedWork(): void {
+		let newest: ClientWorkItem | undefined;
+		for (const item of this.store.state.work.values()) {
+			const finished = item.finishedOrdinal;
+			if (item.outcome === undefined || finished === undefined || finished <= this.workFinishedOrdinal) continue;
+			if (newest === undefined || finished > (newest.finishedOrdinal ?? 0)) newest = item;
+		}
+		if (newest?.outcome === undefined) return;
+		this.workFinishedOrdinal = newest.finishedOrdinal ?? this.workFinishedOrdinal;
+		this.runOutcome = workRunOutcome(newest.outcome);
+	}
+
+	/** The newest work finish of the shown conversation, by its ordinal; 0 with none. */
+	private newestWorkFinish(): number {
+		let newest = 0;
+		for (const item of this.store.state.work.values()) newest = Math.max(newest, item.finishedOrdinal ?? 0);
+		return newest;
+	}
+
+	private reportProgramStatus(status: ProgramStatus | undefined): void {
+		this.reportedProgramStatus = status;
+		this.ui.setProgramStatus(status);
+	}
+
+	/**
+	 * Report the command that resumes the shown conversation to the terminal
+	 * (OSC 7577), when the terminal gave the TUI its token: from the catalogs,
+	 * read again after each store reset (a move to another conversation) and
+	 * each settings change (another profile). A conversation that is not stored
+	 * clears it; while a catalog is unread, the last report stands.
+	 */
+	private syncProgramResume(): void {
+		const token = this.options.programResumeToken;
+		if (token === undefined || this.programResumeFinal) return;
+		const update = programResumeOf({
+			info: this.catalogs.conversationInfo,
+			settings: this.catalogs.settings,
+			token,
+		});
+		if (update.type === "keep") return;
+		this.reportedProgramResume = update.type === "report" ? update.resume : undefined;
+		this.ui.setProgramResume(this.reportedProgramResume);
 	}
 
 	/** A run started: the working indicator times it from its start. */
@@ -3841,6 +4060,7 @@ export class InteractiveMode {
 		this.quitConfirmation = undefined;
 		this.lastSigintTime = 0;
 		this.turnStartedAt = startedAt;
+		this.runOutcome = undefined;
 		this.clearWorkSummaryTimer();
 		this.workSummary = { startedAt, aborted: false };
 		this.startWorkingElapsedTicker();
@@ -3852,7 +4072,9 @@ export class InteractiveMode {
 		this.stopWorkingElapsedTicker();
 		this.turnStartedAt = undefined;
 		if (showing) {
-			const aborted = this.lastAssistantStopReason() === "aborted";
+			const stopReason = this.lastAssistantStopReason();
+			this.runOutcome = programStatusOutcome(stopReason);
+			const aborted = stopReason === "aborted";
 			if (this.workSummary) this.workSummary.aborted = aborted;
 			this.scheduleTurnDoneAlert(aborted);
 		}
@@ -3872,6 +4094,8 @@ export class InteractiveMode {
 
 	/** A compaction started or ended: how it ended shows as the host's notice, its summary once its entry commits (showCompacted). */
 	private compactionChanged(): void {
+		// A compaction that starts after a run leaves nothing of its outcome unseen: it ends idle.
+		if (this.shownPhase?.compaction !== undefined) this.runOutcome = undefined;
 		this.quitConfirmation = undefined;
 		this.lastSigintTime = 0;
 		this.clearWorkSummaryTimer();
@@ -4208,14 +4432,19 @@ export class InteractiveMode {
 		// Drain any in-flight Kitty key release events before stopping.
 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
 		await this.ui.terminal.drainInput(1000);
-		// Where the conversation's log lives, read while its host still serves it: the resume hint names it.
+		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
+		// hint names both.
 		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
+		const profile = this.catalogs.settings?.profile;
 
+		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
+		this.programResumeFinal = true;
+		this.ui.setProgramResume(undefined);
 		this.stop();
 		await this.disposeRuntimeHost();
 		await rememberActiveProfile();
 
-		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info);
+		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
 		if (this.leftRunning) process.stdout.write(`${chalk.dim("The turn keeps running in the background.")}\n`);
 		if (resumeCommand) {
 			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
@@ -4257,6 +4486,12 @@ export class InteractiveMode {
 		} catch {}
 		try {
 			killTrackedDetachedChildren();
+		} catch {}
+		try {
+			if (this.settingsManager.getProgramStatus()) {
+				this.programStatusFinal = true;
+				this.ui.setProgramStatus({ state: "error", app: PROGRAM_STATUS_APP });
+			}
 		} catch {}
 		try {
 			this.ui.stop();
@@ -4452,17 +4687,23 @@ export class InteractiveMode {
 		}
 	}
 
+	/** The composer's border and label: its mode (shell, Plan, Build), thinking level, and a ready plan's cue. */
 	private updateEditorBorderColor(streaming = this.runActive()): void {
+		const planning = this.planning();
 		this.editor.borderColor = this.isBashMode
 			? theme.getBashModeBorderColor()
-			: theme.getThinkingBorderColor(this.store.state.thinkingLevel || "off");
+			: planning.mode === "plan"
+				? theme.getPlanModeBorderColor()
+				: theme.getThinkingBorderColor(this.store.state.thinkingLevel || "off");
+		const focused = this.ui.getFocusedComponent();
 		this.editor.setTopBorderLabel?.(
 			editorTopBorderLabelForState({
 				bashMode: this.isBashMode,
 				streaming,
 				hasText: this.editor.getText().length > 0,
-				agentMode: this.planning().mode,
-				planReady: this.planning().plan?.phase === "ready",
+				agentMode: planning.mode,
+				planReady: planning.plan?.phase === "ready",
+				planChooserFocused: focused !== null && (focused === this.planInspector || focused === this.planDetails),
 			}),
 		);
 		this.ui.requestRender();
@@ -4475,33 +4716,37 @@ export class InteractiveMode {
 
 	private async toggleAgentMode(): Promise<void> {
 		await this.clientConnected.promise;
-		const mode = await this.input.toggleAgentMode();
-		this.showStatus(mode === "plan" ? "Plan mode: agent tools are read-only" : "Build mode");
+		// The transcript marks the switch once the client fold applies it.
+		await this.input.toggleAgentMode();
 	}
 
 	private handlePlanningStateChanged(planning: PlanningState): void {
 		const previous = this.lastObservedPlan;
 		const plan = planning.plan;
 		if (plan?.phase === "completed" && previous?.id === plan.id && previous.phase === "active") {
-			this.showStatus(`Plan complete · /plan-close or ${keyText("app.plan.togglePane")} → Close Plan`);
+			this.showStatus("Plan complete · /plan-details to view");
 		}
 		this.refreshPlanningUi(planning);
 	}
 
 	private refreshPlanningUi(planning = this.planning()): void {
-		this.lastObservedPlan = planning.plan ? { id: planning.plan.id, phase: planning.plan.phase } : undefined;
-		this.planStatus.setPlanning(planning);
-		this.planInspector.setPlanning(planning);
-		this.mainView.setPlanning(planning);
-		const plan = planning.plan;
+		const current = planning.plan;
+		this.lastObservedPlan = current ? { id: current.id, phase: current.phase } : undefined;
+		const hideCompletedPlan = current?.phase === "completed" && current.id !== this.revealedCompletedPlanId;
+		if (hideCompletedPlan || current?.phase !== "completed") this.revealedCompletedPlanId = undefined;
+		const visiblePlanning = hideCompletedPlan ? { ...planning, plan: null } : planning;
+		this.planStatus.setPlanning(visiblePlanning);
+		this.planInspector.setPlanning(visiblePlanning);
+		this.mainView.setPlanning(visiblePlanning);
+		const plan = visiblePlanning.plan;
 		const split = this.mainView.isTerminalSplit();
 		if (split && this.planDetails) {
 			this.focusPlanInspector();
 			this.closePlanDetails({ focusConversation: false });
 		} else if (this.planDetails && plan) {
 			this.planDetails.setPlan(plan);
-		} else if (this.planDetails && !plan) {
-			this.closePlanDetails();
+		} else if (this.planDetails) {
+			this.closePlanDetails({ focusConversation: !hideCompletedPlan });
 		}
 		if (!split) this.focusConversation(true);
 		this.updateEditorBorderColor();
@@ -4539,13 +4784,17 @@ export class InteractiveMode {
 	}
 
 	private showPlanDetails(): void {
-		if (this.mainView.isTerminalSplit()) {
-			this.focusPlanInspector();
-			return;
-		}
 		const plan = this.planning().plan;
 		if (!plan) {
 			this.showStatus("No structured plan yet");
+			return;
+		}
+		if (plan.phase === "completed" && plan.id !== this.revealedCompletedPlanId) {
+			this.revealedCompletedPlanId = plan.id;
+			this.refreshPlanningUi();
+		}
+		if (this.mainView.isTerminalSplit()) {
+			this.focusPlanInspector();
 			return;
 		}
 		this.planDetailsContainer.clear();
@@ -4561,6 +4810,8 @@ export class InteractiveMode {
 			requestRender: () => this.ui.requestRender(),
 		});
 		this.planDetailsContainer.addChild(this.planDetails);
+		// Plan Details shows everything the status strip does.
+		this.planStatusContainer.clear();
 		this.fullscreenFlexibleSlot.clear();
 		this.fullscreenFlexibleSlot.addChild(this.planDetails.getFullscreenLayout(), {
 			grow: 1,
@@ -4572,23 +4823,25 @@ export class InteractiveMode {
 		if (!this.ui.retargetFocus(this.getConversationFocusTarget(), this.planDetails)) {
 			this.ui.setFocus(this.planDetails);
 		}
-		this.ui.requestRender();
+		this.updateEditorBorderColor();
 	}
 
 	private closePlanDetails(options: { focusConversation?: boolean } = {}): void {
 		const closingDetails = this.planDetails;
 		this.planDetailsContainer.clear();
 		this.planDetails = undefined;
+		this.planStatusContainer.clear();
+		this.planStatusContainer.addChild(this.planStatus);
 		this.fullscreenFlexibleSlot.clear();
 		this.fullscreenFlexibleSlot.addChild(this.fullscreenTranscript, { grow: 1, shrink: 1, minSize: 0 });
 		if (options.focusConversation !== false && this.activeView === this.conversationView) {
 			this.focusConversation();
 		} else {
-			if (closingDetails && this.ui.getFocusedComponent() === closingDetails) {
+			if (closingDetails && this.ui.retargetFocus(closingDetails, this.getConversationFocusTarget())) {
 				this.fullscreenTranscript.setPrimary(true);
-				this.ui.setFocus(this.getConversationFocusTarget());
+				this.planPaneReturnFocus = undefined;
 			}
-			this.ui.requestRender();
+			this.updateEditorBorderColor();
 		}
 	}
 
@@ -4630,7 +4883,7 @@ export class InteractiveMode {
 			this.planInspector.setSelected(true);
 			if (!retargeted) this.ui.setFocus(this.planInspector);
 		}
-		this.ui.requestRender();
+		this.updateEditorBorderColor();
 		return true;
 	}
 
@@ -4645,7 +4898,7 @@ export class InteractiveMode {
 		this.planInspector.setSelected(false);
 		this.fullscreenTranscript.setPrimary(true);
 		this.planPaneReturnFocus = undefined;
-		this.ui.requestRender();
+		this.updateEditorBorderColor();
 		return true;
 	}
 
@@ -4993,17 +5246,22 @@ export class InteractiveMode {
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
-			this.switchTuiMode("regular", false, false);
+			this.switchTuiMode("regular", false);
 			this.activateView(this.conversationView, null, false);
 			const suspension = this.sessionRenderSuspension;
 			this.sessionRenderSuspension = undefined;
 			suspension?.release();
 			this.renderer.renderNow();
+		} else if (this.activeView === this.loadingView && this.renderer instanceof TuiMainScreen) {
+			// The main screen keeps its last frame: the conversation, not the loading screen that filled it.
+			this.activateView(this.conversationView, null, false);
+			this.renderer.resetViewportOnNextRender();
+			this.renderer.renderNow();
 		}
 		this.ui.stop({ preserveScreen: this.renderer.mode === "fullscreen" });
 	}
 
-	private switchTuiMode(mode: TuiMode, restoreProgress = true, startRenderer = true): boolean {
+	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
 		if (previousUi.hasOverlayEntries) return false;
@@ -5039,12 +5297,14 @@ export class InteractiveMode {
 		this.options.tuiMode = mode;
 		this.activateView(this.activeView, focus, false);
 		nextUi.invalidate();
+		// The new renderer reports the status, the resume command, and the progress state from its start on, the status
+		// also after its own prompt marks.
+		nextUi.setProgramStatus(this.reportedProgramStatus);
+		nextUi.setProgramResume(this.reportedProgramResume);
+		nextUi.setTerminalProgress(this.reportedTerminalProgress);
 		if (startRenderer) nextUi.start();
 		this.setupGlobalInputRouting();
 		this.setupPlanPaneInputRouting();
-		if (startRenderer && restoreProgress && this.settingsManager.getShowTerminalProgress() && this.progressShown) {
-			terminal.setProgress(true);
-		}
 
 		if (previousSuspension) {
 			this.sessionRenderSuspension = nextSuspension;
@@ -5054,6 +5314,8 @@ export class InteractiveMode {
 	}
 
 	private activateView(view: ActiveViewDescriptor, focus: Component | null, forceRender = true): void {
+		// A dialog that opened over the loading screen returns to the conversation once the load ended.
+		if (view === this.loadingView && this.loading === undefined) view = this.conversationView;
 		// A dedicated view must never receive input behind the work overlay.
 		if (focus === this.workInspector) focus = this.editor;
 		this.dismissWorkInspector?.();
@@ -5080,9 +5342,7 @@ export class InteractiveMode {
 	 * cannot consume the rows needed for its title, controls, and close action.
 	 * @param create Factory that receives a `done` callback and returns the component and focus target
 	 */
-	private showSelector(
-		create: (done: () => void) => { component: Component; focus: Component; dispose?: () => void },
-	): void {
+	private showSelector(create: SelectorFactory): void {
 		this.dismissWorkInspector?.();
 		const previousView = this.activeView;
 		const previousFocus = this.ui.getFocusedComponent();
@@ -5110,7 +5370,8 @@ export class InteractiveMode {
 
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
 	private showWorkInspector(workId?: string): void {
-		if (this.isShuttingDown || this.sessionRenderSuspension) return;
+		// Not over a conversation the TUI is leaving: rendering waits, or the loading screen shows.
+		if (this.isShuttingDown || this.sessionRenderSuspension || this.store.moving !== undefined) return;
 		if (this.workOverlay) {
 			this.workOverlay.focus();
 			if (workId === undefined) this.workInspector?.refresh();
@@ -5245,6 +5506,7 @@ export class InteractiveMode {
 					quietStartup: settingsManager.getQuietStartup(),
 					clearOnShrink: settingsManager.getClearOnShrink(),
 					showTerminalProgress: settingsManager.getShowTerminalProgress(),
+					programStatus: settingsManager.getProgramStatus(),
 					turnDoneAlert: settingsManager.getTurnDoneAlert(),
 					promptCacheKeepAlive: {
 						enabled: keepAlive !== "off",
@@ -5387,6 +5649,11 @@ export class InteractiveMode {
 					},
 					onShowTerminalProgressChange: (enabled) => {
 						settingsManager.setShowTerminalProgress(enabled);
+						this.syncProgramStatus();
+					},
+					onProgramStatusChange: (enabled) => {
+						settingsManager.setProgramStatus(enabled);
+						this.syncProgramStatus();
 					},
 					onTurnDoneAlertChange: (mode) => {
 						settingsManager.setTurnDoneAlert(mode);
@@ -5422,794 +5689,6 @@ export class InteractiveMode {
 			);
 			return { component: selector, focus: selector.getSettingsList() };
 		});
-	}
-
-	/**
-	 * The package manager the TUI installs with (D3): packages are the TUI's to
-	 * install, into the settings files of the conversation's cwd it reads
-	 * itself; the conversation loads them as it reloads.
-	 */
-	private getStorePackageManager(): DefaultPackageManager {
-		const packageManager = new DefaultPackageManager({
-			cwd: this.settingsScope.cwd,
-			agentDir: getAgentDir(),
-			settingsManager: this.settingsManager,
-		});
-		packageManager.setProgressCallback((event) => {
-			if (event.type === "start" && event.message) {
-				this.showStatus(formatStoreProgressMessage(event.source, event.message));
-			}
-		});
-		return packageManager;
-	}
-
-	private async loadStoreCatalog(required: boolean): Promise<StoreCatalog | undefined> {
-		try {
-			const result = await loadDefaultStoreCatalog({ agentDir: getAgentDir() });
-			for (const warning of result.warnings) {
-				this.showWarning(warning);
-			}
-			return result.catalog;
-		} catch (error: unknown) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (required) {
-				this.showError(message);
-				return undefined;
-			}
-			this.showWarning(`${message}; continuing without catalog metadata.`);
-			return { schemaVersion: STORE_CATALOG_SCHEMA_VERSION, packages: [] };
-		}
-	}
-
-	private showStoreText(text: string): void {
-		this.chatContainer.addChild(new Spacer(1));
-		this.chatContainer.addChild(new Text(text, 1, 0));
-		this.ui.requestRender();
-	}
-
-	private formatStorePackageOption(pkg: StoreCatalogPackage, index: number): string {
-		return `${index + 1}. ${pkg.id} - ${pkg.name}`;
-	}
-
-	private getStorePackageTitle(input: string, catalog: StoreCatalog): string {
-		const pkg = findCatalogPackage(catalog, input);
-		return pkg ? `${pkg.id} - ${pkg.name}` : input;
-	}
-
-	private async handleStoreInteractiveCommand(args: string): Promise<void> {
-		const parts = args.split(/\s+/).filter((part) => part.length > 0);
-		const command = parts[0];
-		const input = parts.slice(1).join(" ");
-
-		if (!command) {
-			await this.showStoreCatalogBrowser();
-			return;
-		}
-		if (command === "search") {
-			await this.showStoreCatalogBrowser(input);
-			return;
-		}
-		if (command === "show") {
-			if (!input) {
-				this.showWarning("Usage: /store show <id|source>");
-				return;
-			}
-			await this.showStorePackageDetails(input);
-			return;
-		}
-		if (command === "install") {
-			if (!input) {
-				this.showWarning("Usage: /store install <id|source>");
-				return;
-			}
-			await this.showStoreInstallFlow(input);
-			return;
-		}
-		if (command === "remove") {
-			if (!input) {
-				this.showWarning("Usage: /store remove <id|source>");
-				return;
-			}
-			await this.showStoreRemoveFlow(input);
-			return;
-		}
-		if (command === "update") {
-			await this.showStoreUpdateFlow(input || undefined);
-			return;
-		}
-
-		await this.showStoreCatalogBrowser(args);
-	}
-
-	private async promptStoreCatalogSearch(catalog: StoreCatalog): Promise<void> {
-		const value = await this.showExtensionInput("Store search", "Search packages");
-		if (value === undefined) {
-			this.showStatus("Store search cancelled");
-			return;
-		}
-		await this.showStoreCatalogBrowser(value.trim(), catalog);
-	}
-
-	private async showStoreCatalogBrowser(query = "", catalog?: StoreCatalog): Promise<void> {
-		const storeCatalog = catalog ?? (await this.loadStoreCatalog(true));
-		if (!storeCatalog) {
-			return;
-		}
-
-		const matches = searchCatalogPackages(storeCatalog, query).slice(0, 50);
-		if (matches.length === 0) {
-			this.showStoreText(renderCatalogSearch(matches, query));
-			return;
-		}
-
-		const labels = new Map<string, StoreCatalogPackage>();
-		const options = matches.map((pkg, index) => {
-			const label = this.formatStorePackageOption(pkg, index);
-			labels.set(label, pkg);
-			return label;
-		});
-		const searchLabel = query.trim() ? "Search again" : "Search";
-		options.push(searchLabel, "Cancel");
-
-		const selection = await this.showExtensionSelector("Store packages", options);
-		if (!selection || selection === "Cancel") {
-			return;
-		}
-		if (selection === searchLabel) {
-			await this.promptStoreCatalogSearch(storeCatalog);
-			return;
-		}
-
-		const pkg = labels.get(selection);
-		if (pkg) {
-			await this.showStorePackageActions(pkg.id, storeCatalog);
-		}
-	}
-
-	private async showStorePackageActions(input: string, catalog: StoreCatalog): Promise<void> {
-		const title = this.getStorePackageTitle(input, catalog);
-		const action = await this.showExtensionSelector(`Store: ${title}`, [
-			"Show details",
-			"Install for user",
-			"Install for project",
-			"Remove",
-			"Update",
-			"Back",
-		]);
-		if (!action || action === "Back") {
-			return;
-		}
-		if (action === "Show details") {
-			await this.showStorePackageDetails(input, catalog);
-			await this.showStorePackageActions(input, catalog);
-			return;
-		}
-		if (action === "Install for user") {
-			await this.showStoreInstallFlow(input, "user", catalog);
-			return;
-		}
-		if (action === "Install for project") {
-			await this.showStoreInstallFlow(input, "project", catalog);
-			return;
-		}
-		if (action === "Remove") {
-			await this.showStoreRemoveFlow(input, undefined, catalog);
-			return;
-		}
-		if (action === "Update") {
-			await this.showStoreUpdateFlow(input, catalog);
-		}
-	}
-
-	private async showStorePackageDetails(input: string, catalog?: StoreCatalog): Promise<void> {
-		const storeCatalog = catalog ?? (await this.loadStoreCatalog(false));
-		if (!storeCatalog) {
-			return;
-		}
-		try {
-			this.showStatus(`Inspecting ${input}...`);
-			const resolved = await resolveStoreSource({ input, catalog: storeCatalog, pinGit: false });
-			const inspection = await inspectStorePackage({
-				source: resolved.source,
-				cwd: this.settingsScope.cwd,
-				npmCommand: this.settingsManager.getNpmCommand(),
-			});
-			this.showStoreText(renderStoreShow(resolved, inspection));
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-		}
-	}
-
-	private async showStoreInstallFlow(
-		input: string,
-		scope: StoreInstallScope = "user",
-		catalog?: StoreCatalog,
-	): Promise<void> {
-		if (scope === "project" && !this.settingsManager.isProjectTrusted()) {
-			this.showWarning("Project is not trusted. Use /trust, then restart volt before installing project packages.");
-			return;
-		}
-
-		const storeCatalog = catalog ?? (await this.loadStoreCatalog(false));
-		if (!storeCatalog) {
-			return;
-		}
-		try {
-			this.showStatus(`Preparing store install for ${formatStoreSourceSummary(input)}...`);
-			const resolved = await resolveStoreSource({ input, catalog: storeCatalog, pinGit: true });
-			const packageManager = this.getStorePackageManager();
-			const catalogId = resolved.catalogPackage?.id;
-			const installed =
-				catalogId === undefined
-					? undefined
-					: findStoreCatalogRevision(packageManager, resolved.source, catalogId, scope);
-			if (installed !== undefined) {
-				this.showWarning(
-					`${catalogId} is installed from ${formatStoreSourceSummary(installed.source)}; update it with /store update ${catalogId}`,
-				);
-				return;
-			}
-			const inspection = await inspectStorePackage({
-				source: resolved.source,
-				cwd: this.settingsScope.cwd,
-				npmCommand: this.settingsManager.getNpmCommand(),
-			});
-			const plan = buildStoreInstallPlan({
-				resolved,
-				inspection,
-				scope,
-				scriptPolicy: "never",
-			});
-			const targetLabel = formatStoreInstallPlanTarget(plan);
-			this.showStoreText(renderStoreInstallPlan(plan));
-
-			const confirmed = await this.showExtensionConfirm(
-				"Store install",
-				`Install ${targetLabel} to ${scope} scope? Package lifecycle scripts will be disabled.`,
-			);
-			if (!confirmed) {
-				this.showStatus("Store install cancelled");
-				return;
-			}
-
-			await packageManager.installAndPersist(plan.source, {
-				local: scope === "project",
-				scripts: "never",
-			});
-			await this.settingsManager.flush();
-			if (this.reportStoreSettingsErrors(packageManager, plan.source, scope)) {
-				return;
-			}
-			if (
-				!(await this.confirmPackagePermissions(
-					packageManager,
-					// A local package is found where it was installed from.
-					storeReviewSource(plan.source, this.settingsScope.cwd),
-					scope,
-					"Declining removes the package.",
-					{ installed: true },
-				))
-			) {
-				await packageManager.removeAndPersist(plan.source, { local: scope === "project" });
-				await this.settingsManager.flush();
-				this.reportStoreSettingsErrors(packageManager, plan.source, scope);
-				this.showStatus(`Removed ${targetLabel}: its permissions were not acknowledged`);
-				return;
-			}
-			await this.offerStoreReload(`Installed ${targetLabel}`);
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-		}
-	}
-
-	private async showStoreRemoveFlow(input: string, local?: boolean, catalog?: StoreCatalog): Promise<void> {
-		const storeCatalog = catalog ?? (await this.loadStoreCatalog(false));
-		if (!storeCatalog) {
-			return;
-		}
-		try {
-			const resolved = await resolveStoreSource({ input, catalog: storeCatalog, pinGit: false });
-			const packageManager = this.getStorePackageManager();
-			const selection = chooseStoreRemoveTarget(
-				packageManager,
-				resolved.source,
-				local ?? false,
-				resolved.catalogPackage?.id,
-			);
-			if (selection.conflict === "both-scopes") {
-				this.showWarning("Package is installed in both user and project scopes. Use /extensions to pick one.");
-				return;
-			}
-			if (selection.conflict === "several-refs") {
-				this.showWarning(`${input} is installed at several refs. Name the ref to remove.`);
-				return;
-			}
-			if (!selection.target) {
-				this.showWarning(`No matching package found for ${input}`);
-				return;
-			}
-			await this.removeInstalledStorePackage(
-				packageManager,
-				selection.target,
-				selection.target.actionSource ?? selection.target.source,
-			);
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-		}
-	}
-
-	private async showStoreUpdateFlow(input?: string, catalog?: StoreCatalog): Promise<void> {
-		const packageManager = this.getStorePackageManager();
-		if (!input) {
-			const confirmed = await this.showExtensionConfirm("Store update", "Update all installed packages?");
-			if (!confirmed) {
-				this.showStatus("Store update cancelled");
-				return;
-			}
-			try {
-				await packageManager.update(undefined, { scripts: "never" });
-				await this.reviewUpdatedPackages(packageManager);
-				await this.offerStoreReload("Updated packages");
-			} catch (error: unknown) {
-				this.showError(error instanceof Error ? error.message : String(error));
-			}
-			return;
-		}
-
-		const storeCatalog = catalog ?? (await this.loadStoreCatalog(false));
-		if (!storeCatalog) {
-			return;
-		}
-		const catalogPackage = findCatalogPackage(storeCatalog, input);
-		if (!catalogPackage) {
-			const inputLabel = formatStoreSourceSummary(input);
-			const confirmed = await this.showExtensionConfirm("Store update", `Update ${inputLabel}?`);
-			if (!confirmed) {
-				this.showStatus("Store update cancelled");
-				return;
-			}
-			try {
-				await packageManager.update(input, { scripts: "never" });
-				await this.reviewUpdatedPackages(packageManager, input);
-				await this.offerStoreReload(`Updated ${inputLabel}`);
-			} catch (error: unknown) {
-				this.showError(error instanceof Error ? error.message : String(error));
-			}
-			return;
-		}
-
-		try {
-			this.showStatus(`Preparing store update for ${input}...`);
-			const resolved = await resolveStoreSource({ input, catalog: storeCatalog, pinGit: true });
-			const selection = chooseStoreUpdateTarget(packageManager, resolved.source, false, catalogPackage.id);
-			if (selection.conflict === "both-scopes") {
-				this.showWarning("Package is installed in both user and project scopes. Use /extensions to pick one.");
-				return;
-			}
-			if (!selection.target) {
-				this.showWarning(`No matching installed package found for catalog ID ${input}`);
-				return;
-			}
-			// Already the catalog pin: update it in place.
-			if (storeUpdateTouches(packageManager, selection.target, resolved.source)) {
-				const targetLabel = formatStoreSourceSummary(selection.target.source);
-				const confirmed = await this.showExtensionConfirm("Store update", `Update ${targetLabel}?`);
-				if (!confirmed) {
-					this.showStatus("Store update cancelled");
-					return;
-				}
-				const updateSource = selection.target.actionSource ?? selection.target.source;
-				await packageManager.update(updateSource, {
-					local: selection.target.scope === "project",
-					scripts: "never",
-				});
-				await this.reviewUpdatedPackages(packageManager, updateSource);
-				await this.offerStoreReload(`Updated ${targetLabel}`);
-				return;
-			}
-
-			const inspection = await inspectStorePackage({
-				source: resolved.source,
-				cwd: this.settingsScope.cwd,
-				npmCommand: this.settingsManager.getNpmCommand(),
-			});
-			const plan = buildStoreInstallPlan({
-				resolved,
-				inspection,
-				scope: selection.target.scope,
-				scriptPolicy: "never",
-			});
-			const currentLabel = formatStoreSourceSummary(selection.target.source);
-			const targetLabel = formatStoreInstallPlanTarget(plan);
-			this.showStoreText(renderStoreInstallPlan(plan));
-			const confirmed = await this.showExtensionConfirm(
-				"Store update",
-				`Update ${currentLabel} to ${targetLabel}? Package lifecycle scripts will be disabled.`,
-			);
-			if (!confirmed) {
-				this.showStatus("Store update cancelled");
-				return;
-			}
-			const target = selection.target;
-			const local = target.scope === "project";
-			// The new pin installs beside the installed one, which stays configured until the new pin is acknowledged.
-			await packageManager.install(plan.source, { local, scripts: "never" });
-			if (
-				!(await this.confirmPackagePermissions(
-					packageManager,
-					plan.source,
-					target.scope,
-					`Declining keeps ${currentLabel}.`,
-					{ installed: true },
-				))
-			) {
-				// The new pin was never configured: dropping its checkout leaves the installed pin as it was.
-				await packageManager.removeAndPersist(plan.source, { local });
-				this.showStatus(`Kept ${currentLabel}: the update's permissions were not acknowledged`);
-				return;
-			}
-			// The new pin takes over the installed one's settings entry, and the installed pin's checkout goes.
-			packageManager.addSourceToSettings(plan.source, { local, scripts: "never", replace: target.source });
-			await packageManager.removeAndPersist(target.actionSource ?? target.source, { local });
-			await this.settingsManager.flush();
-			if (this.reportStoreSettingsErrors(packageManager, plan.source, target.scope)) {
-				return;
-			}
-			await this.offerStoreReload(`Updated ${currentLabel} to ${targetLabel}`);
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-		}
-	}
-
-	/**
-	 * `/extensions`: the conversation's extensions with their state, each
-	 * opening its actions (enable or disable, detail and settings);
-	 * `/extensions <id>` opens one's detail; `/extensions enable|disable <id>`
-	 * toggles one.
-	 */
-	private async handleExtensionsInteractiveCommand(args: string): Promise<void> {
-		const [verb, id, ...rest] = args.split(/\s+/).filter((part) => part.length > 0);
-		if (verb === "enable" || verb === "disable") {
-			if (id === undefined || rest.length > 0) {
-				this.showWarning(`Usage: /extensions ${verb} <id>`);
-				return;
-			}
-			await this.setExtensionEnabled(id, verb === "enable");
-			return;
-		}
-		if (verb !== undefined) {
-			await this.showExtensionDetail(args.trim());
-			return;
-		}
-		let summaries: ExtensionSummary[];
-		try {
-			await this.clientConnected.promise;
-			summaries = (await this.store.client.query("extensions")).extensions;
-		} catch (error) {
-			this.showError(`Could not list extensions: ${error instanceof Error ? error.message : String(error)}`);
-			return;
-		}
-		const labels = new Map<string, ExtensionSummary>();
-		const options = summaries.map((summary) => {
-			const unacknowledged =
-				summary.permissions.length > 0 && !summary.permissionsAcknowledged ? " · permissions not acknowledged" : "";
-			const label = `${summary.displayName} (${summary.id}) · ${EXTENSION_STATE_LABELS[summary.state]}${summary.hasSettings ? " · settings" : ""}${unacknowledged}`;
-			labels.set(label, summary);
-			return label;
-		});
-		const packagesLabel = "Installed packages";
-		options.push(packagesLabel, "Cancel");
-		const selection = await this.showExtensionSelector("Extensions", options);
-		if (!selection || selection === "Cancel") return;
-		if (selection === packagesLabel) {
-			await this.showInstalledPackages();
-			return;
-		}
-		const selected = labels.get(selection);
-		if (selected !== undefined) await this.showExtensionActions(selected);
-	}
-
-	/** What to do with one extension: enable or disable it, or open its detail and settings. */
-	private async showExtensionActions(summary: ExtensionSummary): Promise<void> {
-		const toggle = summary.enabled ? "Disable" : "Enable";
-		const detailLabel = summary.hasSettings ? "Details and settings" : "Details";
-		const selection = await this.showExtensionSelector(`${summary.displayName} (${summary.id})`, [
-			toggle,
-			detailLabel,
-			"Cancel",
-		]);
-		if (selection === toggle) await this.setExtensionEnabled(summary.id, !summary.enabled);
-		else if (selection === detailLabel) await this.showExtensionDetail(summary.id);
-	}
-
-	/**
-	 * Enable or disable the extension `id` through the host's intent, in the
-	 * scope that decides it: a trusted project's when it stores the choice,
-	 * else the user's global settings. Enabling asks to acknowledge permissions
-	 * not acknowledged yet.
-	 */
-	private async setExtensionEnabled(id: string, enabled: boolean): Promise<void> {
-		const settings = this.settingsManager;
-		// The host or another client may have stored the choice since the TUI read its settings.
-		await settings.reload();
-		const scope =
-			settings.isProjectTrusted() && settings.getStoredExtensionEnabled(id, "project") !== undefined
-				? "project"
-				: "global";
-		let state: ExtensionState | undefined;
-		try {
-			await this.clientConnected.promise;
-			const client = this.store.client;
-			await client.intent("set_extension_enabled", { id, enabled, scope });
-			state = (await client.query("extensions")).extensions.find((extension) => extension.id === id)?.state;
-		} catch (error) {
-			this.showError(error instanceof Error ? error.message : String(error));
-			return;
-		}
-		if (enabled) {
-			if (state === "active") this.showStatus(`Enabled ${id}`);
-			else this.showWarning(`${id} did not start (${state ?? "unknown"}); see its error in /extensions`);
-		} else if (state === "active") {
-			this.showWarning(`${id} stays enabled: another settings scope enables it`);
-		} else {
-			this.showStatus(
-				state === "deactivating" ? `Disabled ${id}; its tools leave once the current turn ends` : `Disabled ${id}`,
-			);
-		}
-	}
-
-	/** An extension's detail and settings form, reading and saving through the host's query and intent. */
-	private async showExtensionDetail(id: string): Promise<void> {
-		let detail: ExtensionSummary | undefined;
-		try {
-			await this.clientConnected.promise;
-			detail = (await this.store.client.query("extensions")).extensions.find((extension) => extension.id === id);
-		} catch (error) {
-			this.showError(`Could not list extensions: ${error instanceof Error ? error.message : String(error)}`);
-			return;
-		}
-		if (!detail) {
-			this.showWarning(`No extension "${id}" in this conversation`);
-			return;
-		}
-		const client = this.store.client;
-		this.showSelector((done) => {
-			const component = new ExtensionSettingsComponent(
-				detail,
-				{
-					load: () => client.query("extension_settings", { id }),
-					save: async (scope, values) => {
-						await client.intent("set_extension_settings", { id, scope, values });
-					},
-				},
-				{ onClose: done, requestRender: () => this.ui.requestRender() },
-			);
-			void component.start();
-			return { component, focus: component };
-		});
-	}
-
-	/**
-	 * Ask the user to acknowledge the permissions of the package just installed
-	 * or updated from `source` in `scope`, unless they already did (an update
-	 * that adds none is recorded without asking). True unless the user declined,
-	 * or the package was just `installed` and cannot be found.
-	 */
-	private async confirmPackagePermissions(
-		packageManager: DefaultPackageManager,
-		source: string,
-		scope: StoreInstallScope,
-		consequence: string,
-		options: { installed?: boolean } = {},
-	): Promise<boolean> {
-		const root = packageManager.getInstalledPath(source, scope);
-		if (root === undefined) {
-			// A package just installed that cannot be found cannot be reviewed: it must not stay to run unreviewed.
-			if (options.installed) this.showWarning("Could not find the installed package to review its permissions");
-			return options.installed !== true;
-		}
-		let outcome: PackagePermissionOutcome;
-		try {
-			outcome = await reviewPackagePermissions({
-				store: new ExtensionPermissionStore(getAgentDir()),
-				root,
-				source,
-				confirm: (subject, added) =>
-					this.showExtensionConfirm(
-						"Extension permissions",
-						[...permissionRequestLines(subject, added), "", `Acknowledge these permissions? ${consequence}`].join(
-							"\n",
-						),
-					),
-			});
-		} catch (error: unknown) {
-			// The message can carry text from the package: show it inert, and treat it as declined.
-			this.showWarning(
-				`Could not review the package's permissions: ${sanitizeText(error instanceof Error ? error.message : String(error))}`,
-			);
-			return false;
-		}
-		return outcome.status !== "declined";
-	}
-
-	/** After an update, review the permissions of the configured packages it updated (`source`, by identity, or all). */
-	private async reviewUpdatedPackages(packageManager: DefaultPackageManager, source?: string): Promise<void> {
-		for (const pkg of packageManager.listConfiguredPackages()) {
-			if (source !== undefined && !storeUpdateTouches(packageManager, pkg, source)) continue;
-			const acknowledged = await this.confirmPackagePermissions(
-				packageManager,
-				pkg.source,
-				pkg.scope,
-				"Declining leaves it installed with its permissions unacknowledged.",
-			);
-			if (!acknowledged) {
-				this.showWarning(
-					`${formatStoreSourceSummary(pkg.source)} asks for permissions you did not acknowledge; remove it with /store remove`,
-				);
-			}
-		}
-	}
-
-	private async showInstalledPackages(): Promise<void> {
-		const packageManager = this.getStorePackageManager();
-		const packages = packageManager.listConfiguredPackages();
-		if (packages.length === 0) {
-			this.showStatus("No packages installed");
-			return;
-		}
-
-		const labels = new Map<string, ConfiguredPackage>();
-		const options = packages.map((pkg, index) => {
-			const filtered = pkg.filtered ? " filtered" : "";
-			const label = `${index + 1}. ${pkg.scope} - ${formatStoreSourceSummary(pkg.source)}${filtered}`;
-			labels.set(label, pkg);
-			return label;
-		});
-		options.push("Update all", "Cancel");
-
-		const selection = await this.showExtensionSelector("Installed packages", options);
-		if (!selection || selection === "Cancel") {
-			return;
-		}
-		if (selection === "Update all") {
-			await this.showStoreUpdateFlow();
-			return;
-		}
-
-		const pkg = labels.get(selection);
-		if (pkg) {
-			await this.showInstalledStorePackageActions(packageManager, pkg);
-		}
-	}
-
-	private async showInstalledStorePackageActions(
-		packageManager: DefaultPackageManager,
-		pkg: ConfiguredPackage,
-	): Promise<void> {
-		const sourceLabel = formatStoreSourceSummary(pkg.source);
-		const action = await this.showExtensionSelector(`${pkg.scope}: ${sourceLabel}`, [
-			"Show details",
-			"Update",
-			"Remove",
-			"Back",
-		]);
-		if (!action || action === "Back") {
-			return;
-		}
-		if (action === "Show details") {
-			this.showStoreText(
-				[
-					"Installed package",
-					`Source: ${sourceLabel}`,
-					`Scope: ${pkg.scope}`,
-					`Filtered: ${pkg.filtered ? "yes" : "no"}`,
-					`Installed path: ${pkg.installedPath ?? "not installed"}`,
-				].join("\n"),
-			);
-			await this.showInstalledStorePackageActions(packageManager, pkg);
-			return;
-		}
-		if (action === "Update") {
-			await this.updateInstalledStorePackage(packageManager, pkg);
-			return;
-		}
-		if (action === "Remove") {
-			await this.removeInstalledStorePackage(
-				packageManager,
-				{ source: pkg.source, scope: pkg.scope },
-				pkg.actionSource,
-			);
-		}
-	}
-
-	private async updateInstalledStorePackage(
-		packageManager: DefaultPackageManager,
-		pkg: ConfiguredPackage,
-	): Promise<void> {
-		const sourceLabel = formatStoreSourceSummary(pkg.source);
-		const confirmed = await this.showExtensionConfirm("Store update", `Update ${sourceLabel}?`);
-		if (!confirmed) {
-			this.showStatus("Store update cancelled");
-			return;
-		}
-		try {
-			await packageManager.update(pkg.actionSource, { local: pkg.scope === "project", scripts: "never" });
-			await this.reviewUpdatedPackages(packageManager, pkg.actionSource);
-			await this.offerStoreReload(`Updated ${sourceLabel}`);
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-		}
-	}
-
-	private async removeInstalledStorePackage(
-		packageManager: DefaultPackageManager,
-		target: StoreScopeTarget,
-		removeSource = target.source,
-	): Promise<void> {
-		if (target.scope === "project" && !this.settingsManager.isProjectTrusted()) {
-			this.showWarning("Project is not trusted. Use /trust, then restart volt before removing project packages.");
-			return;
-		}
-		const targetLabel = formatStoreSourceSummary(target.source);
-		const confirmed = await this.showExtensionConfirm(
-			"Store remove",
-			`Remove ${targetLabel} from ${target.scope} scope?`,
-		);
-		if (!confirmed) {
-			this.showStatus("Store remove cancelled");
-			return;
-		}
-		try {
-			const removed = await packageManager.removeAndPersist(removeSource, {
-				local: target.scope === "project",
-			});
-			await this.settingsManager.flush();
-			if (this.reportStoreSettingsErrors(packageManager, removeSource, target.scope)) {
-				return;
-			}
-			if (!removed) {
-				this.showWarning(`No matching package found for ${targetLabel}`);
-				return;
-			}
-			await this.offerStoreReload(`Removed ${targetLabel}`);
-		} catch (error: unknown) {
-			this.showError(error instanceof Error ? error.message : String(error));
-		}
-	}
-
-	private reportStoreSettingsErrors(
-		packageManager: DefaultPackageManager,
-		source: string,
-		scope: StoreInstallScope,
-	): boolean {
-		const settingsErrors = this.settingsManager.drainErrors();
-		if (settingsErrors.length === 0) {
-			return false;
-		}
-		const installedPath = packageManager.getInstalledPath(source, scope);
-		for (const { scope: errorScope, error } of settingsErrors) {
-			this.showWarning(`${errorScope} settings: ${error.message}`);
-		}
-		if (installedPath) {
-			this.showWarning(`Package was installed at ${installedPath}, but settings persistence failed.`);
-		}
-		return true;
-	}
-
-	/**
-	 * After a package install, update, or removal: the conversation loads the
-	 * change as it reloads (`/reload`), which the user may leave for later.
-	 */
-	private async offerStoreReload(message: string): Promise<void> {
-		const action = await this.showExtensionSelector(`${message}. Reload to load the change?`, [
-			"Reload now",
-			"Later",
-		]);
-		if (action === "Reload now") {
-			await this.handleReloadCommand();
-			return;
-		}
-		this.showStatus(`${message}. Run /reload to load the change.`);
 	}
 
 	private async handleProfileCommand(profileName?: string): Promise<void> {
@@ -6493,21 +5972,20 @@ export class InteractiveMode {
 		}
 	}
 
-	/** `/trust`: save a trust decision for the project the conversation runs in, or its worktree's parent checkout. */
+	/** `/trust`: save a trust decision for the project the conversation runs in, or its worktree's workspace repository. */
 	private async showTrustSelector(): Promise<void> {
 		await this.clientConnected.promise;
 		const agentDir = getAgentDir();
 		const sessionCwd = (await this.sessions.info()).cwd;
-		// Worktree sessions pin trust to the PARENT checkout; entries are never
+		// Worktree sessions take their trust from their workspace; entries are never
 		// prompted for or persisted on worktree paths (§5.2.1).
-		const worktreeParent = resolveWorktreeParentCheckout(agentDir, sessionCwd);
-		if (worktreeParent === undefined && isPathUnderWorktreesRoot(agentDir, sessionCwd)) {
+		const cwd = resolveConversationProject(agentDir, sessionCwd).trustPath;
+		if (cwd === undefined) {
 			this.showWarning(
-				"This session runs in a daemon-managed worktree and its parent checkout could not be resolved; trust decisions are managed on the parent workspace.",
+				"This session runs in a daemon-managed worktree the daemon has no record of; trust decisions are managed on the parent workspace.",
 			);
 			return;
 		}
-		const cwd = worktreeParent ?? sessionCwd;
 		const trustStore = new ProjectTrustStore(agentDir);
 		const savedDecision = trustStore.getEntry(cwd);
 		this.showSelector((done) => {
@@ -7160,36 +6638,19 @@ export class InteractiveMode {
 
 		this.resetExtensionUI();
 
-		const reloadBox = new Container();
-		const borderColor = (s: string) => theme.fg("border", s);
-		reloadBox.addChild(new DynamicBorder(borderColor));
-		reloadBox.addChild(new Spacer(1));
-		reloadBox.addChild(
-			new Text(
-				theme.fg(
-					"muted",
-					options?.progressMessage ?? "Reloading keybindings, extensions, skills, prompts, themes...",
-				),
-				1,
-				0,
-			),
-		);
-		reloadBox.addChild(new Spacer(1));
-		reloadBox.addChild(new DynamicBorder(borderColor));
-
 		const previousEditor = this.editor;
-		this.editorContainer.clear();
-		this.editorContainer.addChild(reloadBox);
-		this.ui.setFocus(reloadBox);
-		this.ui.requestRender(true);
+		// The loading screen takes the keyboard: nothing is typed into an editor the reload may replace.
+		const loaded = this.showLoadingScreen(
+			options?.progressMessage ?? "Reloading keybindings, extensions, skills, prompts, themes...",
+			this.loadingScreen,
+		);
 		await new Promise((resolve) => process.nextTick(resolve));
 
-		const dismissReloadBox = (editor: Component) => {
+		const showEditor = async (editor: Component): Promise<void> => {
 			this.dismissWorkInspector?.();
 			this.editorContainer.clear();
 			this.editorContainer.addChild(editor);
-			this.ui.setFocus(editor);
-			this.ui.requestRender();
+			await loaded(editor);
 		};
 
 		try {
@@ -7229,7 +6690,7 @@ export class InteractiveMode {
 			this.setupAutocompleteProvider();
 			this.setupExtensionShortcuts();
 			this.transcript.rebuild();
-			dismissReloadBox(this.editor as Component);
+			await showEditor(this.editor as Component);
 			this.showLoadedResources({
 				force: false,
 				showDiagnosticsWhenQuiet: true,
@@ -7247,7 +6708,7 @@ export class InteractiveMode {
 			);
 			return true;
 		} catch (error) {
-			dismissReloadBox(previousEditor as Component);
+			await showEditor(previousEditor as Component);
 			this.showError(`Reload failed: ${error instanceof Error ? error.message : String(error)}`);
 			return false;
 		}
@@ -8017,6 +7478,8 @@ export class InteractiveMode {
 			// Stop the turn before the move, so it is persisted as it stopped.
 			await this.store.client.intent("abort");
 		}
+		// The editor keeps the keyboard, as while rendering waits for a move: what is typed meanwhile waits in it.
+		const loaded = this.showLoadingScreen("Starting a new session", this.editor);
 		try {
 			if (!(await this.sessions.newSession()).moved) return;
 			this.chatContainer.addChild(new Spacer(1));
@@ -8024,6 +7487,8 @@ export class InteractiveMode {
 			this.ui.requestRender();
 		} catch (error: unknown) {
 			this.showError(`Failed to create session: ${errorText(error)}`);
+		} finally {
+			await loaded();
 		}
 	}
 
@@ -8217,14 +7682,114 @@ export class InteractiveMode {
 		return { target: "commit" };
 	}
 
-	/** The review's options in one form, from the grammar's declaration; undefined when it is cancelled. */
-	private async promptForReviewOptions(command: IntentCommand): Promise<IntentCommandInput | undefined> {
+	/**
+	 * The review's options in one form, from the grammar's declaration, starting at the `remembered` values, with
+	 * `extraFields` (such as the review models) after them: the review's input and every value the form answered.
+	 * Undefined when it is cancelled.
+	 */
+	private async promptForReviewOptions(
+		command: IntentCommand,
+		remembered: Readonly<Record<string, IntentCommandValue>>,
+		extraFields: readonly UiNodeFormField[] = [],
+	): Promise<{ input: IntentCommandInput; values: Readonly<Record<string, IntentCommandValue>> } | undefined> {
 		const response = await this.showHostRequestDialog(
-			{ kind: "form", title: "Review options (Enter starts the review)", fields: intentCommandForm(command) },
+			{
+				kind: "form",
+				title: "Review options (Enter starts the review)",
+				fields: [...intentCommandForm(command, remembered), ...extraFields],
+			},
 			{},
 		);
 		if (response === undefined || !("values" in response)) return undefined;
-		return intentCommandFormInput(command, response.values);
+		return { input: intentCommandFormInput(command, response.values), values: response.values };
+	}
+
+	/**
+	 * The built-in review's model fields for the launcher form: the review model and the verifier model, each
+	 * starting at its setting and offering every model the host has. Undefined when the host cannot say.
+	 */
+	private async reviewModelFields(): Promise<{ current: ReviewModels; fields: UiNodeFormField[] } | undefined> {
+		const client = this.store.client;
+		let settings: QueryResult<"settings">;
+		let models: readonly RpcCatalogModel[];
+		try {
+			[settings, { models }] = await Promise.all([client.query("settings"), client.query("models")]);
+		} catch {
+			return undefined;
+		}
+		const references = models.map((model) => `${model.provider}/${model.id}`);
+		const current: ReviewModels = {
+			reviewModel: settings.reviewModel ?? null,
+			reviewVerifierModel: settings.reviewVerifierModel ?? null,
+		};
+		const options = (fallback: { value: string; label: string }, selected: string | null) => [
+			fallback,
+			// A setting that names a model the host no longer has stays, so the form does not change it unasked.
+			...(selected !== null && !references.includes(selected)
+				? [{ value: selected, label: `${selected} (unavailable)` }]
+				: []),
+			...references.map((value) => ({ value })),
+		];
+		return {
+			current,
+			fields: [
+				{
+					kind: "enum",
+					id: "reviewModel",
+					label: "Review model",
+					description: "The model that looks for findings. Saved as the reviewModel setting.",
+					options: options({ value: SESSION_MODEL_OPTION, label: "Session model" }, current.reviewModel),
+					value: current.reviewModel ?? SESSION_MODEL_OPTION,
+				},
+				{
+					kind: "enum",
+					id: "reviewVerifierModel",
+					label: "Verifier model",
+					description: "The model that checks each finding. Saved as the reviewVerifierModel setting.",
+					options: options(
+						{ value: REVIEW_MODEL_OPTION, label: "Same as the review model" },
+						current.reviewVerifierModel,
+					),
+					value: current.reviewVerifierModel ?? REVIEW_MODEL_OPTION,
+				},
+			],
+		};
+	}
+
+	/**
+	 * Save the review models the launcher form changed from `current` through the host. Resolves what it saved, for the
+	 * status line (empty when nothing changed), or undefined when the host refused, which shows.
+	 */
+	private async saveReviewModels(
+		current: ReviewModels,
+		values: Readonly<Record<string, IntentCommandValue>>,
+	): Promise<string | undefined> {
+		const picked = (id: string, fallback: string): string | null | undefined => {
+			const value = values[id];
+			if (typeof value !== "string") return undefined;
+			return value === fallback ? null : value;
+		};
+		const reviewModel = picked("reviewModel", SESSION_MODEL_OPTION);
+		const reviewVerifierModel = picked("reviewVerifierModel", REVIEW_MODEL_OPTION);
+		const changes: HostSettingsValues = {
+			...(reviewModel !== undefined && reviewModel !== current.reviewModel ? { reviewModel } : {}),
+			...(reviewVerifierModel !== undefined && reviewVerifierModel !== current.reviewVerifierModel
+				? { reviewVerifierModel }
+				: {}),
+		};
+		if (Object.keys(changes).length === 0) return "";
+		try {
+			await this.store.client.intent("set_settings", changes);
+		} catch (error) {
+			this.showError(`The review models could not be saved: ${errorText(error)}`);
+			return undefined;
+		}
+		return [
+			...(changes.reviewModel === undefined ? [] : [`review model ${changes.reviewModel ?? "session model"}`]),
+			...(changes.reviewVerifierModel === undefined
+				? []
+				: [`verifier model ${changes.reviewVerifierModel ?? "same as the review model"}`]),
+		].join(", ");
 	}
 
 	/** Show logical local/upstream base branches and return the selected target. */
@@ -8392,19 +7957,36 @@ export class InteractiveMode {
 			engine = chosen;
 			const offered = withReviewEngines(baseCommand, engines);
 			command = engine === STANDARD_ENGINE_WORD ? offered : withReviewEngine(offered, engine, { inForm: true });
-			const options = await this.promptForReviewOptions(command);
-			if (options === undefined) {
+			// The form opens with what the launcher last started this engine with; the built-in review adds its models.
+			const engineKey = chosen === STANDARD_ENGINE_WORD ? STANDARD_ENGINE_WORD : chosen.id;
+			const models = chosen === STANDARD_ENGINE_WORD ? await this.reviewModelFields() : undefined;
+			const answered = await this.promptForReviewOptions(
+				command,
+				this.settingsManager.getReviewLastOptions(engineKey),
+				models?.fields,
+			);
+			if (answered === undefined) {
 				this.showStatus("Review cancelled");
 				return;
 			}
+			const saved = models === undefined ? "" : await this.saveReviewModels(models.current, answered.values);
+			if (saved === undefined) return;
+			const remembered = new Set([
+				...REMEMBERED_REVIEW_OPTIONS,
+				...(chosen === STANDARD_ENGINE_WORD ? [] : reviewEngineParameterNames(chosen)),
+			]);
+			this.settingsManager.setReviewLastOptions(
+				engineKey,
+				Object.fromEntries(Object.entries(answered.input).filter(([name]) => remembered.has(name))),
+			);
 			input = {
 				...input,
-				...options,
-				...(engine === STANDARD_ENGINE_WORD || engine === undefined
-					? {}
-					: { engine: reviewEngineWord(engine, engines) }),
+				...answered.input,
+				...(chosen === STANDARD_ENGINE_WORD ? {} : { engine: reviewEngineWord(chosen, engines) }),
 			};
-			this.showStatus(`Equivalent command: /review ${formatIntentCommand(command, input)}`);
+			this.showStatus(
+				`Equivalent command: /review ${formatIntentCommand(command, input)}${saved === "" ? "" : ` (saved ${saved})`}`,
+			);
 		} else if (engine !== undefined && engine !== STANDARD_ENGINE_WORD) {
 			// What the engine costs, before it starts: the launcher's selector shows it, a command line does not.
 			this.showStatus(
@@ -8510,12 +8092,16 @@ export class InteractiveMode {
 
 	private async openReviewFindings(workId: string): Promise<void> {
 		this.dismissWorkInspector?.();
+		// The review completed: the terminal keeps showing it done in the conversation of its findings.
+		this.openingRunOutcome = workRunOutcome("completed");
 		try {
 			const opened = await this.store.client.intent("review_open_session", { runId: workId });
 			if (opened.conversation !== undefined) await this.store.showing(opened.conversation);
 			else this.showStatus("Opening the review's findings was cancelled; open them from /work.");
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.openingRunOutcome = undefined;
 		}
 	}
 
@@ -8542,6 +8128,11 @@ export class InteractiveMode {
 	}
 
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		// What the terminal keeps of Volt once it stops: nothing when it quits, the error when it fails.
+		if (!this.programStatusFinal) {
+			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
+			this.programStatusFinal = true;
+		}
 		this.dismissWorkInspector?.();
 		this.stopWorkTicker();
 		this.workRowsCoalescer.dispose();
@@ -8554,13 +8145,12 @@ export class InteractiveMode {
 		this.clearWorkSummaryTimer();
 		this.stopWorkingElapsedTicker();
 		this.transcript.dispose();
-		if (this.settingsManager.getShowTerminalProgress()) {
-			this.ui.terminal.setProgress(false);
-		}
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
 			this.loadingAnimation = undefined;
 		}
+		this.loading = undefined;
+		this.loadingScreen.stop();
 		this.globalInputUnsubscribe?.();
 		this.globalInputUnsubscribe = undefined;
 		this.planPaneInputUnsubscribe?.();

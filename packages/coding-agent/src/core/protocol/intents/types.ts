@@ -19,11 +19,13 @@ import type {
 	IntentSlashAlias,
 	IntentStateValue,
 	IrohRemoteWorktreeSummary,
+	KnownRejectionCode,
 	PrReviewPrepareRequest,
 	PrReviewPrepareResponse,
 	PrReviewResolveResponse,
 	PrReviewSourceRequest,
-	RejectionCode,
+	PullRequestListRequest,
+	PullRequestListResponse,
 	RemoteCapability,
 	RemoteGrant,
 	RpcAgentOptionsSchema,
@@ -37,6 +39,7 @@ import type {
 } from "@hansjm10/volt-protocol";
 import type { Static } from "typebox";
 import type { AgentSession } from "../../agent-session.ts";
+import type { CodeHostLinkedPullRequest } from "../../code-host/types.ts";
 import type { InputSource } from "../../extensions/types.ts";
 import type { ConversationHost } from "../../host/conversation-host.ts";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
@@ -152,6 +155,8 @@ export interface IntentWorkspaceServices {
 	agentOptions?(): Promise<Static<typeof RpcAgentOptionsSchema>>;
 	sessionContexts?(sessionIds: readonly string[]): Promise<Static<typeof RpcSessionContextSchema>[]>;
 	resolvePrReview?(request: PrReviewSourceRequest): Promise<PrReviewResolveResponse>;
+	/** The source repository's open pull requests, to choose one to review. */
+	listPullRequests?(request: PullRequestListRequest): Promise<PullRequestListResponse>;
 	/** What a new conversation in the workspace, or its worktree checkout `worktreeId`, would load. */
 	extensionInventory?(worktreeId: string | undefined): Promise<RpcExtensionInventory>;
 	preparePrReview?(request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;
@@ -180,6 +185,11 @@ export interface IntentServices {
 	readonly runReview?: (target: ReviewTarget, options: IntentReviewOptions) => Promise<ReviewWorkflowResult>;
 	/** Reviews run detached from the conversation, so its busy states do not gate them. */
 	readonly detachedReviews?: boolean;
+	/**
+	 * The pull request the host's change association linked the conversation to, while the conversation is on its
+	 * branch: the daemon's answer, without a code-host call. None when there is none or it cannot say.
+	 */
+	readonly changePullRequest?: () => Promise<CodeHostLinkedPullRequest | undefined>;
 	readonly reviewDiscussions?: ReviewDiscussionService;
 	readonly subagents?: IntentSubagentServices;
 	readonly subscriptionUsage?: SubscriptionUsageService;
@@ -325,12 +335,12 @@ export function defineIntent<N extends BuiltinIntentName, O>(
 
 /** An intent the host refused before running it, or a run that failed with a protocol code. */
 export class IntentRejectedError extends Error {
-	readonly code: RejectionCode;
+	readonly code: KnownRejectionCode;
 	readonly ordinal?: number;
 	readonly requiredCapability?: RemoteCapability;
 
 	constructor(
-		code: RejectionCode,
+		code: KnownRejectionCode,
 		message: string,
 		details: { ordinal?: number; requiredCapability?: RemoteCapability } = {},
 	) {

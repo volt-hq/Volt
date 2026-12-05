@@ -4,7 +4,7 @@ import type { Model } from "../src/types.ts";
 
 // Exercise Workers AI gateway routing even when the upstream gateway catalog omits it.
 export function getCloudflareAiGatewayWorkersModel(): Model<"openai-completions"> {
-	const model = getModel("cloudflare-workers-ai", "@cf/moonshotai/kimi-k2.6");
+	const model = getModel("cloudflare-workers-ai", "@cf/deepseek-ai/deepseek-v4.1-flash-1017");
 	return {
 		...model,
 		id: `workers-ai/${model.id}`,

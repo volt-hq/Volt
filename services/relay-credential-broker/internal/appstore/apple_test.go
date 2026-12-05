@@ -42,68 +42,101 @@ type appleTestAuthority struct {
 func TestAppleVerifierAcceptsDeviceBoundActiveSubscription(t *testing.T) {
 	now := time.Date(2026, time.August, 26, 12, 0, 0, 0, time.UTC)
 	authority := newAppleTestAuthority(t, now)
-	appTransactionID := "app-transaction-one"
+	// The App Store account that installed Volt need not be the one that pays.
+	subscriberID := "app-transaction-subscriber"
 	deviceID := "11111111-1111-4111-8111-111111111111"
-	nonce := "22222222-2222-4222-8222-222222222222"
-	deviceDigest := sha512.Sum384([]byte(nonce + deviceID))
-	appTransaction := authority.sign(t, map[string]any{
-		"receiptType":             "Sandbox",
-		"appAppleId":              testAppAppleID,
-		"bundleId":                testBundleID,
-		"appTransactionId":        appTransactionID,
-		"deviceVerification":      base64.StdEncoding.EncodeToString(deviceDigest[:]),
-		"deviceVerificationNonce": nonce,
-		"receiptCreationDate":     now.UnixMilli(),
-	})
-	transaction := authority.sign(t, map[string]any{
-		"appTransactionId":            appTransactionID,
-		"originalTransactionId":       "original-one",
-		"transactionId":               "transaction-one",
-		"bundleId":                    testBundleID,
-		"productId":                   testAnnualProductID,
-		"subscriptionGroupIdentifier": testSubscriptionGroupID,
-		"environment":                 "Sandbox",
-		"inAppOwnershipType":          "PURCHASED",
-		"expiresDate":                 now.Add(24 * time.Hour).UnixMilli(),
-		"signedDate":                  now.UnixMilli(),
-	})
+	appTransaction := authority.signAppTransaction(t, now, "app-transaction-installer", deviceID)
+	transaction := authority.sign(t, testTransactionPayload(subscriberID, now))
 	statusServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		if request.URL.Path != "/inApps/v1/subscriptions/"+appTransactionID {
+		if request.URL.Path != "/inApps/v1/subscriptions/"+subscriberID {
 			t.Fatalf("unexpected App Store status path %q", request.URL.Path)
 		}
 		if !strings.HasPrefix(request.Header.Get("Authorization"), "Bearer ") {
 			t.Fatal("missing App Store API authorization")
 		}
 		writer.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(writer).Encode(map[string]any{
-			"environment": "Sandbox",
-			"bundleId":    testBundleID,
-			"appAppleId":  testAppAppleID,
-			"data": []any{map[string]any{
-				"subscriptionGroupIdentifier": testSubscriptionGroupID,
-				"lastTransactions": []any{map[string]any{
-					"status":                1,
-					"originalTransactionId": "original-one",
-					"signedTransactionInfo": transaction,
-					"signedRenewalInfo":     "",
-				}},
-			}},
-		})
+		_ = json.NewEncoder(writer).Encode(testStatusResponse(1, transaction, ""))
 	}))
 	defer statusServer.Close()
 	verifier := authority.verifier(t, now, statusServer.URL)
 
-	entitlement, err := verifier.VerifyEntitlement(context.Background(), Proof{
+	device, err := verifier.VerifyDevice(context.Background(), Proof{
 		SignedAppTransaction: appTransaction,
 		DeviceVerificationID: strings.ToUpper(deviceID),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if entitlement.AppTransactionID != appTransactionID ||
+	if device.ID != deviceID || device.Environment != "Sandbox" || device.ProofHash == ([32]byte{}) {
+		t.Fatalf("unexpected device: %+v", device)
+	}
+	onDevice := authority.sign(t, withDeviceVerification(testTransactionPayload(subscriberID, now), deviceID))
+	entitlement, err := verifier.VerifySubscription(context.Background(), device, onDevice)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offline, err := verifier.SubscriptionProofHash(device, onDevice)
+	if err != nil || offline != entitlement.ProofHash {
+		t.Fatalf("offline proof hash = %x, %v; want %x", offline, err, entitlement.ProofHash)
+	}
+	if entitlement.AppTransactionID != subscriberID ||
 		entitlement.Status != StatusActive ||
+		entitlement.ProofHash == ([32]byte{}) || entitlement.ProofHash == device.ProofHash ||
 		!entitlement.EntitledUntil.Equal(now.Add(24*time.Hour)) {
 		t.Fatalf("unexpected entitlement: %+v", entitlement)
+	}
+}
+
+func TestAppleVerifierRejectsUnacceptableSubscriptionProofs(t *testing.T) {
+	now := time.Date(2026, time.August, 26, 12, 0, 0, 0, time.UTC)
+	authority := newAppleTestAuthority(t, now)
+	deviceID := "11111111-1111-4111-8111-111111111111"
+	lookups := 0
+	statusServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		lookups++
+	}))
+	defer statusServer.Close()
+	verifier := authority.verifier(t, now, statusServer.URL)
+	device := Device{ID: deviceID, Environment: "Sandbox", ProofHash: [32]byte{1}}
+	for _, test := range []struct {
+		name    string
+		edit    func(map[string]any)
+		device  Device
+		wantErr error
+	}{
+		{name: "other product", edit: func(p map[string]any) { p["productId"] = "com.hansjm10.volt.other" }, wantErr: ErrProofInvalid},
+		{name: "other subscription group", edit: func(p map[string]any) { p["subscriptionGroupIdentifier"] = "group-other" }, wantErr: ErrProofInvalid},
+		{name: "family shared", edit: func(p map[string]any) { p["inAppOwnershipType"] = "FAMILY_SHARED" }, wantErr: ErrProofInvalid},
+		{name: "other bundle", edit: func(p map[string]any) { p["bundleId"] = "com.example.other" }, wantErr: ErrAppIdentifierInvalid},
+		{name: "environment differs from installation", edit: func(p map[string]any) { p["environment"] = "Production" }, wantErr: ErrEnvironmentInvalid},
+		{name: "installation environment not allowed", device: Device{ID: deviceID, Environment: "Production"}, wantErr: ErrEnvironmentInvalid},
+		{name: "signed for another device", device: Device{ID: "33333333-3333-4333-8333-333333333333", Environment: "Sandbox"}, wantErr: ErrDeviceInvalid},
+		{name: "server copy without device verification", edit: func(p map[string]any) {
+			delete(p, "deviceVerification")
+			delete(p, "deviceVerificationNonce")
+		}, wantErr: ErrDeviceInvalid},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			payload := withDeviceVerification(testTransactionPayload("app-transaction-subscriber", now), deviceID)
+			if test.edit != nil {
+				test.edit(payload)
+			}
+			target := device
+			if test.device != (Device{}) {
+				target = test.device
+			}
+			signed := authority.sign(t, payload)
+			entitlement, err := verifier.VerifySubscription(context.Background(), target, signed)
+			if !errors.Is(err, test.wantErr) || entitlement != (Entitlement{}) {
+				t.Fatalf("entitlement=%+v error=%v, want %v", entitlement, err, test.wantErr)
+			}
+			if _, err := verifier.SubscriptionProofHash(target, signed); !errors.Is(err, test.wantErr) {
+				t.Fatalf("offline error = %v, want %v", err, test.wantErr)
+			}
+		})
+	}
+	if lookups != 0 {
+		t.Fatalf("rejected proofs reached the App Store status API %d times", lookups)
 	}
 }
 
@@ -112,20 +145,7 @@ func TestAppleVerifierGracePeriodRenewal(t *testing.T) {
 	authority := newAppleTestAuthority(t, now)
 	appTransactionID := "app-transaction-grace"
 	deviceID := "11111111-1111-4111-8111-111111111111"
-	nonce := "22222222-2222-4222-8222-222222222222"
-	deviceDigest := sha512.Sum384([]byte(nonce + deviceID))
-	proof := Proof{
-		SignedAppTransaction: authority.sign(t, map[string]any{
-			"receiptType":             "Sandbox",
-			"appAppleId":              testAppAppleID,
-			"bundleId":                testBundleID,
-			"appTransactionId":        appTransactionID,
-			"deviceVerification":      base64.StdEncoding.EncodeToString(deviceDigest[:]),
-			"deviceVerificationNonce": nonce,
-			"receiptCreationDate":     now.UnixMilli(),
-		}),
-		DeviceVerificationID: deviceID,
-	}
+	device := Device{ID: deviceID, Environment: "Sandbox", ProofHash: [32]byte{1}}
 	graceExpiry := now.Add(24 * time.Hour)
 	for _, test := range []struct {
 		name    string
@@ -143,7 +163,7 @@ func TestAppleVerifierGracePeriodRenewal(t *testing.T) {
 		{name: "missing grace expiry", field: "gracePeriodExpiresDate", wantErr: ErrProofInvalid},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			transaction := authority.sign(t, map[string]any{
+			transactionPayload := map[string]any{
 				"appTransactionId":            appTransactionID,
 				"originalTransactionId":       "original-grace",
 				"transactionId":               "transaction-grace",
@@ -154,7 +174,9 @@ func TestAppleVerifierGracePeriodRenewal(t *testing.T) {
 				"inAppOwnershipType":          "PURCHASED",
 				"expiresDate":                 now.Add(-time.Hour).UnixMilli(),
 				"signedDate":                  now.Add(-time.Minute).UnixMilli(),
-			})
+			}
+			transaction := authority.sign(t, transactionPayload)
+			onDevice := authority.sign(t, withDeviceVerification(transactionPayload, deviceID))
 			renewalPayload := map[string]any{
 				"appTransactionId":       appTransactionID,
 				"originalTransactionId":  "original-grace",
@@ -197,7 +219,8 @@ func TestAppleVerifierGracePeriodRenewal(t *testing.T) {
 				if reconcile {
 					entitlement, err = verifier.ReconcileEntitlement(context.Background(), appTransactionID, "Sandbox")
 				} else {
-					entitlement, err = verifier.VerifyEntitlement(context.Background(), proof)
+					entitlement, err = verifier.VerifySubscription(context.Background(), device, onDevice)
+					entitlement.ProofHash = [32]byte{}
 				}
 				if err != test.wantErr {
 					t.Fatalf("reconcile=%t: error = %v, want %v", reconcile, err, test.wantErr)
@@ -224,26 +247,15 @@ func TestAppleVerifierGracePeriodRenewal(t *testing.T) {
 func TestAppleVerifierRejectsProofFromAnotherDevice(t *testing.T) {
 	now := time.Date(2026, time.August, 26, 12, 0, 0, 0, time.UTC)
 	authority := newAppleTestAuthority(t, now)
-	deviceID := "11111111-1111-4111-8111-111111111111"
-	nonce := "22222222-2222-4222-8222-222222222222"
-	deviceDigest := sha512.Sum384([]byte(nonce + deviceID))
-	appTransaction := authority.sign(t, map[string]any{
-		"receiptType":             "Sandbox",
-		"appAppleId":              testAppAppleID,
-		"bundleId":                testBundleID,
-		"appTransactionId":        "app-transaction-one",
-		"deviceVerification":      base64.StdEncoding.EncodeToString(deviceDigest[:]),
-		"deviceVerificationNonce": nonce,
-		"receiptCreationDate":     now.UnixMilli(),
-	})
+	appTransaction := authority.signAppTransaction(t, now, "app-transaction-one", "11111111-1111-4111-8111-111111111111")
 	verifier := authority.verifier(t, now, "http://127.0.0.1")
 
-	_, err := verifier.VerifyEntitlement(context.Background(), Proof{
+	device, err := verifier.VerifyDevice(context.Background(), Proof{
 		SignedAppTransaction: appTransaction,
 		DeviceVerificationID: "33333333-3333-4333-8333-333333333333",
 	})
-	if err != ErrDeviceInvalid {
-		t.Fatalf("wrong-device error = %v, want %v", err, ErrDeviceInvalid)
+	if err != ErrDeviceInvalid || device != (Device{}) {
+		t.Fatalf("wrong-device device=%+v error=%v, want %v", device, err, ErrDeviceInvalid)
 	}
 }
 
@@ -251,17 +263,8 @@ func TestRegression387CachedInstallationRequiresCurrentSubscription(t *testing.T
 	now := time.Date(2026, time.August, 26, 12, 0, 0, 0, time.UTC)
 	authority := newAppleTestAuthority(t, now)
 	deviceID := "11111111-1111-4111-8111-111111111111"
-	nonce := "22222222-2222-4222-8222-222222222222"
-	deviceDigest := sha512.Sum384([]byte(nonce + deviceID))
-	appTransaction := authority.sign(t, map[string]any{
-		"receiptType":             "Sandbox",
-		"appAppleId":              testAppAppleID,
-		"bundleId":                testBundleID,
-		"appTransactionId":        "app-transaction-stale",
-		"deviceVerification":      base64.StdEncoding.EncodeToString(deviceDigest[:]),
-		"deviceVerificationNonce": nonce,
-		"receiptCreationDate":     now.Add(-11 * time.Minute).UnixMilli(),
-	})
+	// The device's transaction copy is cached; it still says active.
+	payload := withDeviceVerification(testTransactionPayload("app-transaction-stale", now.Add(-11*time.Minute)), deviceID)
 	lookups := 0
 	statusServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		lookups++
@@ -270,14 +273,12 @@ func TestRegression387CachedInstallationRequiresCurrentSubscription(t *testing.T
 	}))
 	defer statusServer.Close()
 	verifier := authority.verifier(t, now, statusServer.URL)
-	entitlement, err := verifier.VerifyEntitlement(context.Background(), Proof{
-		SignedAppTransaction: appTransaction, DeviceVerificationID: deviceID,
-	})
+	entitlement, err := verifier.VerifySubscription(context.Background(), Device{ID: deviceID, Environment: "Sandbox"}, authority.sign(t, payload))
 	if err != nil || lookups != 1 || entitlement.Active(now) || entitlement.Status != StatusInactive {
-		t.Fatalf("cached installation skipped current subscription lookup: lookups=%d status=%s error=%v", lookups, entitlement.Status, err)
+		t.Fatalf("cached transaction skipped current subscription lookup: lookups=%d status=%s error=%v", lookups, entitlement.Status, err)
 	}
-	if entitlement.ApprovalProofHash == ([32]byte{}) || !entitlement.ProofCreatedAt.Equal(now.Add(-11*time.Minute)) {
-		t.Fatal("cached installation lost its signed identity or creation time")
+	if entitlement.ProofHash == ([32]byte{}) || entitlement.AppTransactionID != "app-transaction-stale" {
+		t.Fatal("cached transaction lost its signed identity")
 	}
 }
 
@@ -376,22 +377,9 @@ func TestAppleVerifierLogsBoundedStatusLookupFailures(t *testing.T) {
 	authority := newAppleTestAuthority(t, now)
 	appTransactionID := "app-transaction-private"
 	deviceID := "11111111-1111-4111-8111-111111111111"
-	nonce := "22222222-2222-4222-8222-222222222222"
-	deviceDigest := sha512.Sum384([]byte(nonce + deviceID))
-	proof := Proof{
-		SignedAppTransaction: authority.sign(t, map[string]any{
-			"receiptType":             "Sandbox",
-			"appAppleId":              testAppAppleID,
-			"bundleId":                testBundleID,
-			"appTransactionId":        appTransactionID,
-			"deviceVerification":      base64.StdEncoding.EncodeToString(deviceDigest[:]),
-			"deviceVerificationNonce": nonce,
-			"receiptCreationDate":     now.UnixMilli(),
-		}),
-		DeviceVerificationID: deviceID,
-	}
-	approval := func(verifier *AppleVerifier) error {
-		_, err := verifier.VerifyEntitlement(context.Background(), proof)
+	onDevice := authority.sign(t, withDeviceVerification(testTransactionPayload(appTransactionID, now), deviceID))
+	subscription := func(verifier *AppleVerifier) error {
+		_, err := verifier.VerifySubscription(context.Background(), Device{ID: deviceID, Environment: "Sandbox"}, onDevice)
 		return err
 	}
 	reconcile := func(verifier *AppleVerifier) error {
@@ -413,8 +401,8 @@ func TestAppleVerifierLogsBoundedStatusLookupFailures(t *testing.T) {
 				writer.WriteHeader(http.StatusTooManyRequests)
 				_, _ = writer.Write([]byte(`{"errorCode":4290000,"errorMessage":"Rate limit exceeded."}`))
 			},
-			lookup: approval,
-			want: map[string]any{"operation": "approval", "failure": "http_status", "http_status": float64(429),
+			lookup: subscription,
+			want: map[string]any{"operation": "subscription", "failure": "http_status", "http_status": float64(429),
 				"content_type": "application/json", "apple_error_code": float64(4290000)},
 		},
 		{
@@ -652,5 +640,66 @@ func newAppleTestAuthority(t *testing.T, now time.Time) appleTestAuthority {
 		leafDER:         leafDER,
 		leafKey:         leafKey,
 		apiKey:          apiKey,
+	}
+}
+
+func (authority appleTestAuthority) signAppTransaction(t *testing.T, now time.Time, appTransactionID, deviceID string) string {
+	t.Helper()
+	nonce := "22222222-2222-4222-8222-222222222222"
+	digest := sha512.Sum384([]byte(nonce + deviceID))
+	return authority.sign(t, map[string]any{
+		"receiptType":             "Sandbox",
+		"appAppleId":              testAppAppleID,
+		"bundleId":                testBundleID,
+		"appTransactionId":        appTransactionID,
+		"deviceVerification":      base64.StdEncoding.EncodeToString(digest[:]),
+		"deviceVerificationNonce": nonce,
+		"receiptCreationDate":     now.UnixMilli(),
+	})
+}
+
+// testTransactionPayload is Apple's server copy of an active Volt Pro purchase.
+func testTransactionPayload(appTransactionID string, signedAt time.Time) map[string]any {
+	return map[string]any{
+		"appTransactionId":            appTransactionID,
+		"originalTransactionId":       "original-one",
+		"transactionId":               "transaction-one",
+		"bundleId":                    testBundleID,
+		"productId":                   testAnnualProductID,
+		"subscriptionGroupIdentifier": testSubscriptionGroupID,
+		"environment":                 "Sandbox",
+		"inAppOwnershipType":          "PURCHASED",
+		"expiresDate":                 signedAt.Add(24 * time.Hour).UnixMilli(),
+		"signedDate":                  signedAt.UnixMilli(),
+	}
+}
+
+// withDeviceVerification adds the fields StoreKit includes in a JWS signed on the device.
+func withDeviceVerification(payload map[string]any, deviceID string) map[string]any {
+	nonce := "44444444-4444-4444-8444-444444444444"
+	digest := sha512.Sum384([]byte(nonce + deviceID))
+	copied := make(map[string]any, len(payload)+2)
+	for key, value := range payload {
+		copied[key] = value
+	}
+	copied["deviceVerification"] = base64.StdEncoding.EncodeToString(digest[:])
+	copied["deviceVerificationNonce"] = nonce
+	return copied
+}
+
+func testStatusResponse(status int, signedTransaction, signedRenewal string) map[string]any {
+	return map[string]any{
+		"environment": "Sandbox",
+		"bundleId":    testBundleID,
+		"appAppleId":  testAppAppleID,
+		"data": []any{map[string]any{
+			"subscriptionGroupIdentifier": testSubscriptionGroupID,
+			"lastTransactions": []any{map[string]any{
+				"status":                status,
+				"originalTransactionId": "original-one",
+				"signedTransactionInfo": signedTransaction,
+				"signedRenewalInfo":     signedRenewal,
+			}},
+		}},
 	}
 }

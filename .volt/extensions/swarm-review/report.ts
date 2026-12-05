@@ -1,7 +1,17 @@
 import type { Api, Model } from "@hansjm10/volt-ai";
 import type { UiNode, UiNodeStyledText, WorkProgress, WorkProgressStep } from "@hansjm10/volt-protocol";
-import type { Cluster, SwarmOptions, SwarmSetup, SwarmState, Verdict, VerifiedFinding } from "./types.ts";
-import { addUsage, emptyUsage, formatCost, formatDuration, lineRange, usageText } from "./util.ts";
+import type {
+	Cluster,
+	PassState,
+	ReviewTarget,
+	SwarmOptions,
+	SwarmSetup,
+	SwarmState,
+	Verdict,
+	VerifiedFinding,
+	WorkerState,
+} from "./types.ts";
+import { addUsage, emptyUsage, formatCost, formatDuration, lineRange } from "./util.ts";
 
 export function modelRef(model: Model<Api>): string {
 	return `${model.provider}/${model.id}`;
@@ -23,6 +33,43 @@ function decidingVerdicts(cluster: Cluster): Verdict[] {
 
 function effectiveKind(cluster: Cluster): string {
 	return cluster.outcome === "single" ? (decidingVerdicts(cluster)[0]?.verdict ?? "unverified") : cluster.outcome;
+}
+
+/** How many clusters ended each way other than confirmed, leaving out the ways none did. */
+function otherCounts(state: SwarmState): string[] {
+	return ["disputed", "uncertain", "rejected", "suppressed", "unverified"].flatMap((kind) => {
+		const count = state.clusters.filter((cluster) => effectiveKind(cluster) === kind).length;
+		return count > 0 ? [`${count} ${kind}`] : [];
+	});
+}
+
+/** What the finished workers reviewed, as the host saw them read it. */
+export interface DiscoveryCoverage {
+	/** Workers that finished. */
+	completed: number;
+	/** Finished workers that read every hunk of the change: each an independent review of all of it. */
+	fullReviews: number;
+	/** Files with a hunk no finished worker read. */
+	unreviewedFiles: string[];
+}
+
+export function discoveryCoverage(
+	target: Pick<ReviewTarget, "hunkIds" | "fileHunks">,
+	workers: readonly WorkerState[],
+): DiscoveryCoverage {
+	const done = workers.filter((worker) => worker.status === "done");
+	const unread = new Set(target.hunkIds);
+	for (const worker of done) {
+		const missed = new Set(worker.missedHunks);
+		for (const id of unread) if (!missed.has(id)) unread.delete(id);
+	}
+	return {
+		completed: done.length,
+		fullReviews: done.filter((worker) => worker.missedHunks.length === 0).length,
+		unreviewedFiles: [...target.fileHunks]
+			.filter(([, ids]) => ids.some((id) => unread.has(id)))
+			.map(([file]) => file),
+	};
 }
 
 export interface ReportedFinding extends VerifiedFinding {
@@ -88,7 +135,8 @@ export function buildReport(
 	remembered: number,
 ): { markdown: string; findings: ReportedFinding[] } {
 	const { options, target } = setup;
-	const completedWorkers = state.workers.filter((worker) => worker.status === "done").length;
+	const coverage = discoveryCoverage(target, state.workers);
+	const completedWorkers = coverage.completed;
 	const byKind = (kind: string): Cluster[] => state.clusters.filter((cluster) => effectiveKind(cluster) === kind);
 	const confirmed: ReportedFinding[] = byKind("confirmed")
 		.flatMap((cluster) =>
@@ -109,8 +157,10 @@ export function buildReport(
 	if (state.saturated && waves < Math.ceil(options.workers / options.waveSize)) {
 		lines.push(`Stopped after wave ${waves}: it added no new issues.`);
 	}
-	if (target.shards.length > 1) {
-		lines.push(`The diff was split into ${target.shards.length} parts across workers.`);
+	if (target.pagedFiles.length > 0 || coverage.fullReviews < completedWorkers) {
+		lines.push(
+			`${coverage.fullReviews} of ${completedWorkers} workers reviewed the whole change${target.pagedFiles.length > 0 ? `; the diffs of ${target.pagedFiles.length} file(s) did not fit the prompt and were paged` : ""}.`,
+		);
 	}
 	const failedWave = state.waves.find((summary) => summary.failed);
 	if (failedWave) lines.push(`Every worker in wave ${failedWave.wave} failed, so the run stopped early.`);
@@ -127,19 +177,10 @@ export function buildReport(
 			`Clustering failed for wave(s) ${fallbackWaves.join(", ")}; those claims were grouped by file and nearby lines instead.`,
 		);
 	}
-	const partial = target.shards.flatMap((shard) => shard.partialFiles);
-	if (partial.length > 0) {
+	const unreviewed = coverage.unreviewedFiles;
+	if (unreviewed.length > 0) {
 		lines.push(
-			`Diffs of ${partial.length} file(s) were cut to fit (${partial.slice(0, 5).join(", ")}${partial.length > 5 ? ", ..." : ""}); reviewers could read their current and previous versions.`,
-		);
-	}
-	const unreviewedShards = target.shards.filter(
-		(shard) => !state.workers.some((worker) => worker.shard === shard.index && worker.status === "done"),
-	);
-	if (unreviewedShards.length > 0) {
-		const files = unreviewedShards.flatMap((shard) => shard.files);
-		lines.push(
-			`**Not reviewed:** ${files.length} file(s) in ${unreviewedShards.length} part(s) had no successful worker (${files.slice(0, 5).join(", ")}${files.length > 5 ? ", ..." : ""}).`,
+			`**Not reviewed:** no finished worker read the whole diff of ${unreviewed.length} file(s) (${unreviewed.slice(0, 5).join(", ")}${unreviewed.length > 5 ? ", ..." : ""}).`,
 		);
 	}
 
@@ -147,11 +188,7 @@ export function buildReport(
 	const counts = [
 		`**${findings.length} confirmed finding(s)**`,
 		...(optional.length > 0 ? [`${optional.length} optional (P3, left out of this review)`] : []),
-		`${byKind("disputed").length} disputed`,
-		`${byKind("uncertain").length} uncertain`,
-		`${byKind("rejected").length} rejected`,
-		`${byKind("suppressed").length} suppressed`,
-		...(byKind("unverified").length > 0 ? [`${byKind("unverified").length} unverified`] : []),
+		...otherCounts(state),
 	];
 	lines.push(`${claims} claim(s) → ${state.clusters.length} cluster(s): ${counts.join(", ")}`);
 	if (state.clusters.length === 0) lines.push("", "No claims. Nothing to verify.");
@@ -233,6 +270,7 @@ export function buildReport(
 		lines.push(
 			"",
 			"### Suppressed (dismissed in an earlier review; the anchored code and its context are unchanged)",
+			"Rerun with `--fresh` to verify them again.",
 		);
 		for (const cluster of suppressed) {
 			lines.push(
@@ -248,17 +286,17 @@ export function buildReport(
 			`Failed workers: ${failures.map((worker) => `#${worker.index + 1} (${worker.error ?? "unknown error"})`).join("; ")}`,
 		);
 	}
-	const workerUsage = emptyUsage();
-	for (const worker of state.workers) addUsage(workerUsage, worker.usage);
-	const clusterUsage = emptyUsage();
-	for (const pass of state.clusterPasses) addUsage(clusterUsage, pass.usage);
-	const verifierUsage = emptyUsage();
-	for (const cluster of state.clusters) for (const pass of cluster.verifiers) addUsage(verifierUsage, pass.usage);
+	const cost = (passes: readonly PassState[]): number => passes.reduce((sum, pass) => sum + pass.usage.cost, 0);
+	const workerCost = cost(state.workers);
+	const clusterCost = cost(state.clusterPasses);
+	const verifierCost = cost(state.clusters.flatMap((cluster) => cluster.verifiers));
 	lines.push(
 		"",
-		`Estimated cost: workers ${usageText(workerUsage)} · clustering ${usageText(clusterUsage)} · verifiers ${usageText(verifierUsage)} · ${formatDuration(durationMs)}`,
+		`Estimated cost: ${formatCost(workerCost + clusterCost + verifierCost)} (workers ${formatCost(workerCost)} · clustering ${formatCost(clusterCost)} · verifiers ${formatCost(verifierCost)}) · ${formatDuration(durationMs)}`,
 	);
-	if (remembered > 0) lines.push(`Remembered ${remembered} rejected issue(s) for future reviews.`);
+	if (remembered > 0) {
+		lines.push(`Remembered ${remembered} rejected issue(s) for future reviews; \`--fresh\` ignores them.`);
+	}
 	return { markdown: lines.join("\n"), findings };
 }
 
@@ -318,9 +356,8 @@ export function workProgress(state: SwarmState, options: SwarmOptions): WorkProg
 
 /** The counts and the confirmed findings, one line each: what a notice shows where the report does not fit. */
 export function reportSummary(state: SwarmState, findings: readonly ReportedFinding[]): string {
-	const count = (kind: string): number => state.clusters.filter((cluster) => effectiveKind(cluster) === kind).length;
 	return [
-		`${findings.length} confirmed finding(s), ${count("disputed")} disputed, ${count("uncertain")} uncertain, ${count("rejected")} rejected.`,
+		`${[`${findings.length} confirmed finding(s)`, ...otherCounts(state)].join(", ")}.`,
 		...findings.map(
 			(finding, index) =>
 				`${index + 1}. [P${finding.priority}] ${finding.title} (${finding.file}:${lineRange(finding.line, finding.endLine)})`,

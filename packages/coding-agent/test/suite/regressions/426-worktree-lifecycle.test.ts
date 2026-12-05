@@ -42,7 +42,7 @@ function git(cwd: string, ...args: string[]) {
 
 async function fixture(maxWorktreesPerWorkspace = 16) {
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	const root = realpathSync(harness.tempDir);
 	const source = join(root, "workspace");
 	const remote = join(root, "remote.git");
@@ -118,8 +118,7 @@ function reviewManager(f: Awaited<ReturnType<typeof fixture>>, runGit: WorktreeG
 	const repository: ResolvedPullRequestCheckout["repository"] = {
 		providerId: "github",
 		host: "github.com",
-		owner: "owner",
-		name: "project",
+		path: "owner/project",
 		canonicalId: "github:github.com/owner/project",
 	};
 	const target = (): ResolvedPullRequestCheckout => ({
@@ -312,7 +311,7 @@ describe("#426 disposable checkout lifecycle", () => {
 				runtime.setResponses([fauxAssistantMessage("Review complete: no findings.")]);
 				await runtime.session.prompt("Review this change.");
 			} finally {
-				await runtime.cleanupAsync();
+				await runtime.cleanup();
 			}
 			await f.manager.markWorktreeInactive(f.workspace.name, record.id);
 		}

@@ -89,7 +89,7 @@ async function fixture() {
 			services: {
 				cwd,
 				projectCwd: cwd,
-				lexicalProjectCwd: cwd,
+				workRoot: cwd,
 				agentDir,
 				authStorage: harness.authStorage,
 				modelRegistry: harness.session.modelRegistry,
@@ -236,7 +236,7 @@ async function fixture() {
 	hosted.adoptTop(worker.spec, { host: source.host, conversation: source.conversation, projectTrusted: () => false });
 
 	const record: ReviewRunRecord = {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		runId: "run",
 		workflowAction: "review.uncommitted",
 		status: "completed",
@@ -288,7 +288,7 @@ async function fixture() {
 		hosted.beginStopping();
 		await source.host.dispose();
 		for (const exit of exits) exit({ reason: "stopped" });
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	return {

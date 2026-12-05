@@ -40,8 +40,8 @@ describe("regression #582: on() rejects unknown event names at load", () => {
 	const tempDirs: string[] = [];
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
-		for (const harness of harnesses.splice(0)) harness.cleanup();
+	afterEach(async () => {
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 		for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 	});
 

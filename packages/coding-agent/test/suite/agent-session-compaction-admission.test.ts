@@ -24,7 +24,7 @@ import { createHarness, getMessageText, type Harness } from "./harness.ts";
 
 const harnesses: Harness[] = [];
 afterEach(async () => {
-	while (harnesses.length > 0) await harnesses.pop()!.cleanupAsync();
+	while (harnesses.length > 0) await harnesses.pop()!.cleanup();
 });
 
 async function harnessFor(options: Parameters<typeof createHarness>[0]): Promise<Harness> {

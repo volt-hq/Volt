@@ -25,7 +25,8 @@ Use `/logout` to clear credentials. Tokens are stored in `~/.volt/agent/auth.jso
 
 - Requires ChatGPT Plus or Pro subscription
 - Officially endorsed by OpenAI: [Codex for OSS](https://developers.openai.com/community/codex-for-oss)
-- Models use Codex's default 272K-token context window. GPT-6 and GPT-5.6 models accept up to 872K tokens; opt in with a `contextWindow` [model override](models.md#per-model-overrides) in `~/.volt/agent/models.json`. Longer contexts use plan limits faster.
+- GPT-6.2 Sol and GPT-6.1 Sol use OpenAI's [documented 500K-token Codex default](https://developers.openai.com/codex/models), and GPT-6.2 Astra uses its documented 272K-token default. GPT-6.1 Terra uses the 500K-token default from the [Codex catalog](https://github.com/openai/codex/blob/126a0ee92ed2c5e73cd8a8f7e37563e8527552d7/codex-rs/models-manager/models.json), and GPT-6 Astra, GPT-6 Sol, and GPT-6 Luna default to its 872K-token extended window. GPT-5.6 models retain a 272K-token default. Maximum output remains 128K tokens.
+- Use a `contextWindow` [model override](models.md#per-model-overrides) in `~/.volt/agent/models.json` to lower these defaults, extend GPT-6.2 Astra and GPT-6.2 Sol up to 1M tokens, or extend GPT-6.1 Sol, GPT-6.1 Terra, and GPT-5.6 to 872K tokens. Larger windows let sessions run longer before auto-compaction, but longer contexts consume more tokens. GPT-6.1 Sol subscription usage has no long-context surcharge.
 
   ```json
   {
@@ -44,6 +45,14 @@ Use `/logout` to clear credentials. Tokens are stored in `~/.volt/agent/auth.jso
 Anthropic subscription auth is active for Claude Pro/Max accounts. Third-party harness usage draws from [extra usage](https://claude.ai/settings/usage) and is billed per token, not against Claude plan limits.
 
 Volt sends subscription requests directly to Anthropic with a pinned Claude Code-compatible client identity; it does not invoke or inspect an installed `claude` executable. Inference and `/usage` share that identity, while inference also sends Volt's session ID and a per-request ID. Volt retains its own tools, system prompt, and supported feature flags rather than reproducing Claude Code's private runtime. If Anthropic reports `claude_code_version_too_old`, Volt's compatibility pin needs updating; running `claude update` does not change Volt's requests. API-key authentication is separate.
+
+### Anthropic per-message effort
+
+For supported direct Anthropic requests using an API key or Claude Pro/Max OAuth, changing the thinking level applies to the next delivered prompt, steering message, or follow-up, including an extension's explicit `sendUserMessage`. While tools run, changes—including switching to or from `off` on models that support it—wait for that input. Tool results, shell output, custom reminders, and branch summaries inherit the existing effort rather than activating a pending selection.
+
+Resume, forks, and compaction reconstruct the retained turns' selections from the session log. The provider ignores inputs that become empty after text sanitization when selecting effort or emitting controls. Effort-only changes preserve earlier turns and the initial effort; actually turning thinking on or off changes the mode and can invalidate the cache.
+
+This uses Anthropic's [per-message effort beta](https://platform.claude.com/docs/en/build-with-claude/effort#change-effort-mid-conversation) on Claude Fable 5.2/5.1, Mythos 5.2/5.1, Opus 5.5/5, Sonnet 5.5, and Haiku 5.5, with adaptive thinking enabled. Other models, non-adaptive thinking, proxies, and cloud endpoints retain request-level effort. A model or thinking-mode switch can still invalidate the cache, and compaction replaces the summarized prefix. No thinking-binding overrides or additional thinking betas are enabled.
 
 ### GitHub Copilot
 
@@ -260,7 +269,7 @@ For normal volt usage, prefer unified billing or stored BYOK. Inline BYOK requir
 ```bash
 export CLOUDFLARE_API_KEY=...           # or use /login
 export CLOUDFLARE_ACCOUNT_ID=...
-volt --provider cloudflare-workers-ai --model "@cf/moonshotai/kimi-k2.6"
+volt --provider cloudflare-workers-ai --model "@cf/deepseek-ai/deepseek-v4.1-flash-1017"
 ```
 
 Volt automatically sets `x-session-affinity` for [prefix caching](https://developers.cloudflare.com/workers-ai/features/prompt-caching/) discounts.

@@ -25,7 +25,7 @@ afterEach(async () => {
 
 async function sessionHarness(): Promise<Harness> {
 	const harness = await createHarness();
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	return harness;
 }
 
@@ -96,7 +96,7 @@ function parsed(): ParsedReview {
 
 function runRecord(runId: string): ReviewRunRecord {
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		runId,
 		workflowAction: "review.uncommitted",
 		status: "completed",

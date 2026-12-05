@@ -26,13 +26,14 @@
 - Never remove or downgrade code to mask type errors from outdated dependencies. If the requested work requires a dependency upgrade, report it and ask before changing dependency metadata unless dependency updates are already in scope.
 - Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
 - Always ask before removing functionality or code that appears intentional.
-- Volt has no users yet. Never preserve backward compatibility or add legacy paths (opt-in capability gating for old clients, deprecation shims, fallback wire formats, versioned protocol branches) unless the user explicitly asks. Change protocols, APIs, and storage formats in place. When a dependent repo (e.g. `volt-hq/volt-app`) must adapt, file an issue there instead of keeping a compat path.
+- Volt has no users yet outside the iOS app. Never preserve backward compatibility or add legacy paths (deprecation shims, fallback wire formats, versioned protocol branches) unless the user explicitly asks. Change APIs and storage formats in place. When a dependent repo (e.g. `volt-hq/volt-app`) must adapt, file an issue there instead of keeping a compat path. Exception: protocol 1 and the other surfaces in [iOS app compatibility](#ios-app-compatibility) must keep working with the recorded iOS app builds. Protocol 1 grows additively (`packages/protocol/README.md`); a change a listed build cannot handle needs a new protocol version, or, for a new behavior, a capability the client declares in `hello`.
 - Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add a configurable action with its default keys instead. Editor and other reusable TUI component bindings (`tui.*`) go in `TUI_KEYBINDINGS` (`packages/tui/src/keybindings.ts`, declared in the `Keybindings` interface). App-level bindings (`app.*`) go in `KEYBINDINGS` (`packages/coding-agent/src/core/keybindings.ts`, declared in the `AppKeybindings` interface).
 - Never modify `packages/ai/src/models.generated.ts` directly; update `packages/ai/scripts/generate-models.ts` instead, then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes.
 
 ## Commands
 
 - After code changes (not docs): run `npm run check` with full output and no tail. Fix diagnostics caused by your changes. Do not fix pre-existing, unrelated, environmental, or other-session diagnostics; report them. If they prevent required validation or committing, stop and ask before expanding scope. This command does not run tests.
+- `npm run check` excludes the slow `npm run check:release-security` suite (repo script tests and release file-set checks). Run it when changing `scripts/`, `.github/`, `.husky/`, package manifests or lockfiles, licenses or notices, `site/`, `compliance/`, `packages/coding-agent/docs/` or `native/`, the protocol contract, or the iOS app-facing remote files. CI runs it on every pull request, and the pre-commit hook runs it when such files are staged.
 - Never run `npm run build` or `npm test` unless requested by the user.
 - Exception for fresh worktrees: when workspace packages have no `dist/` (so `npm run check` or the pre-commit hook fails on unresolved `@hansjm10/*` imports), you may build only the missing packages from their package roots, in dependency order (e.g. `cd packages/ai && npm run build`, then `packages/agent`). `dist/` is git-ignored; never commit build output.
 - Local validation requires only tests affected by the change, including any created or modified tests. Do not run the full test suite unless the user explicitly requests it; a full-suite run is not required before opening a PR. For docs-only changes, validate relevant links, examples, and metadata instead of running unrelated runtime tests.
@@ -89,6 +90,28 @@ History:
 - `main` starts at a new root commit. History before the architecture rewrite, including Pi's, is at the protected tag `legacy/main`. Never delete or move `legacy/*` or `v*` tags.
 - Before pushing a branch, confirm it descends from the current root: `git merge-base --is-ancestor "$(git rev-list --max-parents=0 origin/main)" HEAD`. A branch from a pre-rewrite clone cannot merge; start from a fresh clone instead.
 - For `git log` or `git blame` across the boundary, use a separate clone: `git fetch origin 'refs/tags/legacy/*:refs/tags/legacy/*'`, then `git replace --graft "$(git rev-list --max-parents=0 origin/main)" legacy/main`, and disable pushing with `git remote set-url --push origin no-push`. Never push `refs/replace/*`.
+
+## iOS app compatibility
+
+The Volt iOS app ships through App Review, so an app fix takes weeks to reach users. `.github/ios-app-baseline.json` records every build Volt still supports: build, version, app commit, the protocol contract it pins, the Iroh binding version, and its `tolerance` (`strict` rejects anything outside its contract; `additive` follows the receiver rules in `packages/protocol/README.md`). Volt must keep working with every listed build. App-facing surfaces:
+
+- the protocol contract (`packages/protocol/contract/protocol-schema.json`): changes a listed build cannot handle, by `scripts/protocol-contract-compat.mjs` against the contract each build pinned, that the pull request's base did not already have;
+- the pairing ticket, remote features, and push payloads in `packages/coding-agent/src/core/remote/iroh/` (`protocol.ts`, `ticket.ts`, `push.ts`, `completion-notifications.ts`);
+- the remote handshake, authorization outcomes, host metadata, and stream serving in the same directory (`handshake.ts`, `handshake-reader.ts`, `authorization.ts`, `metadata.ts`, `connection.ts`);
+- the managed relay and credential service origins (`packages/coding-agent/src/daemon/relay-deployments.ts`; the app accepts only these pairs, so keep them there) and the endpoint ticket embedded in pairing tickets (`daemon/iroh-endpoint-ticket.ts`);
+- the push relay function (`packages/coding-agent/examples/remote/firebase-push-relay/functions/`);
+- the relay credential broker and relay (`services/relay-credential-broker/`);
+- the `@hansjm10/volt-iroh` binding version.
+
+The app currently rejects unknown fields and variants in host frames (volt-hq/volt-app#506), so additive protocol changes break it too (`tolerance: "strict"`).
+
+The `iOS app compatibility` workflow (`scripts/ios-app-compat.mjs`) labels pull requests that change these surfaces `breaks-ios-app` and fails until a compatibility decision covers their current app-facing changes:
+
+- If every listed build keeps working (for example, a server change that still accepts its requests), remove `breaks-ios-app` and add `ios-compat-checked`, in either order or together. Say in the PR why the build is unaffected.
+- Adding `ios-compat-checked` records the decision in a workflow comment: the exact app-facing changes it covers and the baseline it was checked against. A later commit that changes those surfaces, or a new baseline, clears `ios-compat-checked` and restores `breaks-ios-app`; review the new changes and decide again. A label added before the app-facing change existed covers nothing.
+- Add `breaks-ios-app` by hand to any other change a listed build cannot handle, such as phone-visible behavior in `daemon/iroh-service.ts` or `core/remote/iroh/engine.ts` (too broad to watch).
+- A breaking change waits: land support in `volt-hq/volt-app`, ship that build, update the baseline in the same pull request, remove `breaks-ios-app`, then merge.
+- When a new app build is submitted or released, add it to `.github/ios-app-baseline.json` from that build's commit, `strict` until it follows the receiver rules; `Packages/VoltClient/Tests/VoltClientTests/Contract/UPSTREAM.md` gives its contract commit and SHA-256. Remove a build only when the maintainer drops support for it.
 
 ## Issues and PRs
 

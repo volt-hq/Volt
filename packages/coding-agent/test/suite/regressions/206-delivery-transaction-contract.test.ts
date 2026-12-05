@@ -144,7 +144,7 @@ describe("regression #206: coding-agent delivery transaction contract", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
-		while (harnesses.length > 0) await harnesses.pop()!.cleanupAsync();
+		while (harnesses.length > 0) await harnesses.pop()!.cleanup();
 	});
 
 	it("settles an identified RPC prompt only after canonical client-input durability", async () => {

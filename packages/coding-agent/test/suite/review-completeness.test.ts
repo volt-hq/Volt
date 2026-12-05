@@ -150,7 +150,7 @@ describe("review completeness recovery", () => {
 	afterEach(async () => {
 		vi.unstubAllEnvs();
 		await snapshot?.dispose();
-		await harness?.cleanupAsync();
+		await harness?.cleanup();
 	});
 
 	function run(extra: Partial<Parameters<typeof runReview>[0]> = {}) {

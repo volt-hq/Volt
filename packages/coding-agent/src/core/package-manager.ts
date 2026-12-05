@@ -13,7 +13,6 @@ import { type GitSource, isPinnedRefOf, parseGitUrl } from "../utils/git.ts";
 import { addIgnoreRules, createIgnoreMatcher, type IgnoreMatcher } from "../utils/ignore-files.ts";
 import { getNpmUpdateSpec, parseNpmSpec } from "../utils/npm-spec.ts";
 import { canonicalizePath, isLocalPath, markPathIgnoredByCloudSync, resolvePath } from "../utils/paths.ts";
-import { getSubprocessEnv } from "../utils/process-env.ts";
 import { declaresPackageExtension } from "./extensions/manifest.ts";
 import { isStdoutTakenOver } from "./output-guard.ts";
 import type { PackageSource, ProfileSettings, Settings, SettingsManager } from "./settings-manager.ts";
@@ -2756,11 +2755,10 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	private spawnCommand(command: string, args: string[], options?: { cwd?: string }): ChildProcess {
-		const env = getSubprocessEnv();
 		return spawnProcess(command, args, {
 			cwd: options?.cwd,
 			stdio: isStdoutTakenOver() ? ["ignore", 2, 2] : "inherit",
-			env,
+			env: process.env,
 		});
 	}
 
@@ -2769,8 +2767,7 @@ export class DefaultPackageManager implements PackageManager {
 		args: string[],
 		options?: { cwd?: string; env?: Record<string, string> },
 	): ChildProcessByStdio<null, Readable, Readable> {
-		const baseEnv = getSubprocessEnv();
-		const env = options?.env ? { ...baseEnv, ...options.env } : baseEnv;
+		const env = options?.env ? { ...process.env, ...options.env } : process.env;
 		return spawnProcess(command, args, {
 			cwd: options?.cwd,
 			stdio: ["ignore", "pipe", "pipe"],

@@ -1,5 +1,157 @@
 # Changelog
 
+## [0.9.1] - 2026-11-30
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- Paired devices can list a workspace's open GitHub pull requests to choose one for review.
+
+### Improvements
+
+- **tui:** Automatically close the plan view when execution completes, with the checklist still available through Alt+P or `/plan-details`.
+
+### Fixes
+
+- **daemon:** Fixed a daemon restarted in `disabled` (direct) or `development` relay mode still sending phone alerts, and repeatedly retrying a managed relay credential refresh, with a credential kept from an earlier managed-relay pairing. ([#1106](https://github.com/volt-hq/Volt/issues/1106))
+- **install:** The Windows installer no longer rejects supported Node.js versions in Windows PowerShell.
+- **models:** Mistral, OpenCode Zen, Cloudflare Workers AI, and Xiaomi MiMo now default to current models after their previous default models were retired.
+  The new defaults are `mistral-large-latest`, `kimi-k2.7-code`, `@cf/deepseek-ai/deepseek-v4.1-flash-1017`, and `mimo-v2.6-pro`. The built-in model catalog is refreshed to match what each provider currently lists.
+- **remote:** Fixed phone notifications for a finished run arriving only after reopening the app; the notification is now sent when the run finishes, even if the phone has disconnected.
+
+## [0.9.0] - 2026-11-17
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- The `/review` launcher lets you pick the review and verifier models from your model list, and opens with the options you last started a review with.
+  The models you pick are saved to the `reviewModel` and `reviewVerifierModel` settings; the effort, optional findings, scope mode, and an engine's own options are remembered per engine. Typing on a choice field in a form now searches its options.
+
+### Breaking Changes
+
+- **sdk:** Assistant streams now deliver the deltas queued for one block as one event, so `seq` no longer increases by exactly one. ([#1067](https://github.com/volt-hq/Volt/issues/1067))
+  A consumer that reads more slowly than the provider produces receives consecutive `text_delta`, `thinking_delta`, or `toolcall_delta` events for one block combined into one event with the newest `seq`, `snapshot`, and `toolState`. Treat `seq` as strictly increasing rather than contiguous, and append each delta as it arrives instead of counting delta events. Start, end, `done`, and `error` events are delivered as before.
+- **review:** Preserve exact Git filename bytes across review reads, searches, diffs, findings, and publication.
+  Review paths now use canonical byte-reversible references: ordinary printable UTF-8 stays readable, while invalid bytes, percent signs, backslashes, colons, and control characters use uppercase `%HH` escapes. Copy fresh references from review tools unchanged into scopes and reports. Extension authors must encode actual UTF-8 checkout filenames with `reviewPathFromUtf8` and decode only at native boundaries with `reviewPathToUtf8`; use snapshot tools when a path cannot be represented by the OS. An engine checks that a reported path exists with `ctx.hasTextFile`, which counts as nothing inspected. Non-UTF-8 findings remain summary-only when publishing, with their exact reference and location.
+
+  Rerun pre-change reviews: schema-1 review-run records are no longer read or reused for incremental review, and are not migrated. Swarm's old dismissal cache is also no longer reused. Client protocol fields and variants are unchanged.
+
+### Improvements
+
+- **anthropic:** Changing thinking levels on supported Claude models preserves earlier turns' effort and prompt-cache prefixes, including resumed and branched sessions. ([#1068](https://github.com/volt-hq/Volt/issues/1068))
+- **models:** Refreshed the built-in model catalog, adding GPT-6.2 Astra and GPT-6.2 Sol on OpenAI, Azure OpenAI, OpenAI Codex, and OpenRouter with low through max reasoning, Fast mode, and 30-minute prompt caching, GPT-6.1 Terra in OpenAI Codex, Gemini 4 Carbon and Hydrogen, and current upstream pricing and limits.
+- **remote:** Hosts accept host request kinds they do not know from newer clients instead of closing the connection. ([#982](https://github.com/volt-hq/Volt/issues/982))
+  The protocol contract marks intent names, intent categories and sources, rejection, query error, and fatal codes, and catalog names as open, and the `@hansjm10/volt-protocol` README documents how clients tolerate what a newer host adds within protocol 1.
+- **review:** Reviews now keep a private audit log of each pass by default: its reasoning, replies, tool calls and results, and submitted report, including candidates the verifier rejected, in the owner-only review-diagnostics directory (newest 20 runs); set VOLT_REVIEW_PRIVATE_DIAGNOSTICS=0 to turn it off.
+- **review:** Reviews with optional findings enabled now report P3 gaps the change introduces, such as test assertions that do not pin the behavior a test claims, and the verifier judges them as optional improvements instead of requiring a production failure.
+- **tui:** Text copied from user messages, bash output, and code blocks in the transcript no longer includes the │ rail character.
+
+### Fixes
+
+- **ai:** Fixed long responses failing with "Assistant event stream exceeded its queued bytes limit" when a client or extension fell behind the model. ([#1067](https://github.com/volt-hq/Volt/issues/1067))
+- **anthropic:** Thinking changes, including on/off, wait for the next explicit prompt instead of taking effect during tool continuations or injected reminders; empty input no longer leaves dangling effort controls. ([#1068](https://github.com/volt-hq/Volt/issues/1068))
+- **anthropic:** Fixed Claude subscription requests reporting an outdated Claude Code version, including requests to Claude Fable 5.2.
+- **models:** Gemini 4 models on Google, Vertex AI, and OpenCode no longer fail with HTTP 400, sending thinking levels instead of thinking budgets, with Extra high thinking on Gemini 4 Hydrogen and Vertex AI requests that allow compacted history.
+- **models:** GPT-6.1 Terra no longer sends the unsupported minimal reasoning effort and now offers xhigh and max reasoning, Fast mode, and 30-minute prompt caching.
+- **models:** Removed GPT-5.5 from OpenAI Codex, where OpenAI retired it for ChatGPT sign-in; use GPT-6.1 Sol or GPT-6.2 Sol instead.
+- **remote:** Fixed language servers in a phone pull request review using the workspace repository instead of the review checkout as their project root. ([#1041](https://github.com/volt-hq/Volt/issues/1041))
+- **review:** Review searches now run on git grep: searches across a whole repository no longer fail on trees with many large binary files, files over 8 MiB are searched, and results are paged by matches without listing skipped files.
+- **review:** Reviews count a changed hunk as covered once either the discovery or the verification pass has read it, so a clean verification of a large change no longer leaves the review incomplete; coverage gaps are listed by file instead of by hunk id.
+- **worktrees:** Fixed a security issue in the native filesystem addon that could allow file operations outside the workspace.
+- **worktrees:** Fixed a terminal, print, JSON, or RPC conversation in a pull request review checkout loading the pull request's project settings, extensions, and MCP servers instead of the workspace's. ([#1041](https://github.com/volt-hq/Volt/issues/1041))
+  Project trust for a daemon-managed worktree now follows the daemon's record of it, which also fixes workspaces that are themselves Git worktrees, submodules, or separate-git-dir clones. A managed checkout the daemon has no record of is trusted only while nothing in it needs trust, and `--approve` does not apply to it.
+- **worktrees:** Fixed package, config, store, and MCP commands run in a pull request review checkout reading the pull request's project settings and MCP servers instead of the workspace's. ([#1041](https://github.com/volt-hq/Volt/issues/1041))
+  In any daemon-managed worktree, these commands now take project trust from the workspace repository and never save a trust decision for a worktree path. An unreadable unrelated record in the daemon's state file no longer makes managed worktrees run untrusted.
+
+## [0.8.0] - 2026-11-10
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- Added the opt-in [run_code](https://volt-cli.dev/docs/code-mode/) tool, which runs a sandboxed script that calls Volt's tools and returns only what it prints; enable it with [`codeMode.enabled`](https://volt-cli.dev/docs/code-mode/#enabling-code-mode). ([#1027](https://github.com/volt-hq/Volt/issues/1027))
+  A run_code call shows a live card with the script, its nested tool calls as they run, and its newest output. Scripts can keep small JSON values across scripts with `store()` and `load()`; the values follow the conversation's branches and survive reopening it. Compaction and branch summaries list the files scripts read, wrote, or edited, and MCP audit entries of a script's calls name the run_code call.
+
+  Volt guides the model to script tool-call batches, pagination, deterministic read workflows, and filtering of large results, and to keep small, readable results as direct calls. While run_code is active, MCP search and describe results show how a script calls each tool. ([#1056](https://github.com/volt-hq/Volt/issues/1056), [#1058](https://github.com/volt-hq/Volt/issues/1058))
+- Refreshed the TUI's look: tool cards and replies use distinct colors by role instead of purple throughout, the startup logo draws the Volt bolt and wordmark with half-block characters, and a full-screen animation of the bolt snapping together plays at startup, on /clear, and during /reload.
+  File paths and patterns in tool titles, inline code, and list bullets each have their own color, and bash tool titles show the command with shell syntax highlighting. At startup the animation stays until the daemon has finished starting, including its phone transport, for at most 10 seconds.
+
+### Breaking Changes
+
+- **review:** Review engines get a checkout from `ctx.checkout()` as `{ path, release() }` instead of a path, and the host resets and reuses released checkouts, so an engine no longer runs Git to reuse them.
+  Use `checkout.path` where you used the returned path, and call `checkout.release()` when a pass is done with it instead of running `git reset --hard` and `git clean` yourself; a later `ctx.checkout()` then gets it back reset, without running the setup again. `ctx.target.commonDirectory` gives the repository's Git common directory, which identifies it across worktrees.
+- **themes:** Custom themes must define the new `info` and `toolTarget` color tokens.
+  Add both [color tokens](https://volt-cli.dev/docs/themes/#color-tokens) to your theme's `colors` (for example `"info": "#61afef"` and `"toolTarget": "#61afef"`). `info` colors informational text and notifications, and `toolTarget` colors what a tool call acts on in its title, such as a file path or search pattern. A theme without them fails to load and Volt falls back to the built-in `dark` theme.
+
+### Improvements
+
+- **models:** Refreshed the built-in model catalog, adding Claude Fable 5.2 with prompt caching on Amazon Bedrock, Kimi K3.1 Pro on Bedrock, Fireworks, and Together, and current upstream pricing and limits.
+- **tui:** Bash tool cards show a multi-line command as its first line and how many lines follow, and show the timeout only while the command runs.
+- **tui:** Collapsed tool cards wrap each output line to at most three rows, so one very long line no longer fills the transcript; expanding shows it whole.
+
+### Fixes
+
+- **mcp:** Fixed one MCP server with very large tool metadata evicting every server's cached metadata, which hid MCP tools from code mode and direct tools. ([#1053](https://github.com/volt-hq/Volt/issues/1053))
+- **models:** Claude Fable 5.1, Haiku 5.5, Opus 5, and Opus 5.5 on Amazon Bedrock, and Claude models on India inference profiles, now use prompt caching with 1-hour retention support.
+- **remote:** Phone conversations and extension inventories in a worktree checkout no longer load project extensions or other trust-requiring resources the checkout carries unless its workspace is trusted. ([#1034](https://github.com/volt-hq/Volt/issues/1034))
+- **remote:** Phone pull request reviews load project extensions, settings, skills, MCP servers, and AGENTS.md from the repository in your workspace instead of the pull request's head, so a pull request cannot add configuration that runs on the host. ([#1034](https://github.com/volt-hq/Volt/issues/1034))
+- **subagents:** Project subagent definitions in `.volt/agents` now require a project trust decision before they load. ([#1037](https://github.com/volt-hq/Volt/issues/1037))
+- **tui:** Thinking blocks render inline code, headings, links, list bullets, quotes, and code blocks in the thinking text color instead of reply markdown colors.
+- **tui:** Fixed fullscreen mouse-wheel scrolling recalling prompt history instead of scrolling the conversation on Windows.
+- Fixed turns that ended without a reply when a model returned an empty response after a tool result; Volt now retries the request and reports an error if it stays empty. ([#1060](https://github.com/volt-hq/Volt/issues/1060))
+
+## [0.7.1] - 2026-11-03
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Improvements
+
+- **models:** Raised Codex context defaults to 500K tokens for GPT-6.1 Sol and 872K for GPT-6 Astra, GPT-6 Sol, and GPT-6 Luna, allowing longer sessions before auto-compaction.
+
+### Fixes
+
+- **security:** Updated vulnerable dependencies, including protection against cross-origin MCP credential and request-body forwarding.
+
+## [0.7.0] - 2026-11-03
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- Added [pull request review](https://volt-cli.dev/docs/usage/#code-review) for Azure DevOps Services repositories, including publishing a review as one comment thread per inline finding and one for the summary. ([#985](https://github.com/volt-hq/Volt/issues/985))
+  Volt authenticates with a personal access token from `VOLT_ADO_PAT` or `AZURE_DEVOPS_EXT_PAT`, or with the Azure CLI account, which it also uses when Azure DevOps refuses the token. Publishing again after a failure posts only the missing threads. Pull requests from forks and daemon review worktrees are not supported yet.
+- Paired devices such as the phone app can now run extension commands you allow in `/extensions` (Remote commands) or the global setting [`extensions.<id>.remoteSafeCommands`](https://volt-cli.dev/docs/settings/#extensions), even when the extension did not mark them remote-safe.
+- [Plan mode](https://volt-cli.dev/docs/quickstart/#switch-models) now looks like a first-class mode: the composer's border takes the Plan mode color, the transcript marks each switch between Build and Plan mode, a ready plan shows one cue with its actions as buttons at every width, and an approved plan's execution shows as a card with its checklist instead of the model's instructions and step ids.
+  The plan pane, Plan Details, and the plan status above the editor share one look with the planning tools' transcript cards: a ◆ PLAN · PHASE badge, checklist items drawn as the cards draw them, a progress bar, and a pane divider that lights up while the pane is focused.
+
+### Breaking Changes
+
+- **themes:** Custom themes must define the new `planMode` color token.
+  Add a [`planMode`](https://volt-cli.dev/docs/themes/#plan-mode-1-color) color to your theme's `colors` (for example `"planMode": "#56b6c2"`); Volt uses it for the composer border in Plan mode, the transcript's mode divider, and the plan status marks. A theme without it fails to load and Volt falls back to the built-in `dark` theme.
+- **plan:** Approved-plan checklists now execute sequentially, with one current item and a committed start before completion.
+  SDK callers and model tools must start the earliest unfinished executable leaf with `in_progress` in one committed update before completing it. An update may complete the current leaf and start the next, but cannot skip items, start parallel work, complete multiple leaves, or reopen completed work. Same-status evidence edits and current-item pauses remain supported.
+
+  Use `request_replan` and obtain fresh approval to revisit completed work; returning to draft preserves completed leaves and evidence and resets active leaves to `pending`. Historical snapshots remain readable, but nonsequential current active plans require replanning, and nonsequential ready plans require Change Plan or feedback before reapproval.
+
+### Improvements
+
+- **daemon:** Sessions in Azure DevOps repositories are linked to their pull request, and its status is kept up to date in the background, as for GitHub. ([#985](https://github.com/volt-hq/Volt/issues/985))
+- **jobs:** A foreground bash command that produces no output for its silence timeout now keeps running as a [background job](https://volt-cli.dev/docs/usage/#background-jobs) instead of being killed, and the model gets the job ID to collect its output with `jobs wait`.
+  The silence timeout is still 300 seconds by default. Without the jobs tool, or while the conversation already runs 8 jobs, the command is killed as hung. The bash tool description now also tells the model not to pipe output through `tail`, `head`, or `sort` just to shorten it, since those hide progress until the command exits.
+- **review:** The /review target selector offers the current branch's pull request from the daemon's link to it, without waiting on the code host, so Azure DevOps pull requests appear there too. ([#985](https://github.com/volt-hq/Volt/issues/985))
+- **rpc:** Pull request review now selects its code-host provider from the repository remote, and `resolve_pr_review` and `prepare_pr_review` report that provider's id in `pullRequest.provider`.
+  The value is `github` or `azure-devops`. Protocol clients should accept any provider id and treat `url` and `repository` as display values that provider owns; `@hansjm10/volt-protocol` types `provider` as a string.
+- **tui:** A working draft now shows as the agent writes it: in the plan pane beside the conversation at 129x24 and larger, and as its title and outcomes above the editor in smaller terminals.
+- **tui:** Reopening a conversation at startup with `--continue`, `--session`, or `--session-id` is faster, since Volt opens the session store once instead of several times.
+
+### Fixes
+
+- **plan:** Plan changes now continue through read-only revision and resubmission without a manual continuation message, while implementation still waits for explicit reapproval.
+- **review:** Review accounting now reports the model-priced estimate instead of "unavailable", and requests with complete provider usage count as complete rather than partial.
+- **windows:** Stopped /review and other daemon-run helper commands from briefly flashing a console window on Windows.
+
 ## [0.6.0] - 2026-10-23
 
 Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.

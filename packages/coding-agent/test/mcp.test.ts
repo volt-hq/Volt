@@ -1,13 +1,24 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it } from "vitest";
 import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
 import { cloneCanonicalData } from "../src/core/canonical-data.ts";
+import { McpAuditLogger } from "../src/core/mcp/audit.ts";
 import { getMcpServerAuthState } from "../src/core/mcp/auth.ts";
 import {
 	createEmptyMcpMergedConfig,
+	DEFAULT_MCP_MAX_CONCURRENT_CALLS,
 	finalizeMcpConfig,
 	hashMcpServerConfig,
 	mergeMcpConfigFile,
@@ -17,7 +28,7 @@ import { loadMcpConfig } from "../src/core/mcp/config-loader.ts";
 import { McpConfigWriter } from "../src/core/mcp/config-writer.ts";
 import { createMcpDirectToolDefinitions } from "../src/core/mcp/direct-tools.ts";
 import { createMcpTool, createMcpToolDefinition, type McpGatewayToolInput } from "../src/core/mcp/gateway-tool.ts";
-import { McpManager } from "../src/core/mcp/manager.ts";
+import { callToolResultToText, McpManager, McpToolUnavailableError } from "../src/core/mcp/manager.ts";
 import { McpMetadataCache } from "../src/core/mcp/metadata-cache.ts";
 import {
 	completeMcpOAuthBrowserAuth,
@@ -366,6 +377,48 @@ describe("MCP support", () => {
 				result: expect.objectContaining({ action: "call", status: "failed", isError: true }),
 			},
 		});
+		await manager.dispose();
+	});
+
+	it("adds how a script calls a tool to describe results only for tools code mode binds", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const manager = new McpManager({
+			config: createTestConfig(tempDir),
+			clientFactory: createFakeFactory("output"),
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 4096, maxOutputLines: 100 }),
+		});
+		const asked: string[][] = [];
+		const gateway = createMcpToolDefinition({
+			manager,
+			codeModeBinding: (server, tool) => {
+				asked.push([server, tool]);
+				return tool === "read_note" ? `tools.mcp.${server}.${tool}(args)` : undefined;
+			},
+		});
+		const run = (params: McpGatewayToolInput) =>
+			gateway.execute("describe", params, undefined, undefined, undefined as never);
+
+		const bound = await run({ action: "describe", server: "fake", tool: "read_note" });
+		expect(bound.details.result).toMatchObject({
+			server: "fake",
+			tool: "read_note",
+			codeMode: {
+				call: "tools.mcp.fake.read_note(args)",
+				returns: "Promise<{ text: string; structured?: unknown; images: ImageRef[] }>",
+			},
+		});
+		expect(bound.content[0]).toMatchObject({ text: expect.stringContaining('"codeMode":{"call"') });
+		const unbound = await run({ action: "describe", server: "fake", tool: "update_note" });
+		expect(unbound.details.result).not.toHaveProperty("codeMode");
+		// Only describe asks.
+		await run({ action: "call", server: "fake", tool: "read_note" });
+		await run({ action: "list_tools", server: "fake" });
+		expect(asked).toEqual([
+			["fake", "read_note"],
+			["fake", "update_note"],
+		]);
 		await manager.dispose();
 	});
 
@@ -773,7 +826,7 @@ describe("MCP support", () => {
 				},
 			}),
 		);
-		expect(new McpMetadataCache({ agentDir: legacyDir }).getAll()).toEqual([]);
+		expect(new McpMetadataCache({ agentDir: legacyDir }).get("fake")).toBeUndefined();
 
 		const tempDir = makeTempDir();
 		tempDirs.push(tempDir);
@@ -799,106 +852,56 @@ describe("MCP support", () => {
 		expect(changedIdentity.toolsLastSeenAt).toBe(new Date(now).toISOString());
 		expect(changedIdentity.resourcesLastSeenAt).toBe(new Date(0).toISOString());
 		expect(changedIdentity.promptsLastSeenAt).toBe(new Date(0).toISOString());
+		expect(new McpMetadataCache({ agentDir: tempDir, now: () => now }).get("fake")).toEqual(changedIdentity);
 		expect(() => cache.set("fake", base, [])).toThrow("at least one refreshed category");
 	});
 
-	it("prunes stale and excess MCP metadata cache entries", () => {
+	it("prunes stale and excess persisted MCP metadata without evicting entries in memory", () => {
 		const tempDir = makeTempDir();
 		tempDirs.push(tempDir);
 		let now = Date.parse("2026-01-01T00:00:00.000Z");
-		const cache = new McpMetadataCache({
-			agentDir: tempDir,
-			maxServers: 2,
-			maxAgeMs: 1_000,
-			now: () => now,
-		});
+		const options = { agentDir: tempDir, maxServers: 2, maxAgeMs: 1_000, now: () => now };
+		const cache = new McpMetadataCache(options);
 		const metadata = { tools: [], resources: [], prompts: [] };
 		cache.set("one", { server: "one", ...metadata }, ["tools", "resources", "prompts"]);
 		now += 100;
 		cache.set("two", { server: "two", ...metadata }, ["tools", "resources", "prompts"]);
 		now += 100;
 		cache.set("three", { server: "three", ...metadata }, ["tools", "resources", "prompts"]);
-		expect(cache.get("one")).toBeUndefined();
-		expect(cache.getAll().map((entry) => entry.server)).toEqual(["two", "three"]);
+		expect(cache.getAll().map((entry) => entry.server)).toEqual(["one", "two", "three"]);
+
+		const reloaded = new McpMetadataCache(options);
+		expect(reloaded.get("one")).toBeUndefined();
+		expect(reloaded.get("two")?.server).toBe("two");
+		expect(reloaded.get("three")?.server).toBe("three");
 
 		now += 2_000;
-		const reloaded = new McpMetadataCache({
-			agentDir: tempDir,
-			maxServers: 2,
-			maxAgeMs: 1_000,
-			now: () => now,
-		});
-		expect(reloaded.getAll()).toEqual([]);
+		const expired = new McpMetadataCache(options);
+		expect(expired.get("two")).toBeUndefined();
+		expect(expired.get("three")).toBeUndefined();
 	});
 
-	it("retains searchable schema-heavy catalogs without spending the cache budget on indentation", async () => {
+	it("keeps metadata too large to persist usable in memory without evicting other servers", () => {
 		const tempDir = makeTempDir();
 		tempDirs.push(tempDir);
-		const maxBytes = 64 * 1024;
-		const tool: SdkTool = {
-			name: "read_note",
-			description: "Read a note",
-			inputSchema: {
-				type: "object",
-				properties: Object.fromEntries(
-					Array.from({ length: 500 }, (_, index) => [
-						`field_${index}`,
-						{ type: "string", description: "Read a value.", enum: ["first", "second"] },
-					]),
-				),
-				required: ["field_0"],
-			},
-			outputSchema: { type: "object", properties: { note: { type: "string" } }, required: ["note"] },
-		};
-		const config = createTestConfig(tempDir);
-		const metadataCache = new McpMetadataCache({ agentDir: tempDir, maxBytes });
-		let metadataReads = 0;
-		const manager = new McpManager({
-			config,
-			clientFactory: {
-				connect: async () => ({
-					...(await createFakeFactory("note").connect(config.servers.fake, {})),
-					listTools: async () => {
-						metadataReads++;
-						return { tools: [tool] };
-					},
-				}),
-			},
-			metadataCache,
-			outputStore: new McpOutputStore({ agentDir: tempDir }),
-		});
-		try {
-			await manager.connectServer("fake");
-			expect(manager.search("read_note").matches).toEqual([expect.objectContaining({ tool: "read_note" })]);
-			expect(manager.getServer("fake").toolCounts).toEqual({ cached: 1, live: 1, enabled: 1 });
-			expect(await manager.describe("fake", "read_note")).toMatchObject({
-				inputSchema: tool.inputSchema,
-				outputSchema: tool.outputSchema,
-			});
-			await manager.callTool({ action: "call", server: "fake", tool: "read_note" }, createGatewayContext());
-			expect(metadataReads).toBe(1);
+		const options = { agentDir: tempDir, maxEntryBytes: 1_024 };
+		const cache = new McpMetadataCache(options);
+		const empty = { resources: [], prompts: [] };
+		const small = [{ name: "read_note", inputSchema: { type: "object" } } satisfies SdkTool];
+		const large = Array.from(
+			{ length: 50 },
+			(_, index) => ({ name: `tool_${index}`, inputSchema: { type: "object" } }) satisfies SdkTool,
+		);
+		cache.set("small", { server: "small", tools: small, ...empty }, ["tools", "resources", "prompts"]);
+		cache.set("large", { server: "large", tools: small, ...empty }, ["tools", "resources", "prompts"]);
+		cache.set("large", { server: "large", tools: large, ...empty }, ["tools", "resources", "prompts"]);
 
-			const metadata = metadataCache.get("fake");
-			const prettyBytes = Buffer.byteLength(JSON.stringify({ version: 2, servers: { fake: metadata } }, null, 2));
-			expect(prettyBytes).toBeGreaterThan(maxBytes);
-			expect(statSync(join(tempDir, "mcp", "metadata-cache.json")).size).toBeLessThanOrEqual(maxBytes);
-			const reloaded = new McpMetadataCache({ agentDir: tempDir, maxBytes });
-			expect(reloaded.get("fake")).toEqual(metadata);
-			expect(reloaded.getTool("fake", "read_note")).toEqual(tool);
-		} finally {
-			await manager.dispose();
-		}
-	});
-
-	it("measures the exact serialized metadata cache payload against the byte cap", () => {
-		const tempDir = makeTempDir();
-		tempDirs.push(tempDir);
-		const cache = new McpMetadataCache({ agentDir: tempDir, maxBytes: 240 });
-		cache.set("one", { server: "one", tools: [], resources: [], prompts: [] }, ["tools", "resources", "prompts"]);
-
-		const cachePath = join(tempDir, "mcp", "metadata-cache.json");
-		expect(statSync(cachePath).size).toBeLessThanOrEqual(240);
-		expect(cache.get("one")).toBeUndefined();
+		expect(cache.get("small")?.tools).toEqual(small);
+		expect(cache.get("large")?.tools).toEqual(large);
+		const reloaded = new McpMetadataCache(options);
+		expect(reloaded.get("small")?.tools).toEqual(small);
+		// The earlier, smaller entry must not outlive the one that replaced it.
+		expect(reloaded.get("large")).toBeUndefined();
 	});
 
 	it("streams lifecycle events for status changes, tool calls, enablement, and auth", async () => {
@@ -991,6 +994,298 @@ describe("MCP support", () => {
 		await manager.setServerEnabled("fake", true);
 		expect(events).toEqual([]);
 		await manager.dispose();
+	});
+
+	it("lists callable tools only from fresh metadata that passes the server's filters", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const createManager = (serverOverrides: Record<string, unknown>) =>
+			new McpManager({
+				config: createTestConfig(tempDir, serverOverrides),
+				clientFactory: createFakeFactory("output"),
+				metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+				outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 4096, maxOutputLines: 100 }),
+			});
+		const overrides = { excludeTools: ["update_note"], trustedReads: { tools: ["read_note"] } };
+		const manager = createManager(overrides);
+		// Before discovery the server has no metadata, so it adds no tools.
+		expect(manager.getCallableTools()).toEqual([]);
+		await manager.connectServer("fake");
+		expect(manager.getCallableTools()).toEqual([{ server: "fake", tool: "read_note", trustedRead: true }]);
+		// Metadata cached under another server configuration is stale.
+		const changed = createManager({ ...overrides, command: "other-fake-mcp" });
+		expect(changed.getCallableTools()).toEqual([]);
+		await changed.dispose();
+		await manager.dispose();
+	});
+
+	it("reads each server's maxConcurrentCalls and warns about invalid values", () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const limitOf = (config: McpResolvedConfig) =>
+			new McpManager({
+				config,
+				clientFactory: createFakeFactory("output"),
+				metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+				outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 4096, maxOutputLines: 100 }),
+			}).getMaxConcurrentCalls("fake");
+		const unset = createTestConfig(tempDir);
+		expect(unset.servers.fake.maxConcurrentCalls).toBeUndefined();
+		expect(limitOf(unset)).toBe(DEFAULT_MCP_MAX_CONCURRENT_CALLS);
+		const serialized = createTestConfig(tempDir, { maxConcurrentCalls: 1 });
+		expect(serialized.diagnostics).toEqual([]);
+		expect(limitOf(serialized)).toBe(1);
+		// The limit does not change the server's tools, so metadata cached without it stays valid.
+		expect(hashMcpServerConfig(serialized.servers.fake)).toBe(hashMcpServerConfig(unset.servers.fake));
+		for (const invalid of [0, -1, 1.5, "3"]) {
+			const config = createTestConfig(tempDir, { maxConcurrentCalls: invalid });
+			expect(config.servers.fake.maxConcurrentCalls).toBeUndefined();
+			expect(limitOf(config)).toBe(DEFAULT_MCP_MAX_CONCURRENT_CALLS);
+			expect(config.diagnostics).toEqual([
+				expect.objectContaining({
+					severity: "warning",
+					serverId: "fake",
+					message: "MCP server fake maxConcurrentCalls must be a positive integer; using 4",
+				}),
+			]);
+		}
+	});
+
+	it("names the run_code call in the audit entries of a script's calls, completed or failed, and only theirs", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const manager = new McpManager({
+			config: createTestConfig(tempDir),
+			clientFactory: {
+				connect: async () =>
+					({
+						getServerVersion: () => ({ name: "fake", version: "1.0.0" }),
+						listTools: async () => ({
+							tools: [
+								{ name: "read_note", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+							],
+						}),
+						listResources: async () => ({ resources: [] }),
+						readResource: async () => ({ contents: [] }),
+						listPrompts: async () => ({ prompts: [] }),
+						getPrompt: async () => ({ messages: [] }),
+						callTool: async (params) => {
+							if (params.arguments?.fail === true) throw new Error("server failed");
+							return { content: [{ type: "text", text: "note" }] };
+						},
+						close: async () => undefined,
+					}) as McpClientConnection,
+			},
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024, maxOutputLines: 10 }),
+			auditLogger: new McpAuditLogger(tempDir),
+		});
+		const script: McpGatewayExecutionContext = { surface: "model", caller: "model", parentToolCallId: "call-7" };
+
+		await manager.callToolRaw("fake", "read_note", {}, script);
+		await expect(manager.callToolRaw("fake", "read_note", { fail: true }, script)).rejects.toThrow("server failed");
+		await manager.callTool(
+			{ action: "call", server: "fake", tool: "read_note" },
+			{ surface: "model", caller: "model" },
+		);
+
+		const audit = readFileSync(join(tempDir, "mcp", "audit.jsonl"), "utf-8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as Record<string, unknown>);
+		expect(audit).toMatchObject([
+			{ callerSurface: "model", parentToolCallId: "call-7", item: "read_note", status: "completed" },
+			{ callerSurface: "model", parentToolCallId: "call-7", item: "read_note", status: "failed" },
+			{ callerSurface: "model", item: "read_note", status: "completed" },
+		]);
+		expect(audit[2]).not.toHaveProperty("parentToolCallId");
+		await manager.dispose();
+	});
+
+	it("calls a tool for a script with callTool's checks, events, record, and audit, and returns the raw result", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const raw: CallToolResult = {
+			content: [
+				{ type: "text", text: "x".repeat(4000) },
+				{ type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+			],
+			structuredContent: { rows: [1, 2, 3] },
+		};
+		const manager = new McpManager({
+			config: createTestConfig(tempDir),
+			clientFactory: {
+				connect: async () =>
+					({
+						getServerVersion: () => ({ name: "fake", version: "1.0.0" }),
+						listTools: async () => ({
+							tools: [
+								{
+									name: "read_note",
+									inputSchema: { type: "object" },
+									annotations: { readOnlyHint: true },
+								},
+							],
+						}),
+						listResources: async () => ({ resources: [] }),
+						readResource: async () => ({ contents: [] }),
+						listPrompts: async () => ({ prompts: [] }),
+						getPrompt: async () => ({ messages: [] }),
+						callTool: async (_params, options) => {
+							options.onProgress?.({ progress: 1, total: 2 });
+							return structuredClone(raw);
+						},
+						close: async () => undefined,
+					}) as McpClientConnection,
+			},
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024, maxOutputLines: 10 }),
+			auditLogger: new McpAuditLogger(tempDir),
+		});
+		const { metadataHash } = await manager.listTools("fake");
+		const events: McpManagerEvent[] = [];
+		manager.subscribe((event) => events.push(event));
+		const outputDir = join(tempDir, "mcp", "output");
+		const cacheFiles = () => (existsSync(outputDir) ? readdirSync(outputDir) : []);
+
+		const called = await manager.callToolRaw(
+			"fake",
+			"read_note",
+			{ value: 1 },
+			{ surface: "model", caller: "model" },
+		);
+		expect(called).toStrictEqual({ result: raw, risk: "read", metadataHash });
+		expect(events.map((event) => event.type)).toEqual(["mcp_call_start", "mcp_call_update", "mcp_call_end"]);
+		const callEnd = events[2];
+		if (callEnd.type !== "mcp_call_end") throw new Error("expected the call to end last");
+		// The whole result is the caller's: nothing is truncated or cached.
+		expect(callEnd).not.toHaveProperty("cacheId");
+		expect(callEnd.call).toMatchObject({
+			server: "fake",
+			tool: "read_note",
+			status: "completed",
+			outputBytes: Buffer.byteLength(callToolResultToText(raw)),
+			truncated: false,
+		});
+		expect(manager.getServer("fake").recentCalls[0]).toStrictEqual(callEnd.call);
+		const audit = readFileSync(join(tempDir, "mcp", "audit.jsonl"), "utf-8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line) as Record<string, unknown>);
+		expect(audit).toEqual([
+			expect.objectContaining({
+				callerSurface: "model",
+				server: "fake",
+				item: "read_note",
+				kind: "tool",
+				risk: "read",
+				status: "completed",
+				arguments: { value: 1 },
+			}),
+		]);
+		expect(audit[0]).not.toHaveProperty("cacheId");
+		expect(cacheFiles()).toEqual([]);
+
+		// The gateway's call path caches the same result, which the model sees truncated.
+		const gateway = await manager.callTool(
+			{ action: "call", server: "fake", tool: "read_note", arguments: { value: 1 } },
+			{ surface: "model", caller: "model" },
+		);
+		expect(gateway.cache).toBeDefined();
+		expect(cacheFiles()).toHaveLength(1);
+		await manager.dispose();
+	});
+
+	it("fails a script's call as unavailable before sending it to a filtered tool, a disabled server, or a server that needs authentication", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		let sent = 0;
+		let reachable = true;
+		const factory = createFakeFactory("output");
+		const countingFactory: McpClientFactory = {
+			connect: async (server, options) => {
+				if (!reachable) throw new Error("connection refused");
+				const connection = await factory.connect(server, options);
+				return {
+					...connection,
+					callTool: (params, requestOptions) => {
+						sent += 1;
+						return connection.callTool(params, requestOptions);
+					},
+				};
+			},
+		};
+		const createManager = (serverOverrides: Record<string, unknown>) =>
+			new McpManager({
+				config: createTestConfig(tempDir, serverOverrides),
+				clientFactory: countingFactory,
+				metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+				outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 4096, maxOutputLines: 100 }),
+				configWriter: new McpConfigWriter({ cwd: tempDir, agentDir: tempDir, projectTrusted: true }),
+				oauthStore: McpOAuthStore.fromStorage(new InMemoryAuthStorageBackend()),
+			});
+		const context: McpGatewayExecutionContext = { surface: "model", caller: "model" };
+		const failure = (promise: Promise<unknown>) =>
+			promise.then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+		const expectUnavailable = async (promise: Promise<unknown>, message: string) => {
+			const error = await failure(promise);
+			expect(error).toBeInstanceOf(McpToolUnavailableError);
+			expect((error as Error).message).toBe(message);
+		};
+
+		const filtered = createManager({ excludeTools: ["update_note"] });
+		await expectUnavailable(
+			filtered.callToolRaw("fake", "update_note", {}, context),
+			"MCP tool not available: fake.update_note",
+		);
+		await expectUnavailable(
+			filtered.callToolRaw("missing", "read_note", {}, context),
+			"MCP server not found: missing",
+		);
+		await filtered.dispose();
+
+		const disabled = createManager({});
+		await disabled.connectServer("fake");
+		await disabled.setServerEnabled("fake", false);
+		await expectUnavailable(disabled.callToolRaw("fake", "read_note", {}, context), "MCP server is disabled: fake");
+		await disabled.dispose();
+
+		// Fresh metadata lets the call start; the server it would be sent to cannot be reached.
+		const unreachable = createManager({});
+		await unreachable.connectServer("fake");
+		await unreachable.disconnectServer("fake");
+		reachable = false;
+		await expectUnavailable(unreachable.callToolRaw("fake", "read_note", {}, context), "connection refused");
+		expect(unreachable.getServer("fake").recentCalls[0]).toMatchObject({ tool: "read_note", status: "failed" });
+		reachable = true;
+		await unreachable.dispose();
+
+		const oauth = createManager({
+			transport: "streamable-http",
+			url: "https://api.example/mcp",
+			auth: { type: "oauth", flow: "device", clientId: "volt-test" },
+		});
+		await expectUnavailable(
+			oauth.callToolRaw("fake", "read_note", {}, context),
+			"MCP server needs authentication: fake. Sign in with `volt mcp auth fake`.",
+		);
+		// The gateway's message is unchanged.
+		const gatewayFailure = await failure(
+			oauth.callTool({ action: "call", server: "fake", tool: "read_note" }, context),
+		);
+		expect((gatewayFailure as Error).message).toBe("MCP server needs authentication: fake");
+		await oauth.dispose();
+
+		const environment = createManager({ auth: { type: "env", env: "VOLT_TEST_UNSET_MCP_TOKEN" } });
+		await expectUnavailable(
+			environment.callToolRaw("fake", "read_note", {}, context),
+			"MCP server needs authentication: fake. Set the credentials its configuration reads from the environment.",
+		);
+		await environment.dispose();
+		expect(sent).toBe(0);
 	});
 
 	it("persists enablement overlays and exposes configured direct tools", async () => {

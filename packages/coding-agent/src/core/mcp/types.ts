@@ -81,6 +81,11 @@ export interface McpServerConfig {
 	callTimeoutMs?: number;
 	idleTimeoutMs?: number;
 	metadataRefreshMs?: number;
+	/**
+	 * Calls from code mode scripts to this server that may run at once, counted across the process. Unset means
+	 * `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
+	 */
+	maxConcurrentCalls?: number;
 	command?: string;
 	args: string[];
 	cwd?: string;
@@ -382,4 +387,8 @@ export interface McpGatewayExecutionContext {
 	surface: McpCallerSurface;
 	caller?: "model" | "user";
 	restrictedTrustedRead?: boolean;
+	/** Host-owned resolver for model-facing discovery hints, only for tools the active `run_code` can call. */
+	codeModeBinding?: (server: string, tool: string) => string | undefined;
+	/** The `run_code` call whose script made the call; set only for a code mode script's nested call. */
+	parentToolCallId?: string;
 }

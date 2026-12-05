@@ -9,7 +9,7 @@ import type { ReviewRunRecord } from "../src/core/review-state.ts";
 
 function reviewRun(headRefOid = "head-oid"): ReviewRunRecord {
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		runId: "review:publish",
 		workflowAction: "review.pr",
 		status: "completed",
@@ -22,6 +22,7 @@ function reviewRun(headRefOid = "head-oid"): ReviewRunRecord {
 				kind: "pr",
 				baseTree: "base-tree",
 				headTree: "head-tree",
+				mergeBaseCommit: "merge-base-oid",
 				pullRequest: {
 					providerId: "github",
 					number: 7,
@@ -199,6 +200,75 @@ switch (args.slice(0, 2).join(" ")) {
 		).toHaveLength(1);
 	});
 
+	it.each([undefined, "ext:swarm-review/swarm"])(
+		"publishes lossless UTF-8 paths and keeps byte-only paths summary-only (engine=%s)",
+		async (engine) => {
+			const fixture = installGh();
+			const run = reviewRun();
+			if (engine) {
+				run.engine = engine;
+				run.engineLabel = "Swarm";
+			}
+			const paths = [
+				{ reference: "src/100%25.ts", native: "src/100%.ts" },
+				{ reference: "back%5Cslash.ts", native: "back\\slash.ts" },
+				{ reference: "line%0Abreak.ts", native: "line\nbreak.ts" },
+				{ reference: "invalid-%FF.ts", native: undefined },
+				{ reference: "literal-%25FF.ts", native: "literal-%FF.ts" },
+			];
+			const template = run.result!.findings[0]!;
+			run.target.files = paths.map(({ reference }) => ({
+				path: reference,
+				baseOid: "base-blob",
+				headOid: "head-blob",
+				hunkIds: ["h1"],
+				reviewable: true,
+			}));
+			run.result!.findings = paths.map(({ reference }, index) => ({
+				...template,
+				id: `path-${index}`,
+				changeLocation: { ...template.changeLocation, path: reference },
+			}));
+			const published = await publishReviewRun(fixture.cwd, run);
+			const payload = JSON.parse(readFileSync(fixture.payloadPath, "utf8")) as {
+				body: string;
+				comments: Array<{ path: string }>;
+			};
+			expect(payload.comments.map((comment) => comment.path)).toEqual(
+				paths.flatMap(({ native }) => (native === undefined ? [] : [native])),
+			);
+			expect(published.inlineFindingIds).toEqual(["path-0", "path-1", "path-2", "path-4"]);
+			expect(published.summaryOnlyFindingIds).toEqual(["path-3"]);
+			expect(payload.body).toContain("Location: `invalid-%FF.ts`:2-2 (head).");
+			expect(payload.body).not.toContain("invalid-�");
+		},
+	);
+
+	it("publishes a summary-only location as an inert code span, whatever the filename holds", async () => {
+		const fixture = installGh();
+		const run = reviewRun();
+		const template = run.result!.findings[1]!;
+		// None is among the run's files, so each finding goes to the summary with its location.
+		const references = ["[sign in](docs)-@octocat-*bold*.ts", "tick`s-``two``.ts", "`edge`", " spaced "];
+		run.result!.findings = references.map((reference, index) => ({
+			...template,
+			id: `path-${index}`,
+			changeLocation: { ...template.changeLocation, path: reference },
+		}));
+		const published = await publishReviewRun(fixture.cwd, run);
+		expect(published.summaryOnlyFindingIds).toEqual(["path-0", "path-1", "path-2", "path-3"]);
+		const payload = JSON.parse(readFileSync(fixture.payloadPath, "utf8")) as { body: string };
+		const locations = payload.body.split("\n").filter((line) => line.startsWith("Location: "));
+		expect(locations).toEqual([
+			"Location: `[sign in](docs)-@octocat-*bold*.ts`:1-1 (head).",
+			// The fence is one backtick longer than the longest run inside it.
+			"Location: ```tick`s-``two``.ts```:1-1 (head).",
+			// Padding keeps an edge backtick out of the fence, and an edge space from being stripped.
+			"Location: `` `edge` ``:1-1 (head).",
+			"Location: `  spaced  `:1-1 (head).",
+		]);
+	});
+
 	it("posts through the command it is given, with the trailer after the review's body", async () => {
 		const fixture = installGh();
 		// The fixture's `gh` is on PATH: name another program, which runs the same fixture behind a leading argument.
@@ -251,6 +321,8 @@ switch (args.slice(0, 2).join(" ")) {
 			id: "test-host",
 			displayName: "Test Host",
 			canonicalizeRemoteUrl: () => null,
+			parsePullRequestUrl: () => undefined,
+			pullRequestUrl: () => undefined,
 			isCanonicalPullRequestCheckout: () => false,
 			probeCurrentPullRequest: async () => undefined,
 			resolvePullRequestCheckout: async () => ({ ok: false, error: "unused" }),
@@ -270,9 +342,12 @@ switch (args.slice(0, 2).join(" ")) {
 		expect(verifiedHead).toBe("head-oid");
 		expect(publishRequest).toMatchObject({
 			cwd: "/workspace",
+			runId: run.runId,
 			pullRequest: { providerId: "test-host", number: 7 },
+			mergeBaseCommit: "merge-base-oid",
 			comments: [
 				{
+					findingId: "finding-inline",
 					path: "src/value.ts",
 					side: "head",
 					startLine: 2,
@@ -302,6 +377,8 @@ switch (args.slice(0, 2).join(" ")) {
 				id: "test-host",
 				displayName: "Test Host",
 				canonicalizeRemoteUrl: () => null,
+				parsePullRequestUrl: () => undefined,
+				pullRequestUrl: () => undefined,
 				isCanonicalPullRequestCheckout: () => false,
 				probeCurrentPullRequest: async () => undefined,
 				resolvePullRequestCheckout: async () => ({ ok: false, error: "unused" }),

@@ -3,7 +3,9 @@
  * snapshot with passes of its own and submits a candidate report and a verification report in the host's
  * shapes. The host validates and bounds them, builds the result with the same code the built-in pipeline
  * uses (anchors checked against the snapshot, finding ids and fingerprints, completeness, caps), and
- * writes the run record: an engine supplies findings, never records.
+ * writes the run record: an engine supplies findings, never records. Snapshot paths are byte-reversible canonical
+ * references (for example `100%25.ts`), not native filenames. Copy references into reports unchanged; use
+ * `reviewPathToUtf8` only at native boundaries and `reviewPathFromUtf8` for actual UTF-8 checkout filenames.
  *
  * An engine never sees patch text through its context. A pass gets the diff through {@link ReviewEnginePass.diff}
  * and the host's snapshot tools, which is what makes the run's coverage observed: a hunk counts as covered
@@ -43,6 +45,7 @@ import {
 	reviewExclusions,
 	setUpReviewCheckout,
 } from "./review.ts";
+import { reviewPathBytes } from "./review-path.ts";
 import { STATIC_REVIEW_LIMITATION } from "./review-presentation.ts";
 import {
 	buildParsedReview,
@@ -326,7 +329,9 @@ export interface ReviewEngineHunk {
 
 /** One changed file of the reviewed snapshot, without patch text. */
 export interface ReviewEngineChangedFile {
+	/** Canonical review-path reference, not an OS filename. Preserve escapes when submitting anchors. */
 	path: string;
+	/** A rename's canonical base-side reference. */
 	previousPath?: string;
 	status: ReviewChangedFileStatus;
 	/** The host can review it: not binary and not unsupported. */
@@ -349,6 +354,11 @@ export interface ReviewEngineTarget {
 	identity: ReviewSnapshotIdentity;
 	/** The repository the review was started in. */
 	root: string;
+	/**
+	 * The repository's Git common directory, its symlinks resolved: the same in every worktree of the repository, so it
+	 * identifies the repository across them.
+	 */
+	commonDirectory: string;
 	/** Host-written text about the target, such as a branch's commit list, or none. */
 	extraContext?: string;
 	controls: { focus?: string; scope: string[]; effort: ReviewEffort; includeOptional: boolean };
@@ -356,7 +366,7 @@ export interface ReviewEngineTarget {
 
 /** One independent pass over the snapshot: what it reads through the host is what the run's coverage counts. */
 export interface ReviewEnginePass {
-	/** The host's snapshot tools for this pass (changed files, diff, file, tree, search), whose reads are observed. */
+	/** The host's snapshot tools (changed files, diff, file, tree, search): canonical references work without an OS checkout. Reads are observed. */
 	tools(): ToolDefinition[];
 	/**
 	 * The diff text of `hunkIds`, within `maxBytes` of UTF-8: a hunk is delivered whole or left in `omitted`, and
@@ -365,6 +375,19 @@ export interface ReviewEnginePass {
 	diff(hunkIds: readonly string[], maxBytes: number): ReviewDiffDelivery;
 	/** What this pass has observed so far. */
 	coverage(): ReviewObservedCoverage;
+}
+
+/** A checkout of the reviewed head that the engine holds until it releases it: see {@link ReviewEngineContext.checkout}. */
+export interface ReviewEngineCheckout {
+	/** The checkout's native OS directory, not a canonical snapshot path reference. */
+	readonly path: string;
+	/**
+	 * Hand the checkout back once done with it. The host resets it to the reviewed head (tracked files restored,
+	 * untracked ones removed, ignored ones such as what the setup installed kept) and gives it to a later
+	 * {@link ReviewEngineContext.checkout}. Once the review is cancelled, it leaves the checkout as it is, to be
+	 * removed. Do not use it afterwards. Never rejects; releasing again does nothing.
+	 */
+	release(): Promise<void>;
 }
 
 /** What {@link ReviewEngineContext.validate} says about a candidate report. */
@@ -459,6 +482,13 @@ export interface ReviewEngineContext {
 	changedFiles(): ReviewEngineChangedFile[];
 	/** Start one more independent pass. */
 	pass(): ReviewEnginePass;
+	/**
+	 * Whether the snapshot has a text file the host can read at `path`, a canonical path reference, on `side`: one
+	 * that is there, within the snapshot's read limit, and not binary. For an engine to check a path a reviewer names
+	 * before it anchors a finding there. It counts as nothing read: unlike a read through a pass's tools, the run's
+	 * coverage stays as it was. Rejects for a string that is not a canonical reference.
+	 */
+	hasTextFile(path: string, side: "base" | "head"): Promise<boolean>;
 	/** Check a candidate report as {@link submit} would, without keeping anything: for an engine to repair its reports. */
 	validate(candidates: ReviewCandidateReport): Promise<ReviewEngineValidation>;
 	/**
@@ -474,12 +504,14 @@ export interface ReviewEngineContext {
 	 */
 	readonly tools: readonly string[];
 	/**
-	 * A new disposable checkout of the reviewed head, removed when the review ends. When the review was started with
-	 * a setup (such as installing dependencies), it has run there, so commands find what a working copy has; a setup
-	 * that fails rejects with its output. The setup runs in every new checkout, so an engine that runs commands in
-	 * several passes should reuse checkouts (reset to the head between uses) rather than ask for one per pass.
+	 * A checkout of the reviewed head that nothing else holds: one released earlier, reset to the head, or else a new
+	 * one. When the review was started with a setup (such as installing dependencies), it has run there once, when the
+	 * checkout was made, so commands find what a working copy has; a setup that fails rejects with its output. Release
+	 * a checkout once done with it, so a later call reuses it instead of setting up another. Every checkout is removed
+	 * when the review ends. A platform that cannot represent snapshot filenames rejects checkout access; use
+	 * the pass's snapshot tools instead, without decoding their path references.
 	 */
-	checkout(): Promise<string>;
+	checkout(): Promise<ReviewEngineCheckout>;
 }
 
 /** Most commands, and most failed attempts, one result reports. */
@@ -602,6 +634,8 @@ export class ReviewEngineRun {
 	private readonly shellPath: string | undefined;
 	private readonly coverage = new ReviewRunCoverage();
 	private readonly inScopeHunkIds: ReadonlySet<string>;
+	/** Checkouts the engine released, reset to the head, for its next {@link ReviewEngineContext.checkout}. */
+	private readonly idleCheckouts: string[] = [];
 	private inventory: ReviewCoverageTracker | undefined;
 	private submitted: ParsedReview | undefined;
 	private pendingPrior: PendingPriorDecisions | undefined;
@@ -717,6 +751,7 @@ export class ReviewEngineRun {
 				description: snapshot.description,
 				identity: structuredClone(snapshot.identity),
 				root: snapshot.root,
+				commonDirectory: snapshot.commonDirectory,
 				...(snapshot.extraContext === undefined ? {} : { extraContext: snapshot.extraContext }),
 				controls: {
 					...(controls.focus === undefined ? {} : { focus: controls.focus }),
@@ -727,16 +762,43 @@ export class ReviewEngineRun {
 			}),
 			changedFiles: () => this.changedFiles(),
 			pass: () => this.pass(),
+			hasTextFile: async (path, side) => {
+				this.assertLive();
+				// The snapshot also reads a spelling that normalizes to a reference, which a report may not carry.
+				reviewPathBytes(path);
+				const file = await this.snapshot.readFile(side, path);
+				return file?.available === true && !file.binary;
+			},
 			validate: (candidates) => this.validate(candidates),
 			submit: (result) => this.submit(result),
-			checkout: async () => {
-				this.assertLive();
-				const checkout = await snapshot.materializeHead();
-				if (this.setup) await setUpReviewCheckout(checkout, this.setup, this.shellPath, channels.signal);
-				return checkout;
-			},
+			checkout: () => this.checkout(channels.signal),
 		};
 		return Object.freeze(context);
+	}
+
+	private async checkout(signal: AbortSignal): Promise<ReviewEngineCheckout> {
+		this.assertLive();
+		const reused = this.idleCheckouts.pop();
+		const path = reused ?? (await this.snapshot.materializeHead());
+		if (reused === undefined && this.setup) await setUpReviewCheckout(path, this.setup, this.shellPath, signal);
+		let released = false;
+		return Object.freeze({
+			path,
+			release: async () => {
+				if (released || this.ended) return;
+				released = true;
+				// A cancelled review is ending: its checkouts are removed, not reset for reuse.
+				if (signal.aborted) return;
+				try {
+					await this.snapshot.resetHead(path, signal);
+				} catch {
+					// One that cannot be reset, or whose reset was cancelled, is not handed out again; it is removed with
+					// the others.
+					return;
+				}
+				if (!this.ended) this.idleCheckouts.push(path);
+			},
+		});
 	}
 
 	private changedFiles(): ReviewEngineChangedFile[] {

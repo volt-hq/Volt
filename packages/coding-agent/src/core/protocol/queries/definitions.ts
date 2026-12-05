@@ -27,7 +27,12 @@ import { runReviewDiscussion } from "../intents/review.ts";
 import { intentStateOf } from "../intents/state.ts";
 import { type IntentContext, missingCapability } from "../intents/types.ts";
 import { conversationInfoQuery, resourcesQuery, toolsQuery } from "./conversation.ts";
-import { editorCompletionsQuery, extensionSettingsQuery, extensionsQuery } from "./extensions.ts";
+import {
+	editorCompletionsQuery,
+	extensionRemoteCommandsQuery,
+	extensionSettingsQuery,
+	extensionsQuery,
+} from "./extensions.ts";
 import { contentQuery, historyQuery } from "./log.ts";
 import { defineQuery, type QueryDefinition, QueryRejectedError } from "./types.ts";
 
@@ -212,6 +217,7 @@ export const settingsQuery = defineQuery({
 			personality: settings.getPersonality(),
 			transport: settings.getTransport(),
 			reviewModel: settings.getReviewModel() ?? null,
+			reviewVerifierModel: settings.getReviewVerifierModel() ?? null,
 			promptCacheKeepAlive: keepAlive.enabled ? keepAlive.idleWindowMs / 60_000 : ("off" as const),
 			imageAutoResize: settings.getImageAutoResize(),
 			blockImages: settings.getBlockImages(),
@@ -475,6 +481,15 @@ export const prReviewQuery = defineQuery({
 	run: (ctx, params) => workspaceService(ctx, "resolvePrReview").operation(params),
 });
 
+/** The open pull requests a numbered `pr_review` could resolve, to choose one to review. */
+export const pullRequestsQuery = defineQuery({
+	name: "pull_requests",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	run: (ctx, params) => workspaceService(ctx, "listPullRequests").operation(params),
+});
+
 /** What a new conversation in the workspace would load, on hosts that evaluate it without one (the daemon). */
 export const extensionInventoryQuery = defineQuery({
 	name: "extension_inventory",
@@ -656,6 +671,7 @@ export const BUILTIN_QUERIES = {
 	subscription_usage: subscriptionUsageQuery,
 	extensions: extensionsQuery,
 	extension_settings: extensionSettingsQuery,
+	extension_remote_commands: extensionRemoteCommandsQuery,
 	host_status: hostStatusQuery,
 	web_search_status: webSearchStatusQuery,
 	subagent_definitions: subagentDefinitionsQuery,
@@ -671,6 +687,7 @@ export const BUILTIN_QUERIES = {
 	worktrees: worktreesQuery,
 	workspace_directories: workspaceDirectoriesQuery,
 	pr_review: prReviewQuery,
+	pull_requests: pullRequestsQuery,
 	extension_inventory: extensionInventoryQuery,
 	"mcp.capabilities": mcpCapabilitiesQuery,
 	"mcp.servers": mcpServersQuery,

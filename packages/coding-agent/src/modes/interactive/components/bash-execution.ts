@@ -23,6 +23,7 @@ import {
 } from "../../../core/tools/truncate.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
+import { railPrefix } from "./rail.ts";
 import { truncateToVisualLines } from "./visual-truncate.ts";
 
 // Preview line limit when not expanded (matches tool execution behavior)
@@ -39,7 +40,7 @@ class BashOutputRail implements Component {
 
 	render(width: number): RenderFrame {
 		if (width <= 2) return this.component.render(width);
-		return prefixRenderFrame(this.component.render(width - 2), `${theme.fg(this.colorKey, "│")} `);
+		return prefixRenderFrame(this.component.render(width - 2), railPrefix(this.colorKey));
 	}
 
 	invalidate(): void {
@@ -111,9 +112,9 @@ export class BashExecutionComponent extends Container {
 		if (this.outputLines.length > 0 && newLines.length > 0) {
 			// Append first chunk to last line (incomplete line continuation)
 			this.outputLines[this.outputLines.length - 1] += newLines[0];
-			this.outputLines.push(...newLines.slice(1));
+			for (let index = 1; index < newLines.length; index++) this.outputLines.push(newLines[index]!);
 		} else {
-			this.outputLines.push(...newLines);
+			for (const line of newLines) this.outputLines.push(line);
 		}
 
 		this.displayDirty = true;

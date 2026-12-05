@@ -1,9 +1,40 @@
 import type { Terminal as XtermTerminalType } from "@xterm/headless";
 import xterm from "@xterm/headless";
 import { parseFocusEvent, type Terminal, type TerminalFocusState } from "../src/terminal.ts";
+import type { TerminalProgress } from "../src/terminal-progress.ts";
 
 // Extract Terminal class from the module
 const XtermTerminal = xterm.Terminal;
+
+/** An OSC 7501 report (`body` after `7501;`) or an OSC 133 A prompt mark, in the order the terminal parsed them. */
+export type ProgramStatusEvent = { readonly type: "report"; readonly body: string } | { readonly type: "prompt" };
+
+/** The fields of an OSC 7501 record. */
+export type ProgramStatusRecord = Readonly<Record<string, string>>;
+
+/**
+ * The root record a terminal following OSC 7501 holds after `events`: each
+ * report replaces it, `state=clear` removes it, and a prompt mark (OSC 133 A)
+ * drops a working or blocked record.
+ */
+export function rootProgramStatus(events: readonly ProgramStatusEvent[]): ProgramStatusRecord | undefined {
+	let record: ProgramStatusRecord | undefined;
+	for (const event of events) {
+		if (event.type === "prompt") {
+			if (record?.["state"] === "working" || record?.["state"] === "blocked") record = undefined;
+			continue;
+		}
+		const fields: Record<string, string> = {};
+		for (const pair of event.body.split(":")) {
+			const separator = pair.indexOf("=");
+			if (separator > 0) fields[pair.slice(0, separator).trim()] = pair.slice(separator + 1).trim();
+		}
+		if (fields["id"] !== undefined) continue;
+		if (fields["state"] === "clear") record = undefined;
+		else if (fields["state"] !== undefined) record = fields;
+	}
+	return record;
+}
 
 /**
  * Virtual terminal for testing using xterm.js for accurate terminal emulation
@@ -16,6 +47,12 @@ export class VirtualTerminal implements Terminal {
 	private _rows: number;
 	private _focusState: TerminalFocusState = "unknown";
 	public onFocusChange?: (focused: boolean) => void;
+	/** OSC 7501 reports and OSC 133 A marks, in the order they were parsed. */
+	readonly programStatusEvents: ProgramStatusEvent[] = [];
+	/** OSC 9;4 progress reports (the text after `9;4;`), in the order they were parsed. */
+	readonly terminalProgressEvents: string[] = [];
+	/** OSC 7577 report bodies (the text after `7577;`), in the order they were parsed. */
+	readonly programResumeReports: string[] = [];
 
 	constructor(columns = 80, rows = 24) {
 		this._columns = columns;
@@ -29,6 +66,39 @@ export class VirtualTerminal implements Terminal {
 			disableStdin: true,
 			allowProposedApi: true,
 		});
+		this.xterm.parser.registerOscHandler(7501, (data) => {
+			this.programStatusEvents.push({ type: "report", body: data });
+			return true;
+		});
+		this.xterm.parser.registerOscHandler(7577, (data) => {
+			this.programResumeReports.push(data);
+			return true;
+		});
+		this.xterm.parser.registerOscHandler(9, (data) => {
+			if (!data.startsWith("4;")) return false;
+			this.terminalProgressEvents.push(data.slice(2));
+			return true;
+		});
+		this.xterm.parser.registerOscHandler(133, (data) => {
+			if (data === "A" || data.startsWith("A;")) this.programStatusEvents.push({ type: "prompt" });
+			return false;
+		});
+	}
+
+	/** The root OSC 7501 record once every write was parsed, as a terminal following the protocol holds it. */
+	async programStatus(): Promise<ProgramStatusRecord | undefined> {
+		await this.flush();
+		return rootProgramStatus(this.programStatusEvents);
+	}
+
+	/** The OSC 9;4 progress state shown once every write was parsed: the last report's, none once cleared. */
+	async terminalProgress(): Promise<TerminalProgress | undefined> {
+		await this.flush();
+		const state = this.terminalProgressEvents.at(-1)?.split(";")[0];
+		if (state === "2") return "error";
+		if (state === "3") return "indeterminate";
+		if (state === "4") return "paused";
+		return undefined;
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
@@ -102,8 +172,6 @@ export class VirtualTerminal implements Terminal {
 		// OSC 0;title BEL - set terminal window title
 		this.xterm.write(`\x1b]0;${title}\x07`);
 	}
-
-	setProgress(_active: boolean): void {}
 
 	alert(): void {
 		this.xterm.write("\x07");

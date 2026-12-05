@@ -1,11 +1,13 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as review from "../../src/core/review.ts";
-import { REMOTE_REVIEW_FAILURE_MESSAGE } from "../../src/core/review.ts";
+import { REMOTE_REVIEW_FAILURE_MESSAGE, type ReviewCheckoutSetup } from "../../src/core/review.ts";
 import {
+	type ReviewEngineCheckout,
 	type ReviewEngineContext,
 	type ReviewEngineDeclaration,
 	ReviewEngineDeclarationError,
@@ -132,7 +134,7 @@ describe("review engines", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	});
 
 	/** Count the snapshots the host resolves and disposes. */
@@ -169,6 +171,7 @@ describe("review engines", () => {
 				/** Start it in a conversation with no model, as the host's own verification then has none. */
 				noModel?: boolean;
 				controls?: { includeOptional?: boolean };
+				setup?: ReviewCheckoutSetup;
 			} = {},
 		) => {
 			const { workId } = await startEngineReview({
@@ -178,6 +181,7 @@ describe("review engines", () => {
 				...(options.previousRunId === undefined ? {} : { previousRunId: options.previousRunId }),
 				...(options.followUps === undefined ? {} : { followUps: options.followUps }),
 				...(options.controls === undefined ? {} : { controls: options.controls }),
+				...(options.setup === undefined ? {} : { setup: options.setup }),
 				cwd: harness.tempDir,
 				work: harness.session.work,
 				modelRegistry: harness.session.modelRegistry,
@@ -366,6 +370,7 @@ describe("review engines", () => {
 				expect(ctx.target).toMatchObject({
 					kind: "uncommitted",
 					description: expect.stringContaining("uncommitted"),
+					commonDirectory: realpathSync(join(harness.tempDir, ".git")),
 					// Optional findings are included unless the review leaves them out.
 					controls: { scope: [], effort: "standard", includeOptional: true },
 				});
@@ -452,7 +457,7 @@ describe("review engines", () => {
 		expect(record).toMatchObject({ status: "incomplete", engine: SWARM });
 		expect(record!.result!.coverage.uncheckedAreas).toEqual([
 			"Changed-file inventory was not paged to completion.",
-			expect.stringContaining("Changed hunk was not fully inspected"),
+			expect.stringContaining("Changed file was not fully inspected"),
 		]);
 		expect(record!.result!.coverage.residualRisk[0]).toBe(
 			"Static review only. This review did not run tests or runtime checks.",
@@ -503,6 +508,385 @@ describe("review engines", () => {
 			}),
 		);
 		expect(runs.runs[0]).toMatchObject({ status: "completed", result: { coverage: { uncheckedAreas: [] } } });
+	});
+
+	it("says whether the snapshot has a text file at a path, without counting it as read", async () => {
+		const { harness, start } = await fixture();
+		const cwd = harness.tempDir;
+		// Beside the changed file: one the change deletes, and a binary one it adds.
+		writeFileSync(join(cwd, "gone.txt"), "deleted by the change\n");
+		git(cwd, "add", "gone.txt");
+		git(cwd, "commit", "-m", "add a file to delete");
+		rmSync(join(cwd, "gone.txt"));
+		writeFileSync(join(cwd, "binary.dat"), Buffer.from([0, 1, 2, 0]));
+		let answers: Record<string, boolean> | undefined;
+		let notCanonical: unknown;
+		const spellings: unknown[] = [];
+		const { runs } = await start(
+			engine(async (ctx) => {
+				answers = {
+					changedHead: await ctx.hasTextFile("src/value.ts", "head"),
+					changedBase: await ctx.hasTextFile("src/value.ts", "base"),
+					deletedHead: await ctx.hasTextFile("gone.txt", "head"),
+					deletedBase: await ctx.hasTextFile("gone.txt", "base"),
+					binary: await ctx.hasTextFile("binary.dat", "head"),
+					missing: await ctx.hasTextFile("src/missing.ts", "head"),
+					directory: await ctx.hasTextFile("src", "head"),
+				};
+				notCanonical = await ctx.hasTextFile("src/100%.ts", "head").catch((error: unknown) => error);
+				for (const path of ["./src/value.ts", "src/value.ts/"]) {
+					spellings.push(await ctx.hasTextFile(path, "head").catch((error: unknown) => error));
+				}
+				await reviewCarefully(ctx);
+			}),
+		);
+		expect(answers).toEqual({
+			changedHead: true,
+			changedBase: true,
+			deletedHead: false,
+			deletedBase: true,
+			binary: false,
+			missing: false,
+			directory: false,
+		});
+		expect(notCanonical).toMatchObject({ message: expect.stringContaining("uppercase %HH") });
+		// A spelling the snapshot would read is still not the reference a report must carry.
+		expect(spellings).toEqual([
+			expect.objectContaining({ message: expect.stringContaining("must not traverse") }),
+			expect.objectContaining({ message: expect.stringContaining("must not traverse") }),
+		]);
+		// The engine was given the diff, and read no file: asking whether one exists is not reading it.
+		expect(runs.runs[0]?.result?.coverage.hunksInspected).toHaveLength(2);
+		expect(runs.runs[0]?.result?.coverage.filesInspected).toEqual([]);
+	});
+
+	it("hands a released checkout to the next caller reset to the head, without setting it up again", async () => {
+		const { start } = await fixture();
+		let first: ReviewEngineCheckout | undefined;
+		let held: ReviewEngineCheckout | undefined;
+		let reused:
+			| { path: string; value: string; leftBehind: boolean; nestedLeftBehind: boolean; setupRuns: string }
+			| undefined;
+		const { work } = await start(
+			engine(async (ctx) => {
+				first = await ctx.checkout();
+				held = await ctx.checkout();
+				writeFileSync(join(first.path, "src", "value.ts"), "changed\n");
+				writeFileSync(join(first.path, "left-behind"), "untracked\n");
+				// An untracked repository of its own, as a test fixture running `git init` leaves.
+				mkdirSync(join(first.path, "nested"));
+				git(join(first.path, "nested"), "init");
+				writeFileSync(join(first.path, "nested", "file"), "untracked\n");
+				await first.release();
+				await first.release();
+				const next = await ctx.checkout();
+				reused = {
+					path: next.path,
+					value: readFileSync(join(next.path, "src", "value.ts"), "utf8"),
+					leftBehind: existsSync(join(next.path, "left-behind")),
+					nestedLeftBehind: existsSync(join(next.path, "nested")),
+					setupRuns: readFileSync(join(next.path, "installed", "runs"), "utf8"),
+				};
+				await reviewCarefully(ctx);
+			}),
+			{
+				// What it installs is ignored, as installed dependencies are.
+				setup: {
+					command:
+						"mkdir -p installed .git/info && echo installed/ >> .git/info/exclude && echo run >> installed/runs",
+				},
+			},
+		);
+		expect(work?.outcome).toBe("completed");
+		// A checkout someone holds is never handed out again.
+		expect(held?.path).not.toBe(first?.path);
+		// The released one is: its tracked files restored, its untracked ones gone, what the setup installed kept.
+		expect(reused?.path).toBe(first?.path);
+		expect(reused?.value).toContain("if (divisor === 0) return amount;");
+		expect(reused?.leftBehind).toBe(false);
+		expect(reused?.nestedLeftBehind).toBe(false);
+		expect(reused?.setupRuns.trim()).toBe("run");
+		// Releasing once the review ended does nothing, and never fails.
+		await expect(held!.release()).resolves.toBeUndefined();
+	});
+
+	it("resets the initialized submodules of a released checkout as well", async () => {
+		const { harness, start } = await fixture();
+		const origin = mkdtempSync(join(tmpdir(), "volt-review-submodule-"));
+		try {
+			git(origin, "init", "--initial-branch=main");
+			git(origin, "config", "user.email", "review@example.com");
+			git(origin, "config", "user.name", "Review Test");
+			writeFileSync(join(origin, "file.txt"), "original\n");
+			git(origin, "add", ".");
+			git(origin, "commit", "-m", "initial");
+			// Git refuses local submodule URLs unless file transport is allowed.
+			const url = origin.replaceAll("\\", "/");
+			git(harness.tempDir, "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", url, "lib");
+			git(harness.tempDir, "commit", "-m", "add submodule");
+			let first: ReviewEngineCheckout | undefined;
+			let reused: { path: string; value: string; leftBehind: boolean; nestedLeftBehind: boolean } | undefined;
+			const { work } = await start(
+				engine(async (ctx) => {
+					first = await ctx.checkout();
+					const lib = join(first.path, "lib");
+					writeFileSync(join(lib, "file.txt"), "changed\n");
+					writeFileSync(join(lib, "left-behind"), "untracked\n");
+					mkdirSync(join(lib, "nested"));
+					git(join(lib, "nested"), "init");
+					writeFileSync(join(lib, "nested", "file"), "untracked\n");
+					await first.release();
+					const next = await ctx.checkout();
+					reused = {
+						path: next.path,
+						value: readFileSync(join(next.path, "lib", "file.txt"), "utf8").trim(),
+						leftBehind: existsSync(join(next.path, "lib", "left-behind")),
+						nestedLeftBehind: existsSync(join(next.path, "lib", "nested")),
+					};
+					await reviewCarefully(ctx);
+				}),
+				{ setup: { command: "git -c protocol.file.allow=always submodule --quiet update --init" } },
+			);
+			expect(work?.outcome).toBe("completed");
+			// Reused, with the submodule's tracked file restored and its untracked ones gone.
+			expect(reused?.path).toBe(first?.path);
+			expect(reused?.value).toBe("original");
+			expect(reused?.leftBehind).toBe(false);
+			expect(reused?.nestedLeftBehind).toBe(false);
+		} finally {
+			rmSync(origin, { recursive: true, force: true, maxRetries: 10 });
+		}
+	});
+
+	it("reuses a released checkout whose head has a gitlink with no .gitmodules entry", async () => {
+		const { harness, start } = await fixture();
+		// A nested repository committed by accident: a gitlink that `git submodule` cannot map to a URL.
+		git(harness.tempDir, "update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},vendor/x`);
+		// Without its directory the uncommitted snapshot would record the gitlink as deleted.
+		mkdirSync(join(harness.tempDir, "vendor", "x"), { recursive: true });
+		git(harness.tempDir, "commit", "-m", "add a gitlink");
+		let first: ReviewEngineCheckout | undefined;
+		let gitlinkReached = false;
+		let reused: { path: string; value: string; leftBehind: boolean; setupRuns: string } | undefined;
+		const { work } = await start(
+			engine(async (ctx) => {
+				first = await ctx.checkout();
+				gitlinkReached = existsSync(join(first.path, "vendor", "x"));
+				writeFileSync(join(first.path, "src", "value.ts"), "changed\n");
+				writeFileSync(join(first.path, "left-behind"), "untracked\n");
+				await first.release();
+				const next = await ctx.checkout();
+				reused = {
+					path: next.path,
+					value: readFileSync(join(next.path, "src", "value.ts"), "utf8"),
+					leftBehind: existsSync(join(next.path, "left-behind")),
+					setupRuns: readFileSync(join(next.path, "installed", "runs"), "utf8"),
+				};
+				await reviewCarefully(ctx);
+			}),
+			{
+				setup: {
+					command:
+						"mkdir -p installed .git/info && echo installed/ >> .git/info/exclude && echo run >> installed/runs",
+				},
+			},
+		);
+		expect(work?.outcome).toBe("completed");
+		expect(gitlinkReached).toBe(true);
+		expect(reused?.path).toBe(first?.path);
+		expect(reused?.value).toContain("if (divisor === 0) return amount;");
+		expect(reused?.leftBehind).toBe(false);
+		expect(reused?.setupRuns.trim()).toBe("run");
+	});
+
+	it.each([
+		{ mapping: "without a .gitmodules entry", gitmodules: false },
+		{ mapping: "with a .gitmodules entry", gitmodules: true },
+	])(
+		"resets a gitlink the setup cloned rather than initialized, nested ones included, $mapping",
+		async ({ gitmodules }) => {
+			const { harness, start } = await fixture();
+			const origins = mkdtempSync(join(tmpdir(), "volt-review-gitlink-"));
+			try {
+				const repository = (name: string, file: string): string => {
+					const path = join(origins, name);
+					mkdirSync(path);
+					git(path, "init", "--initial-branch=main");
+					git(path, "config", "user.email", "review@example.com");
+					git(path, "config", "user.name", "Review Test");
+					writeFileSync(join(path, file), "original\n");
+					git(path, "add", ".");
+					git(path, "commit", "-m", "initial");
+					return path;
+				};
+				const inner = repository("inner", "inner.txt");
+				const lib = repository("lib", "lib.txt");
+				git(lib, "update-index", "--add", "--cacheinfo", `160000,${git(inner, "rev-parse", "HEAD")},inner`);
+				git(lib, "commit", "-m", "add inner");
+				const recorded = git(lib, "rev-parse", "HEAD");
+				const url = (path: string): string => path.replaceAll("\\", "/");
+				git(harness.tempDir, "update-index", "--add", "--cacheinfo", `160000,${recorded},vendor/x`);
+				mkdirSync(join(harness.tempDir, "vendor", "x"), { recursive: true });
+				if (gitmodules) {
+					writeFileSync(
+						join(harness.tempDir, ".gitmodules"),
+						`[submodule "x"]\n\tpath = vendor/x\n\turl = ${url(lib)}\n`,
+					);
+					git(harness.tempDir, "add", ".gitmodules");
+				}
+				git(harness.tempDir, "commit", "-m", "add vendor/x");
+				let first: ReviewEngineCheckout | undefined;
+				let reused:
+					| {
+							path: string;
+							head: string;
+							lib: string;
+							libLeftBehind: boolean;
+							inner: string;
+							innerLeftBehind: boolean;
+							setupRuns: string;
+					  }
+					| undefined;
+				const { work } = await start(
+					engine(async (ctx) => {
+						first = await ctx.checkout();
+						const x = join(first.path, "vendor", "x");
+						writeFileSync(join(x, "lib.txt"), "changed\n");
+						git(
+							x,
+							"-c",
+							"user.email=review@example.com",
+							"-c",
+							"user.name=Review Test",
+							"commit",
+							"-am",
+							"drift",
+						);
+						writeFileSync(join(x, "left-behind"), "untracked\n");
+						writeFileSync(join(x, "inner", "inner.txt"), "changed\n");
+						writeFileSync(join(x, "inner", "left-behind"), "untracked\n");
+						await first.release();
+						const next = await ctx.checkout();
+						const y = join(next.path, "vendor", "x");
+						reused = {
+							path: next.path,
+							head: git(y, "rev-parse", "HEAD"),
+							lib: readFileSync(join(y, "lib.txt"), "utf8").trim(),
+							libLeftBehind: existsSync(join(y, "left-behind")),
+							inner: readFileSync(join(y, "inner", "inner.txt"), "utf8").trim(),
+							innerLeftBehind: existsSync(join(y, "inner", "left-behind")),
+							setupRuns: readFileSync(join(next.path, "installed", "runs"), "utf8").trim(),
+						};
+						await reviewCarefully(ctx);
+					}),
+					{
+						setup: {
+							command: [
+								`git clone --quiet "${url(lib)}" vendor/x`,
+								`git clone --quiet "${url(inner)}" vendor/x/inner`,
+								"mkdir -p installed .git/info",
+								"echo installed/ >> .git/info/exclude",
+								"echo run >> installed/runs",
+							].join(" && "),
+						},
+					},
+				);
+				expect(work?.outcome).toBe("completed");
+				expect(reused).toEqual({
+					path: first?.path,
+					head: recorded,
+					lib: "original",
+					libLeftBehind: false,
+					inner: "original",
+					innerLeftBehind: false,
+					setupRuns: "run",
+				});
+			} finally {
+				rmSync(origins, { recursive: true, force: true, maxRetries: 10 });
+			}
+		},
+	);
+
+	it("drops a released checkout whose gitlink leads to a repository outside it, leaving that repository alone", async () => {
+		const { harness, start } = await fixture();
+		const origins = mkdtempSync(join(tmpdir(), "volt-review-gitlink-"));
+		try {
+			const lib = join(origins, "lib");
+			mkdirSync(lib);
+			git(lib, "init", "--initial-branch=main");
+			git(lib, "config", "user.email", "review@example.com");
+			git(lib, "config", "user.name", "Review Test");
+			writeFileSync(join(lib, "lib.txt"), "original\n");
+			git(lib, "add", ".");
+			git(lib, "commit", "-m", "initial");
+			const recorded = git(lib, "rev-parse", "HEAD");
+			// A repository of the user's that has the recorded commit, and moved past it.
+			const outside = join(origins, "outside");
+			git(origins, "clone", "--quiet", lib, outside);
+			writeFileSync(join(outside, "lib.txt"), "later\n");
+			git(outside, "-c", "user.email=review@example.com", "-c", "user.name=Review Test", "commit", "-am", "later");
+			const outsideHead = git(outside, "rev-parse", "HEAD");
+			git(harness.tempDir, "update-index", "--add", "--cacheinfo", `160000,${recorded},vendor/x`);
+			mkdirSync(join(harness.tempDir, "vendor", "x"), { recursive: true });
+			git(harness.tempDir, "commit", "-m", "add vendor/x");
+			let first: ReviewEngineCheckout | undefined;
+			let nextPath: string | undefined;
+			const { work } = await start(
+				engine(async (ctx) => {
+					first = await ctx.checkout();
+					writeFileSync(
+						join(first.path, "vendor", "x", ".git"),
+						`gitdir: ${join(outside, ".git").replaceAll("\\", "/")}\n`,
+					);
+					await first.release();
+					nextPath = (await ctx.checkout()).path;
+					await reviewCarefully(ctx);
+				}),
+			);
+			expect(work?.outcome).toBe("completed");
+			expect(nextPath).toBeDefined();
+			expect(nextPath).not.toBe(first?.path);
+			expect(git(outside, "rev-parse", "HEAD")).toBe(outsideHead);
+			expect(git(outside, "status", "--porcelain")).toBe("");
+		} finally {
+			rmSync(origins, { recursive: true, force: true, maxRetries: 10 });
+		}
+	});
+
+	it("leaves a checkout released after cancellation as it is, never handing it out again", async () => {
+		const { harness } = await fixture();
+		const started = Promise.withResolvers<void>();
+		let first: ReviewEngineCheckout | undefined;
+		let afterRelease: { leftBehind: boolean; nextPath: string } | undefined;
+		const { workId } = await startEngineReview({
+			engine: engine(async (ctx) => {
+				first = await ctx.checkout();
+				writeFileSync(join(first.path, "left-behind"), "untracked\n");
+				started.resolve();
+				await new Promise<void>((resolve) => ctx.signal.addEventListener("abort", () => resolve(), { once: true }));
+				await first.release();
+				const next = await ctx.checkout();
+				afterRelease = { leftBehind: existsSync(join(first.path, "left-behind")), nextPath: next.path };
+			}),
+			target: { kind: "uncommitted" },
+			remote: false,
+			cwd: harness.tempDir,
+			work: harness.session.work,
+			modelRegistry: harness.session.modelRegistry,
+			model: harness.session.model,
+			agentDir: harness.tempDir,
+			settingsManager: harness.settingsManager,
+			sessionManager: harness.session.sessionManager!,
+			sessionWriter: harness.session.sessionWriter,
+		});
+		await started.promise;
+		await harness.session.work.cancel(workId);
+		await harness.session.work.settled(workId);
+		expect(harness.session.work.get(workId)).toMatchObject({ outcome: "cancelled" });
+		// Not reset, and not reused: it is removed with the others when the review ends.
+		expect(afterRelease?.leftBehind).toBe(true);
+		expect(afterRelease?.nextPath).not.toBe(first?.path);
+		expect(existsSync(first!.path)).toBe(false);
 	});
 
 	describe("submitting", () => {

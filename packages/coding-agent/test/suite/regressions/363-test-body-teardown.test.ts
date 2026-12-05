@@ -34,7 +34,7 @@ describe("#363 timed-out test fixture ownership", () => {
 			events.push("cleanup");
 			callsBeforeCleanup = [...record.mock.calls];
 			record.mockRestore();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		});
 		const body = owner.run(timeout.signal, async (signal) => {
 			await harness.session.prompt("Prepare the test fixture.");

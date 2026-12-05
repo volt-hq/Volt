@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { CallToolResult, GetPromptResult, ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { omitUndefined } from "../../utils/json.ts";
+import { CODE_MODE_MCP_RESULT_SHAPE } from "../code-mode/bindings.ts";
 import type { McpAuditLogger } from "./audit.ts";
 import {
+	DEFAULT_MCP_MAX_CONCURRENT_CALLS,
 	getMcpDirectToolName,
 	getServerTimeoutMs,
 	hashMcpServerConfig,
@@ -22,10 +24,14 @@ import {
 	startMcpOAuthDeviceAuth,
 } from "./oauth-flow.ts";
 import type { McpOAuthStore } from "./oauth-store.ts";
-import type { McpOutputStore } from "./output-store.ts";
+import type { McpOutputStore, McpStoredOutputResult } from "./output-store.ts";
 import { classifyMcpToolRisk, isMcpToolTrustedReadCandidate } from "./safety.ts";
 import { McpSearchIndex } from "./search.ts";
-import { type McpMetadataRefreshOptions, McpServerSupervisor } from "./server-supervisor.ts";
+import {
+	type McpMetadataRefreshOptions,
+	McpServerAuthRequiredError,
+	McpServerSupervisor,
+} from "./server-supervisor.ts";
 import type {
 	McpCallerSurface,
 	McpClientFactory,
@@ -94,12 +100,53 @@ function requireString(value: string | undefined, label: string): string {
 	return trimmed;
 }
 
+/**
+ * An MCP tool call that failed before its request was sent: the server is unknown, disabled, unreachable, or needs
+ * authentication, its tool metadata could not be read, or the tool is not available to the caller.
+ */
+export class McpToolUnavailableError extends Error {
+	constructor(message: string, options?: ErrorOptions) {
+		super(message, options);
+		this.name = "McpToolUnavailableError";
+	}
+}
+
+/** `error` as an unavailable tool, with the same message. */
+function toolUnavailable(error: unknown): McpToolUnavailableError {
+	if (error instanceof McpToolUnavailableError) return error;
+	return new McpToolUnavailableError(error instanceof Error ? error.message : String(error), { cause: error });
+}
+
 function makeCallId(): string {
 	return `mcpcall_${randomUUID().replace(/-/g, "")}`;
 }
 
+/** The audit field naming the `run_code` call a code mode script's nested call belongs to, if it is one. */
+function parentOf(context: McpGatewayExecutionContext): { parentToolCallId?: string } {
+	return context.parentToolCallId === undefined ? {} : { parentToolCallId: context.parentToolCallId };
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Adds session-owned code mode hints before discovery output is budgeted, never to failed descriptions. */
+function withCodeModeBinding(result: unknown, context: McpGatewayExecutionContext): unknown {
+	if (context.codeModeBinding === undefined || !isRecord(result) || "status" in result) return result;
+	const { server, tool } = result;
+	if (typeof server !== "string" || typeof tool !== "string") return result;
+	const call = context.codeModeBinding(server, tool);
+	return call === undefined
+		? result
+		: {
+				...result,
+				codeMode: {
+					call,
+					returns: CODE_MODE_MCP_RESULT_SHAPE,
+					guidance:
+						"Prefer run_code with this binding for independent batches, pagination, or filtering large results, even a single listing. Return relevant fields or summaries, not whole results.",
+				},
+			};
 }
 
 const ALL_METADATA_CATEGORIES: readonly McpMetadataCategory[] = Object.freeze(["tools", "resources", "prompts"]);
@@ -155,7 +202,8 @@ function toToolSummary(
 	}));
 }
 
-function contentPartToText(part: unknown): string | undefined {
+/** Renders one MCP content block as the gateway shows it to the model. */
+export function contentPartToText(part: unknown): string | undefined {
 	if (!isRecord(part) || typeof part.type !== "string") {
 		return undefined;
 	}
@@ -190,7 +238,8 @@ function contentPartToText(part: unknown): string | undefined {
 	return `[Unsupported MCP content: ${part.type}]`;
 }
 
-function callToolResultToText(result: CallToolResult): string {
+/** Renders an MCP tool result as text, in full, as the gateway does before it bounds the output. */
+export function callToolResultToText(result: CallToolResult): string {
 	const structuredText = result.structuredContent === undefined ? undefined : JSON.stringify(result.structuredContent);
 	const parts = result.content
 		.filter((part) => {
@@ -356,6 +405,29 @@ export class McpManager {
 		return candidates;
 	}
 
+	/**
+	 * Tools of enabled servers whose cached tool metadata is fresh and that pass their server's tool filters, and
+	 * whether each is a trusted read. Code mode binds these; a server whose metadata is missing or stale adds none
+	 * until discovery refreshes it (section 5.12 of docs/code-mode-design.md).
+	 */
+	getCallableTools(): { server: string; tool: string; trustedRead: boolean }[] {
+		const tools: { server: string; tool: string; trustedRead: boolean }[] = [];
+		for (const supervisor of this.supervisors.values()) {
+			if (!supervisor.server.enabled) continue;
+			const metadata = supervisor.cachedMetadata;
+			if (!metadata || this.isSupervisorMetadataStale(supervisor, metadata, TOOL_METADATA_CATEGORIES)) continue;
+			for (const tool of metadata.tools) {
+				if (!serverMatchesToolFilters(supervisor.server, tool.name)) continue;
+				tools.push({
+					server: supervisor.server.id,
+					tool: tool.name,
+					trustedRead: this.isTrustedToolRead(supervisor.server.id, tool.name),
+				});
+			}
+		}
+		return tools;
+	}
+
 	async startEagerServers(signal?: AbortSignal, options: { trustedReadsOnly?: boolean } = {}): Promise<void> {
 		const eager = Array.from(this.supervisors.values()).filter(
 			(supervisor) =>
@@ -386,6 +458,11 @@ export class McpManager {
 	hasTrustedResourceReads(serverId: string): boolean {
 		const server = this.findServerConfig(serverId);
 		return server?.enabled === true && serverTrustsResourceReads(server);
+	}
+
+	/** Calls from code mode scripts to the server that may run at once, across the process. */
+	getMaxConcurrentCalls(serverId: string): number {
+		return this.findServerConfig(serverId)?.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
 	}
 
 	isTrustedToolRead(serverId: string, toolName: string): boolean {
@@ -422,11 +499,14 @@ export class McpManager {
 			case "list_servers":
 				return { action: "list_servers", servers: this.listServers() };
 			case "search":
-				return this.searchForModel(input);
+				return this.searchForModel(input, context);
 			case "describe":
-				return this.describe(requireString(input.server, "server"), requireString(input.tool, "tool"), signal, {
-					restrictedTrustedRead: context.restrictedTrustedRead,
-				});
+				return withCodeModeBinding(
+					await this.describe(requireString(input.server, "server"), requireString(input.tool, "tool"), signal, {
+						restrictedTrustedRead: context.restrictedTrustedRead,
+					}),
+					context,
+				);
 			case "connect":
 				return this.connectServer(requireString(input.server, "server"), signal, {
 					restrictedTrustedRead: context.restrictedTrustedRead,
@@ -759,7 +839,7 @@ export class McpManager {
 		return Math.min(maxBytes ?? 8192, this.outputStore.getMaxOutputBytes());
 	}
 
-	private searchForModel(input: McpGatewayInput): unknown {
+	private searchForModel(input: McpGatewayInput, context: McpGatewayExecutionContext): unknown {
 		const budget = this.discoveryBudget(input.maxBytes);
 		const found = this.search(input.query ?? "", input.limit, input.server);
 		const result: Record<string, unknown> = { ...found, returnedMatches: found.matches.length };
@@ -773,19 +853,22 @@ export class McpManager {
 			// Search is discovery-only: schema loading must not connect or refresh a server.
 			const tool = this.metadataCache.getTool(best.server, best.tool);
 			if (tool) {
-				const selectedTool = {
-					server: best.server,
-					tool: tool.name,
-					description: tool.description ?? "",
-					inputSchema: tool.inputSchema,
-					...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
-					annotations: tool.annotations ?? {},
-					metadataHash: best.metadataHash,
-				};
+				const selectedTool = withCodeModeBinding(
+					{
+						server: best.server,
+						tool: tool.name,
+						description: tool.description ?? "",
+						inputSchema: tool.inputSchema,
+						...(tool.outputSchema ? { outputSchema: tool.outputSchema } : {}),
+						annotations: tool.annotations ?? {},
+						metadataHash: best.metadataHash,
+					},
+					context,
+				);
 				if (byteLength(JSON.stringify({ ...result, selectedTool })) <= budget) {
 					result.selectedTool = selectedTool;
 				} else {
-					result.schemaOmitted = "Use describe: the complete schema exceeds the discovery budget.";
+					result.schemaOmitted = "Use describe: the complete tool description exceeds the discovery budget.";
 				}
 			} else {
 				result.schemaOmitted = "Metadata changed during discovery; search again before selecting a tool.";
@@ -1129,13 +1212,85 @@ export class McpManager {
 		const serverId = requireString(input.server, "server");
 		const toolName = requireString(input.tool, "tool");
 		const args = parseArguments(input);
-		const supervisor = this.getSupervisor(serverId);
-		const metadata = context.restrictedTrustedRead
-			? await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH)
-			: await this.getFreshToolMetadata(supervisor, signal);
+		const { result, risk, shaped } = await this.runToolCall(serverId, toolName, args, context, signal, (text, raw) =>
+			this.outputStore.shapeOutput(text, raw.structuredContent),
+		);
+		return {
+			action: "call",
+			server: serverId,
+			tool: toolName,
+			status: result.isError ? "failed" : "completed",
+			risk,
+			content: shaped.content,
+			...(result.isError ? { isError: true } : {}),
+			...(shaped.truncation ? { truncation: shaped.truncation } : {}),
+			...(shaped.cache ? { cache: shaped.cache } : {}),
+			...(shaped.cacheUnavailable ? { cacheUnavailable: true } : {}),
+		};
+	}
+
+	/**
+	 * Calls an MCP tool for a code mode script and returns its result as the server sent it, with the checks, events,
+	 * recent-call record, and audit entry of `callTool`. The output is neither bounded nor written to the output
+	 * store. A failure before the request is sent throws `McpToolUnavailableError`; a server that needs
+	 * authentication is reported with how to sign in.
+	 */
+	async callToolRaw(
+		serverId: string,
+		toolName: string,
+		args: Record<string, unknown>,
+		context: McpGatewayExecutionContext,
+		signal?: AbortSignal,
+	): Promise<{ result: CallToolResult; risk: McpRisk; metadataHash: string }> {
+		try {
+			const { result, risk, metadataHash } = await this.runToolCall(
+				serverId,
+				toolName,
+				args,
+				context,
+				signal,
+				() => undefined,
+			);
+			return { result, risk, metadataHash };
+		} catch (error) {
+			if (error instanceof McpToolUnavailableError && error.cause instanceof McpServerAuthRequiredError) {
+				const { server, oauth } = error.cause;
+				const signIn = oauth
+					? `Sign in with \`volt mcp auth ${server}\`.`
+					: "Set the credentials its configuration reads from the environment.";
+				throw new McpToolUnavailableError(`${error.cause.message}. ${signIn}`, { cause: error.cause });
+			}
+			throw error;
+		}
+	}
+
+	/**
+	 * The call path of `callTool` and `callToolRaw`: checks the tool against fresh metadata (revalidated as a trusted
+	 * read when restricted), calls it, and reports the call through events, the recent-call record, and the audit log.
+	 * `shape` makes the output the caller keeps from the result's full text. A failure before the request is sent
+	 * throws `McpToolUnavailableError` with the failure's message.
+	 */
+	private async runToolCall<S extends McpStoredOutputResult | undefined>(
+		serverId: string,
+		toolName: string,
+		args: Record<string, unknown>,
+		context: McpGatewayExecutionContext,
+		signal: AbortSignal | undefined,
+		shape: (text: string, result: CallToolResult) => S,
+	): Promise<{ result: CallToolResult; risk: McpRisk; metadataHash: string; shaped: S }> {
+		let supervisor: McpServerSupervisor;
+		let metadata: McpServerMetadata;
+		try {
+			supervisor = this.getSupervisor(serverId);
+			metadata = context.restrictedTrustedRead
+				? await supervisor.refreshMetadata(signal, TOOLS_ONLY_METADATA_REFRESH)
+				: await this.getFreshToolMetadata(supervisor, signal);
+		} catch (error) {
+			throw toolUnavailable(error);
+		}
 		const tool = metadata.tools.find((entry) => entry.name === toolName);
 		if (!tool || !serverMatchesToolFilters(supervisor.server, tool.name)) {
-			throw new Error(`MCP tool not available: ${serverId}.${toolName}`);
+			throw new McpToolUnavailableError(`MCP tool not available: ${serverId}.${toolName}`);
 		}
 		const risk = classifyMcpToolRisk(tool);
 		if (
@@ -1145,7 +1300,7 @@ export class McpManager {
 				tool.annotations?.readOnlyHint !== true ||
 				risk !== "read")
 		) {
-			throw new Error(`MCP tool is not an effectively trusted read: ${serverId}.${toolName}`);
+			throw new McpToolUnavailableError(`MCP tool is not an effectively trusted read: ${serverId}.${toolName}`);
 		}
 		const callId = makeCallId();
 		const startedAt = Date.now();
@@ -1162,6 +1317,12 @@ export class McpManager {
 			},
 		});
 		try {
+			// Connected here, so the call fails as unavailable when the server cannot be reached.
+			try {
+				await supervisor.connect(signal);
+			} catch (error) {
+				throw toolUnavailable(error);
+			}
 			const result = await supervisor.callTool(toolName, args, signal, (progress) =>
 				this.emit({
 					type: "mcp_call_update",
@@ -1170,7 +1331,7 @@ export class McpManager {
 				}),
 			);
 			const text = callToolResultToText(result);
-			const shaped = this.outputStore.shapeOutput(text, result.structuredContent);
+			const shaped = shape(text, result);
 			status = result.isError ? "failed" : "completed";
 			const outputBytes = byteLength(text);
 			const recent = {
@@ -1182,16 +1343,17 @@ export class McpManager {
 				status,
 				durationMs: Date.now() - startedAt,
 				outputBytes,
-				truncated: shaped.truncation?.truncated ?? false,
+				truncated: shaped?.truncation?.truncated ?? false,
 			};
 			supervisor.recordCall(recent);
 			this.emit({
 				type: "mcp_call_end",
 				call: recent,
-				...(shaped.cache ? { cacheId: shaped.cache.id } : {}),
+				...(shaped?.cache ? { cacheId: shaped.cache.id } : {}),
 			});
 			await this.writeAudit({
 				callerSurface: context.surface,
+				...parentOf(context),
 				server: serverId,
 				item: toolName,
 				kind: "tool",
@@ -1199,21 +1361,10 @@ export class McpManager {
 				status,
 				durationMs: recent.durationMs,
 				resultSize: outputBytes,
-				cacheId: shaped.cache?.id,
+				cacheId: shaped?.cache?.id,
 				arguments: args,
 			});
-			return {
-				action: "call",
-				server: serverId,
-				tool: toolName,
-				status: result.isError ? "failed" : "completed",
-				risk,
-				content: shaped.content,
-				...(result.isError ? { isError: true } : {}),
-				...(shaped.truncation ? { truncation: shaped.truncation } : {}),
-				...(shaped.cache ? { cache: shaped.cache } : {}),
-				...(shaped.cacheUnavailable ? { cacheUnavailable: true } : {}),
-			};
+			return { result, risk, metadataHash: metadata.metadataHash, shaped };
 		} catch (error) {
 			status = signal?.aborted ? "cancelled" : "failed";
 			const durationMs = Date.now() - startedAt;
@@ -1230,6 +1381,7 @@ export class McpManager {
 			this.emit({ type: "mcp_call_end", call: recent });
 			await this.writeAudit({
 				callerSurface: context.surface,
+				...parentOf(context),
 				server: serverId,
 				item: toolName,
 				kind: "tool",
@@ -1302,6 +1454,7 @@ export class McpManager {
 
 	private async writeAudit(input: {
 		callerSurface: McpCallerSurface;
+		parentToolCallId?: string;
 		server: string;
 		item: string;
 		kind: "tool" | "resource" | "prompt" | "cache";

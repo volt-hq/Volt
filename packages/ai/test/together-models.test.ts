@@ -13,7 +13,8 @@ describe("Together models", () => {
 		expect(model.thinkingLevelMap).toEqual({ minimal: null, low: null, medium: null });
 		expect(model.input).toEqual(["text", "image"]);
 		expect(model.contextWindow).toBe(1048576);
-		expect(model.maxTokens).toBe(131072);
+		// https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart: max_completion_tokens up to 1048576.
+		expect(model.maxTokens).toBe(1048576);
 		expect(model.cost).toEqual({
 			input: 3,
 			output: 15,
@@ -32,23 +33,12 @@ describe("Together models", () => {
 	});
 
 	it("models Together reasoning controls from the Together API surface", () => {
-		const gptOss = getModel("together", "openai/gpt-oss-120b");
-		expect(gptOss.thinkingLevelMap).toEqual({ off: null, minimal: null });
-		expect(gptOss.compat).toMatchObject({
-			supportsReasoningEffort: true,
-			thinkingFormat: "openai",
-		});
-
-		const deepSeekV4 = getModel("together", "deepseek-ai/DeepSeek-V4-Pro-0813");
-		expect(deepSeekV4.thinkingLevelMap).toEqual({
-			minimal: null,
-			low: null,
-			medium: null,
-			high: "high",
-			xhigh: null,
-		});
-		expect(deepSeekV4.compat).toMatchObject({
-			supportsReasoningEffort: true,
+		// Together retired openai/gpt-oss-120b and deepseek-ai/DeepSeek-V4-Pro-0813, the two models
+		// cataloged with effort controls. The catalog gives every remaining model the on/off toggle only.
+		const deepSeekFlash = getModel("together", "deepseek-ai/DeepSeek-V4.1-Flash-1017");
+		expect(deepSeekFlash.thinkingLevelMap).toEqual({ minimal: null, low: null, medium: null });
+		expect(deepSeekFlash.compat).toMatchObject({
+			supportsReasoningEffort: false,
 			thinkingFormat: "together",
 		});
 	});

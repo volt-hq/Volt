@@ -21,7 +21,7 @@ function response(value: unknown): GitHubCliResult {
 
 function publish() {
 	const run: ReviewRunRecord = {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		runId: "review:pinned-publication",
 		workflowAction: "review.pr",
 		status: "completed",
@@ -83,7 +83,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-	await harness.cleanupAsync();
+	await harness.cleanup();
 	vi.restoreAllMocks();
 });
 
@@ -133,6 +133,7 @@ describe("#411 pinned PR publication", () => {
 		await expect(
 			githubCliCodeHostProvider.publishPullRequestReview({
 				cwd: harness.tempDir,
+				runId: "review:411",
 				pullRequest,
 				body: "Review",
 				comments: [],
@@ -149,6 +150,7 @@ describe("#411 pinned PR publication", () => {
 		await expect(
 			githubCliCodeHostProvider.publishPullRequestReview({
 				cwd: harness.tempDir,
+				runId: "review:411",
 				pullRequest,
 				body: "Review",
 				comments: [],

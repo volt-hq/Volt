@@ -122,6 +122,9 @@ type approveClaimRequest struct {
 	AppRefreshTokenHash          string `json:"appRefreshTokenHash"`
 	SignedAppTransaction         string `json:"signedAppTransaction"`
 	AppStoreDeviceVerificationID string `json:"appStoreDeviceVerificationId"`
+	// SignedSubscriptionTransaction is the device-signed Volt Pro Transaction
+	// JWS, or empty when the phone presents no subscription.
+	SignedSubscriptionTransaction string `json:"signedSubscriptionTransaction,omitempty"`
 }
 
 type appStoreNotificationRequest struct {
@@ -198,9 +201,12 @@ func NewServer(
 	mux.HandleFunc("POST /v1/pairing-claims/{claimID}/exchange", server.handleExchangeClaim)
 	mux.HandleFunc("POST /v1/app-store/notifications", server.handleAppStoreNotification)
 	mux.HandleFunc("POST /v1/tokens/refresh", server.handleRefresh)
+	mux.HandleFunc("POST /v1/relay-access/status", server.handleRelayAccessStatus)
 	mux.HandleFunc("POST /v1/tokens/revoke", server.handleRevoke)
 	mux.HandleFunc("POST /v1/grant/endpoints/revoke", server.handleRevokeAppEndpoint)
 	mux.HandleFunc("POST /v1/grant/revoke", server.handleRevokeGrant)
+	mux.HandleFunc("POST /v1/grant/subscription/challenge", server.handleLinkChallenge)
+	mux.HandleFunc("POST /v1/grant/subscription", server.handleLinkSubscription)
 	server.handler = server.securityHeaders(server.limitConcurrency(mux))
 	return server, nil
 }
@@ -323,7 +329,7 @@ func (s *Server) handleApproveClaim(writer http.ResponseWriter, request *http.Re
 		writeError(writer, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	bound, check, entitlement, ok := s.verifyAttestationInput(writer, request, body)
+	bound, check, device, ok := s.verifyAttestationInput(writer, request, body)
 	if !ok {
 		return
 	}
@@ -332,12 +338,24 @@ func (s *Server) handleApproveClaim(writer http.ResponseWriter, request *http.Re
 		writeError(writer, http.StatusBadRequest, "invalid_attestation_request")
 		return
 	}
-	approval, err := s.broker.ApprovePairingClaim(request.Context(), bound.ClaimID, check,
-		entitlement, bound.AppNodeID, broker.SecretHash(bound.RefreshHash), broker.ApprovalAttestation{
+	// Pairing needs no subscription; the broker decides whether a presented
+	// one must, may, or cannot become this daemon's payer.
+	var subscription *appstore.Entitlement
+	if body.SignedSubscriptionTransaction != "" {
+		entitlement, err := s.appStore.VerifySubscription(request.Context(), device, body.SignedSubscriptionTransaction)
+		if err != nil {
+			s.writeAppStoreError(writer, err)
+			return
+		}
+		subscription = &entitlement
+	}
+	approval, err := s.broker.ApprovePairingClaim(request.Context(), bound.Subject, check,
+		device, subscription, bound.AppNodeID, broker.SecretHash(bound.RefreshHash), broker.ApprovalAttestation{
 			Request: bound, Challenge: body.Challenge, Assertion: assertion,
 		})
 	if err != nil {
-		s.logger.Warn("pairing attestation rejected", "stage", "approve", "reason", broker.AttestationRejectionReason(err))
+		_, code, _ := brokerErrorResponse(err, "invalid_app_node_id")
+		s.logger.Warn("pairing attestation rejected", attestationRejectionAttributes(err, "stage", "approve", "code", code)...)
 		s.writeBrokerError(writer, err, "invalid_app_node_id")
 		return
 	}
@@ -449,6 +467,11 @@ func (s *Server) handleRefresh(writer http.ResponseWriter, request *http.Request
 			}
 			if !refreshEntitlement.Active(now) ||
 				!errors.Is(reconcileErr, appstore.ErrSubscriptionUnavailable) {
+				if errors.Is(reconcileErr, appstore.ErrSubscriptionUnavailable) {
+					writer.Header().Set("Retry-After", strconv.Itoa(subscriptionRetryAfterSeconds))
+					writeError(writer, http.StatusServiceUnavailable, "app_store_unavailable")
+					return
+				}
 				s.writeAppStoreError(writer, reconcileErr)
 				return
 			}
@@ -556,72 +579,58 @@ func (s *Server) writeClaimCreationError(writer http.ResponseWriter, err error) 
 }
 
 func (s *Server) writeBrokerError(writer http.ResponseWriter, err error, invalidCode string) {
+	status, code, ok := brokerErrorResponse(err, invalidCode)
+	if !ok {
+		s.internalError(writer, "pairing claim operation", err)
+		return
+	}
+	writeError(writer, status, code)
+}
+
+// brokerErrorResponse returns the public status and error code for a
+// broker error, or false when the error is internal.
+func brokerErrorResponse(err error, invalidCode string) (int, string, bool) {
 	switch {
 	case errors.Is(err, broker.ErrAttestationInvalid):
-		writeError(writer, http.StatusUnauthorized, "app_attest_invalid")
+		return http.StatusUnauthorized, "app_attest_invalid", true
 	case errors.Is(err, broker.ErrAttestationCapacity):
-		writeError(writer, http.StatusTooManyRequests, "app_attest_capacity")
+		return http.StatusTooManyRequests, "app_attest_capacity", true
 	case errors.Is(err, broker.ErrAppCheckInvalid), errors.Is(err, broker.ErrAppCheckReplay):
-		writeError(writer, http.StatusUnauthorized, "app_check_invalid")
+		return http.StatusUnauthorized, "app_check_invalid", true
 	case errors.Is(err, broker.ErrClaimNotFound):
-		writeError(writer, http.StatusNotFound, "claim_not_found")
+		return http.StatusNotFound, "claim_not_found", true
 	case errors.Is(err, broker.ErrClaimExpired):
-		writeError(writer, http.StatusGone, "claim_expired")
+		return http.StatusGone, "claim_expired", true
 	case errors.Is(err, broker.ErrClaimUnauthorized):
-		writeError(writer, http.StatusUnauthorized, "claim_secret_invalid")
+		return http.StatusUnauthorized, "claim_secret_invalid", true
 	case errors.Is(err, broker.ErrClaimConflict), errors.Is(err, broker.ErrRefreshHashConflict):
-		writeError(writer, http.StatusConflict, "claim_conflict")
+		return http.StatusConflict, "claim_conflict", true
 	case errors.Is(err, broker.ErrEndpointCapacity):
-		writeError(writer, http.StatusTooManyRequests, "endpoint_capacity_reached")
+		return http.StatusTooManyRequests, "endpoint_capacity_reached", true
 	case errors.Is(err, broker.ErrAppEndpointCapacity):
-		writeError(writer, http.StatusTooManyRequests, "grant_endpoint_capacity_reached")
+		return http.StatusTooManyRequests, "grant_endpoint_capacity_reached", true
 	case errors.Is(err, broker.ErrInvalidAppNodeID):
-		writeError(writer, http.StatusBadRequest, invalidCode)
+		return http.StatusBadRequest, invalidCode, true
 	case errors.Is(err, broker.ErrRefreshExpired):
-		writeError(writer, http.StatusGone, "credential_expired")
+		return http.StatusGone, "credential_expired", true
 	case errors.Is(err, broker.ErrSubscriptionRequired):
-		writeError(writer, http.StatusPaymentRequired, "subscription_inactive")
+		return http.StatusPaymentRequired, "subscription_inactive", true
 	case errors.Is(err, broker.ErrSubscriptionConflict):
-		writeError(writer, http.StatusConflict, "subscription_conflict")
+		return http.StatusConflict, "subscription_conflict", true
 	case errors.Is(err, broker.ErrSubscriptionSuperseded):
-		writeError(writer, http.StatusConflict, "subscription_pairing_superseded")
+		return http.StatusConflict, "subscription_pairing_superseded", true
 	case errors.Is(err, broker.ErrAppStoreProofReplay):
-		writeError(writer, http.StatusConflict, "app_store_proof_replayed")
+		return http.StatusConflict, "app_store_proof_replayed", true
 	case errors.Is(err, broker.ErrGrantRevoked), errors.Is(err, broker.ErrRefreshInvalid):
-		writeError(writer, http.StatusUnauthorized, "credential_invalid")
+		return http.StatusUnauthorized, "credential_invalid", true
 	default:
-		s.internalError(writer, "pairing claim operation", err)
+		return http.StatusInternalServerError, "internal_error", false
 	}
 }
 
-const (
-	recentSuspensionWindow     = 24 * time.Hour
-	recentSuspensionRetryAfter = "15"
-	weekSuspensionWindow       = 7 * 24 * time.Hour
-	weekSuspensionRetryAfter   = "300"
-	longSuspensionRetryAfter   = "3600"
-)
-
-// subscriptionRetryAfter paces refreshes denied for an inactive subscription.
-// A renewal notification restores the cached entitlement immediately, but only
-// the suspended daemon can put its host back on the relay, and it learns about
-// the renewal only by retrying. Denied retries read cached state; Apple
-// reconciliation keeps its separate one-hour cooldown. Hosts that recently lost
-// service therefore retry often, and long-lapsed hosts back off.
-func subscriptionRetryAfter(err error, now time.Time) string {
-	var suspended *broker.SubscriptionSuspendedError
-	if !errors.As(err, &suspended) {
-		return longSuspensionRetryAfter
-	}
-	switch suspendedFor := now.Sub(suspended.HostServedAt); {
-	case suspendedFor < recentSuspensionWindow:
-		return recentSuspensionRetryAfter
-	case suspendedFor < weekSuspensionWindow:
-		return weekSuspensionRetryAfter
-	default:
-		return longSuspensionRetryAfter
-	}
-}
+// Cached subscription checks must stay short even after a long lapse.
+// Apple reconciliation has its own independent one-hour cooldown.
+const subscriptionRetryAfterSeconds = 15
 
 func (s *Server) writeAuthenticatedError(writer http.ResponseWriter, err error) {
 	switch {
@@ -630,7 +639,7 @@ func (s *Server) writeAuthenticatedError(writer http.ResponseWriter, err error) 
 	case errors.Is(err, broker.ErrRefreshInvalid), errors.Is(err, broker.ErrGrantRevoked):
 		writeError(writer, http.StatusUnauthorized, "refresh_token_invalid")
 	case errors.Is(err, broker.ErrSubscriptionRequired):
-		writer.Header().Set("Retry-After", subscriptionRetryAfter(err, s.now()))
+		writer.Header().Set("Retry-After", strconv.Itoa(subscriptionRetryAfterSeconds))
 		writeError(writer, http.StatusPaymentRequired, "subscription_inactive")
 	case errors.Is(err, broker.ErrSubscriptionConflict):
 		writeError(writer, http.StatusConflict, "subscription_conflict")

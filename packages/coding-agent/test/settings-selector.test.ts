@@ -51,6 +51,7 @@ function createConfig(personality: Personality): SettingsConfig {
 		defaultProjectTrust: "ask",
 		clearOnShrink: false,
 		showTerminalProgress: true,
+		programStatus: true,
 		tuiMode: "regular",
 		fullscreenExitOutput: "transcript",
 		fullscreenScrollbar: "auto",
@@ -87,6 +88,7 @@ function createCallbacks(onPersonalityChange: (personality: Personality) => void
 		onDefaultProjectTrustChange: () => {},
 		onClearOnShrinkChange: () => {},
 		onShowTerminalProgressChange: () => {},
+		onProgramStatusChange: () => {},
 		onTuiModeChange: () => {},
 		onFullscreenExitOutputChange: () => {},
 		onFullscreenScrollbarChange: () => {},
@@ -151,6 +153,18 @@ describe("SettingsSelectorComponent", () => {
 		onScrollbarChange.mockClear();
 		cycle("Fullscreen scrollbar", 3);
 		expect(onScrollbarChange.mock.calls.flat()).toEqual(["always", "hidden", "auto"]);
+	});
+
+	test("turns program status off and on", () => {
+		const onProgramStatusChange = vi.fn();
+		const callbacks = createCallbacks(() => undefined);
+		callbacks.onProgramStatusChange = onProgramStatusChange;
+		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
+		for (const character of "programstatus") list.handleInput(character);
+		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("Program status");
+		list.handleInput(" ");
+		list.handleInput(" ");
+		expect(onProgramStatusChange.mock.calls).toEqual([[false], [true]]);
 	});
 
 	test("changes the active session personality", async () => {

@@ -141,7 +141,7 @@ function servicesForHarness(harness: Harness, cwd: string, agentDir = harness.te
 	return {
 		cwd,
 		projectCwd: cwd,
-		lexicalProjectCwd: cwd,
+		workRoot: cwd,
 		agentDir,
 		authStorage: harness.authStorage,
 		settingsManager: harness.settingsManager,
@@ -284,7 +284,7 @@ afterEach(async () => {
 	}
 	for (const harness of harnesses.splice(0).reverse()) {
 		try {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		} catch (error) {
 			cleanupErrors.push(error);
 		}

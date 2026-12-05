@@ -2,12 +2,18 @@
  * The swarm review engine: run the same code review many times with an inexpensive model in waves, cluster the
  * combined claims by root cause, and have two independent verifiers confirm or reject each cluster.
  *
+ * Every worker is an independent review of the whole change: each gets the same prompt, pages what of the diff the
+ * prompt leaves out, and never sees what another worker reported. Workers' claims meet only after discovery, in
+ * clustering, the remembered dismissals, and verification.
+ *
  * Run it from `/review --engine swarm`, with the review's own options (`--focus`, `--scope`, `--effort`) and
  * its own:
  *
- *   /review branch main --engine swarm [--workers N] [--wave-size N] [--concurrency N] [--model <ref>]
- *                 [--thinking <level>] [--verifier <ref>] [--verifier-thinking <level>]
- *                 [--verifier-concurrency N] [--fresh] [--straggler-grace <seconds>]
+ *   /review branch main --engine swarm [--workers N] [--wave-size N] [--worker-model <ref>]
+ *                 [--worker-thinking <level>] [--verifier-model <ref>] [--verifier-thinking <level>] [--fresh]
+ *
+ * `--effort low` runs one wave unless `--workers` is given; `--effort high` runs every wave instead of stopping
+ * once a wave adds no new issue. Concurrency and straggler handling are settings only.
  *
  * Its verifiers run commands when the review grants `bash` (the TUI's `reviewTools` setting, or `tools` of an
  * extension's `ctx.reviews.start`): each in a checkout of its own, which the review's setup prepared.
@@ -15,10 +21,10 @@
  * The host resolves what is reviewed (uncommitted changes, a branch with or without its uncommitted changes, a
  * commit, or a pull request's code) and runs the engine as `review` work, so every client sees its progress (a step
  * per wave and for verification) and its detail (the target and models), and can cancel it. The engine reads the
- * change through the host: its hunks are delivered to each worker and verifier as diff text the host counts as
- * reviewed. The confirmed findings are submitted in the host's report shapes, which validates them (anchors on
- * changed lines) and writes the run's record, so the review opens into the same findings conversation as any
- * review's. The full report, with what the verifiers disputed or rejected, is the work's output.
+ * change through the host: its hunks reach each worker and verifier as diff text in the prompt or as review_diff
+ * pages, which the host counts as reviewed. The confirmed findings are submitted in the host's report shapes, which
+ * validates them (anchors on changed lines) and writes the run's record, so the review opens into the same findings
+ * conversation as any review's. The full report, with what the verifiers disputed or rejected, is the work's output.
  *
  * Defaults for models, thinking, and counts are this extension's settings; a flag overrides one for a run.
  */
@@ -32,9 +38,9 @@ import {
 	SettingsManager,
 } from "@hansjm10/volt-coding-agent";
 import { clusterWave } from "./cluster.ts";
-import { loadContextFiles } from "./git.ts";
+import { loadContextFiles } from "./context-files.ts";
 import { type Dismissal, loadDismissals, recordDismissals } from "./memory.ts";
-import { buildReport, modelRef, reportSummary, runDetail, workProgress } from "./report.ts";
+import { buildReport, discoveryCoverage, modelRef, reportSummary, runDetail, workProgress } from "./report.ts";
 import { buildSubmission } from "./submit.ts";
 import { buildTarget } from "./target.ts";
 import type { SwarmOptions, SwarmSetup, SwarmState } from "./types.ts";
@@ -103,6 +109,13 @@ export const manifest = defineManifest({
 				maximum: MAX_WORKERS,
 				default: DEFAULT_WAVE_SIZE,
 			},
+			concurrency: {
+				type: "integer",
+				title: "Concurrency",
+				description: "Reviewers running at once within a wave; the wave size when unset.",
+				minimum: 1,
+				maximum: MAX_WORKERS,
+			},
 			verifierConcurrency: {
 				type: "integer",
 				title: "Verifier concurrency",
@@ -110,6 +123,14 @@ export const manifest = defineManifest({
 				minimum: 1,
 				maximum: MAX_VERIFIER_CONCURRENCY,
 				default: DEFAULT_VERIFIER_CONCURRENCY,
+			},
+			stragglerGrace: {
+				type: "integer",
+				title: "Straggler grace",
+				description:
+					"Seconds a slow reviewer gets after most of its wave finished; derived from the wave when unset.",
+				minimum: 1,
+				maximum: 3600,
 			},
 		},
 	},
@@ -133,36 +154,38 @@ function stringOf(value: unknown): string | undefined {
 }
 
 /**
- * The run's options: the review's own (focus and scope, from the host), then the engine's parameters, each over the
- * extension's setting for it. The host has checked every parameter against its declaration.
+ * The run's options: the review's own (focus, scope, and effort, from the host), then the engine's parameters, each
+ * over the extension's setting for it. Low effort runs one wave unless the run sets the workers; high effort runs
+ * every wave. Concurrency and straggler grace are settings only. The host has checked every parameter against its
+ * declaration.
  */
 export function resolveOptions(
 	engine: Pick<ReviewEngineContext, "params" | "target" | "tools">,
 	settings: Settings,
 ): SwarmOptions {
 	const { params } = engine;
-	const workers = integerOf(params.workers, integerOf(settings.workers, DEFAULT_WORKERS));
-	const waveSize = Math.min(workers, integerOf(params.waveSize, integerOf(settings.waveSize, DEFAULT_WAVE_SIZE)));
-	const model = stringOf(params.model);
-	const verifier = stringOf(params.verifier);
-	const stragglerGrace = typeof params.stragglerGrace === "number" ? params.stragglerGrace : undefined;
-	const { focus, scope } = engine.target.controls;
+	const { focus, scope, effort } = engine.target.controls;
+	const budget = integerOf(settings.workers, DEFAULT_WORKERS);
+	const wave = integerOf(params.waveSize, integerOf(settings.waveSize, DEFAULT_WAVE_SIZE));
+	const workers = integerOf(params.workers, effort === "low" ? Math.min(budget, wave) : budget);
+	const waveSize = Math.min(workers, wave);
+	const model = stringOf(params.workerModel);
+	const verifier = stringOf(params.verifierModel);
+	const stragglerGrace = typeof settings.stragglerGrace === "number" ? settings.stragglerGrace : undefined;
 	return {
 		scope: [...scope],
 		workers,
 		waveSize,
-		concurrency: integerOf(params.concurrency, waveSize),
+		concurrency: integerOf(settings.concurrency, waveSize),
+		stopWhenSaturated: effort !== "high",
 		...(model ? { model } : {}),
-		thinking: thinkingOf(params.thinking, thinkingOf(settings.workerThinking, DEFAULT_WORKER_THINKING)),
+		thinking: thinkingOf(params.workerThinking, thinkingOf(settings.workerThinking, DEFAULT_WORKER_THINKING)),
 		...(verifier ? { verifier } : {}),
 		verifierThinking: thinkingOf(
 			params.verifierThinking,
 			thinkingOf(settings.verifierThinking, DEFAULT_VERIFIER_THINKING),
 		),
-		verifierConcurrency: integerOf(
-			params.verifierConcurrency,
-			integerOf(settings.verifierConcurrency, DEFAULT_VERIFIER_CONCURRENCY),
-		),
+		verifierConcurrency: integerOf(settings.verifierConcurrency, DEFAULT_VERIFIER_CONCURRENCY),
 		exec: engine.tools.includes("bash"),
 		fresh: params.fresh === true,
 		...(stragglerGrace !== undefined ? { stragglerGrace } : {}),
@@ -214,7 +237,9 @@ function selectModel(
 		}
 		failures.push(resolved);
 	}
-	return { error: `${label} ${failures[0] ?? "is not configured."} Pass ${flag} <provider/id>.` };
+	return {
+		error: `${label} ${failures[0] ?? "is not configured."} Pass ${flag} <provider/id>, or set it with /extensions swarm-review.`,
+	};
 }
 
 // ---------------------------------------------------------------------------
@@ -223,8 +248,8 @@ function selectModel(
 type SwarmResult = { status: "completed" } | { status: "cancelled" } | { status: "failed"; error: string };
 
 /**
- * Runs waves until the worker budget is spent or a wave adds no new cluster (once every diff part has had a
- * successful worker), then verifies all clusters. `checkpoint` records each wave's start and the verification's.
+ * Runs waves until the worker budget is spent or a wave adds no new cluster (once some worker has reviewed the whole
+ * change), then verifies all clusters. `checkpoint` records each wave's start and the verification's.
  */
 async function runSwarm(
 	setup: SwarmSetup,
@@ -238,7 +263,7 @@ async function runSwarm(
 	for (let wave = 1; wave <= maxWaves; wave++) {
 		const count = Math.min(options.waveSize, options.workers - nextIndex);
 		const workers = Array.from({ length: count }, (_, offset) =>
-			createWorkerState(nextIndex + offset, wave, (nextIndex + offset) % target.shards.length),
+			createWorkerState(nextIndex + offset, wave, target.hunkIds),
 		);
 		nextIndex += count;
 		state.workers.push(...workers);
@@ -268,10 +293,8 @@ async function runSwarm(
 			newClusters,
 			clusteringFallback: fallback,
 		});
-		const covered = target.shards.every((shard) =>
-			state.workers.some((worker) => worker.shard === shard.index && worker.status === "done"),
-		);
-		if (newClusters === 0 && covered) {
+		const reviewedWhole = state.workers.some((worker) => worker.status === "done" && worker.missedHunks.length === 0);
+		if (newClusters === 0 && reviewedWhole && options.stopWhenSaturated) {
 			state.saturated = true;
 			break;
 		}
@@ -312,7 +335,7 @@ async function runSwarmReview(engine: ReviewEngineContext, settings: Settings): 
 	});
 	const worker = selectModel(
 		"Worker model",
-		"--model",
+		"--worker-model",
 		options.model,
 		[stringOf(settings.workerModel) ?? DEFAULT_WORKER_MODEL, settingsManager.getReviewModel()],
 		engine,
@@ -320,7 +343,7 @@ async function runSwarmReview(engine: ReviewEngineContext, settings: Settings): 
 	if ("error" in worker) throw new Error(worker.error);
 	const verifier = selectModel(
 		"Verifier model",
-		"--verifier",
+		"--verifier-model",
 		options.verifier,
 		[stringOf(settings.verifierModel) ?? DEFAULT_VERIFIER_MODEL, settingsManager.getReviewVerifierModel()],
 		engine,
@@ -328,7 +351,7 @@ async function runSwarmReview(engine: ReviewEngineContext, settings: Settings): 
 	if ("error" in verifier) throw new Error(verifier.error);
 	const warnings = [worker.warning, verifier.warning].filter((warning): warning is string => warning !== undefined);
 
-	const target = await buildTarget(engine, engine.signal);
+	const target = await buildTarget(engine);
 	if (typeof target === "string") throw new Error(target);
 	let dismissals: Dismissal[] = [];
 	try {
@@ -401,21 +424,16 @@ async function runSwarmReview(engine: ReviewEngineContext, settings: Settings): 
 		state.clusters.filter((cluster) => cluster.outcome === "rejected"),
 	).catch(() => 0);
 	const built = buildReport(setup, state, Date.now() - startedAt, remembered);
-	const unreviewedFiles = target.shards
-		.filter((shard) => !state.workers.some((entry) => entry.shard === shard.index && entry.status === "done"))
-		.flatMap((shard) => shard.files);
+	const coverage = discoveryCoverage(target, state.workers);
 	const submission = await engine.submit(
 		buildSubmission(state, built.findings, {
 			summary: reportSummary(state, built.findings),
-			shardCount: target.shards.length,
-			unreviewedFiles,
-			completedWorkers: state.workers.filter((entry) => entry.status === "done").length,
+			fullReviews: coverage.fullReviews,
+			unreviewedFiles: coverage.unreviewedFiles,
+			completedWorkers: coverage.completed,
 			limitations: [
 				...warnings,
 				...(target.submodules ? ["The change updates submodule commits; their contents were not available to reviewers."] : []),
-				...(target.shards.some((shard) => shard.partialFiles.length > 0)
-					? ["Some hunks were too large to include in a prompt; reviewers paged them."]
-					: []),
 			],
 		}),
 	);
@@ -456,26 +474,19 @@ export default function swarmReview(volt: ExtensionAPI) {
 					minimum: 1,
 					maximum: MAX_WORKERS,
 				},
-				concurrency: {
-					type: "integer",
-					title: "Concurrency",
-					description: "Reviewers running at once within a wave; the wave size by default.",
-					minimum: 1,
-					maximum: MAX_WORKERS,
-				},
-				model: {
+				workerModel: {
 					type: "string",
 					title: "Worker model",
 					description: "The model the reviewers use (provider/id, or a bare id); the extension's setting by default.",
 					minLength: 1,
 					maxLength: 200,
 				},
-				thinking: {
+				workerThinking: {
 					type: "string",
 					title: "Worker thinking",
 					enum: [...THINKING_LEVELS],
 				},
-				verifier: {
+				verifierModel: {
 					type: "string",
 					title: "Verifier model",
 					description: "The model the verifiers use (provider/id, or a bare id); the extension's setting by default.",
@@ -486,20 +497,6 @@ export default function swarmReview(volt: ExtensionAPI) {
 					type: "string",
 					title: "Verifier thinking",
 					enum: [...THINKING_LEVELS],
-				},
-				verifierConcurrency: {
-					type: "integer",
-					title: "Verifier concurrency",
-					description: "Verifier sessions at once; each cluster uses two.",
-					minimum: 1,
-					maximum: MAX_VERIFIER_CONCURRENCY,
-				},
-				stragglerGrace: {
-					type: "integer",
-					title: "Straggler grace",
-					description: "Seconds a slow reviewer gets after most of its wave finished; derived from the wave by default.",
-					minimum: 1,
-					maximum: 3600,
 				},
 				fresh: {
 					type: "boolean",

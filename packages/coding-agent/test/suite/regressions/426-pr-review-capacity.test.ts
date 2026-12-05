@@ -46,7 +46,7 @@ afterEach(async () => {
 
 async function fixture() {
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	const root = realpathSync(harness.tempDir);
 	const source = join(root, "workspace");
 	const remote = join(root, "remote.git");
@@ -67,8 +67,7 @@ async function fixture() {
 	const repository: ResolvedPullRequestCheckout["repository"] = {
 		providerId: "github",
 		host: "github.com",
-		owner: "owner",
-		name: "project",
+		path: "owner/project",
 		canonicalId: "github:github.com/owner/project",
 	};
 	const target: ResolvedPullRequestCheckout = {
@@ -209,6 +208,7 @@ describe("#426 PR review capacity errors", () => {
 		const f = await fixture();
 		const backend: IrohRemotePrReviewRpcBackend = {
 			resolvePrReview: vi.fn<IrohRemotePrReviewRpcBackend["resolvePrReview"]>(),
+			listPullRequests: vi.fn<IrohRemotePrReviewRpcBackend["listPullRequests"]>(),
 			preparePrReview: vi
 				.fn<IrohRemotePrReviewRpcBackend["preparePrReview"]>()
 				.mockRejectedValue(new PrReviewPreparationError(code, `${f.root}/secret/checkout git stderr`)),

@@ -1,10 +1,11 @@
 import { runGitHubCli } from "./github-cli.ts";
 import { canonicalizeGitHubRemoteUrl } from "./github-cli-discovery.ts";
 import {
-	parseGitHubPullRequestUrl,
+	isReviewHeadRefName,
 	resolveCurrentReviewPullRequest,
 	resolveNumberedReviewPullRequest,
 } from "./github-cli-review-target.ts";
+import { parseGitHubPullRequestUrl } from "./github-identity.ts";
 import type { ResolvePullRequestCheckoutOptions, ResolvePullRequestCheckoutResult } from "./types.ts";
 
 function failure(error: string): ResolvePullRequestCheckoutResult {
@@ -74,7 +75,7 @@ export async function resolvePullRequestCheckoutWithGitHubCli(
 			!value ||
 			!locator ||
 			!repository ||
-			locator.repository !== `${repository.host}/${repository.owner}/${repository.name}` ||
+			locator.repository !== `${repository.host}/${repository.path}` ||
 			locator.url.toLowerCase() !== selected.url.toLowerCase() ||
 			locator.number !== value.number ||
 			locator.number > options.maxPullRequestNumber ||
@@ -88,14 +89,7 @@ export async function resolvePullRequestCheckoutWithGitHubCli(
 			(value.headRefOid.length !== 40 && value.headRefOid.length !== 64) ||
 			/[^0-9a-f]/.test(value.headRefOid) ||
 			typeof value.headRefName !== "string" ||
-			!value.headRefName ||
-			value.headRefName.length > 1024 ||
-			value.headRefName.startsWith("-") ||
-			value.headRefName.endsWith(".") ||
-			/[\u0000-\u0020\u007f~^:?*[\\]/u.test(value.headRefName) ||
-			value.headRefName.includes("..") ||
-			value.headRefName.includes("@{") ||
-			value.headRefName.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock")) ||
+			!isReviewHeadRefName(value.headRefName) ||
 			(selected.kind === "current" && (value.id !== selected.id || value.headRefName !== selected.headBranch))
 		) {
 			return failure(
@@ -121,8 +115,7 @@ export async function resolvePullRequestCheckoutWithGitHubCli(
 		const headRepository = canonicalizeGitHubRemoteUrl(`https://${repository.host}/${owner.login}/${head.name}`);
 		if (
 			!headRepository ||
-			headRepository.owner !== owner.login.toLowerCase() ||
-			headRepository.name !== head.name.toLowerCase() ||
+			headRepository.path !== `${owner.login}/${head.name}`.toLowerCase() ||
 			(selected.kind === "current" && headRepository.canonicalId !== repository.canonicalId)
 		) {
 			return failure(
@@ -137,7 +130,7 @@ export async function resolvePullRequestCheckoutWithGitHubCli(
 					url: locator.url,
 					number: locator.number,
 					title: value.title,
-					repository: `${repository.owner}/${repository.name}`,
+					repository: repository.path,
 					headRefName: value.headRefName,
 					headRefOid: value.headRefOid,
 				},

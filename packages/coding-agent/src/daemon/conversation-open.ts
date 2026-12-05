@@ -32,7 +32,11 @@ import type { WorkerSpawnInput } from "./worker-registry.ts";
 import type { WorkerCompatibility } from "./worker-spawn-options.ts";
 import { isPathInside, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import type { SessionPlacement, WorkspaceSession, WorkspaceSessions } from "./workspace-sessions.ts";
-import { getRegisteredWorkingDirectoryForWorktree, type WorktreeRuntimePreparation } from "./worktree-manager.ts";
+import {
+	getConversationProject,
+	getRegisteredWorkingDirectoryForWorktree,
+	type WorktreeRuntimePreparation,
+} from "./worktree-manager.ts";
 
 export function createConversationOpenError(
 	outcome: IrohRemoteHostHandshakeFailureOutcome,
@@ -85,7 +89,8 @@ export interface ConversationOpenServices {
 	readonly profile?: string;
 	/** The phone's tool policy: its grant ∩ the workspace ceiling ∩ `remote.allowTools` (D9). */
 	toolPolicy(authorization: IrohRemoteClientAuthorizationSuccess): IrohRemoteRuntimeToolPolicy;
-	projectTrusted(workspace: IrohRemoteWorkspace): boolean;
+	/** The project trust of a conversation in `workspace` loading its project resources from `root`. */
+	projectTrusted(workspace: IrohRemoteWorkspace, root: string): boolean;
 	/**
 	 * The worktree the conversation runs in. `placement` is where the stored
 	 * session `targetSessionId` runs for the workspace, read from its summary;
@@ -201,6 +206,8 @@ export async function resolveConversationOpen(
 			? located
 			: await placeStoredTarget(sessions, workspace.name, async () => storedLocation);
 	const rootPath = worktree?.path ?? workspace.path;
+	// A phone's conversations load their project at the root of the tree they work in.
+	const projectRoot = getConversationProject(workspace, worktree, rootPath).projectCwd;
 	const requestedWorkingDirectory =
 		hello.conversation.target === "new" ? hello.conversation.workingDirectory : undefined;
 	const initialDirectory = await services.resolveWorkingDirectory({
@@ -299,7 +306,7 @@ export async function resolveConversationOpen(
 	const compatibility = {
 		origin: "phone" as const,
 		toolPolicy: { tools: [...toolPolicy.tools], allowUnlistedExtensionTools: toolPolicy.allowUnlistedExtensionTools },
-		projectTrusted: services.projectTrusted(workspace),
+		projectTrusted: services.projectTrusted(workspace, projectRoot),
 		...(services.profile === undefined ? {} : { profile: services.profile }),
 	};
 
@@ -344,7 +351,7 @@ export async function resolveConversationOpen(
 					session: ref,
 					cwd: cwd.absolutePath,
 					root: rootPath,
-					projectCwd: rootPath,
+					projectCwd: projectRoot,
 					...(worktree?.baseRef === undefined ? {} : { baseRef: worktree.baseRef }),
 					toolPolicy: { ...compatibility.toolPolicy, tools: [...compatibility.toolPolicy.tools] },
 					projectTrusted: compatibility.projectTrusted,

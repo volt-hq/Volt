@@ -163,7 +163,7 @@ describe("#469 MCP discovery benchmark", () => {
 			await harness.session.prompt("Find the simulator test tool.");
 			expect(checked).toBe(true);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 			await fixture.cleanup();
 		}
 	});

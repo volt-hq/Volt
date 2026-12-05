@@ -136,15 +136,13 @@ async function fixture(nested = false, workspaceName = "project") {
 		repository: {
 			providerId: "github",
 			host: "github.com",
-			owner: "owner",
-			name: "project",
+			path: "owner/project",
 			canonicalId: "github:github.com/owner/project",
 		},
 		headRepository: {
 			providerId: "github",
 			host: "github.com",
-			owner: "contributor",
-			name: "fork",
+			path: "contributor/fork",
 			canonicalId: "github:github.com/contributor/fork",
 		},
 		remote: "origin",
@@ -180,7 +178,7 @@ async function fixture(nested = false, workspaceName = "project") {
 			services: {
 				cwd,
 				projectCwd: cwd,
-				lexicalProjectCwd: cwd,
+				workRoot: cwd,
 				agentDir,
 				authStorage: harness.authStorage,
 				modelRegistry: harness.session.modelRegistry,
@@ -295,7 +293,7 @@ async function fixture(nested = false, workspaceName = "project") {
 	}
 	cleanups.push(async () => {
 		for (const worker of [...workers]) await stop(worker);
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		await audit.flush();
 		// Windows can release a stopped Git command's hold on a worktree after it exited. Unlike
 		// rmSync, which retries only a directory it found non-empty, rm retries that EBUSY.
@@ -347,7 +345,7 @@ async function interruptedLaunch(f: Awaited<ReturnType<typeof fixture>>, persist
 function reviewRecord(source: string, base: string, target: ResolvedPullRequestCheckout): ReviewRunRecord {
 	const head = target.pullRequest.headRefOid;
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		runId: "run-414",
 		workflowAction: "review.pr",
 		status: "completed",
@@ -614,7 +612,8 @@ describe("#414 PR review admission and worker spawn", () => {
 			const opened = await first.attach(conversation);
 			const placement = opened.worker.conversation.session.sessionManager.getPrReviewBinding()!;
 			expect(opened.resolved.selection).toMatchObject({ kind: "created", sessionId: prepared.sessionId });
-			expect(opened.spec).toMatchObject({ cwd: placement.cwd, projectCwd: placement.cwd });
+			// It works in the checkout and loads project resources from the repository in the workspace (#1034).
+			expect(opened.spec).toMatchObject({ cwd: placement.cwd, projectCwd: f.source });
 			expect(opened.spec.session).toMatchObject({ sessionDirectory: f.sessionDir });
 			expect(opened.resolved.worktree).toMatchObject({ id: prepared.worktreeId, path: placement.cwd });
 			expect(opened.resolved.workingDirectory).toBe(prepared.workingDirectory);

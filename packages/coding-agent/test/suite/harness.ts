@@ -2,7 +2,7 @@
  * Local test harness for the new coding-agent test suite.
  */
 
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,13 +28,12 @@ import {
 import { expect } from "vitest";
 import { AgentSession, type AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { AuthStorage } from "../../src/core/auth-storage.ts";
-import { toLogEntry } from "../../src/core/conversation-log/entry-codec.ts";
 import { SqliteConversationLog } from "../../src/core/conversation-log/sqlite-conversation-log.ts";
 import type { ExtensionRunner } from "../../src/core/extensions/index.ts";
 import type { LspServerPool } from "../../src/core/lsp/server-pool.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { ModelRegistry } from "../../src/core/model-registry.ts";
-import { type CommittedSessionEntry, type FileEntry, SessionManager } from "../../src/core/session-manager.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import type { Settings } from "../../src/core/settings-manager.ts";
 import { SettingsManager } from "../../src/core/settings-manager.ts";
 import type { SubagentToolManager } from "../../src/core/tools/subagent.ts";
@@ -82,6 +81,8 @@ export function getAssistantTexts(harness: Harness): string[] {
 
 export interface HarnessOptions {
 	agentDir?: string;
+	/** Provider identity for tests of provider-specific runtime policy; requests still use faux. */
+	provider?: string;
 	/** Optional faux streaming pace for tests that interrupt an unfinished provider response. */
 	tokensPerSecond?: number;
 	models?: FauxModelDefinition[];
@@ -142,8 +143,7 @@ export interface Harness {
 	events: DeepReadonly<AgentSessionEvent>[];
 	eventsOfType<T extends AgentSessionEvent["type"]>(type: T): Extract<DeepReadonly<AgentSessionEvent>, { type: T }>[];
 	tempDir: string;
-	cleanup: () => void;
-	cleanupAsync: () => Promise<void>;
+	cleanup: () => Promise<void>;
 }
 
 /**
@@ -185,6 +185,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	// Leave room for nested worktree/quarantine paths within Git for Windows' path limit.
 	const tempDir = mkdtempSync(join(tmpdir(), "volt-"));
 	const fauxProvider = createFauxProvider({
+		provider: options.provider,
 		models: options.models,
 		tokensPerSecond: options.tokensPerSecond,
 		...(options.refreshPromptCache === undefined ? {} : { refreshPromptCache: options.refreshPromptCache }),
@@ -248,7 +249,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		settingsManager,
 		extensionServicesLimits: options.extensionServicesLimits,
 		cwd: options.cwd ?? tempDir,
-		...(options.projectCwd === undefined ? {} : { projectCwd: options.projectCwd }),
+		...(options.projectCwd === undefined ? {} : { workRoot: options.projectCwd }),
 		agentDir: options.agentDir ?? tempDir,
 		modelRegistry,
 		resourceLoader,
@@ -288,25 +289,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			);
 		},
 		tempDir,
-		cleanup() {
-			if (sessionManager.isPersisted()) {
-				throw new Error("Persisted harness cleanup must await cleanupAsync()");
-			}
-			assertSessionViewMatchesLog(harness, sessionManagerLogEntries(sessionManager));
-			session.dispose();
-			try {
-				if (existsSync(tempDir)) rmSync(tempDir, { recursive: true, force: true });
-			} catch (error) {
-				// Windows cannot remove a file that a scheduled diagnostic write still holds
-				// open (#641). The closing session waits for those writes; remove the rest then.
-				if (process.platform !== "win32") throw error;
-				void session
-					.waitForClosed()
-					.finally(() => rm(tempDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
-					.catch(() => {});
-			}
-		},
-		async cleanupAsync() {
+		async cleanup() {
 			assertSessionViewMatchesLog(harness, await rereadSessionLog(harness));
 			session.dispose();
 			try {
@@ -327,12 +310,6 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 function servesLog(harness: Harness): boolean {
 	const session = harness.session as unknown as { _disposed: boolean; _lostError: Error | undefined };
 	return !session._disposed && session._lostError === undefined && !harness.session.isBusy;
-}
-
-/** The session manager's committed entries in their log form. */
-function sessionManagerLogEntries(sessionManager: SessionManager): ConversationLogEntry[] {
-	const fileEntries = (sessionManager as unknown as { fileEntries: FileEntry[] }).fileEntries;
-	return fileEntries.slice(1).map((entry) => toLogEntry(entry as CommittedSessionEntry));
 }
 
 /** Every entry of the log the session's conversation writes, read back from the log. */

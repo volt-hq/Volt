@@ -22,7 +22,7 @@ beforeEach(() => {
 afterEach(async () => {
 	for (const release of releases.splice(0)) release();
 	vi.useRealTimers();
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 });
 function deferred() {
 	let resolve!: () => void;

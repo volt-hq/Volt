@@ -67,7 +67,7 @@ async function fixture() {
 			services: {
 				cwd,
 				projectCwd: cwd,
-				lexicalProjectCwd: cwd,
+				workRoot: cwd,
 				agentDir,
 				authStorage: h.authStorage,
 				modelRegistry: h.session.modelRegistry,
@@ -92,7 +92,7 @@ async function fixture() {
 	cleanups.push(async () => {
 		for (const client of clients) await client.host.dispose();
 		for (const manager of managers) await manager.closePersistence();
-		for (const h of harnesses) await h.cleanupAsync();
+		for (const h of harnesses) await h.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	const hooks: MoveHooks = {};
@@ -398,7 +398,7 @@ describe("durable review General publication", () => {
 	it("serves the required query shape as a read, rejects malformed input and forwards explicit General replacement", async () => {
 		const { client, original } = await fixture();
 		await appendReviewRunDurably(client.session.sessionWriter, {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			runId: "run",
 			workflowAction: "review.uncommitted",
 			status: "completed",

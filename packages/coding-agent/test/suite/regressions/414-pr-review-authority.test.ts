@@ -193,7 +193,7 @@ async function fixture(grant = capabilities) {
 	vi.stubEnv("VOLT_IROH_RELAY_URLS", undefined);
 	vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	const root = realpathSync(harness.tempDir);
 	const source = join(root, "workspace");
 	const agentDir = join(root, "agent");
@@ -224,15 +224,13 @@ async function fixture(grant = capabilities) {
 		repository: {
 			providerId: "github",
 			host: "github.com",
-			owner: "owner",
-			name: "project",
+			path: "owner/project",
 			canonicalId: "github:github.com/owner/project",
 		},
 		headRepository: {
 			providerId: "github",
 			host: "github.com",
-			owner: "owner",
-			name: "project",
+			path: "owner/project",
 			canonicalId: "github:github.com/owner/project",
 		},
 		remote: "origin",

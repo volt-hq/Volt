@@ -6,8 +6,8 @@ import { createHarness, type Harness } from "./suite/harness.ts";
 
 let harness: Harness | undefined;
 
-afterEach(() => {
-	harness?.cleanup();
+afterEach(async () => {
+	await harness?.cleanup();
 	harness = undefined;
 });
 

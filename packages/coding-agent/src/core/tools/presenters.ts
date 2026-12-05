@@ -47,6 +47,7 @@ import {
 	presentWebFetch,
 	presentWebSearch,
 } from "./query-presenters.ts";
+import { presentRunCode } from "./run-code-presenter.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize } from "./truncate.ts";
 import { presentJobs, presentSubagent, presentSubagentRegistry } from "./work-presenters.ts";
 
@@ -79,6 +80,10 @@ function bashStatus(text: string): { output: string; status?: BashStatus } {
 	if (match) return { output, status: { text: `timed out after ${match[1]}s`, token: "warning" } };
 	match = /^Command produced no output for (\d+(?:\.\d+)?) seconds and was killed as hung\./.exec(last);
 	if (match) return { output, status: { text: `killed after ${match[1]}s without output`, token: "warning" } };
+	match = /^Command produced no output for (\d+(?:\.\d+)?) seconds and is still running as background job /.exec(last);
+	if (match) {
+		return { output, status: { text: `moved to background after ${match[1]}s without output`, token: "warning" } };
+	}
 	if (last === "Command aborted") return { output, status: { text: "aborted", token: "warning" } };
 	return { output: text };
 }
@@ -118,39 +123,58 @@ function omittedBefore(details: unknown): number {
 	return typeof totalLines === "number" && typeof kept === "number" && totalLines > kept ? totalLines - kept : 0;
 }
 
+/** A command's first line, and how many lines follow it: what one line shows of a multi-line command. */
+function commandHead(command: string): { first: string; more: string } {
+	const lines = command.trim().split(/\r?\n/);
+	const rest = lines.length - 1;
+	return { first: oneLine(lines[0] ?? ""), more: rest === 0 ? "" : ` … +${rest} line${rest === 1 ? "" : "s"}` };
+}
+
 /**
- * bash: `$ command` (with the timeout in force), the output as terminal
- * lines, and how a failed command ended. Collapsed, a running or failed
- * command shows its newest five lines (and how it ended); a passing one shows
+ * bash: `$ command` (with the timeout in force until it ends), the output as terminal
+ * lines, and how a failed command ended or that a silent one moved to a
+ * background job. Collapsed, a running, failed, or moved command shows its
+ * newest five lines (and how it ended); a passing one shows
  * output that fits in five lines whole, and otherwise how many lines it wrote.
  * While the command runs, a line it is still writing is kept apart, so new
  * output reaches clients as appended lines.
  *
- * A call with a description is titled by it (with the timeout in force). The
- * model wrote the description and nothing checks it against the command, so
- * the command stays in view: a muted `$ command` line opens the summary, and
- * a body opens with the command in full.
+ * A call with a description is titled by it (with the timeout in force until
+ * it ends). The model wrote the description and nothing checks it against the
+ * command, so the command stays in view: a muted `$ command` line opens the
+ * summary, and a body opens with the command in full. In one line, a
+ * multi-line command shows its first line and how many lines follow.
  */
 export const presentBash: ToolPresenter = (input) => {
 	const command = stringArg(input.args, "command");
 	const description = stringArg(input.args, "description")?.trim() || undefined;
-	const timeout = timeoutSeconds(input.args.timeout);
+	// A call that ended says how it ended, a timeout included, so the timeout shows only until then.
+	const timeout = input.state === "done" ? undefined : timeoutSeconds(input.args.timeout);
 	const timeoutSuffix = timeout === undefined ? [] : [{ text: ` (timeout ${timeout}s)`, token: "muted" as const }];
-	const commandText = command === undefined ? "…" : oneLine(command);
+	const head = command === undefined ? { first: "…", more: "" } : commandHead(command);
 	const title: UiNodeStyledText =
 		description === undefined
-			? [{ text: "$ ", bold: true }, { text: commandText }, ...timeoutSuffix]
+			? [
+					{ text: "$ ", bold: true },
+					// The command is code: clients that highlight a shell call's code show it highlighted.
+					{ text: head.first, ...(command === undefined ? {} : { code: true }) },
+					...(head.more ? [{ text: head.more, token: "muted" as const }] : []),
+					...timeoutSuffix,
+				]
 			: [{ text: oneLine(description) }, ...timeoutSuffix];
 	const commandNode: UiNode[] =
 		command !== undefined && (command.includes("\n") || command.trim().length > TITLE_TEXT_MAX_CHARS)
 			? [{ type: "code", key: "command", language: "bash", code: command }]
 			: [];
-	const commandLine: UiNode[] = description === undefined ? [] : [textNode("command", `$ ${commandText}`, "muted")];
+	const commandLine: UiNode[] =
+		description === undefined ? [] : [textNode("command", `$ ${head.first}${head.more}`, "muted")];
 	const result = input.result;
 	const running = result?.partial === true;
 	const text = resultText(result);
+	// A command that went silent and moved to a background job ends its call with how it moved.
+	const moved = input.state === "done" && namesJob(result?.details);
 	// A failed command's status follows its truncation footer, so the status comes off first.
-	const ended = input.state === "done" && result?.isError ? bashStatus(text) : { output: text };
+	const ended = input.state === "done" && (result?.isError || moved) ? bashStatus(text) : { output: text };
 	const { status } = ended;
 	const output = withoutTruncationFooter(ended.output);
 	const lines = outputLines(output);
@@ -168,7 +192,7 @@ export const presentBash: ToolPresenter = (input) => {
 	// Passing output the summary cannot show whole is a count: its newest lines say little of it.
 	// A failure's newest lines are where it says why, so they show.
 	const counted =
-		input.state === "done" && result?.isError !== true && (omitted > 0 || all.length > BASH_SUMMARY_LINES);
+		input.state === "done" && result?.isError !== true && !moved && (omitted > 0 || all.length > BASH_SUMMARY_LINES);
 	const summary: UiNode[] = [
 		...commandLine,
 		...(counted
@@ -468,7 +492,7 @@ function previewDiff(edits: readonly { oldText: string; newText: string }[]): Di
 	const lines: DiffLine[] = [];
 	edits.forEach((edit, index) => {
 		if (edits.length > 1) lines.push({ kind: "hunk", text: `edit ${index + 1} of ${edits.length}` });
-		lines.push(...replacementLines(edit.oldText, edit.newText));
+		for (const line of replacementLines(edit.oldText, edit.newText)) lines.push(line);
 	});
 	return lines;
 }
@@ -609,6 +633,7 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["web_search", presentWebSearch],
 	["web_fetch", presentWebFetch],
 	["mcp", presentMcp],
+	["run_code", presentRunCode],
 	["request_user_input", presentRequestUserInput],
 	["jobs", presentJobs],
 	["subagent", presentBackground(presentSubagent)],

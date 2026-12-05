@@ -85,7 +85,9 @@ This matches the daemon's single persistent Iroh endpoint and single active mana
 
 ### One active daemon per App Store identity
 
-A verified Apple `appTransactionID` may bind to one non-revoked daemon grant. Pairing a newer bootstrap claim for that identity atomically revokes the previous grant and every host/app endpoint before binding the replacement. Claim creation time fences delayed older approvals, so an older App Store lookup cannot steal authority back from a newer pairing. Existing access JWTs remain usable only until their short expiry.
+A verified Apple `appTransactionID` may bind to one non-revoked daemon grant, and each grant has at most one payer. The payer is the App Store identity that owns the Volt Pro subscription, proven by the device-signed Volt Pro `Transaction`; it is not inferred from the account that installed the app (`AppTransaction`), which Apple lets differ after an App Store account switch.
+
+Linking a subscription is separate from pairing a device. Pairing authorizes a phone; only a bootstrap claim, which creates a grant, requires an active subscription. A later pairing with no subscription, or an inactive one, adds the phone and leaves the payer unchanged, but only while that payer is active: approval returns a relay JWT and the daemon's exchange requires an active payer, so a computer whose payer lapsed pairs only a phone that presents an active subscription. An active subscription presented at approval, or through [Link subscription](#link-subscription) by an already paired phone, becomes the grant's payer: it replaces the grant's previous payer whatever that payer's status, and revokes any other grant that held the identity, with every host/app endpoint. The newest fence wins: claim creation time for approval, challenge issuance time for a link. A binding made with a later fence, on the identity or on the grant, supersedes an older request, and re-presenting the current payer records its newer fence too, so a delayed App Store lookup cannot take authority back. A superseded existing-grant approval still pairs its phone if the current payer is active. Existing access JWTs remain usable only until their short expiry.
 
 A subscription cancellation remains entitled through its paid expiration, and billing grace remains entitled through Apple's grace date. Billing retry without grace, expiry, refund, or revocation stops new JWT issuance. The broker retains the current daemon's refresh hashes while a subscription is merely inactive so signed renewal notifications can restore access without pairing again; grant transfer is the operation that revokes old keys.
 
@@ -120,7 +122,7 @@ Multiple historical grants may have the same host node ID. This avoids public bo
 
 Constraints:
 
-- unique `(grant_id, kind, node_id)`;
+- unique `(grant_id, kind, node_id)` among active (unrevoked) endpoints, through a partial unique index;
 - at most one `host` endpoint per grant through a partial unique index;
 - unique `refresh_token_hash`;
 - revoked or expired endpoints remain as tombstones for a bounded retention period rather than being immediately deleted.
@@ -154,7 +156,7 @@ The primary key is the global replay barrier. Rows can be pruned after `expires_
 
 ### App Store entitlement tables
 
-`app_store_entitlements` stores one bounded record per Apple `appTransactionID`: environment, configured product/group, normalized status, effective entitlement expiry, Apple source signed time, verification time, and nullable `last_reconcile_attempt_at`. The attempt timestamp is reserved durably before refresh-triggered Apple I/O; failures do not change verification time, and entitlement upserts or grant transfers do not reset the attempt cooldown. `grant_entitlements` has a unique subscription identity and one grant primary key, making one active daemon the database-enforced policy. `app_store_approval_proofs` retains historical consumption records for privacy operations; new approvals do not use that table. `pairing_attestation_keys` stores an immutable Apple-attested public key, registration-object digest, subscription identity, device-ID digest and monotonically increasing assertion counter. `pairing_attestation_challenges` stores nonce and request hashes, key/claim IDs, purpose, App Check token identity, expiry and consumption time. `app_store_notifications` deduplicates signed V2 notifications by UUID for a bounded retention period. No compact JWS, device verification ID, Apple API token, or receipt body is persisted.
+`app_store_entitlements` stores one bounded record per Apple `appTransactionID`: environment, configured product/group, normalized status, effective entitlement expiry, Apple source signed time, verification time, and nullable `last_reconcile_attempt_at`. The attempt timestamp is reserved durably before refresh-triggered Apple I/O; failures do not change verification time, and entitlement upserts or grant transfers do not reset the attempt cooldown. `grant_entitlements` has a unique subscription identity and one grant primary key, making one active daemon the database-enforced policy; `fence_at` records the claim creation or link challenge issuance that made or last confirmed the binding. `app_store_approval_proofs` retains historical consumption records for privacy operations; new approvals do not use that table. `pairing_attestation_keys` stores an immutable Apple-attested public key, registration-object digest, device-ID digest and monotonically increasing assertion counter. A key belongs to the device that registered it, not to an App Store identity; `endpoints.attestation_key_id` records the key that approved each app endpoint. Because registration needs no subscription, a device may hold at most four keys, and each registration first deletes keys that no endpoint references and that have been idle (no registration or assertion) for 24 hours. A deleted key cannot return, since Apple attests a key once and every attestation binds a fresh challenge; the app attests a replacement when the broker reports its key unregistered. A key that approved an endpoint stays registered until that endpoint's tombstone is deleted, so its phone can still link a subscription. `pairing_attestation_challenges` stores nonce and request hashes, key ID, purpose, the claim ID (register, approve) or app endpoint ID and issuance time (link), App Check token identity, expiry and consumption time. `app_store_notifications` deduplicates signed V2 notifications by UUID for a bounded retention period. No compact JWS, device verification ID, Apple API token, or receipt body is persisted.
 
 ### What is not stored
 
@@ -195,7 +197,7 @@ The example is for the canary relay set. The service origin is deployment metada
 
 `POST /v1/pairing-claims`
 
-Authenticated with the existing host refresh secret. The broker derives the grant and host node ID from the endpoint record. The body contains only `claimSecretHash`. No new host endpoint or host refresh secret is created.
+Authenticated with the existing host refresh secret. The broker derives the grant and host node ID from the endpoint record. The body contains only `claimSecretHash`. No new host endpoint or host refresh secret is created. Claim creation needs credential authority, not an active subscription: a daemon whose payer lapsed can still pair a phone that presents a new one.
 
 ### Approve claim
 
@@ -213,20 +215,21 @@ Requires exactly one limited-use Firebase App Check token and a registered App A
   "appNodeId": "<node-id>",
   "appRefreshTokenHash": "<base64url-sha256>",
   "signedAppTransaction": "<compact-Apple-JWS>",
-  "appStoreDeviceVerificationId": "<device-UUID>"
+  "appStoreDeviceVerificationId": "<device-UUID>",
+  "signedSubscriptionTransaction": "<optional-device-signed-Volt-Pro-Transaction-JWS>"
 }
 ```
 
-Before mutation, the broker verifies the Apple chain, signature, exact app/environment, receipt signed time and SHA-384 device digest, then queries Get All Subscription Statuses using the verified `appTransactionID`. The approval transaction:
+Before mutation, the broker verifies the AppTransaction's Apple chain, signature, exact app/environment, receipt signed time and SHA-384 device digest. That proves a genuine installation on this device and contacts no Apple API. When `signedSubscriptionTransaction` is present, the broker verifies its chain and signature, bundle, the installation's environment, configured Volt Pro product and subscription group, `PURCHASED` ownership, and its device digest for the same device, then queries Get All Subscription Statuses for the `appTransactionId` the transaction names. The approval transaction:
 
 1. inserts the verified App Check `jti` hash;
-2. upserts and locks the Apple entitlement without allowing an older signed or earlier-started verification to replace newer state;
+2. when a subscription is presented, upserts and locks its Apple entitlement without allowing an older signed or earlier-started verification to replace newer state;
 3. locks and validates the unexpired claim;
-4. locks the registered App Attest key, verifies its immutable subscription/device owner, consumes the exact request-bound challenge, verifies the assertion signature and any signed app/build metadata, and advances its counter;
-5. revokes any older daemon grant bound to this subscription, unless a newer claim already superseded this one;
-6. for bootstrap, creates and binds the replacement grant and host endpoint;
-7. creates the app endpoint, or accepts an exact retry with the same node and refresh hash;
-8. rechecks challenge, claim, token and entitlement expiry after blocking locks, then records approval.
+4. locks the registered App Attest key, verifies its immutable device owner, consumes the exact request-bound challenge, verifies the assertion signature and any signed app/build metadata, and advances its counter;
+5. for bootstrap, requires an active subscription, then creates the grant and host endpoint;
+6. when the subscription is active, links it as the grant's payer under the fence rules above; a bootstrap claim superseded by a newer link fails, an existing-grant approval keeps the current payer; an existing-grant approval that links no subscription requires the current payer to be active, as does an exact retry;
+7. creates the app endpoint, revoking any earlier active endpoint for the same node in the grant so a phone can pair with the same computer again, or accepts an exact retry with the same node and refresh hash;
+8. rechecks challenge, claim, token and any linking entitlement's expiry after blocking locks, then records approval.
 
 A reused App Check `jti` fails the entire transaction. A retry after response loss obtains a fresh App Check token, challenge and higher-counter assertion, while retaining the same app node and refresh hash. After commit, KMS signs an app access JWT. If signing fails, committed approval remains retryable and no secret is lost.
 
@@ -237,8 +240,11 @@ The response includes `grantId`, `endpointId`, `hostNodeId`, the app access JWT,
 The app reads `AppTransaction.shared`. An unavailable or unverified result can
 use explicit `refresh()` recovery within the user-initiated pairing action;
 already verified installation evidence does not trigger forced authentication.
-The broker still verifies Apple's App Store signature/chain, signed time,
-exact app/environment, device digest and current subscription status.
+The broker verifies Apple's App Store signature/chain, signed time, exact
+app/environment and device digest. Registering a key needs no subscription;
+each device may hold at most four keys, and idle unreferenced keys are pruned.
+A presented subscription transaction is checked offline at challenge time; only
+approval and linking read its current status from Apple.
 
 Under `/v1/pairing-claims/{claimId}/attestation/`, POST `status` checks whether the
 installation's key registration committed, `challenge` accepts purpose
@@ -252,12 +258,15 @@ App Check expiry. Both sides independently hash this ordered, unambiguous
 encoding: each field is prefixed by its unsigned 32-bit big-endian byte length,
 then all fields are concatenated and SHA-256 hashed:
 
-`volt-pairing-app-attest`, purpose, exact broker issuer, claim ID, confirmed host
-node ID, app node ID, raw refresh SHA-256, raw verified AppTransaction payload
-SHA-256, lowercase device UUID, canonical padded base64 App Attest key ID, raw
-SHA-256 of the submitted App Check token, CFBundleVersion, raw challenge bytes.
-Text is UTF-8. The app never signs a broker-supplied opaque hash. Registration
-and approval use different purpose domains and separate nonces. App Check is
+`volt-pairing-app-attest`, purpose (`register`, `approve` or `link`), exact
+broker issuer, subject (claim ID, or app endpoint ID for `link`), confirmed
+host node ID, app node ID, raw refresh SHA-256, raw verified AppTransaction
+payload SHA-256, raw subscription Transaction payload SHA-256 (an empty field
+when no subscription is presented; required for `link`), lowercase device UUID,
+canonical padded base64 App Attest key ID, raw SHA-256 of the submitted App
+Check token, CFBundleVersion, raw challenge bytes. Text is UTF-8. The app never
+signs a broker-supplied opaque hash. Registration, approval and linking use
+different purpose domains and separate nonces. App Check is
 verified on each request and consumed only with final approval. The database
 permits one issued challenge per token identity and purpose; a new attempt
 obtains a new limited-use token.
@@ -304,6 +313,31 @@ for deployment prerequisites and real TestFlight validation.
 Authenticated with the daemon-generated claim secret. Returns `202` while pending. After approval it returns the grant and host endpoint identifiers plus a host access JWT. It never returns a refresh secret.
 
 The daemon treats a successful response as the point at which the pre-persisted bootstrap refresh secret becomes active. It durably records the approved app node/endpoint and refuses to consume the Iroh pairing secret from any other node. Later-pairing exchange only reports approval and refreshes the existing host access JWT.
+
+### Link subscription
+
+`POST /v1/grant/subscription/challenge`, then `POST /v1/grant/subscription`
+
+Lets a paired phone make its active Volt Pro subscription the payer of the computer it is paired with, for example after renewing under another App Store account. Both requests are authenticated with the phone's app endpoint refresh secret, which must be unrevoked and unexpired, and exactly one limited-use App Check header. The grant's current subscription status does not matter: linking is how a lapsed grant gets a new payer. Body:
+
+```json
+{
+  "endpointId": "<app-endpoint-id>",
+  "hostNodeId": "<grant-host-node-id>",
+  "appNodeId": "<app-node-id>",
+  "keyId": "<base64-App-Attest-key-id>",
+  "bundleVersion": "<CFBundleVersion>",
+  "signedAppTransaction": "<compact-Apple-JWS>",
+  "appStoreDeviceVerificationId": "<device-UUID>",
+  "signedSubscriptionTransaction": "<device-signed-Volt-Pro-Transaction-JWS>",
+  "challenge": "<base64url-32-byte-nonce, link only>",
+  "assertion": "<base64-App-Attest-assertion, link only>"
+}
+```
+
+The challenge request checks that the body names the bearer's endpoint, node, refresh secret and daemon, and that the device's App Attest key is registered, then issues a two-minute `link` challenge and records its issuance time. The link request verifies the installation and subscription proofs as for approval and reads current status from Apple. In one transaction it consumes the App Check token, upserts the entitlement, consumes the challenge and a higher-counter assertion from a key owned by the requesting device, and links the subscription under the fence rules in [One active daemon per App Store identity](#one-active-daemon-per-app-store-identity), using the challenge's issuance as the fence. It returns `{subscriptionState, entitledUntil}`.
+
+Errors: `402 subscription_inactive` when Apple reports the proven identity inactive (the payer is unchanged), `409 subscription_pairing_superseded` when a newer binding owns the identity or the grant, `401 refresh_token_invalid`, `410 refresh_token_expired`, `403 endpoint_forbidden` for a host credential, `401 app_attest_invalid` or `app_check_invalid`, and `503 app_store_unavailable`.
 
 ### Refresh
 

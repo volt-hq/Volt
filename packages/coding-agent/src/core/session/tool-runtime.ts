@@ -10,6 +10,16 @@ import { join } from "node:path";
 import type { AgentMessage, AgentTool, Conversation } from "@hansjm10/volt-agent-core";
 import type { Api, ImageContent, JsonValue, Model } from "@hansjm10/volt-ai";
 import type { AgentSessionConfig, AgentSessionEvent } from "../agent-session.ts";
+import {
+	type CodeModeActiveTool,
+	type CodeModeBindingSources,
+	type CodeModeBindingTarget,
+	codeModeCallExpression,
+	codeModeCallsMcpTools,
+	computeCodeModeBindings,
+} from "../code-mode/bindings.ts";
+import { codeModeDispatchHostOf } from "../code-mode/dispatch.ts";
+import { CODE_MODE_STORE_ENTRY_TYPE, codeModeStoreEntryData, foldCodeModeStore } from "../code-mode/store.ts";
 import { type ToolDefinition, type ToolInfo, wrapRegisteredTools } from "../extensions/index.ts";
 import type { LiveState } from "../host/live-state.ts";
 import { resolveLspConfig } from "../lsp/config.ts";
@@ -17,10 +27,12 @@ import { LspManager, type LspServerStatus } from "../lsp/manager.ts";
 import type { LspServerPool } from "../lsp/server-pool.ts";
 import { createMcpDirectToolDefinitions } from "../mcp/direct-tools.ts";
 import type { McpManager } from "../mcp/manager.ts";
+import type { McpDirectToolCandidate } from "../mcp/types.ts";
 import type { ModelRegistry } from "../model-registry.ts";
 import {
 	getTrustedToolOperationResolver,
 	isToolVisibleUnderGrant,
+	type OperationCapability,
 	type OperationGrantProfile,
 	RESEARCH_OPERATION_GRANT_PROFILE,
 	type ToolOperationResolver,
@@ -29,6 +41,7 @@ import type { Personality } from "../personality.ts";
 import { formatPlanPolicy, type PlanningState } from "../planning.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
 import type { SessionManager } from "../session-manager.ts";
+import type { SessionWriter } from "../session-writer.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import { createSyntheticSourceInfo, type SourceInfo } from "../source-info.ts";
 import { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
@@ -38,6 +51,7 @@ import {
 	createAllToolDefinitions,
 	createDefaultWebSearchOperations,
 	DEFAULT_ACTIVE_TOOL_NAMES,
+	describeRunCode,
 	extractUrls,
 	isCodexImageGenerationModel,
 	type SubagentToolManager,
@@ -49,12 +63,14 @@ import {
 	type PlanningToolController,
 } from "../tools/planning.ts";
 import { createToolDefinitionFromAgentTool } from "../tools/tool-definition-wrapper.ts";
+import { supportsClaudeSubscriptionSearch } from "../tools/web-search.ts";
 import { userInputFromClients } from "../user-input.ts";
 import type { SessionExtensionBinding } from "./extension-binding.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
 import type { HostActions } from "./host-actions.ts";
 import type { SessionJobs } from "./jobs.ts";
 import { McpAuthRequests } from "./mcp-auth-requests.ts";
+import type { SessionTurnPolicy } from "./turn-policy.ts";
 
 interface ToolDefinitionEntry {
 	definition: ToolDefinition<any, any>;
@@ -62,6 +78,30 @@ interface ToolDefinitionEntry {
 	/** The manifest id of the extension that registered the tool, if one did. */
 	extensionId?: string;
 }
+
+/**
+ * The server tool each direct MCP tool calls, by tool name. A later candidate with the same name replaces an
+ * earlier one, as its definition does in the registry.
+ */
+function directMcpToolTargets(
+	candidates: readonly McpDirectToolCandidate[],
+): Map<string, { server: string; tool: string }> {
+	return new Map(
+		candidates.map((candidate) => [
+			candidate.directToolName,
+			{ server: candidate.server, tool: candidate.tool.name },
+		]),
+	);
+}
+
+/** Capabilities that only read; a nested call whose resolution holds nothing else is read-only (section 5.11). */
+const READ_CAPABILITIES: ReadonlySet<OperationCapability> = new Set([
+	"workspace.read",
+	"network.read",
+	"process.inspect",
+	"integration.discover",
+	"integration.read",
+]);
 
 function normalizePromptSnippet(text: string | undefined): string | undefined {
 	if (!text) return undefined;
@@ -125,6 +165,10 @@ export interface SessionToolRuntimeHost {
 	/** Runs host actions, such as LSP server installs, once a client approves them. */
 	readonly hostActions: HostActions;
 	conversation(): Conversation<AgentTool>;
+	/** The session's turn policy, whose tool-call and tool-result policies a code mode script's nested calls pass. */
+	turnPolicy(): SessionTurnPolicy;
+	/** The session's writer, where code mode records scripts' writes to the stored values. */
+	sessionWriter(): SessionWriter;
 	extensions(): SessionExtensionBinding;
 	extensionServices(): SessionExtensionServices;
 	jobs(): SessionJobs;
@@ -157,14 +201,14 @@ export type SessionToolRuntimeOptions = Pick<
 	| "mcpManager"
 	| "mcpManagerFactory"
 > & {
-	/** Project/config root and hard LSP workspace boundary. */
-	projectCwd: string;
+	/** Root of the tree the session works in: the language servers' project root. */
+	workRoot: string;
 };
 
 export class SessionToolRuntime {
 	private readonly host: SessionToolRuntimeHost;
 	private readonly customTools: ToolDefinition<any, any>[];
-	private readonly lexicalProjectCwd: string;
+	private readonly workRoot: string;
 	private readonly allowedToolNames?: Set<string>;
 	private readonly allowUnlistedExtensionTools: boolean;
 	private readonly excludedToolNames?: Set<string>;
@@ -180,7 +224,8 @@ export class SessionToolRuntime {
 	private mcpManager?: McpManager;
 	private unsubscribeMcpManager?: () => void;
 	private readonly mcpAuthRequests: McpAuthRequests;
-	private directMcpToolNames: Set<string> = new Set();
+	/** The registered direct MCP tools, by tool name, and the server tool each calls. */
+	private directMcpTools: Map<string, { server: string; tool: string }> = new Map();
 	private requestedBuildToolNames: string[] = [];
 	private planningRuntimeInitialized = false;
 	private trustedHostToolNames: Set<string> = new Set();
@@ -193,6 +238,11 @@ export class SessionToolRuntime {
 	private effectiveActiveToolNames: string[] = [];
 	/** Registry last staged for the conversation, including same-name tool replacements. */
 	private effectiveToolRegistry = this.toolRegistry;
+	/**
+	 * The active trusted `run_code` tool as last staged, with the description that lists the bindings scripts get
+	 * (section 5.14 of docs/code-mode-design.md), and the registered tool it copies.
+	 */
+	private stagedRunCode: { tool: AgentTool; registered: AgentTool } | undefined;
 	private toolDefinitions: Map<string, ToolDefinitionEntry> = new Map();
 	private toolPromptSnippets: Map<string, string> = new Map();
 	private toolPromptGuidelines: Map<string, string[]> = new Map();
@@ -205,7 +255,7 @@ export class SessionToolRuntime {
 	constructor(host: SessionToolRuntimeHost, options: SessionToolRuntimeOptions) {
 		this.host = host;
 		this.customTools = options.customTools ?? [];
-		this.lexicalProjectCwd = options.projectCwd;
+		this.workRoot = options.workRoot;
 		this.allowedToolNames = options.allowedToolNames ? new Set(options.allowedToolNames) : undefined;
 		this.allowUnlistedExtensionTools = options.allowUnlistedExtensionTools ?? false;
 		this.excludedToolNames = options.excludedToolNames ? new Set(options.excludedToolNames) : undefined;
@@ -318,6 +368,73 @@ export class SessionToolRuntime {
 		return this.mcpManager;
 	}
 
+	/** Whether a restricted mode such as Plan mode limits the session's operations to a grant profile now. */
+	isOperationRestricted(): boolean {
+		return this.host.operationGrantProfile() !== undefined;
+	}
+
+	/**
+	 * What the model could call directly now, from which code mode computes a script's bindings (section 5.12 of
+	 * docs/code-mode-design.md).
+	 */
+	codeModeBindingSources(): CodeModeBindingSources {
+		return {
+			activeTools: this.codeModeActiveTools(this.getActiveToolNames()),
+			grantProfile: this.host.operationGrantProfile(),
+			mcpTools: this.mcpManager?.getCallableTools() ?? [],
+		};
+	}
+
+	/**
+	 * How a script calls an MCP tool, while the trusted `run_code` is active and a script starting now would get a
+	 * binding for the tool (section 5.14 of docs/code-mode-design.md); otherwise undefined. `server` is matched as the
+	 * MCP manager looks servers up.
+	 */
+	codeModeMcpBinding(server: string, tool: string): string | undefined {
+		if (!this.stagedRunCode) return undefined;
+		const normalized = server.trim().toLowerCase();
+		const bindings = computeCodeModeBindings(this.codeModeBindingSources());
+		const binding =
+			bindings.find(({ target }) => target.kind === "mcp" && target.server === normalized && target.tool === tool) ??
+			bindings.find(({ target }) => target.kind === "mcp" && target.server === server && target.tool === tool);
+		return binding === undefined ? undefined : codeModeCallExpression(binding.path);
+	}
+
+	/** The registered tools of these names, as code mode classifies them for bindings. */
+	private codeModeActiveTools(names: readonly string[]): CodeModeActiveTool[] {
+		return names.map((name): CodeModeActiveTool => {
+			if (this.isTrustedBuiltin(name))
+				return { name, kind: "builtin", resolver: this.trustedOperationResolver(name) };
+			const direct = this.directMcpTools.get(name);
+			// A tool an extension registered under a direct tool's name replaces it.
+			if (direct && this.toolDefinitions.get(name)?.sourceInfo.source === "builtin") {
+				return { name, kind: "mcp_direct", server: direct.server, tool: direct.tool };
+			}
+			return { name, kind: "other" };
+		});
+	}
+
+	/**
+	 * Whether a code mode script's nested call only reads: its trusted operation resolution holds nothing but read
+	 * capabilities (section 5.11 of docs/code-mode-design.md). A call with no trusted resolver, such as one to an
+	 * extension tool, or whose operation does not resolve, may have changed state.
+	 */
+	codeModeCallIsReadOnly(target: CodeModeBindingTarget, args: Record<string, unknown>): boolean {
+		const resolution =
+			target.kind === "mcp"
+				? this.mcpManager &&
+					getTrustedToolOperationResolver("mcp", { integrationReadAuthority: this.mcpManager })?.resolve({
+						action: "call",
+						server: target.server,
+						tool: target.tool,
+					})
+				: this.trustedOperationResolver(target.toolName)?.resolve(args);
+		return (
+			resolution?.kind === "resolved" &&
+			resolution.capabilities.every((capability) => READ_CAPABILITIES.has(capability))
+		);
+	}
+
 	/**
 	 * Get the names of currently active tools.
 	 * Returns the names of tools currently set on the agent.
@@ -335,6 +452,7 @@ export class SessionToolRuntime {
 	activeTools(): AgentTool[] {
 		return this.effectiveActiveToolNames.flatMap((name) => {
 			const tool = this.toolRegistry.get(name);
+			if (tool && tool === this.stagedRunCode?.registered) return [this.stagedRunCode.tool];
 			return tool ? [tool] : [];
 		});
 	}
@@ -455,8 +573,16 @@ export class SessionToolRuntime {
 		this.host.extensionServices().invalidate();
 		this.effectiveActiveToolNames = validToolNames;
 		this.effectiveToolRegistry = this.toolRegistry;
+		// The description lists the bindings scripts get, from the tools just made active, so it is staged with them.
+		const runCode = this.toolRegistry.get("run_code");
+		this.stagedRunCode =
+			runCode && validToolNames.includes("run_code") && this.isTrustedBuiltin("run_code")
+				? { tool: { ...runCode, description: describeRunCode(this.codeModeBindingSources()) }, registered: runCode }
+				: undefined;
+		const staged = this.stagedRunCode;
+		const conversationTools = staged ? tools.map((tool) => (tool === staged.registered ? staged.tool : tool)) : tools;
 		this.host.jobs().revokeUngranted();
-		if (!this.host.isDisposed()) this.host.conversation().setTools(tools);
+		if (!this.host.isDisposed()) this.host.conversation().setTools(conversationTools);
 
 		// Rebuild base system prompt with new tool set
 		this.baseSystemPromptText = this.rebuildSystemPrompt(validToolNames);
@@ -478,9 +604,7 @@ export class SessionToolRuntime {
 		const effective = [
 			...new Set(
 				planningState.mode === "plan"
-					? Array.from(this.toolRegistry.keys()).filter((name) =>
-							isToolVisibleUnderGrant(this.trustedOperationResolver(name), RESEARCH_OPERATION_GRANT_PROFILE),
-						)
+					? this.planToolNames()
 					: planningState.plan?.phase === "active"
 						? [...this.requestedBuildToolNames, "update_plan_progress", "request_replan"]
 						: [...this.requestedBuildToolNames],
@@ -500,6 +624,29 @@ export class SessionToolRuntime {
 		this.applyTrustedPlanningInstructions();
 	}
 
+	/**
+	 * The tools Plan mode activates, in registry order: every registered tool the research profile shows, and the
+	 * trusted `run_code` where Build mode would activate it and its scripts would get a binding among those tools
+	 * (section 5.12 of docs/code-mode-design.md). Its resolver shows it under no profile, because what a script can
+	 * reach depends on the other active tools.
+	 */
+	private planToolNames(): string[] {
+		const names = Array.from(this.toolRegistry.keys());
+		const shown = names.filter(
+			(name) =>
+				this.isToolAvailableToCurrentModel(name) &&
+				isToolVisibleUnderGrant(this.trustedOperationResolver(name), RESEARCH_OPERATION_GRANT_PROFILE),
+		);
+		if (!this.requestedBuildToolNames.includes("run_code") || !this.isTrustedBuiltin("run_code")) return shown;
+		const sources = { activeTools: this.codeModeActiveTools(shown), grantProfile: RESEARCH_OPERATION_GRANT_PROFILE };
+		// As the description counts bindings: whichever MCP tools are listed when a script starts.
+		const bindsTools =
+			computeCodeModeBindings({ ...sources, mcpTools: [] }).length > 0 || codeModeCallsMcpTools(sources);
+		if (!bindsTools) return shown;
+		const shownNames = new Set(shown);
+		return names.filter((name) => name === "run_code" || shownNames.has(name));
+	}
+
 	/** Start the MCP servers and restore their direct tools before Build mode runs unrestricted. */
 	async prepareUnrestrictedMcpForBuild(): Promise<void> {
 		this.host.assertActive();
@@ -508,7 +655,9 @@ export class SessionToolRuntime {
 		}
 		await this.mcpManager.startEagerServers();
 		this.host.assertActive();
-		const previousDirectToolNames = this.directMcpToolNames;
+		const previousDirectToolNames = new Set(this.directMcpTools.keys());
+		// Read in the same synchronous step as the definitions, so they describe the same candidates.
+		const directCandidates = this.mcpManager.getDirectToolCandidates();
 		const directDefinitions = createMcpDirectToolDefinitions(this.mcpManager);
 		for (const name of previousDirectToolNames) {
 			this.baseToolDefinitions.delete(name);
@@ -516,7 +665,7 @@ export class SessionToolRuntime {
 		for (const definition of directDefinitions) {
 			this.baseToolDefinitions.set(definition.name, definition as ToolDefinition<any, any>);
 		}
-		this.directMcpToolNames = new Set(directDefinitions.map((definition) => definition.name));
+		this.directMcpTools = directMcpToolTargets(directCandidates);
 
 		const previouslyRequestedDirectTools = new Set(
 			this.requestedBuildToolNames.filter((name) => previousDirectToolNames.has(name)),
@@ -810,19 +959,21 @@ export class SessionToolRuntime {
 		const previousLspManager = this.lspManager;
 		this.lspManager = new LspManager({
 			cwd: this.host.cwd,
-			projectCwd: this.lexicalProjectCwd,
+			projectCwd: this.workRoot,
 			config: lspConfig,
 			hostActions: this.host.hostActions,
 			installAllowed: () => !this.host.isDisposed() && this.host.operationGrantProfile() === undefined,
 			...(this.lspServerPool
-				? { server: this.lspServerPool.acquire({ projectCwd: this.lexicalProjectCwd, config: lspConfig }) }
+				? { server: this.lspServerPool.acquire({ projectCwd: this.workRoot, config: lspConfig }) }
 				: {}),
 		});
 		if (previousLspManager?.sharesServersWith(this.lspManager)) this.lspManager.resetFailures();
 		previousLspManager?.dispose();
 
+		// Read in the same synchronous step as the definitions, so they describe the same candidates.
+		const directMcpCandidates = this.mcpManager?.getDirectToolCandidates() ?? [];
 		const directMcpToolDefinitions = this.mcpManager ? createMcpDirectToolDefinitions(this.mcpManager) : [];
-		this.directMcpToolNames = new Set(directMcpToolDefinitions.map((definition) => definition.name));
+		this.directMcpTools = directMcpToolTargets(directMcpCandidates);
 		const isSubagentRuntime = this.subagentToolManager?.isSubagentRuntime?.() === true;
 		const subagentToolManager =
 			this.subagentToolManager &&
@@ -891,6 +1042,16 @@ export class SessionToolRuntime {
 								if (!model) {
 									return undefined;
 								}
+								if (supportsClaudeSubscriptionSearch(model)) {
+									// Resolve only the stored subscription, never a paid API-key fallback.
+									const registry = this.host.modelRegistry;
+									if (!registry.isUsingOAuth(model)) return { model };
+									const apiKey = await registry.authStorage.getApiKey(model.provider, {
+										oauthProvider: registry.client.getOAuthProvider(model.provider),
+										includeFallback: false,
+									});
+									return { model, apiKey, sessionId: this.host.sessionManager.getSessionId() };
+								}
 								if (model.provider !== "openai" && model.provider !== "openai-codex") {
 									return { model };
 								}
@@ -932,9 +1093,22 @@ export class SessionToolRuntime {
 								mcp: {
 									manager: this.mcpManager,
 									isRestrictedTrustedRead: () => this.host.operationGrantProfile() !== undefined,
+									codeModeBinding: (server, tool) => this.codeModeMcpBinding(server, tool),
 								},
 							}
 						: {}),
+					runCode: {
+						bindingSources: () => this.codeModeBindingSources(),
+						dispatchHost: () => codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.cwd),
+						callIsReadOnly: (target, args) => this.codeModeCallIsReadOnly(target, args),
+						autoResizeImages,
+						storedValues: () => foldCodeModeStore(this.host.sessionManager.getBranch()),
+						recordStoreWrites: async (writes) => {
+							await this.host
+								.sessionWriter()
+								.appendCustomEntry(CODE_MODE_STORE_ENTRY_TYPE, codeModeStoreEntryData(writes));
+						},
+					},
 				});
 
 		if (!this.baseToolsOverride) {
@@ -967,6 +1141,7 @@ export class SessionToolRuntime {
 					...(this.mcpManager ? ["mcp"] : []),
 					...directMcpToolDefinitions.map((definition) => definition.name),
 					...(this.lspManager ? ["lsp"] : []),
+					...(this.host.settingsManager.getCodeModeEnabled() ? ["run_code"] : []),
 				];
 		const baseActiveToolNames = options.activeToolNames ?? defaultActiveToolNames;
 		this.refreshRegistry({

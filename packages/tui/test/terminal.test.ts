@@ -402,6 +402,126 @@ describe("ProcessTerminal focus reporting", () => {
 	});
 });
 
+describe("ProcessTerminal title stack", () => {
+	const PUSH = "\x1b[22;0t";
+	const POP = "\x1b[23;0t";
+
+	type TitleHarness = {
+		terminal: ProcessTerminal;
+		/** Title-related writes (push, pop, OSC 0) since the last take(). */
+		take(): string[];
+		cleanup(): void;
+	};
+
+	function setupTitleHarness(): TitleHarness {
+		const terminal = new ProcessTerminal();
+		const writes: string[] = [];
+		const restores: Array<() => void> = [];
+		const stub = <T extends object>(target: T, key: PropertyKey, value: unknown): void => {
+			const previous = Object.getOwnPropertyDescriptor(target, key);
+			Object.defineProperty(target, key, { value, configurable: true, writable: true });
+			restores.push(() => {
+				if (previous) Object.defineProperty(target, key, previous);
+				else Reflect.deleteProperty(target, key);
+			});
+		};
+		const noop = () => {};
+
+		stub(process.stdout, "write", (chunk: string | Uint8Array) => {
+			writes.push(String(chunk));
+			return true;
+		});
+		stub(process.stdout, "on", () => process.stdout);
+		stub(process.stdout, "removeListener", () => process.stdout);
+		stub(process.stdin, "on", () => process.stdin);
+		stub(process.stdin, "removeListener", () => process.stdin);
+		stub(process.stdin, "resume", () => process.stdin);
+		stub(process.stdin, "pause", () => process.stdin);
+		stub(process.stdin, "setEncoding", () => process.stdin);
+		stub(process.stdin, "setRawMode", () => process.stdin);
+		stub(process, "kill", noop);
+
+		let cleaned = false;
+		return {
+			terminal,
+			take(): string[] {
+				return writes.splice(0).filter((data) => data === PUSH || data === POP || data.startsWith("\x1b]0;"));
+			},
+			cleanup(): void {
+				if (cleaned) return;
+				cleaned = true;
+				try {
+					terminal.stop();
+				} finally {
+					for (const restore of restores.reverse()) restore();
+					setKittyProtocolActive(false);
+				}
+			},
+		};
+	}
+
+	it("pushes the title on start and pops it once on stop", () => {
+		const harness = setupTitleHarness();
+		try {
+			harness.terminal.start(noopInput, noopResize);
+			assert.deepEqual(harness.take(), [PUSH]);
+			harness.terminal.stop();
+			assert.deepEqual(harness.take(), [POP]);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("applies the title again after a restart", () => {
+		const harness = setupTitleHarness();
+		try {
+			harness.terminal.start(noopInput, noopResize);
+			harness.take();
+			harness.terminal.setTitle("A");
+			assert.deepEqual(harness.take(), ["\x1b]0;A\x07"]);
+			harness.terminal.stop();
+			assert.deepEqual(harness.take(), [POP]);
+			harness.terminal.start(noopInput, noopResize);
+			assert.deepEqual(harness.take(), [PUSH, "\x1b]0;A\x07"]);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("does not pop again on a repeated stop", () => {
+		const harness = setupTitleHarness();
+		try {
+			harness.terminal.start(noopInput, noopResize);
+			harness.terminal.stop();
+			harness.terminal.stop();
+			assert.deepEqual(harness.take(), [PUSH, POP]);
+		} finally {
+			harness.cleanup();
+		}
+	});
+
+	it("defers a title set while stopped to the next start", () => {
+		const harness = setupTitleHarness();
+		try {
+			harness.terminal.setTitle("A");
+			assert.deepEqual(harness.take(), []);
+			harness.terminal.start(noopInput, noopResize);
+			assert.deepEqual(harness.take(), [PUSH, "\x1b]0;A\x07"]);
+			harness.terminal.stop();
+			harness.take();
+			harness.terminal.setTitle("B");
+			assert.deepEqual(harness.take(), []);
+			harness.terminal.start(noopInput, noopResize);
+			assert.deepEqual(harness.take(), [PUSH, "\x1b]0;B\x07"]);
+		} finally {
+			harness.cleanup();
+		}
+	});
+});
+
+function noopInput(_data: string): void {}
+function noopResize(): void {}
+
 describe("ProcessTerminal alerts", () => {
 	it("writes a BEL sequence", () => {
 		const terminal = new ProcessTerminal();

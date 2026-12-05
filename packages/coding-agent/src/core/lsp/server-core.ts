@@ -14,7 +14,6 @@ import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnProcess, spawnProcessSync } from "../../utils/child-process.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
-import { getSubprocessEnv } from "../../utils/process-env.ts";
 import type { HostActions } from "../session/host-actions.ts";
 import type { WorkExecution } from "../work/registry.ts";
 import { LspClient } from "./client.ts";
@@ -256,7 +255,7 @@ export function runDefaultLspInstallCommand(
 		let settled = false;
 		const child = spawnProcess(command[0], [...command.slice(1)], {
 			cwd: options.cwd,
-			env: getSubprocessEnv(),
+			env: process.env,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 

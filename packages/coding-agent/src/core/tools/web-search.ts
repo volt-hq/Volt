@@ -1,5 +1,6 @@
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import type { Api, Model } from "@hansjm10/volt-ai";
+import { searchAnthropicWeb } from "@hansjm10/volt-ai/anthropic";
 import { type Static, Type } from "typebox";
 import { VERSION } from "../../config.ts";
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
@@ -401,6 +402,14 @@ function isOfficialChatGptBackendBaseUrl(baseUrl: string | undefined): boolean {
 	}
 }
 
+export function supportsClaudeSubscriptionSearch(model: Model<Api>): boolean {
+	return (
+		model.provider === "anthropic" &&
+		model.api === "anthropic-messages" &&
+		model.baseUrl.replace(/\/+$/, "") === "https://api.anthropic.com"
+	);
+}
+
 function supportsOpenAISearchBackend(model: Model<Api>): boolean {
 	if (model.provider === "openai-codex") {
 		return isOfficialChatGptBackendBaseUrl(model.baseUrl);
@@ -599,13 +608,40 @@ export function createDefaultWebSearchOperations(options: DefaultWebSearchOperat
 				return searchOpenAIBackend(context, request, env, fetcher, signal, timeoutMs);
 			}
 
+			let claudeAuthRejected = false;
+			if (context && supportsClaudeSubscriptionSearch(context.model) && context.apiKey?.startsWith("sk-ant-oat")) {
+				const deadline = AbortSignal.timeout(timeoutMs);
+				const requestSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+				try {
+					const results = await searchAnthropicWeb(request, {
+						subscriptionToken: context.apiKey,
+						sessionId: context.sessionId,
+						signal: requestSignal,
+						fetch: (url, init) => fetcher(String(url), init ?? {}),
+					});
+					return { provider: "anthropic", query: request.query, results };
+				} catch (error) {
+					if (signal?.aborted) throw new Error("Operation aborted");
+					if (deadline.aborted) throw new Error("Claude web search request timed out");
+					if (!isRecord(error) || (error.status !== 401 && error.status !== 403)) throw error;
+					claudeAuthRejected = true;
+				}
+			}
+
 			const braveApiKey = env.BRAVE_SEARCH_API_KEY?.trim() || (await options.fallbackBraveApiKey?.())?.trim();
 			if (braveApiKey) {
 				return searchBrave(braveApiKey, request, fetcher, signal, timeoutMs, now);
 			}
 
+			const reason = claudeAuthRejected
+				? "Claude search access was denied. Check your subscription's search access and sign in again with /login."
+				: context && supportsClaudeSubscriptionSearch(context.model)
+					? "Claude web search needs a subscription login. Sign in to Anthropic with /login."
+					: context?.model.provider === "anthropic"
+						? "Native web search is unavailable for this Claude session's endpoint."
+						: "web_search is not configured.";
 			throw new Error(
-				"web_search is not configured. Use an authenticated OpenAI/OpenAI Codex model, set VOLT_WEB_SEARCH_URL, or set BRAVE_SEARCH_API_KEY.",
+				`${reason} Use an authenticated OpenAI/OpenAI Codex model, set VOLT_WEB_SEARCH_URL, or set BRAVE_SEARCH_API_KEY.`,
 			);
 		},
 	};

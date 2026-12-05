@@ -13,8 +13,8 @@ Edit directly or use `/settings` for common options.
 
 Settings belong to the side that reads them. The host (the process that runs the conversation: for interactive Volt, the conversation's worker in the [background daemon](daemon.md#conversation-workers)) reads most of them; the interactive TUI, a client of its host, reads its display settings itself.
 
-- **Host settings change through the host, and apply to the running conversation at once.** `/settings` and protocol clients change them with intents: `personality`, `transport`, `reviewModel`, `promptCache` keepalive, `images.autoResize`, `images.blockImages`, `httpIdleTimeoutMs`, `enableInstallTelemetry`, and `warnings` (`set_settings`); `steeringMode` and `followUpMode`; auto-compaction and its per-model threshold; the thinking level; the model cycle (`enabledModels`, through `/scoped-models`); the default model and thinking level; the settings profile (`/profile`, which reloads the conversation's resources and extensions and applies the profile's model scope and default model); and extension settings and enablement. They save where the host keeps them: globally, or in the active profile for the keys a profile holds (extension settings in the scope the client names). Other conversations in daemon workers reload their settings when the settings file changes (each watches the global and project `settings.json`); conversations of other hosts take the change when they reload. Extension settings reach every open conversation at once. See [Intents](rpc.md#intents).
-- **Display settings belong to the TUI**, which writes them itself and applies them at once: `theme`, `hideThinkingBlock`, `terminal.showImages`, `terminal.imageWidthCells`, `terminal.clearOnShrink`, `terminal.showTerminalProgress`, `terminal.turnDoneAlert`, `editorPaddingX`, `autocompleteMaxVisible`, `showHardwareCursor`, `quietStartup`, `collapseChangelog`, `doubleEscapeAction`, `treeFilterMode`, `branchSummary.skipPrompt`, `markdown.codeBlockIndent`, `tuiMode`, `fullscreenExitOutput`, `fullscreenScrollbar`, `enableSkillCommands`, `reviewTools`, `reviewSetup`, and `defaultProjectTrust`. The TUI reads them where the conversation it shows runs: global settings, the active profile, and, for a trusted project, the project's `.volt/settings.json`. It reads them again when it moves to a conversation in another folder, another project trust, or another profile. `warnings.contextTokens` is a host setting the TUI's footer reads from the host.
+- **Host settings change through the host, and apply to the running conversation at once.** `/settings` and protocol clients change them with intents: `personality`, `transport`, `reviewModel`, `reviewVerifierModel`, `promptCache` keepalive, `images.autoResize`, `images.blockImages`, `httpIdleTimeoutMs`, `enableInstallTelemetry`, and `warnings` (`set_settings`); `steeringMode` and `followUpMode`; auto-compaction and its per-model threshold; the thinking level; the model cycle (`enabledModels`, through `/scoped-models`); the default model and thinking level; the settings profile (`/profile`, which reloads the conversation's resources and extensions and applies the profile's model scope and default model); and extension settings and enablement. They save where the host keeps them: globally, or in the active profile for the keys a profile holds (extension settings in the scope the client names). Other conversations in daemon workers reload their settings when the settings file changes (each watches the global and project `settings.json`); conversations of other hosts take the change when they reload. Extension settings reach every open conversation at once. See [Intents](rpc.md#intents).
+- **Display settings belong to the TUI**, which writes them itself and applies them at once: `theme`, `hideThinkingBlock`, `terminal.showImages`, `terminal.imageWidthCells`, `terminal.clearOnShrink`, `terminal.showTerminalProgress`, `terminal.programStatus`, `terminal.turnDoneAlert`, `editorPaddingX`, `autocompleteMaxVisible`, `showHardwareCursor`, `quietStartup`, `collapseChangelog`, `doubleEscapeAction`, `treeFilterMode`, `branchSummary.skipPrompt`, `markdown.codeBlockIndent`, `tuiMode`, `fullscreenExitOutput`, `fullscreenScrollbar`, `enableSkillCommands`, `reviewTools`, `reviewSetup`, and `defaultProjectTrust`. The TUI reads them where the conversation it shows runs: global settings, the active profile, and, for a trusted project, the project's `.volt/settings.json`. It reads them again when it moves to a conversation in another folder, another project trust, or another profile. `warnings.contextTokens` is a host setting the TUI's footer reads from the host.
 - **Credentials** are never settings: `/login` and `/logout` change them through the host. Every daemon worker watches `auth.json` and `models.json`, so a login in one conversation reaches the others.
 - **Packages** (`/store`) are installed by the TUI into the settings files, then load when the conversation reloads.
 
@@ -94,11 +94,12 @@ The `"simplified-technical"` personality keeps source code, identifiers, command
 | `defaultProvider` | string | - | Default provider (e.g., `"anthropic"`, `"openai"`) |
 | `defaultModel` | string | - | Default model ID |
 | `defaultThinkingLevel` | string | - | `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` |
-| `reviewModel` | string | - | Discovery model for `/review`; falls back to the session model |
-| `reviewVerifierModel` | string | - | Independent verifier model for `/review`; falls back to `reviewModel` |
+| `reviewModel` | string | - | Discovery model for `/review`; falls back to the session model. The `/review` launcher's Review model field sets it |
+| `reviewVerifierModel` | string | - | Independent verifier model for `/review`; falls back to `reviewModel`. The `/review` launcher's Verifier model field sets it |
 | `reviewTools` | string[] | `[]` | Optional auxiliary review tools, for every review engine; immutable snapshot tools are always enabled |
 | `reviewSetup` | object | - | `{ "command": "...", "timeoutMs": 600000 }`: a shell command run in each disposable checkout a review's `reviewTools` run in, such as installing dependencies; applies only with `reviewTools`. `timeoutMs` defaults to ten minutes, at most an hour |
 | `reviewEngine` | string | `"standard"` | The engine `/review` runs on without `--engine`: `standard`, or an extension's engine by name (`swarm`). `--engine standard` overrides it for one review |
+| `reviewLastOptions` | object | - | Written by the `/review` launcher: by engine id (`standard` for the built-in review), the options it last started a review with where they differed from their defaults (effort, optional findings, scope mode, and the engine's own options). The launcher's form opens with them |
 | `hideThinkingBlock` | boolean | `false` | Hide thinking blocks in output |
 | `thinkingBudgets` | object | - | Custom token budgets per thinking level |
 
@@ -250,7 +251,7 @@ Compaction runs at the next safe turn boundary when usage reaches the configured
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `retry.enabled` | boolean | `true` | Enable automatic agent-level retry on transient errors and rejected tool calls |
+| `retry.enabled` | boolean | `true` | Enable automatic agent-level retry on transient errors, rejected tool calls, and empty replies after tool results |
 | `retry.maxRetries` | number | `6` | Maximum agent-level retry attempts |
 | `retry.baseDelayMs` | number | `2000` | Base delay for agent-level exponential backoff (2s, 4s, 8s, 16s, 32s, 64s by default) |
 | `retry.provider.timeoutMs` | number | SDK default | Provider/SDK request timeout in milliseconds |
@@ -260,6 +261,8 @@ Compaction runs at the next safe turn boundary when usage reaches the configured
 With the defaults, agent-level retries wait for up to 126 seconds in total across six attempts. In interactive mode, press the configured interrupt key (Escape by default) during the retry countdown to stop retrying.
 
 When a response is rejected because its tool-call arguments are not complete, valid JSON (for example, an unescaped tab inside a string), none of its tools run. Volt retries immediately, without backoff, and tells the model why the call was rejected. These retries count toward `retry.maxRetries`.
+
+When a model ends its turn with no content right after a tool result, Volt treats the response as a failed request. It retries immediately, without backoff, and tells the model that its reply was empty. These retries count toward `retry.maxRetries`; if every attempt comes back empty, the turn ends with an error instead of an empty reply.
 
 When a provider requests a retry delay longer than `retry.provider.maxRetryDelayMs` (e.g., Google's "quota will reset after 5h"), the request fails immediately with an informative error instead of waiting silently. Set to `0` to disable the cap.
 
@@ -324,8 +327,9 @@ Add `"maxDurationMs": 1800000` to opt into a 30-minute total preparation cap per
 | `terminal.showImages` | boolean | `true` | Show images in terminal (if supported) |
 | `terminal.imageWidthCells` | number | `60` | Preferred inline image width in terminal cells |
 | `terminal.clearOnShrink` | boolean | `false` | Clear empty rows when content shrinks (can cause flicker) |
-| `terminal.showTerminalProgress` | boolean | `false` | Show OSC 9;4 indeterminate progress in supporting terminal tab bars |
-| `terminal.turnDoneAlert` | string | `"off"` | Alert when Volt finishes a response: `"off"`, `"bell"`, or `"notify"`. `"bell"` writes the terminal BEL sequence, which most terminals and tmux handle as an audible/visual alert according to terminal settings. `"notify"` posts a desktop notification on terminals that support one (kitty via OSC 99; WezTerm, Ghostty, foot, and urxvt via OSC 777; iTerm2 and ConEmu via OSC 9) and falls back to the BEL sequence everywhere else (Windows Terminal, Apple Terminal, VS Code, tmux/screen, unknown terminals). On terminals that support focus reporting (DECSET 1004), the alert is suppressed while the terminal window is focused; terminals without focus reporting always alert |
+| `terminal.showTerminalProgress` | boolean | `false` | Show Volt's state as OSC 9;4 progress in the tab bar or taskbar of terminals that support it, such as Ghostty, Windows Terminal, WezTerm, and Konsole: indeterminate while a turn or compaction runs, paused while Volt waits on you (an approval, question, trust prompt, workspace registration, or sign-in), and error after a failed turn until the next turn or compaction starts or Volt shows another conversation. A finished or interrupted turn clears it, and so does every exit. Volt rewrites the state every second because Ghostty drops one it has not heard about for about 15 seconds; each rewrite restarts Windows Terminal's indeterminate animation |
+| `terminal.programStatus` | boolean | `true` | Report Volt's state to terminals that support the [Program Status Protocol (OSC 7501)](https://control-codes.page/proposals/osc-7501/), such as kitty, Rex, and herdr-core: `idle`, `working` (a turn or compaction runs, or any work does: a review, background job, subagent, approved host action, or extension work), `blocked` while Volt waits on you (`permission` for an approval, confirmation, trust prompt, or workspace registration; `question` for a choice or typed answer; `auth` for a sign-in), `done` or `error` when a turn or any of that work ends, and a clear when Volt quits. An interrupted turn or cancelled work reports `idle`; work that fails or is interrupted (its runtime ended without resuming it) reports `error`. Volt sends it without asking the terminal; terminals that do not implement the protocol ignore it |
+| `terminal.turnDoneAlert` | string | `"off"` | Alert when Volt finishes a response: `"off"`, `"bell"`, or `"notify"`. `"bell"` writes the terminal BEL sequence, which most terminals and tmux handle as an audible/visual alert according to terminal settings. `"notify"` posts a desktop notification on terminals that support one (kitty via OSC 99; WezTerm, Ghostty, foot, and urxvt via OSC 777; iTerm2 and ConEmu via OSC 9) and falls back to the BEL sequence everywhere else (Windows Terminal, Apple Terminal, VS Code, tmux/screen, unknown terminals). On terminals that support focus reporting (DECSET 1004), the alert is suppressed while the terminal window is focused; terminals without focus reporting always alert. With `terminal.programStatus` on, a terminal that supports OSC 7501 may already show that the turn is done, so the alert can repeat it |
 | `images.autoResize` | boolean | `true` | Resize images to 2000x2000 max |
 | `images.blockImages` | boolean | `false` | Block all images from being sent to LLM |
 
@@ -355,7 +359,7 @@ Add `"maxDurationMs": 1800000` to opt into a 30-minute total preparation cap per
 { "sessionDir": ".volt/sessions" }
 ```
 
-When multiple sources specify a session directory, precedence is `--session-dir`, `VOLT_CODING_AGENT_SESSION_DIR`, then `sessionDir` in settings.json.
+When multiple sources specify a session directory, precedence is `--session-dir`, `VOLT_CODING_AGENT_SESSION_DIR`, then `sessionDir` in settings.json. Project `sessionDir` applies only after project trust: startup reads user/global settings only, and in-process `--resume`, `--continue`, `--session`, `--fork`, and `--session-id` use a trusted project's store. An untrusted project's store is neither read nor written. Interactive sessions currently use only the CLI/env/user store, so a trusted project's `sessionDir` is not yet applied to them.
 
 ### Model Cycling
 
@@ -390,6 +394,12 @@ See [LSP Diagnostics](lsp.md) for the full reference, including built-in server 
 | `lsp.maxDiagnostics` | number | `20` | Maximum diagnostics reported per tool call |
 | `lsp.severity` | string | `"error"` | Minimum severity to report: `error`, `warning`, `information`, or `hint` |
 
+### Code Mode
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `codeMode.enabled` | boolean | `false` | Adds `run_code` to the default active tools. `run_code` runs a sandboxed script that calls the conversation's other active tools and returns only what the script prints or returns; see [Code Mode](code-mode.md). `--tools`, `--exclude-tools`, and `remote.allowTools` apply to it like any other tool |
+
 ### Remote Access (daemon)
 
 Settings the background daemon reads; see [Background daemon](daemon.md). The daemon reads them from global settings only (never a project's), when it starts: run `volt daemon restart` after changing them. An invalid value keeps the daemon from starting.
@@ -397,7 +407,7 @@ Settings the background daemon reads; see [Background daemon](daemon.md). The da
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `remote.allowTools` | string[] | - | Additional tool ceiling for conversations a paired phone opens, intersected with the phone's persisted grant and any workspace ceiling; `[]` denies all tools. A conversation a terminal opened uses that terminal's full tool set, also for phone prompts. |
-| `remote.pullRequestDiscovery` | boolean | `true` | Let the daemon use local Git metadata and the authenticated GitHub CLI to discover exact repository + branch + head-OID pull-request associations for trusted sessions. Linked open or draft PRs keep their status refreshed in the background with batched GitHub CLI queries. Set `false` to disable provider calls, including background PR status refresh; existing private Work state remains local. |
+| `remote.pullRequestDiscovery` | boolean | `true` | Let the daemon use local Git metadata and the code host (the authenticated GitHub CLI, or the Azure DevOps REST API with the credentials [PR review](usage.md#code-review) uses) to discover exact repository + branch + head-OID pull-request associations for trusted sessions. Linked open or draft PRs keep their status refreshed in the background. Set `false` to disable provider calls, including background PR status refresh; existing private Work state remains local. |
 
 How long a conversation no client is attached to stays open once it is idle (30 minutes by default) is a setting of the daemon itself, not of `settings.json`; see [Background daemon](daemon.md#retention-and-background).
 
@@ -467,6 +477,16 @@ See [packages.md](packages.md) for package management details.
 ```
 
 A manifest declares a flat object of string, string enum, boolean, and integer settings, and every client edits them with the same form. Values an extension does not declare, or that its schema does not allow, are ignored with a warning, and one extension's values in one scope hold at most 16 KB of JSON. Project values apply, and can be written, only in a trusted project. Settings never hold credentials. See [extensions.md](extensions.md#settings).
+
+`extensions.<id>.remoteSafeCommands` lists commands of the extension whose manifest id is `<id>`, by the name it registered them under (without `/`), that paired remote clients such as the phone app may invoke though the extension did not mark them `remoteSafe`. The handler runs on the host with the extension's full permissions and sees `ctx.invokedBy` as `"remote"`, so audit a command before listing it. Only the global settings (and their profiles) grant this: a project's value is ignored with a warning, and paired clients cannot change it. Switch commands on in `/extensions` (pick a running extension, then "Remote commands"), or edit `settings.json` and `/reload`; connected clients refetch their commands.
+
+```json
+{
+  "extensions": {
+    "goal": { "remoteSafeCommands": ["goal-pause", "goal-status"] }
+  }
+}
+```
 
 ## Example
 

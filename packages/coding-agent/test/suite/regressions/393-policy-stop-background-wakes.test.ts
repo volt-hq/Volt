@@ -142,7 +142,7 @@ describe("#393 subagent policy stops fence background wakes", () => {
 		} finally {
 			for (const worker of workers.values()) worker.resolve();
 			await manager.dispose();
-			await fixture.cleanupAsync();
+			await fixture.cleanup();
 		}
 	});
 });

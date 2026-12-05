@@ -8,14 +8,14 @@
  * worker runs every conversation with, and nothing of one conversation (its
  * working directory, session, `--no-session`, session-level options) or one
  * client (its model scope, its client key). For a TUI-opened worker that is
- * the opener's kind, its environment as the worker runs with it (without the
- * daemon-only credentials), and its spawn-only options, `--approve` and
+ * the opener's kind, its environment as the worker runs with it (without what
+ * no worker runs with), and its spawn-only options, `--approve` and
  * `--no-approve` among them (a worker with that override decides no trust
  * itself for its project); for a phone-opened one, the opener's kind, its
  * tool policy, its project trust, and its profile. A TUI-opened worker
  * without an override decides each conversation's project trust on its own
  * (P7-8b), never from another TUI's conversations.
- * Identical means identical: no variable of the environment is left out
+ * Identical means identical: no other variable of the environment is left out
  * (`PWD`, `SHLVL`, a terminal's session variables), so two terminals rarely
  * share a worker while one terminal's own opens do. The environment enters
  * only the hash: it is never logged, and never kept beyond the spawn.
@@ -43,11 +43,21 @@ import type {
  */
 export const DAEMON_ONLY_ENVIRONMENT = ["VOLT_IROH_RELAY_AUTH_TOKEN", "VOLT_PUSH_RELAY_AUTH_TOKEN"] as const;
 
-/** `env` without the daemon-only credentials. */
-export function withoutDaemonCredentials(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
+/**
+ * What no worker's environment carries, whichever environment it runs with:
+ * the daemon-only credentials, and a terminal's Program Resume (OSC 7577)
+ * token. Whoever holds that token can register a command its terminal runs
+ * later as the user, so the protocol has a program that runs tools keep it
+ * from what it starts. Volt removes it from its own environment as it starts
+ * (`main`); a worker does not get it from an opener that kept it either.
+ */
+const WORKER_EXCLUDED_ENVIRONMENT: readonly string[] = [...DAEMON_ONLY_ENVIRONMENT, "OSC7577_TOKEN"];
+
+/** `env` as a worker may run with it: without what no worker's environment carries. */
+export function withoutWorkerExclusions(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
 	const result: Record<string, string> = {};
 	for (const [name, value] of Object.entries(env)) {
-		if (value !== undefined && !(DAEMON_ONLY_ENVIRONMENT as readonly string[]).includes(name)) result[name] = value;
+		if (value !== undefined && !WORKER_EXCLUDED_ENVIRONMENT.includes(name)) result[name] = value;
 	}
 	return result;
 }
@@ -143,7 +153,7 @@ export function workerCompatibilityKey(
 					projectTrusted: spec.projectTrusted,
 					profile: spec.profile ?? null,
 				}
-			: { origin: "tui", config: normalizeWorkerAgentConfig(spec.config), env: withoutDaemonCredentials(env ?? {}) };
+			: { origin: "tui", config: normalizeWorkerAgentConfig(spec.config), env: withoutWorkerExclusions(env ?? {}) };
 	return createHash("sha256").update(canonicalJson(input)).digest("hex");
 }
 

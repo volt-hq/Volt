@@ -1,5 +1,7 @@
+import { azureDevOpsCodeHostProvider } from "./azure-devops-provider.ts";
 import { githubCliCodeHostProvider } from "./github-cli-provider.ts";
 import { registerCodeHostIdentity } from "./identity.ts";
+import { discoverPullRequest } from "./pull-request-discovery.ts";
 import {
 	REVIEW_TARGET_CANCELLED,
 	type ReviewTargetFailure,
@@ -9,8 +11,8 @@ import {
 	selectNumberedReviewRemote,
 } from "./review-remote.ts";
 import type {
+	CanonicalCodeHostRepository,
 	CodeHostProvider,
-	CodeHostPullRequestDiscoveryOutcome,
 	CodeHostPullRequestDiscoveryProvider,
 	CodeHostPullRequestStatusProvider,
 	ReviewCodeHostContextCaptureOptions,
@@ -20,7 +22,7 @@ import type {
  * Resolution order: the first provider that accepts every URL of the selected remote serves the review.
  * Built-in identity rules are listed separately in identity.ts; keep both lists in step.
  */
-const providers: CodeHostProvider[] = [githubCliCodeHostProvider];
+const providers: CodeHostProvider[] = [githubCliCodeHostProvider, azureDevOpsCodeHostProvider];
 
 /** Add a code-host provider and its identity rules after the built-ins. Returns a function that removes both. */
 export function registerCodeHostProvider(provider: CodeHostProvider): () => void {
@@ -46,21 +48,31 @@ export function getCodeHostProvider(providerId: string): CodeHostProvider {
 	return provider;
 }
 
-export type ResolveCodeHostProviderOptions = Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "number" | "signal">;
+export type ResolveCodeHostProviderOptions = Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "number" | "signal"> & {
+	/** Select the remote a numbered PR resolves in without naming one, as listing its pull requests does. */
+	numbered?: boolean;
+};
 
-export type ResolveCodeHostProviderResult = { ok: true; provider: CodeHostProvider } | ReviewTargetFailure;
+export type ResolveCodeHostProviderResult =
+	| {
+			ok: true;
+			provider: CodeHostProvider;
+			/** The repository the remote names, when its every URL names the same one. */
+			repository?: CanonicalCodeHostRepository;
+	  }
+	| ReviewTargetFailure;
 
 /**
  * Select the provider for a PR review from the same remote the provider will resolve:
- * the tracked upstream for the current PR, or the tracking remote/origin/single remote for a number.
+ * the tracked upstream for the current PR, or the tracking remote/origin/single remote for a number
+ * (or with `numbered`).
  */
 export async function resolveCodeHostProvider(
 	options: ResolveCodeHostProviderOptions,
 ): Promise<ResolveCodeHostProviderResult> {
+	const numbered = Boolean(options.number) || options.numbered === true;
 	try {
-		const selected = options.number
-			? await selectNumberedReviewRemote(options)
-			: await selectCurrentReviewRemote(options);
+		const selected = numbered ? await selectNumberedReviewRemote(options) : await selectCurrentReviewRemote(options);
 		if (!selected.ok) return selected;
 		const urls = await readReviewRemoteUrls(selected.remote, options);
 		if (!Array.isArray(urls)) return urls;
@@ -69,10 +81,14 @@ export async function resolveCodeHostProvider(
 				"The review remote does not identify one repository. Configure one unambiguous repository on the host.",
 			);
 		}
-		const provider = providers.find((candidate) =>
-			urls.every((url) => candidate.canonicalizeRemoteUrl(url) !== null),
-		);
-		if (provider) return { ok: true, provider };
+		for (const provider of providers) {
+			const repositories = urls.map((url) => provider.canonicalizeRemoteUrl(url));
+			if (repositories.some((repository) => repository === null)) continue;
+			const [repository] = repositories;
+			return repository && repositories.every((candidate) => candidate?.canonicalId === repository.canonicalId)
+				? { ok: true, provider, repository }
+				: { ok: true, provider };
+		}
 		const supported = providers.map((candidate) => candidate.displayName).join(" or ");
 		return reviewTargetFailure(
 			`The review remote is not a supported credential-free ${supported} URL. Check its configuration on the host.`,
@@ -80,24 +96,17 @@ export async function resolveCodeHostProvider(
 	} catch {
 		if (options.signal?.aborted) throw new Error(REVIEW_TARGET_CANCELLED);
 		return reviewTargetFailure(
-			options.number
+			numbered
 				? "Could not resolve the numbered PR repository safely. Check Git configuration on the host and retry."
 				: "Could not resolve the current pull request safely. Check Git tracking configuration on the host, then retry.",
 		);
 	}
 }
 
-/** Change discovery across providers; a provider that does not recognize the repository defers. */
+/** Change discovery across the registered providers: the one that recognizes the head repository lists its PRs. */
 export const codeHostPullRequestDiscoveryProvider: CodeHostPullRequestDiscoveryProvider = {
 	id: "code-host",
-	async discoverPullRequest(request): Promise<CodeHostPullRequestDiscoveryOutcome> {
-		for (const provider of providers) {
-			if (!provider.discoverPullRequest) continue;
-			const outcome = await provider.discoverPullRequest(request);
-			if (outcome.state !== "unavailable" || outcome.reason !== "unsupported_repository") return outcome;
-		}
-		return { state: "unavailable", reason: "unsupported_repository" };
-	},
+	discoverPullRequest: (request) => discoverPullRequest(request, providers),
 };
 
 /** Status refresh for every registered provider that supports change association. */

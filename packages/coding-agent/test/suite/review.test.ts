@@ -213,6 +213,22 @@ function attachGitHubContext(snapshot: ReviewSnapshot, marker: string): void {
 
 const DIAGNOSTIC_RETENTION_WARNING = "Could not retain optional private review diagnostics.";
 
+/** A run's private diagnostics, read from its one file: the pass transcripts apart from the other records. */
+function readPrivateDiagnostics(directory: string): {
+	records: Array<Record<string, unknown>>;
+	transcripts: Array<Record<string, unknown>>;
+} {
+	const files = readdirSync(directory);
+	expect(files).toHaveLength(1);
+	const all = readFileSync(join(directory, files[0]!), "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line) as Record<string, unknown>);
+	const isTranscript = (record: Record<string, unknown>) =>
+		record.kind === "pass_message" || record.kind === "pass_end";
+	return { records: all.filter((record) => !isTranscript(record)), transcripts: all.filter(isTranscript) };
+}
+
 function privateReviewResponses(marker: string, assessment: "complete" | "incomplete" = "complete") {
 	const responses = [
 		fauxAssistantMessage(fauxToolCall("review_context", {}), { stopReason: "toolUse" }),
@@ -288,7 +304,7 @@ describe("review command controls", () => {
 				/at most 500 UTF-8 bytes/,
 			);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -324,7 +340,7 @@ describe("review command controls", () => {
 			expect(listReviewRuns(harness.session.sessionManager!).runs).toEqual([]);
 			expect(reviewWork(harness)).toMatchObject([{ kind: "review", outcome: "cancelled" }]);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -377,7 +393,7 @@ describe("review command controls", () => {
 			expect(newSession).not.toHaveBeenCalled();
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -410,7 +426,7 @@ describe("review command controls", () => {
 			expect(harness.session.work.get(workId)).toMatchObject({ state: "cancelling", outcome: "cancelled" });
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -456,7 +472,7 @@ describe("review command controls", () => {
 			expect(newSession).not.toHaveBeenCalled();
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -505,7 +521,7 @@ describe("review command controls", () => {
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
 			releasePrepared();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -536,7 +552,7 @@ describe("review command controls", () => {
 			expect(harness.session.work.running()).toEqual([]);
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -582,7 +598,7 @@ describe("review command controls", () => {
 			}
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -624,7 +640,7 @@ describe("review command controls", () => {
 		} finally {
 			blocking.resolve({ outcome: "cancelled" });
 			await harness.session.work.waitForIdle();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -662,7 +678,7 @@ describe("review command controls", () => {
 			expect(harness.faux.state.callCount).toBe(0);
 		} finally {
 			detach();
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -678,7 +694,7 @@ describe("review command controls", () => {
 			expect(commandCapable).toContain("review_changed_files");
 		} finally {
 			await snapshot.dispose();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 });
@@ -701,7 +717,7 @@ describe("review pipeline", () => {
 			for (const snapshot of snapshots.splice(0)) await snapshot.dispose();
 			await managerOwner.drain();
 			vi.restoreAllMocks();
-			for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+			for (const harness of harnesses.splice(0)) await harness.cleanup();
 		}),
 	);
 
@@ -814,9 +830,37 @@ describe("review pipeline", () => {
 			expect(publicData).not.toContain(forbidden);
 		}
 		if (delivery === "retained") {
-			const files = readdirSync(diagnosticsDirectory);
-			expect(files).toHaveLength(1);
-			expect(readFileSync(join(diagnosticsDirectory, files[0]!), "utf8").trim().split("\n")).toHaveLength(4);
+			const { records, transcripts } = readPrivateDiagnostics(diagnosticsDirectory);
+			expect(records).toHaveLength(4);
+			// What each pass reasoned, ran, and reported stays private, for audits.
+			expect(transcripts).toContainEqual(
+				expect.objectContaining({
+					kind: "pass_message",
+					phase: "discovery",
+					message: expect.objectContaining({
+						role: "assistant",
+						content: [expect.objectContaining({ type: "toolCall", name: "report_review_candidates" })],
+					}),
+				}),
+			);
+			const ends = transcripts.filter((record) => record.kind === "pass_end");
+			expect(ends).toEqual([
+				expect.objectContaining({
+					phase: "discovery",
+					outcome: "completed",
+					report: expect.objectContaining({ summary: privateMarker, candidates: [] }),
+				}),
+				expect.objectContaining({
+					phase: "verification",
+					outcome: "completed",
+					report: expect.objectContaining({ assessment: "complete", decisions: [] }),
+				}),
+			]);
+			for (const end of ends) {
+				expect(
+					transcripts.filter((record) => record.kind === "pass_message" && record.phase === end.phase),
+				).toHaveLength(end.messageCount as number);
+			}
 		}
 	});
 
@@ -1296,13 +1340,7 @@ describe("review pipeline", () => {
 			{ pass: "presentation", round: 1 },
 		]);
 		expect(harness.session.messages).toHaveLength(0);
-		const diagnosticsDirectory = getReviewPrivateDiagnosticsDirectory(agentDir);
-		const diagnosticFiles = readdirSync(diagnosticsDirectory);
-		expect(diagnosticFiles).toHaveLength(1);
-		const privateRecords = readFileSync(join(diagnosticsDirectory, diagnosticFiles[0]!), "utf8")
-			.trim()
-			.split("\n")
-			.map((line): unknown => JSON.parse(line));
+		const { records: privateRecords } = readPrivateDiagnostics(getReviewPrivateDiagnosticsDirectory(agentDir));
 		expect(privateRecords).toEqual([
 			expect.objectContaining({ kind: "model_limitation", phase: "discovery", message: privateMarker }),
 			expect.objectContaining({ kind: "model_limitation", phase: "verification", message: privateMarker }),
@@ -1442,13 +1480,7 @@ describe("review pipeline", () => {
 			expect(checkpoint.detail).toMatchObject({ type: "keyValue", key: "review-usage" });
 		}
 		expect(harness.session.messages).toHaveLength(0);
-		const diagnosticsDirectory = getReviewPrivateDiagnosticsDirectory(harness.tempDir);
-		const diagnosticFiles = readdirSync(diagnosticsDirectory);
-		expect(diagnosticFiles).toHaveLength(1);
-		const privateRecords = readFileSync(join(diagnosticsDirectory, diagnosticFiles[0]!), "utf8")
-			.trim()
-			.split("\n")
-			.map((line): unknown => JSON.parse(line));
+		const { records: privateRecords } = readPrivateDiagnostics(getReviewPrivateDiagnosticsDirectory(harness.tempDir));
 		expect(privateRecords).toHaveLength(withLimitations ? 6 : 2);
 		expect(privateRecords.at(-1)).toEqual({
 			schemaVersion: 1,
@@ -1460,6 +1492,58 @@ describe("review pipeline", () => {
 			assessment: "incomplete",
 			challenge: privateMarker,
 		});
+	});
+
+	it("loads the scoped policy of a working directory whose name a review path escapes", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const cwd = harness.tempDir;
+		// `%` is escaped in a review path: the directory is 100%25 in the snapshot.
+		const scoped = join(cwd, "100%");
+		mkdirSync(join(cwd, "src"), { recursive: true });
+		mkdirSync(scoped, { recursive: true });
+		git(cwd, "init", "--initial-branch=main");
+		git(cwd, "config", "user.email", "review@example.com");
+		git(cwd, "config", "user.name", "Review Test");
+		writeFileSync(join(scoped, "AGENTS.md"), "SCOPED AGENT POLICY\n");
+		writeFileSync(join(scoped, "REVIEW.md"), "SCOPED REVIEW POLICY\n");
+		writeFileSync(join(cwd, "src", "value.ts"), "export const value = 1;\n");
+		git(cwd, "add", ".");
+		git(cwd, "commit", "-m", "initial");
+		writeFileSync(join(cwd, "src", "value.ts"), "export const value = 2;\n");
+		const snapshot = await resolveReviewSnapshot({ kind: "uncommitted" }, cwd, {
+			maxCommitRefBytes: 1_024,
+			maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
+		});
+		if ("error" in snapshot) throw new Error(snapshot.error);
+		snapshots.push(snapshot);
+		const systemPrompts: string[] = [];
+		const [first, ...rest] = privateReviewResponses("scoped policy review");
+		harness.setResponses([
+			(context) => {
+				systemPrompts.push(context.systemPrompt ?? "");
+				return first!;
+			},
+			...rest,
+		]);
+
+		const run = await runReview({
+			cwd: scoped,
+			agentDir: join(cwd, "agent"),
+			model: harness.getModel(),
+			verifierModel: harness.getModel(),
+			authStorage: harness.authStorage,
+			modelRegistry: harness.session.modelRegistry,
+			settingsManager: harness.settingsManager,
+			resolved: snapshot,
+			controls: { scopeMode: "full" },
+			workflowId: "review:escaped-cwd",
+			workflowAction: "review.uncommitted",
+		});
+		snapshots.splice(snapshots.indexOf(snapshot), 1);
+		expect(run.errorMessage).toBeUndefined();
+		expect(systemPrompts[0]).toContain("SCOPED AGENT POLICY");
+		expect(systemPrompts[0]).toContain("SCOPED REVIEW POLICY");
 	});
 
 	it("updates a prior PR finding status without replacing its safe prose", async () => {
@@ -2343,11 +2427,15 @@ describe("review pipeline", () => {
 		});
 	});
 
-	it("does not credit complete discovery coverage to a verifier that inspects nothing", async () => {
+	it("credits discovery's coverage to the run when the verifier reads no diff", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		const snapshot = await createSnapshotRepository(harness);
 		snapshots.push(snapshot);
+		const valueHunks = snapshot.changedFiles
+			.filter((file) => file.path === "src/value.ts")
+			.flatMap((file) => file.hunks.map((hunk) => hunk.id));
+		expect(valueHunks).toHaveLength(1);
 		harness.setResponses([
 			fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" }),
 			fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
@@ -2372,23 +2460,74 @@ describe("review pipeline", () => {
 		});
 		snapshots.splice(snapshots.indexOf(snapshot), 1);
 		expect(run.errorMessage).toBeUndefined();
-		expect(run.parsed).toMatchObject({ completionStatus: "incomplete" });
-		expect(run.parsed?.overallCorrectness).toBeUndefined();
+		expect(run.parsed).toMatchObject({ completionStatus: "complete", overallCorrectness: "incorrect" });
 		expect(run.parsed?.coverage).toMatchObject({
-			changedFileInventoryComplete: false,
-			filesInspected: [],
-			hunksInspected: [],
+			changedFileInventoryComplete: true,
+			filesInspected: ["src/value.ts"],
+			hunksInspected: valueHunks,
+			uncheckedAreas: [],
 		});
 	});
 
-	it("requires the verifier to inspect relevant hunks after inventorying changed files", async () => {
+	it("keeps the first round's coverage when the follow-up round reads no diff", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const snapshot = await createSnapshotRepository(harness);
+		snapshots.push(snapshot);
+		const valueHunks = snapshot.changedFiles
+			.filter((file) => file.path === "src/value.ts")
+			.flatMap((file) => file.hunks.map((hunk) => hunk.id));
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("report_review_candidates", candidateReport() as never), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("report_review_verification", verificationReport("incomplete") as never), {
+				stopReason: "toolUse",
+			}),
+			// The follow-up round investigates the challenge without paging any diff.
+			fauxAssistantMessage(
+				fauxToolCall("report_review_candidates", {
+					summary: "No additional candidates.",
+					candidates: [],
+					limitations: [],
+				} as never),
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage(fauxToolCall("report_review_verification", verificationReport() as never), {
+				stopReason: "toolUse",
+			}),
+		]);
+
+		const run = await runReview({
+			cwd: harness.tempDir,
+			agentDir: harness.tempDir,
+			model: harness.getModel(),
+			verifierModel: harness.getModel(),
+			authStorage: harness.authStorage,
+			modelRegistry: harness.session.modelRegistry,
+			settingsManager: harness.settingsManager,
+			resolved: snapshot,
+			controls: { scopeMode: "full", scope: ["src/**"] },
+		});
+		snapshots.splice(snapshots.indexOf(snapshot), 1);
+		expect(run.errorMessage).toBeUndefined();
+		expect(run.parsed).toMatchObject({ completionStatus: "complete", overallCorrectness: "incorrect" });
+		expect(run.parsed?.coverage).toMatchObject({
+			changedFileInventoryComplete: true,
+			hunksInspected: valueHunks,
+			uncheckedAreas: [],
+		});
+	});
+
+	it("stays incomplete, naming the file, when no pass reads its diff", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
 		const snapshot = await createSnapshotRepository(harness);
 		snapshots.push(snapshot);
 		harness.setResponses([
 			fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
 			fauxAssistantMessage(fauxToolCall("report_review_candidates", candidateReport() as never), {
 				stopReason: "toolUse",
 			}),
@@ -2419,7 +2558,7 @@ describe("review pipeline", () => {
 			hunksInspected: [],
 		});
 		expect(run.parsed?.coverage.uncheckedAreas).toEqual([
-			expect.stringContaining("Changed hunk was not fully inspected"),
+			"Changed file was not fully inspected: src/value.ts (1 of 1 hunk)",
 		]);
 	});
 
@@ -2808,7 +2947,7 @@ describe("review presentation and repository helpers", () => {
 			overallExplanation: "A verified issue remains.",
 		};
 		const record: ReviewRunRecord = {
-			schemaVersion: 1,
+			schemaVersion: 2,
 			runId: "review:format",
 			workflowAction: "review.branch",
 			status: "completed",
@@ -2852,7 +2991,7 @@ describe("review presentation and repository helpers", () => {
 			expect(await listRecentCommits(harness.tempDir, 1)).toMatchObject([{ subject: "initial value" }]);
 		} finally {
 			// Drain background Git/session shutdown before removing the Windows fixture.
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 
@@ -2870,7 +3009,7 @@ describe("review presentation and repository helpers", () => {
 			).toBe(harness.getModel().id);
 			expect(harness.settingsManager.getReviewVerifierModel()).toContain(harness.getModel().id);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 });

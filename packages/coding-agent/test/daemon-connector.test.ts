@@ -6,12 +6,15 @@
  * another session directory, asks before registering a sensitive directory
  * (D17), and reconnects after the daemon announced its shutdown only once it
  * is back (D16). Against a daemon of another version (D7), it restarts an
- * idle one in place, once, and refuses a busy one with guidance.
+ * idle one in place, once, and refuses a busy one with guidance. Two
+ * connectors in one process, one per pane of a TUI, serve their conversations
+ * at once and apart: a move or a close in one leaves the other as it was.
  */
 
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fauxAssistantMessage } from "@hansjm10/volt-ai";
+import { type FauxResponseFactory, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	ConversationUnavailableError,
@@ -20,10 +23,17 @@ import {
 } from "../src/client/conversation-connector.ts";
 import type { ProtocolClient } from "../src/client/protocol-client.ts";
 import { VERSION } from "../src/config.ts";
+import * as sessionMetadata from "../src/core/session-manager.ts";
 import { getDefaultSessionDirPath, SessionManager } from "../src/core/session-manager.ts";
-import type { ControlRequest, ConversationOpenTarget, WorkerSpawnOptions } from "../src/daemon/control-protocol.ts";
+import {
+	type ControlRequest,
+	type ConversationOpenTarget,
+	PROTOCOL_VERSION,
+	type WorkerSpawnOptions,
+} from "../src/daemon/control-protocol.ts";
 import { startControlServer } from "../src/daemon/control-server.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
+import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
 import { DaemonConnector, type DaemonConnectorDaemon } from "../src/modes/interactive/daemon-connector.ts";
 import { createTestSocketEndpoint } from "./socket-test-helpers.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
@@ -31,6 +41,7 @@ import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.
 const cleanups: Array<() => Promise<unknown> | unknown> = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	for (const cleanup of cleanups.splice(0).reverse()) await Promise.resolve(cleanup()).catch(() => undefined);
 });
@@ -92,6 +103,44 @@ function messageTexts(client: ProtocolClient, role: "user" | "assistant"): strin
 	});
 }
 
+/** The text of the newest user message in a turn's `context`. */
+function latestPrompt(context: Parameters<FauxResponseFactory>[0]): string {
+	for (let index = context.messages.length - 1; index >= 0; index -= 1) {
+		const message = context.messages[index];
+		if (message?.role !== "user") continue;
+		return typeof message.content === "string"
+			? message.content
+			: message.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+	}
+	return "";
+}
+
+/**
+ * Turn responses that each wait until `count` turns are in flight together, then answer the pane their
+ * prompt names. `overlapped` is the most turns that were in flight at once; turns that never overlap
+ * answer after `waitMs` instead of hanging.
+ */
+function overlappingTurns(count: number, waitMs = 15_000): { steps: FauxResponseFactory[]; overlapped(): number } {
+	const together = Promise.withResolvers<void>();
+	let inFlight = 0;
+	let most = 0;
+	const step: FauxResponseFactory = async (context) => {
+		inFlight += 1;
+		most = Math.max(most, inFlight);
+		if (inFlight === count) together.resolve();
+		const timer = setTimeout(together.resolve, waitMs);
+		try {
+			await together.promise;
+		} finally {
+			clearTimeout(timer);
+			inFlight -= 1;
+		}
+		const pane = /question from the (\w+) pane/.exec(latestPrompt(context))?.[1] ?? "unknown";
+		return fauxAssistantMessage(`answer for the ${pane} pane`);
+	};
+	return { steps: Array.from({ length: count }, () => step), overlapped: () => most };
+}
+
 describe("the daemon connector", () => {
 	it("opens the TUI's conversation in a worker, and resumes it on a new worker after the old one exited", async () => {
 		const harness = await startHarness();
@@ -126,6 +175,74 @@ describe("the daemon connector", () => {
 		]);
 		expect(after[0]?.workerId).not.toBe(before.workerId);
 	}, 60_000);
+
+	it("reattaches without rereading checkout metadata when the working directory exists", async () => {
+		const harness = await startHarness();
+		const stored = await harness.createSession();
+		const metadata = vi.spyOn(sessionMetadata, "findSessionInfoById");
+		const tui = connector(harness, harness.workspacePath, {
+			kind: "session",
+			sessionId: stored.sessionId,
+			sessionDir: stored.sessionDirectory,
+		});
+
+		const client = await connect(tui);
+		expect(client.conversation).toBe(stored.sessionId);
+		expect(metadata).not.toHaveBeenCalled();
+	}, 60_000);
+
+	it.each([false, true])("checks a managed checkout only when it is missing (missing=%s)", async (missing) => {
+		const root = realpathSync.native(mkdtempSync(join(tmpdir(), "volt-connector-checkout-")));
+		cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+		const agentDir = join(root, "agent");
+		const cwd = join(getWorktreesRoot(agentDir), "project", "checkout");
+		mkdirSync(cwd, { recursive: true });
+		const manager = await SessionManager.create(cwd, join(agentDir, "sessions"));
+		const ref = manager.getSessionRef()!;
+		await manager.closePersistence();
+		if (missing) rmSync(cwd, { recursive: true });
+
+		const endpoint = createTestSocketEndpoint("volt-connector-checkout");
+		cleanups.push(endpoint.cleanup);
+		const requests: ControlRequest[] = [];
+		const server = await startControlServer({
+			socketPath: endpoint.socketPath,
+			version: VERSION,
+			handlers: {
+				onRequest(connection, request) {
+					requests.push(request);
+					if (request.type === "worktree_restore") {
+						mkdirSync(request.path, { recursive: true });
+						connection.send({ type: "ok", id: request.id });
+					} else {
+						connection.send({ type: "error", id: request.id, code: "open_failed", message: "Open reached" });
+					}
+				},
+			},
+		});
+		cleanups.push(() => server.close());
+		const healthy = { healthy: true, state: "healthy", socketPath: endpoint.socketPath, spawned: false } as const;
+		const tui = new DaemonConnector({
+			agentDir,
+			startup: { target: { kind: "session", sessionId: ref.sessionId, sessionDir: ref.sessionDirectory }, cwd },
+			spawn: spawnOptions(cwd),
+			daemon: {
+				ensure: async () => healthy,
+				probe: async () => healthy,
+				waitForExit: async () => "exited",
+				isServiceProcess: async () => false,
+			},
+		});
+		cleanups.push(() => tui.dispose());
+		const metadata = vi.spyOn(sessionMetadata, "findSessionInfoById");
+
+		await expect(tui.open({ kind: "startup" })).rejects.toThrow("Open reached");
+		expect(metadata).toHaveBeenCalledTimes(missing ? 1 : 0);
+		expect(requests.map((request) => request.type)).toEqual(
+			missing ? ["worktree_restore", "conversation_open"] : ["conversation_open"],
+		);
+		if (missing) expect(requests[0]).toMatchObject({ type: "worktree_restore", path: cwd, sessionRef: ref });
+	});
 
 	it("opens a stored conversation a move leads to where it is stored, another project's session directory", async () => {
 		const harness = await startHarness();
@@ -189,6 +306,64 @@ describe("the daemon connector", () => {
 		expect(await tui.hostRestarting()).toBe(true);
 		expect(shutdownRequested).not.toHaveBeenCalled();
 		expect(client.disconnected).toBe(true);
+	}, 60_000);
+});
+
+describe("a daemon connector per pane, two in one process", () => {
+	it("serves both panes' conversations at once, each client hearing only its own turn", async () => {
+		const harness = await startHarness();
+		const turns = overlappingTurns(2);
+		harness.faux.setResponses(turns.steps);
+		const left = await connect(connector(harness, harness.workspacePath));
+		const right = await connect(connector(harness, harness.workspacePath));
+		expect(left.conversation).toBeDefined();
+		expect(right.conversation).not.toBe(left.conversation);
+
+		await Promise.all([
+			left.promptAndWait("question from the left pane"),
+			right.promptAndWait("question from the right pane"),
+		]);
+		expect(turns.overlapped()).toBe(2);
+		expect(messageTexts(left, "user")).toEqual(["question from the left pane"]);
+		expect(messageTexts(left, "assistant")).toEqual(["answer for the left pane"]);
+		expect(messageTexts(right, "user")).toEqual(["question from the right pane"]);
+		expect(messageTexts(right, "assistant")).toEqual(["answer for the right pane"]);
+		expect((await harness.status()).workers.flatMap((worker) => worker.sessionIds)).toEqual(
+			expect.arrayContaining([left.conversation, right.conversation]),
+		);
+	}, 60_000);
+
+	it("moves one pane to a new session and closes it, leaving the other pane's conversation serving", async () => {
+		const harness = await startHarness();
+		harness.faux.setResponses([fauxAssistantMessage("the right pane still serves")]);
+		const leftPane = connector(harness, harness.workspacePath);
+		const left = await connect(leftPane);
+		const right = await connect(connector(harness, harness.workspacePath));
+		const rightConversation = right.conversation;
+
+		// /new in the left pane moves only its client.
+		const target = (await left.intent("new_session", {})).conversation;
+		await vi.waitFor(
+			() => {
+				expect(left.moving).toBeUndefined();
+				expect(left.conversation).toBe(target);
+			},
+			{ timeout: 15_000 },
+		);
+		expect(target).not.toBe(rightConversation);
+		expect(right.conversation).toBe(rightConversation);
+		expect(right.moving).toBeUndefined();
+
+		// Closing the left pane detaches its stream as quitting the TUI does; the right pane's stays attached.
+		leftPane.stopServing();
+		await leftPane.dispose();
+		await expect
+			.poll(async () => (await harness.status()).workers.reduce((sum, worker) => sum + worker.clients.local, 0), {
+				timeout: 10_000,
+			})
+			.toBe(1);
+		await right.promptAndWait("still there?");
+		expect(messageTexts(right, "assistant")).toEqual(["the right pane still serves"]);
 	}, 60_000);
 });
 
@@ -338,5 +513,153 @@ describe("the daemon connector against a daemon of another version (D7)", () => 
 			`The Volt daemon runs 0.0.0-other; this terminal runs ${VERSION}.`,
 		);
 		expect(daemon.requests.map((request) => request.type)).toEqual(["status", "shutdown"]);
+	});
+});
+
+describe("the daemon connector's wait for a daemon that has not finished starting", () => {
+	const WAITING = "Starting the Volt daemon's phone transport";
+	type Transport = { state: "starting" | "ready" | "degraded" | "unavailable"; unanswered?: boolean };
+
+	/**
+	 * A connector with its control connection to a daemon of this version, whose status reports
+	 * `transport` as its phone transport, or stays `unanswered`: `statuses` counts how often it was asked.
+	 */
+	async function connected(transport: Transport): Promise<{ tui: DaemonConnector; statuses(): number }> {
+		const endpoint = createTestSocketEndpoint("volt-connector-started");
+		cleanups.push(endpoint.cleanup);
+		let statuses = 0;
+		const server = await startControlServer({
+			socketPath: endpoint.socketPath,
+			version: VERSION,
+			handlers: {
+				onRequest: (connection, request) => {
+					if (request.type !== "status") {
+						connection.send({ type: "ok", id: request.id });
+						return;
+					}
+					statuses++;
+					if (transport.unanswered) return;
+					connection.send({
+						type: "status_result",
+						id: request.id,
+						version: VERSION,
+						protocolVersion: PROTOCOL_VERSION,
+						pid: 4242,
+						startedAtMs: 1,
+						environment: { source: "inherited", reason: "test" },
+						phoneConnections: 0,
+						remoteTransport: { state: transport.state },
+						workspaces: [],
+						clients: [],
+						revokedClients: [],
+						remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+						keepAwake: { enabled: false, state: "disabled" },
+						workers: [],
+					});
+				},
+			},
+		});
+		cleanups.push(() => server.close());
+		const ensured = { healthy: true, state: "healthy" as const, socketPath: endpoint.socketPath, spawned: false };
+		const tui = new DaemonConnector({
+			agentDir: dirname(endpoint.socketPath),
+			startup: { target: { kind: "new" }, cwd: process.cwd() },
+			spawn: spawnOptions(process.cwd()),
+			daemon: {
+				ensure: async () => ensured,
+				probe: async () => ensured,
+				waitForExit: async () => "exited",
+				isServiceProcess: async () => false,
+			},
+		});
+		cleanups.push(() => tui.dispose());
+		// The control connection an open makes, without a conversation to open.
+		await (tui as unknown as { connect(options: object): Promise<unknown> }).connect({});
+		return { tui, statuses: () => statuses };
+	}
+
+	it.each(["ready", "degraded", "unavailable"] as const)(
+		"does not wait for a daemon whose phone transport is %s",
+		async (state) => {
+			const { tui, statuses } = await connected({ state });
+			const onStatus = vi.fn();
+			await tui.started({ onStatus });
+			expect(statuses()).toBe(1);
+			expect(onStatus).not.toHaveBeenCalled();
+		},
+	);
+
+	it("waits while the phone transport starts, saying so, until it is ready", async () => {
+		const transport: Transport = { state: "starting" };
+		const { tui, statuses } = await connected(transport);
+		const onStatus = vi.fn();
+		let settled = false;
+		const waiting = tui.started({ onStatus }).then(() => {
+			settled = true;
+		});
+		await vi.waitFor(() => expect(statuses()).toBeGreaterThan(2), { timeout: 5_000 });
+		expect(settled).toBe(false);
+		expect(onStatus.mock.calls).toEqual([[WAITING]]);
+
+		transport.state = "ready";
+		await waiting;
+		expect(onStatus.mock.calls).toEqual([[WAITING], [undefined]]);
+	});
+
+	it("gives up on a phone transport still starting after 10 s", async () => {
+		const transport: Transport = { state: "starting" };
+		const { tui } = await connected(transport);
+		const onStatus = vi.fn();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			const waiting = tui.started({ onStatus });
+			await vi.waitFor(() => expect(onStatus).toHaveBeenCalledWith(WAITING), { timeout: 5_000 });
+			await vi.advanceTimersByTimeAsync(10_000);
+			await waiting;
+			expect(transport.state).toBe("starting");
+			expect(onStatus).toHaveBeenLastCalledWith(undefined);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("gives up after 10 s on a connected daemon that does not answer its status", async () => {
+		const { tui, statuses } = await connected({ state: "starting", unanswered: true });
+		const onStatus = vi.fn();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			let settled = false;
+			const waiting = tui.started({ onStatus }).then(() => {
+				settled = true;
+			});
+			await vi.waitFor(() => expect(statuses()).toBe(1), { timeout: 5_000 });
+			expect(settled).toBe(false);
+			await vi.advanceTimersByTimeAsync(10_000);
+			await waiting;
+			expect(statuses()).toBe(1);
+			expect(onStatus).not.toHaveBeenCalled();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("does not wait without a control connection, or once the TUI stopped", async () => {
+		const never = new DaemonConnector({
+			agentDir: tmpdir(),
+			startup: { target: { kind: "new" }, cwd: process.cwd() },
+			spawn: spawnOptions(process.cwd()),
+			daemon: {
+				ensure: async () => Promise.reject(new Error("never asked")),
+				probe: async () => Promise.reject(new Error("never asked")),
+				waitForExit: async () => "exited",
+				isServiceProcess: async () => false,
+			},
+		});
+		await never.started();
+
+		const { tui, statuses } = await connected({ state: "starting" });
+		tui.stopServing();
+		await tui.started();
+		expect(statuses()).toBe(0);
 	});
 });

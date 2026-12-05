@@ -142,32 +142,71 @@ func NewAppleVerifier(config AppleConfig) (*AppleVerifier, error) {
 	}, nil
 }
 
-func (v *AppleVerifier) VerifyEntitlement(
-	ctx context.Context,
+func (v *AppleVerifier) VerifyDevice(
+	_ context.Context,
 	proof Proof,
-) (Entitlement, error) {
-	verificationStartedAt := v.now().UTC()
+) (Device, error) {
 	appTransaction, proofHash, err := v.signedData.verifyAppTransaction(
 		proof.SignedAppTransaction,
 		proof.DeviceVerificationID,
 	)
 	if err != nil {
+		return Device{}, err
+	}
+	deviceID, _ := canonicalUUID(proof.DeviceVerificationID)
+	return Device{
+		ID:          deviceID,
+		Environment: appTransaction.ReceiptType,
+		ProofHash:   proofHash,
+	}, nil
+}
+
+func (v *AppleVerifier) SubscriptionProofHash(
+	device Device,
+	signedTransaction string,
+) ([sha256.Size]byte, error) {
+	_, proofHash, err := v.verifiedSubscription(device, signedTransaction)
+	return proofHash, err
+}
+
+func (v *AppleVerifier) verifiedSubscription(
+	device Device,
+	signedTransaction string,
+) (transactionPayload, [sha256.Size]byte, error) {
+	transaction, proofHash, err := v.signedData.verifySubscriptionTransaction(signedTransaction, device)
+	if err != nil {
+		return transactionPayload{}, [sha256.Size]byte{}, err
+	}
+	if transaction.SubscriptionGroupID != v.subscriptionGroupID ||
+		!v.productIDs[transaction.ProductID] ||
+		transaction.InAppOwnershipType != "PURCHASED" {
+		return transactionPayload{}, [sha256.Size]byte{}, ErrProofInvalid
+	}
+	return transaction, proofHash, nil
+}
+
+func (v *AppleVerifier) VerifySubscription(
+	ctx context.Context,
+	device Device,
+	signedTransaction string,
+) (Entitlement, error) {
+	verificationStartedAt := v.now().UTC()
+	transaction, proofHash, err := v.verifiedSubscription(device, signedTransaction)
+	if err != nil {
 		return Entitlement{}, err
 	}
+	// The device's copy can be stale; Apple's current status decides.
 	entitlement, err := v.resolveEntitlement(
 		ctx,
-		"approval",
-		appTransaction.AppTransactionID,
-		appTransaction.ReceiptType,
+		"subscription",
+		transaction.AppTransactionID,
+		transaction.Environment,
 		verificationStartedAt,
 	)
 	if err != nil {
 		return Entitlement{}, err
 	}
-	entitlement.ApprovalProofHash = proofHash
-	entitlement.ProofCreatedAt = time.UnixMilli(
-		appTransaction.ReceiptCreationDate,
-	).UTC()
+	entitlement.ProofHash = proofHash
 	return entitlement, nil
 }
 

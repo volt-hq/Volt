@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "sourceFingerprint": "74c8a0fa4ce3777aaf84fb86ab2cc8609d9ba1651e3efad7e4ac30ba320b6abf",
-  "cargoLockSha256": "c0a17eae0eaa818abaf1f69c4291e968e7246649ffaad1795189af05bf190b26",
+  "sourceFingerprint": "f7cec51d9a77ffee74db3bc797e85ba2da70fe9d8d2cd09a811895a51d5c73dc",
+  "cargoLockSha256": "c3d59f04c145daa7e8b84cfd43fac44cf84dc3065e66b46c373eb5741396f4a2",
   "packages": [
     {
       "name": "ambient-authority",
@@ -57,40 +57,40 @@
     },
     {
       "name": "cap-primitives",
-      "version": "4.0.2",
+      "version": "4.0.3",
       "declaredLicense": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "licenseFiles": [
         {
-          "path": "cap-primitives-4.0.2/LICENSE-APACHE",
+          "path": "cap-primitives-4.0.3/LICENSE-APACHE",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         },
         {
-          "path": "cap-primitives-4.0.2/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "path": "cap-primitives-4.0.3/LICENSE-Apache-2.0_WITH_LLVM-exception",
           "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
         },
         {
-          "path": "cap-primitives-4.0.2/LICENSE-MIT",
+          "path": "cap-primitives-4.0.3/LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
       ]
     },
     {
       "name": "cap-std",
-      "version": "4.0.2",
+      "version": "4.0.3",
       "declaredLicense": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "licenseFiles": [
         {
-          "path": "cap-std-4.0.2/LICENSE-APACHE",
+          "path": "cap-std-4.0.3/LICENSE-APACHE",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         },
         {
-          "path": "cap-std-4.0.2/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "path": "cap-std-4.0.3/LICENSE-Apache-2.0_WITH_LLVM-exception",
           "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
         },
         {
-          "path": "cap-std-4.0.2/LICENSE-MIT",
+          "path": "cap-std-4.0.3/LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
       ]
@@ -681,16 +681,16 @@
     },
     {
       "name": "pin-project-lite",
-      "version": "0.2.17",
+      "version": "0.2.19",
       "declaredLicense": "Apache-2.0 OR MIT",
       "license": "Apache-2.0 OR MIT",
       "licenseFiles": [
         {
-          "path": "pin-project-lite-0.2.17/LICENSE-APACHE",
+          "path": "pin-project-lite-0.2.19/LICENSE-APACHE",
           "sha256": "0d542e0c8804e39aa7f37eb00da5a762149dc682d7829451287e11b938e94594"
         },
         {
-          "path": "pin-project-lite-0.2.17/LICENSE-MIT",
+          "path": "pin-project-lite-0.2.19/LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
       ]
@@ -777,20 +777,20 @@
     },
     {
       "name": "rustix",
-      "version": "1.1.4",
+      "version": "1.1.6",
       "declaredLicense": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "license": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
       "licenseFiles": [
         {
-          "path": "rustix-1.1.4/LICENSE-APACHE",
+          "path": "rustix-1.1.6/LICENSE-APACHE",
           "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
         },
         {
-          "path": "rustix-1.1.4/LICENSE-Apache-2.0_WITH_LLVM-exception",
+          "path": "rustix-1.1.6/LICENSE-Apache-2.0_WITH_LLVM-exception",
           "sha256": "268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5"
         },
         {
-          "path": "rustix-1.1.4/LICENSE-MIT",
+          "path": "rustix-1.1.6/LICENSE-MIT",
           "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
         }
       ]

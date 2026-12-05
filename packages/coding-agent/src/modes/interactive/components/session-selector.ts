@@ -427,7 +427,7 @@ class SessionList implements Component, Focusable {
 		const lines: string[] = [];
 
 		// Render search input
-		lines.push(...this.searchInput.render(width).lines);
+		for (const line of this.searchInput.render(width).lines) lines.push(line);
 		lines.push(""); // Blank line after search
 
 		if (this.filteredSessions.length === 0) {

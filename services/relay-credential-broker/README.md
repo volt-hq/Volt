@@ -60,17 +60,21 @@ Each app can revoke itself. The host can revoke one app endpoint or the complete
 1. The daemon generates and durably stores a `vpc_` claim secret and `vrr_` host refresh secret.
 2. The daemon creates a bootstrap claim with its node ID and the SHA-256 hashes of those secrets. The broker returns only `claimId` and `expiresAt`.
 3. The reviewed app-facing pairing payload carries `claimId`, never either plaintext daemon secret.
-4. The app generates and stores its own `vrr_` refresh secret, obtains a limited-use App Check token, obtains an App Store-signed device-bound AppTransaction, and approves the claim with its endpoint node ID, refresh-secret hash, signed AppTransaction, and device-verification ID.
-5. The broker verifies Apple's certificate chain, receipt signed time and device digest; verifies a fresh request-bound App Attest assertion and atomically consumes its challenge/counter; queries the App Store Server API; and accepts only configured Volt Pro products in active or billing-grace state. Approval atomically moves the subscription to this daemon, revoking every refresh key on the previously bound daemon, then returns only the new app access JWT.
+4. The app generates and stores its own `vrr_` refresh secret, obtains a limited-use App Check token, obtains an App Store-signed device-bound AppTransaction and its device-signed Volt Pro Transaction, and approves the claim with its endpoint node ID, refresh-secret hash, both signed proofs, and device-verification ID.
+5. The broker verifies Apple's certificate chains, signed times and device digests; verifies a fresh request-bound App Attest assertion and atomically consumes its challenge/counter; queries the App Store Server API for the identity the Volt Pro Transaction names; and creates the grant only for configured Volt Pro products in active or billing-grace state. Approval atomically makes that subscription the new daemon's payer, revoking every refresh key on a daemon that previously held it, then returns only the new app access JWT.
 6. The daemon polls exchange with its claim secret and receives only a host access JWT. Its pre-persisted host refresh secret is now active, and it records the approved app node/endpoint.
 7. The daemon consumes the pairing secret only from that broker-approved app node. Each endpoint presents its own access JWT to the relay, which requires JWT `sub` to equal the Iroh-handshake-proven endpoint ID.
 
 ### Later phone pairing
 
 1. The daemon creates a claim authenticated by its existing host refresh secret.
-2. The app approves with a new app endpoint node ID and app refresh-secret hash.
+2. The app approves with a new app endpoint node ID and app refresh-secret hash. It needs no subscription while the computer's payer is active; an active one it presents becomes the grant's payer, which is how a lapsed computer is relinked.
 3. The broker adds the app endpoint to the existing grant.
 4. Exchange returns the same host endpoint/grant IDs and identifies the newly approved app endpoint.
+
+### Linking a subscription
+
+A paired phone can make its active Volt Pro subscription the computer's payer at any time, for example after renewing under another App Store account. It calls `/v1/grant/subscription` with its app refresh secret, a fresh App Attest assertion and its device-signed Volt Pro Transaction. The newest link or pairing wins; a daemon that held the subscription is revoked.
 
 Refresh never returns or changes the refresh secret. It issues a new access JWT and extends the endpoint's inactivity expiry. Suspended subscriptions record a no-JWT heartbeat so a running daemon does not lose pairing authority during a long lapse. Refresh also reconciles cached Apple status when inactive or past the configured freshness interval, recovering missed renewal, refund, or revocation notifications without putting Apple in the relay data path. A separate, fixed one-hour cooldown limits refresh-triggered reconciliation attempts per Apple identity across all endpoints, replicas, and restarts. PostgreSQL reserves each attempt before calling Apple; failures and cancelled requests consume the cooldown without changing successful-verification time. During cooldown, refresh skips Apple and uses cached entitlement state: active service retains normal JWT throttling, while inactive service returns `402` and records its no-JWT heartbeat. An admitted inactive attempt that encounters an Apple outage returns `503` after its heartbeat; subsequent cooldown requests return cached `402`. Renewal notifications can restore service immediately without waiting for cooldown expiry. Exact approval/exchange retries preserve endpoint and grant identity while issuing a fresh access JWT.
 
@@ -143,14 +147,17 @@ The service uses Application Default Credentials. Its runtime identity needs per
 | Route | Authorization | Result |
 | --- | --- | --- |
 | `POST /v1/pairing-claims` | None for bootstrap | Creates a claim from `{hostNodeId,claimSecretHash,hostRefreshTokenHash}`. |
-| `POST /v1/pairing-claims` | Host refresh bearer | Creates a later-pairing claim from `{claimSecretHash}` under the existing grant. |
-| `POST /v1/pairing-claims/{id}/approve` | Exactly one limited-use App Check header, Apple proof and App Attest assertion | Approves the request-bound fields described in [the design](../../packages/coding-agent/docs/managed-relay-credentials-design.md#approve-claim) and returns app endpoint metadata plus an access JWT. A newer daemon claim moves the subscription and revokes the previous grant. |
+| `POST /v1/pairing-claims` | Host refresh bearer | Creates a later-pairing claim from `{claimSecretHash}` under the existing grant, whatever the grant's subscription status. |
+| `POST /v1/pairing-claims/{id}/approve` | Exactly one limited-use App Check header, Apple proof and App Attest assertion | Approves the request-bound fields described in [the design](../../packages/coding-agent/docs/managed-relay-credentials-design.md#approve-claim) and returns app endpoint metadata plus an access JWT. Bootstrap requires an active subscription proof; an active proof on a later pairing links it as the payer, and a later pairing without one requires the grant's payer to be active. A newer claim moves the subscription and revokes the previous grant. |
 | `POST /v1/pairing-claims/{id}/exchange` | Claim-secret bearer | Returns `202` while pending, then host/app endpoint metadata plus a host access JWT. |
 | `POST /v1/app-store/notifications` | Apple-signed V2 payload | Verifies `{signedPayload}`, reconciles current Apple status, and durably updates the entitlement. Configure this as the App Store Server Notifications V2 URL. |
-| `POST /v1/tokens/refresh` | Endpoint refresh bearer | Extends inactivity and returns a new access JWT only while the bound subscription is active or in billing grace. Inactive subscriptions return `402 subscription_inactive` without deleting refresh authority, with `Retry-After` of 15 seconds while the grant's host has been without service for under a day, 5 minutes for under a week, and one hour after that. Body must be empty. |
+| `POST /v1/tokens/refresh` | Endpoint refresh bearer | Extends inactivity and returns a new access JWT only while the bound subscription is active or in billing grace. Inactive subscriptions return `402 subscription_inactive` without deleting refresh authority, with `Retry-After: 15` regardless of suspension duration; Apple reconciliation retains its independent one-hour cooldown. Body must be empty. |
+| `POST /v1/relay-access/status` | Endpoint refresh bearer | Read-only cached `subscriptionState` (`active` includes billing grace, or `inactive`), observation time, and 15-second polling interval. Does not issue tokens, renew inactivity, contact Apple, or attest daemon presence. Empty body. |
 | `POST /v1/tokens/revoke` | Endpoint refresh bearer | Idempotently revokes that app endpoint; a host endpoint revokes the complete grant. |
 | `POST /v1/grant/endpoints/revoke` | Host refresh bearer | Idempotently revokes one app `{endpointId}` in the host's grant. |
 | `POST /v1/grant/revoke` | Host refresh bearer | Idempotently revokes the complete daemon identity grant. Body must be empty. |
+| `POST /v1/grant/subscription/challenge` | App refresh bearer and exactly one limited-use App Check header | Issues a single-use `link` challenge for the bearer's endpoint. See [Link subscription](../../packages/coding-agent/docs/managed-relay-credentials-design.md#link-subscription). |
+| `POST /v1/grant/subscription` | App refresh bearer, exactly one limited-use App Check header, Apple proofs and App Attest assertion | Makes the presented active Volt Pro subscription the payer of the bearer's grant and returns `{subscriptionState,entitledUntil}`. |
 | `GET /.well-known/jwks.json` | Public | Returns active and retiring Ed25519 public verification keys. |
 | `GET /livez` | Public | Returns process liveness without checking dependencies. |
 | `GET /readyz` | Public | Returns readiness only while PostgreSQL is reachable. |
@@ -240,6 +247,8 @@ cd services/relay-credential-broker
 
 Cloud Run is private by default. The deployed canary uses `VOLT_CREDENTIAL_CANARY_PUBLIC=1` after the original custom domain became certificate-ready and the single-instance public request budgets were active. Normal confirmed simulator enrollment, broker approval/exchange, relayed reconnect after app cold start, app endpoint revocation, and host grant revocation have passed against the deployed stack. The script never deletes infrastructure, rotates database authority, or changes DNS.
 
+Build and deploy from a clean checkout of the merged commit: the image tag is the checkout's `HEAD`, so building from a branch ships a pre-merge image. `deploy` replaces every environment variable, so it needs the `VOLT_APP_STORE_CANARY_*` identifiers and `VOLT_CREDENTIAL_CANARY_PUBLIC=1` for the public canary; copy the current values from the live revision. After `gcloud run deploy`, the script routes all traffic to the latest revision, overriding any pin to a named revision. A revision that fails startup fails the deploy and never takes traffic. To roll back, run `gcloud run services update-traffic relay-credential-broker-canary --region us-central1 --project volt-3fae7 --to-revisions <revision>=100`; the next deploy clears that pin. A binary that predates migrations a newer revision applied cannot start against that database.
+
 `credentials-canary.volt-cli.dev` maps to the canary Cloud Run service. Authoritative DNS for `credentials.volt-cli.dev` points to the separate production HTTPS load balancer. Cloud Run retains a dormant production-hostname mapping to the canary service as rollback metadata, but it is not in the authoritative DNS path. Each broker revision still has one scalar `VOLT_CREDENTIAL_ISSUER` and one scalar `VOLT_CREDENTIAL_AUDIENCE`; request hostname does not select claims, and dual issuer/audience operation is unsupported.
 
 The canary authority cutover completed on 2026-08-23:
@@ -263,6 +272,26 @@ The production authority cutover completed on 2026-08-23:
 - Fresh simulator enrollment passed explicit identity confirmation, temporary App Check debug-token approval and revocation, broker approval/exchange, independently verified node-bound 900-second EdDSA JWT claims, explicit refresh, cold app relaunch with fresh authenticated RPC connections, app endpoint revocation, host grant revocation, revoked-refresh denial, and local authority cleanup.
 
 Production rollback must retain the production database and key authority. DNS rollback to the canary service or restoring the pre-strict relay binary is invalid after production grants exist.
+
+### Production deploys
+
+There is no production deploy script. Deploy the exact image digest accepted on canary and change nothing else; production traffic stays pinned to a named revision.
+
+1. Check whether the image adds migrations (`internal/database/migrations`) the production database lacks. If it does, take an on-demand backup first: `gcloud sql backups create --instance volt-relay-credentials-production --project volt-3fae7 --description "pre-deploy <commit>"`. Once the new revision starts, earlier binaries cannot start against the migrated database, so rollback needs a restore.
+2. Create the revision without traffic, changing only the image:
+
+   ```sh
+   gcloud run services update relay-credential-broker-production \
+     --region us-central1 --project volt-3fae7 \
+     --image us-central1-docker.pkg.dev/volt-3fae7/relay-services/relay-credential-broker-canary@sha256:<digest> \
+     --revision-suffix prod-<commit> --no-traffic
+   ```
+
+3. Confirm the revision is Ready (startup runs migrations and fails on any mismatch) and that its issuer, audience, and KMS key version are unchanged.
+4. Move traffic: `gcloud run services update-traffic relay-credential-broker-production --region us-central1 --project volt-3fae7 --to-revisions relay-credential-broker-production-prod-<commit>=100`.
+5. Through `https://credentials.volt-cli.dev`, confirm `/readyz` and `/.well-known/jwks.json` return 200 with the production key and an unknown route returns 404.
+
+Revision `relay-credential-broker-production-prod-28d599d5a` (2026-12-04, migrations 0006 and 0007) followed this procedure after on-demand backup `1796392932543`.
 
 ### Production cost suspension
 
@@ -309,7 +338,7 @@ The dashboard covers pairing outcomes and logs, broker status and latency, Cloud
 | `VOLT_APP_STORE_PRIVATE_KEY` | required in Apple mode | App Store Server API `.p8` private key from Secret Manager. Never log it. |
 | `VOLT_APP_STORE_KEY_ID` | required in Apple mode | App Store Server API key ID. |
 | `VOLT_APP_STORE_ISSUER_ID` | required in Apple mode | App Store Connect issuer ID. |
-| `VOLT_APP_ATTEST_APP_ID` | required in Apple mode | Exact signing App ID prefix plus bundle ID, verified against the signed release artifact. When signed metadata is present, canary requires TestFlight category 2 and production requires App Store category 4. Valid objects without iOS 27 extensions retain all nonce/signature checks; see [rollout requirements](PAIRING-ATTESTATION.md). |
+| `VOLT_APP_ATTEST_APP_ID` | required in Apple mode | Exact signing App ID prefix plus bundle ID, verified against the signed release artifact. When signed metadata is present, canary requires TestFlight category 2 or developer-signed category 3 and production requires App Store category 4. Valid objects without iOS 27 extensions retain all nonce/signature checks; see [rollout requirements](PAIRING-ATTESTATION.md). |
 | `VOLT_APP_STORE_BUNDLE_ID` | `com.hansjm10.volt` | Exact bundle identifier accepted in Apple-signed data. |
 | `VOLT_APP_STORE_APP_APPLE_ID` | required in Apple mode | Numeric App Store app identifier. |
 | `VOLT_APP_STORE_SUBSCRIPTION_GROUP_ID` | required in Apple mode | Exact Volt Pro subscription-group identifier. |

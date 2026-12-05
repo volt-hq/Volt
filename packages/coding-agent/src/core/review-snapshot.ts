@@ -1,11 +1,15 @@
 import { Buffer } from "node:buffer";
-import type { ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
+import type { Stats } from "node:fs";
+import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnProcess } from "../utils/child-process.ts";
 import { terminateProcessTree } from "../utils/shell.ts";
+import { normalizeReviewPath, reviewPathFromBytes, reviewPathToUtf8 } from "./review-path.ts";
+
+export { normalizeReviewPath } from "./review-path.ts";
+
 import {
 	type CodeHostProvider,
 	type PullRequestFetchPlan,
@@ -112,12 +116,13 @@ export interface ReviewSnapshotListOptions {
 export interface ReviewSnapshotSearchOptions {
 	revision: ReviewSnapshotRevision;
 	query: string;
+	/** A file or directory to search within; the whole tree when omitted. */
 	prefix?: string;
 	ignoreCase?: boolean;
-	fileIndex?: number;
-	lineIndex?: number;
+	/** The matches to skip before the page: how many the pages before it returned. */
+	offset?: number;
+	/** The most matches a page returns. */
 	limit: number;
-	maxFiles: number;
 	signal?: AbortSignal;
 }
 
@@ -129,10 +134,7 @@ export interface ReviewSnapshotSearchMatch {
 
 export interface ReviewSnapshotSearchResult {
 	matches: ReviewSnapshotSearchMatch[];
-	filesScanned: number;
-	skippedPaths: Array<{ path: string; reason: string }>;
-	nextFileIndex: number;
-	nextLineIndex: number;
+	/** Whether the search reached its end; `false` when more matches follow this page. */
 	complete: boolean;
 }
 
@@ -146,10 +148,27 @@ export interface ReviewSnapshot {
 	branchBase?: ReviewBranchBase;
 	changedFiles: ReviewChangedFile[];
 	root: string;
+	/** The repository's Git common directory, its symlinks resolved: the same in every worktree of the repository. */
+	commonDirectory: string;
 	readFile(revision: ReviewSnapshotRevision, path: string): Promise<ReviewSnapshotFile | undefined>;
 	listFiles(options?: ReviewSnapshotListOptions): Promise<ReviewSnapshotTreeEntry[]>;
+	/**
+	 * One page of the lines that contain `query`, a literal string, found by `git grep` on the revision's tree and in
+	 * its order. Git's rules apply: a file with a NUL among its first 8,000 bytes is binary and is not searched, a file
+	 * of any size is, and `ignoreCase` folds letters outside ASCII only where Git has a UTF-8 locale. A match's text
+	 * is the first 500 characters of its line.
+	 */
 	search(options: ReviewSnapshotSearchOptions): Promise<ReviewSnapshotSearchResult>;
 	materializeHead(): Promise<string>;
+	/**
+	 * Return `directory`, a checkout {@link materializeHead} made, to the reviewed head: tracked files restored and
+	 * untracked ones removed, nested repositories included, while ignored ones (what a setup installed) stay. The same
+	 * goes inside every populated submodule, nested ones included, whether initialized or a repository a setup cloned
+	 * there: each is returned to the commit the head records and stays populated, and one not populated is left alone.
+	 * Rejects when the checkout's Git directory, or a submodule's, is outside the checkout or shared with another.
+	 * Aborting `signal` stops it and rejects, leaving the checkout only partly reset.
+	 */
+	resetHead(directory: string, signal?: AbortSignal): Promise<void>;
 	dispose(): Promise<void>;
 }
 
@@ -221,20 +240,17 @@ interface SnapshotInit {
 const CANONICAL_GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const DEFAULT_DIFF_CONTEXT_LINES = 3;
 const MAX_STABLE_CAPTURE_ATTEMPTS = 3;
-const SEARCH_PATH_CHUNK_MAX_COUNT = 256;
-const SEARCH_PATH_CHUNK_MAX_BYTES = 24 * 1024;
-const SEARCH_MANIFEST_MAX_ENTRIES = 250_000;
-const SEARCH_MANIFEST_MAX_PATH_BYTES = 16 * 1024 * 1024;
-const SEARCH_MANIFEST_CACHE_MAX_ENTRIES = 2;
-const SEARCH_RESULT_MAX_MATCHES = 250_000;
-const SEARCH_RESULT_MAX_BYTES = 64 * 1024 * 1024;
-const SEARCH_RESULT_CACHE_MAX_ENTRIES = 16;
-const SEARCH_RESULT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
-const SEARCH_RESULT_CACHE_MAX_ENTRY_BYTES = 8 * 1024 * 1024;
-const SEARCH_READ_MAX_BYTES = 256 * 1024 * 1024;
-const SEARCH_FALLBACK_READ_MAX_BYTES = 64 * 1024 * 1024;
-const GIT_BINARY_PROBE_BYTES = 8_000;
-const REVIEW_BINARY_PROBE_BYTES = 8_192;
+/**
+ * Git reads a blob as binary when a NUL is among its first 8,000 bytes (`buffer_is_binary`). `git grep -I` on a tree
+ * object decides by that alone, so file reads decide the same way and agree with search.
+ */
+const BINARY_PROBE_BYTES = 8_000;
+/** A search match shows at most this many characters of its line. */
+const SEARCH_MATCH_TEXT_MAX_CHARS = 500;
+/** The bytes of a matching line kept to cut that text from: 500 characters are at most 1,500 bytes of UTF-8. */
+const SEARCH_MATCH_TEXT_KEEP_BYTES = 2_048;
+/** The most a match's path and line number may take in `git grep` output. */
+const SEARCH_MATCH_HEADER_MAX_BYTES = 64 * 1024;
 const DEFAULT_REVIEW_SNAPSHOT_LIMITS: ReviewSnapshotLimits = {
 	maxMetadataBytes: 32 * 1024 * 1024,
 	maxStderrBytes: 64 * 1024,
@@ -380,6 +396,92 @@ function runCommand(
 	});
 }
 
+/**
+ * Run a command whose stdout is read as it arrives and never held whole. `onStdout` returns `false` to stop the
+ * command early; aborting `signal` or passing the stderr limit stops it too. Stopping ends the command's process
+ * tree, and the result settles only once the process has closed. A stopped command's exit code says nothing about
+ * it. Rejects with whatever `onStdout` throws, after stopping the command.
+ */
+function streamCommand(
+	command: string,
+	args: string[],
+	cwd: string,
+	options: {
+		env?: Record<string, string>;
+		signal?: AbortSignal;
+		maxStderrBytes: number;
+		onStdout: (chunk: Buffer) => boolean;
+	},
+): Promise<Pick<CommandResult, "exitCode" | "stderr" | "failure">> {
+	return new Promise((resolveResult, rejectResult) => {
+		const proc = spawnProcess(command, args, {
+			cwd,
+			stdio: ["ignore", "pipe", "pipe"],
+			env: options.env ? { ...process.env, ...options.env } : process.env,
+		});
+		let stderr: Buffer[] = [];
+		let stderrBytes = 0;
+		let failure: CommandOutputLimitFailure | undefined;
+		let readError: { error: unknown } | undefined;
+		let stopped = false;
+		let terminationPromise: Promise<void> | undefined;
+		let finishing = false;
+		const stop = (): void => {
+			stopped = true;
+			// A process that already exited has no tree left to end, and its id may by now be another's.
+			if (terminationPromise || proc.exitCode !== null || proc.signalCode !== null) return;
+			terminationPromise = proc.pid
+				? terminateProcessTree(proc.pid, () => proc.exitCode !== null || proc.signalCode !== null)
+				: Promise.resolve().then(() => {
+						proc.kill();
+					});
+		};
+		const finish = (exitCode: number | null, processError?: string): void => {
+			if (finishing) return;
+			finishing = true;
+			const settle = (): void => {
+				options.signal?.removeEventListener("abort", stop);
+				if (readError) {
+					rejectResult(readError.error);
+					return;
+				}
+				resolveResult({
+					exitCode,
+					stderr: processError ?? Buffer.concat(stderr, stderrBytes).toString("utf8"),
+					...(failure ? { failure } : {}),
+				});
+			};
+			if (terminationPromise) void terminationPromise.then(settle, settle);
+			else settle();
+		};
+		proc.stdout?.on("data", (data: Buffer) => {
+			if (stopped) return;
+			try {
+				if (!options.onStdout(data)) stop();
+			} catch (error) {
+				readError = { error };
+				stop();
+			}
+		});
+		proc.stderr?.on("data", (data: Buffer) => {
+			if (failure) return;
+			stderrBytes += data.length;
+			if (stderrBytes <= options.maxStderrBytes) {
+				stderr.push(data);
+				return;
+			}
+			failure = { kind: "output-limit", stream: "stderr", limit: options.maxStderrBytes };
+			stderr = [];
+			stderrBytes = 0;
+			stop();
+		});
+		proc.on("error", (error) => finish(null, error.message));
+		proc.on("close", (code) => finish(code));
+		options.signal?.addEventListener("abort", stop, { once: true });
+		if (options.signal?.aborted) stop();
+	});
+}
+
 async function git(
 	source: Pick<GitSource, "cwd" | "env" | "limits" | "signal">,
 	args: string[],
@@ -402,7 +504,7 @@ function text(result: CommandResult): string {
 	return result.stdout.toString("utf8");
 }
 
-function commandError(result: CommandResult): string {
+function commandError(result: Pick<CommandResult, "stderr" | "failure">): string {
 	if (result.failure) {
 		return `${result.failure.stream} exceeded the ${formatByteLimit(result.failure.limit)} capture limit`;
 	}
@@ -491,6 +593,22 @@ async function repositoryObjectDirectory(
 	throwIfResolutionCancelled(signal);
 	throwIfOutputLimited("git rev-parse failed", result);
 	return result.ok ? text(result).trim() || undefined : undefined;
+}
+
+async function repositoryCommonDirectory(
+	cwd: string,
+	limits: ReviewSnapshotLimits,
+	signal?: AbortSignal,
+): Promise<string | undefined> {
+	const result = await runCommand(
+		"git",
+		["rev-parse", "--path-format=absolute", "--git-common-dir"],
+		cwd,
+		commandOptions(limits, signal),
+	);
+	throwIfOutputLimited("git rev-parse failed", result);
+	const directory = result.ok ? text(result).trim() : "";
+	return directory ? await realpath(directory) : undefined;
 }
 
 async function repositoryObjectFormat(
@@ -1474,21 +1592,35 @@ interface NameStatusEntry {
 	status: ReviewChangedFileStatus;
 }
 
+function nulRecords(stdout: Buffer): Buffer[] {
+	if (stdout.length > 0 && stdout.at(-1) !== 0) throw new Error("Git returned a truncated NUL-delimited record.");
+	const records: Buffer[] = [];
+	let start = 0;
+	for (let index = 0; index < stdout.length; index++) {
+		if (stdout[index] !== 0) continue;
+		records.push(stdout.subarray(start, index));
+		start = index + 1;
+	}
+	return records;
+}
+
 function parseNameStatus(stdout: Buffer): NameStatusEntry[] {
-	const tokens = stdout.toString("utf8").split("\0");
+	const tokens = nulRecords(stdout);
 	const entries: NameStatusEntry[] = [];
+	const seen = new Set<string>();
 	let index = 0;
 	while (index < tokens.length) {
-		const statusToken = tokens[index++];
-		if (!statusToken) continue;
-		if (statusToken.startsWith("R") || statusToken.startsWith("C")) {
-			const previousPath = tokens[index++];
-			const path = tokens[index++];
-			if (previousPath && path) entries.push({ path, previousPath, status: statusFromGit(statusToken) });
-			continue;
-		}
-		const path = tokens[index++];
-		if (path) entries.push({ path, status: statusFromGit(statusToken) });
+		const statusToken = tokens[index++]!.toString("ascii");
+		if (!/^(?:[ADMT]|[RC][0-9]{1,3})$/.test(statusToken)) throw new Error("git diff returned an invalid status.");
+		const first = tokens[index++];
+		if (!first) throw new Error("git diff returned a missing path.");
+		const previousPath = /^[RC]/.test(statusToken) ? reviewPathFromBytes(first) : undefined;
+		const pathBytes = previousPath ? tokens[index++] : first;
+		if (!pathBytes) throw new Error("git diff returned a missing rename path.");
+		const path = reviewPathFromBytes(pathBytes);
+		if (seen.has(path)) throw new Error("git diff returned a duplicate path.");
+		seen.add(path);
+		entries.push({ path, ...(previousPath ? { previousPath } : {}), status: statusFromGit(statusToken) });
 	}
 	return entries;
 }
@@ -1506,22 +1638,22 @@ function numstatKey(path: string, previousPath?: string): string {
 }
 
 function parseNumstat(stdout: Buffer): Map<string, NumstatEntry> {
-	const tokens = stdout.toString("utf8").split("\0");
+	const tokens = nulRecords(stdout);
 	const entries = new Map<string, NumstatEntry>();
 	let index = 0;
 	while (index < tokens.length) {
 		const token = tokens[index++];
-		if (!token) continue;
-		const firstTab = token.indexOf("\t");
-		const secondTab = firstTab < 0 ? -1 : token.indexOf("\t", firstTab + 1);
+		if (!token) throw new Error("git diff --numstat returned a missing record.");
+		const firstTab = token.indexOf(9);
+		const secondTab = firstTab < 0 ? -1 : token.indexOf(9, firstTab + 1);
 		if (firstTab < 0 || secondTab < 0) throw new Error("git diff --numstat returned malformed output.");
-		const additionsText = token.slice(0, firstTab);
-		const deletionsText = token.slice(firstTab + 1, secondTab);
+		const additionsText = token.subarray(0, firstTab).toString("ascii");
+		const deletionsText = token.subarray(firstTab + 1, secondTab).toString("ascii");
 		const binary = additionsText === "-" && deletionsText === "-";
 		const additions = binary ? 0 : Number(additionsText);
 		const deletions = binary ? 0 : Number(deletionsText);
 		if (
-			(!binary && (additionsText === "-" || deletionsText === "-")) ||
+			(!binary && (!/^[0-9]+$/.test(additionsText) || !/^[0-9]+$/.test(deletionsText))) ||
 			!Number.isSafeInteger(additions) ||
 			additions < 0 ||
 			!Number.isSafeInteger(deletions) ||
@@ -1529,15 +1661,16 @@ function parseNumstat(stdout: Buffer): Map<string, NumstatEntry> {
 		) {
 			throw new Error("git diff --numstat returned invalid line counts.");
 		}
-		let path = token.slice(secondTab + 1);
+		let pathBytes = token.subarray(secondTab + 1);
 		let previousPath: string | undefined;
-		if (!path) {
-			previousPath = tokens[index++];
-			path = tokens[index++] ?? "";
+		if (pathBytes.length === 0) {
+			const previous = tokens[index++];
+			const current = tokens[index++];
+			if (!previous || !current) throw new Error("git diff --numstat returned malformed rename paths.");
+			previousPath = reviewPathFromBytes(previous);
+			pathBytes = current;
 		}
-		if (!path || (previousPath !== undefined && !previousPath)) {
-			throw new Error("git diff --numstat returned malformed rename paths.");
-		}
+		const path = reviewPathFromBytes(pathBytes);
 		const entry = {
 			path,
 			...(previousPath ? { previousPath } : {}),
@@ -1554,23 +1687,20 @@ function parseNumstat(stdout: Buffer): Map<string, NumstatEntry> {
 
 interface ParsedReviewSnapshotTree {
 	entries: Map<string, ReviewSnapshotTreeEntry>;
+	directories: Map<string, ReviewSnapshotTreeEntry>;
 	pathspecUnsafeEntries: Set<ReviewSnapshotTreeEntry>;
 }
 
 function parseTree(stdout: Buffer): ParsedReviewSnapshotTree {
 	const entries = new Map<string, ReviewSnapshotTreeEntry>();
 	const pathspecUnsafeEntries = new Set<ReviewSnapshotTreeEntry>();
-	let start = 0;
-	while (start < stdout.length) {
-		const nul = stdout.indexOf(0, start);
-		const token = stdout.subarray(start, nul < 0 ? stdout.length : nul);
-		start = nul < 0 ? stdout.length : nul + 1;
-		if (token.length === 0) continue;
+	const directories = new Map<string, ReviewSnapshotTreeEntry>();
+	for (const token of nulRecords(stdout)) {
 		const tab = token.indexOf(9);
-		if (tab < 0) continue;
+		if (tab < 0) throw new Error("git ls-tree returned malformed metadata.");
 		const metadata = token.subarray(0, tab).toString("utf8").split(/\s+/);
 		const pathBytes = token.subarray(tab + 1);
-		const path = pathBytes.toString("utf8");
+		const path = reviewPathFromBytes(pathBytes);
 		const [mode, type, oid, sizeText] = metadata;
 		if (
 			!mode ||
@@ -1578,7 +1708,7 @@ function parseTree(stdout: Buffer): ParsedReviewSnapshotTree {
 			!oid ||
 			!CANONICAL_GIT_OBJECT_ID_PATTERN.test(oid)
 		) {
-			continue;
+			throw new Error("git ls-tree returned invalid object metadata.");
 		}
 		const size = sizeText && sizeText !== "-" ? Number(sizeText) : undefined;
 		const entry: ReviewSnapshotTreeEntry = {
@@ -1588,10 +1718,12 @@ function parseTree(stdout: Buffer): ParsedReviewSnapshotTree {
 			oid,
 			...(Number.isSafeInteger(size) && size !== undefined && size >= 0 ? { size } : {}),
 		};
-		entries.set(path, entry);
-		if (!Buffer.from(path, "utf8").equals(pathBytes)) pathspecUnsafeEntries.add(entry);
+		if (entries.has(path) || directories.has(path)) throw new Error("git ls-tree returned a duplicate path.");
+		if (type === "tree") directories.set(path, entry);
+		else entries.set(path, entry);
+		if (reviewPathToUtf8(path) === undefined) pathspecUnsafeEntries.add(entry);
 	}
-	return { entries, pathspecUnsafeEntries };
+	return { entries, directories, pathspecUnsafeEntries };
 }
 
 function collectLineRanges(lines: number[]): ReviewSnapshotLineRange[] {
@@ -1630,15 +1762,24 @@ function parseHunks(path: string, patch: string): ReviewSnapshotHunk[] {
 			const line = lines[index] ?? "";
 			if (line.startsWith("diff --git ")) break;
 			hunkLines.push(line);
+			if (line === "" && index === lines.length - 1) {
+				index++;
+				break;
+			}
 			if (line.startsWith("-")) {
 				baseLines.push(oldLine++);
 			} else if (line.startsWith("+")) {
 				headLines.push(newLine++);
-			} else if (!line.startsWith("\\")) {
+			} else if (line.startsWith(" ") || line === "") {
 				oldLine++;
 				newLine++;
+			} else if (!line.startsWith("\\")) {
+				throw new Error("git diff returned malformed hunk content.");
 			}
 			index++;
+		}
+		if (oldLine - oldStart !== oldCount || newLine - newStart !== newCount) {
+			throw new Error("git diff returned a truncated or malformed hunk.");
 		}
 		const patchText = hunkLines.join("\n");
 		const id = createHash("sha256")
@@ -1666,7 +1807,7 @@ function parseHunks(path: string, patch: string): ReviewSnapshotHunk[] {
 }
 
 function isBinary(content: Buffer): boolean {
-	return content.subarray(0, Math.min(content.length, REVIEW_BINARY_PROBE_BYTES)).includes(0);
+	return content.subarray(0, Math.min(content.length, BINARY_PROBE_BYTES)).includes(0);
 }
 
 function countLines(content: Buffer): number {
@@ -1677,626 +1818,346 @@ function countLines(content: Buffer): number {
 	return lines;
 }
 
-type SearchManifestEntryKind = "text" | "unclassified" | "empty" | "binary" | "symlink" | "oversized" | "unavailable";
-
-interface SearchManifestEntry {
-	entry: ReviewSnapshotTreeEntry;
-	kind: SearchManifestEntryKind;
-	pathspecSafe: boolean;
-	reason?: string;
-}
-
-interface SearchManifest {
-	tree: string;
-	entries: SearchManifestEntry[];
-}
-
-interface SearchComputation {
-	result: ReviewSnapshotSearchResult;
-	retainedBytes: number;
-}
-
-interface SearchCacheEntry {
-	computation: SearchComputation;
-	bytes: number;
-}
-
-interface SearchInflight {
-	key: string;
-	controller: AbortController;
-	promise: Promise<SearchComputation>;
-	waiters: number;
-	settled: boolean;
-}
-
-interface SearchBlobRequest {
-	oid: string;
-	size: number;
-}
-
-interface SearchBlobReadState {
-	contents: Map<string, Buffer | undefined>;
-	readBytes: number;
-	fallbackOids: Set<string>;
-	fallbackBytes: number;
-}
-
-interface SearchPathChunks {
-	chunks: string[][];
-	fallbackPaths: Set<string>;
-}
-
-interface GitGrepPathResult {
-	matches: Set<string>;
-	fallbackPaths: Set<string>;
-}
-
 function searchAbortError(): Error {
 	return new Error("Review snapshot search was aborted.");
-}
-
-function throwIfSearchAborted(signal: AbortSignal): void {
-	if (signal.aborted) throw searchAbortError();
 }
 
 function searchTree(identity: ReviewSnapshotIdentity, revision: ReviewSnapshotRevision): string {
 	return revision === "base" ? identity.baseTree : identity.headTree;
 }
 
-function literalSearchPathspec(path: string): string {
-	return `:(top,literal)${path}`;
+/** Whether Git, run with `env`, reads text as UTF-8: the locale variable it consults names that encoding. */
+function gitLocaleIsUtf8(env: NodeJS.ProcessEnv): boolean {
+	return /utf-?8/i.test(env.LC_ALL || env.LC_CTYPE || env.LANG || "");
 }
 
-function chunkSearchPaths(paths: string[]): SearchPathChunks {
-	const chunks: string[][] = [];
-	const fallbackPaths = new Set<string>();
-	let chunk: string[] = [];
-	let bytes = 0;
-	for (const path of paths) {
-		const pathBytes = Buffer.byteLength(literalSearchPathspec(path), "utf8") + 1;
-		if (pathBytes > SEARCH_PATH_CHUNK_MAX_BYTES) {
-			fallbackPaths.add(path);
-			continue;
-		}
-		if (
-			chunk.length > 0 &&
-			(chunk.length >= SEARCH_PATH_CHUNK_MAX_COUNT || bytes + pathBytes > SEARCH_PATH_CHUNK_MAX_BYTES)
-		) {
-			chunks.push(chunk);
-			chunk = [];
-			bytes = 0;
-		}
-		chunk.push(path);
-		bytes += pathBytes;
-	}
-	if (chunk.length > 0) chunks.push(chunk);
-	return { chunks, fallbackPaths };
-}
+/**
+ * Reads `git grep -z -n` output: records of `<name> NUL <line> NUL <text> LF`. A name may hold a line feed and a
+ * text a NUL, so the fields are read in turn rather than split on either byte. Only the head of a text is kept, so
+ * a line of any length costs a bounded amount of memory.
+ */
+class GrepRecordReader {
+	private field: "name" | "line" | "text" = "name";
+	private parts: Buffer[] = [];
+	private partBytes = 0;
+	private headerBytes = 0;
+	private name: Buffer = Buffer.alloc(0);
+	private line = 0;
+	private readonly onRecord: (name: Buffer, line: number, text: Buffer) => boolean;
 
-function parseGitGrepPaths(stdout: Buffer, tree: string, allowedPaths: ReadonlySet<string>): string[] {
-	if (stdout.length === 0) return [];
-	if (stdout.at(-1) !== 0) throw new Error("git grep returned a non-NUL-terminated path list.");
-	const prefix = `${tree}:`;
-	const paths: string[] = [];
-	let start = 0;
-	for (let index = 0; index < stdout.length; index++) {
-		if (stdout[index] !== 0) continue;
-		const token = stdout.subarray(start, index).toString("utf8");
-		start = index + 1;
-		if (!token.startsWith(prefix)) throw new Error("git grep returned a path outside the requested snapshot tree.");
-		const path = token.slice(prefix.length);
-		if (!allowedPaths.has(path)) throw new Error(`git grep returned an unexpected snapshot path: ${path}`);
-		paths.push(path);
-	}
-	return paths;
-}
-
-async function gitGrepPaths(
-	source: GitSource,
-	tree: string,
-	paths: string[],
-	options: {
-		pattern: string;
-		binaryMode: "exclude" | "text";
-		ignoreCase?: boolean;
-		perl?: boolean;
-		optional?: boolean;
-		signal: AbortSignal;
-	},
-): Promise<GitGrepPathResult | undefined> {
-	const matches = new Set<string>();
-	const { chunks, fallbackPaths } = chunkSearchPaths(paths);
-	for (const chunk of chunks) {
-		throwIfSearchAborted(options.signal);
-		const allowedPaths = new Set(chunk);
-		const result = await runCommand(
-			"git",
-			[
-				"grep",
-				"--no-color",
-				"--full-name",
-				options.perl ? "-P" : "-F",
-				options.binaryMode === "text" ? "--text" : "-I",
-				"-l",
-				"-z",
-				...(options.ignoreCase ? ["-i"] : []),
-				"-e",
-				options.pattern,
-				tree,
-				"--",
-				...chunk.map(literalSearchPathspec),
-			],
-			source.cwd,
-			{
-				env: {
-					...source.env,
-					GIT_LITERAL_PATHSPECS: "0",
-					GIT_GLOB_PATHSPECS: "0",
-					GIT_NOGLOB_PATHSPECS: "0",
-					GIT_ICASE_PATHSPECS: "0",
-					...(options.perl ? { LC_ALL: "C" } : {}),
-				},
-				signal: options.signal,
-				maxStdoutBytes: source.limits.maxMetadataBytes,
-				maxStderrBytes: source.limits.maxStderrBytes,
-			},
-		);
-		throwIfSearchAborted(options.signal);
-		if (result.failure) {
-			if (options.optional) return undefined;
-			throw new Error(`git grep failed: ${commandError(result)}`);
-		}
-		if (result.exitCode === 1) {
-			if (result.stdout.length > 0) throw new Error("git grep returned output with a no-match exit status.");
-			continue;
-		}
-		if (result.exitCode !== 0) {
-			if (options.optional) return undefined;
-			throw new Error(`git grep failed: ${commandError(result)}`);
-		}
-		for (const path of parseGitGrepPaths(result.stdout, tree, allowedPaths)) matches.add(path);
-		if (matches.size > SEARCH_MANIFEST_MAX_ENTRIES) {
-			throw new Error(`Review snapshot search exceeded the ${SEARCH_MANIFEST_MAX_ENTRIES} path result limit.`);
-		}
-	}
-	return { matches, fallbackPaths };
-}
-
-async function buildSearchManifest(
-	source: GitSource,
-	identity: ReviewSnapshotIdentity,
-	treeEntries: Map<string, ReviewSnapshotTreeEntry>,
-	pathspecUnsafeEntries: ReadonlySet<ReviewSnapshotTreeEntry>,
-	revision: ReviewSnapshotRevision,
-	prefix: string,
-	signal: AbortSignal,
-): Promise<SearchManifest> {
-	throwIfSearchAborted(signal);
-	const entries = [...treeEntries.values()]
-		.filter(
-			(entry) => entry.type === "blob" && (!prefix || entry.path === prefix || entry.path.startsWith(`${prefix}/`)),
-		)
-		.sort((left, right) => left.path.localeCompare(right.path));
-	if (entries.length > SEARCH_MANIFEST_MAX_ENTRIES) {
-		throw new Error(`Review snapshot search manifest exceeds the ${SEARCH_MANIFEST_MAX_ENTRIES} file limit.`);
-	}
-	const pathBytes = entries.reduce((total, entry) => total + Buffer.byteLength(entry.path, "utf8"), 0);
-	if (pathBytes > SEARCH_MANIFEST_MAX_PATH_BYTES) {
-		throw new Error(
-			`Review snapshot search manifest paths exceed the ${formatByteLimit(SEARCH_MANIFEST_MAX_PATH_BYTES)} limit.`,
-		);
-	}
-	const tree = searchTree(identity, revision);
-	const ordinaryEntries = entries.filter(
-		(entry) =>
-			entry.mode !== "120000" &&
-			entry.size !== undefined &&
-			entry.size > 0 &&
-			entry.size <= source.limits.maxBlobBytes,
-	);
-	const pathspecEntries = ordinaryEntries.filter((entry) => !pathspecUnsafeEntries.has(entry));
-	const classification = await gitGrepPaths(
-		source,
-		tree,
-		pathspecEntries.map((entry) => entry.path),
-		{ pattern: "", binaryMode: "exclude", signal },
-	);
-	if (!classification) throw new Error("git grep did not return a required classification set.");
-	const ambiguousEntries = pathspecEntries.filter(
-		(entry) =>
-			classification.fallbackPaths.has(entry.path) ||
-			!classification.matches.has(entry.path) ||
-			(entry.size ?? 0) > GIT_BINARY_PROBE_BYTES,
-	);
-	const nulPaths = await gitGrepPaths(
-		source,
-		tree,
-		ambiguousEntries.map((entry) => entry.path),
-		{ pattern: "\\x00", binaryMode: "text", perl: true, optional: true, signal },
-	);
-	const ambiguousPaths = new Set<string>();
-	const binaryPaths = new Set<string>();
-	for (const entry of ordinaryEntries) {
-		if (pathspecUnsafeEntries.has(entry) || classification.fallbackPaths.has(entry.path)) {
-			ambiguousPaths.add(entry.path);
-			continue;
-		}
-		if (classification.matches.has(entry.path) && (entry.size ?? 0) <= GIT_BINARY_PROBE_BYTES) continue;
-		if (nulPaths === undefined || nulPaths.fallbackPaths.has(entry.path)) {
-			ambiguousPaths.add(entry.path);
-			continue;
-		}
-		if (!nulPaths.matches.has(entry.path)) continue;
-		if ((entry.size ?? 0) <= REVIEW_BINARY_PROBE_BYTES) binaryPaths.add(entry.path);
-		else ambiguousPaths.add(entry.path);
-	}
-	return {
-		tree,
-		entries: entries.map((entry): SearchManifestEntry => {
-			const pathspecSafe = !pathspecUnsafeEntries.has(entry);
-			if (entry.size === undefined) {
-				return {
-					entry,
-					kind: "unavailable",
-					pathspecSafe,
-					reason: "Git did not report a blob size, so the file was not read.",
-				};
-			}
-			if (entry.size > source.limits.maxBlobBytes) {
-				return {
-					entry,
-					kind: "oversized",
-					pathspecSafe,
-					reason: `Blob size ${entry.size} bytes exceeds the ${formatByteLimit(source.limits.maxBlobBytes)} snapshot read limit.`,
-				};
-			}
-			if (entry.mode === "120000") return { entry, kind: "symlink", pathspecSafe };
-			if (entry.size === 0) return { entry, kind: "empty", pathspecSafe };
-			if (binaryPaths.has(entry.path)) {
-				return { entry, kind: "binary", pathspecSafe, reason: "Binary content was not searched." };
-			}
-			if (ambiguousPaths.has(entry.path)) return { entry, kind: "unclassified", pathspecSafe };
-			return { entry, kind: "text", pathspecSafe };
-		}),
-	};
-}
-
-function directGitSearchQuery(query: string): boolean {
-	for (let index = 0; index < query.length; index++) {
-		const code = query.charCodeAt(index);
-		if (code === 0 || code === 10 || code > 0x7f) return false;
-	}
-	return true;
-}
-
-function searchBlobBatchBytes(request: SearchBlobRequest): number {
-	return request.oid.length + 1 + 4 + 1 + String(request.size).length + 1 + request.size + 1;
-}
-
-interface SearchBlobProcessResult {
-	exitCode: number | null;
-}
-
-class SearchBlobReader {
-	private process: ChildProcess | undefined;
-	private processResult: Promise<SearchBlobProcessResult> | undefined;
-	private processError: Error | undefined;
-	private inputError: Error | undefined;
-	private outputError: Error | undefined;
-	private outputEnded = false;
-	private outputChunks: Buffer[] = [];
-	private outputBytes = 0;
-	private outputLimit = 0;
-	private outputWaiter: (() => void) | undefined;
-	private stderrChunks: Buffer[] = [];
-	private stderrBytes = 0;
-	private stderrLimited = false;
-	private closing = false;
-
-	private readonly source: GitSource;
-	private readonly state: SearchBlobReadState;
-	private readonly fallbackOids: ReadonlySet<string>;
-	private readonly signal: AbortSignal;
-
-	constructor(source: GitSource, state: SearchBlobReadState, fallbackOids: ReadonlySet<string>, signal: AbortSignal) {
-		this.source = source;
-		this.state = state;
-		this.fallbackOids = fallbackOids;
-		this.signal = signal;
+	/** `onRecord` returns `false` to stop reading. */
+	constructor(onRecord: (name: Buffer, line: number, text: Buffer) => boolean) {
+		this.onRecord = onRecord;
 	}
 
-	async read(entry: ReviewSnapshotTreeEntry): Promise<Buffer | undefined> {
-		if (this.state.contents.has(entry.oid)) return this.state.contents.get(entry.oid);
-		if (entry.size === undefined) {
-			throw new Error("Review snapshot search could not schedule a selected blob read.");
-		}
-		const request = { oid: entry.oid, size: entry.size };
-		const maxBatchBytes = Math.max(this.source.limits.maxMetadataBytes, this.source.limits.maxBlobBytes + 256);
-		if (searchBlobBatchBytes(request) > maxBatchBytes) {
-			throw new Error(`Snapshot blob ${request.oid} exceeds the bounded batch-read output limit.`);
-		}
-		this.reserve(request);
-		throwIfSearchAborted(this.signal);
-		this.outputLimit = maxBatchBytes;
-		const process = this.start();
-		try {
-			await new Promise<void>((resolveWrite, reject) => {
-				try {
-					process.stdin?.write(`${request.oid}\n`, (error) => {
-						if (error) reject(error);
-						else resolveWrite();
-					});
-				} catch (error) {
-					reject(error);
-				}
-			});
-			throwIfSearchAborted(this.signal);
-			const content = await this.readResponse(request);
-			throwIfSearchAborted(this.signal);
-			this.state.contents.set(request.oid, content);
-			this.outputLimit = 0;
-			return content;
-		} catch (error) {
-			process.kill();
-			throw error;
-		}
+	/** Whether the output read so far ends between two records. */
+	get atRecordBoundary(): boolean {
+		return this.field === "name" && this.headerBytes === 0;
 	}
 
-	async close(): Promise<void> {
-		if (this.closing) return;
-		this.closing = true;
-		if (!this.process || !this.processResult) return;
-		throwIfSearchAborted(this.signal);
-		this.process.stdin?.end();
-		const result = await this.processResult;
-		throwIfSearchAborted(this.signal);
-		this.throwOutputError();
-		if (this.outputBytes > 0) throw new Error("git cat-file --batch returned unexpected trailing output.");
-		this.throwProcessFailure(result);
-	}
-
-	async dispose(): Promise<void> {
-		this.closing = true;
-		if (!this.process || !this.processResult) return;
-		this.process.stdin?.destroy();
-		this.process.kill();
-		await this.processResult;
-	}
-
-	private reserve(request: SearchBlobRequest): void {
-		const readBytes = this.state.readBytes + request.size;
-		if (!Number.isSafeInteger(readBytes) || readBytes > SEARCH_READ_MAX_BYTES) {
-			throw new Error(
-				`Review snapshot search blob reads exceed the ${formatByteLimit(SEARCH_READ_MAX_BYTES)} aggregate limit.`,
-			);
-		}
-		let fallbackBytes = this.state.fallbackBytes;
-		const reserveFallback = this.fallbackOids.has(request.oid) && !this.state.fallbackOids.has(request.oid);
-		if (reserveFallback) {
-			const fallbackLimit = Math.min(SEARCH_FALLBACK_READ_MAX_BYTES, this.source.limits.maxMetadataBytes);
-			fallbackBytes += request.size;
-			if (!Number.isSafeInteger(fallbackBytes) || fallbackBytes > fallbackLimit) {
-				throw new Error(
-					`Review snapshot semantic fallback exceeds the ${formatByteLimit(fallbackLimit)} aggregate read limit.`,
-				);
-			}
-		}
-		this.state.readBytes = readBytes;
-		if (reserveFallback) {
-			this.state.fallbackOids.add(request.oid);
-			this.state.fallbackBytes = fallbackBytes;
-		}
-	}
-
-	private start(): ChildProcess {
-		if (this.process) return this.process;
-		const child = spawnProcess("git", ["cat-file", "--batch"], {
-			cwd: this.source.cwd,
-			env: this.source.env ? { ...process.env, ...this.source.env } : process.env,
-			stdio: ["pipe", "pipe", "pipe"],
-			signal: this.signal,
-		});
-		if (!child.stdin || !child.stdout || !child.stderr) {
-			child.kill();
-			throw new Error("git cat-file --batch did not provide the required pipes.");
-		}
-		this.process = child;
-		child.stdin.on("error", (error) => {
-			this.inputError = error;
-			this.wakeOutput();
-		});
-		child.stdout.on("data", (data: Buffer) => {
-			if (this.outputError) return;
-			if (this.outputLimit === 0) {
-				this.outputError = new Error("git cat-file --batch returned unexpected trailing output.");
-				child.kill();
-				this.wakeOutput();
-				return;
-			}
-			const nextBytes = this.outputBytes + data.length;
-			if (!Number.isSafeInteger(nextBytes) || nextBytes > this.outputLimit) {
-				this.outputError = new Error(
-					`git cat-file --batch failed: stdout exceeded the ${formatByteLimit(this.outputLimit)} capture limit`,
-				);
-				child.kill();
-				this.wakeOutput();
-				return;
-			}
-			this.outputChunks.push(data);
-			this.outputBytes = nextBytes;
-			this.wakeOutput();
-		});
-		const finishOutput = (): void => {
-			this.outputEnded = true;
-			this.wakeOutput();
-		};
-		child.stdout.once("end", finishOutput);
-		child.stdout.once("close", finishOutput);
-		child.stdout.once("error", (error) => {
-			this.outputError = error;
-			finishOutput();
-		});
-		child.stderr.on("data", (data: Buffer) => {
-			if (this.stderrLimited) return;
-			this.stderrBytes += data.length;
-			if (this.stderrBytes > this.source.limits.maxStderrBytes) {
-				this.stderrLimited = true;
-				this.stderrChunks = [];
-				child.kill();
-				return;
-			}
-			this.stderrChunks.push(data);
-		});
-		this.processResult = new Promise((resolveResult) => {
-			child.once("error", (error) => {
-				this.processError = error;
-				this.wakeOutput();
-			});
-			child.once("close", (exitCode) => {
-				finishOutput();
-				resolveResult({ exitCode });
-			});
-		});
-		return child;
-	}
-
-	private async readResponse(request: SearchBlobRequest): Promise<Buffer | undefined> {
-		const expectedHeader = `${request.oid} blob ${request.size}`;
-		const missingHeader = `${request.oid} missing`;
-		const header = await this.readHeader(Math.max(expectedHeader.length, missingHeader.length));
-		if (header === missingHeader) {
-			if (this.outputBytes > 0) throw new Error("git cat-file --batch returned unexpected trailing output.");
-			return undefined;
-		}
-		if (header !== expectedHeader) {
-			throw new Error(`git cat-file --batch returned unexpected metadata for ${request.oid}.`);
-		}
-		const response = await this.readBytesExactly(request.size + 1, request.oid);
-		if (response.at(-1) !== 10) {
-			throw new Error(`git cat-file --batch returned truncated content for ${request.oid}.`);
-		}
-		if (this.outputBytes > 0) throw new Error("git cat-file --batch returned unexpected trailing output.");
-		return response.subarray(0, request.size);
-	}
-
-	private async readHeader(maxBytes: number): Promise<string> {
-		while (true) {
-			this.throwOutputError();
-			const newline = this.findOutputByte(10);
-			if (newline >= 0) {
-				if (newline > maxBytes) throw new Error("git cat-file --batch returned unexpected object metadata.");
-				const header = this.takeOutputBytes(newline).toString("utf8");
-				this.takeOutputBytes(1);
-				return header;
-			}
-			if (this.outputBytes > maxBytes) {
-				throw new Error("git cat-file --batch returned unexpected object metadata.");
-			}
-			if (this.outputEnded || this.processError) {
-				await this.throwUnexpectedEnd("git cat-file --batch returned a truncated object header.");
-			}
-			await this.waitForOutputChange(this.outputBytes);
-		}
-	}
-
-	private async readBytesExactly(bytes: number, oid: string): Promise<Buffer> {
-		while (this.outputBytes < bytes) {
-			this.throwOutputError();
-			if (this.outputEnded || this.processError) {
-				await this.throwUnexpectedEnd(`git cat-file --batch returned truncated content for ${oid}.`);
-			}
-			await this.waitForOutputChange(this.outputBytes);
-		}
-		return this.takeOutputBytes(bytes);
-	}
-
-	private async waitForOutputChange(previousBytes: number): Promise<void> {
-		while (this.outputBytes === previousBytes && !this.outputEnded && !this.outputError && !this.processError) {
-			await new Promise<void>((resolveWait) => {
-				this.outputWaiter = resolveWait;
-			});
-		}
-		this.throwOutputError();
-	}
-
-	private async throwUnexpectedEnd(message: string): Promise<never> {
-		throwIfSearchAborted(this.signal);
-		if (!this.processResult) throw new Error(message);
-		const result = await this.processResult;
-		throwIfSearchAborted(this.signal);
-		this.throwProcessFailure(result);
-		throw new Error(message);
-	}
-
-	private throwOutputError(): void {
-		if (this.outputError) throw this.outputError;
-	}
-
-	private throwProcessFailure(result: SearchBlobProcessResult): void {
-		if (this.stderrLimited) {
-			throw new Error(
-				`git cat-file --batch failed: stderr exceeded the ${formatByteLimit(this.source.limits.maxStderrBytes)} capture limit`,
-			);
-		}
-		const processError = this.processError ?? this.inputError;
-		if (processError) throw new Error(`git cat-file --batch failed: ${processError.message}`);
-		if (result.exitCode !== 0) {
-			const stderr = Buffer.concat(this.stderrChunks, this.stderrBytes).toString("utf8").trim();
-			throw new Error(`git cat-file --batch failed: ${stderr || "command exited unsuccessfully"}`);
-		}
-	}
-
-	private findOutputByte(byte: number): number {
-		let offset = 0;
-		for (const chunk of this.outputChunks) {
-			const index = chunk.indexOf(byte);
-			if (index >= 0) return offset + index;
-			offset += chunk.length;
-		}
-		return -1;
-	}
-
-	private takeOutputBytes(bytes: number): Buffer {
-		const parts: Buffer[] = [];
-		let remaining = bytes;
-		while (remaining > 0) {
-			const chunk = this.outputChunks[0];
-			if (!chunk) throw new Error("git cat-file --batch output accounting failed.");
-			if (chunk.length <= remaining) {
-				parts.push(chunk);
-				this.outputChunks.shift();
-				remaining -= chunk.length;
+	/** Read more output. Returns `false` once `onRecord` has asked to stop. Throws on output that is not records. */
+	push(chunk: Buffer): boolean {
+		let start = 0;
+		while (start < chunk.length) {
+			const inText = this.field === "text";
+			const end = chunk.indexOf(inText ? 10 : 0, start);
+			let piece = chunk.subarray(start, end < 0 ? chunk.length : end);
+			if (inText) {
+				piece = piece.subarray(0, SEARCH_MATCH_TEXT_KEEP_BYTES - this.partBytes);
 			} else {
-				parts.push(chunk.subarray(0, remaining));
-				this.outputChunks[0] = chunk.subarray(remaining);
-				remaining = 0;
+				this.headerBytes += piece.length;
+				if (this.headerBytes > SEARCH_MATCH_HEADER_MAX_BYTES) {
+					throw new Error(
+						`git grep returned a match whose path exceeds ${formatByteLimit(SEARCH_MATCH_HEADER_MAX_BYTES)}.`,
+					);
+				}
+			}
+			if (piece.length > 0) {
+				this.parts.push(piece);
+				this.partBytes += piece.length;
+			}
+			if (end < 0) return true;
+			start = end + 1;
+			const value = Buffer.concat(this.parts, this.partBytes);
+			this.parts = [];
+			this.partBytes = 0;
+			if (this.field === "name") {
+				this.name = value;
+				this.field = "line";
+			} else if (this.field === "line") {
+				const digits = value.toString("latin1");
+				if (!/^[1-9][0-9]{0,14}$/.test(digits)) {
+					throw new Error("git grep returned a match without a line number.");
+				}
+				this.line = Number(digits);
+				this.field = "text";
+			} else {
+				this.field = "name";
+				this.headerBytes = 0;
+				if (!this.onRecord(this.name, this.line, value)) return false;
 			}
 		}
-		this.outputBytes -= bytes;
-		return parts.length === 1 ? (parts[0] ?? Buffer.alloc(0)) : Buffer.concat(parts, bytes);
-	}
-
-	private wakeOutput(): void {
-		const waiter = this.outputWaiter;
-		this.outputWaiter = undefined;
-		waiter?.();
+		return true;
 	}
 }
 
-function searchComputationResult(computation: SearchComputation): ReviewSnapshotSearchResult {
-	return {
-		...computation.result,
-		matches: computation.result.matches.map((match) => ({ ...match })),
-		skippedPaths: computation.result.skippedPaths.map((skipped) => ({ ...skipped })),
+/**
+ * One page of the lines in the resolved tree/blob scope that contain `query`, in Git's order: one `git grep`
+ * addressed by object ID, read as it prints and stopped once the page is full. Git decides what matches. It does not search a
+ * binary file, one with a NUL among its first 8,000 bytes: for a tree object it never consults `.gitattributes`.
+ * A page skips the `offset` matches before it, so a later page costs a scan of what precedes it.
+ */
+async function searchTreePage(
+	source: GitSource,
+	scope: { oid: string; path: string; type: "tree" | "blob" },
+	options: { query: string; ignoreCase: boolean; offset: number; limit: number },
+	signal: AbortSignal,
+): Promise<ReviewSnapshotSearchResult> {
+	if (signal.aborted) throw searchAbortError();
+	const env: Record<string, string> = {
+		...source.env,
+		// Isolate Git's pathspec settings even though this search is addressed entirely by object ID.
+		GIT_LITERAL_PATHSPECS: "0",
+		GIT_GLOB_PATHSPECS: "0",
+		GIT_NOGLOB_PATHSPECS: "0",
+		GIT_ICASE_PATHSPECS: "0",
 	};
+	// Git folds the case of letters outside ASCII only in a UTF-8 locale.
+	if (options.ignoreCase && !gitLocaleIsUtf8({ ...process.env, ...env })) env.LC_ALL = "C.UTF-8";
+	const namePrefix = Buffer.from(scope.type === "tree" ? `${scope.oid}:` : scope.oid, "ascii");
+	const page: ReviewSnapshotSearchResult = { matches: [], complete: true };
+	let seen = 0;
+	const reader = new GrepRecordReader((name, line, text) => {
+		if (
+			!name.subarray(0, namePrefix.length).equals(namePrefix) ||
+			(scope.type === "blob" && name.length !== namePrefix.length)
+		) {
+			throw new Error("git grep returned a match outside the requested snapshot object.");
+		}
+		const relative = scope.type === "tree" ? reviewPathFromBytes(name.subarray(namePrefix.length)) : "";
+		const path = relative ? (scope.path ? `${scope.path}/${relative}` : relative) : scope.path;
+		if (seen++ < options.offset) return true;
+		if (page.matches.length === options.limit) {
+			page.complete = false;
+			return false;
+		}
+		page.matches.push({
+			path,
+			line,
+			text: text.toString("utf8").slice(0, SEARCH_MATCH_TEXT_MAX_CHARS),
+		});
+		return true;
+	});
+	const result = await streamCommand(
+		"git",
+		[
+			"grep",
+			// Whatever the repository or the user configures, the output keeps one shape.
+			"--no-color",
+			"--full-name",
+			"--no-column",
+			"--no-recurse-submodules",
+			"--no-textconv",
+			"-I",
+			"-n",
+			"-z",
+			"-F",
+			...(options.ignoreCase ? ["-i"] : []),
+			"-e",
+			options.query,
+			scope.oid,
+			"--",
+		],
+		source.cwd,
+		{
+			env,
+			signal,
+			maxStderrBytes: source.limits.maxStderrBytes,
+			onStdout: (chunk) => reader.push(chunk),
+		},
+	);
+	if (signal.aborted) throw searchAbortError();
+	// Git exits 1 when nothing matched. A page that filled stopped Git itself, so its exit code says nothing.
+	if (result.failure || (page.complete && result.exitCode !== 0 && result.exitCode !== 1)) {
+		throw new Error(`git grep failed: ${commandError(result)}`);
+	}
+	if (page.complete && !reader.atRecordBoundary) throw new Error("git grep returned a truncated match.");
+	return page;
 }
 
-function assertSearchResultBytes(retainedBytes: number): void {
-	if (retainedBytes > SEARCH_RESULT_MAX_BYTES) {
-		throw new Error(
-			`Review snapshot search results exceed the ${formatByteLimit(SEARCH_RESULT_MAX_BYTES)} retained result limit.`,
-		);
-	}
+/**
+ * Read raw file-pair identity first, then bounded patch sections in the same Git queue order.
+ *
+ * A file over the blob limit is already unsupported, so its patch would only be read and thrown away. Git is told
+ * that limit as `core.bigFileThreshold`: it prints `Binary files differ` for a blob larger than that instead of
+ * diffing it. The raw records are the same either way, and so are the name-status and numstat runs, which do not
+ * get the setting. Git still diffs a large blob whose content it had loaded to score a rename or copy against a
+ * blob of similar size; that patch is read and dropped as before.
+ */
+async function readTreePatches(
+	source: GitSource,
+	baseTree: string,
+	headTree: string,
+	files: ReviewChangedFile[],
+): Promise<void> {
+	if (files.length === 0) return;
+	const byPath = new Map(files.map((file) => [file.path, file]));
+	const seen = new Set<string>();
+	const sections: ReviewChangedFile[] = [];
+	let metadataBytes = 0;
+	let raw = true;
+	let header: RegExpMatchArray | undefined;
+	let previousPath: string | undefined;
+	let parts: Buffer[] = [];
+	let keptBytes = 0;
+	let lineBytes = 0;
+	let sectionIndex = -1;
+	let current: ReviewChangedFile | undefined;
+	let patchParts: Buffer[] = [];
+	let patchBytes = 0;
+	let retainedBytes = 0;
+	const finishFile = (): void => {
+		if (!current?.reviewable) return;
+		if (patchBytes > source.limits.maxPatchBytes) {
+			current.unsupportedReason = `Text patch exceeds the ${formatByteLimit(source.limits.maxPatchBytes)} per-file review limit.`;
+		} else {
+			const hunks = parseHunks(current.path, Buffer.concat(patchParts).toString("utf8"));
+			const bytes = hunks.reduce((total, hunk) => total + Buffer.byteLength(hunk.patch, "utf8"), 0);
+			if (retainedBytes + bytes > source.limits.maxRetainedPatchBytes) {
+				current.unsupportedReason = `Text patch exceeds the ${formatByteLimit(source.limits.maxRetainedPatchBytes)} aggregate review budget.`;
+			} else if (hunks.length === 0) {
+				current.unsupportedReason = "The change has no textual diff hunk (for example, a mode-only change).";
+			} else {
+				current.hunks = hunks;
+				retainedBytes += bytes;
+			}
+		}
+		current.reviewable = current.unsupportedReason === undefined;
+	};
+	const patchLine = (line: Buffer, bytes: number): void => {
+		if (line.subarray(0, 11).equals(Buffer.from("diff --git "))) {
+			const next = sections[++sectionIndex];
+			if (!next) throw new Error("git diff returned an unexpected patch section.");
+			if (next !== current) {
+				finishFile();
+				current = next;
+				patchParts = [];
+				patchBytes = 0;
+			}
+		}
+		if (!current) throw new Error("git diff returned patch text without a file-pair record.");
+		patchBytes += bytes;
+		if (current.reviewable && patchBytes <= source.limits.maxPatchBytes) patchParts.push(line);
+		else patchParts = [];
+	};
+	const rawRecord = (record: Buffer): void => {
+		if (!header) {
+			if (record.length === 0) {
+				if (seen.size !== files.length) throw new Error("git diff omitted a raw file-pair record.");
+				raw = false;
+				return;
+			}
+			header =
+				record
+					.toString("utf8")
+					.match(
+						/^:([0-7]{6}) ([0-7]{6}) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-9a-f]{40}|[0-9a-f]{64}) ([ADMT]|[RC][0-9]{1,3})$/,
+					) ?? undefined;
+			if (!header) throw new Error("git diff returned malformed raw metadata.");
+			return;
+		}
+		const path = reviewPathFromBytes(record);
+		if (/^[RC]/.test(header[5]) && previousPath === undefined) {
+			previousPath = path;
+			return;
+		}
+		const file = byPath.get(path);
+		if (
+			!file ||
+			seen.has(path) ||
+			file.previousPath !== previousPath ||
+			file.status !== statusFromGit(header[5]) ||
+			header[1] !== (file.base?.mode ?? "000000") ||
+			header[2] !== (file.head?.mode ?? "000000") ||
+			(file.base ? header[3] !== file.base.oid : /[^0]/.test(header[3])) ||
+			(file.head ? header[4] !== file.head.oid : /[^0]/.test(header[4]))
+		) {
+			throw new Error("git diff raw identity does not match the snapshot inventory.");
+		}
+		seen.add(path);
+		sections.push(file);
+		// Git emits a deletion and an addition for a change between file types.
+		if (file.status === "type-changed") sections.push(file);
+		header = undefined;
+		previousPath = undefined;
+	};
+	const result = await streamCommand(
+		"git",
+		[
+			"-c",
+			`core.bigFileThreshold=${source.limits.maxBlobBytes}`,
+			"diff",
+			"--raw",
+			"-z",
+			"--patch",
+			"--no-abbrev",
+			"--full-index",
+			"--no-color",
+			"--no-relative",
+			"--no-textconv",
+			"--no-ext-diff",
+			"--submodule=short",
+			"--src-prefix=a/",
+			"--dst-prefix=b/",
+			"--output-indicator-new=+",
+			"--output-indicator-old=-",
+			"--output-indicator-context= ",
+			`--unified=${DEFAULT_DIFF_CONTEXT_LINES}`,
+			"--find-renames",
+			baseTree,
+			headTree,
+			"--",
+		],
+		source.cwd,
+		{
+			env: source.env,
+			signal: source.signal,
+			maxStderrBytes: source.limits.maxStderrBytes,
+			onStdout: (chunk) => {
+				let start = 0;
+				while (start < chunk.length) {
+					const end = chunk.indexOf(raw ? 0 : 10, start);
+					const piece = chunk.subarray(start, end < 0 ? chunk.length : end + (raw ? 0 : 1));
+					if (raw) {
+						metadataBytes += piece.length + (end < 0 ? 0 : 1);
+						if (metadataBytes > source.limits.maxMetadataBytes)
+							throw new Error("git diff raw metadata exceeded its capture limit.");
+					}
+					lineBytes += piece.length;
+					const keep = raw ? piece : piece.subarray(0, Math.max(64, source.limits.maxPatchBytes) - keptBytes);
+					if (keep.length > 0) {
+						parts.push(keep);
+						keptBytes += keep.length;
+					}
+					if (end < 0) break;
+					const value = Buffer.concat(parts, keptBytes);
+					parts = [];
+					keptBytes = 0;
+					const bytes = lineBytes;
+					lineBytes = 0;
+					if (raw) rawRecord(value);
+					else patchLine(value, bytes);
+					start = end + 1;
+				}
+				return true;
+			},
+		},
+	);
+	throwIfResolutionCancelled(source.signal);
+	if (result.failure || result.exitCode !== 0) throw new Error(`git diff failed: ${commandError(result)}`);
+	if (raw || lineBytes !== 0 || sectionIndex + 1 !== sections.length)
+		throw new Error("git diff returned a truncated patch stream.");
+	finishFile();
 }
 
 async function buildChangedFiles(
@@ -2312,7 +2173,6 @@ async function buildChangedFiles(
 	if (!numstatResult.ok) throw new Error(`git diff --numstat failed: ${commandError(numstatResult)}`);
 	const numstat = parseNumstat(numstatResult.stdout);
 	const changed: ReviewChangedFile[] = [];
-	let retainedPatchBytes = 0;
 	for (const statusEntry of parseNameStatus(statusResult.stdout)) {
 		const basePath = statusEntry.previousPath ?? statusEntry.path;
 		const base = baseEntries.get(basePath);
@@ -2323,7 +2183,6 @@ async function buildChangedFiles(
 		const oversized = [base, head].some(
 			(entry) => entry?.type === "blob" && (entry.size === undefined || entry.size > source.limits.maxBlobBytes),
 		);
-		let hunks: ReviewSnapshotHunk[] = [];
 		let unsupportedReason: string | undefined;
 		if (base?.type === "commit" || head?.type === "commit") {
 			unsupportedReason = "Submodule changes require review in the submodule repository.";
@@ -2331,48 +2190,12 @@ async function buildChangedFiles(
 			unsupportedReason = "Binary content has no reviewable text hunks.";
 		} else if (oversized) {
 			unsupportedReason = `File content exceeds the ${formatByteLimit(source.limits.maxBlobBytes)} snapshot blob limit.`;
-		} else {
-			const pathspecs = statusEntry.previousPath ? [statusEntry.previousPath, statusEntry.path] : [statusEntry.path];
-			const patchResult = await git(
-				source,
-				[
-					"diff",
-					"--no-color",
-					"--no-textconv",
-					"--no-ext-diff",
-					`--unified=${DEFAULT_DIFF_CONTEXT_LINES}`,
-					"--find-renames",
-					baseTree,
-					headTree,
-					"--",
-					...pathspecs,
-				],
-				undefined,
-				source.limits.maxPatchBytes,
-			);
-			if (patchResult.failure?.stream === "stdout") {
-				unsupportedReason = `Text patch exceeds the ${formatByteLimit(source.limits.maxPatchBytes)} per-file review limit.`;
-			} else if (!patchResult.ok) {
-				throw new Error(`git diff failed for ${statusEntry.path}: ${commandError(patchResult)}`);
-			} else {
-				const parsedHunks = parseHunks(statusEntry.path, text(patchResult));
-				const patchBytes = parsedHunks.reduce((total, hunk) => total + Buffer.byteLength(hunk.patch, "utf8"), 0);
-				if (retainedPatchBytes + patchBytes > source.limits.maxRetainedPatchBytes) {
-					unsupportedReason = `Text patch exceeds the ${formatByteLimit(source.limits.maxRetainedPatchBytes)} aggregate review budget.`;
-				} else {
-					hunks = parsedHunks;
-					retainedPatchBytes += patchBytes;
-					if (hunks.length === 0) {
-						unsupportedReason = "The change has no textual diff hunk (for example, a mode-only change).";
-					}
-				}
-			}
 		}
 		changed.push({
 			...statusEntry,
 			...(base ? { base } : {}),
 			...(head ? { head } : {}),
-			hunks,
+			hunks: [],
 			additions,
 			deletions,
 			binary,
@@ -2380,6 +2203,7 @@ async function buildChangedFiles(
 			...(unsupportedReason ? { unsupportedReason } : {}),
 		});
 	}
+	await readTreePatches(source, baseTree, headTree, changed);
 	return changed;
 }
 
@@ -2392,23 +2216,26 @@ class GitReviewSnapshot implements ReviewSnapshot {
 	readonly identity: ReviewSnapshotIdentity;
 	readonly branchBase?: ReviewBranchBase;
 	readonly root: string;
+	readonly commonDirectory: string;
 	readonly changedFiles: ReviewChangedFile[];
 	private readonly source: GitSource;
 	private readonly limits: ReviewSnapshotLimits;
 	private readonly temporaryDirectories: string[];
 	private readonly materializedDirectories: string[] = [];
+	/** The commit each materialized checkout was made at, by directory: what {@link resetHead} returns it to. */
+	private readonly materializedCommits = new Map<string, string>();
 	private readonly treeEntries = new Map<ReviewSnapshotRevision, Map<string, ReviewSnapshotTreeEntry>>();
 	private readonly pathspecUnsafeEntries = new Map<ReviewSnapshotRevision, ReadonlySet<ReviewSnapshotTreeEntry>>();
-	private readonly searchManifests = new Map<string, Promise<SearchManifest>>();
-	private readonly searchResults = new Map<string, SearchCacheEntry>();
-	private readonly searchInflight = new Map<string, SearchInflight>();
+	private readonly directoryEntries = new Map<ReviewSnapshotRevision, Map<string, ReviewSnapshotTreeEntry>>();
+	/** The searches still running. */
 	private readonly activeSearchWork = new Set<Promise<unknown>>();
+	/** Aborts when the snapshot is disposed, which stops those searches. */
 	private readonly disposalController = new AbortController();
-	private searchResultCacheBytes = 0;
 	private disposed = false;
 
 	private constructor(
 		init: SnapshotInit,
+		commonDirectory: string,
 		changedFiles: ReviewChangedFile[],
 		baseInventory: ParsedReviewSnapshotTree,
 		headInventory: ParsedReviewSnapshotTree,
@@ -2421,19 +2248,24 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		this.identity = init.identity;
 		this.branchBase = init.branchBase;
 		this.root = init.root;
+		this.commonDirectory = commonDirectory;
 		this.source = init.source;
 		this.limits = init.limits;
 		this.temporaryDirectories = init.temporaryDirectories;
 		this.changedFiles = changedFiles;
 		this.treeEntries.set("base", baseInventory.entries);
 		this.treeEntries.set("head", headInventory.entries);
+		this.directoryEntries.set("base", baseInventory.directories);
+		this.directoryEntries.set("head", headInventory.directories);
 		this.pathspecUnsafeEntries.set("base", baseInventory.pathspecUnsafeEntries);
 		this.pathspecUnsafeEntries.set("head", headInventory.pathspecUnsafeEntries);
 	}
 
 	static async create(init: SnapshotInit): Promise<GitReviewSnapshot> {
-		const baseTreeResult = await git(init.source, ["ls-tree", "-r", "-z", "-l", init.identity.baseTree]);
-		const headTreeResult = await git(init.source, ["ls-tree", "-r", "-z", "-l", init.identity.headTree]);
+		const commonDirectory = await repositoryCommonDirectory(init.root, init.limits, init.source.signal);
+		if (!commonDirectory) throw new Error("Could not resolve the Git common directory.");
+		const baseTreeResult = await git(init.source, ["ls-tree", "-r", "-t", "-z", "-l", init.identity.baseTree]);
+		const headTreeResult = await git(init.source, ["ls-tree", "-r", "-t", "-z", "-l", init.identity.headTree]);
 		if (!baseTreeResult.ok || !headTreeResult.ok) {
 			throw new Error(
 				`Could not inventory review snapshot trees: ${commandError(baseTreeResult.ok ? headTreeResult : baseTreeResult)}`,
@@ -2448,7 +2280,7 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			baseInventory.entries,
 			headInventory.entries,
 		);
-		return new GitReviewSnapshot(init, changedFiles, baseInventory, headInventory);
+		return new GitReviewSnapshot(init, commonDirectory, changedFiles, baseInventory, headInventory);
 	}
 
 	async readFile(revision: ReviewSnapshotRevision, path: string): Promise<ReviewSnapshotFile | undefined> {
@@ -2515,11 +2347,11 @@ class GitReviewSnapshot implements ReviewSnapshot {
 	async search(options: ReviewSnapshotSearchOptions): Promise<ReviewSnapshotSearchResult> {
 		this.assertActive();
 		if (!options.query) throw new Error("Review snapshot search query must not be empty.");
+		if (options.query.includes("\0")) throw new Error("Review snapshot search query must not contain a NUL.");
+		const offset = options.offset ?? 0;
 		for (const [name, value, minimum] of [
-			["fileIndex", options.fileIndex ?? 0, 0],
-			["lineIndex", options.lineIndex ?? 0, 0],
+			["offset", offset, 0],
 			["limit", options.limit, 1],
-			["maxFiles", options.maxFiles, 1],
 		] as const) {
 			if (!Number.isSafeInteger(value) || value < minimum) {
 				throw new Error(`Review snapshot search ${name} is outside its supported range.`);
@@ -2527,316 +2359,30 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		}
 		if (options.signal?.aborted) throw searchAbortError();
 		const prefix = options.prefix === undefined || options.prefix === "" ? "" : normalizeReviewPath(options.prefix);
-		const normalized: ReviewSnapshotSearchOptions = {
-			...options,
-			prefix,
-			ignoreCase: options.ignoreCase ?? false,
-			fileIndex: options.fileIndex ?? 0,
-			lineIndex: options.lineIndex ?? 0,
-		};
-		const key = JSON.stringify([
-			options.revision,
-			prefix,
-			options.query,
-			normalized.ignoreCase,
-			normalized.fileIndex,
-			normalized.lineIndex,
-			normalized.limit,
-			normalized.maxFiles,
-		]);
-		const cached = this.takeCachedSearchResult(key);
-		if (cached) return searchComputationResult(cached);
-		let inflight = this.searchInflight.get(key);
-		if (inflight?.controller.signal.aborted && !inflight.settled) {
-			if (this.searchInflight.get(key) === inflight) this.searchInflight.delete(key);
-			inflight = undefined;
+		// No line contains a line feed, and `git grep -F` would read one as the boundary between two patterns.
+		if (options.query.includes("\n")) return { matches: [], complete: true };
+		const entry = prefix
+			? (this.treeEntries.get(options.revision)?.get(prefix) ??
+				this.directoryEntries.get(options.revision)?.get(prefix))
+			: undefined;
+		if (prefix && (!entry || (entry.type !== "tree" && !entry.mode.startsWith("100")))) {
+			return { matches: [], complete: true };
 		}
-		if (!inflight) inflight = this.startSearchComputation(key, normalized);
-		const computation = await this.waitForSearchComputation(inflight, options.signal);
-		return searchComputationResult(computation);
-	}
-
-	private startSearchComputation(key: string, options: ReviewSnapshotSearchOptions): SearchInflight {
-		const controller = new AbortController();
-		const signal = AbortSignal.any([controller.signal, this.disposalController.signal]);
-		const promise = this.computeSearch(options, signal);
-		const inflight: SearchInflight = { key, controller, promise, waiters: 0, settled: false };
-		this.searchInflight.set(key, inflight);
-		this.trackSearchWork(promise);
-		void promise.then(
-			(computation) => {
-				inflight.settled = true;
-				if (this.searchInflight.get(key) === inflight) this.searchInflight.delete(key);
-				if (!this.disposed && !controller.signal.aborted) this.cacheSearchResult(key, computation);
-			},
-			() => {
-				inflight.settled = true;
-				if (this.searchInflight.get(key) === inflight) this.searchInflight.delete(key);
-			},
-		);
-		return inflight;
-	}
-
-	private waitForSearchComputation(
-		inflight: SearchInflight,
-		signal: AbortSignal | undefined,
-	): Promise<SearchComputation> {
-		inflight.waiters++;
-		return new Promise((resolveResult, reject) => {
-			let settled = false;
-			const release = (aborted: boolean): void => {
-				if (settled) return;
-				settled = true;
-				signal?.removeEventListener("abort", onAbort);
-				inflight.waiters--;
-				if (aborted && inflight.waiters === 0 && !inflight.settled) {
-					if (this.searchInflight.get(inflight.key) === inflight) this.searchInflight.delete(inflight.key);
-					inflight.controller.abort();
-				}
-			};
-			const onAbort = (): void => {
-				release(true);
-				reject(searchAbortError());
-			};
-			if (signal?.aborted) {
-				onAbort();
-				return;
-			}
-			signal?.addEventListener("abort", onAbort, { once: true });
-			void inflight.promise.then(
-				(computation) => {
-					release(false);
-					resolveResult(computation);
-				},
-				(error: unknown) => {
-					release(false);
-					reject(error);
-				},
-			);
-		});
-	}
-
-	private async computeSearch(options: ReviewSnapshotSearchOptions, signal: AbortSignal): Promise<SearchComputation> {
-		const manifest = await this.waitForSearchPromise(
-			this.getSearchManifest(options.revision, options.prefix ?? ""),
-			signal,
-		);
-		throwIfSearchAborted(signal);
-		const entries = manifest.entries;
-		const firstFileIndex = options.fileIndex ?? 0;
-		const pageEntries = entries.slice(firstFileIndex, firstFileIndex + options.maxFiles);
-		const textEntries = pageEntries.filter((entry) => entry.kind === "text");
-		const fallbackEntries = pageEntries.filter((entry) => entry.kind === "unclassified" || entry.kind === "symlink");
-		const selectedPaths = new Set<string>();
-		const fallbackPaths = new Set<string>();
-		const ignoreCase = options.ignoreCase === true;
-		if (directGitSearchQuery(options.query)) {
-			const pathspecTextEntries = textEntries.filter((entry) => entry.pathspecSafe);
-			for (const { entry, pathspecSafe } of textEntries) {
-				if (pathspecSafe) continue;
-				selectedPaths.add(entry.path);
-				fallbackPaths.add(entry.path);
-			}
-			const directMatches = await gitGrepPaths(
-				this.source,
-				manifest.tree,
-				pathspecTextEntries.map(({ entry }) => entry.path),
-				{ pattern: options.query, binaryMode: "text", ignoreCase, signal },
-			);
-			if (!directMatches) throw new Error("git grep did not return a required candidate set.");
-			for (const path of directMatches.matches) selectedPaths.add(path);
-			for (const path of directMatches.fallbackPaths) {
-				selectedPaths.add(path);
-				fallbackPaths.add(path);
-			}
-			if (ignoreCase) {
-				const nonAsciiPaths = await gitGrepPaths(
-					this.source,
-					manifest.tree,
-					pathspecTextEntries.map(({ entry }) => entry.path),
-					{ pattern: "[^\\x00-\\x7f]", binaryMode: "text", perl: true, optional: true, signal },
-				);
-				for (const { entry } of nonAsciiPaths === undefined
-					? pathspecTextEntries
-					: pathspecTextEntries.filter(
-							({ entry }) =>
-								nonAsciiPaths.matches.has(entry.path) || nonAsciiPaths.fallbackPaths.has(entry.path),
-						)) {
-					selectedPaths.add(entry.path);
-					fallbackPaths.add(entry.path);
-				}
-			}
-		} else {
-			for (const { entry } of textEntries) {
-				selectedPaths.add(entry.path);
-				fallbackPaths.add(entry.path);
-			}
-		}
-		for (const { entry } of fallbackEntries) {
-			selectedPaths.add(entry.path);
-			fallbackPaths.add(entry.path);
-		}
-		const fallbackOids = new Set(
-			pageEntries.filter(({ entry }) => fallbackPaths.has(entry.path)).map(({ entry }) => entry.oid),
-		);
-		const readState: SearchBlobReadState = {
-			contents: new Map<string, Buffer | undefined>(),
-			readBytes: 0,
-			fallbackOids: new Set<string>(),
-			fallbackBytes: 0,
-		};
-		const blobReader = new SearchBlobReader(this.source, readState, fallbackOids, signal);
-
-		const matches: ReviewSnapshotSearchMatch[] = [];
-		const skippedPaths: Array<{ path: string; reason: string }> = [];
-		let nextFileIndex = firstFileIndex;
-		let nextLineIndex = options.lineIndex ?? 0;
-		let filesScanned = 0;
-		let retainedBytes = 0;
-		const needle = ignoreCase ? options.query.toLocaleLowerCase() : options.query;
-		try {
-			while (nextFileIndex < entries.length && filesScanned < options.maxFiles && matches.length < options.limit) {
-				throwIfSearchAborted(signal);
-				const manifestEntry = entries[nextFileIndex];
-				const { entry } = manifestEntry;
-				filesScanned++;
-				if (manifestEntry.reason) {
-					skippedPaths.push({ path: entry.path, reason: manifestEntry.reason });
-					retainedBytes +=
-						Buffer.byteLength(entry.path, "utf8") + Buffer.byteLength(manifestEntry.reason, "utf8") + 32;
-					assertSearchResultBytes(retainedBytes);
-					nextFileIndex++;
-					nextLineIndex = 0;
-					continue;
-				}
-				if (!selectedPaths.has(entry.path)) {
-					nextFileIndex++;
-					nextLineIndex = 0;
-					continue;
-				}
-				if (!readState.contents.has(entry.oid)) {
-					await blobReader.read(entry);
-					throwIfSearchAborted(signal);
-				}
-				const content = readState.contents.get(entry.oid);
-				let skipReason: string | undefined;
-				if (content === undefined) {
-					skipReason = `Could not read the snapshot blob: object ${entry.oid} is unavailable.`;
-				} else if (isBinary(content)) {
-					skipReason = "Binary content was not searched.";
-				}
-				if (skipReason) {
-					skippedPaths.push({ path: entry.path, reason: skipReason });
-					retainedBytes += Buffer.byteLength(entry.path, "utf8") + Buffer.byteLength(skipReason, "utf8") + 32;
-					assertSearchResultBytes(retainedBytes);
-					nextFileIndex++;
-					nextLineIndex = 0;
-					continue;
-				}
-				if (content === undefined) throw new Error("Review snapshot search content was unexpectedly unavailable.");
-				const lines = content.toString("utf8").split("\n");
-				while (nextLineIndex < lines.length && matches.length < options.limit) {
-					const line = lines[nextLineIndex] ?? "";
-					const haystack = ignoreCase ? line.toLocaleLowerCase() : line;
-					if (haystack.includes(needle)) {
-						const match = { path: entry.path, line: nextLineIndex + 1, text: line.slice(0, 500) };
-						matches.push(match);
-						retainedBytes += Buffer.byteLength(match.path, "utf8") + Buffer.byteLength(match.text, "utf8") + 32;
-						assertSearchResultBytes(retainedBytes);
-						if (matches.length > SEARCH_RESULT_MAX_MATCHES) {
-							throw new Error(
-								`Review snapshot search exceeds the ${SEARCH_RESULT_MAX_MATCHES} retained match limit.`,
-							);
-						}
-					}
-					nextLineIndex++;
-				}
-				if (nextLineIndex >= lines.length) {
-					nextFileIndex++;
-					nextLineIndex = 0;
-				}
-			}
-			const computation = {
-				result: {
-					matches,
-					filesScanned,
-					skippedPaths,
-					nextFileIndex,
-					nextLineIndex,
-					complete: nextFileIndex >= entries.length,
-				},
-				retainedBytes,
-			};
-			await blobReader.close();
-			return computation;
-		} catch (error) {
-			await blobReader.dispose();
-			throw error;
-		}
-	}
-
-	private getSearchManifest(revision: ReviewSnapshotRevision, prefix: string): Promise<SearchManifest> {
-		this.assertActive();
-		const key = JSON.stringify([revision, prefix]);
-		const existing = this.searchManifests.get(key);
-		if (existing) {
-			this.searchManifests.delete(key);
-			this.searchManifests.set(key, existing);
-			return existing;
-		}
-		const entries = this.treeEntries.get(revision);
-		const pathspecUnsafeEntries = this.pathspecUnsafeEntries.get(revision);
-		if (!entries || !pathspecUnsafeEntries) {
-			throw new Error(`Review snapshot ${revision} tree inventory is unavailable.`);
-		}
-		const promise = buildSearchManifest(
+		const scope: { oid: string; path: string; type: "tree" | "blob" } = entry
+			? { oid: entry.oid, path: prefix, type: entry.type === "tree" ? "tree" : "blob" }
+			: { oid: searchTree(this.identity, options.revision), path: "", type: "tree" };
+		const disposal = this.disposalController.signal;
+		const page = searchTreePage(
 			this.source,
-			this.identity,
-			entries,
-			pathspecUnsafeEntries,
-			revision,
-			prefix,
-			this.disposalController.signal,
+			scope,
+			{ query: options.query, ignoreCase: options.ignoreCase === true, offset, limit: options.limit },
+			options.signal ? AbortSignal.any([options.signal, disposal]) : disposal,
 		);
-		this.searchManifests.set(key, promise);
-		while (this.searchManifests.size > SEARCH_MANIFEST_CACHE_MAX_ENTRIES) {
-			const oldestKey = this.searchManifests.keys().next().value;
-			if (oldestKey === undefined) break;
-			this.searchManifests.delete(oldestKey);
-		}
-		this.trackSearchWork(promise);
-		void promise.then(undefined, () => {
-			if (this.searchManifests.get(key) === promise) this.searchManifests.delete(key);
-		});
-		return promise;
+		this.trackSearchWork(page);
+		return page;
 	}
 
-	private waitForSearchPromise<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-		if (signal.aborted) return Promise.reject(searchAbortError());
-		return new Promise((resolveResult, reject) => {
-			let settled = false;
-			const finish = (): boolean => {
-				if (settled) return false;
-				settled = true;
-				signal.removeEventListener("abort", onAbort);
-				return true;
-			};
-			const onAbort = (): void => {
-				if (!finish()) return;
-				reject(searchAbortError());
-			};
-			signal.addEventListener("abort", onAbort, { once: true });
-			void promise.then(
-				(value) => {
-					if (finish()) resolveResult(value);
-				},
-				(error: unknown) => {
-					if (finish()) reject(error);
-				},
-			);
-		});
-	}
-
+	/** Remember a running search, so {@link dispose} can wait for its Git process to end. */
 	private trackSearchWork(promise: Promise<unknown>): void {
 		this.activeSearchWork.add(promise);
 		void promise.then(
@@ -2845,38 +2391,23 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		);
 	}
 
-	private takeCachedSearchResult(key: string): SearchComputation | undefined {
-		const cached = this.searchResults.get(key);
-		if (!cached) return undefined;
-		this.searchResults.delete(key);
-		this.searchResults.set(key, cached);
-		return cached.computation;
-	}
-
-	private cacheSearchResult(key: string, computation: SearchComputation): void {
-		if (computation.retainedBytes > SEARCH_RESULT_CACHE_MAX_ENTRY_BYTES) return;
-		const existing = this.searchResults.get(key);
-		if (existing) {
-			this.searchResults.delete(key);
-			this.searchResultCacheBytes -= existing.bytes;
-		}
-		const cached = { computation, bytes: computation.retainedBytes };
-		this.searchResults.set(key, cached);
-		this.searchResultCacheBytes += cached.bytes;
-		while (
-			this.searchResults.size > SEARCH_RESULT_CACHE_MAX_ENTRIES ||
-			this.searchResultCacheBytes > SEARCH_RESULT_CACHE_MAX_BYTES
-		) {
-			const oldestKey = this.searchResults.keys().next().value;
-			if (oldestKey === undefined) break;
-			const oldest = this.searchResults.get(oldestKey);
-			this.searchResults.delete(oldestKey);
-			if (oldest) this.searchResultCacheBytes -= oldest.bytes;
-		}
-	}
-
 	async materializeHead(): Promise<string> {
 		this.assertActive();
+		if (process.platform === "win32") {
+			const names = new Set<string>();
+			for (const entry of [
+				...(this.directoryEntries.get("head")?.values() ?? []),
+				...(this.treeEntries.get("head")?.values() ?? []),
+			]) {
+				const native = nativeReviewCheckoutPath(entry.path);
+				const folded = native.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+				if (names.has(folded))
+					throw new Error(
+						`The Windows checkout cannot represent distinct snapshot paths at ${JSON.stringify(entry.path)}.`,
+					);
+				names.add(folded);
+			}
+		}
 		const directory = await mkdtemp(join(tmpdir(), "volt-review-checkout-"));
 		this.materializedDirectories.push(directory);
 		const init = await runCommand("git", ["init"], directory, commandOptions(this.limits, this.source.signal));
@@ -2913,20 +2444,133 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			commandOptions(this.limits, this.source.signal),
 		);
 		if (!reset.ok) throw new Error(`Could not materialize review checkout: ${commandError(reset)}`);
+		this.materializedCommits.set(directory, commitOid);
 		return directory;
+	}
+
+	async resetHead(directory: string, signal?: AbortSignal): Promise<void> {
+		this.assertActive();
+		const commit = this.materializedCommits.get(directory);
+		if (commit === undefined) throw new Error("Not a checkout of this review snapshot.");
+		// Commands run in the checkout can replace it or its Git directory with a link to another repository, which the
+		// reset would then move: both must still be directories of their own.
+		const gitDirectory = join(directory, ".git");
+		if (!(await lstat(directory)).isDirectory() || !(await lstat(gitDirectory)).isDirectory()) {
+			throw new Error("The review checkout or its Git directory is no longer a directory.");
+		}
+		const root = await realpath(directory);
+		const usedGitDirectories = new Set([await realpath(gitDirectory)]);
+		const pathspecUnsafe = this.pathspecUnsafeEntries.get("head");
+		const gitlinks = [...(this.treeEntries.get("head")?.values() ?? [])].filter((entry) => entry.type === "commit");
+		const unaddressable = gitlinks.find((gitlink) => pathspecUnsafe?.has(gitlink));
+		if (unaddressable)
+			throw new Error(`The submodule path ${JSON.stringify(unaddressable.path)} is not valid UTF-8.`);
+		const sourceSignal = this.source.signal;
+		const options = commandOptions(
+			this.limits,
+			sourceSignal && signal ? AbortSignal.any([sourceSignal, signal]) : (sourceSignal ?? signal),
+		);
+		// Initialized submodules are reset too, to the commits the head records.
+		const reset = await runCommand(
+			"git",
+			["reset", "--hard", "--quiet", "--recurse-submodules", commit],
+			directory,
+			options,
+		);
+		if (!reset.ok) throw new Error(`Could not reset review checkout: ${commandError(reset)}`);
+		// Forced twice, so it also removes untracked directories that hold a repository of their own.
+		const clean = await runCommand("git", ["clean", "-d", "--force", "--force", "--quiet"], directory, options);
+		if (!clean.ok) throw new Error(`Could not clean review checkout: ${commandError(clean)}`);
+		for (const gitlink of gitlinks) {
+			await this.resetGitlink(
+				root,
+				join(directory, nativeReviewCheckoutPath(gitlink.path)),
+				gitlink.oid,
+				usedGitDirectories,
+				options,
+			);
+		}
+	}
+
+	/**
+	 * Return the repository populating the gitlink at `workTree`, if one does, to `oid` and clean it the way
+	 * {@link resetHead} cleans the checkout, then each gitlink of its own. Git's submodule commands would not do: they
+	 * stop at a gitlink with no `.gitmodules` entry, and pass over a repository a setup cloned there rather than
+	 * initialized. Only a repository whose Git directory and work tree are inside `root`, the checkout, is touched, and
+	 * none may share a Git directory with one in `used`, those reset already.
+	 */
+	private async resetGitlink(
+		root: string,
+		workTree: string,
+		oid: string,
+		used: Set<string>,
+		options: ReturnType<typeof commandOptions>,
+	): Promise<void> {
+		const dotGit = join(workTree, ".git");
+		const dotGitStats = await lstatIfPresent(dotGit);
+		if (dotGitStats === undefined) return;
+		let gitDirectory: string;
+		if (dotGitStats.isDirectory()) {
+			gitDirectory = dotGit;
+		} else if (dotGitStats.isFile()) {
+			const gitFile = (await readFile(dotGit, "utf8")).trimEnd();
+			if (!gitFile.startsWith("gitdir: ")) throw new Error(`${dotGit} does not name a Git directory.`);
+			gitDirectory = resolve(workTree, gitFile.slice("gitdir: ".length));
+		} else {
+			throw new Error(`${dotGit} is neither a directory nor a file.`);
+		}
+		const realGitDirectory = await realpath(gitDirectory);
+		const realWorkTree = await realpath(workTree);
+		if (!pathWithinRoot(root, realGitDirectory) || !pathWithinRoot(root, realWorkTree)) {
+			throw new Error(`The repository at ${workTree} is outside the review checkout.`);
+		}
+		// A worktree's Git directory keeps its refs in another repository's, which the reset would move.
+		if ((await lstatIfPresent(join(realGitDirectory, "commondir"))) !== undefined) {
+			throw new Error(`The repository at ${workTree} is a worktree of another.`);
+		}
+		if (used.has(realGitDirectory)) throw new Error(`The repository at ${workTree} shares its Git directory.`);
+		used.add(realGitDirectory);
+		const inRepository = (args: string[]): Promise<CommandResult> =>
+			runCommand(
+				"git",
+				[`--git-dir=${realGitDirectory}`, `--work-tree=${realWorkTree}`, ...args],
+				realWorkTree,
+				options,
+			);
+		const reset = await inRepository(["reset", "--hard", "--quiet", oid]);
+		if (!reset.ok) throw new Error(`Could not reset the repository at ${workTree}: ${commandError(reset)}`);
+		const clean = await inRepository(["clean", "-d", "--force", "--force", "--quiet"]);
+		if (!clean.ok) throw new Error(`Could not clean the repository at ${workTree}: ${commandError(clean)}`);
+		const index = await inRepository(["ls-files", "--stage", "-z"]);
+		if (!index.ok) throw new Error(`Could not list the repository at ${workTree}: ${commandError(index)}`);
+		const records = index.stdout;
+		let start = 0;
+		while (start < records.length) {
+			const nul = records.indexOf(0, start);
+			const record = records.subarray(start, nul < 0 ? records.length : nul);
+			start = nul < 0 ? records.length : nul + 1;
+			const tab = record.indexOf(9);
+			if (tab < 0) continue;
+			const [mode, nestedOid] = record.subarray(0, tab).toString("utf8").split(" ");
+			if (mode !== "160000") continue;
+			const pathBytes = record.subarray(tab + 1);
+			const path = reviewPathFromBytes(pathBytes);
+			const nativePath = nativeReviewCheckoutPath(path);
+			if (nestedOid === undefined || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(nestedOid)) {
+				throw new Error(`The repository at ${workTree} records submodule ${path} at no valid commit.`);
+			}
+			await this.resetGitlink(root, join(realWorkTree, nativePath), nestedOid, used, options);
+		}
 	}
 
 	async dispose(): Promise<void> {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.disposalController.abort();
+		// A search's Git process reads objects from these directories, so each has ended before they are removed.
 		while (this.activeSearchWork.size > 0) {
 			await Promise.allSettled([...this.activeSearchWork]);
 		}
-		this.searchInflight.clear();
-		this.searchManifests.clear();
-		this.searchResults.clear();
-		this.searchResultCacheBytes = 0;
 		for (const directory of [...this.materializedDirectories, ...this.temporaryDirectories].reverse()) {
 			await rm(directory, { recursive: true, force: true }).catch(() => {});
 		}
@@ -2935,18 +2579,6 @@ class GitReviewSnapshot implements ReviewSnapshot {
 	private assertActive(): void {
 		if (this.disposed) throw new Error("Review snapshot is no longer available.");
 	}
-}
-
-export function normalizeReviewPath(path: string): string {
-	if (path.includes("\0")) throw new Error("Review paths must not contain NUL bytes.");
-	if (isAbsolute(path)) throw new Error("Review paths must be repository-relative.");
-	const normalized = path.replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
-	if (!normalized || normalized === ".") throw new Error("Review path must identify a repository entry.");
-	const segments = normalized.split("/");
-	if (segments.some((segment) => segment === "" || segment === "." || segment === "..")) {
-		throw new Error("Review path must not traverse outside the repository.");
-	}
-	return segments.join("/");
 }
 
 export function pageUtf8(textValue: string, offset: number, maxBytes: number): ReviewSnapshotPage {
@@ -2967,6 +2599,37 @@ export function pageUtf8(textValue: string, offset: number, maxBytes: number): R
 		totalBytes: buffer.length,
 		...(end < buffer.length ? { nextOffset: end } : {}),
 	};
+}
+
+/** A path for a string-based checkout operation, never a lossy replacement or a Windows path alias. */
+function nativeReviewCheckoutPath(path: string): string {
+	const native = reviewPathToUtf8(path);
+	if (native === undefined)
+		throw new Error(`Snapshot path ${JSON.stringify(path)} is not valid UTF-8 for this checkout operation.`);
+	if (
+		process.platform === "win32" &&
+		native
+			.split("/")
+			.some(
+				(component) =>
+					/[\\:*?"<>|\u0000-\u001f]/.test(component) ||
+					/[. ]$/.test(component) ||
+					/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(component),
+			)
+	) {
+		throw new Error(`Snapshot path ${JSON.stringify(path)} cannot be represented in this Windows checkout.`);
+	}
+	return native;
+}
+
+/** What is at `path`, a final symbolic link not followed, or `undefined` when nothing is. */
+async function lstatIfPresent(path: string): Promise<Stats | undefined> {
+	try {
+		return await lstat(path);
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return undefined;
+		throw error;
+	}
 }
 
 export function pathWithinRoot(root: string, candidate: string): boolean {

@@ -2,8 +2,8 @@ import { Buffer } from "node:buffer";
 import { createHash, randomBytes } from "node:crypto";
 import { Type } from "typebox";
 import { defineTool, type ToolDefinition } from "./extensions/types.ts";
+import { formatReviewPath, normalizeReviewPath, reviewPathToUtf8 } from "./review-path.ts";
 import {
-	normalizeReviewPath,
 	pageUtf8,
 	type ReviewChangedFile,
 	type ReviewSnapshot,
@@ -25,7 +25,6 @@ export const REVIEW_TOOL_DEFAULT_PAGE_BYTES = 32 * 1024;
 export const REVIEW_TOOL_MAX_PAGE_BYTES = 64 * 1024;
 export const REVIEW_TOOL_MAX_LIST_ENTRIES = 100;
 export const REVIEW_TOOL_MAX_SEARCH_MATCHES = 100;
-export const REVIEW_TOOL_MAX_SEARCH_FILES_PER_PAGE = 200;
 
 interface CursorPayload {
 	kind: string;
@@ -80,10 +79,11 @@ export class ReviewCoverageTracker {
 	}
 
 	recordFile(path: string): void {
-		this.filesReadValue.add(path);
+		this.filesReadValue.add(normalizeReviewPath(path));
 	}
 
 	recordDiffPage(path: string, start: number, end: number, totalBytes: number, hunkIds: string[]): void {
+		path = normalizeReviewPath(path);
 		const current = this.diffCoverage.get(path) ?? { totalBytes, intervals: [], hunkIds };
 		current.totalBytes = totalBytes;
 		current.hunkIds = hunkIds;
@@ -275,8 +275,6 @@ interface SearchDetails {
 	query: string;
 	revision: ReviewSnapshotRevision;
 	matches: SearchMatch[];
-	filesScanned: number;
-	skippedPaths: Array<{ path: string; reason: string }>;
 	nextCursor?: string;
 }
 
@@ -317,6 +315,9 @@ function changedFileText(file: ReviewChangedFile): string {
 		`  head: ${file.head ? `${file.head.mode} ${file.head.oid}` : "absent"}`,
 		`  reviewable: ${file.reviewable ? "yes" : "no"}`,
 	];
+	if (reviewPathToUtf8(file.path) !== undefined && reviewPathToUtf8(file.path) !== file.path) {
+		metadata.push(`  display only: ${formatReviewPath(file.path)}`);
+	}
 	if (file.unsupportedReason) metadata.push(`  unchecked: ${file.unsupportedReason}`);
 	for (const hunk of file.hunks) {
 		metadata.push(`  hunk ${hunk.id}: ${hunk.header}`);
@@ -431,7 +432,10 @@ function numberState(state: CursorPayload["state"], key: string): number | undef
 }
 
 function treeEntryText(entry: ReviewSnapshotTreeEntry): string {
-	return `${entry.mode} ${entry.type} ${entry.oid}${entry.size === undefined ? "" : ` ${entry.size}`}\t${entry.path}`;
+	const native = reviewPathToUtf8(entry.path);
+	const display =
+		native !== undefined && native !== entry.path ? `\n  display only: ${formatReviewPath(entry.path)}` : "";
+	return `${entry.mode} ${entry.type} ${entry.oid}${entry.size === undefined ? "" : ` ${entry.size}`}\t${entry.path}${display}`;
 }
 
 export function createReviewSnapshotTools(
@@ -629,7 +633,7 @@ export function createReviewSnapshotTools(
 		name: "review_search",
 		label: "review_search",
 		description:
-			"Search literal text across base or head snapshot files. Results and scanning are paged and never consult the live worktree.",
+			"Search literal text across base or head snapshot files, optionally under one path. Binary files, those with a NUL byte in their first 8,000 bytes, are not searched. Matches are paged: pass the cursor for the next page. This never consults the live worktree.",
 		promptSnippet: "Search exact immutable snapshot file contents",
 		parameters: Type.Object({
 			query: Type.String({ minLength: 1, maxLength: 500 }),
@@ -657,21 +661,18 @@ export function createReviewSnapshotTools(
 			const ignoreCase = params.ignoreCase ?? cursorIgnoreCase;
 			if (params.cursor && params.ignoreCase !== undefined && ignoreCase !== cursorIgnoreCase)
 				throw new Error("Search cursor case sensitivity does not match the request.");
-			const fileIndex = numberState(state, "fileIndex") ?? 0;
-			const lineIndex = numberState(state, "lineIndex") ?? 0;
+			// The matches earlier pages returned: the snapshot skips that many to reach this page.
+			const offset = numberState(state, "offset") ?? 0;
 			const limit = clampInteger(params.limit, 50, REVIEW_TOOL_MAX_SEARCH_MATCHES);
-			const search = await snapshot.search({
+			const { matches, complete } = await snapshot.search({
 				revision,
 				query: params.query,
 				...(prefix ? { prefix } : {}),
 				ignoreCase,
-				fileIndex,
-				lineIndex,
+				offset,
 				limit,
-				maxFiles: REVIEW_TOOL_MAX_SEARCH_FILES_PER_PAGE,
 				...(signal ? { signal } : {}),
 			});
-			const { matches, filesScanned, skippedPaths, nextFileIndex, nextLineIndex, complete } = search;
 			const nextCursor = complete
 				? undefined
 				: cursors.encode("search", {
@@ -679,8 +680,7 @@ export function createReviewSnapshotTools(
 						revision,
 						prefix: prefix ?? null,
 						ignoreCase,
-						fileIndex: nextFileIndex,
-						lineIndex: nextLineIndex,
+						offset: offset + matches.length,
 					});
 			tracker.recordSearch();
 			const details: SearchDetails = {
@@ -688,17 +688,14 @@ export function createReviewSnapshotTools(
 				query: params.query,
 				revision,
 				matches,
-				filesScanned,
-				skippedPaths,
 				...(nextCursor ? { nextCursor } : {}),
 			};
+			const matchText =
+				matches.length === 0
+					? "No matches."
+					: matches.map((match) => `${match.path}:${match.line}: ${match.text}`).join("\n");
 			return {
-				content: [
-					{
-						type: "text",
-						text: `${matches.length === 0 ? "No matches in this page." : matches.map((match) => `${match.path}:${match.line}: ${match.text}`).join("\n")}${skippedPaths.length === 0 ? "" : `\n\nSkipped paths:\n${skippedPaths.map((entry) => `${entry.path}: ${entry.reason}`).join("\n")}`}${nextCursor ? `\n\nNext cursor: ${nextCursor}` : ""}`,
-					},
-				],
+				content: [{ type: "text", text: `${matchText}${nextCursor ? `\n\nNext cursor: ${nextCursor}` : ""}` }],
 				details,
 			};
 		},
@@ -776,6 +773,7 @@ export function reviewSnapshotToolGuidelines(commandCapable: boolean, contextReq
 		"Call review_changed_files and page to completion before finalizing.",
 		"Call review_diff with each in-scope reviewable changed path and page every file diff to completion; a partial diff page leaves the review incomplete.",
 		"Use review_file, review_search, and review_tree for surrounding code. These tools read the immutable base/head snapshot, never the live worktree.",
+		"Every review path is a canonical byte-preserving reference. Copy path/previousPath values from the snapshot tools into other tools and finding anchors without decoding %HH escapes. Display labels are not paths. Run-scope globs match these references. Checkout filenames belong to a different boundary.",
 		commandCapable
 			? "Optional command tools run in a disposable checkout of the captured head tree; report command failures rather than assuming the user's live dependencies are present."
 			: "No command-capable tool is available. Verify statically and state runtime checks as residual risk; do not ask for or claim test execution.",

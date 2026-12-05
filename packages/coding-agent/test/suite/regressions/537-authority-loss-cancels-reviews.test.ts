@@ -50,7 +50,7 @@ async function openConversation(): Promise<HostedConversation> {
 	});
 	cleanups.push(async () => {
 		await host.dispose().catch(() => {});
-		for (const harness of harnesses) await harness.cleanupAsync().catch(() => {});
+		for (const harness of harnesses) await harness.cleanup().catch(() => {});
 	});
 	await conversation.session.prompt("initial prompt");
 	return conversation;

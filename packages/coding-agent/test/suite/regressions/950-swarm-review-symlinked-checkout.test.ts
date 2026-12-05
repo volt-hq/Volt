@@ -44,14 +44,14 @@ describe("swarm review tools in a checkout reached through a symlink (issue #950
 			description: "test change",
 			stat: "",
 			scope: [],
-			shards: [],
+			hunkIds: [],
+			inlineHunkIds: [],
+			pagedFiles: [],
 			fileHunks: new Map(),
 			hunkBytes: new Map(),
-			complete: true,
 			submodules: false,
 			commonDir: join(checkout, ".git"),
 			readBase: async () => undefined,
-			createCheckout: async () => checkout,
 		};
 		const tools: ToolDefinition[] = createRepositoryTools(target, checkout);
 		const read = tools.find((tool) => tool.name === "read");

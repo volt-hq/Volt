@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import type { IrohBiStreamLike } from "../src/core/protocol/transport/iroh-transport.ts";
 import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
+import { DEFAULT_IROH_REMOTE_PUSH_RELAY_URL } from "../src/core/remote/iroh/push.ts";
 import { decodeIrohRemoteTicketPayload } from "../src/core/remote/iroh/ticket.ts";
 import { getDefaultSessionDir, SessionManager } from "../src/core/session-manager.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
@@ -21,12 +22,14 @@ import {
 	createIrohDaemonService,
 	type IrohDaemonServiceConfig,
 	type IrohDaemonServiceDependencies,
-	VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
-	VOLT_PRODUCTION_RELAY_URLS,
 } from "../src/daemon/iroh-service.ts";
 import { runVoltDaemon } from "../src/daemon/main.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import type { IrohManagedRelayCredential } from "../src/daemon/relay-credential.ts";
+import {
+	VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
+	VOLT_PRODUCTION_RELAY_URLS,
+} from "../src/daemon/relay-deployments.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
 import { createEmptyVoltdState, type VoltdStateFileV1 } from "../src/daemon/state.ts";
 import { main } from "../src/main.ts";
@@ -796,6 +799,95 @@ describe("managed relay credential recovery", () => {
 		}
 	});
 
+	it("stops refreshing a credential the broker rejected and recovers through reset", async () => {
+		const state = createEmptyVoltdState();
+		state.settings.relayCredential = credential(-1);
+		const requests: string[] = [];
+		vi.mocked(fetch).mockImplementation(async (input) => {
+			const url = String(input);
+			requests.push(new URL(url).pathname);
+			if (url.endsWith("/v1/tokens/refresh")) return jsonResponse({ error: "refresh_token_invalid" }, 401);
+			// The broker already revoked the grant; revocation treats 401 as done.
+			if (url.endsWith("/v1/grant/revoke")) return jsonResponse({ error: "refresh_token_invalid" }, 401);
+			throw new Error(`unexpected broker request ${url}`);
+		});
+		const fixture = await startFixture({ state, dependencies: { relayCredentialCheckMinIntervalMs: 0 } });
+		try {
+			await registerPairingWorkspace(fixture);
+			await expect.poll(async () => (await status(fixture.control)).relayCredential?.state).toBe("revoked");
+			expect((await status(fixture.control)).relayCredential?.nextRefreshAt).toBeUndefined();
+			// A retryable failure would back off about 1s, then 2s; nothing is retried.
+			await new Promise((resolve) => setTimeout(resolve, 3_500));
+			expect(requests).toEqual(["/v1/tokens/refresh"]);
+
+			expect(await fixture.control.request({ type: "relay_credential_check" })).toMatchObject({
+				type: "error",
+				code: "relay_credential_check_unavailable",
+				message: expect.stringContaining("volt remote credential revoke"),
+			});
+			expect(await fixture.control.request({ type: "pair_request", workspaceName: "repo" })).toMatchObject({
+				type: "error",
+				code: "pair_failed",
+				message: expect.stringContaining("volt remote credential revoke"),
+			});
+			expect(requests).toEqual(["/v1/tokens/refresh"]);
+			const log = readFileSync(getDaemonPaths(fixture.agentDir).logPath, "utf8");
+			expect(log.split("relay refresh stopped")).toHaveLength(2);
+
+			expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
+			expect((await status(fixture.control)).relayCredential?.state).toBe("unpaired");
+			expect(fixture.readState().settings.relayCredential).toBeUndefined();
+			expect(requests).toEqual(["/v1/tokens/refresh", "/v1/grant/revoke"]);
+		} finally {
+			await fixture.close();
+		}
+	}, 15_000);
+
+	// Regression: #1100. Exercise the production 15-second poll after a long lapse.
+	it("restores an existing phone within one short poll after a multi-day subscription lapse", async () => {
+		const state = createEmptyVoltdState();
+		const original = credential(-25 * 60 * 60_000);
+		state.settings.relayCredential = original;
+		const access = createIrohRemotePresetAccess("coding");
+		state.clients = [
+			{
+				nodeId: OLD_PHONE,
+				label: "Existing phone",
+				allowedWorkspaces: [],
+				pairedAt: 1,
+				lastSeenAt: 2,
+				allowedTools: access.allowedTools,
+				rpcGrant: access.rpcGrant,
+			},
+		];
+		const broker = refreshBroker(deniedRefresh("15"));
+		const fixture = await startFixture({ state });
+		try {
+			await registerPairingWorkspace(fixture);
+			const grants = await pairedClientGrants(fixture.control);
+			await expect
+				.poll(async () => (await status(fixture.control)).relayCredential?.state)
+				.toBe("subscription_inactive");
+			const renewedAt = Date.now();
+			broker.set(renewedRefresh);
+			await expect
+				.poll(async () => (await status(fixture.control)).relayCredential?.state, { timeout: 18_000 })
+				.toBe("active");
+			expect(Date.now() - renewedAt).toBeLessThan(17_000);
+			expect(await fixture.native.connect(OLD_PHONE, "repo")).toMatchObject({ success: true, hostNodeId: HOST });
+			expect(await pairedClientGrants(fixture.control)).toEqual(grants);
+			expect(fixture.readState().settings.relayCredential).toMatchObject({
+				grantId: original.grantId,
+				endpointId: original.endpointId,
+				refreshToken: original.refreshToken,
+			});
+			expect(fixture.native.binds).toBe(1);
+			expect(broker.requests).toHaveLength(2);
+		} finally {
+			await fixture.close();
+		}
+	}, 25_000);
+
 	describe("renewal recovery (#375)", () => {
 		it("reconnects an existing pairing within the broker Retry-After after a delayed renewal", async () => {
 			const state = createEmptyVoltdState();
@@ -1039,6 +1131,169 @@ describe("managed relay credential recovery", () => {
 					expect(process.exitCode ?? 0).toBe(exitCode);
 				} finally {
 					process.exitCode = originalExitCode;
+					await fixture.close();
+				}
+			},
+		);
+	});
+
+	describe("retained credential outside production relay mode (#1106)", () => {
+		it.each([
+			{ mode: "disabled", config: { relayMode: "disabled" }, authorization: null },
+			{ mode: "development", config: { relayMode: "development" }, authorization: null },
+			{ mode: "production", config: undefined, authorization: "Bearer original.payload.signature" },
+		] satisfies Array<{ mode: string; config: IrohDaemonServiceConfig | undefined; authorization: string | null }>)(
+			"presents the retained access token to the managed push relay only in production relay mode ($mode)",
+			async ({ config, authorization }) => {
+				vi.stubEnv("VOLT_PUSH_RELAY_URL", undefined);
+				vi.stubEnv("VOLT_PUSH_RELAY_AUTH_TOKEN", undefined);
+				const state = createEmptyVoltdState();
+				state.settings.relayCredential = credential();
+				const access = createIrohRemotePresetAccess("coding");
+				state.clients = [
+					{
+						nodeId: OLD_PHONE,
+						label: "Existing phone",
+						allowedWorkspaces: [],
+						pairedAt: 1,
+						lastSeenAt: 2,
+						allowedTools: access.allowedTools,
+						rpcGrant: access.rpcGrant,
+						pushTargets: [
+							{
+								id: "push-target",
+								provider: "fcm",
+								platform: "ios",
+								pushTargetAuthToken: "push-target-token",
+								enabled: true,
+								createdAt: 1,
+								updatedAt: 1,
+							},
+						],
+					},
+				];
+				// Unpairing a phone is the daemon's cheapest request to the push relay; it carries the same
+				// authorization as a notification.
+				const pushRevokeUrl = `${DEFAULT_IROH_REMOTE_PUSH_RELAY_URL}/v1/push-targets/revoke`;
+				vi.mocked(fetch).mockImplementation(async (input) => {
+					if (String(input) !== pushRevokeUrl) throw new Error(`unexpected request ${String(input)}`);
+					return jsonResponse({ status: "revoked" });
+				});
+				const fixture = await startFixture({ state, config });
+				try {
+					expect(await fixture.control.request({ type: "client_revoke", clientNodeId: OLD_PHONE })).toMatchObject({
+						type: "ok",
+					});
+					const pushRequests = vi.mocked(fetch).mock.calls.filter(([input]) => String(input) === pushRevokeUrl);
+					expect(pushRequests).toHaveLength(1);
+					expect(new Headers(pushRequests[0]?.[1]?.headers).get("authorization")).toBe(authorization);
+				} finally {
+					await fixture.close();
+				}
+			},
+		);
+
+		it.each([
+			// Still valid when the daemon starts, inside the refresh lead window, and expires while it runs.
+			{ relayMode: "disabled", expiry: "expires while the daemon runs", lifetimeMs: 300 },
+			{ relayMode: "disabled", expiry: "expired before the daemon started", lifetimeMs: -1 },
+			{ relayMode: "development", expiry: "expires while the daemon runs", lifetimeMs: 300 },
+			{ relayMode: "development", expiry: "expired before the daemon started", lifetimeMs: -1 },
+		] as const)(
+			"neither refreshes nor expires a retained credential that $expiry in $relayMode relay mode",
+			async ({ relayMode, lifetimeMs }) => {
+				const state = createEmptyVoltdState();
+				state.settings.relayCredential = credential(lifetimeMs);
+				const broker = refreshBroker(renewedRefresh);
+				const fixture = await startFixture({ state, config: { relayMode } });
+				try {
+					await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+					// Past the token's expiry, when a live credential would have been refreshed and fenced.
+					await new Promise((resolve) => setTimeout(resolve, Math.max(lifetimeMs, 0) + 500));
+					expect({
+						brokerRequests: broker.requests,
+						persistedAccessToken: fixture.readState().settings.relayCredential?.accessToken,
+						relayRemovals: fixture.native.removals,
+						relayReconnects: fixture.native.reconnects,
+						credentialWarnings: readFileSync(getDaemonPaths(fixture.agentDir).logPath, "utf8")
+							.split("\n")
+							.filter((line) => / (?:warn|error) iroh .*credential/.test(line)),
+					}).toEqual({
+						brokerRequests: [],
+						persistedAccessToken: "original.payload.signature",
+						relayRemovals: [],
+						relayReconnects: [],
+						credentialWarnings: [],
+					});
+					expect(await fixture.control.request({ type: "relay_credential_check" })).toMatchObject({
+						type: "error",
+						code: "relay_credential_check_unavailable",
+						message: expect.stringContaining(`${relayMode} relay mode`),
+					});
+					expect(broker.requests).toEqual([]);
+				} finally {
+					await fixture.close();
+				}
+			},
+		);
+
+		it.each(["disabled", "development"] as const)(
+			"still revokes the retained credential at the broker when a phone is unpaired and on reset in %s relay mode",
+			async (relayMode) => {
+				const state = createEmptyVoltdState();
+				const retained = credential();
+				state.settings.relayCredential = retained;
+				state.settings.relayCredentialAppEndpoints = [
+					{
+						schemaVersion: 1,
+						claimId: CLAIM,
+						nodeId: OLD_PHONE,
+						endpointId: "app-endpoint-original",
+						revocationPending: false,
+					},
+				];
+				const access = createIrohRemotePresetAccess("coding");
+				state.clients = [
+					{
+						nodeId: OLD_PHONE,
+						label: "Existing phone",
+						allowedWorkspaces: [],
+						pairedAt: 1,
+						lastSeenAt: 2,
+						allowedTools: access.allowedTools,
+						rpcGrant: access.rpcGrant,
+					},
+				];
+				const brokerRequests: Array<{ path: string; authorization: string | null; body: unknown }> = [];
+				vi.mocked(fetch).mockImplementation(async (input, init) => {
+					const url = String(input);
+					if (!url.startsWith(`${VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL}/`)) {
+						throw new Error(`unexpected request ${url}`);
+					}
+					brokerRequests.push({
+						path: url.slice(VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL.length),
+						authorization: new Headers(init?.headers).get("authorization"),
+						body: typeof init?.body === "string" ? JSON.parse(init.body) : null,
+					});
+					return new Response(null, { status: 204 });
+				});
+				const fixture = await startFixture({ state, config: { relayMode } });
+				try {
+					const authorization = `Bearer ${retained.refreshToken}`;
+					expect(await fixture.control.request({ type: "client_revoke", clientNodeId: OLD_PHONE })).toMatchObject({
+						type: "ok",
+					});
+					expect(brokerRequests).toEqual([
+						{ path: "/v1/grant/endpoints/revoke", authorization, body: { endpointId: "app-endpoint-original" } },
+					]);
+					expect(fixture.readState().settings.relayCredentialAppEndpoints ?? []).toEqual([]);
+
+					expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
+					expect(brokerRequests.slice(1)).toEqual([{ path: "/v1/grant/revoke", authorization, body: null }]);
+					const settings = fixture.readState().settings;
+					expect(settings.relayCredential).toBeUndefined();
+					expect(settings.relayCredentialRevocation).toBeUndefined();
+				} finally {
 					await fixture.close();
 				}
 			},

@@ -7,7 +7,7 @@ import type {
 	RawMessageStreamEvent,
 	RefusalStopDetails,
 } from "@anthropic-ai/sdk/resources/messages.js";
-import { calculateCost, clampThinkingLevel } from "../models.ts";
+import { calculateCost, clampThinkingLevel, getModel } from "../models.ts";
 import {
 	classifyProviderCode,
 	classifyProviderError,
@@ -19,8 +19,8 @@ import type {
 	AnthropicMessagesCompat,
 	CacheRetention,
 	Context,
+	ContextMessage,
 	ImageContent,
-	Message,
 	Model,
 	PromptCacheRefreshFunction,
 	ProviderEnv,
@@ -39,7 +39,8 @@ import type { JsonObject } from "../utils/json-value.ts";
 import { ANTHROPIC_OAUTH_BETA, ANTHROPIC_OAUTH_USER_AGENT } from "../utils/oauth/anthropic-client.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 
-import { canRefreshAnthropicPromptCache } from "./anthropic-capabilities.ts";
+import { canRefreshAnthropicPromptCache, supportsAnthropicPerMessageEffort } from "./anthropic-capabilities.ts";
+import { extractAnthropicSearchSources } from "./anthropic-web-search.ts";
 import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { resolvePromptCacheRetention, supportsPromptCacheMode } from "./prompt-cache.ts";
@@ -155,6 +156,11 @@ export type AnthropicThinkingDisplay = "summarized" | "omitted";
 
 const FINE_GRAINED_TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14";
+const PER_MESSAGE_EFFORT_BETA = "mid-conversation-output-config-2026-07-01";
+
+// The installed SDK does not yet type effort-only system messages. Keep the extension
+// explicit here and assert it only at the SDK payload boundary.
+type AnthropicMessageParam = MessageParam | { role: "system"; content: []; output_config: { effort: AnthropicEffort } };
 
 function getAnthropicCompat(
 	model: Model<"anthropic-messages">,
@@ -235,12 +241,33 @@ export interface AnthropicOptions extends StreamOptions {
 	client?: Anthropic;
 }
 
-function mergeHeaders(...headerSources: (Record<string, string | null> | undefined)[]): Record<string, string | null> {
+function mergeHeaders(
+	requiredBeta: string | undefined,
+	...headerSources: (Record<string, string | null> | undefined)[]
+): Record<string, string | null> {
 	const merged: Record<string, string | null> = {};
+	let betaHeader = "";
 	for (const headers of headerSources) {
 		if (headers) {
 			Object.assign(merged, headers);
+			if (requiredBeta) {
+				for (const [key, value] of Object.entries(headers)) {
+					if (key.toLowerCase() === "anthropic-beta") {
+						betaHeader = value ?? "";
+						delete merged[key];
+					}
+				}
+			}
 		}
+	}
+	if (requiredBeta) {
+		// Explicit beta overrides still replace optional betas, but cannot remove the
+		// beta required by the effort controls we add to this request's payload.
+		const betas = betaHeader
+			.split(",")
+			.map((value) => value.trim())
+			.filter(Boolean);
+		merged["anthropic-beta"] = [...new Set([...betas, requiredBeta])].join(",");
 	}
 	return merged;
 }
@@ -539,6 +566,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 		};
 		let nextContentIndex = 0;
 		const blocksByRawIndex = new Map<number, { contentIndex: number; kind: AnthropicBlockKind }>();
+		const serverToolIndices = new Set<number>();
 		const toolArgumentSeeds = new Map<number, string>();
 		const registerBlock = (rawIndex: number, kind: AnthropicBlockKind) => {
 			const block = { contentIndex: nextContentIndex, kind };
@@ -592,6 +620,9 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 						thinkingSignature: event.content_block.data,
 						redacted: true,
 					});
+				} else if (event.content_block.type === "server_tool_use") {
+					// Server tools stream input_json_delta too, but have no local content slot.
+					serverToolIndices.add(event.index);
 				} else if (event.content_block.type === "tool_use") {
 					const contentIndex = registerBlock(event.index, "toolCall");
 					sink.push({
@@ -618,6 +649,7 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 					const contentIndex = resolveBlock(event.index, "thinking");
 					sink.push({ type: "thinking_delta", contentIndex, delta: event.delta.thinking });
 				} else if (event.delta.type === "input_json_delta") {
+					if (serverToolIndices.has(event.index)) continue;
 					const contentIndex = resolveBlock(event.index, "toolCall");
 					if (event.delta.partial_json.length > 0) toolArgumentSeeds.delete(contentIndex);
 					sink.push({
@@ -717,9 +749,58 @@ function mapThinkingLevelToEffort(
 	}
 }
 
+type ContextUserMessage = Extract<ContextMessage, { role: "user" }>;
+
+/** The user content that survives rendering; effort decisions must use the same rule. */
+function normalizeUserMessage(message: ContextUserMessage): ContextUserMessage | undefined {
+	if (typeof message.content === "string") {
+		const content = sanitizeSurrogates(message.content);
+		return content.trim().length > 0 ? { ...message, content } : undefined;
+	}
+	const content = message.content.flatMap((block): (TextContent | ImageContent)[] => {
+		if (block.type === "image") return [block];
+		const text = sanitizeSurrogates(block.text);
+		return text.trim().length > 0 ? [{ ...block, text }] : [];
+	});
+	return content.length > 0 ? { ...message, content } : undefined;
+}
+
+/** Only rendered new input can establish or change effort; tool results never do. */
+function getMessageEffort(message: ContextMessage, model: Model<"anthropic-messages">): AnthropicEffort | undefined {
+	if (message.role !== "user" || message.thinkingLevel === undefined || message.thinkingLevel === "off") {
+		return undefined;
+	}
+	return normalizeUserMessage(message) ? mapThinkingLevelToEffort(model, message.thinkingLevel) : undefined;
+}
+
+function getInitialMessageEffort(
+	model: Model<"anthropic-messages">,
+	context: Context,
+	options?: AnthropicOptions,
+): AnthropicEffort | undefined {
+	if (
+		options?.client ||
+		!options?.thinkingEnabled ||
+		!model.reasoning ||
+		model.compat?.forceAdaptiveThinking !== true ||
+		!supportsAnthropicPerMessageEffort(model)
+	) {
+		return undefined;
+	}
+	// Never derive the historical prefix from today's request-level effort. Missing/off
+	// snapshots do not express an adaptive effort change; the first eligible input is
+	// the stable baseline and later unannotated inputs inherit the last known effort.
+	for (const message of context.messages) {
+		const effort = getMessageEffort(message, model);
+		if (effort !== undefined) return effort;
+	}
+	return undefined;
+}
+
 /** Map provider-neutral simple options to the exact AnthropicOptions `streamSimpleAnthropic` sends. */
 function resolveSimpleAnthropicOptions(
 	model: Model<"anthropic-messages">,
+	context: Context,
 	options?: SimpleStreamOptions,
 ): AnthropicOptions {
 	const apiKey = options?.apiKey;
@@ -728,7 +809,18 @@ function resolveSimpleAnthropicOptions(
 	}
 
 	const base = buildBaseOptions(model, options, apiKey);
-	if (!options?.reasoning) {
+	let reasoning = options?.reasoning;
+	if (model.reasoning && model.compat?.forceAdaptiveThinking === true && supportsAnthropicPerMessageEffort(model)) {
+		// Historical snapshots own the whole thinking configuration, not just effort.
+		// A pending off/on selection must not change mode halfway through a tool loop.
+		for (let i = context.messages.length - 1; i >= 0; i--) {
+			const message = context.messages[i];
+			if (message.role !== "user" || message.thinkingLevel === undefined || !normalizeUserMessage(message)) continue;
+			reasoning = message.thinkingLevel === "off" ? undefined : message.thinkingLevel;
+			break;
+		}
+	}
+	if (!reasoning) {
 		return { ...base, thinkingEnabled: false };
 	}
 
@@ -736,12 +828,7 @@ function resolveSimpleAnthropicOptions(
 	// thinking budget on top. Undefined means the caller did not request an output cap; let the helper
 	// use the model cap. Do not coerce to 0 here, or the thinking budget would become the entire
 	// max_tokens value.
-	const adjusted = adjustMaxTokensForThinking(
-		base.maxTokens,
-		model.maxTokens,
-		options.reasoning,
-		options.thinkingBudgets,
-	);
+	const adjusted = adjustMaxTokensForThinking(base.maxTokens, model.maxTokens, reasoning, options?.thinkingBudgets);
 
 	// For models with adaptive thinking: use an effort level.
 	// For older models: use budget-based thinking.
@@ -750,7 +837,7 @@ function resolveSimpleAnthropicOptions(
 			...base,
 			maxTokens: adjusted.maxTokens,
 			thinkingEnabled: true,
-			effort: mapThinkingLevelToEffort(model, options.reasoning),
+			effort: mapThinkingLevelToEffort(model, reasoning),
 		};
 	}
 
@@ -766,7 +853,8 @@ export const streamSimpleAnthropic: StreamFunction<"anthropic-messages", SimpleS
 	model: Model<"anthropic-messages">,
 	context: Context,
 	options?: SimpleStreamOptions,
-): AssistantMessageEventStream => streamAnthropic(model, context, resolveSimpleAnthropicOptions(model, options));
+): AssistantMessageEventStream =>
+	streamAnthropic(model, context, resolveSimpleAnthropicOptions(model, context, options));
 
 /**
  * Replay the `streamSimpleAnthropic` request with `max_tokens: 0`, which reads (and renews) the
@@ -781,7 +869,7 @@ export const refreshPromptCacheAnthropic: PromptCacheRefreshFunction<"anthropic-
 	if (!canRefreshAnthropicPromptCache(model, simpleOptions)) {
 		return { status: "unsupported", reason: "budget-based thinking cannot be refreshed without output" };
 	}
-	const options = resolveSimpleAnthropicOptions(model, simpleOptions);
+	const options = resolveSimpleAnthropicOptions(model, context, simpleOptions);
 	if (!getCacheControl(model, options.cacheRetention).cacheControl) {
 		return { status: "unsupported", reason: "request has no cache breakpoints" };
 	}
@@ -826,6 +914,55 @@ function anthropicUsage(model: Model<"anthropic-messages">, counts: Omit<Usage, 
 	};
 }
 
+/** One isolated Messages request on the user's Claude subscription. Only structured
+ * result blocks and citations are returned; no local tools or session history are sent. */
+export async function searchAnthropicWeb(
+	request: { query: string; domains?: string[]; recencyDays?: number },
+	options: {
+		subscriptionToken: string;
+		signal?: AbortSignal;
+		sessionId?: string;
+		stream?: boolean;
+		fetch?: typeof globalThis.fetch;
+	},
+): Promise<ReturnType<typeof extractAnthropicSearchSources>> {
+	if (!options.subscriptionToken.startsWith("sk-ant-oat"))
+		throw new Error("Claude subscription authentication required");
+	const model = getModel("anthropic", "claude-haiku-4-5");
+	const context: Context = {
+		messages: [
+			{
+				role: "user",
+				content: `Use web search once for the following query${request.recencyDays ? `, preferring results from the last ${request.recencyDays} days` : ""}. Cite the sources briefly.\n\n${request.query}`,
+				timestamp: Date.now(),
+			},
+		],
+	};
+	const requestOptions: AnthropicOptions = {
+		apiKey: options.subscriptionToken,
+		sessionId: options.sessionId,
+		maxTokens: 512,
+		cacheRetention: "none",
+	};
+	const { client, isOAuthToken } = createRequestClient(model, context, requestOptions);
+	const params = buildParams(model, context, isOAuthToken, requestOptions);
+	params.tools = [
+		{
+			type: "web_search_20250305",
+			name: "web_search",
+			max_uses: 1,
+			...(request.domains?.length && { allowed_domains: request.domains }),
+		},
+	];
+	const transport = options.fetch ? client.withOptions({ fetch: options.fetch }) : client;
+	const http = { signal: options.signal, maxRetries: 0, fetchOptions: { redirect: "error" as const } };
+	const message =
+		options.stream === false
+			? await transport.messages.create({ ...params, stream: false }, http)
+			: await transport.messages.stream(params, http).finalMessage();
+	return extractAnthropicSearchSources(message);
+}
+
 function isOAuthToken(apiKey: string): boolean {
 	return apiKey.includes("sk-ant-oat");
 }
@@ -856,6 +993,7 @@ function createRequestClient(
 		apiKey,
 		options?.interleavedThinking ?? true,
 		shouldUseFineGrainedToolStreamingBeta(model, context),
+		getInitialMessageEffort(model, context, options) !== undefined,
 		options?.headers,
 		copilotDynamicHeaders,
 		options?.sessionId,
@@ -869,6 +1007,7 @@ function createClient(
 	apiKey: string,
 	interleavedThinking: boolean,
 	useFineGrainedToolStreamingBeta: boolean,
+	usePerMessageEffort: boolean,
 	optionsHeaders?: Record<string, string>,
 	dynamicHeaders?: Record<string, string>,
 	sessionId?: string,
@@ -877,12 +1016,16 @@ function createClient(
 ): { client: Anthropic; isOAuthToken: boolean } {
 	// Adaptive thinking models have interleaved thinking built in, so skip the beta header.
 	const needsInterleavedBeta = interleavedThinking && model.compat?.forceAdaptiveThinking !== true;
+	const requiredBeta = usePerMessageEffort ? PER_MESSAGE_EFFORT_BETA : undefined;
 	const betaFeatures: string[] = [];
 	if (useFineGrainedToolStreamingBeta) {
 		betaFeatures.push(FINE_GRAINED_TOOL_STREAMING_BETA);
 	}
 	if (needsInterleavedBeta) {
 		betaFeatures.push(INTERLEAVED_THINKING_BETA);
+	}
+	if (usePerMessageEffort) {
+		betaFeatures.push(PER_MESSAGE_EFFORT_BETA);
 	}
 
 	if (model.provider === "cloudflare-ai-gateway") {
@@ -892,6 +1035,7 @@ function createClient(
 			baseURL: resolveCloudflareBaseUrl(model, env),
 			dangerouslyAllowBrowser: true,
 			defaultHeaders: mergeHeaders(
+				requiredBeta,
 				{
 					accept: "application/json",
 					"anthropic-dangerous-direct-browser-access": "true",
@@ -916,6 +1060,7 @@ function createClient(
 			baseURL: model.baseUrl,
 			dangerouslyAllowBrowser: true,
 			defaultHeaders: mergeHeaders(
+				requiredBeta,
 				{
 					accept: "application/json",
 					"anthropic-dangerous-direct-browser-access": "true",
@@ -940,6 +1085,7 @@ function createClient(
 			defaultQuery: { beta: "true" },
 			dangerouslyAllowBrowser: true,
 			defaultHeaders: mergeHeaders(
+				requiredBeta,
 				{
 					accept: "application/json",
 					"anthropic-dangerous-direct-browser-access": "true",
@@ -969,6 +1115,7 @@ function createClient(
 		baseURL: model.baseUrl,
 		dangerouslyAllowBrowser: true,
 		defaultHeaders: mergeHeaders(
+			requiredBeta,
 			{
 				accept: "application/json",
 				"anthropic-dangerous-direct-browser-access": "true",
@@ -991,9 +1138,17 @@ function buildParams(
 ): MessageCreateParamsStreaming {
 	const { cacheControl } = getCacheControl(model, options?.cacheRetention);
 	const compat = getAnthropicCompat(model);
+	const initialEffort = getInitialMessageEffort(model, context, options);
 	const params: MessageCreateParamsStreaming = {
 		model: model.id,
-		messages: convertMessages(context.messages, model, isOAuthToken, cacheControl, compat.allowEmptySignature),
+		messages: convertMessages(
+			context.messages,
+			model,
+			isOAuthToken,
+			cacheControl,
+			compat.allowEmptySignature,
+			initialEffort,
+		) as MessageParam[],
 		max_tokens: options?.maxTokens ?? model.maxTokens,
 		stream: true,
 	};
@@ -1048,14 +1203,9 @@ function buildParams(
 			if (model.compat?.forceAdaptiveThinking === true) {
 				// Adaptive thinking: Claude decides when and how much to think.
 				params.thinking = { type: "adaptive", display };
-				if (options.effort) {
-					// The Anthropic SDK types can lag newly supported effort values such as "xhigh".
-					params.output_config =
-						options.effort === "xhigh"
-							? ({ effort: options.effort } as unknown as NonNullable<
-									MessageCreateParamsStreaming["output_config"]
-								>)
-							: { effort: options.effort };
+				const effort = initialEffort ?? options.effort;
+				if (effort) {
+					params.output_config = { effort };
 				}
 			} else {
 				// Budget-based thinking for older models
@@ -1094,13 +1244,15 @@ function normalizeToolCallId(id: string): string {
 }
 
 function convertMessages(
-	messages: Message[],
+	messages: ContextMessage[],
 	model: Model<"anthropic-messages">,
 	isOAuthToken: boolean,
 	cacheControl?: CacheControlEphemeral,
 	allowEmptySignature = false,
-): MessageParam[] {
-	const params: MessageParam[] = [];
+	initialEffort?: AnthropicEffort,
+): AnthropicMessageParam[] {
+	const params: AnthropicMessageParam[] = [];
+	let activeEffort = initialEffort;
 
 	// Transform messages for cross-provider compatibility
 	const transformedMessages = transformMessages(messages, model, normalizeToolCallId);
@@ -1109,43 +1261,35 @@ function convertMessages(
 		const msg = transformedMessages[i];
 
 		if (msg.role === "user") {
-			if (typeof msg.content === "string") {
-				if (msg.content.trim().length > 0) {
-					params.push({
-						role: "user",
-						content: sanitizeSurrogates(msg.content),
-					});
-				}
-			} else {
-				const blocks: ContentBlockParam[] = msg.content.map((item) => {
-					if (item.type === "text") {
-						return {
-							type: "text",
-							text: sanitizeSurrogates(item.text),
-						};
-					} else {
-						return {
-							type: "image",
-							source: {
-								type: "base64",
-								media_type: item.mimeType as "image/jpeg" | "image/png" | "image/gif" | "image/webp",
-								data: item.data,
-							},
-						};
-					}
-				});
-				const filteredBlocks = blocks.filter((b) => {
-					if (b.type === "text") {
-						return b.text.trim().length > 0;
-					}
-					return true;
-				});
-				if (filteredBlocks.length === 0) continue;
-				params.push({
-					role: "user",
-					content: filteredBlocks,
-				});
+			const input = normalizeUserMessage(msg);
+			if (!input) continue;
+			const content: MessageParam["content"] =
+				typeof input.content === "string"
+					? input.content
+					: input.content.map(
+							(item): ContentBlockParam =>
+								item.type === "text"
+									? { type: "text", text: item.text }
+									: {
+											type: "image",
+											source: {
+												type: "base64",
+												media_type: item.mimeType as
+													| "image/jpeg"
+													| "image/png"
+													| "image/gif"
+													| "image/webp",
+												data: item.data,
+											},
+										},
+						);
+			const effort = initialEffort === undefined ? undefined : getMessageEffort(input, model);
+			if (effort !== undefined && effort !== activeEffort) {
+				// Emit the control only with its rendered input, never on its own.
+				params.push({ role: "system", content: [], output_config: { effort } });
+				activeEffort = effort;
 			}
+			params.push({ role: "user", content });
 		} else if (msg.role === "assistant") {
 			const blocks: ContentBlockParam[] = [];
 
@@ -1165,11 +1309,11 @@ function convertMessages(
 						});
 						continue;
 					}
-					if (block.thinking.trim().length === 0) continue;
 					// If thinking signature is missing/empty (e.g., from aborted stream),
 					// convert to plain text for Anthropic. Some compatible providers emit
 					// and accept empty signatures, so let marked models preserve the block.
 					if (!block.thinkingSignature || block.thinkingSignature.trim().length === 0) {
+						if (block.thinking.trim().length === 0) continue;
 						blocks.push(
 							allowEmptySignature
 								? {
@@ -1185,7 +1329,7 @@ function convertMessages(
 					} else {
 						blocks.push({
 							type: "thinking",
-							thinking: sanitizeSurrogates(block.thinking),
+							thinking: block.thinking,
 							signature: block.thinkingSignature,
 						});
 					}

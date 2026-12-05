@@ -309,6 +309,48 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		});
 	}, 60_000);
 
+	it("pushes the completion of a run the phone started once the phone's stream closed, without waiting for it to reconnect", async () => {
+		const harness = await startHarness();
+		const ref = await harness.createSession();
+		const started = Promise.withResolvers<void>();
+		const finish = Promise.withResolvers<void>();
+		harness.faux.setResponses([
+			async () => {
+				started.resolve();
+				await finish.promise;
+				return fauxAssistantMessage("done while away");
+			},
+		]);
+		const paired = await pair(harness);
+		const { stream, phone } = await attach(paired, ref.sessionId);
+		expect(await phone.intent("prompt", { message: "run" })).toMatchObject({ type: "accepted" });
+		await started.promise;
+
+		// The phone leaves mid-run, as a backgrounded app's connection drops; the run goes on in the worker.
+		await stream.close();
+		await vi.waitFor(() =>
+			expect(harness.audit()).toContainEqual(
+				expect.objectContaining({ type: "relay_closed", clientNodeId: paired.nodeId }),
+			),
+		);
+		finish.resolve();
+
+		// The push reaches the phone's push delivery while it is away (it has no push target here).
+		await vi.waitFor(
+			() =>
+				expect(harness.audit()).toContainEqual(
+					expect.objectContaining({
+						type: "push_notification_skipped",
+						clientNodeId: paired.nodeId,
+						workspace: harness.workspaceName,
+						details: expect.objectContaining({ kind: "conversation_completed", reason: "no_push_target" }),
+					}),
+				),
+			{ timeout: 10_000 },
+		);
+		expect(harness.audit()).not.toContainEqual(expect.objectContaining({ type: "push_notification_refused" }));
+	}, 60_000);
+
 	it("closes a crashed worker's relays with worker_exited; the phone reconnects with resume in a new worker", async () => {
 		const launcher = new TestWorkerLauncher();
 		const harness = await startHarness({ workerLauncher: launcher });
@@ -385,7 +427,8 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		const launcher = new TestWorkerLauncher();
 		const harness = await startHarness({ workerLauncher: launcher });
 		const ref = await harness.createSession();
-		await attach(await pair(harness), ref.sessionId);
+		const paired = await pair(harness);
+		await attach(paired, ref.sessionId);
 		// The daemon audits the relay after the phone's handshake may already have reached it.
 		const relayId = await vi.waitFor(() => {
 			const id = harness.audit().find((event) => event.type === "relay_opened")?.details?.relayId;
@@ -421,19 +464,43 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		expect(await client.request({ type: "worker_session_owned", relayId, sessionId: ref.sessionId })).toMatchObject(
 			refused,
 		);
+		// It pushes neither for a conversation it does not host, nor to a phone its own conversation never served.
+		const notification = {
+			eventId: "e-1",
+			hostNodeId: "a".repeat(64),
+			kind: "conversation_completed" as const,
+			title: "Done",
+			body: "The run finished.",
+		};
 		expect(
 			await client.request({
 				type: "worker_notification_delivery",
-				relayId,
-				notification: {
-					eventId: "e-1",
-					hostNodeId: "a".repeat(64),
-					kind: "conversation_completed",
-					title: "Done",
-					body: "The run finished.",
-				},
+				sessionId: ref.sessionId,
+				clientNodeId: paired.nodeId,
+				notification,
 			}),
-		).toMatchObject(refused);
+		).toMatchObject({ type: "error", code: "not_hosted" });
+		expect(
+			await client.request({
+				type: "worker_notification_delivery",
+				sessionId: otherRef.sessionId,
+				clientNodeId: paired.nodeId,
+				notification,
+			}),
+		).toMatchObject({ type: "error", code: "not_served" });
+		// Each refusal is on record.
+		expect(harness.audit()).toEqual(
+			expect.arrayContaining(
+				["not_hosted", "not_served"].map((code) =>
+					expect.objectContaining({
+						type: "push_notification_refused",
+						clientNodeId: paired.nodeId,
+						success: false,
+						details: expect.objectContaining({ code, eventId: "e-1" }),
+					}),
+				),
+			),
+		);
 		// Nor does it observe the Git state of a conversation it does not host; a control client observes none.
 		const gitContext = { repository: "Volt", branch: "feature/x", headOid: "a".repeat(40) };
 		expect(
@@ -471,6 +538,19 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 				type: "ok",
 			},
 		);
+		// It reads the linked pull request only of a conversation it hosts; a control client reads none.
+		expect(await client.request({ type: "worker_change_pull_request", sessionId: ref.sessionId })).toMatchObject({
+			type: "error",
+			code: "not_hosted",
+		});
+		expect(await client.request({ type: "worker_change_pull_request", sessionId: otherRef.sessionId })).toEqual({
+			type: "worker_change_pull_request_result",
+			id: expect.any(String),
+		});
+		expect(await tui.request({ type: "worker_change_pull_request", sessionId: otherRef.sessionId })).toMatchObject({
+			type: "error",
+			code: "forbidden",
+		});
 		// It restores and pins only a managed checkout of a session it hosts, and releases only its own pins.
 		expect(
 			await client.request({ type: "worker_worktree_restore", path: harness.workspacePath, sessionRef: ref }),

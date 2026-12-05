@@ -64,7 +64,7 @@ async function fixture() {
 			services: {
 				cwd,
 				projectCwd: cwd,
-				lexicalProjectCwd: cwd,
+				workRoot: cwd,
 				agentDir,
 				authStorage: harness.authStorage,
 				modelRegistry: harness.session.modelRegistry,
@@ -80,7 +80,7 @@ async function fixture() {
 	const { host, conversation } = await openTestHost(factory, { sessionManager: manager, cwd: root, agentDir: root });
 	cleanups.push(async () => {
 		await host.dispose();
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	const service = new HostReviewDiscussionService({

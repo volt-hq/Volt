@@ -66,7 +66,7 @@ async function writeWithDiagnostics(harness: Harness, path: string): Promise<str
 }
 
 afterEach(async () => {
-	for (const harness of harnesses.splice(0).reverse()) harness.cleanup();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	await Promise.all(
 		roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })),
 	);
@@ -104,10 +104,10 @@ describe("Regression #47: one language server set per project within a delegatio
 
 		// The server outlives the subagent and stops with the last session using it.
 		harnesses.splice(harnesses.indexOf(subagent), 1);
-		subagent.cleanup();
+		await subagent.cleanup();
 		expect(parent.session.getLspStatus().servers.find((entry) => entry.name === "fake")?.alive).toBe(true);
 		harnesses.splice(harnesses.indexOf(parent), 1);
-		parent.cleanup();
+		await parent.cleanup();
 		await expect.poll(() => serverEvents(eventLog, "exited")).toEqual(started);
 	});
 

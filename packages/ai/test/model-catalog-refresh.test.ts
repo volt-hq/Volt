@@ -12,6 +12,14 @@ interface RequestPayload {
 	temperature?: number;
 	inferenceConfig?: { temperature?: number };
 	additionalModelRequestFields?: RequestPayload;
+	config?: {
+		thinkingConfig?: {
+			includeThoughts?: boolean;
+			thinkingLevel?: string;
+			thinkingBudget?: number;
+			prefixMismatchBehavior?: string;
+		};
+	};
 }
 
 async function capturePayload(
@@ -112,6 +120,116 @@ describe("Claude Sonnet 5.5 catalog", () => {
 	});
 });
 
+// https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2
+// https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
+// Verified 2026-11-10. These tests never send provider requests.
+describe("Claude Fable 5.2 catalog", () => {
+	const nativeModels = [
+		getModel("anthropic", "claude-fable-5-2"),
+		getModel("amazon-bedrock", "global.anthropic.claude-fable-5-2"),
+	];
+
+	it("exposes documented limits, pricing, and native prompt caching", () => {
+		for (const model of nativeModels) {
+			expect(model).toMatchObject({
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				cost: { input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10 },
+				promptCache: {
+					modes: ["explicit"],
+					retention: { short: { ttlSeconds: 300 }, long: { ttlSeconds: 3_600 } },
+				},
+			});
+		}
+		expect(getModel("amazon-bedrock", "us.anthropic.claude-fable-5-2").promptCache?.retention.long).toEqual({
+			ttlSeconds: 3_600,
+		});
+	});
+
+	it("offers xhigh and max without advertising disabled thinking", () => {
+		for (const model of nativeModels) {
+			const levels = getSupportedThinkingLevels(model);
+			expect(levels).toEqual(expect.arrayContaining(["low", "medium", "high", "xhigh", "max"]));
+			expect(levels).not.toContain("off");
+		}
+		expect(getModel("anthropic", "claude-fable-5-2").compat).toMatchObject({
+			forceAdaptiveThinking: true,
+			supportsTemperature: false,
+		});
+	});
+
+	it.each(["low", "xhigh", "max"] as const)("sends adaptive thinking at %s effort", async (reasoning) => {
+		for (const model of nativeModels) {
+			const payload = await capturePayload(model, reasoning);
+			const thinkingPayload =
+				model.api === "bedrock-converse-stream" ? payload.additionalModelRequestFields : payload;
+			expect(thinkingPayload?.thinking).toEqual({ type: "adaptive", display: "summarized" });
+			expect(thinkingPayload?.output_config).toEqual({ effort: reasoning });
+		}
+	});
+});
+
+// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/start/get-started-with-gemini-4
+// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-hydrogen
+// Verified 2026-11-17. Gemini 4 returns HTTP 400 for thinkingBudget and MINIMAL and cannot disable thinking.
+// The Vertex guides add prefix_mismatch_behavior=DROP for apps that compact history; the Gemini API does not
+// document the field.
+describe("Gemini 4 catalog", () => {
+	const routes = ["google", "google-vertex", "opencode"] as const;
+	const levelsById = {
+		"gemini-4-argon": ["low", "medium", "high"],
+		"gemini-4-carbon": ["low", "medium", "high"],
+		"gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
+	} as const;
+	const models = routes.flatMap((provider) =>
+		Object.keys(levelsById).map((id) => getModel(provider, id as keyof typeof levelsById) as Model<Api>),
+	);
+	const routeThinkingConfig = (model: Model<Api>) =>
+		model.provider === "google-vertex" ? { prefixMismatchBehavior: "DROP" } : {};
+
+	it("offers only the documented thinking levels", () => {
+		for (const model of models) {
+			expect(model, `${model.provider}/${model.id}`).toBeDefined();
+			expect(getSupportedThinkingLevels(model), `${model.provider}/${model.id}`).toEqual(
+				levelsById[model.id as keyof typeof levelsById],
+			);
+		}
+	});
+
+	it("sends thinkingLevel, never a thinking budget", async () => {
+		for (const model of models) {
+			const xhigh = model.id === "gemini-4-hydrogen" ? "XHIGH" : "HIGH";
+			for (const [reasoning, thinkingLevel] of [
+				["minimal", "LOW"],
+				["low", "LOW"],
+				["medium", "MEDIUM"],
+				["high", "HIGH"],
+				["xhigh", xhigh],
+				["max", xhigh],
+			] as const) {
+				const payload = await capturePayload(model, reasoning);
+				expect(payload.config?.thinkingConfig, `${model.provider}/${model.id} ${reasoning}`).toEqual({
+					includeThoughts: true,
+					thinkingLevel,
+					...routeThinkingConfig(model),
+				});
+			}
+		}
+	});
+
+	it("uses hidden LOW thinking when no effort is requested", async () => {
+		for (const model of models) {
+			const payload = await capturePayload(model);
+			expect(payload.config?.thinkingConfig, `${model.provider}/${model.id}`).toEqual({
+				thinkingLevel: "LOW",
+				...routeThinkingConfig(model),
+			});
+		}
+	});
+});
+
 describe("Daybreak catalog aliases", () => {
 	it.each(["gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"] as const)("maps reasoning for %s", async (id) => {
 		const model = getModel("openai", id);
@@ -132,22 +250,23 @@ describe("Daybreak catalog aliases", () => {
 	});
 });
 
-// https://developers.openai.com/codex/models (verified 2026-09-29)
+// https://developers.openai.com/codex/models (verified 2026-11-17)
 describe("OpenAI Codex catalog", () => {
 	it("omits models retired from Codex with ChatGPT sign-in", () => {
 		const ids = getModels("openai-codex").map((model) => model.id);
 		expect(ids).toContain("gpt-6.1-sol");
-		for (const retiredId of ["gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.4-mini"]) {
+		for (const retiredId of ["gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5"]) {
 			expect(ids).not.toContain(retiredId);
 		}
 	});
 
 	// https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json
-	it("uses the Codex default 272k context for every model", () => {
-		for (const model of getModels("openai-codex")) {
-			expect(model.contextWindow, model.id).toBe(272_000);
-		}
-	});
+	it.each(["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] as const)(
+		"keeps the 272k Codex default context for %s",
+		(id) => {
+			expect(getModel("openai-codex", id).contextWindow).toBe(272_000);
+		},
+	);
 });
 
 // https://api-docs.deepseek.com/api/list-models/
@@ -187,4 +306,39 @@ describe("current direct DeepSeek catalog", () => {
 			expect(offPayload.thinking).toEqual({ type: "disabled" });
 		},
 	);
+});
+
+// https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0.html
+// https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-ergo-1-0-coding-tools.html
+// Verified 2026-12-01. Ergo always reasons, and Bedrock rejects the none effort. These tests never send
+// provider requests.
+describe("Amazon Ergo 1.0 catalog", () => {
+	const models = [getModel("openrouter", "amazon/ergo-1.0"), getModel("vercel-ai-gateway", "amazon/ergo-1.0")];
+
+	it("lists the text-only reasoning model with its documented output limit and pricing", () => {
+		for (const model of models) {
+			expect(model, model.provider).toMatchObject({
+				reasoning: true,
+				input: ["text"],
+				maxTokens: 131_072,
+				cost: { input: 1, output: 3, cacheRead: 0.03 },
+			});
+		}
+	});
+
+	it("does not offer disabled thinking", () => {
+		for (const model of models) {
+			expect(getSupportedThinkingLevels(model), model.provider).toEqual(["minimal", "low", "medium", "high"]);
+			expect(clampThinkingLevel(model, "off"), model.provider).toBe("minimal");
+		}
+	});
+
+	it("sends no thinking control when no effort is requested", async () => {
+		for (const model of models) {
+			const payload = await capturePayload(model);
+			expect(payload.thinking, model.provider).toBeUndefined();
+			expect(payload.reasoning, model.provider).toBeUndefined();
+			expect(payload.reasoning_effort, model.provider).toBeUndefined();
+		}
+	});
 });

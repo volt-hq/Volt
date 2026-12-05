@@ -31,7 +31,7 @@ describe("regression #352: active debug capture", () => {
 	const harnesses: Harness[] = [];
 	beforeAll(() => initTheme("dark"));
 	afterEach(async () => {
-		for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 		vi.restoreAllMocks();
 	});
 

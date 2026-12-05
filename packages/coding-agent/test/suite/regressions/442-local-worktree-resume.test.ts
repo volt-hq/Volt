@@ -64,7 +64,7 @@ function git(cwd: string, ...args: string[]): string {
 
 async function fixture(archive = true) {
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	const root = realpathSync(harness.tempDir);
 	const source = join(root, "workspace");
 	seed.copyTo(source, join(root, "remote.git"));

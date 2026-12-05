@@ -51,7 +51,8 @@ export function concatRenderFrames(frames: readonly RenderFrame[], gap = 0): Ren
 			for (let row = 0; row < safeGap; row++) lines.push("");
 		}
 		const top = lines.length;
-		lines.push(...frame.lines);
+		// A spread passes every line as a call argument and throws RangeError for large frames.
+		for (const line of frame.lines) lines.push(line);
 		for (const image of frame.images) {
 			images.push({ ...image, top: image.top + top, anchor: image.anchor + top });
 		}

@@ -55,7 +55,11 @@ import {
 	writeIrohRemoteHandshakeResponse,
 } from "../core/remote/iroh/handshake-reader.ts";
 import { resolveIrohRemoteWorkspaceProjectTrusted } from "../core/remote/iroh/host-policy.ts";
-import { type IrohRemotePrReviewRpcBackend, PrReviewPreparationError } from "../core/remote/iroh/pr-review-rpc.ts";
+import {
+	type IrohRemotePrReviewRpcBackend,
+	PrReviewPreparationError,
+	PullRequestListError,
+} from "../core/remote/iroh/pr-review-rpc.ts";
 import {
 	IROH_REMOTE_ALPN,
 	isIrohRemoteHostStorageFullError,
@@ -146,6 +150,7 @@ import {
 	type IrohManagedRelayAppEndpoint,
 	type IrohManagedRelayCredential,
 	type IrohManagedRelayCredentialClaim,
+	IrohRelayCredentialRevokedError,
 	IrohRelayCredentialSubscriptionInactiveError,
 	managedRelayCredentialFailureRetryMs,
 	managedRelayCredentialPendingRetryMs,
@@ -159,6 +164,12 @@ import {
 	revokeIrohManagedRelayAppEndpoint,
 	revokeIrohManagedRelayCredential,
 } from "./relay-credential.ts";
+import {
+	VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL,
+	VOLT_CANARY_RELAY_URLS,
+	VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
+	VOLT_PRODUCTION_RELAY_URLS,
+} from "./relay-deployments.ts";
 import { RELAY_OFFER_RETRY, type RelayLifecycleOwner, RelayRegistry } from "./relay-stream.ts";
 import {
 	type RemoteIntentHost,
@@ -180,6 +191,7 @@ import {
 import { isPathInside, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import type { SessionPlacement, WorkspaceSession } from "./workspace-sessions.ts";
 import {
+	getConversationProject,
 	getWorkspaceWorktreesDir,
 	handleWorktreeControlRequest,
 	isWorktreeControlRequest,
@@ -205,6 +217,8 @@ const IROH_UNAUTHENTICATED_CONNECTION_TIMEOUT_MS = 15_000;
 const _SHUTDOWN_RUNTIME_IDLE_CAP_MS = 60_000;
 /** Local floor between broker refresh attempts started by a manual relay access check. */
 const RELAY_CREDENTIAL_CHECK_MIN_INTERVAL_MS = 5_000;
+const RELAY_CREDENTIAL_REVOKED_MESSAGE =
+	"The credential service revoked this computer's relay access. Run `volt remote credential revoke`, then pair a phone again.";
 /** Pinned direct-port bind attempts; covers a predecessor daemon still releasing the socket. */
 const DIRECT_PORT_BIND_ATTEMPTS = 3;
 const DIRECT_PORT_RETRY_DELAY_MS = 250;
@@ -212,6 +226,8 @@ const DIRECT_PORT_RETRY_DELAY_MS = 250;
 type ManagedRelayRefreshOutcome =
 	| { status: "refreshed" }
 	| { status: "subscription_inactive" }
+	/** The broker rejected the refresh secret; no further refresh is scheduled. */
+	| { status: "revoked" }
 	/** Fenced by reset, shutdown, or a newer credential; nothing was scheduled. */
 	| { status: "superseded" }
 	| { status: "failed"; message: string };
@@ -259,16 +275,6 @@ let activeConnectionSequence = 0;
 let activeStreamSequence = 0;
 
 export type IrohRelayMode = "disabled" | "development" | "production";
-
-/**
- * The Volt-operated relay fleet. Endpoints bind against these by default
- * ("production" mode); the n0 public relays ("development" mode) are for
- * development only and must be opted into via VOLT_IROH_RELAY_MODE=development.
- */
-export const VOLT_PRODUCTION_RELAY_URLS = ["https://iroh-relay-us-central.volt-cli.dev"];
-export const VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL = "https://credentials.volt-cli.dev";
-export const VOLT_CANARY_RELAY_URLS = ["https://iroh-relay-us-central-canary.volt-cli.dev"];
-export const VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL = "https://credentials-canary.volt-cli.dev";
 
 export interface IrohDaemonServiceConfig {
 	relayMode?: IrohRelayMode;
@@ -404,19 +410,22 @@ function createRelayCredentialStatus(
 	revocationPending = false,
 	subscriptionInactive = false,
 	nextRefreshAt?: number,
+	revoked = false,
 ): ControlRelayCredentialStatus {
 	const expiresAt = credential?.accessTokenExpiresAt;
 	const state = revocationPending
 		? "revocation_pending"
-		: subscriptionInactive
-			? "subscription_inactive"
-			: expiresAt !== undefined && expiresAt <= Date.now()
-				? "expired"
-				: claim !== undefined && (claim.expiresAt === undefined || claim.expiresAt > Date.now())
-					? "pairing"
-					: credential !== undefined
-						? "active"
-						: "unpaired";
+		: revoked
+			? "revoked"
+			: subscriptionInactive
+				? "subscription_inactive"
+				: expiresAt !== undefined && expiresAt <= Date.now()
+					? "expired"
+					: claim !== undefined && (claim.expiresAt === undefined || claim.expiresAt > Date.now())
+						? "pairing"
+						: credential !== undefined
+							? "active"
+							: "unpaired";
 	return {
 		state,
 		...(expiresAt === undefined ? {} : { expiresAt }),
@@ -913,6 +922,8 @@ class IrohDaemonService {
 	private relayCredentialEpoch = 0;
 	private relayCredentialIsRevoking = false;
 	private relayCredentialSubscriptionInactive = false;
+	/** The broker rejected the refresh secret; refresh stays stopped until reset or a new credential. */
+	private relayCredentialRevoked = false;
 	private readonly relayConfigWarning: string | undefined;
 	private readonly profile: string | undefined;
 	private readonly wrapperVersion: string | undefined;
@@ -1094,7 +1105,7 @@ class IrohDaemonService {
 		this.log = services.logger.child("iroh");
 		this.stateManager = services.stateManager;
 		this.trustStore = new ProjectTrustStore(services.agentDir);
-		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.managedRelayCredential?.accessToken);
+		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.activeManagedRelayCredential?.accessToken);
 		this.workers = services.workers;
 		// A worker that exited ends its relays (D19), after what it wrote: their clients reconnect with resume.
 		this.workers.onWorkerExited((workerId) => {
@@ -1398,7 +1409,14 @@ class IrohDaemonService {
 					repositoryDisplayName: request.gitContext.repository,
 					branch: request.gitContext.branch,
 					headOid: request.gitContext.headOid,
-					trusted: resolveIrohRemoteWorkspaceProjectTrusted(currentWorkspace, { trustStore: this.trustStore }),
+					trusted: resolveIrohRemoteWorkspaceProjectTrusted(currentWorkspace, {
+						resourcesRoot: getConversationProject(
+							currentWorkspace,
+							worktree,
+							worktree?.path ?? currentWorkspace.path,
+						).projectCwd,
+						trustStore: this.trustStore,
+					}),
 					...(request.gitContext.baseRef === undefined ? {} : { baseBranches: [request.gitContext.baseRef] }),
 				},
 				isCurrentRevision,
@@ -1648,6 +1666,15 @@ class IrohDaemonService {
 		return task;
 	}
 
+	/**
+	 * The managed credential as live authority. Outside production relay mode a credential kept from an
+	 * earlier managed-relay pairing is dormant: it authorizes no push delivery and is neither refreshed nor
+	 * expired. It stays loaded so a reset or a phone's unpairing can still revoke it at the broker.
+	 */
+	private get activeManagedRelayCredential(): IrohManagedRelayCredential | undefined {
+		return this.relayMode === "production" ? this.managedRelayCredential : undefined;
+	}
+
 	private currentRelayAuthToken(): string | undefined {
 		const credential = this.managedRelayCredential;
 		if (
@@ -1707,6 +1734,10 @@ class IrohDaemonService {
 	private async createManagedRelayCredentialClaim(): Promise<IrohManagedRelayCredentialClaim | undefined> {
 		if (this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined) {
 			throw new Error("Relay credential reset is pending. Retry the reset before pairing.");
+		}
+		// Claims for an existing grant authenticate with its credential, which the broker rejects.
+		if (this.relayCredentialRevoked) {
+			throw new Error(RELAY_CREDENTIAL_REVOKED_MESSAGE);
 		}
 		if (
 			this.relayMode !== "production" ||
@@ -2018,6 +2049,7 @@ class IrohDaemonService {
 				}
 			}
 			this.relayCredentialSubscriptionInactive = false;
+			this.relayCredentialRevoked = false;
 			this.relayCredentialRefreshFailureCount = 0;
 			installed = true;
 		});
@@ -2152,6 +2184,7 @@ class IrohDaemonService {
 			this.managedRelayCredentialRevocation = undefined;
 			this.managedRelayAppEndpoints = [];
 			this.relayCredentialSubscriptionInactive = false;
+			this.relayCredentialRevoked = false;
 			this.relayCredentialRefreshFailureCount = 0;
 		} catch (error) {
 			throw new Error(
@@ -2169,7 +2202,7 @@ class IrohDaemonService {
 			clearTimeout(this.relayCredentialExpiryTimer);
 			this.relayCredentialExpiryTimer = undefined;
 		}
-		const credential = this.managedRelayCredential;
+		const credential = this.activeManagedRelayCredential;
 		if (credential === undefined || !this.admission.isOpen || this.relayCredentialIsRevoking) return;
 		const expectedEpoch = this.relayCredentialEpoch;
 		const expire = () => {
@@ -2243,8 +2276,15 @@ class IrohDaemonService {
 
 	private scheduleManagedRelayCredentialRefresh(delayOverride?: number): void {
 		this.clearManagedRelayCredentialRefreshTimer();
-		const credential = this.managedRelayCredential;
-		if (credential === undefined || !this.admission.isOpen || this.relayCredentialIsRevoking) return;
+		const credential = this.activeManagedRelayCredential;
+		if (
+			credential === undefined ||
+			!this.admission.isOpen ||
+			this.relayCredentialIsRevoking ||
+			this.relayCredentialRevoked
+		) {
+			return;
+		}
 		const expectedEpoch = this.relayCredentialEpoch;
 		const delay = Math.max(0, delayOverride ?? managedRelayCredentialRefreshAt(credential) - Date.now());
 		this.relayCredentialNextRefreshAt = Date.now() + delay;
@@ -2262,6 +2302,7 @@ class IrohDaemonService {
 	 * check follows the same Retry-After and backoff as the timer.
 	 */
 	private startManagedRelayCredentialRefresh(expectedEpoch: number): Promise<ManagedRelayRefreshOutcome> {
+		if (this.relayCredentialRefreshTask !== undefined) return this.relayCredentialRefreshTask;
 		this.relayCredentialLastRefreshAttemptAt = Date.now();
 		const isFenced = () =>
 			!this.admission.isOpen || expectedEpoch !== this.relayCredentialEpoch || this.relayCredentialIsRevoking;
@@ -2274,6 +2315,18 @@ class IrohDaemonService {
 			})
 			.catch((error: unknown): ManagedRelayRefreshOutcome => {
 				if (isFenced()) return { status: "superseded" };
+				if (error instanceof IrohRelayCredentialRevokedError) {
+					// Retrying a rejected refresh secret cannot succeed: stop instead of polling the broker.
+					if (!this.relayCredentialRevoked) {
+						this.log("warn", "managed Iroh relay credential was revoked; relay refresh stopped", {
+							error: error.message,
+						});
+					}
+					this.relayCredentialRevoked = true;
+					this.relayCredentialSubscriptionInactive = false;
+					this.relayCredentialRefreshFailureCount = 0;
+					return { status: "revoked" };
+				}
 				const subscriptionInactive = error instanceof IrohRelayCredentialSubscriptionInactiveError;
 				const message = error instanceof Error ? error.message : String(error);
 				// The broker paces suspended hosts with short retries; log the suspension once.
@@ -2313,11 +2366,19 @@ class IrohDaemonService {
 		if (this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined) {
 			return unavailable("A relay credential reset is pending. Retry the reset instead.");
 		}
+		if (this.relayMode !== "production") {
+			return unavailable(
+				`Managed relay access is not in use in ${this.relayMode} relay mode. Restart the daemon in production relay mode to use it.`,
+			);
+		}
 		if (this.relayCredentialServiceUrl === undefined || this.managedRelayCredential === undefined) {
 			return unavailable("No managed relay credential is configured. Pair a phone to set up relay access.");
 		}
 		if (!this.admission.isOpen || this.endpoint === undefined) {
 			return unavailable("Phone transport is not running. Run `volt daemon status`.");
+		}
+		if (this.relayCredentialRevoked) {
+			return unavailable(RELAY_CREDENTIAL_REVOKED_MESSAGE);
 		}
 		const { state } = createRelayCredentialStatus(
 			this.managedRelayCredential,
@@ -2349,6 +2410,9 @@ class IrohDaemonService {
 		}
 		if (outcome.status === "superseded") {
 			return unavailable("Relay credentials changed during the check. Refresh status.");
+		}
+		if (outcome.status === "revoked") {
+			return { ok: false, code: "relay_credential_check_failed", message: RELAY_CREDENTIAL_REVOKED_MESSAGE };
 		}
 		return { ok: true };
 	}
@@ -2399,8 +2463,8 @@ class IrohDaemonService {
 			// Without the binding the daemon serves its control plane and workers, and no phone.
 			if (iroh === undefined) return;
 			if (
-				this.managedRelayCredential !== undefined &&
-				this.managedRelayCredential.accessTokenExpiresAt <= Date.now()
+				this.activeManagedRelayCredential !== undefined &&
+				this.activeManagedRelayCredential.accessTokenExpiresAt <= Date.now()
 			) {
 				// Never pass an expired JWT to Iroh. Publish the identity-bound endpoint
 				// without relay auth and let the fenced background refresh install a
@@ -3350,7 +3414,8 @@ class IrohDaemonService {
 
 	/**
 	 * What a phone conversation in the device's workspace, or its worktree checkout `worktreeId`, would load:
-	 * evaluated in the root such a conversation runs in, with the trust and profile it would run with.
+	 * evaluated in the root such a conversation loads its project resources from, with the trust and profile it
+	 * would run with.
 	 */
 	private async getExtensionInventory(
 		authorization: IrohRemoteClientAuthorizationSuccess,
@@ -3367,14 +3432,17 @@ class IrohDaemonService {
 			if (worktreeId !== undefined) {
 				const worktree = await this.worktrees.findWorktree(workspace.name, worktreeId);
 				if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
-				root = worktree.path;
+				root = getConversationProject(workspace, worktree, worktree.path).projectCwd;
 			}
 			return await inventories.get(
 				{
 					workspaceName: workspace.name,
 					workspaceGeneration: authorization.workspaceGeneration ?? 0,
 					root,
-					projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, { trustStore: this.trustStore }),
+					projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, {
+						resourcesRoot: root,
+						trustStore: this.trustStore,
+					}),
 					...(this.profile === undefined ? {} : { profile: this.profile }),
 				},
 				signal === undefined ? admission.signal : AbortSignal.any([admission.signal, signal]),
@@ -3418,17 +3486,22 @@ class IrohDaemonService {
 		authorization: IrohRemoteClientAuthorizationSuccess,
 		signal: AbortSignal,
 	): IrohRemotePrReviewRpcBackend {
-		const run = async <T>(operation: (authority: PrReviewPreparationAuthority) => Promise<T>): Promise<T> => {
+		/** Runs under daemon admission and the grant's authority; `failure` gives the safe error for any failure. */
+		const run = async <T>(
+			operation: (authority: PrReviewPreparationAuthority) => Promise<T>,
+			failure: (error: unknown) => Error = (error) =>
+				new PrReviewPreparationError(
+					error instanceof PrReviewCheckoutError ? error.code : "review_preparation_failed",
+				),
+		): Promise<T> => {
 			const admission = this.admission.tryAcquire();
-			if (!admission) throw new PrReviewPreparationError("review_preparation_failed");
+			if (!admission) throw failure(undefined);
 			try {
 				const authority = this.prReviewAuthority(authorization, AbortSignal.any([signal, admission.signal]));
 				authority.assertCurrent();
 				return await operation(authority);
 			} catch (error) {
-				throw new PrReviewPreparationError(
-					error instanceof PrReviewCheckoutError ? error.code : "review_preparation_failed",
-				);
+				throw failure(error);
 			} finally {
 				admission.release();
 			}
@@ -3436,6 +3509,11 @@ class IrohDaemonService {
 		return {
 			resolvePrReview: (_workspaceName, request) =>
 				run((authority) => this.prReviewCheckouts.resolve(authorization.workspace, request, authority)),
+			listPullRequests: (_workspaceName, request) =>
+				run(
+					(authority) => this.prReviewCheckouts.listPullRequests(authorization.workspace, request, authority),
+					(error) => (error instanceof PullRequestListError ? error : new PullRequestListError()),
+				),
 			preparePrReview: (_workspaceName, request) =>
 				run((authority) => this.prReviewCheckouts.prepare(authorization.workspace, request, authority)),
 		};
@@ -3788,8 +3866,8 @@ class IrohDaemonService {
 					workspaceAllowTools: authorization.workspace.allowedTools,
 					daemonAllowTools: this.services.state.state.settings.allowTools,
 				}),
-			projectTrusted: (workspace) =>
-				resolveIrohRemoteWorkspaceProjectTrusted(workspace, { trustStore: this.trustStore }),
+			projectTrusted: (workspace, root) =>
+				resolveIrohRemoteWorkspaceProjectTrusted(workspace, { resourcesRoot: root, trustStore: this.trustStore }),
 			resolveWorktree: (workspaceName, hello, targetSessionId, placement) =>
 				this.resolveConversationWorktree(workspaceName, hello, targetSessionId, placement),
 			resolveWorkingDirectory: (options) => this.resolveConversationWorkingDirectory(options),
@@ -4666,6 +4744,7 @@ class IrohDaemonService {
 			case "worker_last_session":
 			case "worker_session_owned":
 			case "worker_authority":
+			case "worker_change_pull_request":
 			case "worker_worktree_restore":
 			case "worker_worktree_release":
 			case "worker_worktree_create":
@@ -4924,7 +5003,7 @@ class IrohDaemonService {
 		};
 	}
 
-	/** A relayed phone's completion push, scoped to the relay's session and workspace. */
+	/** A phone's completion push, scoped to the session that served it and that session's workspace. */
 	private async deliverRelayNotification(
 		scope: { clientNodeId: string; workspaceName: string; sessionId: string },
 		notification: IrohRemotePushNotificationIntent,
@@ -5026,8 +5105,9 @@ class IrohDaemonService {
 	}
 
 	/**
-	 * The relay a worker's request names: one of its own, open. Every worker
-	 * service acts only on the worker's own relays (D3).
+	 * The relay a worker's request names: one of its own, open. Every relayed
+	 * phone's service acts only on the worker's own relays (D3); a completion
+	 * push acts on the conversations the worker hosts and the phones they served.
 	 */
 	private workerRelayOf(
 		connection: ControlConnection,
@@ -5057,6 +5137,7 @@ class IrohDaemonService {
 					| "worker_last_session"
 					| "worker_session_owned"
 					| "worker_authority"
+					| "worker_change_pull_request"
 					| "worker_worktree_restore"
 					| "worker_worktree_release"
 					| "worker_worktree_create"
@@ -5080,13 +5161,45 @@ class IrohDaemonService {
 				return;
 			}
 			case "worker_notification_delivery": {
-				const relay = this.workerRelayOf(connection, request.relayId);
-				if (!relay.ok) return refuse(relay.code, relay.message);
-				if (getIrohRemoteAuthorizationLoss(this.services.state.getHostState(), relay.entry.authorization)) {
-					return refuse("revoked", "the relay's authority changed");
+				const workerId = this.workers.workerOf(connection.connectionId);
+				const key = workerId === undefined ? undefined : this.workers.keyOf(workerId);
+				// A push that never reaches the push relay is audited, so a missing notification has a recorded cause.
+				const refuseDelivery = async (code: string, message: string): Promise<void> => {
+					await this.logAudit({
+						type: "push_notification_refused",
+						clientNodeId: request.clientNodeId,
+						workspace: key?.workspaceName,
+						success: false,
+						error: message,
+						details: {
+							code,
+							sessionId: request.sessionId,
+							eventId: request.notification.eventId,
+							kind: request.notification.kind,
+						},
+					});
+					refuse(code, message);
+				};
+				if (workerId === undefined || key === undefined || !this.workers.workerHosts(workerId, request.sessionId)) {
+					return refuseDelivery("not_hosted", "the worker does not host that conversation");
 				}
-				const result = await this.deliverRelayNotification(relay.entry.relay, request.notification);
-				if (!result.ok) return refuse(result.code, result.message);
+				// Under the workspace registration the worker serves; a stopping worker's last turn still notifies.
+				const generation = this.services.state
+					.getHostState()
+					.workspaceGenerations.find((record) => record.workspaceName === key.workspaceName)?.generation;
+				if (generation !== key.workspaceGeneration) {
+					return refuseDelivery("not_current", "the worker no longer serves its workspace");
+				}
+				// Only a phone the conversation served a relay to, open or not: the run it started outlives its stream.
+				const served = this.conversationClients.get(conversationKey(key.workspaceName, request.sessionId));
+				if (!served?.has(request.clientNodeId)) {
+					return refuseDelivery("not_served", "the conversation served no such phone");
+				}
+				const result = await this.deliverRelayNotification(
+					{ clientNodeId: request.clientNodeId, workspaceName: key.workspaceName, sessionId: request.sessionId },
+					request.notification,
+				);
+				if (!result.ok) return refuseDelivery(result.code, result.message);
 				connection.send({ type: "relay_push_delivery_result", id: request.id, status: result.status });
 				return;
 			}
@@ -5160,6 +5273,37 @@ class IrohDaemonService {
 					.inheritSession(key.workspaceName, key.workspaceGeneration, request.from, request.to)
 					.catch(() => {});
 				connection.send({ type: "ok", id: request.id });
+				return;
+			}
+			case "worker_change_pull_request": {
+				const workerId = this.workers.workerOf(connection.connectionId);
+				const key = workerId === undefined ? undefined : this.workers.keyOf(workerId);
+				if (workerId === undefined || key === undefined || !this.workers.workerHosts(workerId, request.sessionId)) {
+					return refuse("not_hosted", "the worker does not host that conversation");
+				}
+				const linked = this.services.changes.getLinkedPullRequest(
+					key.workspaceName,
+					key.workspaceGeneration,
+					request.sessionId,
+				);
+				connection.send({
+					type: "worker_change_pull_request_result",
+					id: request.id,
+					...(linked === undefined
+						? {}
+						: {
+								pullRequest: {
+									provider: linked.pullRequest.provider,
+									repository: {
+										host: linked.pullRequest.repository.host,
+										path: linked.pullRequest.repository.path,
+									},
+									number: linked.pullRequest.number,
+									title: linked.pullRequest.title,
+									branch: linked.branch,
+								},
+							}),
+				});
 				return;
 			}
 			case "worker_worktree_restore": {
@@ -5399,6 +5543,7 @@ class IrohDaemonService {
 							this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined,
 							this.relayCredentialSubscriptionInactive,
 							this.relayCredentialNextRefreshAt,
+							this.relayCredentialRevoked,
 						),
 					}),
 		};

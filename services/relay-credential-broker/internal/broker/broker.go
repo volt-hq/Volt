@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/volt-hq/Volt/services/relay-credential-broker/internal/appattest"
 	"github.com/volt-hq/Volt/services/relay-credential-broker/internal/appstore"
 	"github.com/volt-hq/Volt/services/relay-credential-broker/internal/credential"
 )
@@ -42,7 +43,7 @@ var (
 	ErrAppCheckInvalid        = errors.New("verified App Check token is invalid")
 	ErrAppCheckReplay         = errors.New("Firebase App Check token was already consumed")
 	ErrSubscriptionRequired   = errors.New("active Volt Pro subscription required")
-	ErrSubscriptionConflict   = errors.New("subscription does not match daemon grant")
+	ErrSubscriptionConflict   = errors.New("App Store identity is recorded in another environment")
 	ErrSubscriptionSuperseded = errors.New("pairing claim was superseded by a newer daemon")
 	ErrAppStoreProofReplay    = errors.New("App Store approval proof was already used for another claim")
 )
@@ -65,6 +66,7 @@ const (
 	appStoreNotificationRetention       = 90 * 24 * time.Hour
 	claimCapacityLockID           int64 = 8_606_146_524_991_413_122
 	endpointCapacityLockID        int64 = 8_606_146_524_991_413_123
+	subscriptionBindingLockID     int64 = 8_606_146_524_991_413_125
 )
 
 const entitlementReconcileAttemptMinInterval = time.Hour
@@ -258,7 +260,9 @@ func (b *Broker) CreatePairingClaimForGrant(ctx context.Context, hostRefreshToke
 	if host.Kind != "host" {
 		return PairingClaim{}, ErrEndpointForbidden
 	}
-	if err := b.requireEntitledEndpoint(ctx, transaction, grant, host, host, now, true); err != nil {
+	// Pairing authorizes a device and needs no active subscription: a phone
+	// presenting one can relink a daemon whose payer lapsed.
+	if err := b.requireActiveEndpoint(ctx, transaction, grant, host, host, now, true); err != nil {
 		if errors.Is(err, ErrRefreshExpired) {
 			if commitErr := transaction.Commit(ctx); commitErr != nil {
 				return PairingClaim{}, fmt.Errorf("commit host expiry: %w", commitErr)
@@ -365,7 +369,8 @@ func (b *Broker) ApprovePairingClaim(
 	ctx context.Context,
 	claimID string,
 	appCheck AppCheckProof,
-	entitlement appstore.Entitlement,
+	device appstore.Device,
+	subscription *appstore.Entitlement,
 	appNodeID string,
 	appRefreshHash SecretHash,
 	attestation ApprovalAttestation,
@@ -380,8 +385,9 @@ func (b *Broker) ApprovePairingClaim(
 	if appCheck.ReplayProtected && !now.Before(appCheck.ExpiresAt) {
 		return Approval{}, ErrAppCheckInvalid
 	}
-	if !entitlement.Active(now) {
-		return Approval{}, ErrSubscriptionRequired
+	var subscriptionProofHash [32]byte
+	if subscription != nil {
+		subscriptionProofHash = subscription.ProofHash
 	}
 
 	transaction, err := b.pool.BeginTx(ctx, pgx.TxOptions{})
@@ -389,35 +395,26 @@ func (b *Broker) ApprovePairingClaim(
 		return Approval{}, fmt.Errorf("begin pairing approval: %w", err)
 	}
 	defer rollback(transaction)
-	if appCheck.ReplayProtected {
-		if _, err := transaction.Exec(ctx, `
-			DELETE FROM consumed_app_check_tokens WHERE expires_at <= $1
-		`, now.Add(-appCheckPruneSkew)); err != nil {
-			return Approval{}, fmt.Errorf("prune consumed App Check tokens: %w", err)
-		}
-		result, err := transaction.Exec(ctx, `
-			INSERT INTO consumed_app_check_tokens (jti_hash, expires_at, consumed_at)
-			VALUES ($1, $2, $3)
-			ON CONFLICT DO NOTHING
-		`, appCheck.JTIHash[:], appCheck.ExpiresAt, now)
-		if err != nil {
-			return Approval{}, fmt.Errorf("consume App Check token: %w", err)
-		}
-		if result.RowsAffected() != 1 {
-			return Approval{}, ErrAppCheckReplay
+	if subscription != nil {
+		if err := lockSubscriptionBindings(ctx, transaction); err != nil {
+			return Approval{}, err
 		}
 	}
-	currentEntitlement, err := upsertAndLockEntitlement(
-		ctx,
-		transaction,
-		entitlement,
-		now,
-	)
-	if err != nil {
+	if err := consumeAppCheck(ctx, transaction, appCheck, now); err != nil {
 		return Approval{}, err
 	}
-	if !currentEntitlement.active(now) {
-		return Approval{}, ErrSubscriptionRequired
+	// A presented subscription is recorded whatever its status. Only an
+	// active one creates or moves a binding; otherwise the grant's current
+	// payer must be active.
+	var linking *entitlementRecord
+	if subscription != nil {
+		current, err := upsertAndLockEntitlement(ctx, transaction, *subscription, now)
+		if err != nil {
+			return Approval{}, err
+		}
+		if current.active(now) {
+			linking = &current
+		}
 	}
 
 	claim, err := lockPairingClaim(ctx, transaction, claimID)
@@ -429,16 +426,18 @@ func (b *Broker) ApprovePairingClaim(
 	}
 	// Freshness and replay resistance belong to this signed request, not the
 	// cached installation transaction. Consumption rolls back with approval.
-	if err := b.consumeApprovalAttestation(ctx, transaction, claim, appCheck, entitlement,
-		appNodeID, appRefreshHash, attestation, now); err != nil {
+	if !approvalRequestMatches(attestation.Request, claim, appNodeID, appRefreshHash, subscriptionProofHash) {
+		return Approval{}, &attestationRejection{reason: "approval_request", cause: ErrAttestationInvalid}
+	}
+	if err := b.consumeAssertion(ctx, transaction, "approve", device, appCheck, attestation, now); err != nil {
 		return Approval{}, err
 	}
 	if claim.ApprovedAppEndpointID != "" {
+		// The committed approval already made any binding decision.
 		approval, app, err := b.retryApproval(
 			ctx,
 			transaction,
 			claim,
-			entitlement.AppTransactionID,
 			appNodeID,
 			appRefreshHash,
 			now,
@@ -446,7 +445,7 @@ func (b *Broker) ApprovePairingClaim(
 		if err != nil {
 			return Approval{}, err
 		}
-		if err := b.checkApprovalExpiry(ctx, transaction, attestation, appCheck, claim, currentEntitlement); err != nil {
+		if err := b.checkProofFreshness(ctx, transaction, attestation, appCheck, claim.ExpiresAt, nil); err != nil {
 			return Approval{}, err
 		}
 		if err := transaction.Commit(ctx); err != nil {
@@ -461,6 +460,10 @@ func (b *Broker) ApprovePairingClaim(
 	}
 	if claim.HasBootstrapHostRefresh && subtle.ConstantTimeCompare(appRefreshHash[:], claim.BootstrapHostRefreshHash[:]) == 1 {
 		return Approval{}, ErrRefreshHashConflict
+	}
+	// A new daemon grant must start with an active payer.
+	if claim.HasBootstrapHostRefresh && linking == nil {
+		return Approval{}, ErrSubscriptionRequired
 	}
 
 	neededEndpoints := 1
@@ -503,13 +506,15 @@ func (b *Broker) ApprovePairingClaim(
 		if !now.Before(host.RefreshInactiveExpiresAt) {
 			return Approval{}, ErrRefreshExpired
 		}
+		// The approving node's own endpoint is replaced below, so it does not
+		// count against the grant's capacity.
 		var appCount int
 		if err := transaction.QueryRow(ctx, `
 			SELECT count(*)
 			FROM endpoints
-			WHERE grant_id = $1 AND kind = 'app'
+			WHERE grant_id = $1 AND kind = 'app' AND node_id <> $3
 			  AND revoked_at IS NULL AND refresh_inactive_expires_at > $2
-		`, grant.ID, now).Scan(&appCount); err != nil {
+		`, grant.ID, now, appNodeID).Scan(&appCount); err != nil {
 			return Approval{}, fmt.Errorf("count active app endpoints: %w", err)
 		}
 		if appCount >= b.config.MaxAppEndpointsPerGrant {
@@ -517,20 +522,42 @@ func (b *Broker) ApprovePairingClaim(
 		}
 	}
 
-	if err := bindEntitlementToGrant(
-		ctx,
-		transaction,
-		entitlement.AppTransactionID,
-		grant.ID,
-		claim.CreatedAt,
-		now,
-	); err != nil {
-		return Approval{}, err
+	if linking != nil {
+		err := linkSubscription(ctx, transaction, grant.ID, linking.AppTransactionID, claim.CreatedAt, now)
+		switch {
+		case errors.Is(err, ErrSubscriptionSuperseded) && !claim.HasBootstrapHostRefresh:
+			// A newer link decided the payer; the phone still pairs.
+			linking = nil
+		case err != nil:
+			return Approval{}, err
+		}
+	}
+	// Approval returns a relay JWT and the daemon's exchange needs an active
+	// payer, so a phone that links none pairs only while the grant's payer is
+	// active. A lapsed grant needs a phone presenting an active subscription.
+	if linking == nil && !claim.HasBootstrapHostRefresh {
+		if err := requireActiveGrantEntitlement(ctx, transaction, grant.ID, now); err != nil {
+			return Approval{}, err
+		}
 	}
 
+	// A phone pairing with this computer again replaces its earlier endpoint.
+	// The grant row lock serializes approvals, so no other active endpoint
+	// for this node can appear before the insert.
+	if _, err := transaction.Exec(ctx, `
+		UPDATE endpoints SET revoked_at = $3
+		WHERE grant_id = $1 AND kind = 'app' AND node_id = $2 AND revoked_at IS NULL
+	`, grant.ID, appNodeID, now); err != nil {
+		return Approval{}, fmt.Errorf("replace app endpoint: %w", err)
+	}
 	app, err := insertEndpoint(ctx, transaction, grant.ID, "app", appNodeID, appRefreshHash, now, b.config.RefreshInactivityTTL)
 	if err != nil {
 		return Approval{}, mapEndpointInsertError(err)
+	}
+	if _, err := transaction.Exec(ctx, `
+		UPDATE endpoints SET attestation_key_id = $2 WHERE id = $1
+	`, app.ID, attestation.Request.KeyID); err != nil {
+		return Approval{}, fmt.Errorf("record approving attestation key: %w", err)
 	}
 	if _, err := transaction.Exec(ctx, `
 		UPDATE pairing_claims
@@ -539,7 +566,7 @@ func (b *Broker) ApprovePairingClaim(
 	`, claim.ID, grant.ID, app.ID, now); err != nil {
 		return Approval{}, fmt.Errorf("record pairing approval: %w", err)
 	}
-	if err := b.checkApprovalExpiry(ctx, transaction, attestation, appCheck, claim, currentEntitlement); err != nil {
+	if err := b.checkProofFreshness(ctx, transaction, attestation, appCheck, claim.ExpiresAt, linking); err != nil {
 		return Approval{}, err
 	}
 	if err := transaction.Commit(ctx); err != nil {
@@ -558,11 +585,39 @@ func (b *Broker) ApprovePairingClaim(
 	}, nil
 }
 
+// consumeAppCheck records a limited-use App Check token; a reused token fails
+// the whole transaction.
+func consumeAppCheck(ctx context.Context, transaction pgx.Tx, appCheck AppCheckProof, now time.Time) error {
+	if _, err := transaction.Exec(ctx, `
+		DELETE FROM consumed_app_check_tokens WHERE expires_at <= $1
+	`, now.Add(-appCheckPruneSkew)); err != nil {
+		return fmt.Errorf("prune consumed App Check tokens: %w", err)
+	}
+	result, err := transaction.Exec(ctx, `
+		INSERT INTO consumed_app_check_tokens (jti_hash, expires_at, consumed_at)
+		VALUES ($1, $2, $3)
+		ON CONFLICT DO NOTHING
+	`, appCheck.JTIHash[:], appCheck.ExpiresAt, now)
+	if err != nil {
+		return fmt.Errorf("consume App Check token: %w", err)
+	}
+	if result.RowsAffected() != 1 {
+		return ErrAppCheckReplay
+	}
+	return nil
+}
+
+// approvalRequestMatches checks that the signed request names this claim,
+// the approving node and refresh secret, and the presented subscription proof.
+func approvalRequestMatches(r appattest.Request, claim pairingClaim, appNodeID string, refreshHash SecretHash, subscriptionProofHash [32]byte) bool {
+	return r.Subject == claim.ID && r.HostNodeID == claim.HostNodeID && r.AppNodeID == appNodeID &&
+		r.RefreshHash == [32]byte(refreshHash) && r.SubscriptionProofHash == subscriptionProofHash
+}
+
 func (b *Broker) retryApproval(
 	ctx context.Context,
 	transaction pgx.Tx,
 	claim pairingClaim,
-	appTransactionID string,
 	appNodeID string,
 	appRefreshHash SecretHash,
 	now time.Time,
@@ -574,13 +629,8 @@ func (b *Broker) retryApproval(
 	if grant.RevokedAt.Valid {
 		return Approval{}, endpointRecord{}, ErrGrantRevoked
 	}
-	if err := requireGrantEntitlement(
-		ctx,
-		transaction,
-		grant.ID,
-		appTransactionID,
-		now,
-	); err != nil {
+	// A retry issues a fresh JWT, so the payer must still be active.
+	if err := requireActiveGrantEntitlement(ctx, transaction, grant.ID, now); err != nil {
 		return Approval{}, endpointRecord{}, err
 	}
 	host, err := lockHostEndpoint(ctx, transaction, grant.ID)
@@ -1224,74 +1274,98 @@ func upsertAndLockEntitlement(
 	return record, nil
 }
 
-func bindEntitlementToGrant(
+// lockSubscriptionBindings serializes operations that may move a
+// subscription. It must precede every grant lock: each caller locks its
+// target grant, and linkSubscription then locks the holder grant to revoke
+// it, so two crossed transfers would otherwise deadlock.
+func lockSubscriptionBindings(ctx context.Context, transaction pgx.Tx) error {
+	if _, err := transaction.Exec(ctx, "SELECT pg_advisory_xact_lock($1)", subscriptionBindingLockID); err != nil {
+		return fmt.Errorf("lock subscription bindings: %w", err)
+	}
+	return nil
+}
+
+// linkSubscription makes appTransactionID the payer for grantID. Callers
+// hold lockSubscriptionBindings. The newest fence wins: a binding made with a later fence, on either the identity or the
+// grant, supersedes this one. Linking an identity held by another grant revokes
+// that grant, so one subscription serves one daemon. A grant's previous payer
+// is replaced, whatever its status. Every check precedes every mutation, so
+// ErrSubscriptionSuperseded leaves the bindings untouched.
+func linkSubscription(
 	ctx context.Context,
 	transaction pgx.Tx,
-	appTransactionID string,
 	grantID string,
-	claimCreatedAt time.Time,
+	appTransactionID string,
+	fence time.Time,
 	now time.Time,
 ) error {
-	var previousGrantID string
-	var previousClaimCreatedAt time.Time
+	var holderGrantID string
+	var holderFence time.Time
 	err := transaction.QueryRow(ctx, `
-		SELECT grant_id::text, bound_claim_created_at
+		SELECT grant_id::text, fence_at
 		FROM grant_entitlements
 		WHERE app_transaction_id = $1
 		FOR UPDATE
-	`, appTransactionID).Scan(&previousGrantID, &previousClaimCreatedAt)
+	`, appTransactionID).Scan(&holderGrantID, &holderFence)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return fmt.Errorf("lock subscription grant binding: %w", err)
 	}
-	if err == nil && previousGrantID != grantID {
-		if previousClaimCreatedAt.After(claimCreatedAt) {
-			return ErrSubscriptionSuperseded
+	heldElsewhere := err == nil && holderGrantID != grantID
+	if err == nil && holderGrantID == grantID {
+		// The payer is unchanged, but this request is still a binding
+		// decision: record its fence so an older request cannot override it.
+		if _, err := transaction.Exec(ctx, `
+			UPDATE grant_entitlements SET fence_at = $2
+			WHERE grant_id = $1 AND fence_at < $2
+		`, grantID, fence); err != nil {
+			return fmt.Errorf("advance subscription fence: %w", err)
 		}
-		if err := revokeGrant(ctx, transaction, previousGrantID, now); err != nil {
+		return nil
+	}
+	if heldElsewhere && holderFence.After(fence) {
+		return ErrSubscriptionSuperseded
+	}
+	var currentFence time.Time
+	err = transaction.QueryRow(ctx, `
+		SELECT fence_at
+		FROM grant_entitlements
+		WHERE grant_id = $1
+		FOR UPDATE
+	`, grantID).Scan(&currentFence)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("lock target subscription grant: %w", err)
+	}
+	if err == nil && currentFence.After(fence) {
+		return ErrSubscriptionSuperseded
+	}
+
+	if heldElsewhere {
+		if err := revokeGrant(ctx, transaction, holderGrantID, now); err != nil {
 			return err
 		}
 		if _, err := transaction.Exec(ctx, `
 			DELETE FROM grant_entitlements WHERE grant_id = $1
-		`, previousGrantID); err != nil {
+		`, holderGrantID); err != nil {
 			return fmt.Errorf("release previous subscription grant: %w", err)
 		}
 	}
-
-	var targetAppTransactionID string
-	err = transaction.QueryRow(ctx, `
-		SELECT app_transaction_id
-		FROM grant_entitlements
-		WHERE grant_id = $1
-		FOR UPDATE
-	`, grantID).Scan(&targetAppTransactionID)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("lock target subscription grant: %w", err)
-	}
-	if err == nil && targetAppTransactionID != appTransactionID {
-		return ErrSubscriptionConflict
-	}
-	if err == nil {
-		return nil
-	}
 	if _, err := transaction.Exec(ctx, `
-		INSERT INTO grant_entitlements (
-			grant_id, app_transaction_id, bound_claim_created_at, bound_at
-		)
+		INSERT INTO grant_entitlements (grant_id, app_transaction_id, fence_at, bound_at)
 		VALUES ($1, $2, $3, $4)
-	`, grantID, appTransactionID, claimCreatedAt, now); err != nil {
-		if isUniqueViolation(err) {
-			return ErrSubscriptionConflict
-		}
+		ON CONFLICT (grant_id) DO UPDATE SET
+			app_transaction_id = EXCLUDED.app_transaction_id,
+			fence_at = EXCLUDED.fence_at,
+			bound_at = EXCLUDED.bound_at
+	`, grantID, appTransactionID, fence, now); err != nil {
 		return fmt.Errorf("bind subscription to grant: %w", err)
 	}
 	return nil
 }
 
-func requireGrantEntitlement(
+func requireActiveGrantEntitlement(
 	ctx context.Context,
 	transaction pgx.Tx,
 	grantID string,
-	expectedAppTransactionID string,
 	now time.Time,
 ) error {
 	var record entitlementRecord
@@ -1311,22 +1385,10 @@ func requireGrantEntitlement(
 	} else if err != nil {
 		return fmt.Errorf("read grant subscription: %w", err)
 	}
-	if expectedAppTransactionID != "" && record.AppTransactionID != expectedAppTransactionID {
-		return ErrSubscriptionConflict
-	}
 	if !record.active(now) {
 		return ErrSubscriptionRequired
 	}
 	return nil
-}
-
-func requireActiveGrantEntitlement(
-	ctx context.Context,
-	transaction pgx.Tx,
-	grantID string,
-	now time.Time,
-) error {
-	return requireGrantEntitlement(ctx, transaction, grantID, "", now)
 }
 
 func (b *Broker) ApplyEntitlementNotification(

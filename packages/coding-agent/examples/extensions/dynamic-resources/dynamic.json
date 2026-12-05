@@ -26,6 +26,7 @@
 		"success": "green",
 		"error": "red",
 		"warning": "yellow",
+		"info": "blue",
 		"muted": "gray",
 		"dim": "dimGray",
 		"text": "",
@@ -40,6 +41,7 @@
 		"toolSuccessBg": "toolSuccessBg",
 		"toolErrorBg": "toolErrorBg",
 		"toolTitle": "",
+		"toolTarget": "cyan",
 		"toolOutput": "gray",
 		"mdHeading": "#f0c674",
 		"mdLink": "#81a2be",
@@ -69,7 +71,8 @@
 		"thinkingMedium": "#81a2be",
 		"thinkingHigh": "#b294bb",
 		"thinkingXhigh": "#d183e8",
-		"bashMode": "green"
+		"bashMode": "green",
+		"planMode": "#5fafaf"
 	},
 	"export": {
 		"pageBg": "#18181e",

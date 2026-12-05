@@ -1,0 +1,22 @@
+language js
+
+// A spread argument puts every element on the call stack. V8 throws
+// "RangeError: Maximum call stack size exceeded" once an array holds roughly
+// 100k elements, less when the stack is already deep. Render paths handle
+// content of unbounded size (transcripts, tool output), so copy with a loop.
+// See https://github.com/volt-hq/Volt/issues/1161.
+or {
+	`$target.push($args)`,
+	`$target.unshift($args)`,
+	`$target.splice($args)`,
+	`Math.max($args)`,
+	`Math.min($args)`,
+	`String.fromCharCode($args)`,
+	`String.fromCodePoint($args)`
+} where {
+	$args <: some `...$items`,
+	register_diagnostic(
+		span=$items,
+		message="Spreading an array into call arguments throws RangeError once it holds about 100k elements. Copy with a loop or use reduce."
+	)
+}

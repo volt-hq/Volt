@@ -34,26 +34,46 @@ type testAppStoreVerifier struct {
 	now func() time.Time
 }
 
-func (v testAppStoreVerifier) VerifyEntitlement(
+// Test proofs are "<subscription ID>::<suffix>". A subscription ID starting
+// with "inactive-" resolves to an expired subscription.
+func (v testAppStoreVerifier) VerifyDevice(
 	_ context.Context,
 	proof appstore.Proof,
+) (appstore.Device, error) {
+	if _, _, ok := strings.Cut(proof.SignedAppTransaction, "::"); !ok {
+		return appstore.Device{}, appstore.ErrProofInvalid
+	}
+	return appstore.Device{
+		ID:          strings.ToLower(proof.DeviceVerificationID),
+		Environment: "Sandbox",
+		ProofHash:   sha256.Sum256([]byte("device\x00" + proof.SignedAppTransaction)),
+	}, nil
+}
+
+func (v testAppStoreVerifier) SubscriptionProofHash(
+	_ appstore.Device,
+	signedTransaction string,
+) ([32]byte, error) {
+	if _, _, ok := strings.Cut(signedTransaction, "::"); !ok {
+		return [32]byte{}, appstore.ErrProofInvalid
+	}
+	return sha256.Sum256([]byte("subscription\x00" + signedTransaction)), nil
+}
+
+func (v testAppStoreVerifier) VerifySubscription(
+	_ context.Context,
+	device appstore.Device,
+	signedTransaction string,
 ) (appstore.Entitlement, error) {
-	if strings.TrimSpace(proof.SignedAppTransaction) == "" {
-		return appstore.Entitlement{}, appstore.ErrProofInvalid
+	proofHash, err := v.SubscriptionProofHash(device, signedTransaction)
+	if err != nil {
+		return appstore.Entitlement{}, err
 	}
 	now := v.now().UTC()
-	appTransactionID, _, ok := strings.Cut(
-		proof.SignedAppTransaction,
-		"::",
-	)
-	if !ok {
-		return appstore.Entitlement{}, appstore.ErrProofInvalid
-	}
-	proofHash := sha256.Sum256([]byte(proof.SignedAppTransaction))
-	return appstore.Entitlement{
+	appTransactionID, _, _ := strings.Cut(signedTransaction, "::")
+	entitlement := appstore.Entitlement{
 		AppTransactionID:    appTransactionID,
-		ApprovalProofHash:   proofHash,
-		ProofCreatedAt:      now,
+		ProofHash:           proofHash,
 		Environment:         "Sandbox",
 		ProductID:           "com.hansjm10.volt.pro.annual",
 		SubscriptionGroupID: "test-group",
@@ -61,7 +81,12 @@ func (v testAppStoreVerifier) VerifyEntitlement(
 		EntitledUntil:       now.Add(24 * time.Hour),
 		SourceSignedAt:      now,
 		VerifiedAt:          now,
-	}, nil
+	}
+	if strings.HasPrefix(appTransactionID, "inactive-") {
+		entitlement.Status = appstore.StatusExpired
+		entitlement.EntitledUntil = time.Time{}
+	}
+	return entitlement, nil
 }
 
 func (v testAppStoreVerifier) ReconcileEntitlement(
@@ -354,8 +379,20 @@ func TestExistingGrantAddsAndRevokesOneAppEndpoint(t *testing.T) {
 		"signedAppTransaction":         testSignedAppTransaction(defaultSubscriptionID, duplicateNodeClaim.ClaimID),
 		"appStoreDeviceVerificationId": testDeviceVerificationID,
 	}), map[string]string{"X-Firebase-AppCheck": developmentAppCheckToken})
-	if duplicateNodeApproval.Code != http.StatusConflict {
+	// Regression: #1004. Pairing an enrolled phone again replaces its endpoint.
+	if duplicateNodeApproval.Code != http.StatusOK {
 		t.Fatalf("duplicate grant/node approval status = %d, body = %s", duplicateNodeApproval.Code, duplicateNodeApproval.Body.String())
+	}
+	var replacementApproval broker.Approval
+	decodeResponse(t, duplicateNodeApproval, &replacementApproval)
+	if replacementApproval.GrantID != firstApproval.GrantID || replacementApproval.EndpointID == secondApproval.EndpointID {
+		t.Fatalf("duplicate grant/node approval did not replace the endpoint: %+v", replacementApproval)
+	}
+	replacedAppRefresh := service.request(t, http.MethodPost, "/v1/tokens/refresh", "", map[string]string{
+		"Authorization": "Bearer " + secondAppRefreshToken,
+	})
+	if replacedAppRefresh.Code != http.StatusUnauthorized {
+		t.Fatalf("replaced app refresh status = %d, body = %s", replacedAppRefresh.Code, replacedAppRefresh.Body.String())
 	}
 
 	otherHostNodeID := strings.Repeat("f", 64)

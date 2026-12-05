@@ -12,7 +12,12 @@ import { type Static, type TObject, type TSchema, Type } from "typebox";
 import { RpcAgentOptionsSchema } from "./agent-options.ts";
 import { LogEntryIdSchema, LogEntryOrdinalSchema, LogSessionIdSchema } from "./entries.ts";
 import { RpcExtensionInventoryParamsSchema, RpcExtensionInventorySchema } from "./extension-inventory.ts";
-import { ExtensionIdSchema, ExtensionSettingsViewSchema, ExtensionSummarySchema } from "./extensions.ts";
+import {
+	ExtensionIdSchema,
+	ExtensionRemoteCommandSchema,
+	ExtensionSettingsViewSchema,
+	ExtensionSummarySchema,
+} from "./extensions.ts";
 import { stringEnum } from "./helpers.ts";
 import {
 	AuthProviderSchema,
@@ -35,7 +40,12 @@ import {
 	RpcMcpToolResponseSchema,
 	RpcMcpToolsResponseSchema,
 } from "./mcp.ts";
-import { RpcPrReviewSourceRequestSchema, RpcResolvePrReviewResponseSchema } from "./pr-review.ts";
+import {
+	RpcListPullRequestsResponseSchema,
+	RpcPrReviewSourceRequestSchema,
+	RpcPullRequestListRequestSchema,
+	RpcResolvePrReviewResponseSchema,
+} from "./pr-review.ts";
 import { RpcConversationIdentifierSchema, RpcQueueModeSchema } from "./primitives.ts";
 import { ProjectedEntrySchema } from "./projected.ts";
 import { RpcReviewWorkflowListResponseSchema, RpcReviewWorkflowResultResponseSchema } from "./projections.ts";
@@ -283,6 +293,8 @@ export const QUERY_SCHEMAS = {
 				transport: Type.Optional(RpcTransportSchema),
 				/** `provider/modelId`, or null when reviews use the conversation's model. */
 				reviewModel: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+				/** `provider/modelId`, or null when reviews verify with the review model. */
+				reviewVerifierModel: Type.Optional(Type.Union([Type.String(), Type.Null()])),
 				/** `off`, or minutes of keepalive after work finishes (0: only while working). */
 				promptCacheKeepAlive: Type.Optional(Type.Union([Type.Literal("off"), Type.Number({ minimum: 0 })])),
 				imageAutoResize: Type.Optional(Type.Boolean()),
@@ -302,6 +314,11 @@ export const QUERY_SCHEMAS = {
 	},
 	/** One extension's settings form and stored values; refetched on `changed{settings}`. */
 	extension_settings: { params: Type.Object({ id: ExtensionIdSchema }, closed), result: ExtensionSettingsViewSchema },
+	/** The commands a running extension registers, and who lets paired remote devices invoke each; local clients only. */
+	extension_remote_commands: {
+		params: Type.Object({ id: ExtensionIdSchema }, closed),
+		result: Type.Object({ commands: Type.Array(ExtensionRemoteCommandSchema) }, closed),
+	},
 	/** The host's keep-awake state and, when the host shares it, its theme colors; refetched on `changed{host}`. */
 	host_status: {
 		params: EmptyInputSchema,
@@ -400,6 +417,11 @@ export const QUERY_SCHEMAS = {
 	},
 	/** The pull request a review would target: by number, or the one for a checkout's branch. */
 	pr_review: { params: RpcPrReviewSourceRequestSchema, result: RpcResolvePrReviewResponseSchema },
+	/**
+	 * The open pull requests of the repository a numbered `pr_review` would resolve in, newest first, to choose
+	 * one to review; a failure's message is one of `RPC_PULL_REQUEST_LIST_ERROR_CODES`.
+	 */
+	pull_requests: { params: RpcPullRequestListRequestSchema, result: RpcListPullRequestsResponseSchema },
 	/**
 	 * What a new conversation in the workspace (or its worktree checkout `worktreeId`) would load: its
 	 * extensions and the review engines they register, predicted without opening a conversation.

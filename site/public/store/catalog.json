@@ -118,8 +118,8 @@
 			"id": "build-ios-apps",
 			"name": "Build iOS Apps",
 			"description": "Build, profile, debug, and refine iOS apps with SwiftUI and Xcode workflows.",
-			"version": "0.3.0",
-			"source": "git:https://github.com/volt-hq/Volt@2b67624ff572a6bfe4f22ceca139c71d22dff9c0",
+			"version": "0.4.0",
+			"source": "git:https://github.com/volt-hq/Volt@bce8a1cb0aaf968bcd51ffd83cddabd582ec07e2",
 			"repo": "https://github.com/volt-hq/Volt/tree/store/build-ios-apps",
 			"permissions": [
 				"exec",
@@ -127,10 +127,10 @@
 				"fs-write"
 			],
 			"review": {
-				"commit": "2b67624ff572a6bfe4f22ceca139c71d22dff9c0",
+				"commit": "bce8a1cb0aaf968bcd51ffd83cddabd582ec07e2",
 				"reviewer": "volt-agent[bot]",
-				"date": "2026-10-05",
-				"notes": "setting workflows ([a-z0-9_,-]+, an environment value for a process spawned without a shell) replaces VOLT_XCODEBUILDMCP_WORKFLOWS on top of 65da7e803bea; unset falls back to XCODEBUILDMCP_ENABLED_WORKFLOWS. Permissions unchanged: exec, network, fs-write (spawns xcodebuildmcp with the full environment; Sentry telemetry unless XCODEBUILDMCP_SENTRY_DISABLED is set). Skills and dependencies unchanged; version 0.3.0. Automated review (AI security-reviewer pass) in #678; squash-merged with the reviewed tree; awaiting maintainer review."
+				"date": "2026-11-29",
+				"notes": "bce8a1cb on top of 2b67624ff (volt-hq/Volt#1104): the extension becomes mobilebuildmcp.ts and xcodebuildmcp@2.6.2 becomes mobilebuildmcp@2.7.1, upstream's renamed release; renames only, still spawned with node and no shell, workflows pattern unchanged. mobilebuildmcp@2.7.1 has SLSA provenance from getsentry/MobileBuildMCP release.yml at v2.7.1 and matches the lock's sha512; the locked tree is otherwise identical (no packages added or removed, no install scripts) and npm audit reports the same transitive advisories as 0.3.0. Permissions unchanged: exec, network, fs-write; the child inherits the full environment; Sentry telemetry unless MOBILEBUILDMCP_SENTRY_DISABLED or SENTRY_DISABLED is set. Vendored payload unchanged; version 0.4.0. Automated review (partial AI security-reviewer pass plus registry, provenance, lockfile, and audit checks) in the catalog PR; awaiting maintainer review."
 			},
 			"author": "OpenAI",
 			"license": "MIT",

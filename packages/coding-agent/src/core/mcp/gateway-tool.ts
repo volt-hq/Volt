@@ -67,6 +67,11 @@ export interface McpGatewayToolDetails {
 export interface McpGatewayToolOptions {
 	manager: McpManager;
 	isRestrictedTrustedRead?: () => boolean;
+	/**
+	 * How a `run_code` script calls the MCP tool, such as `tools.mcp.github.search(args)`, while `run_code` is active and
+	 * its scripts get a binding for the tool; otherwise undefined. `describe` and schema-bearing search results carry it.
+	 */
+	codeModeBinding?: (server: string, tool: string) => string | undefined;
 }
 
 function isFailedGatewayCall(result: unknown): boolean {
@@ -79,11 +84,12 @@ function isFailedGatewayCall(result: unknown): boolean {
 	);
 }
 
-function createExecutionContext(isRestrictedTrustedRead: (() => boolean) | undefined): McpGatewayExecutionContext {
+function createExecutionContext(options: McpGatewayToolOptions): McpGatewayExecutionContext {
 	return {
 		surface: "model",
 		caller: "model",
-		...(isRestrictedTrustedRead?.() === true ? { restrictedTrustedRead: true } : {}),
+		...(options.isRestrictedTrustedRead?.() === true ? { restrictedTrustedRead: true } : {}),
+		...(options.codeModeBinding ? { codeModeBinding: options.codeModeBinding } : {}),
 	};
 }
 
@@ -115,7 +121,7 @@ export function createMcpToolDefinition(
 			try {
 				result = await options.manager.handleGatewayInput(
 					params as McpGatewayInput,
-					createExecutionContext(options.isRestrictedTrustedRead),
+					createExecutionContext(options),
 					signal,
 				);
 			} catch (error) {

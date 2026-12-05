@@ -6,6 +6,7 @@ export type ThemeColor =
 	| "success"
 	| "error"
 	| "warning"
+	| "info"
 	| "muted"
 	| "dim"
 	| "text"
@@ -15,6 +16,7 @@ export type ThemeColor =
 	| "customMessageText"
 	| "customMessageLabel"
 	| "toolTitle"
+	| "toolTarget"
 	| "toolOutput"
 	| "mdHeading"
 	| "mdLink"
@@ -44,7 +46,8 @@ export type ThemeColor =
 	| "thinkingMedium"
 	| "thinkingHigh"
 	| "thinkingXhigh"
-	| "bashMode";
+	| "bashMode"
+	| "planMode";
 
 export type ThemeBg =
 	| "selectedBg"

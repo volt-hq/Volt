@@ -61,7 +61,7 @@ afterEach(async () => {
 
 function review(runId = "review:341", endedAt = 2): ReviewRunRecord {
 	return {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		runId,
 		workflowAction: "review.pr",
 		status: "completed",
@@ -133,7 +133,7 @@ async function fixture() {
 	cleanups.push(async () => {
 		for (const runtime of runtimes) await runtime.dispose();
 		for (const manager of managers) await manager.closePersistence();
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	const factory: ConversationFactory = async ({ sessionManager, cwd, agentDir }) => {
@@ -153,7 +153,7 @@ async function fixture() {
 			services: {
 				cwd,
 				projectCwd: cwd,
-				lexicalProjectCwd: cwd,
+				workRoot: cwd,
 				agentDir,
 				authStorage: harness.authStorage,
 				modelRegistry: harness.session.modelRegistry,
@@ -345,18 +345,13 @@ describe("Regression #341 canonical finding hydration and outcomes", () => {
 		const snapshot: ReviewSnapshot = {
 			...review().target,
 			root: "/unused",
+			commonDirectory: "/unused/.git",
 			changedFiles: [],
 			readFile: async () => undefined,
 			listFiles: async () => [],
-			search: async () => ({
-				matches: [],
-				filesScanned: 0,
-				skippedPaths: [],
-				nextFileIndex: 0,
-				nextLineIndex: 0,
-				complete: true,
-			}),
+			search: async () => ({ matches: [], complete: true }),
 			materializeHead: async () => "/unused",
+			resetHead: async () => {},
 			dispose: async () => {},
 		};
 		for (const options of [{}, { parentRunId: "review:341" }]) {
@@ -371,6 +366,8 @@ describe("Regression #341 canonical finding hydration and outcomes", () => {
 			id: "test",
 			displayName: "Test",
 			canonicalizeRemoteUrl: () => null,
+			parsePullRequestUrl: () => undefined,
+			pullRequestUrl: () => undefined,
 			isCanonicalPullRequestCheckout: () => false,
 			probeCurrentPullRequest: async () => undefined,
 			resolvePullRequestCheckout: async () => ({ ok: false, error: "unused" }),

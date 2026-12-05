@@ -91,7 +91,7 @@ async function fixture() {
 	const managers: SessionManager[] = [];
 	cleanups.push(async () => {
 		for (const owned of managers) await owned.closePersistence();
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		// Git subprocess directory handles can outlive disposal briefly on Windows.
 		await rm(root, {
 			recursive: true,
@@ -112,6 +112,7 @@ async function fixture() {
 	};
 	const snapshot: snapshots.ReviewSnapshot = {
 		root: cwd,
+		commonDirectory: join(cwd, ".git"),
 		description: "PR #414",
 		diffCommand: "git diff base..head",
 		identity: {
@@ -125,15 +126,9 @@ async function fixture() {
 		changedFiles: [],
 		readFile: async () => undefined,
 		listFiles: async () => [],
-		search: async () => ({
-			matches: [],
-			filesScanned: 0,
-			skippedPaths: [],
-			nextFileIndex: 0,
-			nextLineIndex: 0,
-			complete: true,
-		}),
+		search: async () => ({ matches: [], complete: true }),
 		materializeHead: async () => cwd,
+		resetHead: async () => {},
 		dispose: vi.fn(async () => {}),
 	};
 	const captured: Extract<ReviewCodeHostContextCaptureResult, { ok: true }> = {
@@ -186,7 +181,7 @@ async function fixture() {
 			currentModel: harness.getModel(),
 		});
 	const record: ReviewRunRecord = {
-		schemaVersion: 1,
+		schemaVersion: 2,
 		runId: "review:414",
 		workflowAction: "review.pr",
 		status: "failed",
@@ -240,7 +235,7 @@ async function hostedFixture() {
 			services: {
 				cwd,
 				projectCwd: cwd,
-				lexicalProjectCwd: cwd,
+				workRoot: cwd,
 				agentDir,
 				authStorage: h.authStorage,
 				modelRegistry: h.session.modelRegistry,
@@ -262,7 +257,7 @@ async function hostedFixture() {
 	const client = await connectTestClient(host, conversation, { onMoved: async (to) => moves.onMoved?.(to) });
 	cleanups.push(async () => {
 		await host.dispose();
-		for (const h of replacements) await h.cleanupAsync();
+		for (const h of replacements) await h.cleanup();
 	});
 	return { ...f, client, moves };
 }

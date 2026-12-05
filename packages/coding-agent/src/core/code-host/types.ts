@@ -152,12 +152,24 @@ export interface CodeHostPullRequestSummary {
 	url: string;
 }
 
+/** The pull request daemon change association linked a conversation to, while the conversation is on its branch. */
+export interface CodeHostLinkedPullRequest {
+	/** Registered code-host provider id. */
+	provider: string;
+	/** The base repository's host and provider-defined path, as in `CanonicalCodeHostRepository`. */
+	repository: { host: string; path: string };
+	number: number;
+	title: string;
+	/** The local branch the conversation was observed on. */
+	branch: string;
+}
+
 /** Host-only normalized repository identity. Never project canonicalId to clients. */
 export interface CanonicalCodeHostRepository {
 	providerId: string;
 	host: string;
-	owner: string;
-	name: string;
+	/** Provider-defined `/`-separated repository path under `host`, normalized for comparison (GitHub: `owner/name`). */
+	path: string;
 	canonicalId: string;
 }
 
@@ -234,10 +246,70 @@ export interface CodeHostPullRequestDiscoveryProvider {
 	discoverPullRequest(request: CodeHostPullRequestDiscoveryRequest): Promise<CodeHostPullRequestDiscoveryOutcome>;
 }
 
+/** A pull request into a base repository from a head branch of the requested name, as its provider lists it. */
+export interface CodeHostHeadPullRequest {
+	number: number;
+	/** Unbounded; discovery bounds it. */
+	title: string;
+	status: CodeHostPullRequestStatus;
+	/** The repository the head branch is in: the base repository, or a fork of it. */
+	headRepository: CanonicalCodeHostRepository;
+	headBranch: string;
+	/** The head commit the provider reports, in any case. */
+	headOid: string;
+}
+
+export interface CodeHostHeadPullRequestListRequest {
+	/** The local checkout the head branch was observed in, for a provider CLI. */
+	cwd: string;
+	/** The base repository whose pull requests are listed; this provider canonicalized it. */
+	repository: CanonicalCodeHostRepository;
+	/** The head branch name in the head repository. */
+	branch: string;
+	signal?: AbortSignal;
+}
+
+export type CodeHostHeadPullRequestListResult =
+	| { ok: true; pullRequests: CodeHostHeadPullRequest[] }
+	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason };
+
+/** An open pull request of a base repository, as its provider lists it to choose one to review. */
+export interface CodeHostOpenPullRequest {
+	number: number;
+	title: string;
+	/** The pull request's web URL, normalized as `parsePullRequestUrl` returns it. */
+	url: string;
+	headRefName: string;
+	isDraft: boolean;
+	/** The author's login. */
+	author?: string;
+	/** Epoch milliseconds of the pull request's last update. */
+	updatedAt?: number;
+}
+
+export interface CodeHostOpenPullRequestListRequest {
+	/** The source checkout whose review remote names the base repository. */
+	cwd: string;
+	/** Most pull requests to return; more are reported as `truncated`. */
+	limit: number;
+	signal?: AbortSignal;
+}
+
+export type CodeHostOpenPullRequestListResult =
+	| {
+			ok: true;
+			/** The base repository, in the display format of `ResolvedPullRequestCheckout.pullRequest.repository`. */
+			repository: string;
+			/** Newest first. */
+			pullRequests: CodeHostOpenPullRequest[];
+			truncated: boolean;
+	  }
+	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason };
+
 /** One already-associated pull request, identified by its base repository and number. */
 export interface CodeHostPullRequestStatusTarget {
-	owner: string;
-	name: string;
+	/** The base repository's provider-defined path, as in `CanonicalCodeHostRepository.path`. */
+	path: string;
 	number: number;
 }
 
@@ -276,6 +348,8 @@ export interface PullRequestFetchPlan {
 }
 
 export interface ReviewCodeHostInlineComment {
+	/** The finding the comment posts, unique within its review. */
+	findingId: string;
 	path: string;
 	side: "base" | "head";
 	startLine: number;
@@ -291,7 +365,11 @@ export interface CodeHostCommandOptions {
 
 export interface ReviewCodeHostPublishRequest extends CodeHostCommandOptions {
 	cwd: string;
+	/** The published review run: a provider that posts a review in parts recognizes the parts it already posted by it. */
+	runId: string;
 	pullRequest: ReviewPullRequestIdentity;
+	/** The commit the review read the base side of the diff from: the merge base of the pull request's base and head. */
+	mergeBaseCommit?: string;
 	body: string;
 	comments: ReviewCodeHostInlineComment[];
 }
@@ -307,6 +385,13 @@ export interface CodeHostIdentity {
 	readonly displayName: string;
 	/** Hosts trusted to serve pull request author avatars in addition to the pull request host. */
 	readonly avatarHosts?: readonly string[];
+	/** The pull request a web URL of this provider names, with the URL normalized; undefined for any other URL. */
+	parsePullRequestUrl(url: string): { url: string; number: number } | undefined;
+	/**
+	 * The normalized web URL of pull request `number` in a repository this provider canonicalized (its host and
+	 * path), as `parsePullRequestUrl` returns it; undefined when the repository is not one of this provider's.
+	 */
+	pullRequestUrl(repository: { host: string; path: string }, number: number): string | undefined;
 	/** Host-only consistency check for a persisted checkout identity this provider produced. */
 	isCanonicalPullRequestCheckout(
 		pullRequest: ResolvedPullRequestCheckout["pullRequest"],
@@ -334,8 +419,18 @@ export interface CodeHostProvider extends CodeHostIdentity {
 		options?: CodeHostCommandOptions,
 	): Promise<void>;
 	publishPullRequestReview(request: ReviewCodeHostPublishRequest): Promise<ReviewCodeHostPublishResult>;
-	/** Daemon change association; report unsupported_repository when no remote belongs to this provider. */
-	discoverPullRequest?(request: CodeHostPullRequestDiscoveryRequest): Promise<CodeHostPullRequestDiscoveryOutcome>;
+	/**
+	 * Daemon change association: every pull request in the base repository, open or not, whose head branch has the
+	 * requested name. Shared discovery selects the head repository and matches the head commit.
+	 */
+	listPullRequestsForHeadBranch?(
+		request: CodeHostHeadPullRequestListRequest,
+	): Promise<CodeHostHeadPullRequestListResult>;
+	/**
+	 * Remote review selection: the open pull requests of the repository a numbered `resolvePullRequestCheckout` in
+	 * the same checkout resolves in, so every listed number resolves there.
+	 */
+	listOpenPullRequests?(request: CodeHostOpenPullRequestListRequest): Promise<CodeHostOpenPullRequestListResult>;
 	/** Daemon change status refresh for pull requests this provider associated. */
 	refreshPullRequestStatuses?(request: CodeHostPullRequestStatusRequest): Promise<CodeHostPullRequestStatusOutcome[]>;
 }

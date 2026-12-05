@@ -24,7 +24,8 @@
 		"benchmark:streaming-markdown": "node --experimental-strip-types --conditions volt-source packages/coding-agent/benchmarks/streaming-markdown.ts",
 		"benchmark:memory": "node scripts/benchmark-coding-agent-memory.mjs",
 		"benchmark:swebench": "node scripts/benchmark-swebench.mjs",
-		"check": "biome check --write --error-on-warnings . && npm run check:pinned-deps && npm run check:changesets && npm run check:ts-imports && npm run check:coding-agent-source-exports && npm run check:source-launchers && npm run check:shrinkwrap && npm run check:protocol-contract && npm run check:release-security && tsc --noEmit && tsc --noEmit -p packages/tui/tsconfig.json && tsc --noEmit -p packages/agent/tsconfig.json && npm run check:browser-smoke",
+		"benchmark:code-mode": "node scripts/run-code-routing.mjs",
+		"check": "biome check --write --error-on-warnings . && npm run check:pinned-deps && npm run check:changesets && npm run check:ts-imports && npm run check:coding-agent-source-exports && npm run check:source-launchers && npm run check:shrinkwrap && npm run check:protocol-contract && tsc --noEmit && tsc --noEmit -p packages/tui/tsconfig.json && tsc --noEmit -p packages/agent/tsconfig.json && npm run check:browser-smoke",
 		"check:browser-smoke": "node scripts/check-browser-smoke.mjs",
 		"check:coding-agent-source-exports": "node scripts/check-coding-agent-source-exports.mjs",
 		"check:pinned-deps": "node scripts/check-pinned-deps.mjs",
@@ -32,9 +33,9 @@
 		"changeset:add": "node scripts/changelog.mjs add",
 		"changeset:draft": "node scripts/draft-changeset.mjs",
 		"check:changesets": "node scripts/check-changesets.mjs",
-		"check:release-security": "node --test scripts/release-security.test.mjs scripts/bootstrap-npm-packages.test.mjs scripts/changelog.test.mjs scripts/ci-changed-areas.test.mjs scripts/check-changesets.test.mjs scripts/draft-changeset.test.mjs scripts/edit-tool-stats.test.mjs scripts/pe-certificate.test.mjs",
+		"check:release-security": "node --test scripts/release-security.test.mjs scripts/bootstrap-npm-packages.test.mjs scripts/changelog.test.mjs scripts/ci-changed-areas.test.mjs scripts/ios-app-compat.test.mjs scripts/protocol-contract-compat.test.mjs scripts/check-changesets.test.mjs scripts/check-ts-relative-imports.test.mjs scripts/draft-changeset.test.mjs scripts/edit-tool-stats.test.mjs scripts/pe-certificate.test.mjs scripts/windows-executable-branding.test.mjs scripts/audit-dependencies.test.mjs scripts/audit-go-dependencies.test.mjs",
 		"check:protocol-contract": "node --conditions=volt-source scripts/generate-protocol-schema.ts --check",
-		"check:source-launchers": "node --test scripts/source-launchers.test.mjs",
+		"check:source-launchers": "node --test scripts/source-launchers.test.mjs scripts/profile-coding-agent-node.test.mjs",
 		"check:shrinkwrap": "node scripts/generate-coding-agent-shrinkwrap.mjs --check",
 		"check:ts-imports": "node scripts/check-ts-relative-imports.mjs",
 		"contract:protocol": "node --conditions=volt-source scripts/generate-protocol-schema.ts",
@@ -76,6 +77,7 @@
 		"husky": "9.1.7",
 		"jiti": "2.7.0",
 		"postject": "1.0.0-alpha.6",
+		"resedit": "3.1.1",
 		"shx": "0.4.0",
 		"typescript": "npm:@typescript/typescript6@6.0.2"
 	},
@@ -84,6 +86,12 @@
 	},
 	"version": "0.1.0",
 	"overrides": {
+		"@mistralai/mistralai": {
+			"zod": "4.6.7"
+		},
+		"@modelcontextprotocol/sdk": {
+			"zod": "4.6.7"
+		},
 		"rimraf": "6.1.2",
 		"gaxios": {
 			"rimraf": "6.1.2"

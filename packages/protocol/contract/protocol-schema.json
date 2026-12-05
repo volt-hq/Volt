@@ -241,6 +241,7 @@
 				"review_reset_discussion",
 				"set_extension_enabled",
 				"set_extension_settings",
+				"set_extension_remote_commands",
 				"set_default_model",
 				"set_default_thinking_level",
 				"set_steering_mode",
@@ -277,7 +278,7 @@
 		},
 		"CatalogName": {
 			"type": "string",
-			"enum": [
+			"x-volt-known-values": [
 				"models",
 				"intents",
 				"sessions",
@@ -1564,6 +1565,7 @@
 						"active",
 						"expired",
 						"subscription_inactive",
+						"revoked",
 						"revocation_pending"
 					]
 				},
@@ -2007,6 +2009,9 @@
 				},
 				{
 					"$ref": "#/$defs/Control.Request.worker_authority"
+				},
+				{
+					"$ref": "#/$defs/Control.Request.worker_change_pull_request"
 				},
 				{
 					"$ref": "#/$defs/Control.Request.worker_stop_result"
@@ -2552,6 +2557,29 @@
 			},
 			"additionalProperties": false
 		},
+		"Control.Request.worker_change_pull_request": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"sessionId"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "worker_change_pull_request"
+				},
+				"id": {
+					"type": "string"
+				},
+				"sessionId": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				}
+			},
+			"additionalProperties": false
+		},
 		"Control.Request.worker_close_result": {
 			"type": "object",
 			"required": [
@@ -2761,7 +2789,8 @@
 			"required": [
 				"type",
 				"id",
-				"relayId",
+				"sessionId",
+				"clientNodeId",
 				"notification"
 			],
 			"properties": {
@@ -2772,7 +2801,12 @@
 				"id": {
 					"type": "string"
 				},
-				"relayId": {
+				"sessionId": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"clientNodeId": {
 					"type": "string"
 				},
 				"notification": {
@@ -3377,6 +3411,9 @@
 					"$ref": "#/$defs/Control.Response.worker_authority_result"
 				},
 				{
+					"$ref": "#/$defs/Control.Response.worker_change_pull_request_result"
+				},
+				{
 					"$ref": "#/$defs/Control.Response.worker_exit_result"
 				},
 				{
@@ -3698,6 +3735,76 @@
 				},
 				"authority": {
 					"$ref": "#/$defs/Control.WorkerRelayAuthority"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Control.Response.worker_change_pull_request_result": {
+			"type": "object",
+			"required": [
+				"type",
+				"id"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "worker_change_pull_request_result"
+				},
+				"id": {
+					"type": "string"
+				},
+				"pullRequest": {
+					"type": "object",
+					"required": [
+						"provider",
+						"repository",
+						"number",
+						"title",
+						"branch"
+					],
+					"properties": {
+						"provider": {
+							"type": "string",
+							"maxLength": 64,
+							"pattern": "^[^\\u0000\\r\\n]{1,64}$"
+						},
+						"repository": {
+							"type": "object",
+							"required": [
+								"host",
+								"path"
+							],
+							"properties": {
+								"host": {
+									"type": "string",
+									"maxLength": 253,
+									"pattern": "^[^\\u0000\\r\\n]{1,253}$"
+								},
+								"path": {
+									"type": "string",
+									"maxLength": 256,
+									"pattern": "^[^\\u0000\\r\\n]{1,256}$"
+								}
+							},
+							"additionalProperties": false
+						},
+						"number": {
+							"type": "integer",
+							"minimum": 1,
+							"maximum": 9007199254740991
+						},
+						"title": {
+							"type": "string",
+							"maxLength": 512,
+							"pattern": "^[\\s\\S]{0,512}$"
+						},
+						"branch": {
+							"type": "string",
+							"maxLength": 1024,
+							"pattern": "^[^\\u0000\\r\\n]{1,1024}$"
+						}
+					},
+					"additionalProperties": false
 				}
 			},
 			"additionalProperties": false
@@ -4774,6 +4881,19 @@
 			"properties": {},
 			"additionalProperties": false
 		},
+		"ExtensionCommandName": {
+			"type": "string",
+			"pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+			"x-volt-expected": "be a command name: a letter or digit, then at most 63 letters, digits, `_`, and `-`"
+		},
+		"ExtensionCommandRemoteAccess": {
+			"type": "string",
+			"enum": [
+				"extension",
+				"user",
+				"local"
+			]
+		},
 		"ExtensionDescription": {
 			"type": "string",
 			"maxLength": 240,
@@ -4863,6 +4983,26 @@
 			},
 			"maxItems": 5,
 			"uniqueItems": true
+		},
+		"ExtensionRemoteCommand": {
+			"type": "object",
+			"required": [
+				"name",
+				"access"
+			],
+			"properties": {
+				"name": {
+					"$ref": "#/$defs/ExtensionCommandName"
+				},
+				"description": {
+					"type": "string",
+					"maxLength": 240
+				},
+				"access": {
+					"$ref": "#/$defs/ExtensionCommandRemoteAccess"
+				}
+			},
+			"additionalProperties": false
 		},
 		"ExtensionResource": {
 			"type": "object",
@@ -5178,7 +5318,7 @@
 		},
 		"FatalCode": {
 			"type": "string",
-			"enum": [
+			"x-volt-known-values": [
 				"invalid_frame",
 				"frame_too_large",
 				"protocol_mismatch",
@@ -5404,9 +5544,25 @@
 						"hostRequests": {
 							"type": "array",
 							"items": {
-								"$ref": "#/$defs/HostRequestKind"
+								"minLength": 1,
+								"maxLength": 64,
+								"type": "string",
+								"x-volt-known-values": [
+									"select",
+									"confirm",
+									"input",
+									"editor",
+									"form",
+									"dialog",
+									"approval",
+									"mcp_auth",
+									"provider_auth",
+									"editor_text",
+									"user_input"
+								]
 							},
-							"uniqueItems": true
+							"uniqueItems": true,
+							"maxItems": 64
 						}
 					},
 					"additionalProperties": false
@@ -5568,6 +5724,9 @@
 				},
 				{
 					"$ref": "#/$defs/Frame.intent.set_extension_settings"
+				},
+				{
+					"$ref": "#/$defs/Frame.intent.set_extension_remote_commands"
 				},
 				{
 					"$ref": "#/$defs/Frame.intent.set_default_model"
@@ -7371,6 +7530,35 @@
 			},
 			"additionalProperties": false
 		},
+		"Frame.intent.set_extension_remote_commands": {
+			"type": "object",
+			"required": [
+				"type",
+				"intentId",
+				"input"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "set_extension_remote_commands"
+				},
+				"intentId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"expectedOrdinal": {
+					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+				},
+				"input": {
+					"$ref": "#/$defs/IntentInput.set_extension_remote_commands"
+				}
+			},
+			"additionalProperties": false
+		},
 		"Frame.intent.set_extension_settings": {
 			"type": "object",
 			"required": [
@@ -7992,6 +8180,9 @@
 					"$ref": "#/$defs/Frame.query.extension_settings"
 				},
 				{
+					"$ref": "#/$defs/Frame.query.extension_remote_commands"
+				},
+				{
 					"$ref": "#/$defs/Frame.query.host_status"
 				},
 				{
@@ -8035,6 +8226,9 @@
 				},
 				{
 					"$ref": "#/$defs/Frame.query.pr_review"
+				},
+				{
+					"$ref": "#/$defs/Frame.query.pull_requests"
 				},
 				{
 					"$ref": "#/$defs/Frame.query.extension_inventory"
@@ -8297,6 +8491,37 @@
 				},
 				"params": {
 					"$ref": "#/$defs/QueryParams.extension_inventory"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.query.extension_remote_commands": {
+			"type": "object",
+			"required": [
+				"type",
+				"queryId",
+				"query",
+				"params"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "query"
+				},
+				"queryId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"query": {
+					"type": "string",
+					"const": "extension_remote_commands"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"params": {
+					"$ref": "#/$defs/QueryParams.extension_remote_commands"
 				}
 			},
 			"additionalProperties": false
@@ -8877,6 +9102,36 @@
 				},
 				"params": {
 					"$ref": "#/$defs/QueryParams.pr_review"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.query.pull_requests": {
+			"type": "object",
+			"required": [
+				"type",
+				"queryId",
+				"query"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "query"
+				},
+				"queryId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"query": {
+					"type": "string",
+					"const": "pull_requests"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"params": {
+					"$ref": "#/$defs/QueryParams.pull_requests"
 				}
 			},
 			"additionalProperties": false
@@ -10294,6 +10549,19 @@
 						}
 					]
 				},
+				"reviewVerifierModel": {
+					"anyOf": [
+						{
+							"type": "string",
+							"minLength": 3,
+							"maxLength": 512,
+							"pattern": "^[^/\\s]+/\\S+$"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
 				"promptCacheKeepAlive": {
 					"anyOf": [
 						{
@@ -10376,7 +10644,7 @@
 		},
 		"IntentCategory": {
 			"type": "string",
-			"enum": [
+			"x-volt-known-values": [
 				"session",
 				"model",
 				"context",
@@ -11581,6 +11849,26 @@
 			},
 			"additionalProperties": false
 		},
+		"IntentInput.set_extension_remote_commands": {
+			"type": "object",
+			"required": [
+				"id",
+				"commands"
+			],
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/ExtensionId"
+				},
+				"commands": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ExtensionCommandName"
+					},
+					"maxItems": 200
+				}
+			},
+			"additionalProperties": false
+		},
 		"IntentInput.set_extension_settings": {
 			"type": "object",
 			"required": [
@@ -11872,7 +12160,9 @@
 		"IntentName": {
 			"anyOf": [
 				{
-					"$ref": "#/$defs/BuiltinIntentName"
+					"type": "string",
+					"maxLength": 160,
+					"pattern": "^[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$"
 				},
 				{
 					"$ref": "#/$defs/DynamicIntentName"
@@ -12583,7 +12873,7 @@
 		},
 		"IntentSource": {
 			"type": "string",
-			"enum": [
+			"x-volt-known-values": [
 				"builtin",
 				"extension",
 				"prompt",
@@ -16817,7 +17107,7 @@
 		},
 		"QueryErrorCode": {
 			"type": "string",
-			"enum": [
+			"x-volt-known-values": [
 				"invalid_input",
 				"unknown_query",
 				"not_allowed",
@@ -16864,6 +17154,7 @@
 				"subscription_usage",
 				"extensions",
 				"extension_settings",
+				"extension_remote_commands",
 				"host_status",
 				"web_search_status",
 				"subagent_definitions",
@@ -16879,6 +17170,7 @@
 				"worktrees",
 				"workspace_directories",
 				"pr_review",
+				"pull_requests",
 				"extension_inventory",
 				"mcp.capabilities",
 				"mcp.servers",
@@ -16956,6 +17248,18 @@
 			"properties": {
 				"worktreeId": {
 					"$ref": "#/$defs/RemoteHandshake.WorktreeId"
+				}
+			},
+			"additionalProperties": false
+		},
+		"QueryParams.extension_remote_commands": {
+			"type": "object",
+			"required": [
+				"id"
+			],
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/ExtensionId"
 				}
 			},
 			"additionalProperties": false
@@ -17175,6 +17479,30 @@
 					"minLength": 1,
 					"maxLength": 10,
 					"pattern": "^(?:[1-9][0-9]{0,8}|1[0-9]{9}|20[0-9]{8}|21[0-3][0-9]{7}|214[0-6][0-9]{6}|2147[0-3][0-9]{5}|21474[0-7][0-9]{4}|214748[0-2][0-9]{3}|2147483[0-5][0-9]{2}|21474836[0-3][0-9]|214748364[0-7])$(?![\\s\\S])"
+				}
+			},
+			"additionalProperties": false,
+			"not": {
+				"required": [
+					"workingDirectory",
+					"sourceWorktreeId"
+				]
+			}
+		},
+		"QueryParams.pull_requests": {
+			"type": "object",
+			"properties": {
+				"workingDirectory": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 4096,
+					"pattern": "^(?![A-Za-z]:)(?!.*(?:^|/)(?:\\.{1,2}|\\.[gG][iI][tT])(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f]+(?:/[^/\\\\\\u0000-\\u001f\\u007f]+)*$(?![\\s\\S])"
+				},
+				"sourceWorktreeId": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 64,
+					"pattern": "^[a-z0-9][a-z0-9._-]{0,63}$(?![\\s\\S])"
 				}
 			},
 			"additionalProperties": false,
@@ -17520,6 +17848,21 @@
 			},
 			"additionalProperties": false
 		},
+		"QueryResult.extension_remote_commands": {
+			"type": "object",
+			"required": [
+				"commands"
+			],
+			"properties": {
+				"commands": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ExtensionRemoteCommand"
+					}
+				}
+			},
+			"additionalProperties": false
+		},
 		"QueryResult.extension_settings": {
 			"$ref": "#/$defs/ExtensionSettingsView"
 		},
@@ -17756,6 +18099,91 @@
 			},
 			"additionalProperties": false
 		},
+		"QueryResult.pull_requests": {
+			"type": "object",
+			"required": [
+				"workspaceName",
+				"provider",
+				"repository",
+				"pullRequests",
+				"truncated"
+			],
+			"properties": {
+				"workspaceName": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 255,
+					"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+				},
+				"provider": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 64,
+					"pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+				},
+				"repository": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 256
+				},
+				"pullRequests": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"number",
+							"title",
+							"url",
+							"headRefName",
+							"isDraft"
+						],
+						"properties": {
+							"number": {
+								"type": "integer",
+								"minimum": 1,
+								"maximum": 2147483647
+							},
+							"title": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 512,
+								"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+							},
+							"url": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 2048,
+								"pattern": "^https://[^\\s]+$(?![\\s\\S])"
+							},
+							"headRefName": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 1024,
+								"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+							},
+							"isDraft": {
+								"type": "boolean"
+							},
+							"author": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 256,
+								"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+							},
+							"updatedAt": {
+								"$ref": "#/$defs/RpcEpochMilliseconds"
+							}
+						},
+						"additionalProperties": false
+					},
+					"maxItems": 50
+				},
+				"truncated": {
+					"type": "boolean"
+				}
+			},
+			"additionalProperties": false
+		},
 		"QueryResult.resources": {
 			"$ref": "#/$defs/Resources"
 		},
@@ -17939,6 +18367,16 @@
 					"$ref": "#/$defs/Transport"
 				},
 				"reviewModel": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				},
+				"reviewVerifierModel": {
 					"anyOf": [
 						{
 							"type": "string"
@@ -18170,7 +18608,7 @@
 		},
 		"RejectionCode": {
 			"type": "string",
-			"enum": [
+			"x-volt-known-values": [
 				"invalid_input",
 				"unknown_intent",
 				"not_allowed",
