@@ -2,4 +2,4 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-fix(mcp): Prevented idle disconnects during active requests and kept schema-heavy catalogs such as REA searchable within the existing cache size limit.
+fix(mcp): Prevented MCP servers from idle-disconnecting while a request, such as a long-running tool call that reports progress, is still in flight.
