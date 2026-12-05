@@ -8,11 +8,13 @@
  * the keyboard from an empty editor and send their actions as intents.
  */
 
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { PlanningState } from "@hansjm10/volt-protocol";
 import type { TerminalProgress } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { APP_NAME } from "../../src/config.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionDefinition } from "../../src/core/extensions/index.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
@@ -39,12 +41,21 @@ afterEach(async () => {
 });
 
 async function start(
-	options: TuiHarnessOptions & { tuiMode?: "regular" | "fullscreen"; columns?: number } = {},
+	options: TuiHarnessOptions & {
+		tuiMode?: "regular" | "fullscreen";
+		columns?: number;
+		programResumeToken?: string;
+	} = {},
 ): Promise<{ harness: TuiHarness; tui: TuiModeFixture; access: ModeAccess; session: AgentSession }> {
-	const { tuiMode, columns, globalSettings, ...harnessOptions } = options;
+	const { tuiMode, columns, globalSettings, programResumeToken, ...harnessOptions } = options;
 	const harness = await createTuiHarness({ globalSettings: { ...SETTINGS, ...globalSettings }, ...harnessOptions });
 	harnesses.push(harness);
-	const tui = await harness.startMode({ tuiMode: tuiMode ?? "regular", columns: columns ?? 110, rows: 40 });
+	const tui = await harness.startMode({
+		tuiMode: tuiMode ?? "regular",
+		columns: columns ?? 110,
+		rows: 40,
+		...(programResumeToken === undefined ? {} : { programResumeToken }),
+	});
 	return { harness, tui, access: tui.mode as unknown as ModeAccess, session: harness.startup.session };
 }
 
@@ -672,5 +683,84 @@ describe("the TUI's terminal progress (OSC 9;4)", () => {
 		reply.release();
 		await run;
 		expect(tui.terminal.terminalProgressEvents.at(-1)).toBe("0;");
+	});
+});
+
+/** An OSC 7577 report the terminal received, its mac verified: the command and directory, or a clear. */
+type ResumeReport = { readonly argv: string[]; readonly cwd: string } | { readonly clear: true };
+
+/** The OSC 7577 reports the terminal received so far, each mac verified against `token`. */
+async function resumeReports(tui: TuiModeFixture, token: string): Promise<ResumeReport[]> {
+	await tui.terminal.flush();
+	return tui.terminal.programResumeReports.map((body) => {
+		const separator = body.lastIndexOf(":mac=");
+		const mac = createHash("sha256")
+			.update(`${body.slice(0, separator)}:${token}`)
+			.digest("hex");
+		expect(body.slice(separator + ":mac=".length)).toBe(mac);
+		const fields = new Map(
+			body
+				.slice(0, separator)
+				.split(":")
+				.map((pair) => [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)] as const),
+		);
+		const decode = (value: string) => Buffer.from(value, "base64").toString("utf8");
+		if (fields.get("clear") === "1") return { clear: true };
+		return { argv: (fields.get("argv") ?? "").split(",").map(decode), cwd: decode(fields.get("cwd") ?? "") };
+	});
+}
+
+async function waitForResumeReport(tui: TuiModeFixture, token: string, expected: ResumeReport): Promise<void> {
+	await vi.waitFor(async () => expect((await resumeReports(tui, token)).at(-1)).toEqual(expected), {
+		timeout: 10_000,
+	});
+}
+
+describe("the TUI's program resume (OSC 7577)", () => {
+	const token = "resume-token-for-tests-0123";
+
+	it("reports the conversation's resume command once it shows, and stopping leaves it", async () => {
+		const { harness, tui } = await start({ programResumeToken: token });
+		await waitForResumeReport(tui, token, {
+			argv: [APP_NAME, "--session", harness.startup.session.sessionId],
+			cwd: harness.startup.cwd,
+		});
+
+		// Stopping without a quit (a signal, a fatal error) leaves the record for the terminal to resume.
+		const reported = tui.terminal.programResumeReports.length;
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.programResumeReports.length).toBe(reported);
+	});
+
+	it("reports the conversation the TUI moves to", async () => {
+		const { harness, tui } = await start({ programResumeToken: token });
+		await waitForResumeReport(tui, token, {
+			argv: [APP_NAME, "--session", harness.startup.session.sessionId],
+			cwd: harness.startup.cwd,
+		});
+
+		const ref = await harness.storeSession();
+		expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
+		await waitForResumeReport(tui, token, { argv: [APP_NAME, "--session", ref.sessionId], cwd: harness.startup.cwd });
+	});
+
+	it("names the profile the conversation switches to", async () => {
+		const { harness, tui } = await start({ programResumeToken: token });
+		const id = harness.startup.session.sessionId;
+		await waitForResumeReport(tui, token, { argv: [APP_NAME, "--session", id], cwd: harness.startup.cwd });
+
+		await tui.store.client.intent("set_profile", { name: "work", create: true });
+		await waitForResumeReport(tui, token, {
+			argv: [APP_NAME, "--profile", "work", "--session", id],
+			cwd: harness.startup.cwd,
+		});
+	});
+
+	it("reports nothing without the terminal's token", async () => {
+		const { tui } = await start();
+		await waitForProgramStatus(tui, { state: "idle", app: "volt" });
+		await waitForScreen(tui, "faux-1");
+		expect(tui.terminal.programResumeReports).toEqual([]);
 	});
 });

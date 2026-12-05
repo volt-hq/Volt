@@ -48,6 +48,7 @@ import type {
 	Keybinding,
 	MarkdownTheme,
 	OverlayHandle,
+	ProgramResume,
 	ProgramStatus,
 	ProgramStatusBlockedKind,
 	RenderSuspensionLease,
@@ -188,6 +189,7 @@ import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
 import { TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
+import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
 import {
 	blockedKindOf,
 	PROGRAM_STATUS_APP,
@@ -388,17 +390,13 @@ function quoteIfNeeded(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The command that resumes the conversation `info` describes, when its log is stored and stdout is a terminal. */
-export function formatResumeCommand(info: ConversationInfo): string | undefined {
+/**
+ * The command that resumes the conversation `info` describes in the settings
+ * profile `profile`, when its log is stored and stdout is a terminal.
+ */
+export function formatResumeCommand(info: ConversationInfo, profile?: string): string | undefined {
 	if (!process.stdout.isTTY) return undefined;
-	if (!info.persisted) return undefined;
-
-	const args = [APP_NAME];
-	if (!info.defaultSessionDir) {
-		args.push("--session-dir", quoteIfNeeded(info.sessionDir));
-	}
-	args.push("--session", info.id);
-	return args.join(" ");
+	return resumeCommandArgs(info, profile)?.map(quoteIfNeeded).join(" ");
 }
 
 /**
@@ -443,6 +441,11 @@ export interface InteractiveModeOptions {
 	verbose?: boolean;
 	/** TUI layout mode for this invocation. */
 	tuiMode?: TuiMode;
+	/**
+	 * The terminal's Program Resume (OSC 7577) token: with it, the TUI reports
+	 * the command that resumes its conversation. Never written anywhere.
+	 */
+	programResumeToken?: string;
 }
 
 interface InteractiveTuiOptions {
@@ -698,6 +701,12 @@ export class InteractiveMode {
 	/** The exit status was reported: nothing changes it anymore. */
 	private programStatusFinal = false;
 
+	// Program resume (OSC 7577)
+	/** The resume command the TUI reports now, handed to each renderer it starts. */
+	private reportedProgramResume: ProgramResume | undefined;
+	/** The TUI quit and cleared its resume command: nothing reports it again. */
+	private programResumeFinal = false;
+
 	// Shutdown state
 	private shutdownRequested = false;
 	private turnDoneAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
@@ -829,6 +838,7 @@ export class InteractiveMode {
 		});
 		this.catalogs = new TuiCatalogs(this.store, () => {
 			this.updateTerminalTitle();
+			this.syncProgramResume();
 			this.ui.requestRender();
 		});
 		this.store.subscribe((change) => this.onStoreChange(change));
@@ -3986,6 +3996,26 @@ export class InteractiveMode {
 		this.ui.setProgramStatus(status);
 	}
 
+	/**
+	 * Report the command that resumes the shown conversation to the terminal
+	 * (OSC 7577), when the terminal gave the TUI its token: from the catalogs,
+	 * read again after each store reset (a move to another conversation) and
+	 * each settings change (another profile). A conversation that is not stored
+	 * clears it; while a catalog is unread, the last report stands.
+	 */
+	private syncProgramResume(): void {
+		const token = this.options.programResumeToken;
+		if (token === undefined || this.programResumeFinal) return;
+		const update = programResumeOf({
+			info: this.catalogs.conversationInfo,
+			settings: this.catalogs.settings,
+			token,
+		});
+		if (update.type === "keep") return;
+		this.reportedProgramResume = update.type === "report" ? update.resume : undefined;
+		this.ui.setProgramResume(this.reportedProgramResume);
+	}
+
 	/** A run started: the working indicator times it from its start. */
 	private runStarted(startedAt: number): void {
 		this.quitConfirmation = undefined;
@@ -4363,14 +4393,19 @@ export class InteractiveMode {
 		// Drain any in-flight Kitty key release events before stopping.
 		// This prevents escape sequences from leaking to the parent shell over slow SSH.
 		await this.ui.terminal.drainInput(1000);
-		// Where the conversation's log lives, read while its host still serves it: the resume hint names it.
+		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
+		// hint names both.
 		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
+		const profile = this.catalogs.settings?.profile;
 
+		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
+		this.programResumeFinal = true;
+		this.ui.setProgramResume(undefined);
 		this.stop();
 		await this.disposeRuntimeHost();
 		await rememberActiveProfile();
 
-		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info);
+		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
 		if (this.leftRunning) process.stdout.write(`${chalk.dim("The turn keeps running in the background.")}\n`);
 		if (resumeCommand) {
 			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
@@ -5223,8 +5258,10 @@ export class InteractiveMode {
 		this.options.tuiMode = mode;
 		this.activateView(this.activeView, focus, false);
 		nextUi.invalidate();
-		// The new renderer reports the status and its progress state from its start on, the status also after its own prompt marks.
+		// The new renderer reports the status, the resume command, and the progress state from its start on, the status
+		// also after its own prompt marks.
 		nextUi.setProgramStatus(this.reportedProgramStatus);
+		nextUi.setProgramResume(this.reportedProgramResume);
 		nextUi.setTerminalProgress(this.reportedTerminalProgress);
 		if (startRenderer) nextUi.start();
 		this.setupGlobalInputRouting();

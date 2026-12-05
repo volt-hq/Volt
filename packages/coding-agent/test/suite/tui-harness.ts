@@ -89,6 +89,8 @@ export interface TuiHarness extends HostHarness {
 		rows?: number;
 		connect?: boolean;
 		connector?: ConversationConnector;
+		/** The terminal's OSC 7577 token, which lets the TUI report its resume command. */
+		programResumeToken?: string;
 	}): Promise<TuiModeFixture>;
 	/** Store a session in the startup conversation's session directory, for a resume. */
 	storeSession(name?: string): Promise<SessionReference>;
@@ -148,6 +150,9 @@ export async function createTuiHarness(options: TuiHarnessOptions = {}): Promise
 				const profile = settings.getActiveProfile();
 				const mode = new InteractiveMode(modeOptions.connector ?? connector, {
 					tuiMode,
+					...(modeOptions.programResumeToken === undefined
+						? {}
+						: { programResumeToken: modeOptions.programResumeToken }),
 					// Where the startup conversation runs, as the volt CLI tells the TUI before its client connects.
 					settingsScope: {
 						cwd: startup.cwd,
