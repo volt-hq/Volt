@@ -108,8 +108,8 @@ async function openParent(
 		settings: { lsp: { enabled: false }, compaction: { enabled: false }, retry: { enabled: false } },
 	});
 	cleanups.push(async () => {
-		await parent.cleanupAsync().catch(() => undefined);
-		for (const child of children) await child.cleanupAsync().catch(() => undefined);
+		await parent.cleanup().catch(() => undefined);
+		for (const child of children) await child.cleanup().catch(() => undefined);
 	});
 	return { parent, manager, children };
 }
@@ -249,7 +249,7 @@ describe("issue #129", () => {
 		});
 		cleanups.push(async () => {
 			await manager.dispose();
-			for (const child of children) await child.cleanupAsync();
+			for (const child of children) await child.cleanup();
 		});
 		const handle = await manager.startByName("researcher");
 		const completion = handle.waitForEnd();

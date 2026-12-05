@@ -8,11 +8,11 @@ import { ModelRegistry } from "../../../../src/core/model-registry.ts";
 import { createHarness } from "../../harness.ts";
 
 describe("regression #5661: uppercase models.json header values", () => {
-	const cleanups: Array<() => void> = [];
+	const cleanups: Array<() => Promise<void> | void> = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		while (cleanups.length > 0) {
-			cleanups.pop()?.();
+			await cleanups.pop()?.();
 		}
 	});
 

@@ -1,4 +1,4 @@
-import type { HostRequest } from "@hansjm10/volt-protocol";
+import type { HostRequest, WorkOutcome } from "@hansjm10/volt-protocol";
 import type { ProgramStatus, ProgramStatusBlockedKind, TerminalProgress } from "@hansjm10/volt-tui";
 import { describe, expect, it } from "vitest";
 import {
@@ -9,6 +9,7 @@ import {
 	programStatus,
 	programStatusOutcome,
 	terminalProgressOf,
+	workRunOutcome,
 } from "../src/modes/interactive/program-status.ts";
 
 const app = "volt";
@@ -76,6 +77,17 @@ describe("programStatusOutcome", () => {
 		["aborted", undefined],
 	])("%s -> %s", (stopReason, expected) => {
 		expect(programStatusOutcome(stopReason)).toBe(expected);
+	});
+});
+
+describe("workRunOutcome", () => {
+	it.each<[WorkOutcome, ProgramStatusOutcome | undefined]>([
+		["completed", "done"],
+		["failed", "error"],
+		["interrupted", "error"],
+		["cancelled", undefined],
+	])("%s -> %s", (outcome, expected) => {
+		expect(workRunOutcome(outcome)).toBe(expected);
 	});
 });
 

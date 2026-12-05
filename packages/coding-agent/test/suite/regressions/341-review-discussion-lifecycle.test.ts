@@ -144,7 +144,7 @@ async function fixture(models?: FauxModelDefinition[]) {
 		for (const release of gates) release();
 		await Promise.all(runtimes.map((runtime) => runtime.dispose()));
 		await Promise.all(hosts.map((host) => host.dispose()));
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	const factory: ConversationFactory = async ({ sessionManager, cwd, agentDir }) => {

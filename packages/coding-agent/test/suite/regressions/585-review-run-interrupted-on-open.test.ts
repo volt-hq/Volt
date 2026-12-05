@@ -29,7 +29,7 @@ const directories: string[] = [];
 
 afterEach(async () => {
 	for (const release of releases.splice(0)) release();
-	for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true });
 });
 
@@ -220,7 +220,7 @@ describe("#585 review run interrupted on open", () => {
 		const dispatched = blockDiscovery(first);
 		const { workflowId: runId } = await startReview(first, cwd);
 		await dispatched;
-		await first.cleanupAsync();
+		await first.cleanup();
 		harnesses.splice(harnesses.indexOf(first), 1);
 
 		const second = await open(await copyOf(log));

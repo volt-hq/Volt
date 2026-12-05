@@ -9,7 +9,7 @@ const harnesses: Harness[] = [];
 const feeds: LiveFeed[] = [];
 afterEach(async () => {
 	while (feeds.length > 0) feeds.pop()?.close();
-	while (harnesses.length > 0) await harnesses.pop()?.cleanupAsync();
+	while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 });
 
 function publishedThreshold(harness: Harness): IntentAvailability | undefined {

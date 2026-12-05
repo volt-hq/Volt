@@ -21,9 +21,9 @@ async function reload(harness: Harness): Promise<void> {
 describe("AgentSession prompt cache status", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		while (harnesses.length > 0) {
-			harnesses.pop()?.cleanup();
+			await harnesses.pop()?.cleanup();
 		}
 	});
 

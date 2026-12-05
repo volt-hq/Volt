@@ -70,7 +70,7 @@ describe("#470 compaction failures are recorded in the daemon log", () => {
 	const logFiles: Array<{ cleanup(): void }> = [];
 
 	afterEach(async () => {
-		while (harnesses.length > 0) await harnesses.pop()?.cleanupAsync();
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 		while (logFiles.length > 0) logFiles.pop()?.cleanup();
 	});
 

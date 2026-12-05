@@ -20,6 +20,7 @@ import {
 	type AuthProvider,
 	type ClientQueuedInput,
 	type ClientState,
+	type ClientWorkItem,
 	type ConversationInfo,
 	HOST_NOTICE_SOURCE,
 	type HostPromptRequest,
@@ -197,6 +198,7 @@ import {
 	programStatus,
 	programStatusOutcome,
 	terminalProgressOf,
+	workRunOutcome,
 } from "./program-status.ts";
 import {
 	collectPromptImageAttachments,
@@ -690,6 +692,10 @@ export class InteractiveMode {
 	private runOutcome: ProgramStatusOutcome | undefined;
 	/** The conversation `runOutcome` belongs to. */
 	private runOutcomeConversation: string | undefined;
+	/** The newest work finish of the shown conversation that `runOutcome` took account of, by its ordinal. */
+	private workFinishedOrdinal = 0;
+	/** How the run whose findings the TUI opens ended: the conversation they open in starts with it. */
+	private openingRunOutcome: ProgramStatusOutcome | undefined;
 	/** The status computed while a conversation last showed, blocked aside: it stands while none shows. */
 	private heldProgramStatus: ProgramStatus | undefined;
 	/** The status the TUI reports now, handed to each renderer it starts. */
@@ -3959,9 +3965,10 @@ export class InteractiveMode {
 
 	/**
 	 * Report the TUI's status to the terminal: blocked while a host request
-	 * waits on the user, else, from the shown conversation, working, how its
-	 * last run ended, or idle. While none shows (the client moves or
-	 * reconnects), the last status stands. It goes out as OSC 7501 when
+	 * waits on the user, else, from the shown conversation, working (a run,
+	 * compaction, or work is active), how its last run or work ended, or
+	 * idle. While none shows (the client moves or reconnects), the last status
+	 * stands. It goes out as OSC 7501 when
 	 * `terminal.programStatus` is on, and as its OSC 9;4 progress state when
 	 * `terminal.showTerminalProgress` is on.
 	 */
@@ -3969,15 +3976,23 @@ export class InteractiveMode {
 		if (this.programStatusFinal) return;
 		const conversation = this.store.conversation;
 		if (conversation !== undefined && conversation !== this.runOutcomeConversation) {
-			// A run that ended in another conversation is not this one's.
+			// A run that ended in another conversation is not this one's, unless this one opens what it found.
 			this.runOutcomeConversation = conversation;
-			this.runOutcome = undefined;
+			this.runOutcome = this.openingRunOutcome;
+			this.openingRunOutcome = undefined;
+			// Work that finished before it showed is no news.
+			this.workFinishedOrdinal = this.newestWorkFinish();
 		}
+		if (conversation !== undefined) this.followFinishedWork();
 		const phase = conversation === undefined ? undefined : this.store.phase;
+		const workRunning = conversation !== undefined && this.input.workRunning();
 		const shown =
 			conversation === undefined
 				? undefined
-				: { working: phase?.run !== undefined || phase?.compaction !== undefined, outcome: this.runOutcome };
+				: {
+						working: phase?.run !== undefined || phase?.compaction !== undefined || workRunning,
+						outcome: this.runOutcome,
+					};
 		if (shown !== undefined) this.heldProgramStatus = programStatus({ blocked: [], shown, held: undefined });
 		const status = programStatus({
 			blocked: Array.from(this.blockedRequests, (request) => request.kind),
@@ -3989,6 +4004,30 @@ export class InteractiveMode {
 			? terminalProgressOf(status)
 			: undefined;
 		this.ui.setTerminalProgress(this.reportedTerminalProgress);
+	}
+
+	/**
+	 * Work of the shown conversation (a review, a background job, a subagent,
+	 * an approved host action) that finished since the last look sets how the
+	 * last run ended, the newest finish deciding.
+	 */
+	private followFinishedWork(): void {
+		let newest: ClientWorkItem | undefined;
+		for (const item of this.store.state.work.values()) {
+			const finished = item.finishedOrdinal;
+			if (item.outcome === undefined || finished === undefined || finished <= this.workFinishedOrdinal) continue;
+			if (newest === undefined || finished > (newest.finishedOrdinal ?? 0)) newest = item;
+		}
+		if (newest?.outcome === undefined) return;
+		this.workFinishedOrdinal = newest.finishedOrdinal ?? this.workFinishedOrdinal;
+		this.runOutcome = workRunOutcome(newest.outcome);
+	}
+
+	/** The newest work finish of the shown conversation, by its ordinal; 0 with none. */
+	private newestWorkFinish(): number {
+		let newest = 0;
+		for (const item of this.store.state.work.values()) newest = Math.max(newest, item.finishedOrdinal ?? 0);
+		return newest;
 	}
 
 	private reportProgramStatus(status: ProgramStatus | undefined): void {
@@ -8053,12 +8092,16 @@ export class InteractiveMode {
 
 	private async openReviewFindings(workId: string): Promise<void> {
 		this.dismissWorkInspector?.();
+		// The review completed: the terminal keeps showing it done in the conversation of its findings.
+		this.openingRunOutcome = workRunOutcome("completed");
 		try {
 			const opened = await this.store.client.intent("review_open_session", { runId: workId });
 			if (opened.conversation !== undefined) await this.store.showing(opened.conversation);
 			else this.showStatus("Opening the review's findings was cancelled; open them from /work.");
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
+		} finally {
+			this.openingRunOutcome = undefined;
 		}
 	}
 

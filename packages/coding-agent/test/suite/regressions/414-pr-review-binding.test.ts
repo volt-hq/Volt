@@ -91,7 +91,7 @@ async function fixture() {
 	const managers: SessionManager[] = [];
 	cleanups.push(async () => {
 		for (const owned of managers) await owned.closePersistence();
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		// Git subprocess directory handles can outlive disposal briefly on Windows.
 		await rm(root, {
 			recursive: true,
@@ -257,7 +257,7 @@ async function hostedFixture() {
 	const client = await connectTestClient(host, conversation, { onMoved: async (to) => moves.onMoved?.(to) });
 	cleanups.push(async () => {
 		await host.dispose();
-		for (const h of replacements) await h.cleanupAsync();
+		for (const h of replacements) await h.cleanup();
 	});
 	return { ...f, client, moves };
 }

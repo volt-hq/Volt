@@ -47,8 +47,8 @@ function createHarnessRuntimeFactory(options: { onHarness?: (harness: Harness, i
 	return { createRuntime, harnesses };
 }
 
-function cleanupHarnesses(harnesses: Harness[]): void {
-	for (const harness of harnesses.reverse()) harness.cleanup();
+async function cleanupHarnesses(harnesses: Harness[]): Promise<void> {
+	for (const harness of harnesses.reverse()) await harness.cleanup();
 }
 
 /** Make `host` fail closing `conversation` with `error`, once the conversation closed. */
@@ -94,8 +94,8 @@ describe("PR #329 finalizer error contract", () => {
 		} finally {
 			await manager.dispose().catch(() => undefined);
 			closeSpy.mockRestore();
-			cleanupHarnesses(fixture.harnesses);
-			owner.cleanup();
+			await cleanupHarnesses(fixture.harnesses);
+			await owner.cleanup();
 		}
 	});
 
@@ -129,8 +129,8 @@ describe("PR #329 finalizer error contract", () => {
 			for (const disposalError of disposalErrors) expect(errors).toContain(disposalError);
 		} finally {
 			await manager.dispose().catch(() => undefined);
-			cleanupHarnesses(fixture.harnesses);
-			owner.cleanup();
+			await cleanupHarnesses(fixture.harnesses);
+			await owner.cleanup();
 		}
 	});
 
@@ -177,7 +177,7 @@ describe("PR #329 finalizer error contract", () => {
 			expect(errors.slice(1)).toContain(cleanupError);
 		} finally {
 			await pair.client.close();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -255,7 +255,7 @@ describe("PR #329 finalizer error contract", () => {
 			await runtime.dispose().catch(() => undefined);
 			await sessionManager.closePersistence().catch(() => undefined);
 			await subagentManager.dispose().catch(() => undefined);
-			await owner.cleanupAsync();
+			await owner.cleanup();
 		}
 	});
 });

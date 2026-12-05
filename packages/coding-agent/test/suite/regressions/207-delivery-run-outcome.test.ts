@@ -34,7 +34,7 @@ describe("regression #207: delivery run outcomes", () => {
 	let harness: Harness | undefined;
 
 	afterEach(async () => {
-		await harness?.cleanupAsync();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

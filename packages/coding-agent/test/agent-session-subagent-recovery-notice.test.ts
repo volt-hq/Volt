@@ -129,7 +129,7 @@ describe("subagent recovery notice", () => {
 			expect(noticeEntries(harness)).toHaveLength(1);
 			expect(hydrateCalls()).toBe(1);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -155,7 +155,7 @@ describe("subagent recovery notice", () => {
 			expect(notices[1].details).toEqual({ subagentIds: ["sa_new"] });
 			expect(notices[1].content as string).not.toContain("sa_old");
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -167,7 +167,7 @@ describe("subagent recovery notice", () => {
 			await harness.session.prompt("hello");
 			expect(noticeEntries(harness)).toHaveLength(0);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -181,7 +181,7 @@ describe("subagent recovery notice", () => {
 			await harness.session.prompt("hello");
 			expect(noticeEntries(harness)).toHaveLength(0);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 
@@ -248,7 +248,7 @@ describe("subagent recovery notice", () => {
 			expect(harness.session.work.running()).toEqual([]);
 			await expect(manager.followDelegation("sa_e2e")).resolves.toMatchObject({ status: "suspended" });
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 			await manager.dispose();
 		}
 	});
@@ -266,7 +266,7 @@ describe("subagent recovery notice", () => {
 			expect(noticeEntries(harness)).toHaveLength(0);
 			expect(hydrateCalls()).toBe(0);
 		} finally {
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 });

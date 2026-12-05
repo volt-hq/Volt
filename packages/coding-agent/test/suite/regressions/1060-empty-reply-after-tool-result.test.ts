@@ -8,8 +8,8 @@ import { createHarness, getAssistantTexts, type Harness } from "../harness.ts";
 describe("regression #1060: an empty reply after a tool result", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
-		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	afterEach(async () => {
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
 	const lookupTool: AgentTool = {

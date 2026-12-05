@@ -89,7 +89,7 @@ describe("regression #212: planning and canonical delivery atomicity", () => {
 		while (harnesses.length > 0)
 			await harnesses
 				.pop()!
-				.cleanupAsync()
+				.cleanup()
 				.catch(() => {});
 		while (managers.length > 0) await managers.pop()!.closePersistence();
 		vi.restoreAllMocks();
@@ -145,7 +145,7 @@ describe("regression #212: planning and canonical delivery atomicity", () => {
 		harnesses.pop();
 		harness.session.dispose();
 		await harness.session.waitForClosed();
-		await harness.cleanupAsync();
+		await harness.cleanup();
 
 		const resumed = await createHarness({ sessionManager: await SessionManager.open(sessionRef) });
 		harnesses.push(resumed);
@@ -180,7 +180,7 @@ describe("regression #212: planning and canonical delivery atomicity", () => {
 		harnesses.pop();
 		harness.session.dispose();
 		await harness.session.waitForClosed().catch(() => {});
-		await harness.cleanupAsync().catch(() => {});
+		await harness.cleanup().catch(() => {});
 	});
 
 	it("assigns one ready-plan transition across a mixed prompt and steer batch", async () => {

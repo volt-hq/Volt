@@ -38,7 +38,7 @@ describe("regression #794: getAllTools() parameters and promptGuidelines isolati
 		for (const harness of harnesses.splice(0)) {
 			harness.session.dispose();
 			await harness.session.waitForClosed();
-			harness.cleanup();
+			await harness.cleanup();
 		}
 	});
 

@@ -288,7 +288,7 @@ async function fixture() {
 		hosted.beginStopping();
 		await source.host.dispose();
 		for (const exit of exits) exit({ reason: "stopped" });
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	return {

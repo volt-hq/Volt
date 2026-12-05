@@ -47,7 +47,7 @@ describe("issue #724: prompt cache status while a turn runs", () => {
 
 	afterEach(async () => {
 		conversion.fails = false;
-		for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 		vi.useRealTimers();
 	});
 

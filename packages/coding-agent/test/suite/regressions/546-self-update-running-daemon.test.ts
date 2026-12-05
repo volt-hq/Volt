@@ -134,7 +134,7 @@ afterEach(async () => {
 	Object.defineProperty(process, "execPath", { value: originalExecPath, configurable: true });
 	process.chdir(originalCwd);
 	process.exitCode = originalExitCode;
-	await harness.cleanupAsync();
+	await harness.cleanup();
 });
 
 describe("#546 volt update with a running daemon", () => {

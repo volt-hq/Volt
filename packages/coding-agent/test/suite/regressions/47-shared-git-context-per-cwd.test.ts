@@ -62,7 +62,7 @@ afterEach(async () => {
 		session.dispose();
 		await session.waitForClosed();
 	}
-	for (const harness of harnesses.splice(0).reverse()) harness.cleanup();
+	for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	await Promise.all(
 		roots.splice(0).map((root) => rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })),
 	);

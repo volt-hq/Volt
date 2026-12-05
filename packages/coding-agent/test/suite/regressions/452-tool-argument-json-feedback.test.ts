@@ -62,8 +62,8 @@ const TAB_FEEDBACK =
 
 describe("issue #452 tool argument JSON feedback", () => {
 	const harnesses: Harness[] = [];
-	afterEach(() => {
-		for (const harness of harnesses.splice(0)) harness.cleanup();
+	afterEach(async () => {
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	});
 
 	async function setup(responses: Response[]) {

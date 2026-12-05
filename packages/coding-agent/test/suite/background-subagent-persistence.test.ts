@@ -170,8 +170,8 @@ async function setup(withConfiguredAuth = true) {
 				closeError = error;
 			}
 			await manager.dispose();
-			for (const child of children) await child.cleanupAsync();
-			await fixture.cleanupAsync();
+			for (const child of children) await child.cleanup();
+			await fixture.cleanup();
 			await storeLease.release();
 			rmSync(directory, { recursive: true, force: true });
 			if (closeError !== undefined && !expectedCloseFailure) throw closeError;

@@ -43,7 +43,7 @@ describe("summary stream draining (#354)", () => {
 			expect(harness.sessionManager.getBranch()).toEqual(entries);
 			expect(harness.events).toEqual([]);
 		} finally {
-			await harness.cleanupAsync();
+			await harness.cleanup();
 		}
 	});
 });

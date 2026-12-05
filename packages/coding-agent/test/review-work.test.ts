@@ -25,7 +25,7 @@ afterEach(async () => {
 
 async function sessionHarness(): Promise<Harness> {
 	const harness = await createHarness();
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	return harness;
 }
 

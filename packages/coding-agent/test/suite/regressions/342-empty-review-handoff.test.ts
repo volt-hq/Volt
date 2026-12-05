@@ -23,7 +23,7 @@ async function fixture() {
 	cleanups.push(async () => {
 		await client?.host.dispose();
 		for (const manager of managers) await manager.closePersistence();
-		for (const harness of harnesses) await harness.cleanupAsync();
+		for (const harness of harnesses) await harness.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	const factory: ConversationFactory = async ({ sessionManager, cwd, agentDir }) => {

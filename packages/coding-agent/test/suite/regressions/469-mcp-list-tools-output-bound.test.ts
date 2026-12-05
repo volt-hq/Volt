@@ -46,7 +46,7 @@ afterEach(async () => {
 	vi.restoreAllMocks();
 	for (const fixture of fixtures.splice(0)) {
 		await fixture.manager.dispose();
-		await fixture.harness.cleanupAsync();
+		await fixture.harness.cleanup();
 		rmSync(fixture.directory, { recursive: true, force: true });
 	}
 });

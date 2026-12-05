@@ -5,9 +5,9 @@ import { createHarness, type Harness } from "../harness.ts";
 describe("issue #25 trailing tool-result compaction", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		while (harnesses.length > 0) {
-			harnesses.pop()?.cleanup();
+			await harnesses.pop()?.cleanup();
 		}
 	});
 

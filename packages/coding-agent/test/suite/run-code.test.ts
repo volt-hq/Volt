@@ -40,7 +40,7 @@ describe("run_code in a session", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
-		for (const harness of harnesses.splice(0).reverse()) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0).reverse()) await harness.cleanup();
 	});
 
 	async function setup(options: HarnessOptions = {}): Promise<Harness> {

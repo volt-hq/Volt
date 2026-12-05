@@ -134,7 +134,7 @@ describe("review engines", () => {
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
-		for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	});
 
 	/** Count the snapshots the host resolves and disposes. */

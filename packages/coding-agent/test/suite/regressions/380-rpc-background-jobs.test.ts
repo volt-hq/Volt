@@ -161,7 +161,7 @@ afterEach(async () => {
 	for (const worker of workers.splice(0)) worker.resolve();
 	for (const close of connections.splice(0)) await close();
 	for (const target of hosts.splice(0)) await target.host.dispose();
-	for (const harness of harnesses.splice(0)) await harness.cleanupAsync();
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
 	vi.restoreAllMocks();
 });
 

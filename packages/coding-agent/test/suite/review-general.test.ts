@@ -92,7 +92,7 @@ async function fixture() {
 	cleanups.push(async () => {
 		for (const client of clients) await client.host.dispose();
 		for (const manager of managers) await manager.closePersistence();
-		for (const h of harnesses) await h.cleanupAsync();
+		for (const h of harnesses) await h.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	const hooks: MoveHooks = {};

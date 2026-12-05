@@ -91,7 +91,7 @@ describe("regression #213: AgentSession observer isolation", () => {
 	afterEach(async () => {
 		harness?.session.dispose();
 		if (harness) await harness.session.waitForClosed();
-		harness?.cleanup();
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

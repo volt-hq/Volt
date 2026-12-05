@@ -133,7 +133,7 @@ async function fixture() {
 	cleanups.push(async () => {
 		for (const runtime of runtimes) await runtime.dispose();
 		for (const manager of managers) await manager.closePersistence();
-		await harness.cleanupAsync();
+		await harness.cleanup();
 		rmSync(root, { recursive: true, force: true });
 	});
 	const factory: ConversationFactory = async ({ sessionManager, cwd, agentDir }) => {

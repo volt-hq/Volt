@@ -29,9 +29,9 @@ function recordSummaryRequest(requests: string[], text: string) {
 describe("regression #849: session_before_compact and session_before_tree handlers get their own preparation", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
+	afterEach(async () => {
 		while (harnesses.length > 0) {
-			harnesses.pop()?.cleanup();
+			await harnesses.pop()?.cleanup();
 		}
 	});
 

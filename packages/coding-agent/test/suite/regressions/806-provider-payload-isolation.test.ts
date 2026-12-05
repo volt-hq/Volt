@@ -72,8 +72,8 @@ function editReadSchema(volt: ExtensionAPI): void {
 describe("regression #806: before_provider_request payload edits stay in their request", () => {
 	let harness: Harness | undefined;
 
-	afterEach(() => {
-		harness?.cleanup();
+	afterEach(async () => {
+		await harness?.cleanup();
 		harness = undefined;
 	});
 

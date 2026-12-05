@@ -43,8 +43,8 @@ function runtimeAbortSources(harness: Harness): string[] {
 describe("regression #199: abort provenance persistence", () => {
 	const harnesses: Harness[] = [];
 
-	afterEach(() => {
-		while (harnesses.length > 0) harnesses.pop()?.cleanup();
+	afterEach(async () => {
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
 	it("persists a remote-request source for a joined local abort", async () => {

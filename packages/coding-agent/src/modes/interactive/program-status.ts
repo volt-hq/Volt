@@ -5,7 +5,7 @@
  * OSC 9;4 progress state (`terminalProgressOf`) through `TUI.setTerminalProgress`.
  */
 
-import type { HostRequest } from "@hansjm10/volt-protocol";
+import type { HostRequest, WorkOutcome } from "@hansjm10/volt-protocol";
 import type { ProgramStatus, ProgramStatusBlockedKind, TerminalProgress } from "@hansjm10/volt-tui";
 
 /** The `app` every report carries. */
@@ -14,7 +14,7 @@ export const PROGRAM_STATUS_APP = "volt";
 /** How the last run of the shown conversation ended, while nothing ran since: an interrupted run leaves none. */
 export type ProgramStatusOutcome = "done" | "error";
 
-/** The conversation the TUI shows: whether a run or compaction is active, and how the last run ended. */
+/** The conversation the TUI shows: whether a run, compaction, or work is active, and how the last run ended. */
 export interface ProgramStatusShown {
 	readonly working: boolean;
 	readonly outcome: ProgramStatusOutcome | undefined;
@@ -68,6 +68,15 @@ export function terminalProgressOf(status: ProgramStatus | undefined): TerminalP
 export function programStatusOutcome(stopReason: string | undefined): ProgramStatusOutcome | undefined {
 	if (stopReason === "aborted") return undefined;
 	return stopReason === "error" ? "error" : "done";
+}
+
+/**
+ * How work (a review, job, or subagent) ended, as a run's outcome: cancelled
+ * work leaves none, like an interrupted run.
+ */
+export function workRunOutcome(outcome: WorkOutcome): ProgramStatusOutcome | undefined {
+	if (outcome === "cancelled") return undefined;
+	return outcome === "completed" ? "done" : "error";
 }
 
 /**

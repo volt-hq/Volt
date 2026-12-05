@@ -69,7 +69,7 @@ test("replacement waits for a sibling handshake before closing its connection", 
 		replacedStream.resolve();
 		siblingHandshake.resolve();
 		await supervisor.finalize("done");
-		harness.cleanup();
+		await harness.cleanup();
 	}
 });
 
@@ -106,7 +106,7 @@ test("timeout closes immediately but releases accounting only after children and
 		connection.resolveTerminal();
 		child.resolve();
 		await supervisor.finalize("done");
-		harness.cleanup();
+		await harness.cleanup();
 	}
 });
 
@@ -151,6 +151,6 @@ test("quiesce joins admitted application children without waiting for native tra
 		connection.resolveTerminal();
 		mutation.resolve();
 		await supervisor.finalize("done");
-		harness.cleanup();
+		await harness.cleanup();
 	}
 });

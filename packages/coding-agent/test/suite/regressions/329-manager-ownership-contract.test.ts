@@ -86,7 +86,7 @@ describe("PR #329 manager ownership contract", () => {
 		restoreProperty(process.stdin, "isTTY", stdinIsTTYDescriptor);
 		restoreProperty(process.stdout, "isTTY", stdoutIsTTYDescriptor);
 		vi.restoreAllMocks();
-		await harness.cleanupAsync();
+		await harness.cleanup();
 	});
 
 	function prepareCli(mode: "interactive" | "print"): string[] {

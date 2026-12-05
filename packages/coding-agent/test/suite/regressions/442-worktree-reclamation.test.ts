@@ -41,7 +41,7 @@ function git(cwd: string, ...args: string[]): string {
 
 async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitRunner) {
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
-	cleanups.push(() => harness.cleanupAsync());
+	cleanups.push(() => harness.cleanup());
 	const root = realpathSync(harness.tempDir);
 	const source = join(root, "workspace");
 	const remote = join(root, "remote.git");
