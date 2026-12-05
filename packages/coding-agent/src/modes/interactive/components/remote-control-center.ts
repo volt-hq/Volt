@@ -1558,7 +1558,7 @@ export class RemoteControlCenterComponent implements Component {
 				qrError = error instanceof Error ? error.message : String(error);
 			}
 		}
-		const qrWidth = qrLines === undefined ? 0 : Math.max(...qrLines.map((line) => visibleWidth(line)));
+		const qrWidth = (qrLines ?? []).reduce((max, line) => Math.max(max, visibleWidth(line)), 0);
 		const qrHeight = (qrLines?.length ?? 0) + PAIRING_QR_RESERVED_ROWS;
 		const qrFits = qrLines !== undefined && qrHeight <= height && qrWidth <= width;
 		const qrSizeWarning = `QR needs ${qrWidth} columns × ${qrHeight} rows; available: ${width} × ${height}.`;
@@ -1590,12 +1590,9 @@ export class RemoteControlCenterComponent implements Component {
 					rows.push({ text: label, tone: "dim" });
 					for (const item of typeof value === "string" ? [value] : value) {
 						const safeValue = stripAnsi(item).replace(UNSAFE_TERMINAL_CHARACTERS, "");
-						rows.push(
-							...wrapTextWithAnsi(safeValue, Math.max(1, width - 2)).map((line) => ({
-								text: line,
-								tone: "text" as const,
-							})),
-						);
+						for (const line of wrapTextWithAnsi(safeValue, Math.max(1, width - 2))) {
+							rows.push({ text: line, tone: "text" });
+						}
 					}
 				};
 				addDetail("Fingerprint", details.hostFingerprint);

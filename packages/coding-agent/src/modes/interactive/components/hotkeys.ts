@@ -74,7 +74,7 @@ export class HotkeysComponent implements Component {
 		const keyWidth = Math.min(
 			Math.max(12, Math.floor(width * 0.5)),
 			40,
-			Math.max(12, ...this.rows.flatMap((row) => (row.type === "entry" ? [visibleWidth(row.key)] : []))),
+			this.rows.reduce((max, row) => (row.type === "entry" ? Math.max(max, visibleWidth(row.key)) : max), 12),
 		);
 		for (const row of this.rows.slice(this.scrollOffset, end)) {
 			if (row.type === "section") {

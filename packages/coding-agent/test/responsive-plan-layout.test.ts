@@ -231,6 +231,19 @@ describe("ResponsivePlanLayoutComponent", () => {
 		}
 	});
 
+	it("renders a transcript of 300k lines in the split and compact layouts", () => {
+		// More lines than V8 accepts as call arguments, so a spread of the transcript frame throws (#1161).
+		const count = 300_000;
+		const transcript = new LinesComponent(Array.from({ length: count }, (_, index) => `message-${index + 1}`));
+		for (const columns of [160, 100]) {
+			const { layout } = createLayout({ columns, rows: 24, transcript });
+			const rendered = layout.render(columns).lines;
+			expect(rendered.length).toBeGreaterThan(count);
+			expect(stripAnsi(rendered[0] ?? "")).toContain("message-1");
+			expect(rendered.slice(-24).map(stripAnsi).join("\n")).toContain(`message-${count}`);
+		}
+	});
+
 	it("shows a working draft in the plan pane once the terminal can split", () => {
 		const compactOnly = new LinesComponent(["COMPACT_WORKING_DRAFT"]);
 		const planning: PlanningState = { mode: "plan", plan: plan("draft") };

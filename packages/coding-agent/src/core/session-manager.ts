@@ -984,7 +984,9 @@ export function assertCurrentSessionSnapshot(entries: FileEntry[]): SessionSnaps
 	}
 	const header = parseSessionSnapshotHeader(headerValue, CURRENT_SESSION_VERSION, CURRENT_SESSION_SNAPSHOT_VERSION);
 	const sessionEntries = validatePersistedSessionEntrySequence(entries.slice(1), { snapshot: true });
-	entries.splice(0, entries.length, header, ...sessionEntries);
+	entries.length = 0;
+	entries.push(header);
+	for (const entry of sessionEntries) entries.push(entry);
 	return header;
 }
 

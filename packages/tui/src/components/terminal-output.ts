@@ -57,7 +57,7 @@ export class TerminalOutput implements Component {
 
 	/** Append output lines, dropping the oldest beyond `maxLines`. */
 	appendLines(lines: readonly StyledText[]): void {
-		this.lines.push(...lines);
+		for (const line of lines) this.lines.push(line);
 		if (this.renderedWidth !== undefined) {
 			for (const line of lines) this.renderedRows.push(this.renderLine(line, this.renderedWidth));
 		}

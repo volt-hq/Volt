@@ -492,7 +492,7 @@ function previewDiff(edits: readonly { oldText: string; newText: string }[]): Di
 	const lines: DiffLine[] = [];
 	edits.forEach((edit, index) => {
 		if (edits.length > 1) lines.push({ kind: "hunk", text: `edit ${index + 1} of ${edits.length}` });
-		lines.push(...replacementLines(edit.oldText, edit.newText));
+		for (const line of replacementLines(edit.oldText, edit.newText)) lines.push(line);
 	});
 	return lines;
 }

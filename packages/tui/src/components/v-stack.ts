@@ -27,8 +27,8 @@ export class VStack extends Stack {
 			const frame = rendered[index]!;
 			const childSize = sizes[index]!;
 			const top = lines.length;
-			const childLines = frame.lines.slice(0, childSize);
-			lines.push(...childLines);
+			const childRows = Math.min(frame.lines.length, childSize);
+			for (let row = 0; row < childRows; row++) lines.push(frame.lines[row]!);
 			for (const image of frame.images) {
 				if (image.anchor >= childSize || image.top >= childSize) continue;
 				images.push({
@@ -37,7 +37,7 @@ export class VStack extends Stack {
 					anchor: image.anchor + top,
 				});
 			}
-			for (let padding = childLines.length; padding < childSize; padding++) lines.push("");
+			for (let padding = childRows; padding < childSize; padding++) lines.push("");
 		}
 		return createRenderFrame(lines, images);
 	}

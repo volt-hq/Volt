@@ -295,7 +295,10 @@ export class ToolCard implements Component {
 			extras.push({ type: "image", key: `image:${index}`, mimeType: image.mimeType, data: image.data });
 		});
 		const presented = boundWorkIds(presentation);
-		for (const item of work) if (!presented.has(item.workId)) extras.push(...workNodes(item, expanded === true));
+		for (const item of work) {
+			if (presented.has(item.workId)) continue;
+			for (const node of workNodes(item, expanded === true)) extras.push(node);
+		}
 		this.extras.update(extras);
 		this.volatile = isRenderVolatile([...shown, ...extras]);
 	}

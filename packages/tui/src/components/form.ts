@@ -300,7 +300,7 @@ export class Form implements Component, Focusable, FocusScope {
 	render(width: number): RenderFrame {
 		const errors = { ...this.externalErrors, ...(this.showValidation ? this.validate() : {}) };
 		const labelWidth = Math.min(
-			Math.max(0, ...this.states.map((state) => visibleWidth(this.labelText(state.field)))) + 2,
+			this.states.reduce((max, state) => Math.max(max, visibleWidth(this.labelText(state.field))), 0) + 2,
 			Math.max(2, Math.floor(width * 0.4)),
 		);
 		const valueWidth = Math.max(1, width - 2 - labelWidth);
