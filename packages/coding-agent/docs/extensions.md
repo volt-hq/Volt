@@ -2145,7 +2145,7 @@ Typical `sourceInfo.source` values:
 Set the current model. Returns `false` if no API key is available for the model. See [models.md](models.md) for configuring custom models.
 
 ```typescript
-const model = ctx.modelRegistry.find("anthropic", "claude-sonnet-4-5");
+const model = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
 if (model) {
   const success = await volt.setModel(model);
   if (!success) {

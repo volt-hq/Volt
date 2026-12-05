@@ -112,7 +112,7 @@ describe("code mode bindings of a session", () => {
 		const { session } = await createAgentSession({
 			cwd: tempDir,
 			agentDir,
-			model: getModel("anthropic", "claude-sonnet-4-5")!,
+			model: getModel("anthropic", "claude-haiku-4-5")!,
 			authStorage,
 			settingsManager,
 			sessionManager: SessionManager.inMemory(tempDir),

@@ -84,7 +84,7 @@ describe("AgentSession dispose inertness", () => {
 	});
 
 	async function createSession(options?: { extensionRunnerRef?: { current?: ExtensionRunner } }) {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		let streamCalls = 0;
 
 		// Stream hangs until aborted, mimicking an in-flight provider request.

@@ -902,7 +902,9 @@ export default function(volt) {
 			});
 
 			runtime.registerProvider("anthropic", { promptCache: null });
-			expect(modelRegistry.find("anthropic", "claude-sonnet-4-5")?.promptCache).toBeUndefined();
+			const anthropicModel = modelRegistry.find("anthropic", "claude-sonnet-4-6");
+			expect(anthropicModel).toBeDefined();
+			expect(anthropicModel?.promptCache).toBeUndefined();
 
 			runtime.unregisterProvider("instant-provider");
 			expect(modelRegistry.find("instant-provider", "instant-model")).toBeUndefined();

@@ -557,7 +557,9 @@ describe("ModelRegistry", () => {
 				retention: { short: { ttlSeconds: 300 } },
 			});
 			expect(registry.find("anthropic", "claude-opus-4-5")?.promptCache).toBeUndefined();
-			expect(registry.find("anthropic", "claude-sonnet-4-5")?.promptCache).toBeUndefined();
+			const inheritingModel = registry.find("anthropic", "claude-sonnet-4-6");
+			expect(inheritingModel).toBeDefined();
+			expect(inheritingModel?.promptCache).toBeUndefined();
 		});
 
 		test("model-level baseUrl overrides provider-level baseUrl for custom models", () => {

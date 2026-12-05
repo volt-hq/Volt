@@ -93,7 +93,7 @@ describe("Claude Opus 5 and Claude Sonnet 5", () => {
 	});
 
 	it("still sends temperature to Claude models that accept it", async () => {
-		const anthropic = await capturePayload(getModel("anthropic", "claude-sonnet-4-5"));
+		const anthropic = await capturePayload(getModel("anthropic", "claude-haiku-4-5"));
 		const bedrock = await capturePayload(getModel("amazon-bedrock", "global.anthropic.claude-sonnet-4-6"));
 		expect(anthropic.temperature).toBe(0.5);
 		expect(bedrock.inferenceConfig?.temperature).toBe(0.5);

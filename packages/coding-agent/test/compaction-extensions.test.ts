@@ -98,7 +98,7 @@ describe.skipIf(!API_KEY)("Compaction extensions", () => {
 	}
 
 	async function createSession(extensions: Extension[]) {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 
 		const sessionManager = await SessionManager.create(tempDir);
 		const settingsManager = SettingsManager.create(tempDir, tempDir);

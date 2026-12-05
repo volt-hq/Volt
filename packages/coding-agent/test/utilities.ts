@@ -314,7 +314,7 @@ export async function createTestSession(options: TestSessionOptions = {}): Promi
 	mkdirSync(tempDir, { recursive: true });
 
 	const finish = async (sessionManager: SessionManager): Promise<TestSessionContext> => {
-		const model = getModel("anthropic", "claude-sonnet-4-5")!;
+		const model = getModel("anthropic", "claude-haiku-4-5")!;
 		const settingsManager = SettingsManager.create(tempDir, tempDir);
 
 		if (options.settingsOverrides) {
