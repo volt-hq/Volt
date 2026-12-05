@@ -130,6 +130,7 @@ import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanSt
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
 import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "../../core/review.ts";
+import { planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
@@ -2743,7 +2744,7 @@ export class InteractiveMode {
 
 			if (this.settingsManager.getTurnDoneAlert() === "notify") {
 				const dir = path.basename(this.catalogs.conversationInfo?.cwd ?? "");
-				const status = this.planning().plan?.phase === "ready" ? "Plan ready for approval" : "Finished responding";
+				const status = planReady(this.planning()) ? "Plan ready for approval" : "Finished responding";
 				this.ui.terminal.notify("Volt", `${status} · ${dir}`);
 			} else {
 				this.ui.terminal.alert();
@@ -4074,7 +4075,7 @@ export class InteractiveMode {
 		if (showing) {
 			const stopReason = this.lastAssistantStopReason();
 			this.runOutcome = programStatusOutcome(stopReason);
-			const aborted = stopReason === "aborted";
+			const aborted = runOutcome(stopReason) === "aborted";
 			if (this.workSummary) this.workSummary.aborted = aborted;
 			this.scheduleTurnDoneAlert(aborted);
 		}

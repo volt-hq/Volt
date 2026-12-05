@@ -12,8 +12,8 @@ import type { AgentMessage, WorkRecord } from "@hansjm10/volt-agent-core";
 import { MAX_IROH_REMOTE_NOTIFICATION_TITLE_UTF8_BYTES } from "@hansjm10/volt-protocol/push";
 import type { AgentSession } from "../../agent-session.ts";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
-import type { AgentMode, PlanPhase } from "../../planning.ts";
 import { reviewWorkData } from "../../review-work.ts";
+import { planReady, type RunOutcome, runOutcome } from "../../run-outcome.ts";
 import {
 	type IrohRemotePushNotificationDelivery,
 	type IrohRemotePushNotificationIntent,
@@ -26,15 +26,13 @@ import {
 
 export type IrohRemoteNotificationKind = "conversation_completed" | "plan_ready" | "work_finished" | "host_notice";
 
-type RunTerminalOutcome = "completed" | "failed" | "aborted";
-
 /** What a completion notification compares before and after a run. */
 export interface IrohRemoteCompletionState {
 	sessionId: string;
 	runId?: string;
-	terminalOutcome?: RunTerminalOutcome;
-	planningMode: AgentMode;
-	planPhase?: PlanPhase;
+	terminalOutcome?: RunOutcome;
+	/** Whether a plan waits for approval ({@link planReady}). */
+	planReady: boolean;
 	planId?: string;
 	planTitle?: string;
 }
@@ -215,22 +213,18 @@ export function completionState(session: AgentSession): IrohRemoteCompletionStat
 		sessionId: session.sessionId,
 		runId: session.sessionManager.getLeafId() ?? undefined,
 		terminalOutcome: terminalOutcome(session.messages),
-		planningMode: planning.mode,
-		...(planning.plan === null ? {} : { planPhase: planning.plan.phase }),
+		planReady: planReady(planning),
 		...(planId === undefined ? {} : { planId }),
 		...(planTitle === undefined ? {} : { planTitle }),
 	};
 }
 
-function terminalOutcome(messages: readonly AgentMessage[]): RunTerminalOutcome {
+function terminalOutcome(messages: readonly AgentMessage[]): RunOutcome {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
-		if (message.role !== "assistant") continue;
-		if (message.stopReason === "error") return "failed";
-		if (message.stopReason === "aborted") return "aborted";
-		return "completed";
+		if (message.role === "assistant") return runOutcome(message.stopReason);
 	}
-	return "completed";
+	return runOutcome(undefined);
 }
 
 /** The notification for a run that settled, if the run changed the conversation. */
@@ -259,7 +253,7 @@ export function runCompletion(
 		case "aborted":
 			return undefined;
 		case "completed":
-			if (final.planningMode === "plan" && final.planPhase === "ready") {
+			if (final.planReady) {
 				if (!final.planId) return undefined;
 				return {
 					eventId: `plan:${final.sessionId}:${runId}:ready`,
