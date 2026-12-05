@@ -151,14 +151,15 @@ export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "susp
 	return theme.fg(style.color, style.glyph);
 }
 
-/** How long an item ran or runs; empty for suspended work, and when the log has no start time. */
+/** How long an item ran or runs (in whole seconds while it runs); empty for suspended work, and when the log has no start time. */
 export function workTiming(
 	view: Pick<WorkItemView, "startedAt" | "finishedAt" | "item" | "suspended">,
 	now = Date.now(),
 ): string {
 	if (view.startedAt === undefined || view.suspended) return "";
-	const end = view.item.outcome === undefined ? now : (view.finishedAt ?? now);
-	return formatDuration(Math.max(0, end - view.startedAt));
+	if (view.item.outcome === undefined)
+		return formatDuration(Math.max(0, now - view.startedAt), { wholeSeconds: true });
+	return formatDuration(Math.max(0, (view.finishedAt ?? now) - view.startedAt));
 }
 
 /** The title on one line. */

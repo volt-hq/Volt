@@ -438,18 +438,13 @@ describe("tool card", () => {
 
 	it("shows the summary collapsed and the body expanded, under the state glyph and title", () => {
 		const toolCard = card(base);
-		expect(lines(toolCard, 60)).toEqual([
-			"",
-			" ● $ npm test Executing (2.5s)",
-			"   last line",
-			"   ctrl+o to expand",
-		]);
+		expect(lines(toolCard, 60)).toEqual(["", " ● $ npm test Executing (2s)", "   last line", "   ctrl+o to expand"]);
 		toolCard.setProps({ ...base, expanded: true });
 		expect(text(toolCard)).toContain("   first line\n   last line");
 		expect(text(toolCard)).not.toContain("to expand");
 		// A card the transcript does not ask to say how to expand stays quiet about it.
 		toolCard.setProps({ ...base, expandHint: false });
-		expect(lines(toolCard, 60)).toEqual(["", " ● $ npm test Executing (2.5s)", "   last line"]);
+		expect(lines(toolCard, 60)).toEqual(["", " ● $ npm test Executing (2s)", "   last line"]);
 
 		// A finished call shows its duration from a second on, and only when the presentation asks.
 		toolCard.setProps({ ...base, state: "done", elapsedMs: 400 });
@@ -571,7 +566,7 @@ describe("tool card", () => {
 			vi.setSystemTime(startedAt + 5000);
 			const later = text(toolCard);
 
-			expect(later).toContain("5.0s");
+			expect(later).toContain("5s");
 			expect(later).not.toBe(first);
 		} finally {
 			vi.useRealTimers();
