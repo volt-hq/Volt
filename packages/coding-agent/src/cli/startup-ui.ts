@@ -70,36 +70,118 @@ export function shouldRunFirstTimeSetup(settingsPath: string = getSettingsPath()
 	return !existsSync(settingsPath);
 }
 
+/** What ends a startup prompt besides the user's answer: its `signal` aborting, or `timeout` milliseconds passing. */
+export interface StartupPromptOptions {
+	readonly signal?: AbortSignal;
+	readonly timeout?: number;
+}
+
+/**
+ * The terminal before the interactive TUI starts. Each prompt shows in a TUI
+ * of its own that holds the terminal (raw mode, input) only while it shows,
+ * and one starts only once the last one stopped. A prompt shows until the
+ * user answers or cancels it, its timeout passes, its signal aborts, a newer
+ * prompt replaces it, or `dispose` ends it; all but an answer resolve
+ * undefined. Await `dispose` before anything else takes the terminal.
+ */
+export class StartupTerminal {
+	private readonly settingsManager: SettingsManager;
+	/** Ends the prompt shown, if any. */
+	private closeShown: (() => void) | undefined;
+	/** Settles once the last prompt's TUI stopped. */
+	private stopped: Promise<void> = Promise.resolve();
+	private disposed = false;
+
+	constructor(settingsManager: SettingsManager) {
+		this.settingsManager = settingsManager;
+	}
+
+	select<T>(
+		title: string,
+		options: ReadonlyArray<{ label: string; value: T }>,
+		promptOptions: StartupPromptOptions = {},
+	): Promise<T | undefined> {
+		return this.show<T>(
+			(ui, settle) =>
+				new ExtensionSelectorComponent(
+					title,
+					options.map((option) => option.label),
+					(label) => settle(options.find((option) => option.label === label)?.value),
+					() => settle(undefined),
+					{ tui: ui, ...(promptOptions.timeout === undefined ? {} : { timeout: promptOptions.timeout }) },
+				),
+			promptOptions.signal,
+		);
+	}
+
+	input(title: string, placeholder?: string, promptOptions: StartupPromptOptions = {}): Promise<string | undefined> {
+		return this.show<string>(
+			(ui, settle) =>
+				new ExtensionInputComponent(
+					title,
+					placeholder,
+					(value) => settle(value),
+					() => settle(undefined),
+					{ tui: ui, ...(promptOptions.timeout === undefined ? {} : { timeout: promptOptions.timeout }) },
+				),
+			promptOptions.signal,
+		);
+	}
+
+	/** End the prompt shown and resolve once the terminal is free; later prompts resolve undefined at once. */
+	async dispose(): Promise<void> {
+		this.disposed = true;
+		this.closeShown?.();
+		await this.stopped;
+	}
+
+	private async show<T>(
+		create: (ui: TUI, settle: (value: T | undefined) => void) => ExtensionSelectorComponent | ExtensionInputComponent,
+		signal: AbortSignal | undefined,
+	): Promise<T | undefined> {
+		// Replace the prompt shown, and wait for its TUI (and any other prompt's) to give the terminal back.
+		for (;;) {
+			this.closeShown?.();
+			const stopped = this.stopped;
+			await stopped;
+			if (this.stopped === stopped && this.closeShown === undefined) break;
+		}
+		if (this.disposed || signal?.aborted) return undefined;
+		return new Promise((resolve) => {
+			const ui = createStartupTui(this.settingsManager);
+			let settled = false;
+			const settle = (value: T | undefined): void => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener("abort", close);
+				this.closeShown = undefined;
+				component.dispose();
+				this.stopped = clearStartupTui(ui).then(() => ui.stop());
+				resolve(value);
+			};
+			const close = (): void => settle(undefined);
+			const component = create(ui, settle);
+			this.closeShown = close;
+			signal?.addEventListener("abort", close, { once: true });
+			ui.addChild(component);
+			ui.setFocus(component);
+			ui.start();
+		});
+	}
+}
+
+/** Show one selector on the terminal, before the interactive TUI starts; resolves once the terminal is free. */
 export async function showStartupSelector<T>(
 	settingsManager: SettingsManager,
 	title: string,
 	options: Array<{ label: string; value: T }>,
 ): Promise<T | undefined> {
-	return new Promise((resolve) => {
-		const ui = createStartupTui(settingsManager);
-
-		let settled = false;
-		const finish = async (result: T | undefined) => {
-			if (settled) {
-				return;
-			}
-			settled = true;
-			await clearStartupTui(ui);
-			ui.stop();
-			resolve(result);
-		};
-
-		const selector = new ExtensionSelectorComponent(
-			title,
-			options.map((option) => option.label),
-			(option) => void finish(options.find((entry) => entry.label === option)?.value),
-			() => void finish(undefined),
-			{ tui: ui },
-		);
-		ui.addChild(selector);
-		ui.setFocus(selector);
-		ui.start();
-	});
+	const terminal = new StartupTerminal(settingsManager);
+	try {
+		return await terminal.select(title, options);
+	} finally {
+		await terminal.dispose();
+	}
 }
 
 /** Show the first-time setup dialog and persist the result */
@@ -145,37 +227,16 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 	});
 }
 
+/** Show one text input on the terminal, before the interactive TUI starts; resolves once the terminal is free. */
 export async function showStartupInput(
 	settingsManager: SettingsManager,
 	title: string,
 	placeholder?: string,
 ): Promise<string | undefined> {
-	return new Promise((resolve) => {
-		const ui = createStartupTui(settingsManager);
-
-		let settled = false;
-		const finish = async (result: string | undefined) => {
-			if (settled) {
-				return;
-			}
-			settled = true;
-			input.dispose();
-			await clearStartupTui(ui);
-			ui.stop();
-			resolve(result);
-		};
-
-		const input = new ExtensionInputComponent(
-			title,
-			placeholder,
-			(value) => void finish(value),
-			() => void finish(undefined),
-			{
-				tui: ui,
-			},
-		);
-		ui.addChild(input);
-		ui.setFocus(input);
-		ui.start();
-	});
+	const terminal = new StartupTerminal(settingsManager);
+	try {
+		return await terminal.input(title, placeholder);
+	} finally {
+		await terminal.dispose();
+	}
 }

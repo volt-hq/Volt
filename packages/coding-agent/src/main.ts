@@ -19,7 +19,7 @@ import {
 	createProjectTrustContext,
 } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
-import { shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
+import { StartupTerminal, shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
 import { resolveTuiStartupTarget, startupLooksUpStore } from "./cli/tui-startup.ts";
 import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import {
@@ -747,11 +747,15 @@ async function runInteractive(parsed: Args, context: InteractiveStartupContext):
 		hasTrustRequiringProjectResources(resolveConversationProject(agentDir, cwd).projectCwd)
 	) {
 		// The project may name its own store, which counts only once trusted: a worker decides that first.
+		// Its questions end with it, and the terminal is free again before anything else uses it.
+		const terminal = new StartupTerminal(startupSettingsManager);
 		try {
-			lookupSessionDir = await connector.preflightProjectTrust(cwd, {
-				askHostRequest: (request) => answerStartupHostRequest(startupSettingsManager, request),
-				askWorkspaceRegistration: (directory) => askStartupWorkspaceRegistration(startupSettingsManager, directory),
-			});
+			lookupSessionDir = await connector
+				.preflightProjectTrust(cwd, {
+					askHostRequest: (request, signal) => answerStartupHostRequest(terminal, request, signal),
+					askWorkspaceRegistration: (directory) => askStartupWorkspaceRegistration(terminal, directory),
+				})
+				.finally(() => terminal.dispose());
 		} catch (error) {
 			await connector.dispose();
 			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));

@@ -5,7 +5,7 @@ import type { ProjectTrustContext } from "../core/extensions/types.ts";
 import type { AppMode } from "../core/project-trust.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
 import type { WorkspaceRegistration } from "../daemon/control-protocol.ts";
-import { showStartupInput, showStartupSelector } from "./startup-ui.ts";
+import { type StartupTerminal, showStartupInput, showStartupSelector } from "./startup-ui.ts";
 
 export function createProjectTrustContext(options: {
 	cwd: string;
@@ -67,28 +67,36 @@ export function createProjectTrustContext(options: {
 /**
  * Answer on the terminal, before the interactive TUI starts, what a daemon
  * worker deciding a project's trust for it asks: its trust prompt, or a
- * `project_trust` hook's dialog. A secret input is never asked here.
+ * `project_trust` hook's dialog. It shows until the user answers, its
+ * `timeoutMs` passes, or `signal` aborts (the worker no longer waits for it).
+ * A secret input is never asked here.
  */
 export async function answerStartupHostRequest(
-	settingsManager: SettingsManager,
+	terminal: StartupTerminal,
 	request: HostPromptRequest,
+	signal: AbortSignal,
 ): Promise<HostResponse | undefined> {
+	const promptOptions = { signal, ...(request.timeoutMs === undefined ? {} : { timeout: request.timeoutMs }) };
 	switch (request.kind) {
 		case "select": {
 			const options = request.options.map((option) => ({ label: option, value: option }));
-			const value = await showStartupSelector(settingsManager, request.title, options);
+			const value = await terminal.select(request.title, options, promptOptions);
 			return value === undefined ? undefined : { value };
 		}
 		case "confirm": {
-			const confirmed = await showStartupSelector(settingsManager, `${request.title}\n${request.message}`, [
-				{ label: "No", value: false },
-				{ label: "Yes", value: true },
-			]);
+			const confirmed = await terminal.select(
+				`${request.title}\n${request.message}`,
+				[
+					{ label: "No", value: false },
+					{ label: "Yes", value: true },
+				],
+				promptOptions,
+			);
 			return confirmed === undefined ? undefined : { confirmed };
 		}
 		case "input": {
 			if (request.secret === true) return undefined;
-			const value = await showStartupInput(settingsManager, request.title, request.placeholder);
+			const value = await terminal.input(request.title, request.placeholder, promptOptions);
 			return value === undefined ? undefined : { value };
 		}
 	}
@@ -100,11 +108,10 @@ export async function answerStartupHostRequest(
  * answer first; dismissing it registers nothing.
  */
 export async function askStartupWorkspaceRegistration(
-	settingsManager: SettingsManager,
+	terminal: StartupTerminal,
 	directory: string,
 ): Promise<WorkspaceRegistration | undefined> {
-	return showStartupSelector<WorkspaceRegistration>(
-		settingsManager,
+	return terminal.select<WorkspaceRegistration>(
 		`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
 		[
 			{ label: "No, register it for this computer only", value: "local" },
