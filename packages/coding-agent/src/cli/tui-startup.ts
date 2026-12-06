@@ -5,6 +5,12 @@
  * project trust (P7-8b). A JSONL file it starts from (`--session`/`--fork`
  * with a file path) is imported into the store here, as a new session the
  * worker then opens.
+ *
+ * A new conversation's store is its worker's to choose once it decided the
+ * project's trust (#1127), unless the user named one (`--session-dir`, or
+ * the environment's). Stored conversations are looked up in the store the
+ * caller resolved, after the project's trust was decided for a project that
+ * may name its own (`project_trust_preflight`).
  */
 
 import { existsSync } from "node:fs";
@@ -44,8 +50,10 @@ export interface TuiStartupExit {
 export interface TuiStartupContext {
 	/** The TUI's working directory. */
 	readonly cwd: string;
-	/** `--session-dir`, the environment's, or the settings'. */
+	/** Where stored sessions are looked up, and imported or forked into; the default store without one. */
 	readonly sessionDir: string | undefined;
+	/** `--session-dir` or the environment's: where a new session is stored. Without one, its worker chooses. */
+	readonly newSessionDir: string | undefined;
 	readonly agentDir: string;
 	/** The startup settings, for the pickers' theme. */
 	readonly settingsManager: SettingsManager;
@@ -126,6 +134,14 @@ async function storedTarget(
 	return { target: { ...target, cwdOverride: selected }, cwd: selected };
 }
 
+/** Whether the TUI started with `parsed` looks up stored sessions before it opens its first conversation. */
+export function startupLooksUpStore(parsed: Args): boolean {
+	return (
+		!parsed.noSession &&
+		Boolean(parsed.fork || parsed.session || parsed.resume || parsed.continue || parsed.sessionId)
+	);
+}
+
 /**
  * The conversation the TUI started with `parsed` opens first: `--no-session`
  * a new one in memory, `--fork` a copy, `--session` a stored one (a JSONL
@@ -137,13 +153,10 @@ export async function resolveTuiStartupTarget(
 	parsed: Args,
 	context: TuiStartupContext,
 ): Promise<TuiStartupTarget | TuiStartupExit> {
-	const readsStore =
-		!parsed.noSession &&
-		Boolean(parsed.fork || parsed.session || parsed.resume || parsed.continue || parsed.sessionId);
 	const directory = resolvePath(context.sessionDir ?? getDefaultSessionDirPath(context.agentDir));
 	// Keep sequential lookups on one worker, only while choosing the startup target. Never create a store here.
 	const lease =
-		readsStore && existsSync(join(directory, SESSION_STORE_DATABASE_FILENAME))
+		startupLooksUpStore(parsed) && existsSync(join(directory, SESSION_STORE_DATABASE_FILENAME))
 			? await acquireSharedSQLiteSessionStore(directory)
 			: undefined;
 	try {
@@ -157,11 +170,11 @@ async function resolveStartupTarget(
 	parsed: Args,
 	context: TuiStartupContext,
 ): Promise<TuiStartupTarget | TuiStartupExit> {
-	const { cwd, sessionDir } = context;
+	const { cwd, sessionDir, newSessionDir } = context;
 	const newTarget = (sessionId?: string): TuiStartupTarget => ({
 		target: {
 			kind: "new",
-			...(sessionDir === undefined ? {} : { sessionDir }),
+			...(newSessionDir === undefined ? {} : { sessionDir: newSessionDir }),
 			...(sessionId === undefined ? {} : { sessionId }),
 		},
 		cwd,

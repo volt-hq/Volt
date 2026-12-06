@@ -13,10 +13,14 @@ import { type Args, type Mode, parseArgs, printHelp } from "./cli/args.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
-import { createProjectTrustContext } from "./cli/project-trust.ts";
+import {
+	answerStartupHostRequest,
+	askStartupWorkspaceRegistration,
+	createProjectTrustContext,
+} from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
 import { shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
-import { resolveTuiStartupTarget } from "./cli/tui-startup.ts";
+import { resolveTuiStartupTarget, startupLooksUpStore } from "./cli/tui-startup.ts";
 import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import {
 	type AgentSessionDiagnostic,
@@ -706,7 +710,11 @@ interface InteractiveStartupContext {
  * row 8): resolve the conversation it opens read-only, then attach through
  * the daemon connector, which starts the daemon when none runs. The worker
  * decides the conversation's project trust, asking the TUI its trust prompt
- * (P7-8b). The TUI renders and takes typing before its worker is ready.
+ * (P7-8b), and creates a new conversation's log only then, in the store a
+ * trusted project names (#1127). A lookup of a stored conversation in a
+ * project that may name its own store waits for a worker to decide that
+ * trust first, asking on the terminal. The TUI renders and takes typing
+ * before its worker is ready.
  */
 async function runInteractive(parsed: Args, context: InteractiveStartupContext): Promise<void> {
 	const { cwd, agentDir, sessionDir, startupSettingsManager, requestedProfile } = context;
@@ -719,18 +727,51 @@ async function runInteractive(parsed: Args, context: InteractiveStartupContext):
 		process.exitCode = 1;
 		return;
 	}
+	const connector = new DaemonConnector({
+		agentDir,
+		spawn: createWorkerSpawnOptions(parsed, {
+			cwd,
+			env: process.env,
+			...(requestedProfile === undefined ? {} : { profile: requestedProfile }),
+		}),
+		...(sessionDir === undefined ? {} : { sessionDir }),
+	});
+	// The store the user named holds every session; otherwise a new one's worker chooses it once it decided the trust.
+	const newSessionDir = hasExplicitSessionDir(parsed) ? sessionDir : undefined;
+	let lookupSessionDir = sessionDir;
+	if (
+		startupLooksUpStore(parsed) &&
+		newSessionDir === undefined &&
+		hasTrustRequiringProjectResources(resolveConversationProject(agentDir, cwd).projectCwd)
+	) {
+		// The project may name its own store, which counts only once trusted: a worker decides that first.
+		try {
+			lookupSessionDir = await connector.preflightProjectTrust(cwd, {
+				askHostRequest: (request) => answerStartupHostRequest(startupSettingsManager, request),
+				askWorkspaceRegistration: (directory) => askStartupWorkspaceRegistration(startupSettingsManager, directory),
+			});
+		} catch (error) {
+			await connector.dispose();
+			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
+			process.exitCode = 1;
+			return;
+		}
+	}
 	const startup = await resolveTuiStartupTarget(parsed, {
 		cwd,
-		sessionDir,
+		sessionDir: lookupSessionDir,
+		newSessionDir,
 		agentDir,
 		settingsManager: startupSettingsManager,
 		confirm: promptConfirm,
 	});
 	if ("exit" in startup) {
+		await connector.dispose();
 		if (startup.message !== undefined) console.error(chalk.red(`Error: ${startup.message}`));
 		process.exitCode = startup.exit;
 		return;
 	}
+	connector.start(startup);
 	time("resolveStartupTarget");
 	// The project its conversation loads, as its worker resolves it: the workspace's for a pull request review checkout.
 	const project = resolveConversationProject(agentDir, startup.cwd);
@@ -745,16 +786,6 @@ async function runInteractive(parsed: Args, context: InteractiveStartupContext):
 	});
 	reportDiagnostics(collectSettingsDiagnostics(displaySettings, "interactive startup"));
 	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, displaySettings.getImageAutoResize());
-	const connector = new DaemonConnector({
-		agentDir,
-		startup,
-		spawn: createWorkerSpawnOptions(parsed, {
-			cwd,
-			env: process.env,
-			...(requestedProfile === undefined ? {} : { profile: requestedProfile }),
-		}),
-		...(sessionDir === undefined ? {} : { sessionDir }),
-	});
 	const interactiveMode = new InteractiveMode(connector, {
 		// The TUI reads its own settings in the project its conversation starts in, then with the trust its worker decided.
 		settingsScope: {
@@ -936,9 +967,9 @@ export async function main(args: string[], options?: MainOptions) {
 		time("firstTimeSetup");
 	}
 
-	// The interactive TUI is a client of a daemon worker: it opens no session itself, so it
-	// passes only the CLI/env/user store. The worker decides project trust; applying a trusted
-	// project's store to interactive sessions is a follow-up.
+	// The interactive TUI is a client of a daemon worker: it opens no session itself, and starts
+	// from the CLI/env/user store. Its workers decide project trust, and with it a trusted
+	// project's store.
 	const sessionDir = resolveSessionDir(parsed, startupSettingsManager);
 	if (appMode === "interactive" && !parsed.help && parsed.listModels === undefined) {
 		await runInteractive(parsed, {

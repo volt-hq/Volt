@@ -41,6 +41,7 @@ function context(overrides: Partial<TuiStartupContext> = {}): TuiStartupContext 
 	return {
 		cwd: project,
 		sessionDir: undefined,
+		newSessionDir: undefined,
 		agentDir,
 		settingsManager: SettingsManager.inMemory(),
 		confirm: async () => false,
@@ -59,10 +60,15 @@ async function storedSession(cwd: string, sessionDir = getDefaultSessionDirPath(
 }
 
 describe("the TUI's startup conversation", () => {
-	it("is new by default (in its session directory), or new in memory with --no-session", async () => {
+	it("is new by default (in the store the user named, else its worker's), or new in memory with --no-session", async () => {
 		const sessionDir = join(root, "custom-sessions");
-		expect(await resolveTuiStartupTarget(parseArgs([]), context({ sessionDir }))).toEqual({
+		expect(await resolveTuiStartupTarget(parseArgs([]), context({ sessionDir, newSessionDir: sessionDir }))).toEqual({
 			target: { kind: "new", sessionDir },
+			cwd: project,
+		});
+		// A store the settings name is the worker's to apply, once it decided the project's trust.
+		expect(await resolveTuiStartupTarget(parseArgs([]), context({ sessionDir }))).toEqual({
+			target: { kind: "new" },
 			cwd: project,
 		});
 		expect(await resolveTuiStartupTarget(parseArgs(["--no-session"]), context())).toEqual({

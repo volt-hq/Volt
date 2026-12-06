@@ -11,8 +11,10 @@
  * checkout as its root), else the innermost registered workspace containing
  * it, else the directory registered as a workspace of its own (D17, as the
  * TUI registered it before). The conversation resolves read-only: a new one
- * gets its id here (the spawn creates its log, or a `--no-session` worker
- * keeps it in memory), a stored one is found in its session directory or in
+ * gets its id here (its worker creates its log once it decided the project's
+ * trust, in the TUI's `--session-dir`, else in the store the conversation's
+ * settings name with that trust, and reports it when it is open, #1127; or a
+ * `--no-session` worker keeps it in memory), a stored one is found in its session directory or in
  * the worker hosting it, and a fork's copy is written by the open. The
  * registry then attaches the TUI to the live worker hosting it, opens it in
  * a live worker spawned with the same environment and spawn-only options
@@ -28,6 +30,12 @@
  * in the same workspace, so a conversation's extensions are never pointed at
  * another workspace's conversation. An open that attaches to a running
  * conversation starts nothing.
+ *
+ * A TUI decides the project trust of its directory before it looks up a
+ * stored conversation there (`project_trust_preflight`): its workspace
+ * resolves as an open's does, and a worker spawned for that alone decides
+ * the trust as an open's would, asking the TUI, and reports the store it
+ * leads to and the decision, which the TUI's opens then carry.
  *
  * While a worker opens a conversation for a TUI's open, it may ask that TUI
  * its project trust prompts (P7-8b): the question goes to the control
@@ -96,7 +104,10 @@ import {
 import { findStoredSessionLocation, type SessionPlacement, type WorkspaceSessions } from "./workspace-sessions.ts";
 
 type ConversationOpenRequest = Extract<ControlRequest, { type: "conversation_open" }>;
+type ProjectTrustPreflightRequest = Extract<ControlRequest, { type: "project_trust_preflight" }>;
 type ConversationHostResponse = Extract<ControlRequest, { type: "conversation_host_response" }>;
+/** What a TUI's worker is spawned with, and how its directory registers: from an open, or a trust preflight. */
+type TuiSpawnRequest = Pick<ConversationOpenRequest, "spawn" | "clientKey" | "workspaceRegistration" | "projectTrust">;
 
 /** A question a worker asks the TUI whose open it opens, until answered. */
 interface Question {
@@ -162,6 +173,8 @@ interface ResolvedOpen {
 	readonly selection: "created" | "resumed";
 	/** Whether a spawn keeps the conversation in memory (`--no-session`). */
 	readonly inMemory: boolean;
+	/** Whether its worker creates its log once it decided the project's trust: it is bound to its worktree once open. */
+	readonly createdAfterTrust?: boolean;
 	prepare(generation: number): Promise<WorkerSpawnInput>;
 }
 
@@ -258,6 +271,11 @@ export class TuiConversations {
 					ask: (question, signal) => this.ask(connection.connectionId, resolved.sessionId, question, signal),
 				},
 			);
+			// A session created in a managed worktree stays bound to it across daemon restarts (#83).
+			const worktree = resolved.placement.worktree;
+			if (resolved.createdAfterTrust === true && opened.outcome !== "attached" && worktree !== undefined) {
+				await this.options.bindWorktreeSession(workspaceName, worktree.id, resolved.sessionId);
+			}
 			return {
 				type: "conversation_opened",
 				id: request.id,
@@ -270,6 +288,61 @@ export class TuiConversations {
 				...(resolved.placement.workspace.localOnly === true ? { localOnly: true as const } : {}),
 				spawned: opened.spawned,
 				ignoredOptions: opened.ignoredOptions,
+				...(opened.sessionRef === undefined ? {} : { sessionDir: opened.sessionRef.sessionDirectory }),
+			};
+		} catch (error) {
+			if (error instanceof WorkspaceConfirmationRequired) {
+				return {
+					type: "workspace_confirmation_required",
+					id: request.id,
+					directory: error.directory,
+					reason: error.reason,
+				};
+			}
+			if (error instanceof TuiOpenError) return refuse(error.code, error.message);
+			if (error instanceof WorkerOpenError) return refuse(error.outcome ?? "open_failed", error.message);
+			return refuse("open_failed", errorMessage(error));
+		}
+	}
+
+	/**
+	 * Answer a TUI's `project_trust_preflight`: a worker spawned for it alone
+	 * decides the project trust of a conversation in its directory, asking it.
+	 */
+	async preflight(connection: ControlConnection, request: ProjectTrustPreflightRequest): Promise<ControlResponse> {
+		const refuse = (code: string, message: string): ControlResponse => ({
+			type: "error",
+			id: request.id,
+			code,
+			message,
+		});
+		if (connection.client !== "tui") return refuse("forbidden", "Only a TUI decides a conversation's project trust");
+		if (this.closed) return refuse("shutting_down", "The daemon is shutting down");
+		if (!request.spawn.persist)
+			return refuse("invalid_request", "A conversation without a session file is in no store");
+		const invalid = checkWorkerSpawnOptions(request.spawn, { kind: "new" });
+		if (invalid !== undefined) return refuse("invalid_request", invalid);
+		try {
+			const cwd = await realDirectory(request.spawn.cwd);
+			const placement = await this.placement(cwd, request);
+			const workspaceName = placement.workspace.name;
+			const generation = this.options.currentGeneration(workspaceName);
+			if (generation === undefined) throw new TuiOpenError("workspace_unavailable", "The workspace is unregistered");
+			const sessionId = uuidv7();
+			const decided = await this.options.workers.preflight(
+				{ workspaceName, workspaceGeneration: generation },
+				{
+					compatibility: { origin: "tui", config: request.spawn.config },
+					env: request.spawn.env,
+					input: this.spec(placement, generation, { sessionId, trustPreflight: true }, cwd, request),
+					ask: (question, signal) => this.ask(connection.connectionId, sessionId, question, signal),
+				},
+			);
+			return {
+				type: "project_trust_preflighted",
+				id: request.id,
+				sessionDir: decided.sessionDir,
+				...(decided.projectTrust === undefined ? {} : { projectTrust: decided.projectTrust }),
 			};
 		} catch (error) {
 			if (error instanceof WorkspaceConfirmationRequired) {
@@ -351,7 +424,13 @@ export class TuiConversations {
 		resolved: ResolvedOpen,
 		worker: LiveWorker,
 		outcome: WorkerOpenOutcome,
-	): { ticket: Ticket; spawned: boolean; ignoredOptions: WorkerSpawnOnlyOption[] } {
+	): {
+		ticket: Ticket;
+		outcome: WorkerOpenOutcome;
+		spawned: boolean;
+		ignoredOptions: WorkerSpawnOnlyOption[];
+		sessionRef: SessionReference | undefined;
+	} {
 		if (this.closed) throw new TuiOpenError("shutting_down", "The daemon is shutting down");
 		const session = request.spawn.session;
 		const attached = outcome === "attached";
@@ -386,8 +465,10 @@ export class TuiConversations {
 		this.tickets.set(relayId, ticket);
 		return {
 			ticket,
+			outcome,
 			spawned: outcome === "spawned",
 			ignoredOptions: attached ? differingSpawnOnlyOptions(request.spawn.config, worker.spec) : [],
+			sessionRef: worker.sessionRef,
 		};
 	}
 
@@ -564,10 +645,14 @@ export class TuiConversations {
 						this.spec(placement, generation, { sessionId, inMemory: true }, cwd, request),
 				};
 			}
-			// An id the store has for this directory, or a worker has, resumes that conversation, as `--session-id`
-			// does; one the store has for another directory names that conversation, which never moves here.
+			// An id the TUI's `--session-dir` has for this directory, or a worker has, resumes that conversation, as
+			// `--session-id` does; one it has for another directory names that conversation, which never moves here.
+			// Without one, the store is the worker's to choose once it decided the project's trust: the TUI looked
+			// the id up there already.
 			const existing =
-				target.sessionId === undefined ? undefined : await findStoredSessionLocation(sessionDir, target.sessionId);
+				target.sessionId === undefined || target.sessionDir === undefined
+					? undefined
+					: await findStoredSessionLocation(target.sessionDir, target.sessionId);
 			if (existing !== undefined) {
 				if (existing.cwdKey !== cwd) {
 					throw new TuiOpenError("session_exists", "A conversation with that id is stored for another directory");
@@ -583,9 +668,18 @@ export class TuiConversations {
 				sessionId,
 				selection: "created",
 				inMemory: false,
-				prepare: (generation) =>
-					this.created(placement, generation, cwd, request, sessionId, () =>
-						SessionManager.create(cwd, sessionDir, { id: sessionId }),
+				createdAfterTrust: true,
+				prepare: async (generation) =>
+					this.spec(
+						placement,
+						generation,
+						{
+							sessionId,
+							create: true,
+							...(target.sessionDir === undefined ? {} : { sessionDir: target.sessionDir }),
+						},
+						cwd,
+						request,
 					),
 			};
 		}
@@ -651,19 +745,20 @@ export class TuiConversations {
 		return this.spec(placement, generation, ref, cwd, request);
 	}
 
-	/** What a worker opens a TUI's conversation in `cwd` from, with the TUI's options. */
+	/** What a worker opens a TUI's conversation in `cwd` from (or decides its trust from), with the TUI's options. */
 	private spec(
 		placement: Placement,
 		generation: number,
-		session: SessionReference | { readonly sessionId: string; readonly inMemory: true },
+		session: Extract<WorkerSpawnInput, { origin: "tui" }>["session"],
 		cwd: string,
-		request: ConversationOpenRequest,
+		request: TuiSpawnRequest,
 	): WorkerSpawnInput {
 		const { spawn } = request;
 		return {
 			origin: "tui",
 			workspace: { name: placement.workspace.name, path: placement.workspace.path, generation },
-			session: "inMemory" in session ? { sessionId: session.sessionId, inMemory: true } : session,
+			session,
+			...(request.projectTrust === undefined ? {} : { projectTrust: request.projectTrust }),
 			cwd,
 			root: placement.root,
 			projectCwd: placement.root,
@@ -726,7 +821,7 @@ export class TuiConversations {
 	 * worktree containing it, else the innermost registered workspace
 	 * containing it, else a workspace registered for it (D17).
 	 */
-	private async placement(cwd: string, request: ConversationOpenRequest): Promise<Placement> {
+	private async placement(cwd: string, request: TuiSpawnRequest): Promise<Placement> {
 		return (await this.registeredPlacement(cwd)) ?? this.register(cwd, request);
 	}
 
@@ -760,7 +855,7 @@ export class TuiConversations {
 	 * as the open asks (`workspaceRegistration`), else shared, except that a
 	 * sensitive directory is never registered without being asked how (D17).
 	 */
-	private register(cwd: string, request: ConversationOpenRequest): Promise<Placement> {
+	private register(cwd: string, request: TuiSpawnRequest): Promise<Placement> {
 		const registration = this.registering.then(async (): Promise<Placement> => {
 			const containing = (await this.options.sessions.placements()).workspaceContaining(cwd);
 			if (containing !== undefined) return containing;

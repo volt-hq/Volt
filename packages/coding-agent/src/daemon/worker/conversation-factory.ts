@@ -28,6 +28,12 @@
  * request review checkout the repository in its workspace, with the trust of
  * a managed worktree's workspace. Its language servers stay in its own
  * directory.
+ *
+ * A TUI's new conversation is created only once its project trust is
+ * decided (#1127): in the TUI's `--session-dir`, else in the store its
+ * settings name with that trust (a trusted project's own), else the default
+ * store. The decision is made before its log exists, as its resources would
+ * make it (`decideTuiSessionStore`), and its resources then reuse it.
  */
 
 import { join } from "node:path";
@@ -54,7 +60,8 @@ import {
 	resolveConversationProjectTrust,
 } from "../../core/project-trust.ts";
 import { type IrohRemoteRuntimeToolPolicy, parseIrohRemoteAllowTools } from "../../core/remote/iroh/index.ts";
-import { getDefaultSessionDir, type SessionManager, type SessionReference } from "../../core/session-manager.ts";
+import { DefaultResourceLoader } from "../../core/resource-loader.ts";
+import { getDefaultSessionDir, SessionManager, type SessionReference } from "../../core/session-manager.ts";
 import {
 	SubagentManager,
 	type SubagentRuntimeCreatedEvent,
@@ -62,7 +69,7 @@ import {
 } from "../../core/subagents/index.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { resolvePath } from "../../utils/paths.ts";
-import type { WorkerAgentConfig, WorkerSessionOptions } from "../control-protocol.ts";
+import type { ProjectTrustDecision, WorkerAgentConfig, WorkerSessionOptions } from "../control-protocol.ts";
 import {
 	createSessionManagerTargetStore,
 	type IrohRemoteSessionTarget,
@@ -116,6 +123,11 @@ export interface IrohRemoteAgentRuntimeOptions {
 	resolvedSessionTarget?: ResolvedSessionTargetWithManager<SessionManager>;
 	resumeSessionId?: string;
 	sessionDir?: string;
+	/**
+	 * A TUI's new conversation, created in `cwd` once its project trust is decided: in `sessionDir`, else the
+	 * store its settings name with that trust, else the default store. Takes the place of `resolvedSessionTarget`.
+	 */
+	createSession?: { readonly sessionId: string; readonly sessionDir?: string };
 	/** Validate the resolved session cwd before services/tools are created. */
 	validateCwd?: (cwd: string) => Promise<void> | void;
 	/** The worker's route to its daemon for managed checkouts. */
@@ -221,10 +233,9 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 	 * The project trust decided for this host's conversations, by project: the TUI's override for the
 	 * project its conversation opened in, never elsewhere, and each decision made here.
 	 */
-	const decisions = new Map<string, boolean>();
-	const overrideProject = cli?.config.trust === undefined ? undefined : projectTrustPath(agentDir, options.cwd);
-	if (overrideProject !== undefined && cli?.config.trust !== undefined)
-		decisions.set(overrideProject, cli.config.trust);
+	const decisions = cliTrustDecisions(agentDir, options.cwd, cli);
+	/** What deciding the trust of a new conversation before its log existed warned about: its diagnostics. */
+	const storeTrustDiagnostics: AgentSessionDiagnostic[] = [];
 	/** Whether the host opened its top-level conversation: the first conversation this factory creates. */
 	let topOpened = false;
 	const createRuntime: ConversationFactory = async (runtimeOptions) => {
@@ -246,7 +257,7 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 			profile,
 			projectTrusted: trust.trusted,
 		});
-		const projectTrustDiagnostics: AgentSessionDiagnostic[] = [];
+		const projectTrustDiagnostics: AgentSessionDiagnostic[] = top ? [...storeTrustDiagnostics] : [];
 		const trustPath = trust.resolve;
 		const services = await createAgentSessionServices({
 			authStorage,
@@ -439,7 +450,30 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 
 	let sessionTarget: Awaited<ReturnType<typeof createIrohRemoteSessionManager>>;
 	try {
-		sessionTarget = await createIrohRemoteSessionManager(options, agentDir);
+		const create = options.createSession;
+		if (create !== undefined && cli !== undefined) {
+			const store = await decideTuiSessionStore({
+				agentDir,
+				cwd: options.cwd,
+				cli,
+				decisions,
+				profile: options.profile,
+				sessionDir: create.sessionDir,
+				onExtensionError: (message) => storeTrustDiagnostics.push({ type: "warning", message }),
+			});
+			const sessionManager = await SessionManager.create(options.cwd, store.sessionDir, { id: create.sessionId });
+			const sessionRef = sessionManager.getSessionRef();
+			sessionTarget = {
+				sessionManager,
+				selection: {
+					kind: "created",
+					sessionId: create.sessionId,
+					...(sessionRef === undefined ? {} : { sessionRef }),
+				},
+			};
+		} else {
+			sessionTarget = await createIrohRemoteSessionManager(options, agentDir);
+		}
 	} catch (error) {
 		return cleanupFailedIrohRemoteAgentRuntime(error, undefined, suppliedSessionManager);
 	}
@@ -516,6 +550,92 @@ function conversationTrust(
 	}
 	if (!hasTrustRequiringProjectResources(projectCwd)) return { trusted: true };
 	return trustPath === undefined ? { trusted: false } : { trusted: false, resolve: trustPath };
+}
+
+/** The project trust decisions a TUI-opened host starts with: its `--approve`/`--no-approve`, for the project of `cwd` only. */
+export function cliTrustDecisions(
+	agentDir: string,
+	cwd: string,
+	cli: WorkerCliOptions | undefined,
+): Map<string, boolean> {
+	const decisions = new Map<string, boolean>();
+	const overrideProject = cli?.config.trust === undefined ? undefined : projectTrustPath(agentDir, cwd);
+	if (overrideProject !== undefined && cli?.config.trust !== undefined)
+		decisions.set(overrideProject, cli.config.trust);
+	return decisions;
+}
+
+/** Where a TUI's conversation in a project is stored once that project's trust is decided, and the decision. */
+export interface TuiSessionStore {
+	readonly sessionDir: string;
+	/** The project's trust as decided for the opener; none when the project has no trust path or nothing decided it. */
+	readonly projectTrust?: ProjectTrustDecision;
+}
+
+/**
+ * Decide the project trust of the TUI's top-level conversation in `cwd` before its log exists, as its resources
+ * would as they load: a decision made for the project before (`decisions`, else the opener's session), trusted
+ * when nothing in it needs trust, else the user/global and `-e` extensions' `project_trust` hooks, the saved
+ * decision, `defaultProjectTrust`, then the prompt the opener answers. A decision joins `decisions` and the
+ * opener's session; a prompt closed without one leaves the project untrusted for this host only. Resolves the store
+ * the conversation is stored in: `sessionDir`, else the one its settings name with that trust, else the default.
+ */
+export async function decideTuiSessionStore(options: {
+	readonly agentDir: string;
+	readonly cwd: string;
+	readonly cli: WorkerCliOptions;
+	readonly decisions: Map<string, boolean>;
+	readonly profile: string | undefined;
+	readonly sessionDir: string | undefined;
+	readonly onExtensionError: (message: string) => void;
+}): Promise<TuiSessionStore> {
+	const { agentDir, cli, decisions } = options;
+	const project = resolveConversationProject(agentDir, options.cwd);
+	const trust = conversationTrust(project, decisions, cli.trust.session);
+	let trusted = trust.trusted;
+	const trustPath = trust.resolve;
+	if (trustPath !== undefined) {
+		const settingsManager = createConversationSettings(project.projectCwd, agentDir, {
+			profile: options.profile,
+			projectTrusted: false,
+		});
+		const resourceLoader = new DefaultResourceLoader({
+			cwd: project.projectCwd,
+			agentDir,
+			settingsManager,
+			additionalExtensionPaths: cli.config.extensions,
+			noExtensions: cli.config.noExtensions,
+		});
+		const projectTrustContext = cli.trust.opener(trustPath);
+		const decided = await decideProjectTrust({
+			cwd: trustPath,
+			resourcesCwd: project.projectCwd,
+			trustStore: new ProjectTrustStore(agentDir),
+			defaultProjectTrust: settingsManager.getDefaultProjectTrust(),
+			extensionsResult: await resourceLoader.loadProjectTrustExtensions(),
+			projectTrustContext,
+			onExtensionError: options.onExtensionError,
+		});
+		// The terminal whose open this is left before it answered: nothing opens, and its next open asks again.
+		if (decided === undefined && !projectTrustContext.hasUI) {
+			throw new Error("The terminal that opened the conversation left before it answered the trust prompt");
+		}
+		if (decided !== undefined) cli.trust.session.set(trustPath, decided);
+		trusted = decided ?? false;
+		decisions.set(trustPath, trusted);
+	}
+	const settingsDir = createConversationSettings(project.projectCwd, agentDir, {
+		profile: options.profile,
+		projectTrusted: trusted,
+	}).getSessionDir();
+	// Only what the opener's session holds is a decision: a prompt closed without an answer asks again next time.
+	const decided = project.trustPath === undefined ? undefined : cli.trust.session.get(project.trustPath);
+	return {
+		sessionDir: resolvePath(options.sessionDir ?? settingsDir ?? getDefaultSessionDir(agentDir)),
+		...(project.trustPath === undefined || decided === undefined
+			? {}
+			: { projectTrust: { path: project.trustPath, trusted: decided } }),
+	};
 }
 
 /** The trust prompts of a conversation no client asked for (a subagent's, a remote client's move): nobody answers. */

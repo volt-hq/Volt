@@ -1,8 +1,10 @@
+import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { styledTextToPlain } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import type { ProjectTrustContext } from "../core/extensions/types.ts";
 import type { AppMode } from "../core/project-trust.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
+import type { WorkspaceRegistration } from "../daemon/control-protocol.ts";
 import { showStartupInput, showStartupSelector } from "./startup-ui.ts";
 
 export function createProjectTrustContext(options: {
@@ -60,4 +62,53 @@ export function createProjectTrustContext(options: {
 			},
 		},
 	};
+}
+
+/**
+ * Answer on the terminal, before the interactive TUI starts, what a daemon
+ * worker deciding a project's trust for it asks: its trust prompt, or a
+ * `project_trust` hook's dialog. A secret input is never asked here.
+ */
+export async function answerStartupHostRequest(
+	settingsManager: SettingsManager,
+	request: HostPromptRequest,
+): Promise<HostResponse | undefined> {
+	switch (request.kind) {
+		case "select": {
+			const options = request.options.map((option) => ({ label: option, value: option }));
+			const value = await showStartupSelector(settingsManager, request.title, options);
+			return value === undefined ? undefined : { value };
+		}
+		case "confirm": {
+			const confirmed = await showStartupSelector(settingsManager, `${request.title}\n${request.message}`, [
+				{ label: "No", value: false },
+				{ label: "Yes", value: true },
+			]);
+			return confirmed === undefined ? undefined : { confirmed };
+		}
+		case "input": {
+			if (request.secret === true) return undefined;
+			const value = await showStartupInput(settingsManager, request.title, request.placeholder);
+			return value === undefined ? undefined : { value };
+		}
+	}
+}
+
+/**
+ * Ask on the terminal, before the interactive TUI starts, how to register a
+ * sensitive directory no workspace holds (D17), as the TUI asks: the safe
+ * answer first; dismissing it registers nothing.
+ */
+export async function askStartupWorkspaceRegistration(
+	settingsManager: SettingsManager,
+	directory: string,
+): Promise<WorkspaceRegistration | undefined> {
+	return showStartupSelector<WorkspaceRegistration>(
+		settingsManager,
+		`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
+		[
+			{ label: "No, register it for this computer only", value: "local" },
+			{ label: "Yes, register it for paired devices too", value: "shared" },
+		],
+	);
 }
