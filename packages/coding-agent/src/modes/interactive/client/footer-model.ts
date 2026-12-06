@@ -1,7 +1,7 @@
 /**
  * The footer's view model from what the TUI's client holds (architecture
  * rewrite §10): the client fold's name, model, thinking level, and Fast mode;
- * the live `usage`, `git`, `prompt_cache`, `presence`, and extension status
+ * the live `usage`, `git`, `work_directory`, `prompt_cache`, `presence`, and extension status
  * values; and the `models`, `settings`, and `conversation_info` catalogs.
  */
 
@@ -58,6 +58,28 @@ export function gitBranchOf(store: TuiStore): string | null {
 	return git.head.kind === "detached" ? "detached" : git.head.name;
 }
 
+/** Where the shown conversation works, and the directory it started in. */
+export interface ShownWorkDirectory {
+	/** The directory it works in: the worktree it moved into, else where it started. */
+	readonly path: string;
+	/** Where it started, while it works in a worktree elsewhere. */
+	readonly worktreeOf?: string;
+}
+
+/**
+ * Where the shown conversation works: the worktree the live `work_directory`
+ * value names, which follows the agent's worktree moves, else the starting
+ * directory of `conversation_info`. Undefined while neither is known.
+ */
+export function shownWorkDirectory(store: TuiStore, catalogs: TuiCatalogs): ShownWorkDirectory | undefined {
+	const start = catalogs.conversationInfo?.cwd;
+	const live = liveValue(store, "work_directory", "work_directory");
+	if (live?.worktreeRoot !== undefined)
+		return start === undefined ? { path: live.path } : { path: live.path, worktreeOf: start };
+	const path = start ?? live?.path;
+	return path === undefined ? undefined : { path };
+}
+
 /** The status items the footer shows: the extensions', and the paired devices attached. */
 export function footerStatuses(store: TuiStore, phoneLabel: (count: number) => string): Map<string, string> {
 	const statuses = new Map<string, string>();
@@ -100,8 +122,10 @@ export function footerViewModel(store: TuiStore, catalogs: TuiCatalogs, local: F
 	const hitRate = latestCacheHitRate(state.entries);
 	const promptCache: RpcPromptCacheStatus | undefined =
 		liveValue(store, "prompt_cache", "prompt_cache")?.promptCache ?? undefined;
+	const workDirectory = shownWorkDirectory(store, catalogs);
 	return {
-		cwd: catalogs.conversationInfo?.cwd ?? "",
+		cwd: workDirectory?.path ?? "",
+		...(workDirectory?.worktreeOf === undefined ? {} : { worktreeOf: workDirectory.worktreeOf }),
 		gitBranch: gitBranchOf(store),
 		sessionName: state.name,
 		model,

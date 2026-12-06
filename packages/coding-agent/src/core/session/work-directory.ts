@@ -26,6 +26,8 @@ export interface SessionWorkDirectoryHost {
 	retargetTools(workRoot: string): void;
 	/** Tell the session's observers the Git context of the directory it moved to. */
 	gitContextChanged(gitContext: RpcGitContext | null): void;
+	/** Tell the session's observers it works in the worktree `state` now (home for undefined). */
+	workDirectoryChanged(state: WorkDirectoryEntryData | undefined): void;
 }
 
 /**
@@ -119,6 +121,7 @@ export class SessionWorkDirectory {
 		const previousLock = this.lock;
 		this.lock = lock;
 		try {
+			this.host.workDirectoryChanged(state);
 			this.host.retargetTools(state === undefined ? this.host.homeWorkRoot : state.path);
 			await this.retargetGitContext(state);
 		} finally {

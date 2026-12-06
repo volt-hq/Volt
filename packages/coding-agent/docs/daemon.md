@@ -827,6 +827,10 @@ What moves to the worktree, within the same turn:
 - relative paths of the built-in tools (`read`, `edit`, `write`, `grep`,
   `find`, `ls`) and the directory `bash` commands and `!` commands run in;
 - the Git context, so the footer shows the worktree's branch and changes;
+- the directory the footer and terminal title name (the footer adds
+  `(worktree of <starting directory>)`), and the directory reported to the
+  terminal when `terminal.reportWorkingDirectory` is on, so a new tab or split
+  opens in the worktree;
 - the language servers' project root;
 - the default directory of subagents the conversation starts.
 
