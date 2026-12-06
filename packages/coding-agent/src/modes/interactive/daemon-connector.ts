@@ -21,7 +21,12 @@
  * trust (P7-8b): what it asks meanwhile (its trust prompt, a `project_trust`
  * hook's dialog) reaches the TUI as `conversation_host_request` on this
  * control connection, which the open's client answers; `--approve` and
- * `--no-approve` go only to the startup conversation's project. A move
+ * `--no-approve` go only to the startup conversation's project. Before the
+ * TUI looks up a stored conversation in a project that may name its own
+ * store, a worker decides that project's trust the same way
+ * (`preflightProjectTrust`, #1127): the store it leads to is where the TUI
+ * looks, and the decision goes with the TUI's later opens. A new
+ * conversation's worker reports where it created its log. A move
  * leads the client to a conversation by id: the connector finds where it is
  * stored (read-only; a conversation only a worker holds, such as a
  * `--no-session` one, has no store) and opens it there, in the working
@@ -70,6 +75,7 @@ import {
 	type ConversationOpenCause,
 	type ConversationOpenTarget,
 	PROTOCOL_VERSION,
+	type ProjectTrustDecision,
 	type WorkerSpawnOptions,
 	type WorkspaceRegistration,
 } from "../../daemon/control-protocol.ts";
@@ -119,11 +125,14 @@ const DEFAULT_DAEMON: DaemonConnectorDaemon = {
 
 export interface DaemonConnectorOptions {
 	readonly agentDir: string;
-	/** The conversation the TUI opens first, and the working directory it runs in. */
-	readonly startup: { readonly target: ConversationOpenTarget; readonly cwd: string };
+	/** The conversation the TUI opens first, and the working directory it runs in; else given to `start` later. */
+	readonly startup?: { readonly target: ConversationOpenTarget; readonly cwd: string };
 	/** What the TUI opens every conversation with: its environment, working directory, and CLI options. */
 	readonly spawn: WorkerSpawnOptions;
-	/** The TUI's `--session-dir`: where it looks for the stored conversations its moves lead to, else every project's. */
+	/**
+	 * The store the TUI resolved (`--session-dir`, `VOLT_SESSION_DIR`, or the user settings'): where it looks for the
+	 * stored conversations its moves lead to, else every project's, until a worker reports the store its project uses.
+	 */
 	readonly sessionDir?: string;
 	readonly daemon?: DaemonConnectorDaemon;
 }
@@ -151,9 +160,11 @@ export class DaemonConnector implements ConversationConnector {
 	readonly runsInBackground = true;
 	readonly reconnects = true;
 	private readonly agentDir: string;
-	private readonly startup: { readonly target: ConversationOpenTarget; readonly cwd: string };
+	private startup: Located | undefined;
 	private readonly spawn: WorkerSpawnOptions;
-	private readonly sessionDir: string | undefined;
+	private sessionDir: string | undefined;
+	/** The project trust decided before the startup conversation (`preflightProjectTrust`), which every open carries. */
+	private projectTrust: ProjectTrustDecision | undefined;
 	readonly daemon: DaemonConnectorDaemon;
 	/** Who the TUI process is across its connections: its retried intents answer as they did. */
 	private readonly clientKey = randomUUID();
@@ -167,7 +178,7 @@ export class DaemonConnector implements ConversationConnector {
 	/** The conversations opened, by id: the target each opened with, which a resume opens again, and its working directory. */
 	private readonly targets = new Map<string, Located>();
 	/** The conversation the client is on, as far as the connector knows: where it runs and is stored. */
-	private current: Located;
+	private current: Located | undefined;
 	private workspaceName: string | undefined;
 	/** Conversations whose archived checkout this control connection restored (and pins). */
 	private restored = new Set<string>();
@@ -186,7 +197,59 @@ export class DaemonConnector implements ConversationConnector {
 		this.spawn = options.spawn;
 		this.sessionDir = options.sessionDir;
 		this.daemon = options.daemon ?? DEFAULT_DAEMON;
-		this.current = { target: options.startup.target, cwd: options.startup.cwd };
+		if (options.startup !== undefined) this.start(options.startup);
+	}
+
+	/** The conversation the TUI opens first, once resolved: the connector was made without one. */
+	start(startup: Located): void {
+		this.startup = startup;
+		this.current = startup;
+	}
+
+	/**
+	 * Without a `--session-dir`, have a worker decide the project trust of a
+	 * conversation in `cwd` before the TUI looks up a stored one there, asking what it asks of the client
+	 * of `options` (and how to register a sensitive directory no workspace
+	 * holds). Resolves the store the TUI looks up stored conversations in,
+	 * which its moves look in too; the decision goes with every later open.
+	 */
+	async preflightProjectTrust(cwd: string, options: ConnectorOpenOptions = {}): Promise<string> {
+		this.openings.push(options);
+		try {
+			if (this.stopped) throw new ConversationUnavailableError("The TUI stopped");
+			let workspaceRegistration: WorkspaceRegistration | undefined;
+			for (;;) {
+				const control = await this.connect(options);
+				options.onStatus?.("Checking the project's trust");
+				const response = await control.request({
+					type: "project_trust_preflight",
+					spawn: { ...this.spawn, cwd },
+					clientKey: this.clientKey,
+					...(workspaceRegistration === undefined ? {} : { workspaceRegistration }),
+				});
+				if (response.type === "project_trust_preflighted") {
+					this.projectTrust = response.projectTrust;
+					this.sessionDir = response.sessionDir;
+					return response.sessionDir;
+				}
+				if (response.type === "error") throw new ConversationUnavailableError(response.message);
+				if (response.type !== "workspace_confirmation_required" || workspaceRegistration !== undefined) {
+					throw new Error(`The daemon answered ${response.type}`);
+				}
+				options.onStatus?.(undefined);
+				const answer = await options.askWorkspaceRegistration?.(response.directory);
+				if (answer === undefined) {
+					throw new ConversationUnavailableError(
+						`${response.directory} is not registered as a Volt workspace, so Volt cannot open a conversation there.`,
+					);
+				}
+				workspaceRegistration = answer;
+			}
+		} finally {
+			this.openings.splice(this.openings.indexOf(options), 1);
+			if (this.openings.length === 0) this.endQuestions();
+			options.onStatus?.(undefined);
+		}
 	}
 
 	/**
@@ -199,6 +262,7 @@ export class DaemonConnector implements ConversationConnector {
 		try {
 			if (this.stopped) throw new ConversationUnavailableError("The TUI stopped");
 			const located = target.kind === "startup" ? this.startup : await this.locate(target.sessionId);
+			if (located === undefined) throw new Error("The TUI's startup conversation is not resolved");
 			const openTarget = located.target;
 			const cause =
 				target.kind === "session" && target.cause !== undefined ? this.openCause(target.cause) : undefined;
@@ -215,13 +279,14 @@ export class DaemonConnector implements ConversationConnector {
 						clientKey: this.clientKey,
 						...(workspaceRegistration === undefined ? {} : { workspaceRegistration }),
 						...(cause === undefined ? {} : { cause }),
+						...(this.projectTrust === undefined ? {} : { projectTrust: this.projectTrust }),
 					});
 					time(opened.spawned ? "daemon.conversationOpen(spawned)" : "daemon.conversationOpen(attached)");
 					if (this.stopped) {
 						await transport.close();
 						throw new ConversationUnavailableError("The TUI stopped");
 					}
-					this.opened(located, opened.sessionId, opened.workspaceName, transport);
+					this.opened(located, opened.sessionId, opened.sessionDir, opened.workspaceName, transport);
 					return {
 						transport,
 						sessionId: opened.sessionId,
@@ -342,7 +407,7 @@ export class DaemonConnector implements ConversationConnector {
 	private spawnFor(cwd: string): WorkerSpawnOptions {
 		const { trust, ...config } = this.spawn.config;
 		if (trust === undefined) return this.spawn;
-		const decided = projectTrustPath(this.agentDir, this.startup.cwd);
+		const decided = this.startup === undefined ? undefined : projectTrustPath(this.agentDir, this.startup.cwd);
 		if (decided !== undefined && projectTrustPath(this.agentDir, cwd) === decided) return this.spawn;
 		return { ...this.spawn, config };
 	}
@@ -355,20 +420,35 @@ export class DaemonConnector implements ConversationConnector {
 	 */
 	private openCause(cause: SessionChangeCause): ConversationOpenCause {
 		if (!this.spawn.persist) return { reason: cause.reason };
-		const sessionDir = (this.targets.get(cause.previousSessionId) ?? this.current).target.sessionDir;
+		const sessionDir = (this.targets.get(cause.previousSessionId) ?? this.current)?.target.sessionDir;
 		return {
 			reason: cause.reason,
 			previous: { sessionId: cause.previousSessionId, ...(sessionDir === undefined ? {} : { sessionDir }) },
 		};
 	}
 
-	/** Track the conversation the client is on now: where it runs, and the target that opens it again. */
-	private opened(located: Located, sessionId: string, workspaceName: string, transport: RpcTransport): void {
+	/**
+	 * Track the conversation the client is on now: where it runs, and the target that opens it again (a
+	 * conversation the open created, in the store `sessionDir` the daemon reported, which the TUI's moves look in
+	 * from then on, as after `preflightProjectTrust`).
+	 */
+	private opened(
+		located: Located,
+		sessionId: string,
+		sessionDir: string | undefined,
+		workspaceName: string,
+		transport: RpcTransport,
+	): void {
 		this.workspaceName = workspaceName;
 		this.transports.add(transport);
 		transport.onClose?.(() => this.transports.delete(transport));
 		this.current = located;
 		if (located.target.kind === "session") this.targets.set(sessionId, located);
+		else if (sessionDir !== undefined) {
+			this.sessionDir = sessionDir;
+			this.current = { target: { kind: "session", sessionId, sessionDir }, cwd: located.cwd };
+			this.targets.set(sessionId, this.current);
+		}
 		// In memory: only its worker holds it.
 		else if (!this.spawn.persist)
 			this.targets.set(sessionId, { target: { kind: "session", sessionId }, cwd: located.cwd });
@@ -384,7 +464,7 @@ export class DaemonConnector implements ConversationConnector {
 	private async locate(sessionId: string): Promise<Located> {
 		const known = this.targets.get(sessionId);
 		if (known !== undefined) return known;
-		const here = this.current;
+		const here = this.current ?? { target: { kind: "session", sessionId }, cwd: this.spawn.cwd };
 		const hosted: Located = { target: { kind: "session", sessionId }, cwd: here.cwd };
 		if (!this.spawn.persist) return hosted;
 		const currentDir = here.target.sessionDir;

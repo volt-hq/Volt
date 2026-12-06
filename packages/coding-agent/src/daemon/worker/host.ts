@@ -5,7 +5,8 @@
  * `rpc` extension mode, with the conversations it claims for each
  * (`hosted.ts`). It connects to the daemon with role `worker` and the
  * single-use token of its launch, receives the conversation it was spawned
- * for, opens its stored log (taking its lock), and reports `worker_ready`;
+ * for, opens its stored log (taking its lock), or for a TUI's new one creates
+ * it once it decided the project's trust (#1127), and reports `worker_ready`;
  * the daemon may then route more compatible conversations to it, up to its
  * cap, each answered the same way. A conversation's extensions start when
  * its first client attaches. While it runs it reports which conversations it
@@ -60,6 +61,11 @@
  * takes every conversation it hosts with it; their clients reconnect, and
  * spawn a replacement.
  *
+ * A worker spawned for a TUI's trust preflight hosts nothing: it decides the
+ * project trust of a conversation in the TUI's directory as an open would,
+ * asking that TUI, reports it with the store it leads to
+ * (`worker_trust_preflighted`), and exits.
+ *
  * For its whole run it holds a share of the daemon's worker gate
  * (`worker-gate.ts`), so a restarted daemon admits nothing until it exited.
  * The log of a conversation it opens may still be locked by a previous
@@ -86,9 +92,13 @@ import { holdWorkerGate } from "../worker-gate.ts";
 import type { WorkerExit, WorkerExitReason, WorkerLaunchRequest } from "../worker-launcher.ts";
 import { isPathInside } from "../workspace-directory.ts";
 import {
+	cliTrustDecisions,
 	createIrohRemoteAgentRuntimeWithSessionSelection,
+	decideTuiSessionStore,
 	type IrohRemoteAgentRuntime,
 	type IrohRemoteSubagentRuntimeCreatedEvent,
+	type TuiSessionStore,
+	type WorkerCliOptions,
 } from "./conversation-factory.ts";
 import {
 	type WorkerCloseEvent,
@@ -229,7 +239,51 @@ function openerTrustContext(client: WorkerDaemonClient, sessionId: string, cwd: 
 	});
 }
 
-/** Open a top-level conversation in a host of its own: a stored log, or for a TUI's `--no-session` one in memory. */
+/** The options a TUI-opened worker builds its conversations from, its trust prompts asking the opener of `sessionId`. */
+function tuiCliOptions(
+	spec: Extract<WorkerSpawnSpec, { origin: "tui" }>,
+	client: WorkerDaemonClient,
+	trustSessions: Map<string, Map<string, boolean>>,
+): WorkerCliOptions {
+	const session = trustSession(trustSessions, spec.clientKey);
+	// What the opener's trust preflight decided counts as decided in one of its conversations.
+	if (spec.projectTrust !== undefined) session.set(spec.projectTrust.path, spec.projectTrust.trusted);
+	return {
+		config: spec.config,
+		sessionOptions: spec.sessionOptions,
+		...(spec.modelScopePatterns === undefined ? {} : { modelScopePatterns: spec.modelScopePatterns }),
+		trust: {
+			opener: (cwd) => openerTrustContext(client, spec.session.sessionId, cwd),
+			session,
+		},
+	};
+}
+
+/** Decide the project trust a TUI's trust preflight asks for, and the store its conversations are stored in. */
+async function preflightTrust(
+	spec: WorkerSpawnSpec,
+	agentDir: string,
+	client: WorkerDaemonClient,
+	trustSessions: Map<string, Map<string, boolean>>,
+): Promise<TuiSessionStore> {
+	if (spec.origin !== "tui" || !("trustPreflight" in spec.session)) throw new Error("Not a trust preflight");
+	const cli = tuiCliOptions(spec, client, trustSessions);
+	return decideTuiSessionStore({
+		agentDir,
+		cwd: spec.cwd,
+		cli,
+		decisions: cliTrustDecisions(agentDir, spec.cwd, cli),
+		profile: spec.config.profile,
+		sessionDir: undefined,
+		// Nothing shows an extension's warning before the conversation is open.
+		onExtensionError: () => {},
+	});
+}
+
+/**
+ * Open a top-level conversation in a host of its own: a stored log, for a TUI's `--no-session` one in memory, or
+ * for a TUI's new one a log created once its project trust is decided.
+ */
 async function openConversation(
 	spec: WorkerSpawnSpec,
 	agentDir: string,
@@ -243,23 +297,26 @@ async function openConversation(
 ): Promise<IrohRemoteAgentRuntime> {
 	const workspace = { name: spec.workspace.name, path: spec.workspace.path };
 	const primary = spec.session;
-	const target: ResolvedSessionTargetWithManager<SessionManager> =
-		"inMemory" in primary
-			? {
-					sessionId: primary.sessionId,
-					selection: "created",
-					workspaceName: workspace.name,
-					workspacePath: workspace.path,
-					sessionManager: SessionManager.inMemory(spec.cwd, { id: primary.sessionId }),
-				}
-			: await resolveIrohRemoteSessionTarget({ kind: "session", sessionId: primary.sessionId }, workspace, {
-					list: async () => [{ id: primary.sessionId, ref: primary }],
-					find: async (sessionId) => (sessionId === primary.sessionId ? primary : undefined),
-					// A TUI's stored conversation runs in the directory it opened it in.
-					open: (opened) =>
-						openRetryingLock(opened, lock.retryMs, lock.signal, spec.origin === "tui" ? spec.cwd : undefined),
-					create: () => Promise.reject(new Error("A worker opens a stored conversation")),
-				});
+	if ("trustPreflight" in primary) throw new Error("A trust preflight opens no conversation");
+	const target: ResolvedSessionTargetWithManager<SessionManager> | undefined =
+		"create" in primary
+			? undefined
+			: "inMemory" in primary
+				? {
+						sessionId: primary.sessionId,
+						selection: "created",
+						workspaceName: workspace.name,
+						workspacePath: workspace.path,
+						sessionManager: SessionManager.inMemory(spec.cwd, { id: primary.sessionId }),
+					}
+				: await resolveIrohRemoteSessionTarget({ kind: "session", sessionId: primary.sessionId }, workspace, {
+						list: async () => [{ id: primary.sessionId, ref: primary }],
+						find: async (sessionId) => (sessionId === primary.sessionId ? primary : undefined),
+						// A TUI's stored conversation runs in the directory it opened it in.
+						open: (opened) =>
+							openRetryingLock(opened, lock.retryMs, lock.signal, spec.origin === "tui" ? spec.cwd : undefined),
+						create: () => Promise.reject(new Error("A worker opens a stored conversation")),
+					});
 	const { runtime } = await createIrohRemoteAgentRuntimeWithSessionSelection({
 		agentDir,
 		cwd: spec.cwd,
@@ -279,18 +336,19 @@ async function openConversation(
 					...(spec.sessionStart === undefined
 						? {}
 						: { sessionStartEvent: { type: "session_start" as const, ...spec.sessionStart } }),
-					cli: {
-						config: spec.config,
-						sessionOptions: spec.sessionOptions,
-						...(spec.modelScopePatterns === undefined ? {} : { modelScopePatterns: spec.modelScopePatterns }),
-						trust: {
-							opener: (cwd) => openerTrustContext(client, primary.sessionId, cwd),
-							session: trustSession(trustSessions, spec.clientKey),
-						},
-					},
+					cli: tuiCliOptions(spec, client, trustSessions),
 					...(spec.config.profile === undefined ? {} : { profile: spec.config.profile }),
 				}),
-		resolvedSessionTarget: target,
+		...(target !== undefined
+			? { resolvedSessionTarget: target }
+			: {
+					createSession: {
+						sessionId: primary.sessionId,
+						...("sessionDir" in primary && primary.sessionDir !== undefined
+							? { sessionDir: primary.sessionDir }
+							: {}),
+					},
+				}),
 		validateCwd: (cwd) => assertInsideRoot(spec.root, cwd),
 		onSubagentRuntimeCreated,
 		// Managed checkouts are restored by the daemon over the worker's own connection.
@@ -302,6 +360,11 @@ async function openConversation(
 		},
 	});
 	return runtime;
+}
+
+/** The log a conversation opened from `spec` created once its project trust was decided, which `worker_ready` reports. */
+function createdRef(spec: WorkerSpawnSpec, opened: IrohRemoteAgentRuntime): SessionReference | undefined {
+	return "create" in spec.session ? opened.conversation.session.sessionManager.getSessionRef() : undefined;
 }
 
 /** The project trust decided for the conversations of the TUI `clientKey` (its session), kept for the worker's lifetime. */
@@ -542,7 +605,8 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				spec.workspace.name !== first.workspace.name ||
 				spec.workspace.generation !== first.workspace.generation ||
 				"inMemory" in spec.session ||
-				"inMemory" in first.session
+				"inMemory" in first.session ||
+				"trustPreflight" in spec.session
 			) {
 				await client
 					.openFailed(sessionId, "The conversation does not belong in this worker")
@@ -571,7 +635,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				return;
 			}
 			hosted.adoptTop(spec, opened);
-			await client.ready(sessionId).catch(() => undefined);
+			await client.ready(sessionId, createdRef(spec, opened)).catch(() => undefined);
 		})();
 		opening.set(sessionId, task);
 		openAborts.set(sessionId, abort);
@@ -714,6 +778,20 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		if (stopping) return exit.promise;
 		return leave({ reason: "failed", error: errorMessage(error) });
 	}
+	// A trust preflight hosts nothing: the worker reports what it decided, and exits.
+	if ("trustPreflight" in first.session) {
+		const sessionId = first.session.sessionId;
+		try {
+			const store = await preflightTrust(first, request.agentDir, client, trustSessions);
+			if (!stopping) await client.trustPreflighted(sessionId, store);
+		} catch (error) {
+			if (stopping) return exit.promise;
+			await client.openFailed(sessionId, errorMessage(error), failureOutcome(error)).catch(() => undefined);
+			const run = await stop("failed", undefined);
+			return { ...run, exit: { reason: "failed", error: errorMessage(error) } };
+		}
+		return stop("stopped", undefined);
+	}
 	// Every conversation of the worker is of one workspace (the daemon routes only compatible opens here).
 	conversations = new WorkerConversations({
 		client,
@@ -729,6 +807,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	// The first conversation's failure ends the worker: the daemon spawned it for that one.
 	const hosted = conversations;
 	let failure: unknown;
+	let sessionRef: SessionReference | undefined;
 	const opened = (async () => {
 		try {
 			const result = await openConversation(
@@ -744,6 +823,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				return false;
 			}
 			hosted.adoptTop(first, result);
+			sessionRef = createdRef(first, result);
 			return true;
 		} catch (error) {
 			failure = error;
@@ -762,7 +842,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		return leave({ reason: "failed", error: errorMessage(failure) });
 	}
 	try {
-		await client.ready(first.session.sessionId);
+		await client.ready(first.session.sessionId, sessionRef);
 	} catch (error) {
 		const run = await stop("failed", undefined);
 		return { ...run, exit: { reason: "failed", error: errorMessage(error) } };

@@ -21,10 +21,12 @@ import { createLoopbackClient, ProtocolClient } from "../src/client/protocol-cli
 import type { ProjectTrustContext } from "../src/core/extensions/index.ts";
 import type { HostClient } from "../src/core/host/targets.ts";
 import { projectTrustPath } from "../src/core/project-trust.ts";
+import { getDefaultSessionDirPath } from "../src/core/session-manager.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import type { ControlEvent, WorkerAgentConfig } from "../src/daemon/control-protocol.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
 import { createIrohRemoteAgentRuntime } from "../src/daemon/worker/conversation-factory.ts";
+import { findStoredSessionLocation } from "../src/daemon/workspace-sessions.ts";
 import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
 import { DaemonConnector, type DaemonConnectorDaemon } from "../src/modes/interactive/daemon-connector.ts";
 import { type ProjectTrustHookAnswer, projectTrustHook } from "./fixtures/project-trust-extension.ts";
@@ -360,7 +362,7 @@ describe("who answers a worker's question", () => {
 			}),
 		).toMatchObject({ type: "error", code: "forbidden" });
 
-		// The opener leaves without answering: nothing opens or is saved, and a later open asks again.
+		// The opener leaves without answering: nothing opens, is stored, or is saved, and a later open asks again.
 		await opener.close();
 		await expect(opening).rejects.toThrow();
 		await vi.waitFor(async () => expect((await harness.status()).workers).toEqual([]), { timeout: 30_000 });
@@ -369,8 +371,10 @@ describe("who answers a worker's question", () => {
 		expect(otherQuestions).toEqual([]);
 		const sessionId = harness.audit().find((event) => event.type === "worker_spawned")?.details?.sessionId;
 		if (typeof sessionId !== "string") throw new Error("No conversation was spawned");
+		// Its log is created only once its trust is decided (#1127).
+		expect(await findStoredSessionLocation(getDefaultSessionDirPath(harness.agentDir), sessionId)).toBeUndefined();
 		const reopening = openDaemonConversation(other, {
-			target: { kind: "session", sessionId },
+			target: { kind: "new" },
 			spawn: { env: {}, config: {}, cwd: contested.cwd, persist: true, session: {} },
 			clientKey: "other",
 		});

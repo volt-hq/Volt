@@ -35,6 +35,7 @@ vi.mock("../../../src/cli/session-picker.ts", async (importOriginal) => {
 
 const interactive = vi.hoisted(() => ({
 	connectorOptions: [] as Array<Record<string, unknown>>,
+	startups: [] as Array<{ target: { kind: string; sessionDir?: string } }>,
 }));
 
 vi.mock("../../../src/modes/interactive/daemon-connector.ts", () => ({
@@ -42,6 +43,10 @@ vi.mock("../../../src/modes/interactive/daemon-connector.ts", () => ({
 		constructor(options: Record<string, unknown>) {
 			interactive.connectorOptions.push(options);
 		}
+		start(startup: { target: { kind: string; sessionDir?: string } }) {
+			interactive.startups.push(startup);
+		}
+		async dispose() {}
 	},
 }));
 
@@ -70,6 +75,7 @@ afterEach(() => {
 	picker.calls = [];
 	picker.selected = undefined;
 	interactive.connectorOptions = [];
+	interactive.startups = [];
 });
 
 function makeFixture(options?: {
@@ -340,13 +346,10 @@ describe("#1080 interactive startup", () => {
 		}
 
 		expect(interactive.connectorOptions).toHaveLength(1);
-		const options = interactive.connectorOptions[0] as {
-			sessionDir?: string;
-			startup: { target: { kind: string; sessionDir?: string } };
-		};
+		const options = interactive.connectorOptions[0] as { sessionDir?: string };
 		expect(options.sessionDir).toBe(f.userStore);
-		expect(options.startup.target.kind).toBe("new");
-		expect(options.startup.target.sessionDir).toBe(f.userStore);
+		// The new conversation's store is its worker's to choose once it decided the project's trust (#1127).
+		expect(interactive.startups).toEqual([{ target: { kind: "new" }, cwd: f.projectDir }]);
 		expect(options.sessionDir).not.toBe(f.projectStore);
 		expect(existsSync(storeFile(f.projectStore))).toBe(false);
 	});

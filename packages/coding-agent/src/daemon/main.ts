@@ -720,6 +720,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		switch (request.type) {
 			case "worker_host_request":
 			case "worker_ready":
+			case "worker_trust_preflighted":
 			case "worker_open_failed":
 			case "worker_activity":
 			case "worker_hosts":
@@ -731,6 +732,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				return;
 			case "conversation_open":
 				connection.send(await tuiConversations.open(connection, request));
+				return;
+			case "project_trust_preflight":
+				connection.send(await tuiConversations.preflight(connection, request));
 				return;
 			case "conversation_host_response":
 				connection.send(tuiConversations.answer(connection, request));

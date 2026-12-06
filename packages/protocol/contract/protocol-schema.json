@@ -1972,6 +1972,9 @@
 					"$ref": "#/$defs/Control.Request.conversation_open"
 				},
 				{
+					"$ref": "#/$defs/Control.Request.project_trust_preflight"
+				},
+				{
 					"$ref": "#/$defs/Control.Request.conversation_host_response"
 				},
 				{
@@ -1979,6 +1982,9 @@
 				},
 				{
 					"$ref": "#/$defs/Control.Request.worker_ready"
+				},
+				{
+					"$ref": "#/$defs/Control.Request.worker_trust_preflighted"
 				},
 				{
 					"$ref": "#/$defs/Control.Request.worker_open_failed"
@@ -2305,6 +2311,24 @@
 				},
 				"cause": {
 					"$ref": "#/$defs/Control.ConversationOpenCause"
+				},
+				"projectTrust": {
+					"type": "object",
+					"required": [
+						"path",
+						"trusted"
+					],
+					"properties": {
+						"path": {
+							"type": "string",
+							"maxLength": 4096,
+							"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
+						},
+						"trusted": {
+							"type": "boolean"
+						}
+					},
+					"additionalProperties": false
 				}
 			},
 			"additionalProperties": false
@@ -2419,6 +2443,36 @@
 					"additionalProperties": false
 				}
 			]
+		},
+		"Control.Request.project_trust_preflight": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"spawn",
+				"clientKey"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "project_trust_preflight"
+				},
+				"id": {
+					"type": "string"
+				},
+				"spawn": {
+					"$ref": "#/$defs/Control.WorkerSpawnOptions"
+				},
+				"clientKey": {
+					"type": "string",
+					"maxLength": 128,
+					"pattern": "^[^\\u0000\\r\\n]{1,128}$"
+				},
+				"workspaceRegistration": {
+					"$ref": "#/$defs/Control.WorkspaceRegistration"
+				}
+			},
+			"additionalProperties": false
 		},
 		"Control.Request.relay_credential_check": {
 			"type": "object",
@@ -2885,6 +2939,9 @@
 					"type": "string",
 					"maxLength": 512,
 					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"sessionRef": {
+					"$ref": "#/$defs/SessionReference"
 				}
 			},
 			"additionalProperties": false
@@ -2964,6 +3021,53 @@
 						"stopped",
 						"refused_active"
 					]
+				}
+			},
+			"additionalProperties": false
+		},
+		"Control.Request.worker_trust_preflighted": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"sessionId",
+				"sessionDir"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "worker_trust_preflighted"
+				},
+				"id": {
+					"type": "string"
+				},
+				"sessionId": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"sessionDir": {
+					"type": "string",
+					"maxLength": 4096,
+					"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
+				},
+				"projectTrust": {
+					"type": "object",
+					"required": [
+						"path",
+						"trusted"
+					],
+					"properties": {
+						"path": {
+							"type": "string",
+							"maxLength": 4096,
+							"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
+						},
+						"trusted": {
+							"type": "boolean"
+						}
+					},
+					"additionalProperties": false
 				}
 			},
 			"additionalProperties": false
@@ -3404,6 +3508,9 @@
 					"$ref": "#/$defs/Control.Response.conversation_opened"
 				},
 				{
+					"$ref": "#/$defs/Control.Response.project_trust_preflighted"
+				},
+				{
 					"$ref": "#/$defs/Control.Response.workspace_confirmation_required"
 				},
 				{
@@ -3528,6 +3635,11 @@
 					"items": {
 						"$ref": "#/$defs/Control.WorkerSpawnOnlyOption"
 					}
+				},
+				"sessionDir": {
+					"type": "string",
+					"maxLength": 4096,
+					"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
 				}
 			},
 			"additionalProperties": false
@@ -3612,6 +3724,47 @@
 				},
 				"requestId": {
 					"type": "string"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Control.Response.project_trust_preflighted": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"sessionDir"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "project_trust_preflighted"
+				},
+				"id": {
+					"type": "string"
+				},
+				"sessionDir": {
+					"type": "string",
+					"maxLength": 4096,
+					"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
+				},
+				"projectTrust": {
+					"type": "object",
+					"required": [
+						"path",
+						"trusted"
+					],
+					"properties": {
+						"path": {
+							"type": "string",
+							"maxLength": 4096,
+							"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
+						},
+						"trusted": {
+							"type": "boolean"
+						}
+					},
+					"additionalProperties": false
 				}
 			},
 			"additionalProperties": false
@@ -4512,8 +4665,69 @@
 										}
 									},
 									"additionalProperties": false
+								},
+								{
+									"type": "object",
+									"required": [
+										"sessionId",
+										"create"
+									],
+									"properties": {
+										"sessionId": {
+											"type": "string",
+											"maxLength": 512,
+											"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+										},
+										"create": {
+											"type": "boolean",
+											"const": true
+										},
+										"sessionDir": {
+											"type": "string",
+											"maxLength": 4096,
+											"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
+										}
+									},
+									"additionalProperties": false
+								},
+								{
+									"type": "object",
+									"required": [
+										"sessionId",
+										"trustPreflight"
+									],
+									"properties": {
+										"sessionId": {
+											"type": "string",
+											"maxLength": 512,
+											"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+										},
+										"trustPreflight": {
+											"type": "boolean",
+											"const": true
+										}
+									},
+									"additionalProperties": false
 								}
 							]
+						},
+						"projectTrust": {
+							"type": "object",
+							"required": [
+								"path",
+								"trusted"
+							],
+							"properties": {
+								"path": {
+									"type": "string",
+									"maxLength": 4096,
+									"pattern": "^[^\\u0000\\r\\n]{1,4096}$"
+								},
+								"trusted": {
+									"type": "boolean"
+								}
+							},
+							"additionalProperties": false
 						},
 						"config": {
 							"$ref": "#/$defs/Control.WorkerAgentConfig"

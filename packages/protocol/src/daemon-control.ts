@@ -457,6 +457,15 @@ export const ConversationOpenCauseSchema = Type.Object(
 );
 export type ConversationOpenCause = Static<typeof ConversationOpenCauseSchema>;
 
+/**
+ * A project trust decision a worker made for a TUI (`project_trust_preflight`):
+ * the project's trust path, and whether it is trusted. A later open that
+ * carries it applies it to that TUI's conversations of the project, as a
+ * decision made in one of them would.
+ */
+export const ProjectTrustDecisionSchema = Type.Object({ path: PathSchema, trusted: Type.Boolean() }, closed);
+export type ProjectTrustDecision = Static<typeof ProjectTrustDecisionSchema>;
+
 const workerSpawnSpecCommon = {
 	workerId: Type.String(),
 	workspace: Type.Object(
@@ -510,11 +519,24 @@ export const WorkerSpawnSpecSchema = Type.Union([
 		{
 			...workerSpawnSpecCommon,
 			origin: Type.Literal("tui"),
-			/** The stored log the worker opens (in `cwd`), or the id of the in-memory one it creates (D15). */
+			/**
+			 * The stored log the worker opens (in `cwd`); the id of the in-memory one it creates (D15); the id of a
+			 * new log it creates once it decided the project's trust (`create`), in `sessionDir`, else in the store
+			 * the conversation's settings name with that trust, else the default store, reporting it in
+			 * `worker_ready`; or, for `trustPreflight`, no conversation: it decides the project's trust, reports
+			 * that store (`worker_trust_preflighted`), and exits.
+			 */
 			session: Type.Union([
 				SessionReferenceSchema,
 				Type.Object({ sessionId: LogSessionIdSchema, inMemory: Type.Literal(true) }, closed),
+				Type.Object(
+					{ sessionId: LogSessionIdSchema, create: Type.Literal(true), sessionDir: Type.Optional(PathSchema) },
+					closed,
+				),
+				Type.Object({ sessionId: LogSessionIdSchema, trustPreflight: Type.Literal(true) }, closed),
 			]),
+			/** A decision the opener's `project_trust_preflight` made: it applies to the opener's conversations of that project. */
+			projectTrust: Type.Optional(ProjectTrustDecisionSchema),
 			config: WorkerAgentConfigSchema,
 			sessionOptions: WorkerSessionOptionsSchema,
 			modelScopePatterns: Type.Optional(Type.Array(Type.String())),
@@ -923,6 +945,21 @@ export const CONTROL_REQUEST_SCHEMAS = {
 		workspaceRegistration: Type.Optional(WorkspaceRegistrationSchema),
 		/** The TUI's own session change that led it to the conversation. */
 		cause: Type.Optional(ConversationOpenCauseSchema),
+		/** The decision the TUI's `project_trust_preflight` returned. */
+		projectTrust: Type.Optional(ProjectTrustDecisionSchema),
+	}),
+	/**
+	 * TUI without a `--session-dir`: decide the project trust of a conversation
+	 * in `spawn.cwd` before it looks up a stored one (`--resume`, `--continue`,
+	 * `--session-id`). The daemon resolves the directory's workspace as
+	 * `conversation_open` does and spawns a worker with `spawn` that decides
+	 * the trust as an open would, asking the TUI (`conversation_host_request`),
+	 * then exits. Answered by `project_trust_preflighted`.
+	 */
+	project_trust_preflight: withId("project_trust_preflight", {
+		spawn: WorkerSpawnOptionsSchema,
+		clientKey: codePoints(1, 128, SINGLE_LINE),
+		workspaceRegistration: Type.Optional(WorkspaceRegistrationSchema),
 	}),
 	/**
 	 * TUI: its answer to `conversation_host_request`, on the connection that
@@ -949,7 +986,20 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	 * Worker: a conversation `worker_open` sent is open and its log locked;
 	 * offers may follow. The first makes the worker live.
 	 */
-	worker_ready: withId("worker_ready", { sessionId: LogSessionIdSchema }),
+	worker_ready: withId("worker_ready", {
+		sessionId: LogSessionIdSchema,
+		/** The log it created once it decided the project's trust (a `create` session). */
+		sessionRef: Type.Optional(SessionReferenceSchema),
+	}),
+	/**
+	 * Worker spawned for a `trustPreflight`: the project trust it decided, and
+	 * the store the conversation's settings name with it. It exits next.
+	 */
+	worker_trust_preflighted: withId("worker_trust_preflighted", {
+		sessionId: LogSessionIdSchema,
+		sessionDir: PathSchema,
+		projectTrust: Type.Optional(ProjectTrustDecisionSchema),
+	}),
 	/**
 	 * Worker: a conversation `worker_open` sent could not open; the opens
 	 * waiting for it fail with this outcome. A worker whose first one failed exits.
@@ -1083,6 +1133,7 @@ export const CONTROL_REQUEST_SCHEMAS = {
 export const WORKER_REQUEST_TYPES = [
 	"worker_host_request",
 	"worker_ready",
+	"worker_trust_preflighted",
 	"worker_open_failed",
 	"worker_activity",
 	"worker_hosts",
@@ -1130,9 +1181,11 @@ export const ControlRequestSchema = Type.Union([
 	CONTROL_REQUEST_SCHEMAS.theme_set,
 	CONTROL_REQUEST_SCHEMAS.keep_awake_set,
 	CONTROL_REQUEST_SCHEMAS.conversation_open,
+	CONTROL_REQUEST_SCHEMAS.project_trust_preflight,
 	CONTROL_REQUEST_SCHEMAS.conversation_host_response,
 	CONTROL_REQUEST_SCHEMAS.worker_host_request,
 	CONTROL_REQUEST_SCHEMAS.worker_ready,
+	CONTROL_REQUEST_SCHEMAS.worker_trust_preflighted,
 	CONTROL_REQUEST_SCHEMAS.worker_open_failed,
 	CONTROL_REQUEST_SCHEMAS.worker_activity,
 	CONTROL_REQUEST_SCHEMAS.worker_hosts,
@@ -1231,6 +1284,17 @@ export const CONTROL_RESPONSE_SCHEMAS = {
 		spawned: Type.Boolean(),
 		/** The open's spawn-only options that differ from those of the worker it was open in already, which kept its own. */
 		ignoredOptions: Type.Array(WorkerSpawnOnlyOptionSchema),
+		/** The session directory the conversation is stored in, when the daemon knows it (a new one's, from its worker). */
+		sessionDir: Type.Optional(PathSchema),
+	}),
+	/**
+	 * The project trust a worker decided for a TUI's `project_trust_preflight`:
+	 * the store its stored conversations are looked up in, and the decision to
+	 * carry in its opens (none when nothing was decided).
+	 */
+	project_trust_preflighted: withId("project_trust_preflighted", {
+		sessionDir: PathSchema,
+		projectTrust: Type.Optional(ProjectTrustDecisionSchema),
 	}),
 	/**
 	 * A TUI's open of a conversation in a sensitive directory no workspace
@@ -1293,6 +1357,7 @@ export const ControlResponseSchema = Type.Union([
 	CONTROL_RESPONSE_SCHEMAS.worktree_prune_result,
 	CONTROL_RESPONSE_SCHEMAS.pair_started,
 	CONTROL_RESPONSE_SCHEMAS.conversation_opened,
+	CONTROL_RESPONSE_SCHEMAS.project_trust_preflighted,
 	CONTROL_RESPONSE_SCHEMAS.workspace_confirmation_required,
 	CONTROL_RESPONSE_SCHEMAS.worker_host_response,
 	CONTROL_RESPONSE_SCHEMAS.worker_forward_result,

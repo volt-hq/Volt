@@ -47,11 +47,19 @@
  * opening a TUI's conversation may ask the TUI whose open opens it
  * (`worker_host_request`: its project trust prompts, P7-8b); the wait for
  * that conversation's `worker_ready` pauses while the TUI is asked, and
- * starts over once it answered.
+ * starts over once it answered. A TUI's new conversation may be created by
+ * its worker once that decided its project trust (#1127): its `worker_ready`
+ * reports the log, which the registry keeps as the conversation's.
+ *
+ * A TUI's trust preflight spawns a worker of its own that hosts nothing: it
+ * is never routed into, asks that TUI as an open would, reports what it
+ * decided (`worker_trust_preflighted`), and exits. It counts as starting
+ * until then, and retires like any worker that is.
  */
 
 import { randomBytes, randomUUID } from "node:crypto";
 import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
+import type { SessionReference } from "../core/session-manager.ts";
 import type { DistributiveOmit } from "./control-client.ts";
 import {
 	type ControlEvent,
@@ -63,6 +71,7 @@ import {
 	type HelloBinding,
 	type HelloMessage,
 	helloProofMatches,
+	type ProjectTrustDecision,
 	type WorkerHostKind,
 	type WorkerSpawnSpec,
 	type WorkerStopReason,
@@ -118,6 +127,8 @@ export interface LiveWorker {
 	readonly workspaceGeneration: number;
 	/** The session the open reached. */
 	readonly sessionId: string;
+	/** Its log, when it is a stored top-level conversation (a new one's as its worker reported it). */
+	readonly sessionRef: SessionReference | undefined;
 	/** The worker's control connection, where its events go. */
 	readonly connectionId: string;
 	/**
@@ -148,6 +159,12 @@ export type OpenerAsk = (
 	request: HostPromptRequest,
 	signal: AbortSignal,
 ) => Promise<{ readonly response?: HostResponse } | undefined>;
+
+/** What a TUI's trust preflight decided: the store its conversations are stored in, and the decision itself. */
+export interface WorkerTrustPreflight {
+	readonly sessionDir: string;
+	readonly projectTrust?: ProjectTrustDecision;
+}
 
 /** An open failed: the worker could not open its conversation, or it exited first. */
 export class WorkerOpenError extends Error {
@@ -234,6 +251,16 @@ interface TopLevelConversation {
 	readonly questions: AbortController;
 }
 
+/** A worker spawned for a TUI's trust preflight: who it asks, and what it decided. */
+interface Preflight {
+	readonly ask: OpenerAsk;
+	/** Its questions to `ask` unanswered: the wait for its report pauses meanwhile. */
+	asking: number;
+	/** Aborts those questions once it is gone. */
+	readonly questions: AbortController;
+	readonly result: PromiseWithResolvers<WorkerTrustPreflight>;
+}
+
 interface StopRequest {
 	readonly stopId: string;
 	readonly reason: WorkerStopReason;
@@ -274,6 +301,8 @@ interface WorkerRecord {
 	/** Claims refused once, audited once. */
 	readonly refusedClaims: Set<string>;
 	readyTimer: ReturnType<typeof setTimeout> | undefined;
+	/** Spawned for a TUI's trust preflight: it hosts nothing. */
+	preflight: Preflight | undefined;
 }
 
 function errorMessage(error: unknown): string {
@@ -490,7 +519,23 @@ export class WorkerRegistry {
 		compatibilityKey: string,
 		exclusiveTo: string | undefined,
 	): WorkerRecord {
-		const record: WorkerRecord = {
+		const record = this.newRecord(key, origin, compatibilityKey, exclusiveTo, undefined);
+		record.hosts.set(key.sessionId, { kind: "conversation", top: key.sessionId });
+		record.conversations.set(key.sessionId, newConversation());
+		this.workers.set(record.workerId, record);
+		this.hostsChanged(record.workspaceName, key.sessionId, true);
+		return record;
+	}
+
+	/** A starting worker's record for `key`, hosting nothing yet. */
+	private newRecord(
+		key: WorkerOpenKey,
+		origin: ControlWorkerOrigin,
+		compatibilityKey: string,
+		exclusiveTo: string | undefined,
+		preflight: Preflight | undefined,
+	): WorkerRecord {
+		return {
 			workerId: `w-${randomUUID()}`,
 			token: randomBytes(32),
 			tokenUsed: false,
@@ -499,8 +544,8 @@ export class WorkerRegistry {
 			workspaceName: key.workspaceName,
 			workspaceGeneration: key.workspaceGeneration,
 			primarySessionId: key.sessionId,
-			hosts: new Map([[key.sessionId, { kind: "conversation", top: key.sessionId }]]),
-			conversations: new Map([[key.sessionId, newConversation()]]),
+			hosts: new Map(),
+			conversations: new Map(),
 			spec: undefined,
 			compatibilityKey,
 			exclusiveTo,
@@ -515,10 +560,59 @@ export class WorkerRegistry {
 			changed: Promise.withResolvers<void>(),
 			refusedClaims: new Set(),
 			readyTimer: undefined,
+			preflight,
 		};
+	}
+
+	/**
+	 * Decide a TUI's project trust in a worker spawned for it alone (`input`, a
+	 * `trustPreflight` session of `key`'s workspace), which asks `ask` as an
+	 * open's worker would: resolves what it decided once it reported it;
+	 * rejects when it failed, exited first, or the workspace's authority
+	 * changed. The worker hosts nothing, is never routed into, and exits.
+	 */
+	async preflight(
+		key: { readonly workspaceName: string; readonly workspaceGeneration: number },
+		options: {
+			readonly compatibility: WorkerCompatibility;
+			readonly input: WorkerSpawnInput;
+			readonly ask: OpenerAsk;
+			/** The environment the worker runs with (the TUI's). */
+			readonly env?: Readonly<Record<string, string>>;
+		},
+	): Promise<WorkerTrustPreflight> {
+		const { input } = options;
+		if (input.origin !== "tui" || !("trustPreflight" in input.session)) {
+			throw new Error("The prepared spawn is not a trust preflight");
+		}
+		for (let fence = this.fences.get(key.workspaceName); fence; fence = this.fences.get(key.workspaceName)) {
+			await fence;
+		}
+		if (this.closed) throw new WorkerOpenError("The daemon is shutting down");
+		if (
+			this.options.currentGeneration(key.workspaceName) !== key.workspaceGeneration ||
+			input.workspace.name !== key.workspaceName ||
+			input.workspace.generation !== key.workspaceGeneration
+		) {
+			throw new WorkerOpenError("Workspace authority changed; reconnect", "workspace_authorization_removed");
+		}
+		const preflight: Preflight = {
+			ask: options.ask,
+			asking: 0,
+			questions: new AbortController(),
+			result: Promise.withResolvers<WorkerTrustPreflight>(),
+		};
+		void preflight.result.promise.catch(() => undefined);
+		const record = this.newRecord(
+			{ ...key, sessionId: input.session.sessionId },
+			"tui",
+			workerCompatibilityKey(options.compatibility, options.env),
+			undefined,
+			preflight,
+		);
 		this.workers.set(record.workerId, record);
-		this.hostsChanged(record.workspaceName, key.sessionId, true);
-		return record;
+		this.start(record, input, options.env);
+		return preflight.result.promise;
 	}
 
 	/** Register `sessionId` as a top-level conversation `record` opens, synchronously, so concurrent opens wait for it. */
@@ -541,7 +635,7 @@ export class WorkerRegistry {
 		input: WorkerSpawnInput,
 		env: Readonly<Record<string, string>> | undefined,
 	): string | undefined {
-		if (input.session.sessionId !== sessionId) {
+		if (input.session.sessionId !== sessionId || "trustPreflight" in input.session) {
 			return "The prepared conversation is not the one the open was registered for";
 		}
 		// Only a TUI's open runs with an environment of its own, and an in-memory conversation only in its exclusive worker.
@@ -578,13 +672,24 @@ export class WorkerRegistry {
 			this.finish(record, { reason: "failed", error: errorMessage(error) }, error);
 			throw error;
 		}
+		this.start(record, input, env);
+		await conversation.ready.promise;
+	}
+
+	/** Start the worker `record` registered for `input`; throws, having finished the record, when it cannot. */
+	private start(
+		record: WorkerRecord,
+		input: WorkerSpawnInput,
+		env: Readonly<Record<string, string>> | undefined,
+	): void {
 		if (record.state !== "starting" || record.forced || this.closed) {
 			const error = new WorkerOpenError("Workspace authority changed; reconnect", "workspace_authorization_removed");
 			this.finish(record, { reason: "failed", error: error.message }, error);
 			throw error;
 		}
 		record.spec = { ...input, workerId: record.workerId };
-		conversation.spec = record.spec;
+		const conversation = record.conversations.get(record.primarySessionId);
+		if (conversation) conversation.spec = record.spec;
 		this.options.audit({
 			type: "worker_spawned",
 			workspace: record.workspaceName,
@@ -623,7 +728,6 @@ export class WorkerRegistry {
 			(exit) => this.finish(record, exit),
 			(error: unknown) => this.finish(record, { reason: "crashed", error: errorMessage(error) }),
 		);
-		await conversation.ready.promise;
 	}
 
 	/**
@@ -720,6 +824,7 @@ export class WorkerRegistry {
 		sessionId: string,
 		request: HostPromptRequest,
 	): Promise<{ readonly response?: HostResponse } | undefined> {
+		if (record.preflight !== undefined) return this.askPreflight(record, record.preflight, sessionId, request);
 		const conversation = record.conversations.get(sessionId);
 		const ask = conversation?.ask;
 		if (
@@ -749,6 +854,31 @@ export class WorkerRegistry {
 				} else {
 					this.armOpenReady(record, sessionId, conversation);
 				}
+			}
+		}
+	}
+
+	/**
+	 * `worker_host_request` of a trust preflight's worker: asked of its TUI
+	 * while it is starting, its wait for the report pausing meanwhile.
+	 */
+	private async askPreflight(
+		record: WorkerRecord,
+		preflight: Preflight,
+		sessionId: string,
+		request: HostPromptRequest,
+	): Promise<{ readonly response?: HostResponse } | undefined> {
+		if (sessionId !== record.primarySessionId || record.state !== "starting" || preflight.questions.signal.aborted) {
+			return undefined;
+		}
+		preflight.asking++;
+		clearTimeout(record.readyTimer);
+		try {
+			return await preflight.ask(request, preflight.questions.signal);
+		} finally {
+			preflight.asking--;
+			if (preflight.asking === 0 && record.state === "starting" && this.workers.get(record.workerId) === record) {
+				this.armSpawnReady(record);
 			}
 		}
 	}
@@ -811,12 +941,14 @@ export class WorkerRegistry {
 		const spec = record.spec;
 		const connectionId = record.connectionId;
 		if (!spec || connectionId === undefined) throw new Error("A live worker has no spawn or connection");
+		const session = record.conversations.get(sessionId)?.spec?.session;
 		return {
 			workerId: record.workerId,
 			origin: record.origin,
 			workspaceName: record.workspaceName,
 			workspaceGeneration: record.workspaceGeneration,
 			sessionId,
+			sessionRef: session !== undefined && "sessionDirectory" in session ? session : undefined,
 			connectionId,
 			spec,
 			compatibilityKey: record.compatibilityKey,
@@ -899,6 +1031,7 @@ export class WorkerRegistry {
 				type:
 					| "worker_host_request"
 					| "worker_ready"
+					| "worker_trust_preflighted"
 					| "worker_open_failed"
 					| "worker_activity"
 					| "worker_hosts"
@@ -931,6 +1064,12 @@ export class WorkerRegistry {
 			}
 			case "worker_ready": {
 				const conversation = record.conversations.get(request.sessionId);
+				// A conversation its worker created once it decided the trust reports its log, and only such a one does.
+				const spec = conversation?.spec;
+				const created = spec !== undefined && "create" in spec.session;
+				if (created ? request.sessionRef?.sessionId !== request.sessionId : request.sessionRef !== undefined) {
+					return refuse("invalid_sessions", "the worker reported a log the conversation was not created in");
+				}
 				if (record.state === "starting") {
 					if (request.sessionId !== record.primarySessionId || !conversation) {
 						return refuse("invalid_sessions", "the worker reported a conversation it was not spawned for");
@@ -951,10 +1090,29 @@ export class WorkerRegistry {
 					return refuse("invalid_sessions", "the worker reported a conversation it was not sent");
 				}
 				clearTimeout(conversation.readyTimer);
+				if (created && spec !== undefined && request.sessionRef !== undefined) {
+					conversation.spec = { ...spec, session: request.sessionRef };
+					if (record.spec === spec) record.spec = conversation.spec;
+				}
 				conversation.opened = true;
 				if (conversation.state === "opening") conversation.state = "open";
 				conversation.ready.resolve();
 				this.updateRetention(record);
+				return ok;
+			}
+			case "worker_trust_preflighted": {
+				const preflight = record.preflight;
+				if (
+					preflight === undefined ||
+					record.state !== "starting" ||
+					request.sessionId !== record.primarySessionId
+				) {
+					return refuse("invalid_sessions", "the worker was not spawned for that trust preflight");
+				}
+				preflight.result.resolve({
+					sessionDir: request.sessionDir,
+					...(request.projectTrust === undefined ? {} : { projectTrust: request.projectTrust }),
+				});
 				return ok;
 			}
 			case "worker_open_failed": {
@@ -1003,7 +1161,9 @@ export class WorkerRegistry {
 								.sessionInWorkspace(
 									record.workspaceName,
 									request.sessionId,
-									session === undefined || "inMemory" in session ? undefined : session.sessionDirectory,
+									session !== undefined && "sessionDirectory" in session
+										? session.sessionDirectory
+										: undefined,
 								)
 								.catch(() => false);
 				const refused = owned
@@ -1366,6 +1526,12 @@ export class WorkerRegistry {
 	/** Stop admitting to `record`: it is retiring until its exit is observed; the opens waiting for its conversations fail. */
 	private beginRetiring(record: WorkerRecord): void {
 		if (this.workers.get(record.workerId) !== record) return;
+		if (record.preflight !== undefined) {
+			record.preflight.questions.abort();
+			record.preflight.result.reject(
+				record.openFailure ?? new WorkerOpenError("The worker stopped before it decided the project's trust"),
+			);
+		}
 		for (const [sessionId, conversation] of record.conversations) {
 			clearTimeout(conversation.retention);
 			conversation.retention = undefined;
@@ -1593,6 +1759,8 @@ export class WorkerRegistry {
 			if (!conversation.opened) conversation.ready.reject(failure);
 			conversation.close?.done.resolve();
 		}
+		record.preflight?.questions.abort();
+		record.preflight?.result.reject(failure);
 		if (record.launched !== undefined) {
 			this.options.audit({
 				type: "worker_exited",

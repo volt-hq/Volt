@@ -27,6 +27,7 @@ import {
 	type ControlResponse,
 	ControlValidators,
 	type ControlWorktreeStatus,
+	type ProjectTrustDecision,
 	type RelayPreamble,
 	type WorkerAuthorityLoss,
 	type WorkerHostKind,
@@ -157,9 +158,22 @@ export class WorkerDaemonClient {
 		return response;
 	}
 
-	/** A conversation the daemon sent is open. */
-	ready(sessionId: string): Promise<ControlResponse> {
-		return this.request({ type: "worker_ready", sessionId });
+	/** A conversation the daemon sent is open: with the log it created, for one created once its trust was decided. */
+	ready(sessionId: string, sessionRef?: SessionReference): Promise<ControlResponse> {
+		return this.request({ type: "worker_ready", sessionId, ...(sessionRef === undefined ? {} : { sessionRef }) });
+	}
+
+	/** The project trust a trust preflight decided, and the store it leads to. */
+	trustPreflighted(
+		sessionId: string,
+		store: { readonly sessionDir: string; readonly projectTrust?: ProjectTrustDecision },
+	): Promise<ControlResponse> {
+		return this.request({
+			type: "worker_trust_preflighted",
+			sessionId,
+			sessionDir: store.sessionDir,
+			...(store.projectTrust === undefined ? {} : { projectTrust: store.projectTrust }),
+		});
 	}
 
 	openFailed(
