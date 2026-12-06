@@ -864,6 +864,31 @@ export default function (volt) {
 		}
 	});
 
+	it.each([
+		{ name: "the default grant", tools: undefined, expected: true },
+		{ name: "a grant naming it", tools: ["read", "worktree"], expected: true },
+		{ name: "a grant not naming it", tools: ["read"], expected: false },
+	])("gives a phone-opened conversation the worktree tool where its grant names it: $name", async (testCase) => {
+		writeRuntimeConfig({});
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+		try {
+			runtime = await createIrohRemoteAgentRuntime({
+				agentDir,
+				cwd,
+				...(testCase.tools === undefined
+					? {}
+					: { toolPolicy: { tools: testCase.tools, allowUnlistedExtensionTools: false } }),
+			});
+
+			expect(runtime.conversation.session.getActiveToolNames().includes("worktree")).toBe(testCase.expected);
+		} finally {
+			errorSpy.mockRestore();
+			await runtime?.host.close(runtime.conversation);
+		}
+	});
+
 	it("preserves an explicit deny-all composed policy", async () => {
 		writeRuntimeConfig({});
 		writeToolExtension();

@@ -77,9 +77,11 @@ export function getIrohRemoteWorkingDirectoryValidationError(value: string): str
 	return undefined;
 }
 export const DEFAULT_IROH_REMOTE_ALLOW_TOOLS =
-	"read,bash,edit,write,image_gen,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code";
+	"read,bash,edit,write,image_gen,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree";
 // lsp is listed because its rename/fix actions apply workspace-wide edits. image_gen can read/upload local images and write files.
 // run_code is not: its scripts call only the conversation's other active tools, each call under the same grant.
+// Nor is worktree: it moves where the other tools work, into a worktree of the same repository, and creates or
+// removes only daemon-managed checkouts, which bash can already do with git.
 export const IROH_REMOTE_UNSAFE_TOOL_NAMES = [
 	"bash",
 	"edit",
