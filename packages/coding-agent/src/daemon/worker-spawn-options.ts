@@ -25,6 +25,7 @@ import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { WORKER_SPAWN_ONLY_OPTIONS } from "@hansjm10/volt-protocol/daemon-control";
 import { isLocalPath } from "../utils/paths.ts";
+import { UNCARRIED_ENVIRONMENT } from "../utils/uncarried-environment.ts";
 import type {
 	ConversationOpenTarget,
 	WorkerAgentConfig,
@@ -45,13 +46,12 @@ export const DAEMON_ONLY_ENVIRONMENT = ["VOLT_IROH_RELAY_AUTH_TOKEN", "VOLT_PUSH
 
 /**
  * What no worker's environment carries, whichever environment it runs with:
- * the daemon-only credentials, and a terminal's Program Resume (OSC 7577)
- * token. Whoever holds that token can register a command its terminal runs
- * later as the user, so the protocol has a program that runs tools keep it
- * from what it starts. Volt removes it from its own environment as it starts
- * (`main`); a worker does not get it from an opener that kept it either.
+ * the daemon-only credentials, and what Volt never carries (a terminal's
+ * Program Resume token). Volt removes the latter from its own environment as
+ * it starts (`main`); a worker does not get it from an opener that kept it
+ * either.
  */
-const WORKER_EXCLUDED_ENVIRONMENT: readonly string[] = [...DAEMON_ONLY_ENVIRONMENT, "OSC7577_TOKEN"];
+const WORKER_EXCLUDED_ENVIRONMENT: readonly string[] = [...DAEMON_ONLY_ENVIRONMENT, ...UNCARRIED_ENVIRONMENT];
 
 /** `env` as a worker may run with it: without what no worker's environment carries. */
 export function withoutWorkerExclusions(env: Readonly<Record<string, string | undefined>>): Record<string, string> {
