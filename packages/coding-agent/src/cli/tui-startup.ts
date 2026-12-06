@@ -16,8 +16,14 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import chalk from "chalk";
+import { sameFilesystemLocation } from "../core/host/session-summaries.ts";
 import { formatMissingSessionCwdPrompt } from "../core/session-cwd.ts";
-import { findLocalSessionByExactId, type ResolvedSession, resolveSessionArgument } from "../core/session-lookup.ts";
+import {
+	findLocalSessionByExactId,
+	findSessionByExactId,
+	type ResolvedSession,
+	resolveSessionArgument,
+} from "../core/session-lookup.ts";
 import {
 	findSessionInfoById,
 	getDefaultSessionDirPath,
@@ -241,9 +247,17 @@ async function resolveStartupTarget(
 	}
 
 	if (parsed.sessionId) {
-		const existing = await findLocalSessionByExactId(parsed.sessionId, cwd, sessionDir);
-		if (existing) return storedTarget(existing.ref, context);
-		return newTarget(parsed.sessionId);
+		// The store looked up here is the one the new conversation's worker creates it in: an id stored there for
+		// another directory names that conversation, which never moves here.
+		const existing = await findSessionByExactId(parsed.sessionId, sessionDir ?? getDefaultSessionDirPath());
+		if (existing === undefined) return newTarget(parsed.sessionId);
+		if (existing.cwd && !sameFilesystemLocation(existing.cwd, cwd)) {
+			return {
+				exit: 1,
+				message: `Session '${parsed.sessionId}' is stored for another directory (${existing.cwd}); use --session to fork it here`,
+			};
+		}
+		return storedTarget(existing.ref, context);
 	}
 
 	return newTarget();

@@ -96,6 +96,23 @@ describe("the TUI's startup conversation", () => {
 		expect(open).not.toHaveBeenCalled();
 	});
 
+	it.each([
+		["the default store", undefined],
+		["the store it looked up", "custom-sessions"],
+	])("refuses --session-id of a session %s has for another directory", async (_store, name) => {
+		const sessionDir = name === undefined ? undefined : join(root, name);
+		const elsewhere = join(root, "elsewhere");
+		mkdirSync(elsewhere);
+		const ref = await storedSession(elsewhere, sessionDir);
+
+		expect(
+			await resolveTuiStartupTarget(parseArgs(["--session-id", ref.sessionId]), context({ sessionDir })),
+		).toEqual({
+			exit: 1,
+			message: `Session '${ref.sessionId}' is stored for another directory (${elsewhere}); use --session to fork it here`,
+		});
+	});
+
 	it.each(["-c", "--session", "--session-id"])(
 		"shares one store worker while resolving %s, then closes it",
 		async (flag) => {
