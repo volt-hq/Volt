@@ -15,7 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { connectThrough } from "../../../src/client/conversation-connector.ts";
 import { openDaemonConversation } from "../../../src/client/daemon-conversation.ts";
 import { projectTrustPath } from "../../../src/core/project-trust.ts";
-import { getDefaultSessionDirPath } from "../../../src/core/session-manager.ts";
+import { getDefaultSessionDirPath, SessionManager } from "../../../src/core/session-manager.ts";
 import { probeDaemon } from "../../../src/daemon/spawn.ts";
 import { findStoredSessionLocation } from "../../../src/daemon/workspace-sessions.ts";
 import { DaemonConnector, type DaemonConnectorDaemon } from "../../../src/modes/interactive/daemon-connector.ts";
@@ -80,11 +80,13 @@ function harnessDaemon(agentDir: string): DaemonConnectorDaemon {
 	};
 }
 
-function connector(harness: DaemonHarness, cwd: string): DaemonConnector {
+/** A TUI connector in `cwd`, given the store `sessionDir` it resolved (as from the user settings). */
+function connector(harness: DaemonHarness, cwd: string, sessionDir?: string): DaemonConnector {
 	const tui = new DaemonConnector({
 		agentDir: harness.agentDir,
 		spawn: { env: {}, config: {}, cwd, persist: true, session: {} },
 		daemon: harnessDaemon(harness.agentDir),
+		...(sessionDir === undefined ? {} : { sessionDir }),
 	});
 	cleanups.push(() => tui.dispose());
 	return tui;
@@ -144,6 +146,38 @@ describe("#1127 an interactive TUI's new conversation", () => {
 		expect(await stored(getDefaultSessionDirPath(harness.agentDir), client.conversation)).toBe(true);
 		expect(existsSync(untrusted.store)).toBe(false);
 	}, 60_000);
+
+	it("leads the TUI's moves to a trusted project's store, not the user settings' store", async () => {
+		const harness = await startHarness();
+		const trusted = project(harness, "moves", "yes");
+		const userStore = join(harness.workspacePath, "user-sessions");
+		const storedSession = await SessionManager.create(trusted.cwd, trusted.store);
+		const storedId = storedSession.getSessionId();
+		await storedSession.logWriter.appendMessage({ role: "user", content: "stored in the project", timestamp: 1 });
+		await storedSession.closePersistence();
+
+		const tui = connector(harness, trusted.cwd, userStore);
+		tui.start({ target: { kind: "new" }, cwd: trusted.cwd });
+		const client = await connectThrough(tui, {});
+		cleanups.push(() => client.stop());
+		expect(await stored(trusted.store, client.conversation)).toBe(true);
+
+		const accepted = await client.intent("switch_session", { sessionId: storedId });
+		expect(accepted.conversation).toBe(storedId);
+		await vi.waitFor(
+			() => {
+				expect(client.moving).toBeUndefined();
+				expect(client.conversation).toBe(storedId);
+			},
+			{ timeout: 15_000 },
+		);
+		await client.caughtUp();
+		const texts = client.state.entries.flatMap((entry) =>
+			entry.type === "message" && entry.payload?.message.role === "user" ? [entry.payload.message.content] : [],
+		);
+		expect(texts).toEqual(["stored in the project"]);
+		expect(existsSync(userStore)).toBe(false);
+	}, 90_000);
 });
 
 describe("#1127 the trust a TUI's lookup waits for", () => {

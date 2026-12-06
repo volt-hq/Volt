@@ -129,7 +129,10 @@ export interface DaemonConnectorOptions {
 	readonly startup?: { readonly target: ConversationOpenTarget; readonly cwd: string };
 	/** What the TUI opens every conversation with: its environment, working directory, and CLI options. */
 	readonly spawn: WorkerSpawnOptions;
-	/** The TUI's `--session-dir`: where it looks for the stored conversations its moves lead to, else every project's. */
+	/**
+	 * The store the TUI resolved (`--session-dir`, `VOLT_SESSION_DIR`, or the user settings'): where it looks for the
+	 * stored conversations its moves lead to, else every project's, until a worker reports the store its project uses.
+	 */
 	readonly sessionDir?: string;
 	readonly daemon?: DaemonConnectorDaemon;
 }
@@ -426,7 +429,8 @@ export class DaemonConnector implements ConversationConnector {
 
 	/**
 	 * Track the conversation the client is on now: where it runs, and the target that opens it again (a
-	 * conversation the open created, in the store `sessionDir` the daemon reported).
+	 * conversation the open created, in the store `sessionDir` the daemon reported, which the TUI's moves look in
+	 * from then on, as after `preflightProjectTrust`).
 	 */
 	private opened(
 		located: Located,
@@ -441,6 +445,7 @@ export class DaemonConnector implements ConversationConnector {
 		this.current = located;
 		if (located.target.kind === "session") this.targets.set(sessionId, located);
 		else if (sessionDir !== undefined) {
+			this.sessionDir = sessionDir;
 			this.current = { target: { kind: "session", sessionId, sessionDir }, cwd: located.cwd };
 			this.targets.set(sessionId, this.current);
 		}
