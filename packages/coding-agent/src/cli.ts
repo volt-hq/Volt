@@ -5,12 +5,7 @@
  * The dynamic import below is the one exception to the no-inline-imports rule:
  * static imports would evaluate the whole app before this module runs.
  */
-import * as nodeModule from "node:module";
-import { APP_NAME, isStandaloneBinary, VERSION } from "./config.ts";
-
-// Cache compiled code for the modules loaded from here on. A standalone binary is one script, compiled before
-// this runs; Bun has no compile cache.
-if (!isStandaloneBinary && typeof nodeModule.enableCompileCache === "function") nodeModule.enableCompileCache();
+import { APP_NAME, VERSION } from "./config.ts";
 
 process.title = APP_NAME;
 process.env.VOLT_CODING_AGENT = "true";
