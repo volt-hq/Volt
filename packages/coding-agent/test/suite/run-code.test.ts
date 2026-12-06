@@ -104,6 +104,9 @@ describe("run_code in a session", () => {
 		expect(enabled.systemPrompt).toContain(
 			"Print the relevant fields, counts, and excerpts you need rather than whole tool results.",
 		);
+		expect(enabled.systemPrompt).toContain(
+			"Always give run_code a short description of what the script does; the user sees it as the call's title",
+		);
 		const description = enabled.tools?.find((tool) => tool.name === "run_code")?.description;
 		expect(description).toContain("large-result reduction, or deterministic read-only loops");
 		expect(description).toContain("Use direct calls for small results or steps requiring interpretation.");
