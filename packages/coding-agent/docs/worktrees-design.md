@@ -78,11 +78,11 @@ Storage layout:
 
 ```
 ~/.volt/agent/worktrees/                      (0700)
-  --<encoded-workspace-path>--/               (same encoding as session dirs)
+  <workspace-basename>-<sha256-8>/            (folder name + hash of the full workspace path)
     <worktreeId>/                             (the git worktree checkout)
 ```
 
-Keying the directory by encoded workspace *path* (reusing the `--…--` scheme from `getDefaultSessionDirPath`) rather than workspace *name* survives workspace renames and name collisions.
+Keying the directory by workspace *path* rather than workspace *name* survives workspace renames and name collisions. The folder name keeps it readable; the path hash keeps workspaces that share a folder name apart.
 
 ---
 
@@ -453,7 +453,7 @@ Implementation surface: the TUI's runtime today uses its own process cwd. `Sessi
 
 > **Amended by the [daemon-hosted conversations design](daemon-hosted-conversations-design.md)** (architecture rewrite Phase 7, [#585](https://github.com/volt-hq/Volt/issues/585)): lease takeover became worker attach. The daemon resolves a TUI's working directory in `conversation_open` (the managed worktree's parent workspace first), and registers a directory only when no workspace holds it, asking first for a sensitive one. A TUI resuming a worktree session attaches to the worker hosting it, or the worker opens it in the checkout, which the daemon restores first when it was archived. There is no TUI relay serving and no `worktrees` control capability.
 
-`createDaemonAttach.resolveWorkspace` (daemon-attach.ts:192-229) prefix-matches the TUI cwd against workspace paths and otherwise **auto-registers a new workspace**. A TUI launched inside `~/.volt/agent/worktrees/--…--/fix-login` would silently mint a bogus workspace, splitting lease keys from the daemon's worktree conversations.
+`createDaemonAttach.resolveWorkspace` (daemon-attach.ts:192-229) prefix-matches the TUI cwd against workspace paths and otherwise **auto-registers a new workspace**. A TUI launched inside `~/.volt/agent/worktrees/<name>-<hash>/fix-login` would silently mint a bogus workspace, splitting lease keys from the daemon's worktree conversations.
 
 Fix: add control request `{ type: "worktree_resolve"; id: string; path: string }` → `{ workspaceName, worktreeId } | not_found`. `resolveWorkspace` calls it before the auto-register fallback; on a hit, it uses the **parent workspace name** for `lease_acquire`, so lease keys stay `(parentWorkspaceName, sessionId)` and co-attach/relay work identically to main-checkout sessions.
 
@@ -503,7 +503,7 @@ Fix: add control request `{ type: "worktree_resolve"; id: string; path: string }
 | **Worktree deleted out-of-band** | `list_worktrees` reports `available:false`. Conversation open referencing it → `invalid_conversation_target` (new) / `session_unavailable` (resume). `prune` drops the record and runs `git worktree prune` to clear the stale gitdir entry. Session files remain (parent dir) and can be viewed read-only. |
 | **Daemon crash mid-create** | Order is: git add (idempotent-checkable) → state record → `flush()`. Crash before flush leaves an orphan checkout + branch, reconciled by `pruneOnStart` (which detects checkouts with no record and quarantines/adopts per policy). Crash after flush is fully consistent. |
 | **Debounced-write loss** | Bindings written debounced could lose ≤250 ms on hard kill (`DEFAULT_STATE_DEBOUNCE_MS`, state.ts:180); a lost binding degrades to "resume lands in the parent cwd" — wrong but safe. Mitigation: `bindWorktreeSession` uses `flush()`, since it's low-frequency. |
-| **Windows** | Checkout paths under `%USERPROFILE%\.volt\agent\worktrees\--…--\<id>` can approach MAX_PATH with the encoded workspace path; mitigate by hashing the encoded segment when it exceeds ~80 chars (`--<prefix>-<sha1-8>--`). Use `spawnProcess` (cross-spawn on win32). `git worktree` requires `core.longpaths` for deep repos — surface the git error verbatim in `detail`. Path-containment checks must compare case-insensitively on win32 and use `path.sep`-aware prefix checks. The sanitizer already generates both separator variants (outbound-filter.ts:131-140). |
+| **Windows** | Checkout paths under `%USERPROFILE%\.volt\agent\worktrees\<name>-<hash>\<id>` stay short because the workspace segment caps the folder name at 48 characters plus an 8-character path hash. Use `spawnProcess` (cross-spawn on win32). `git worktree` requires `core.longpaths` for deep repos — surface the git error verbatim in `detail`. Path-containment checks must compare case-insensitively on win32 and use `path.sep`-aware prefix checks. The sanitizer already generates both separator variants (outbound-filter.ts:131-140). |
 | **Untracked deps (`node_modules`, venvs, build caches)** | Worktrees share git objects but not untracked files: a fresh worktree has no `node_modules`. Phase 1: documented limitation + `create_worktree` response is fast precisely because we do **not** bootstrap. Phase 3 open question: optional post-create hook (`.volt/worktree-init` script) — deliberately *not* proposed now because it executes repo-controlled code and interacts with trust (§7). |
 | **Concurrent creates, same id** | State-manager operation queue (`runExclusive`) serializes record insertion; second create sees the record → `worktree_exists` before touching git. |
 | **`git` missing / launchd PATH** | A service-installed daemon may have a minimal PATH. `WorktreeManager` resolves git once at first use (`spawnProcess("git", ["--version"])`), caches the result, and returns `git_failed` with a "git not found on daemon PATH; see docs/daemon.md" detail. Verification item for Phase 1: test under `launchctl`-spawned voltd (`service-install.ts` env). |
