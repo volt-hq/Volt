@@ -277,7 +277,8 @@ export class VirtualList implements Component, ListLayoutState {
 	renderRange(start: number, end: number): RenderFrame {
 		const width = this.width;
 		const safeStart = Number.isFinite(start) ? Math.max(0, Math.floor(start)) : 0;
-		const safeEnd = Number.isFinite(end) ? Math.floor(end) : this.index.total;
+		// Not `index.total`: it still counts estimated heights, while the loop below measures each row it reads.
+		const safeEnd = Number.isFinite(end) ? Math.floor(end) : Number.POSITIVE_INFINITY;
 		const first = safeEnd > safeStart ? this.locateLine(safeStart) : undefined;
 		if (width === undefined || !first) return createRenderFrame([]);
 		const firstRowStart = safeStart - first.offset;

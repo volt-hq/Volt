@@ -183,6 +183,81 @@ describe("VirtualList", () => {
 		list.dispose();
 	});
 
+	it("evicts row frames past frameCacheLines and keeps the cache bounded as rows change", () => {
+		const rows = makeRows(20, () => 1);
+		const list = new VirtualList(rowsOf(rows), { frameCacheLines: 3 });
+		const renders = (): number[] => rows.map((row) => row.renders);
+		const rerendered = (before: readonly number[], keys: readonly number[]): number[] =>
+			keys.map((index) => rows[index]!.renders - before[index]!);
+		const top = ["r0:0", "r1:0", "r2:0"];
+
+		// The first layout measures every new row, which evicts the visible rows' frames once.
+		assert.deepStrictEqual(screen(list, 20, 3), top);
+		assert.deepStrictEqual(screen(list, 20, 3), top);
+		let before = renders();
+		assert.deepStrictEqual(screen(list, 20, 3), top);
+		assert.deepStrictEqual(renders(), before, "visible rows that fit the cache are reused");
+
+		// Rows shown elsewhere evict the top rows, which render again when shown again.
+		list.scrollTo(10);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r10:0", "r11:0", "r12:0"]);
+		before = renders();
+		list.scrollTo(0);
+		assert.deepStrictEqual(screen(list, 20, 3), top);
+		assert.deepStrictEqual(rerendered(before, [0, 1, 2]), [1, 1, 1]);
+
+		// Replaced, dropped, and removed frames keep the line accounting exact: a view that fits is still reused,
+		// and rows outside it are still evicted.
+		rows[1]!.lines = 2;
+		list.markDirty("r1");
+		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r1:1"]);
+		list.markAllDirty();
+		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r1:1"]);
+		list.setRows(rowsOf(rows.filter((row) => row.key !== "r0")));
+		assert.deepStrictEqual(screen(list, 20, 3), ["r1:0", "r1:1", "r2:0"]);
+		before = renders();
+		assert.deepStrictEqual(screen(list, 20, 3), ["r1:0", "r1:1", "r2:0"]);
+		assert.deepStrictEqual(renders(), before);
+
+		list.scrollTo(10);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r10:0", "r11:0", "r12:0"]);
+		before = renders();
+		list.scrollTo(0);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r1:0", "r1:1", "r2:0"]);
+		assert.deepStrictEqual(rerendered(before, [1, 2]), [1, 1]);
+		list.dispose();
+	});
+
+	it("evicts the least recently used row frame", () => {
+		const rows = makeRows(20, () => 1);
+		const list = new VirtualList(rowsOf(rows), { frameCacheLines: 3 });
+		const top = ["r0:0", "r1:0"];
+		assert.deepStrictEqual(screen(list, 20, 2), top);
+		assert.deepStrictEqual(screen(list, 20, 2), top);
+
+		// r15 fills the cache, the next layout reuses r0 and r1, so r16 must evict r15 rather than r0.
+		assert.strictEqual(list.lineAt(15), "r15:0");
+		assert.deepStrictEqual(screen(list, 20, 2), top);
+		assert.strictEqual(list.lineAt(16), "r16:0");
+		const before = rows.map((row) => row.renders);
+		assert.deepStrictEqual(screen(list, 20, 2), top);
+		assert.strictEqual(list.lineAt(15), "r15:0");
+		assert.deepStrictEqual(
+			[0, 1, 15, 16].map((index) => rows[index]!.renders - before[index]!),
+			[0, 0, 1, 0],
+		);
+		list.dispose();
+	});
+
+	it("keeps a row frame larger than frameCacheLines while it is the newest", () => {
+		const big = new TestRow("big", 6);
+		const list = new VirtualList(rowsOf([big]), { frameCacheLines: 4 });
+		assert.deepStrictEqual(screen(list, 20, 3), ["big:0", "big:1", "big:2"]);
+		assert.deepStrictEqual(screen(list, 20, 3), ["big:0", "big:1", "big:2"]);
+		assert.strictEqual(big.renders, 1);
+		list.dispose();
+	});
+
 	it("does not trust a live row's height from an earlier render at another width", () => {
 		const rows = makeRows(30, () => 1);
 		const streaming = new TestRow("r5", 1, 40);
@@ -320,6 +395,17 @@ describe("VirtualList", () => {
 		assert.ok(list.lineCount < 20);
 		assert.strictEqual(list.lineAt(7), "r3:1");
 		assert.deepStrictEqual(list.renderRange(4, 9).lines, ["r2:0", "r2:1", "r3:0", "r3:1", "r4:0"]);
+		// An open end reads to the last row, not to the estimated line count.
+		assert.deepStrictEqual(list.renderRange(12, Number.POSITIVE_INFINITY).lines, [
+			"r6:0",
+			"r6:1",
+			"r7:0",
+			"r7:1",
+			"r8:0",
+			"r8:1",
+			"r9:0",
+			"r9:1",
+		]);
 		list.dispose();
 	});
 
