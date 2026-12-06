@@ -1,0 +1,300 @@
+import assert from "node:assert";
+import { describe, it } from "node:test";
+import { VirtualList, type VirtualListRow } from "../src/components/virtual-list.ts";
+import { HeightIndex } from "../src/height-index.ts";
+import { renderLayoutFrame } from "../src/layout.ts";
+import { createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
+import { encodeKitty, registerKittyImageMetadata } from "../src/terminal-image.ts";
+import type { Component } from "../src/tui.ts";
+import { stripTerminalSequences } from "../src/utils.ts";
+
+/** A row of `lines` lines that wraps to `ceil(text / width)` lines per line when `wrap` is set. */
+class TestRow implements Component {
+	renders = 0;
+	readonly key: string;
+	lines: number;
+	wrap: number | undefined;
+
+	constructor(key: string, lines: number, wrap?: number) {
+		this.key = key;
+		this.lines = lines;
+		this.wrap = wrap;
+	}
+
+	render(width: number): RenderFrame {
+		this.renders++;
+		const perLine = this.wrap === undefined ? 1 : Math.max(1, Math.ceil(this.wrap / width));
+		return createRenderFrame(Array.from({ length: this.lines * perLine }, (_value, index) => `${this.key}:${index}`));
+	}
+
+	invalidate(): void {}
+}
+
+function rowsOf(components: readonly TestRow[]): VirtualListRow[] {
+	return components.map((component) => ({ key: component.key, component }));
+}
+
+function makeRows(count: number, lines: (index: number) => number, wrap?: number): TestRow[] {
+	return Array.from({ length: count }, (_value, index) => new TestRow(`r${index}`, lines(index), wrap));
+}
+
+function screen(list: VirtualList, width: number, height: number): string[] {
+	return renderLayoutFrame(list, width, height, () => {}).lines.map((line) => stripTerminalSequences(line).trimEnd());
+}
+
+async function settle(list: VirtualList, expectedLines: number): Promise<void> {
+	for (let attempt = 0; attempt < 1000 && list.lineCount !== expectedLines; attempt++) {
+		await new Promise((resolve) => setTimeout(resolve, 1));
+	}
+	assert.strictEqual(list.lineCount, expectedLines);
+}
+
+describe("HeightIndex", () => {
+	it("matches naive prefix sums across pushes, updates, and resets", () => {
+		let seed = 7;
+		const random = (limit: number): number => {
+			seed = (seed * 1103515245 + 12345) % 2147483648;
+			return seed % limit;
+		};
+		const index = new HeightIndex();
+		const values: number[] = [];
+		const check = (): void => {
+			let sum = 0;
+			for (let position = 0; position < values.length; position++) {
+				assert.strictEqual(index.prefix(position), sum);
+				for (let line = sum; line < sum + values[position]!; line++) assert.strictEqual(index.find(line), position);
+				sum += values[position]!;
+			}
+			assert.strictEqual(index.total, sum);
+		};
+		for (let step = 0; step < 200; step++) {
+			const action = random(10);
+			if (action < 5 || values.length === 0) {
+				const height = random(4);
+				values.push(height);
+				index.push(height);
+			} else if (action < 9) {
+				const position = random(values.length);
+				values[position] = random(5);
+				index.set(position, values[position]!);
+			} else {
+				for (let position = 0; position < values.length; position++) values[position] = random(3);
+				index.reset(values);
+			}
+			check();
+		}
+		assert.strictEqual(new HeightIndex().find(0), -1);
+	});
+});
+
+describe("VirtualList", () => {
+	it("renders only the rows in view", () => {
+		const rows = makeRows(10_000, () => 3);
+		const list = new VirtualList(rowsOf(rows), { estimatedRowHeight: 3 });
+		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r0:1", "r0:2", "r1:0"]);
+		// New rows are measured in bounded batches; the tail re-renders every layout.
+		const rendered = rows.filter((row) => row.renders > 0).length;
+		assert.ok(rendered < 300, `rendered ${rendered} rows`);
+		assert.strictEqual(rows[5000]!.renders, 0);
+		assert.strictEqual(rows[9999]!.renders, 1);
+
+		list.scrollTo(3 * 5000 + 1);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r5000:1", "r5000:2", "r5001:0"]);
+		assert.strictEqual(list.scrollTop, 15_001);
+		list.dispose();
+	});
+
+	it("follows the end as rows are appended and grow", () => {
+		const rows = makeRows(3, () => 2);
+		const list = new VirtualList(rowsOf(rows), { follow: "end" });
+		assert.deepStrictEqual(screen(list, 20, 3), ["r1:1", "r2:0", "r2:1"]);
+		assert.strictEqual(list.isFollowingEnd, true);
+
+		const tail = new TestRow("r3", 1);
+		rows.push(tail);
+		list.setRows(rowsOf(rows));
+		assert.deepStrictEqual(screen(list, 20, 3), ["r2:0", "r2:1", "r3:0"]);
+
+		// The tail re-renders every frame, so growth shows without markDirty.
+		tail.lines = 3;
+		assert.deepStrictEqual(screen(list, 20, 3), ["r3:0", "r3:1", "r3:2"]);
+		assert.strictEqual(list.scrollTop, list.lineCount - 3);
+		list.dispose();
+	});
+
+	it("keeps the view anchored when rows above it change height", () => {
+		const rows = makeRows(20, () => 2);
+		const list = new VirtualList(rowsOf(rows), { follow: "end" });
+		screen(list, 20, 3);
+		list.scrollTo(21);
+		assert.strictEqual(list.isFollowingEnd, false);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r10:1", "r11:0", "r11:1"]);
+
+		rows[2]!.lines = 7;
+		list.markDirty("r2");
+		rows.unshift(new TestRow("first", 4));
+		list.setRows(rowsOf(rows));
+		assert.deepStrictEqual(screen(list, 20, 3), ["r10:1", "r11:0", "r11:1"]);
+		assert.strictEqual(list.scrollTop, 21 + 5 + 4);
+		list.dispose();
+	});
+
+	it("moves the anchor to the next remaining row when its row is removed", () => {
+		const rows = makeRows(10, () => 2);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 20, 2);
+		list.scrollTo(9);
+		assert.deepStrictEqual(screen(list, 20, 2), ["r4:1", "r5:0"]);
+
+		list.setRows(rowsOf(rows.filter((row) => row.key !== "r4")));
+		assert.deepStrictEqual(screen(list, 20, 2), ["r5:0", "r5:1"]);
+		list.dispose();
+	});
+
+	it("keeps the end at the bottom when content below the anchor shrinks", () => {
+		const rows = makeRows(5, () => 3);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 20, 4);
+		list.scrollToEnd();
+		assert.deepStrictEqual(screen(list, 20, 4), ["r3:2", "r4:0", "r4:1", "r4:2"]);
+
+		rows[4]!.lines = 1;
+		assert.deepStrictEqual(screen(list, 20, 4), ["r3:0", "r3:1", "r3:2", "r4:0"]);
+		list.dispose();
+	});
+
+	it("measures rows near the anchor first after a width change and refines the rest when idle", async () => {
+		const rows = makeRows(200, () => 1, 40);
+		const list = new VirtualList(rowsOf(rows), { follow: "end" });
+		screen(list, 40, 3);
+		await settle(list, 200);
+
+		let requests = 0;
+		const lines = renderLayoutFrame(list, 20, 3, () => requests++).lines.map((line) =>
+			stripTerminalSequences(line).trimEnd(),
+		);
+		assert.deepStrictEqual(lines, ["r198:1", "r199:0", "r199:1"]);
+		// Rows far from the anchor keep their previous height until refined.
+		assert.ok(list.lineCount < 400);
+		assert.strictEqual(rows[0]!.renders, 1);
+
+		await settle(list, 400);
+		assert.ok(requests > 0);
+		assert.strictEqual(list.scrollTop, 397);
+		list.dispose();
+	});
+
+	it("re-measures off-screen rows only when marked dirty", async () => {
+		const rows = makeRows(50, () => 2);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 20, 2);
+		await settle(list, 100);
+
+		rows[30]!.lines = 5;
+		screen(list, 20, 2);
+		assert.strictEqual(list.lineCount, 100);
+
+		list.markDirty("r30");
+		assert.deepStrictEqual(screen(list, 20, 2), ["r0:0", "r0:1"]);
+		assert.strictEqual(list.lineCount, 103);
+		list.dispose();
+	});
+
+	it("re-measures every row after markAllDirty", async () => {
+		const rows = makeRows(30, () => 1);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 20, 2);
+		await settle(list, 30);
+
+		for (const row of rows) row.lines = 2;
+		list.markAllDirty();
+		assert.deepStrictEqual(screen(list, 20, 2), ["r0:0", "r0:1"]);
+		await settle(list, 60);
+		list.dispose();
+	});
+
+	it("exposes content lines without rendering the whole list", async () => {
+		const rows = makeRows(100, (index) => (index % 3) + 1);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 20, 5);
+		const full = list.render(20).lines;
+		await settle(list, full.length);
+
+		for (const line of [0, 1, 57, full.length - 1]) assert.strictEqual(list.lineAt(line), full[line]);
+		assert.strictEqual(list.lineAt(full.length), undefined);
+		assert.deepStrictEqual(list.renderRange(10, 17).lines, full.slice(10, 17));
+		assert.deepStrictEqual(list.renderRange(full.length - 2, full.length + 5).lines, full.slice(-2));
+		list.dispose();
+	});
+
+	it("corrects estimated heights while reading lines", async () => {
+		const rows = makeRows(10, () => 1, 40);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 40, 1);
+		await settle(list, 10);
+		screen(list, 20, 1);
+		assert.ok(list.lineCount < 20);
+		assert.strictEqual(list.lineAt(7), "r3:1");
+		assert.deepStrictEqual(list.renderRange(4, 9).lines, ["r2:0", "r2:1", "r3:0", "r3:1", "r4:0"]);
+		list.dispose();
+	});
+
+	it("tracks follow-end and returns unused scroll delta", () => {
+		const list = new VirtualList(rowsOf(makeRows(5, () => 2)), { follow: "end" });
+		screen(list, 20, 4);
+		assert.strictEqual(list.scrollTop, 6);
+		assert.strictEqual(list.scrollBy(-2), 0);
+		assert.strictEqual(list.isFollowingEnd, false);
+		assert.strictEqual(list.scrollBy(-10), -6);
+		assert.strictEqual(list.scrollTop, 0);
+		assert.strictEqual(list.scrollBy(100), 94);
+		assert.strictEqual(list.isFollowingEnd, true);
+
+		list.scrollTo(6, { disableFollow: true });
+		assert.strictEqual(list.isFollowingEnd, false);
+		screen(list, 20, 4);
+		assert.strictEqual(list.isFollowingEnd, false);
+		list.scrollToStart();
+		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r0:1", "r1:0", "r1:1"]);
+		list.dispose();
+	});
+
+	it("paints its scrollbar beside the visible rows", () => {
+		const list = new VirtualList(rowsOf(makeRows(10, () => 2)), {
+			scrollbar: "always",
+			scrollbarStyle: (text) => `[${text}]`,
+		});
+		const lines = renderLayoutFrame(list, 10, 4, () => {}).lines;
+		assert.strictEqual(lines[0], "r0:0     [ ]");
+		assert.strictEqual(stripTerminalSequences(lines[3] ?? "").trimEnd(), "r1:1");
+		list.dispose();
+	});
+
+	it("renders the full frame for callers outside layout", () => {
+		const list = new VirtualList(rowsOf(makeRows(3, () => 2)));
+		assert.deepStrictEqual(list.render(10).lines, ["r0:0", "r0:1", "r1:0", "r1:1", "r2:0", "r2:1"]);
+		list.dispose();
+	});
+
+	it("rejects duplicate keys", () => {
+		const row = new TestRow("same", 1);
+		assert.throws(() => new VirtualList(rowsOf([row, row])), /Duplicate VirtualList row key: same/);
+	});
+
+	it("crops an image row that starts above the viewport", () => {
+		const imageId = 1163;
+		const imageLine = encodeKitty("AAAA", { columns: 2, rows: 3, imageId, moveCursor: false });
+		registerKittyImageMetadata({ imageId, columns: 2, rows: 3, widthPx: 100, heightPx: 100 });
+		const image: Component = { render: () => createRenderFrame([imageLine, "", ""]), invalidate: () => {} };
+		const list = new VirtualList([
+			{ key: "image", component: image },
+			{ key: "text", component: new TestRow("text", 3) },
+		]);
+		renderLayoutFrame(list, 12, 2, () => {});
+		list.scrollTo(1);
+		const firstLine = renderLayoutFrame(list, 12, 2, () => {}).lines[0] ?? "";
+		assert.ok(firstLine.includes("i=1163"));
+		assert.ok(firstLine.includes("y=33,h=67,r=2"));
+		list.dispose();
+	});
+});

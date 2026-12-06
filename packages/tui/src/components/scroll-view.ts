@@ -1,8 +1,13 @@
-import { LAYOUT_NODE, type ScrollLayoutNode } from "../layout-node.ts";
+import {
+	LAYOUT_NODE,
+	type ScrollLayoutNode,
+	type ScrollLayoutState,
+	type ScrollViewScrollbar,
+	type ScrollViewScrollToOptions,
+} from "../layout-node.ts";
 import { mapRenderFrameLines, type RenderFrame } from "../render-frame.ts";
 import { type Component, Container } from "../tui.ts";
-
-export type ScrollViewScrollbar = "hidden" | "auto" | "always";
+import { ScrollbarVisibility } from "./scrollbar.ts";
 
 export interface ScrollViewOptions {
 	axis?: "vertical";
@@ -14,28 +19,18 @@ export interface ScrollViewOptions {
 	scrollbarHideDelayMs?: number;
 }
 
-export interface ScrollViewScrollToOptions {
-	/** Keep follow-end disabled even when the target is the current content end. */
-	disableFollow?: boolean;
-}
-
-export class ScrollView extends Container {
+export class ScrollView extends Container implements ScrollLayoutState {
 	private readonly child: Component;
 	private readonly followEnd: boolean;
 	private currentPrimary: boolean;
 	readonly overscroll: "chain" | "contain";
-	readonly scrollbarStyle: (text: string) => string;
-	private currentScrollbar: ScrollViewScrollbar;
-	private readonly scrollbarHideDelayMs: number;
+	private readonly scrollbarVisibility: ScrollbarVisibility;
 	private currentScrollTop = 0;
 	private contentHeight = 0;
 	private currentViewportHeight = 0;
 	private followingEnd: boolean;
 	private followSuppressedAtEnd = false;
 	private requestRenderCallback: (() => void) | undefined;
-	private transientScrollbarVisible = false;
-	private scrollbarActive = false;
-	private scrollbarHideTimer: NodeJS.Timeout | undefined;
 
 	constructor(component: Component, options: ScrollViewOptions = {}) {
 		super();
@@ -48,9 +43,12 @@ export class ScrollView extends Container {
 		this.followingEnd = this.followEnd;
 		this.currentPrimary = options.primary ?? false;
 		this.overscroll = options.overscroll ?? "chain";
-		this.currentScrollbar = options.scrollbar ?? "hidden";
-		this.scrollbarStyle = options.scrollbarStyle ?? ((text) => `\x1b[100m${text}\x1b[49m`);
-		this.scrollbarHideDelayMs = Math.max(0, Math.floor(options.scrollbarHideDelayMs ?? 1000));
+		this.scrollbarVisibility = new ScrollbarVisibility({
+			mode: options.scrollbar,
+			style: options.scrollbarStyle,
+			hideDelayMs: options.scrollbarHideDelayMs,
+			requestRender: () => this.requestRenderCallback?.(),
+		});
 	}
 
 	get scrollTop(): number {
@@ -76,55 +74,36 @@ export class ScrollView extends Container {
 	}
 
 	get scrollbar(): ScrollViewScrollbar {
-		return this.currentScrollbar;
+		return this.scrollbarVisibility.mode;
+	}
+
+	get scrollbarStyle(): (text: string) => string {
+		return this.scrollbarVisibility.style;
 	}
 
 	get isScrollbarVisible(): boolean {
-		if (this.scrollbar === "always") return this.currentViewportHeight > 0;
-		return (
-			this.scrollbar === "auto" && this.contentHeight > this.currentViewportHeight && this.transientScrollbarVisible
-		);
+		return this.scrollbarVisibility.isVisible(this.contentHeight, this.currentViewportHeight);
 	}
 
 	setScrollbar(scrollbar: ScrollViewScrollbar): void {
-		if (scrollbar === this.currentScrollbar) return;
-		this.currentScrollbar = scrollbar;
-		if (scrollbar !== "auto") this.hideTransientScrollbar();
-		else if (this.scrollbarActive) this.markScrollbarActivity();
+		if (!this.scrollbarVisibility.setMode(scrollbar, this.isOverflowing)) return;
 		this.requestRenderCallback?.();
 	}
 
 	getContentWidth(width: number): number {
-		return this.scrollbar === "always" && width > 1 ? width - 1 : width;
+		return this.scrollbarVisibility.getContentWidth(width);
+	}
+
+	private get isOverflowing(): boolean {
+		return this.contentHeight > this.currentViewportHeight;
 	}
 
 	private markScrollbarActivity(): void {
-		if (this.scrollbar !== "auto" || this.contentHeight <= this.currentViewportHeight) return;
-		this.transientScrollbarVisible = true;
-		if (this.scrollbarHideTimer) {
-			clearTimeout(this.scrollbarHideTimer);
-			this.scrollbarHideTimer = undefined;
-		}
-		if (this.scrollbarActive) return;
-		this.scrollbarHideTimer = setTimeout(() => {
-			this.scrollbarHideTimer = undefined;
-			this.transientScrollbarVisible = false;
-			this.requestRenderCallback?.();
-		}, this.scrollbarHideDelayMs);
-		this.scrollbarHideTimer.unref();
-	}
-
-	private hideTransientScrollbar(): void {
-		this.transientScrollbarVisible = false;
-		if (!this.scrollbarHideTimer) return;
-		clearTimeout(this.scrollbarHideTimer);
-		this.scrollbarHideTimer = undefined;
+		this.scrollbarVisibility.markActivity(this.isOverflowing);
 	}
 
 	setScrollbarActive(active: boolean): void {
-		if (active === this.scrollbarActive) return;
-		this.scrollbarActive = active;
-		this.markScrollbarActivity();
+		this.scrollbarVisibility.setActive(active, this.isOverflowing);
 	}
 
 	scrollTo(scrollTop: number, options: ScrollViewScrollToOptions = {}): void {
@@ -204,7 +183,7 @@ export class ScrollView extends Container {
 		if (this.followEnd && this.currentScrollTop === maxScrollTop && !this.followSuppressedAtEnd) {
 			this.followingEnd = true;
 		}
-		if (this.contentHeight <= this.currentViewportHeight) this.hideTransientScrollbar();
+		if (!this.isOverflowing) this.scrollbarVisibility.hide();
 		return (
 			this.currentViewportHeight !== previousViewportHeight ||
 			this.currentScrollTop !== previousScrollTop ||

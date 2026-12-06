@@ -1,6 +1,6 @@
 import type { ScrollView } from "./components/scroll-view.ts";
 import { allocateStackSizes, visibleStackEntries } from "./components/stack.ts";
-import { getLayoutNode } from "./layout-node.ts";
+import { getLayoutNode, type ListLayoutState, type Scrollable } from "./layout-node.ts";
 import { compositeLayoutLine } from "./line-compositor.ts";
 import type { ImagePlacement, RenderFrame } from "./render-frame.ts";
 import { cropImageLine, getImageMetadata, isImageLine } from "./terminal-image.ts";
@@ -29,6 +29,8 @@ export interface LayoutBox {
 	scrollView?: ScrollView;
 	scrollContentLines?: readonly string[];
 	scrollContentImages?: readonly ImagePlacement[];
+	/** Virtualized list whose visible rows are this box's `lines`, starting `lineOffset` lines above the viewport. */
+	list?: ListLayoutState;
 	layer: number;
 }
 
@@ -89,6 +91,8 @@ function measureHeight(context: LayoutContext, component: Component, width: numb
 		const contentWidth = node.state.getContentWidth(Math.max(1, Math.floor(width)));
 		return renderCached(context, node.component, contentWidth).lines.length;
 	}
+	if (node?.type === "list")
+		return node.state.measureHeight(node.state.getContentWidth(Math.max(1, Math.floor(width))));
 	return renderCached(context, component, width).lines.length;
 }
 
@@ -177,6 +181,25 @@ function layoutComponent(
 		childBox.parent = box;
 		updateClips(childBox, childClip);
 		return box;
+	}
+
+	if (node.type === "list") {
+		const contentWidth = node.state.getContentWidth(safeWidth);
+		const viewportHeight =
+			height === undefined ? node.state.measureHeight(contentWidth) : Math.max(0, Math.floor(height));
+		const viewport = node.state.layoutViewport(contentWidth, viewportHeight, context.requestRender);
+		const rect = { x, y, width: safeWidth, height: viewportHeight };
+		return {
+			component,
+			rect,
+			clip: intersect(clip, rect),
+			children: [],
+			lines: viewport.frame.lines,
+			images: viewport.frame.images,
+			lineOffset: viewport.lineOffset,
+			list: node.state,
+			layer: 0,
+		};
 	}
 
 	const entries = visibleStackEntries(node.entries, context.viewport);
@@ -284,10 +307,17 @@ function styleScrollbarCell(line: string, column: number, totalWidth: number, st
 	return `${before}${beforePadding}${targetPrefix}${style(targetText)}${after}`;
 }
 
-export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefined {
-	if (!box.scrollView?.isScrollbarVisible || box.rect.width <= 0 || box.rect.height <= 0) return undefined;
+function getBoxScroller(box: LayoutBox): Scrollable | undefined {
+	return box.scrollView ?? box.list;
+}
 
-	const contentHeight = box.children[0]?.rect.height ?? box.scrollContentLines?.length ?? 0;
+export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefined {
+	const scroller = getBoxScroller(box);
+	if (!scroller?.isScrollbarVisible || box.rect.width <= 0 || box.rect.height <= 0) return undefined;
+
+	const contentHeight = box.list
+		? box.list.lineCount
+		: (box.children[0]?.rect.height ?? box.scrollContentLines?.length ?? 0);
 	const trackHeight = box.rect.height;
 
 	const minThumbHeight = Math.min(2, trackHeight);
@@ -297,7 +327,7 @@ export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefi
 	);
 	const maxScrollTop = Math.max(0, contentHeight - trackHeight);
 	const maxThumbTop = trackHeight - thumbHeight;
-	const thumbOffset = maxScrollTop === 0 ? 0 : Math.round((box.scrollView.scrollTop / maxScrollTop) * maxThumbTop);
+	const thumbOffset = maxScrollTop === 0 ? 0 : Math.round((scroller.scrollTop / maxScrollTop) * maxThumbTop);
 	const column = box.rect.x + box.rect.width - 1;
 	if (column < box.clip.x || column >= box.clip.x + box.clip.width) return undefined;
 
@@ -313,12 +343,13 @@ export function getScrollbarGeometry(box: LayoutBox): ScrollbarGeometry | undefi
 
 function paintScrollbar(box: LayoutBox, screen: string[], totalWidth: number): void {
 	const geometry = getScrollbarGeometry(box);
-	if (!geometry || !box.scrollView) return;
+	const scroller = getBoxScroller(box);
+	if (!geometry || !scroller) return;
 
 	for (let offset = 0; offset < geometry.thumbHeight; offset++) {
 		const row = geometry.thumbTop + offset;
 		if (row < box.clip.y || row >= box.clip.y + box.clip.height || row < 0 || row >= screen.length) continue;
-		screen[row] = styleScrollbarCell(screen[row] ?? "", geometry.column, totalWidth, box.scrollView.scrollbarStyle);
+		screen[row] = styleScrollbarCell(screen[row] ?? "", geometry.column, totalWidth, scroller.scrollbarStyle);
 	}
 }
 
@@ -394,42 +425,62 @@ function paintBox(box: LayoutBox, screen: string[], totalWidth: number, screenIm
 	}
 	for (const child of box.children) paintBox(child, screen, totalWidth, screenImages);
 
-	if (box.scrollView && box.scrollContentLines && box.scrollView.scrollTop > 0 && box.rect.height > 0) {
-		const structuredTopCropAnchors = new Set(
-			(box.scrollContentImages ?? [])
-				.filter(
-					(image) =>
-						image.exactSequence &&
-						image.top < box.scrollView!.scrollTop &&
-						image.top + image.rows > box.scrollView!.scrollTop,
-				)
-				.map((image) => image.anchor),
+	if (box.scrollView && box.scrollContentLines) {
+		paintTopCroppedImageLine(
+			box,
+			box.scrollContentLines,
+			box.scrollContentImages,
+			box.scrollView.scrollTop,
+			screen,
+			totalWidth,
 		);
-		for (let imageRow = box.scrollView.scrollTop - 1; imageRow >= 0; imageRow--) {
-			const imageLine = box.scrollContentLines[imageRow] ?? "";
-			const metadata = getImageMetadata(imageLine);
-			if (metadata) {
-				if (!structuredTopCropAnchors.has(imageRow)) {
-					const hiddenRows = box.scrollView.scrollTop - imageRow;
-					if (hiddenRows < metadata.rows) {
-						const visibleRows = Math.min(box.rect.height, metadata.rows - hiddenRows);
-						const cropped = cropImageLine(imageLine, hiddenRows, visibleRows);
-						screen[box.rect.y] = compositeLayoutLine(
-							screen[box.rect.y] ?? "",
-							cropped,
-							box.rect.x,
-							box.rect.width,
-							totalWidth,
-						);
-					}
-				}
-				break;
-			}
-			if (imageLine !== "") break;
-		}
+	} else if (box.list && box.lines) {
+		paintTopCroppedImageLine(box, box.lines, box.images, box.lineOffset ?? 0, screen, totalWidth);
 	}
 
 	paintScrollbar(box, screen, totalWidth);
+}
+
+/**
+ * Paint the visible part of a line-encoded image that starts above a scrolled viewport. Its anchor line is not
+ * painted, so the image is cropped and drawn on the viewport's first row.
+ */
+function paintTopCroppedImageLine(
+	box: LayoutBox,
+	contentLines: readonly string[],
+	contentImages: readonly ImagePlacement[] | undefined,
+	hiddenTop: number,
+	screen: string[],
+	totalWidth: number,
+): void {
+	if (hiddenTop <= 0 || box.rect.height <= 0) return;
+	const structuredTopCropAnchors = new Set(
+		(contentImages ?? [])
+			.filter((image) => image.exactSequence && image.top < hiddenTop && image.top + image.rows > hiddenTop)
+			.map((image) => image.anchor),
+	);
+	for (let imageRow = hiddenTop - 1; imageRow >= 0; imageRow--) {
+		const imageLine = contentLines[imageRow] ?? "";
+		const metadata = getImageMetadata(imageLine);
+		if (metadata) {
+			if (!structuredTopCropAnchors.has(imageRow)) {
+				const hiddenRows = hiddenTop - imageRow;
+				if (hiddenRows < metadata.rows) {
+					const visibleRows = Math.min(box.rect.height, metadata.rows - hiddenRows);
+					const cropped = cropImageLine(imageLine, hiddenRows, visibleRows);
+					screen[box.rect.y] = compositeLayoutLine(
+						screen[box.rect.y] ?? "",
+						cropped,
+						box.rect.x,
+						box.rect.width,
+						totalWidth,
+					);
+				}
+			}
+			break;
+		}
+		if (imageLine !== "") break;
+	}
 }
 
 export function renderLayoutFrame(

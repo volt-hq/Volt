@@ -49,12 +49,7 @@ export {
 	StepProgress,
 	type StepProgressProps,
 } from "./components/progress.ts";
-export {
-	ScrollView,
-	type ScrollViewOptions,
-	type ScrollViewScrollbar,
-	type ScrollViewScrollToOptions,
-} from "./components/scroll-view.ts";
+export { ScrollView, type ScrollViewOptions } from "./components/scroll-view.ts";
 export {
 	type SelectItem,
 	SelectList,
@@ -77,6 +72,7 @@ export {
 	type StackOptions,
 	VStack,
 } from "./components/v-stack.ts";
+export { VirtualList, type VirtualListOptions, type VirtualListRow } from "./components/virtual-list.ts";
 // Editor component interface (for custom editors)
 export type { EditorComponent } from "./editor-component.ts";
 // Focus groups and Tab traversal
@@ -117,6 +113,7 @@ export {
 	parseKey,
 	setKittyProtocolActive,
 } from "./keys.ts";
+export type { Scrollable, ScrollViewScrollbar, ScrollViewScrollToOptions } from "./layout-node.ts";
 // Program resume reports (OSC 7577)
 export { type ProgramResume, type ProgramResumeReport, programResumeSequence } from "./program-resume.ts";
 // Program status reports (OSC 7501)
