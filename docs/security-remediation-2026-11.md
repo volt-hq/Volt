@@ -371,3 +371,31 @@ Run on macOS with Node 26.4.0 and npm 11.17.0 unless noted.
 Reachability was not assessed for any advisory above.
 
 Recheck when upstream releases appear, or no later than **2027-01-04**.
+
+## Follow-up 2026-12-05
+
+The broker Go findings, done for [#1115](https://github.com/volt-hq/Volt/issues/1115) on `6d70d82b0`. Only `services/relay-credential-broker/go.mod`, `go.sum` and `Dockerfile` change. No deployment was performed.
+
+### Updates taken
+
+| Module | Before | After | Advisories no longer reported |
+| --- | --- | --- | --- |
+| `golang.org/x/net` | v0.59.0 | v0.63.0 | GO-2026-6603, -6610, -6611, -6612, -6617, -6860, -6866 |
+| `go.opentelemetry.io/otel`, `otel/sdk`, `otel/trace` (with `otel/metric`, `otel/sdk/metric`) | v1.46.0 | v1.48.0 | [GO-2026-6974](https://pkg.go.dev/vuln/GO-2026-6974), [GO-2026-6975](https://pkg.go.dev/vuln/GO-2026-6975) |
+| `golang.org/x/crypto` | v0.57.0 | v0.60.0 | [GO-2026-5932](https://pkg.go.dev/vuln/GO-2026-5932) |
+| `google.golang.org/appengine/v2` | v2.0.6 | v2.1.0 | [GO-2026-5320](https://pkg.go.dev/vuln/GO-2026-5320) (`github.com/yuin/goldmark` leaves the graph) |
+| Build image | `golang:1.27.1-bookworm` | `golang:1.27.4-bookworm` | Standard-library advisories fixed in Go 1.27.2 and 1.27.3 |
+
+- **goldmark could not be bumped directly.** No broker package imports it; v1.4.13 was selected through `appengine/v2` v2.0.6 → `x/text` v0.3.8 → `x/tools` v0.1.12, so `go mod tidy` drops a direct requirement and restores v1.4.13. `appengine/v2` v2.1.0 removes that path.
+- **`appengine/v2` v2.1.0 raises `google.golang.org/api` from v0.278.0 to v0.287.1**, with `cloud.google.com/go/iam` v1.11.0, `longrunning` v1.2.0, `gax-go/v2` v2.23.0 and `enterprise-certificate-proxy` v0.3.17. `x/sync`, `x/sys`, `x/text` and `otel/auto/sdk` move with the bumps, and `otel/log` v1.48.0 is added.
+- **The deployed image was built with an older Go than CI audits.** CI's `1.27.x` resolved Go 1.27.4, which hid the standard-library findings, while the Dockerfile pinned 1.27.1. Images built from this commit use 1.27.4; the running canary and production revisions do not change until they are redeployed.
+
+### Verification
+
+Run on macOS with Go 1.27.4 and govulncheck v1.9.0.
+
+- `node scripts/audit-go-dependencies.mjs`: **212 modules, 0 advisories**, exit 0 (the 2026-12-03 scheduled run reported 11).
+- `go mod verify`, `go build ./...` and `go vet ./...`: passed.
+- `go test ./...` and `go test -race ./...` with `VOLT_TEST_DATABASE_URL` set to a disposable PostgreSQL 17.11 database: passed, including the database integration cases.
+
+Not verified: a container build of the new image, and the broker against live Firestore, KMS, App Check and Cloud SQL. That needs the canary deployment. Reachability was not assessed.
