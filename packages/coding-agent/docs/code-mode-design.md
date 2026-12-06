@@ -635,7 +635,7 @@ Decided.
   }
   ```
 
-- `description` becomes the title of the call's card in the TUI and remote clients; without it, the first non-empty line of the script is used. It is optional because DeepSeek found that models sending only the code lost the whole program to an argument error when the label was required.
+- `description` becomes the title of the call's card in the TUI and remote clients; without it, the first non-empty line of the script is used. It is optional because DeepSeek found that models sending only the code lost the whole program to an argument error when the label was required. Some models still omit it, so a guideline asks for it on every call (#1183).
 - Raw (non-JSON) input is a non-goal. Volt's AI package supports only JSON-schema tools (`Tool.parameters`, `packages/ai/src/types.ts:484`), and only OpenAI offers grammar-constrained raw tool input; Pi uses JSON `{ code }` and adds a raw grammar variant only on OpenAI. JSON wrapping added 26% to a script's tokens in testing, and models already write code inside JSON strings through `write` and `edit`.
 
 #### Language
@@ -689,6 +689,7 @@ Guidelines:
 - Use run_code when a task needs many tool calls, loops over items, or filtering of large results; use direct tool calls for single calls, for steps that need your judgment between calls, and for questions to the user.
 - In run_code scripts, print counts, summaries, and selected fields rather than whole tool results.
 - When a run_code script fails, check which nested calls completed before running it again.
+- Always give run_code a short description of what the script does; the user sees it as the call's title instead of the code.
 
 The text above is the description of a session where every binding is available. A binding line appears only for a bound tool: the shapes of `bash`, `read`, and `image_gen` only for the trusted built-in tools, every other bound tool on the combined `Promise<string>` line, and the MCP line only while the built-in `mcp` gateway is active and authorized, or a direct MCP tool is bound. The shell-command advice appears only when `bash` is bound. A session with no bindings says `No tools are available to scripts in this session.` instead of the call and error paragraphs. The store line ends every description, since scripts keep values whether or not they get bindings (section 5.17). The description is generated when the session stages its active tools, from those tools, and the registered tool keeps a generic description.
 
