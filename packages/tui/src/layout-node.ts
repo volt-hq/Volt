@@ -1,3 +1,4 @@
+import type { RenderFrame } from "./render-frame.ts";
 import type { Component } from "./tui.ts";
 
 export const LAYOUT_NODE = Symbol.for("@hansjm10/volt-tui/layout-node");
@@ -24,11 +25,32 @@ export interface StackLayoutNode {
 	align: "stretch" | "start" | "center" | "end";
 }
 
-export interface ScrollLayoutState {
+export type ScrollViewScrollbar = "hidden" | "auto" | "always";
+
+export interface ScrollViewScrollToOptions {
+	/** Keep follow-end disabled even when the target is the current content end. */
+	disableFollow?: boolean;
+}
+
+/** Scroll contract shared by every scrollable layout node (`ScrollView`, `VirtualList`). */
+export interface Scrollable {
+	/** First content line in view. */
 	readonly scrollTop: number;
+	readonly viewportHeight: number;
 	readonly primary: boolean;
 	readonly overscroll: "chain" | "contain";
-	readonly viewportHeight: number;
+	readonly isFollowingEnd: boolean;
+	readonly isScrollbarVisible: boolean;
+	readonly scrollbarStyle: (text: string) => string;
+	scrollTo(scrollTop: number, options?: ScrollViewScrollToOptions): void;
+	/** Scroll by a line delta and return the part of it that could not be applied. */
+	scrollBy(lines: number): number;
+	scrollToStart(): void;
+	scrollToEnd(): void;
+	setScrollbarActive(active: boolean): void;
+}
+
+export interface ScrollLayoutState extends Scrollable {
 	getContentWidth(width: number): number;
 	updateLayout(contentHeight: number, viewportHeight: number, requestRender: () => void): boolean;
 }
@@ -39,7 +61,30 @@ export interface ScrollLayoutNode {
 	state: ScrollLayoutState;
 }
 
-export type LayoutNode = StackLayoutNode | ScrollLayoutNode;
+/** The rows a list shows in its viewport. */
+export interface ListViewport {
+	/** Every row that intersects the viewport, from the first row's first line. */
+	readonly frame: RenderFrame;
+	/** Lines of `frame` above the viewport. */
+	readonly lineOffset: number;
+}
+
+export interface ListLayoutState extends Scrollable {
+	/** Content lines at the last laid-out width. Rows not yet measured at that width count with estimated heights. */
+	readonly lineCount: number;
+	getContentWidth(width: number): number;
+	/** Exact content height at `width`; measures every row that has no exact height at that width. */
+	measureHeight(width: number): number;
+	/** Lay out the viewport at a content width and height, rendering only the rows in view. */
+	layoutViewport(width: number, viewportHeight: number, requestRender: () => void): ListViewport;
+}
+
+export interface ListLayoutNode {
+	type: "list";
+	state: ListLayoutState;
+}
+
+export type LayoutNode = StackLayoutNode | ScrollLayoutNode | ListLayoutNode;
 
 export interface LayoutComponent extends Component {
 	[LAYOUT_NODE](): LayoutNode;

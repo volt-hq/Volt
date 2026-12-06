@@ -15,7 +15,7 @@ under the MIT License.
 - **Bracketed Paste Mode**: Handles large pastes correctly with markers for >10 line pastes
 - **Component-based**: Simple Component interface with render() method
 - **Theme Support**: Components accept theme interfaces for customizable styling
-- **Built-in Components**: Text, TruncatedText, Input, Editor, Markdown, Loader, SelectList, SettingsList, Spacer, Image, Box, Container, VStack, HStack, ScrollView
+- **Built-in Components**: Text, TruncatedText, Input, Editor, Markdown, Loader, SelectList, SettingsList, Spacer, Image, Box, Container, VStack, HStack, ScrollView, VirtualList
 - **Inline Images**: Renders images through Kitty, iTerm2, or negotiated Sixel graphics protocols
 - **Autocomplete Support**: File paths and slash commands
 
@@ -133,6 +133,25 @@ Stack entries support `basis`, `grow`, `shrink`, `minSize`, `maxSize`, and respo
 The primary scroll view can jump between OSC 133 semantic prompt markers. Call `scrollView.setPrimary(true)` when focus changes between independently scrollable panes. Press `Ctrl+Shift+F` to search the primary view's rendered content, `Enter`/`Ctrl+G` and `Shift+Enter`/`Ctrl+Shift+G` to move between matches, and `Escape` to close search. `TuiAltScreenOptions.searchMatchStyle` and `searchCurrentMatchStyle` customize match highlighting.
 
 Layout geometry is rebuilt for each requested frame. Stateful components are retained, and their existing rendered-line caches remain effective. Before painting, alternate-screen layout conditionally repeats with a fresh cache until render-visible `ScrollView` geometry such as `viewportHeight`, `scrollTop`, follow state, and scrollbar visibility is current. Components may render from that state, but their output must converge within eight layout passes; non-convergent geometry throws a developer error instead of painting a contradictory frame. Calling `render(width)` directly on layout components produces an unbounded document without viewport stabilization, which is also used when alternate-screen mode restores the main screen.
+
+#### Virtualized lists
+
+`ScrollView` renders all of its content on every layout pass. For long content made of rows of varying height, use `VirtualList`, which renders only the rows in view:
+
+```typescript
+import { VirtualList } from "@hansjm10/volt-tui";
+
+const list = new VirtualList([], { follow: "end", scrollbar: "auto" });
+list.setRows(messages.map((message) => ({ key: message.id, component: message.component })));
+// Give it a constrained region, e.g. { component: list, basis: 0, grow: 1 } in a VStack.
+```
+
+- Rows are matched by `key` across `setRows` calls. Row heights are kept per width in a prefix-sum index, and a bounded LRU cache keeps recently rendered row frames (`frameCacheLines`).
+- A row's frame and measured heights are reused until `markDirty(key)`, `markAllDirty()`, or a new component for its key, so mark a row dirty whenever its content changes, on screen or off. Rows whose content changes continuously, such as a streaming message, set `live: true` instead: they re-render on every layout.
+- The scroll position is anchored to a row and line offset: rows above it changing height do not move the view, and `follow: "end"` keeps the tail in view as it grows. After a width change, rows near the anchor are measured first and the rest keep their previous heights until idle batches refine them.
+- `lineCount`, `lineAt(line)`, and `renderRange(start, end)` read content lines without rendering the whole list. `render(width)` still returns the full frame.
+
+`VirtualList` and `ScrollView` share the `Scrollable` contract (`scrollTop`, `scrollBy`, `scrollTo`, follow state, scrollbar). `TuiAltScreen` keyboard navigation, wheel routing, search, and selection still target `ScrollView` regions; drive a `VirtualList` through its scroll methods.
 
 ### Overlays
 
