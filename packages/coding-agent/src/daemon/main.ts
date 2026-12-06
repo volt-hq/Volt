@@ -29,6 +29,7 @@ import {
 	setTheme,
 } from "../core/theme/runtime.ts";
 import { BRAVE_SEARCH_AUTH_PROVIDER } from "../core/tools/web-search.ts";
+import { startupTrace } from "../startup-trace.ts";
 import { ChangeAssociationService } from "./change-association.ts";
 import { ChangeStore } from "./changes-store.ts";
 import type {
@@ -295,7 +296,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		}
 		return verifyVoltdProcessIdentity(owner, { toleranceMs: DAEMON_LOCK_START_TIME_TOLERANCE_MS });
 	};
+	startupTrace("voltd acquiring lock");
 	const lockResult = await acquireDaemonLock(paths.lockDirPath, { verifyOwner: verifyLockOwner });
+	startupTrace(`voltd lock result ok=${lockResult.ok}`);
 	if (!lockResult.ok) {
 		const pidfile = readPidfile(paths.pidfilePath);
 		if (pidfile) {
@@ -1260,6 +1263,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			details: { version: VERSION },
 		})
 		.catch(() => {});
+	startupTrace("voltd listening");
 	log("info", `voltd ${VERSION} listening`, { socketPath: paths.socketPath, pid: process.pid });
 
 	// D8: a daemon nothing needs (no workers, no control clients, no paired devices) exits after the grace period.

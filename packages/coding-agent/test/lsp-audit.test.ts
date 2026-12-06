@@ -531,35 +531,74 @@ describe("offline LSP audit", () => {
 		writeFileSync(join(agentDir, "auth.json"), "invalid auth sentinel");
 		writeFileSync(join(agentDir, "settings.json"), "invalid settings sentinel");
 		const before = files(agentDir);
-		const output = spawnSync(
-			process.execPath,
-			[
-				fileURLToPath(new URL("../../../scripts/run-coding-agent-source.mjs", import.meta.url)),
-				"lsp",
-				"audit",
-				"--json",
-				"--session-dir",
-				sessionDir,
-				"--until",
-				now.toISOString(),
-			],
-			{
-				cwd,
-				encoding: "utf8",
-				timeout: 30_000,
-				env: {
-					...process.env,
-					VOLT_CODING_AGENT_DIR: agentDir,
-					VOLT_CODING_AGENT_SESSION_DIR: "",
-					VOLT_OFFLINE: "1",
+		// EXPERIMENT (PR #1174 CI diagnostics, not for merge): A/B the CLI entry in one job and print timings.
+		const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+		const run = (label: string, entry?: string) => {
+			const startedAt = Date.now();
+			const output = spawnSync(
+				process.execPath,
+				[
+					fileURLToPath(new URL("../../../scripts/run-coding-agent-source.mjs", import.meta.url)),
+					"lsp",
+					"audit",
+					"--json",
+					"--session-dir",
+					sessionDir,
+					"--until",
+					now.toISOString(),
+				],
+				{
+					cwd,
+					encoding: "utf8",
+					timeout: 60_000,
+					maxBuffer: 64 * 1024 * 1024,
+					env: {
+						...process.env,
+						VOLT_CODING_AGENT_DIR: agentDir,
+						VOLT_CODING_AGENT_SESSION_DIR: "",
+						VOLT_OFFLINE: "1",
+						VOLT_STARTUP_TRACE: "1",
+						JITI_DEBUG: "1",
+						...(entry === undefined ? {} : { VOLT_EXPERIMENT_SOURCE_ENTRY: entry }),
+					},
 				},
-			},
-		);
-		expect(output.error).toBeUndefined();
-		expect(output.status, output.stderr).toBe(0);
-		expect(JSON.parse(output.stdout).totals.operations).toBe(1);
+			);
+			const elapsedMs = Date.now() - startedAt;
+			const stdoutLines = String(output.stdout ?? "")
+				.replace(ansi, "")
+				.split("\n");
+			const jiti = stdoutLines.filter((line) => line.includes("[jiti]"));
+			const transpileMs = jiti
+				.filter((line) => line.includes("[transpile]"))
+				.reduce((sum, line) => sum + Number(/\(([\d.]+)ms\)/.exec(line)?.[1] ?? 0), 0);
+			const stderrLines = String(output.stderr ?? "")
+				.split("\n")
+				.filter((line) => line.trim() !== "");
+			console.log(
+				[
+					`[1174-diag] ${label}: elapsed=${elapsedMs}ms status=${output.status} signal=${output.signal} error=${output.error?.message}`,
+					`[1174-diag] ${label}: jiti lines=${jiti.length} cache-hit=${jiti.filter((line) => line.includes("[cache] [hit]")).length} cache-miss=${jiti.filter((line) => line.includes("[cache] [miss]")).length} transpile=${jiti.filter((line) => line.includes("[transpile]")).length} transpile-total=${transpileMs.toFixed(0)}ms native=${jiti.filter((line) => line.includes("[native]")).length} esm=${jiti.filter((line) => line.includes("[esm]")).length}`,
+					...stderrLines
+						.filter((line) => line.includes("[startup-trace"))
+						.map((line) => `[1174-diag] ${label}: ${line}`),
+					...stderrLines
+						.filter((line) => !line.includes("[startup-trace"))
+						.slice(-10)
+						.map((line) => `[1174-diag] ${label} stderr: ${line}`),
+					...jiti.slice(-5).map((line) => `[1174-diag] ${label} last jiti: ${line.slice(0, 300)}`),
+				].join("\n"),
+			);
+			return { output, json: stdoutLines.filter((line) => !line.includes("[jiti]")).join("\n") };
+		};
+		const first = run("dynamic-1");
+		run("static", "cli-experiment-static.ts");
+		run("late-title", "cli-experiment-late-title.ts");
+		run("dynamic-2");
+		expect(first.output.error).toBeUndefined();
+		expect(first.output.status, first.output.stderr).toBe(0);
+		expect(JSON.parse(first.json).totals.operations).toBe(1);
 		expect(files(agentDir)).toEqual(before);
-	}, 35_000);
+	}, 300_000);
 
 	it("parses standalone CLI options and prints JSON without normal startup", async () => {
 		const { db, cwd, sessionDir } = fixture();

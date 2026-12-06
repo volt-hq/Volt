@@ -2,6 +2,7 @@ import { realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { ENV_SESSION_DIR, expandTildePath } from "../../config.ts";
+import { startupTrace } from "../../startup-trace.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { LspOperationMetadata } from "../lsp/outcome.ts";
 import { getDefaultSessionDirPath } from "../session-manager.ts";
@@ -262,6 +263,7 @@ async function snapshot(
 	signal?: AbortSignal,
 ): Promise<AuditSnapshot | "timeout" | "cancelled"> {
 	if (signal?.aborted) return "cancelled";
+	startupTrace(`snapshot creating worker (timeout=${timeout}ms)`);
 	const worker = new Worker(`(${runLspAuditSnapshot.toString()})(require)`, {
 		eval: true,
 		workerData: options,
@@ -270,8 +272,10 @@ async function snapshot(
 	});
 	return new Promise((resolveResult) => {
 		let settled = false;
+		worker.once("online", () => startupTrace("snapshot worker online"));
 		const finish = (value: AuditSnapshot | "timeout" | "cancelled") => {
 			if (settled) return;
+			startupTrace(`snapshot finish: ${typeof value === "string" ? value : value.status}`);
 			settled = true;
 			clearTimeout(timer);
 			signal?.removeEventListener("abort", abort);
@@ -281,7 +285,8 @@ async function snapshot(
 		const timer = setTimeout(() => finish("timeout"), timeout);
 		signal?.addEventListener("abort", abort, { once: true });
 		worker.once("message", (value: AuditSnapshot) => finish(value));
-		worker.once("error", () =>
+		worker.once("error", (error) => {
+			startupTrace(`snapshot worker error: ${error instanceof Error ? error.stack : String(error)}`);
 			finish({
 				status: "unreadable",
 				sessions: [],
@@ -290,9 +295,10 @@ async function snapshot(
 				scannedBytes: 0,
 				oversizedEntries: 0,
 				limited: false,
-			}),
-		);
-		worker.once("exit", () => {
+			});
+		});
+		worker.once("exit", (code) => {
+			startupTrace(`snapshot worker exit code=${code}`);
 			if (!settled) finish("timeout");
 		});
 		if (signal?.aborted) abort();
@@ -311,6 +317,7 @@ interface Candidate {
 /** Content-free, offline audit. Does not acquire or initialize a normal session store. */
 export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditReport> {
 	const started = Date.now();
+	startupTrace("auditLsp start");
 	const until = new Date(options.until ?? options.now ?? new Date());
 	const since = new Date(options.since ?? new Date(until.getTime() - 14 * 86400_000));
 	if (!Number.isFinite(since.getTime()) || !Number.isFinite(until.getTime()) || since >= until)

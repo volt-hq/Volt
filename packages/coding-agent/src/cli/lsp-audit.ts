@@ -1,4 +1,5 @@
 import { auditLsp, type LspAuditOptions, type LspAuditReport } from "../core/session-store/lsp-audit.ts";
+import { startupTrace } from "../startup-trace.ts";
 
 export const LSP_AUDIT_HELP = `Usage: volt lsp audit [--json | --format text|json] [--since <ISO date>] [--until <ISO date>]
                       [--session-dir <directory>] [--all-workspaces]
@@ -83,8 +84,12 @@ export function formatLspAudit(report: LspAuditReport): string {
 /** Returns false for other CLI commands, before any normal startup work. */
 export async function handleLspAuditCommand(args: string[]): Promise<boolean> {
 	if (args[0] !== "lsp" || args[1] !== "audit") return false;
+	startupTrace("lsp audit handler start");
 	const controller = new AbortController();
-	const abort = () => controller.abort();
+	const abort = () => {
+		startupTrace("lsp audit received signal; aborting");
+		controller.abort();
+	};
 	try {
 		const parsed = parseLspAuditArgs(args.slice(2));
 		if (parsed.help) {
@@ -93,7 +98,9 @@ export async function handleLspAuditCommand(args: string[]): Promise<boolean> {
 		}
 		process.once("SIGINT", abort);
 		process.once("SIGTERM", abort);
+		startupTrace("lsp audit calling auditLsp");
 		const report = await auditLsp({ ...parsed.options, signal: controller.signal });
+		startupTrace(`lsp audit auditLsp returned (partial=${report.coverage.partial})`);
 		console.log(parsed.json ? JSON.stringify(report, null, 2) : formatLspAudit(report));
 		process.exitCode = report.coverage.cancelled ? 130 : report.coverage.partial ? 2 : 0;
 	} catch (error) {

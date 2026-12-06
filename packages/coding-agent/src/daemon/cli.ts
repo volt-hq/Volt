@@ -2,6 +2,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { getAgentDir, VERSION } from "../config.ts";
+import { startupTrace } from "../startup-trace.ts";
 import { createDaemonClient } from "./control-client.ts";
 import type { ControlKeepAwakeStatus, ControlResponse, RemoteTransportHealth } from "./control-protocol.ts";
 import { createIrohDaemonService } from "./iroh-service.ts";
@@ -629,6 +630,7 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 				return true;
 			}
 			const serviceStart = rest.includes("--service");
+			startupTrace("daemon run calling runVoltDaemon");
 			const code = await runVoltDaemon(
 				{
 					agentDir,

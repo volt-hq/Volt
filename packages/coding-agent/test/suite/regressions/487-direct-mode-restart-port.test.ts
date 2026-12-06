@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { execFileSync } from "node:child_process";
 import { createSocket, type Socket } from "node:dgram";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -21,6 +22,7 @@ const native = loadIrohModule();
 const runNative = native.iroh !== undefined || process.env.VOLT_TEST_REQUIRE_NATIVE_IROH === "1";
 const ALPN = Array.from(Buffer.from(IROH_REMOTE_ALPN, "utf8"));
 const FALLBACK_WARNING = "could not reuse the saved Iroh direct port";
+let diagnosticSpawnCount = 0;
 
 interface RunningDaemon {
 	control: DaemonClient;
@@ -104,7 +106,50 @@ function killIfAlive(pid: number): void {
  * daemon could never rebind the saved port.
  */
 async function spawnDaemonProcess(agentDir: string, spawnedPids: number[]): Promise<RunningDaemon> {
-	const spawned = await spawnDetachedDaemon(agentDir);
+	// EXPERIMENT (PR #1174 CI diagnostics, not for merge): trace the daemon's startup and sample its process state.
+	process.env.VOLT_STARTUP_TRACE = "1";
+	process.env.JITI_DEBUG = "1";
+	const label = `spawn-${++diagnosticSpawnCount}`;
+	const startedAt = Date.now();
+	const samples: string[] = [];
+	const sample = () => {
+		try {
+			const ps = execFileSync(
+				"ps",
+				["-o", "pid,ppid,stat,pcpu,rss,etime,wchan:24,args", "--ppid", String(process.pid)],
+				{
+					encoding: "utf8",
+					timeout: 2_000,
+				},
+			);
+			for (const line of ps.split("\n").filter((entry) => entry.trim() !== ""))
+				samples.push(`+${Date.now() - startedAt}ms ${line.slice(0, 220)}`);
+		} catch (error) {
+			samples.push(
+				`+${Date.now() - startedAt}ms ps failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
+	};
+	const sampler = process.platform === "linux" ? setInterval(sample, 5_000) : undefined;
+	const spawned = await spawnDetachedDaemon(agentDir).finally(() => {
+		if (sampler) clearInterval(sampler);
+	});
+	const ansi = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "g");
+	const log = readFileSync(getDaemonPaths(agentDir).logPath, "utf8").replace(ansi, "").split("\n");
+	const jiti = log.filter((line) => line.includes("[jiti]"));
+	console.log(
+		[
+			`[1174-diag] ${label}: ok=${spawned.ok} pid=${spawned.pid} elapsed=${Date.now() - startedAt}ms${spawned.ok ? "" : ` error=${spawned.error}`}`,
+			`[1174-diag] ${label}: jiti lines=${jiti.length} cache-hit=${jiti.filter((line) => line.includes("[cache] [hit]")).length} cache-miss=${jiti.filter((line) => line.includes("[cache] [miss]")).length} transpile=${jiti.filter((line) => line.includes("[transpile]")).length}`,
+			...log.filter((line) => line.includes("[startup-trace")).map((line) => `[1174-diag] ${label}: ${line}`),
+			...log
+				.filter((line) => line.trim() !== "" && !line.includes("[jiti]") && !line.includes("[startup-trace"))
+				.slice(-40)
+				.map((line) => `[1174-diag] ${label} log: ${line.slice(0, 400)}`),
+			...jiti.slice(-5).map((line) => `[1174-diag] ${label} last jiti: ${line.slice(0, 300)}`),
+			...samples.map((line) => `[1174-diag] ${label} ps: ${line}`),
+		].join("\n"),
+	);
 	if (!spawned.ok || spawned.pid === undefined) {
 		if (spawned.pid !== undefined) spawnedPids.push(spawned.pid);
 		throw new Error(`voltd did not start: ${spawned.ok ? "no pid reported" : spawned.error}`);

@@ -55,6 +55,7 @@ import { InteractiveMode, runPrintMode, runRpcMode } from "./modes/index.ts";
 import { DaemonConnector } from "./modes/interactive/daemon-connector.ts";
 import { programResumeToken } from "./modes/interactive/program-resume.ts";
 import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli.ts";
+import { startupTrace } from "./startup-trace.ts";
 import { handleStoreCommand } from "./store/store-cli.ts";
 import { normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupSelfUpdateQuarantine } from "./utils/self-update-native-quarantine.ts";
@@ -828,6 +829,7 @@ export async function main(args: string[], options?: MainOptions) {
 				: process.env.VOLT_PROFILE?.trim() || undefined,
 	};
 
+	startupTrace("main dispatching daemon command check");
 	if (await handleDaemonCommand(commandProfileArgs.args)) {
 		return;
 	}
