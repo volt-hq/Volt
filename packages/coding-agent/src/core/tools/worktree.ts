@@ -213,12 +213,13 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 		}
 		// One spelling of the path, as the worktrees root resolves the agent directory (Windows short names included).
 		const managed = isPathUnderWorktreesRoot(host.agentDir, canonicalizePath(location.worktreeRoot));
-		const baseRef = managed ? await managedBaseRef(host, homeDirectory, location.worktreeRoot) : undefined;
+		const record = managed ? await managedRecord(host, homeDirectory, location.worktreeRoot) : undefined;
 		await host.move({
 			path,
 			worktreeRoot: location.worktreeRoot,
 			managed,
-			...(baseRef === undefined ? {} : { baseRef }),
+			...(record?.id === undefined ? {} : { worktreeId: record.id }),
+			...(record?.baseRef === undefined ? {} : { baseRef: record.baseRef }),
 		});
 		return enterResult({ action: "enter", ...base, created: false, managed });
 	}
@@ -245,20 +246,24 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 		path,
 		worktreeRoot,
 		managed: true,
+		worktreeId: created.id,
 		...(created.baseRef === undefined ? {} : { baseRef: created.baseRef }),
 	});
 	return enterResult({ action: "enter", path, worktreeRoot, branch: created.branch, created: true, managed: true });
 }
 
-/** The base ref the daemon records for its managed worktree at `worktreeRoot`, when it answers. */
-async function managedBaseRef(
+/** The id and base ref the daemon records for its managed worktree at `worktreeRoot`, when it answers. */
+async function managedRecord(
 	host: WorktreeToolHost,
 	homeDirectory: string,
 	worktreeRoot: string,
-): Promise<string | undefined> {
+): Promise<{ id: string; baseRef?: string } | undefined> {
 	try {
 		const worktrees = (await host.daemon()?.list?.(homeDirectory)) ?? [];
-		return worktrees.find((worktree) => samePath(worktree.path, worktreeRoot))?.baseRef;
+		const record = worktrees.find((worktree) => samePath(worktree.path, worktreeRoot));
+		return record === undefined
+			? undefined
+			: { id: record.id, ...(record.baseRef === undefined ? {} : { baseRef: record.baseRef }) };
 	} catch {
 		return undefined;
 	}

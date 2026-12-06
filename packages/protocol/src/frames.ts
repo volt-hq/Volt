@@ -37,6 +37,7 @@ import {
 	LIVE_KEY_ID_MAX_CHARS,
 	type LiveItem,
 	LiveItemSchema,
+	OPT_IN_LIVE_VALUE_KINDS,
 } from "./live.ts";
 import { RpcConversationIdentifierSchema, RpcSafeNonNegativeIntegerSchema } from "./primitives.ts";
 import { ProjectedEntrySchema } from "./projected.ts";
@@ -185,6 +186,10 @@ export type FatalCode = Static<typeof FatalCodeSchema>;
 const HELLO_HOST_REQUEST_KIND_MAX_CHARS = 64;
 /** Most host request kinds a `hello` may name. */
 const HELLO_HOST_REQUESTS_MAX_ITEMS = 64;
+/** Longest opt-in live value kind a `hello` may name, in characters. */
+const HELLO_LIVE_VALUE_KIND_MAX_CHARS = 64;
+/** Most opt-in live value kinds a `hello` may name. */
+const HELLO_LIVE_VALUES_MAX_ITEMS = 64;
 
 export const HelloFrameSchema = Type.Object(
 	{
@@ -201,6 +206,17 @@ export const HelloFrameSchema = Type.Object(
 				hostRequests: Type.Array(
 					openStringEnum(HOST_REQUEST_KINDS, { minLength: 1, maxLength: HELLO_HOST_REQUEST_KIND_MAX_CHARS }),
 					{ uniqueItems: true, maxItems: HELLO_HOST_REQUESTS_MAX_ITEMS },
+				),
+				/**
+				 * The opt-in live values (`OPT_IN_LIVE_VALUE_KINDS`) this client wants;
+				 * a remote client receives only those it names. A host ignores kinds
+				 * it does not know.
+				 */
+				liveValues: Type.Optional(
+					Type.Array(
+						openStringEnum(OPT_IN_LIVE_VALUE_KINDS, { minLength: 1, maxLength: HELLO_LIVE_VALUE_KIND_MAX_CHARS }),
+						{ uniqueItems: true, maxItems: HELLO_LIVE_VALUES_MAX_ITEMS },
+					),
 				),
 			},
 			closed,

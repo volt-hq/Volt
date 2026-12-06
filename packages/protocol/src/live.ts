@@ -316,10 +316,17 @@ export const LiveGitValueSchema = Type.Object(
 /**
  * The directory the conversation works in: where its tools run and what its
  * Git context observes. Its starting directory unless the agent moved it into
- * a Git worktree, which `worktreeRoot` then names. Local clients only.
+ * a Git worktree, which `worktreeRoot` then names, and `worktreeId` when the
+ * daemon manages it. Remote clients receive it only when they opt in
+ * (`OPT_IN_LIVE_VALUE_KINDS`), with the host paths as they are.
  */
 export const LiveWorkDirectoryValueSchema = Type.Object(
-	{ kind: Type.Literal("work_directory"), path: Type.String(), worktreeRoot: Type.Optional(Type.String()) },
+	{
+		kind: Type.Literal("work_directory"),
+		path: Type.String(),
+		worktreeRoot: Type.Optional(Type.String()),
+		worktreeId: Type.Optional(Type.String()),
+	},
 	closed,
 );
 
@@ -636,6 +643,14 @@ export const LiveSetItemSchema = Type.Object(
 
 /** Remove one keyed value. */
 export const LiveClearItemSchema = Type.Object({ type: Type.Literal("clear"), key: LiveKeySchema }, closed);
+
+/**
+ * Values a remote client receives only when its `hello` names them in
+ * `accepts.liveValues`: they carry host paths the remote profile otherwise
+ * keeps from paired devices. Local clients always receive them.
+ */
+export const OPT_IN_LIVE_VALUE_KINDS = ["work_directory"] as const satisfies readonly LiveValueKind[];
+export type OptInLiveValueKind = (typeof OPT_IN_LIVE_VALUE_KINDS)[number];
 
 /** Values whose node a `patch` item updates: a panel's `node`, a work item's `detail`, and a shell command's `output`. */
 export const LIVE_PATCHABLE_KINDS = ["ext_panel", "work", "bash"] as const satisfies readonly LiveValueKind[];

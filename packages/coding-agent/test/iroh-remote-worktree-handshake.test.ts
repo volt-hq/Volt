@@ -56,6 +56,7 @@ describe("worktrees.v1 capability flag", () => {
 		expect([...IROH_REMOTE_HOST_FEATURES]).not.toContain("planning_state.v1");
 		expect(IROH_REMOTE_AGENT_OPTIONS_FEATURE).toBe("agent_options.v1");
 		expect([...IROH_REMOTE_HOST_FEATURES]).toContain("agent_options.v1");
+		expect([...IROH_REMOTE_HOST_FEATURES]).toContain("work_directory.v1");
 	});
 
 	test("worktrees.v1 is NOT a required handshake feature (old hosts still parse)", () => {

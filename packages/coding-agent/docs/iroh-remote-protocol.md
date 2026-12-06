@@ -19,6 +19,7 @@ For user-facing setup, start the background daemon with `volt daemon start` (see
 - Host feature: `working_directories.v1`
 - Host feature: `session_runtime_state.v1`
 - Host feature: `agent_options.v1`
+- Host feature: `work_directory.v1`
 
 The URL prefix selects protocol v1. The `alpn` ticket field and `protocol` hello field must be exactly `volt/1`. A client that dials with another ALPN does not connect; there is no compatibility with the command wire earlier hosts spoke (`volt-rpc/0`).
 
@@ -159,6 +160,8 @@ If the duplicate is the first conversation stream on a new Iroh connection from 
 `worktrees.v1` is an additional optional host feature. Clients must check for it before sending `worktreeId` in a conversation hello or opening a `manage_worktrees` management stream; hosts without the feature reject both with `invalid_conversation_target`. Conversation successes for worktree-bound sessions echo `conversation.worktreeId`.
 
 `working_directories.v1` is an additional optional host feature for starting a new conversation in a workspace-relative subfolder while keeping project configuration rooted at the registered workspace (or at the matching worktree checkout root for worktree sessions). Conversation successes echo `conversation.workingDirectory` when the effective cwd is not the root. The wire value is always relative; host-local absolute paths never cross the protocol.
+
+`work_directory.v1` is an optional host feature: the host serves the conversation's `work_directory` live value ([RPC mode](rpc.md)) to a conversation stream whose protocol `hello` names it in `accepts.liveValues`. The value carries host paths as they are (the directory the conversation works in and the worktree checkout it is in) and the managed worktree's id; a client that does not ask never receives it. Clients must check for the feature before sending `accepts.liveValues`: a host without it rejects that hello as `invalid_frame`.
 
 `agent_options.v1` is an optional host feature for read-only configured-agent discovery. Clients open a workspace-discovery stream with purpose `agent_options` and run the `agent_options` query. It requires `model.select.v1` and answers with `workspaceName` (the stream's workspace), the current authenticated model catalog, and `defaultConfig:{model:{provider,modelId},thinkingLevel,fastModeEnabled,agentMode}`. It has no catalog revision, starts no conversation, and performs no session, selection, worktree, or host-default mutation.
 

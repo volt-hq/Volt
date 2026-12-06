@@ -11,10 +11,12 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import type { LiveValue } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAgentSessionFromServices, createAgentSessionServices } from "../../src/core/agent-session-services.ts";
 import { GitContextObservationBinding } from "../../src/core/git-context-provider.ts";
 import type { ConversationFactory } from "../../src/core/host/hosted-conversation.ts";
+import { feedLiveState } from "../../src/core/host/live-feed.ts";
 import type { ResourceLoader } from "../../src/core/resource-loader.ts";
 import { SessionClientInputs } from "../../src/core/session/client-inputs.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -23,6 +25,7 @@ import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
 import { SubagentManager } from "../../src/core/subagents/manager.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import * as nativeTools from "../../src/core/tools/index.ts";
+import { WORK_DIRECTORY_ENTRY_TYPE } from "../../src/core/work-directory.ts";
 import type { ControlWorktreeStatus } from "../../src/daemon/control-protocol.ts";
 import type { SessionWorktreeCreateOptions, SessionWorktreeDaemon } from "../../src/daemon/session-worktree.ts";
 import { tryAcquireWorktreeLock } from "../../src/daemon/worktree-lock.ts";
@@ -807,6 +810,143 @@ describe("worktree tool", () => {
 			const [refused] = toolResults(harness);
 			expect(refused).toMatchObject({ isError: true });
 			expect(refused?.text).toContain("Creating a managed worktree needs the volt daemon");
+		});
+	});
+
+	describe("the work directory clients see", () => {
+		/** Feed the session's live state, collecting each `work_directory` value it sets. */
+		function liveWorkDirectories(harness: Harness): LiveValue[] {
+			const values: LiveValue[] = [];
+			feedLiveState(harness.session);
+			// Attaching sends the values set so far.
+			harness.session.liveState.attach("observer", {
+				acceptsHostRequest: () => true,
+				apply: (update) => {
+					for (const item of update.items) {
+						if (item.type === "set" && item.value.kind === "work_directory") values.push(item.value);
+					}
+				},
+			});
+			return values;
+		}
+
+		/** The work directories the conversation's branch records, oldest first. */
+		function recorded(harness: Harness): unknown[] {
+			return harness.sessionManager
+				.getBranch()
+				.flatMap((entry) =>
+					entry.type === "custom" && entry.customType === WORK_DIRECTORY_ENTRY_TYPE ? [entry.data] : [],
+				);
+		}
+
+		it("names the daemon's id of a managed worktree the conversation creates, and drops it on exit", async () => {
+			const { home, root } = repository();
+			const daemon = fakeDaemon(home, join(root, "managed"));
+			const harness = await harnessIn(home, { worktreeDaemon: daemon });
+			const worktree = join(root, "managed", "fix-login");
+			const values = liveWorkDirectories(harness);
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "fix-login" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+
+			await harness.session.prompt("fix it in a new worktree");
+
+			expect(values).toEqual([
+				{ kind: "work_directory", path: home },
+				{ kind: "work_directory", path: worktree, worktreeRoot: worktree, worktreeId: "fix-login" },
+				{ kind: "work_directory", path: home },
+			]);
+			expect(recorded(harness)).toEqual([
+				{ path: worktree, worktreeRoot: worktree, managed: true, worktreeId: "fix-login", baseRef: "main" },
+				{ path: home, managed: false },
+			]);
+		});
+
+		it("names the daemon's id of a managed worktree the conversation enters by path", async () => {
+			const { home, root } = repository();
+			const agentDir = join(root, "agent");
+			const managed = join(getWorktreesRoot(agentDir), "repo");
+			mkdirSync(managed, { recursive: true });
+			const daemon = fakeDaemon(home, managed);
+			// Another conversation created it: this one only enters it.
+			await daemon.create?.(home, { name: "shared" });
+			const worktree = join(managed, "shared");
+			const harness = await harnessIn(home, { agentDir, worktreeDaemon: daemon });
+			const values = liveWorkDirectories(harness);
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("done"),
+			]);
+
+			await harness.session.prompt("visit the shared worktree");
+
+			expect(values.at(-1)).toEqual({
+				kind: "work_directory",
+				path: worktree,
+				worktreeRoot: worktree,
+				worktreeId: "shared",
+			});
+			expect(recorded(harness)).toEqual([
+				{ path: worktree, worktreeRoot: worktree, managed: true, worktreeId: "shared", baseRef: "main" },
+			]);
+		});
+
+		it("names no id for a worktree the daemon does not manage", async () => {
+			const { home, worktree } = repository();
+			const harness = await harnessIn(home);
+			const values = liveWorkDirectories(harness);
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+
+			await harness.session.prompt("visit the feature worktree");
+
+			expect(values).toEqual([
+				{ kind: "work_directory", path: home },
+				{ kind: "work_directory", path: worktree, worktreeRoot: worktree },
+				{ kind: "work_directory", path: home },
+			]);
+			expect(recorded(harness)).toEqual([
+				{ path: worktree, worktreeRoot: worktree, managed: false },
+				{ path: home, managed: false },
+			]);
+		});
+
+		it("names the managed worktree's id again when the conversation reopens there", async () => {
+			const { home, root } = repository();
+			const daemon = fakeDaemon(home, join(root, "managed"));
+			const worktree = join(root, "managed", "parked");
+			const harness = await harnessIn(home, { log: "sqlite", worktreeDaemon: daemon });
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", name: "parked" }), {
+					stopReason: "toolUse",
+				}),
+				fauxAssistantMessage("entered"),
+			]);
+			await harness.session.prompt("enter");
+			const ref = harness.session.sessionRef!;
+			harness.session.dispose();
+			await harness.session.waitForClosed();
+
+			const reopened = await harnessIn(home, {
+				sessionManager: await SessionManager.open(ref),
+				worktreeDaemon: daemon,
+			});
+
+			expect(reopened.session.workDirectoryState?.worktreeId).toBe("parked");
+			expect(liveWorkDirectories(reopened)).toEqual([
+				{ kind: "work_directory", path: worktree, worktreeRoot: worktree, worktreeId: "parked" },
+			]);
 		});
 	});
 
