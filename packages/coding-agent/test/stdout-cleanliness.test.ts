@@ -88,6 +88,13 @@ describe("stdout cleanliness in non-interactive modes", () => {
 		expect(result.stderr).toBe("");
 	});
 
+	it("prints --version with other flags through the full startup", async () => {
+		const result = await runCli(["--offline", "--version"]);
+
+		expect(result.code).toBe(0);
+		expect(result.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
+	});
+
 	it("prints plain --help to stdout when stdout is redirected", async () => {
 		const result = await runCli(["--help"]);
 
