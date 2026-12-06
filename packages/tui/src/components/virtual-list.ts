@@ -21,6 +21,11 @@ export interface VirtualListRow {
 	/** Stable identity. Scroll anchoring and cached heights follow the key across `setRows` calls. */
 	readonly key: string;
 	readonly component: Component;
+	/**
+	 * The row's content changes without `markDirty`, e.g. a streaming message. A live row re-renders on every
+	 * layout and keeps only the height from its latest render. Default false.
+	 */
+	readonly live?: boolean;
 }
 
 export interface VirtualListOptions {
@@ -41,7 +46,11 @@ export interface VirtualListOptions {
 interface RowState {
 	readonly key: string;
 	component: Component;
-	/** Exact heights by content width; cleared when the row is marked dirty. */
+	live: boolean;
+	/**
+	 * Exact heights by content width, valid until the row is marked dirty. A live row keeps only the width of its
+	 * latest render, since its content may have changed since any earlier one.
+	 */
 	readonly heights: Map<number, number>;
 	frame: RenderFrame | undefined;
 	frameWidth: number;
@@ -55,10 +64,11 @@ const MAX_LAYOUT_DIRTY_ROWS = 256;
 /**
  * A scrollable list of keyed rows of varying height that renders only the rows in view.
  *
- * Row heights live in a prefix-sum index at the laid-out width. Visible rows and the last row re-render on every
- * layout; any other row is re-measured only after `markDirty`, `markAllDirty`, a width change, or a component
- * change through `setRows`. Until then its previous height stands, so callers must mark a row dirty when its
- * content changes while it is off-screen.
+ * Row heights live in a prefix-sum index at the laid-out width. A row's rendered frame and its heights at every
+ * measured width stay valid until `markDirty`, `markAllDirty`, or a component change through `setRows`, so callers
+ * must mark a row dirty whenever its content changes, on screen or off. Rows whose content changes continuously
+ * are marked `live` instead: they re-render on every layout and never reuse a height from an earlier render at
+ * another width.
  *
  * The scroll position is an anchor (row key and line offset): height changes above the anchor do not move the
  * view, and follow-end keeps the tail in view as it grows. After a width change or `markAllDirty`, rows near the
@@ -88,6 +98,8 @@ export class VirtualList implements Component, ListLayoutState {
 
 	/** Rows marked dirty one by one, measured at the next layout. */
 	private readonly pendingRows = new Set<RowState>();
+	/** Rows marked `live`, re-rendered on every layout. */
+	private readonly liveRows = new Set<RowState>();
 	/** Rows holding a cached frame, least recently used first. */
 	private readonly frameCache = new Set<RowState>();
 	private cachedLines = 0;
@@ -124,8 +136,8 @@ export class VirtualList implements Component, ListLayoutState {
 	}
 
 	/**
-	 * Replace the rows, matching existing rows by key. A row whose component changed is re-measured; a removed
-	 * anchor row moves the anchor to the next remaining row.
+	 * Replace the rows, matching existing rows by key. A row whose component or `live` flag changed is re-measured;
+	 * a removed anchor row moves the anchor to the next remaining row.
 	 */
 	setRows(rows: readonly VirtualListRow[]): void {
 		const previous = this.rows;
@@ -140,12 +152,24 @@ export class VirtualList implements Component, ListLayoutState {
 		for (const [position, row] of rows.entries()) {
 			if (seen.has(row.key)) throw new Error(`Duplicate VirtualList row key: ${row.key}`);
 			seen.add(row.key);
+			const live = row.live ?? false;
 			let state = byKey.get(row.key);
 			if (!state) {
-				state = { key: row.key, component: row.component, heights: new Map(), frame: undefined, frameWidth: 0 };
+				state = {
+					key: row.key,
+					component: row.component,
+					live,
+					heights: new Map(),
+					frame: undefined,
+					frameWidth: 0,
+				};
 				this.pendingRows.add(state);
-			} else if (state.component !== row.component) {
+				if (live) this.liveRows.add(state);
+			} else if (state.component !== row.component || state.live !== live) {
 				state.component = row.component;
+				state.live = live;
+				if (live) this.liveRows.add(state);
+				else this.liveRows.delete(state);
 				this.invalidateRow(state);
 				componentChanged = true;
 			}
@@ -164,6 +188,7 @@ export class VirtualList implements Component, ListLayoutState {
 		for (const row of previous) {
 			if (seen.has(row.key)) continue;
 			this.pendingRows.delete(row);
+			this.liveRows.delete(row);
 			this.dropFrame(row);
 		}
 		if (this.anchor && !seen.has(this.anchor.key)) {
@@ -194,7 +219,7 @@ export class VirtualList implements Component, ListLayoutState {
 		this.requestRenderCallback?.();
 	}
 
-	/** Re-measure one row at the next layout. Unknown keys are ignored. */
+	/** Re-render one row at the next layout after its content changed. Unknown keys are ignored. */
 	markDirty(key: string): void {
 		const position = this.keyIndex.get(key);
 		if (position === undefined) return;
@@ -270,12 +295,7 @@ export class VirtualList implements Component, ListLayoutState {
 	render(width: number): RenderFrame {
 		const safeWidth = Math.max(1, Math.floor(width));
 		const contentWidth = this.getContentWidth(safeWidth);
-		const last = this.rows.length - 1;
-		const frame = concatRenderFrames(
-			this.rows.map((row, position) =>
-				position === last ? this.renderRow(row, contentWidth) : this.rowFrame(row, contentWidth),
-			),
-		);
+		const frame = concatRenderFrames(this.rows.map((row) => this.rowFrame(row, contentWidth)));
 		return contentWidth === safeWidth ? frame : mapRenderFrameLines(frame, (line) => `${line} `);
 	}
 
@@ -401,10 +421,9 @@ export class VirtualList implements Component, ListLayoutState {
 
 	measureHeight(width: number): number {
 		const safeWidth = Math.max(1, Math.floor(width));
-		const last = this.rows.length - 1;
 		let total = 0;
-		for (const [position, row] of this.rows.entries()) {
-			const exact = position === last || this.pendingRows.has(row) ? undefined : row.heights.get(safeWidth);
+		for (const row of this.rows) {
+			const exact = row.live ? undefined : row.heights.get(safeWidth);
 			total += exact ?? this.renderRow(row, safeWidth).lines.length;
 		}
 		return total;
@@ -417,17 +436,22 @@ export class VirtualList implements Component, ListLayoutState {
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));
 		const height = this.currentViewportHeight;
 
+		// One frame per row for this layout: live rows render once, other rows reuse their cached frame.
 		const frames = new Map<RowState, RenderFrame>();
 		const fresh = (position: number): RenderFrame => {
 			const row = this.rows[position]!;
 			let frame = frames.get(row);
 			if (!frame) {
-				frame = this.renderRow(row, safeWidth);
+				frame = this.rowFrame(row, safeWidth);
 				frames.set(row, frame);
 			}
 			return frame;
 		};
 
+		for (const row of this.liveRows) {
+			const position = this.keyIndex.get(row.key);
+			if (position !== undefined) fresh(position);
+		}
 		let budget = MAX_LAYOUT_DIRTY_ROWS;
 		for (const row of this.pendingRows) {
 			if (budget-- <= 0) break;
@@ -444,7 +468,6 @@ export class VirtualList implements Component, ListLayoutState {
 			this.scrollbarVisibility.hide();
 			return { frame: createRenderFrame([]), lineOffset: 0 };
 		}
-		fresh(last);
 
 		let startPosition: number;
 		let startOffset: number;
@@ -573,7 +596,8 @@ export class VirtualList implements Component, ListLayoutState {
 	private renderRow(row: RowState, width: number): RenderFrame {
 		const frame = row.component.render(width);
 		this.storeFrame(row, width, frame);
-		if (!row.heights.has(width) && row.heights.size >= MAX_HEIGHT_WIDTHS) {
+		if (row.live) row.heights.clear();
+		else if (!row.heights.has(width) && row.heights.size >= MAX_HEIGHT_WIDTHS) {
 			const oldest = row.heights.keys().next().value;
 			if (oldest !== undefined) row.heights.delete(oldest);
 		}
@@ -587,7 +611,7 @@ export class VirtualList implements Component, ListLayoutState {
 	}
 
 	private rowFrame(row: RowState, width: number): RenderFrame {
-		if (row.frame && row.frameWidth === width && !this.pendingRows.has(row)) {
+		if (!row.live && row.frame && row.frameWidth === width) {
 			this.frameCache.delete(row);
 			this.frameCache.add(row);
 			return row.frame;
@@ -614,16 +638,12 @@ export class VirtualList implements Component, ListLayoutState {
 		let start = this.index.prefix(this.exactRows);
 		while (this.exactRows < this.rows.length && start <= line) {
 			const row = this.rows[this.exactRows]!;
-			const height = this.isExact(row, width)
+			const height = row.heights.has(width)
 				? this.index.get(this.exactRows)
 				: this.renderRow(row, width).lines.length;
 			start += height;
 			this.exactRows++;
 		}
-	}
-
-	private isExact(row: RowState, width: number): boolean {
-		return !this.pendingRows.has(row) && row.heights.has(width);
 	}
 
 	private lowerExactRows(position: number): void {
@@ -692,11 +712,11 @@ export class VirtualList implements Component, ListLayoutState {
 		while (this.refineDown < this.rows.length || this.refineUp >= 0) {
 			if (this.refineDown < this.rows.length) {
 				const position = this.refineDown++;
-				if (!this.isExact(this.rows[position]!, width)) return position;
+				if (!this.rows[position]!.heights.has(width)) return position;
 			}
 			if (this.refineUp >= 0) {
 				const position = this.refineUp--;
-				if (!this.isExact(this.rows[position]!, width)) return position;
+				if (!this.rows[position]!.heights.has(width)) return position;
 			}
 		}
 		return undefined;

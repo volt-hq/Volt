@@ -147,7 +147,7 @@ list.setRows(messages.map((message) => ({ key: message.id, component: message.co
 ```
 
 - Rows are matched by `key` across `setRows` calls. Row heights are kept per width in a prefix-sum index, and a bounded LRU cache keeps recently rendered row frames (`frameCacheLines`).
-- Visible rows and the last row re-render on every layout. Any other row is re-measured only after `markDirty(key)`, `markAllDirty()`, a width change, or a new component for its key, so mark a row dirty when it changes off-screen.
+- A row's frame and measured heights are reused until `markDirty(key)`, `markAllDirty()`, or a new component for its key, so mark a row dirty whenever its content changes, on screen or off. Rows whose content changes continuously, such as a streaming message, set `live: true` instead: they re-render on every layout.
 - The scroll position is anchored to a row and line offset: rows above it changing height do not move the view, and `follow: "end"` keeps the tail in view as it grows. After a width change, rows near the anchor are measured first and the rest keep their previous heights until idle batches refine them.
 - `lineCount`, `lineAt(line)`, and `renderRange(start, end)` read content lines without rendering the whole list. `render(width)` still returns the full frame.
 

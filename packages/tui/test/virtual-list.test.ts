@@ -30,8 +30,8 @@ class TestRow implements Component {
 	invalidate(): void {}
 }
 
-function rowsOf(components: readonly TestRow[]): VirtualListRow[] {
-	return components.map((component) => ({ key: component.key, component }));
+function rowsOf(components: readonly TestRow[], live: ReadonlySet<string> = new Set()): VirtualListRow[] {
+	return components.map((component) => ({ key: component.key, component, live: live.has(component.key) }));
 }
 
 function makeRows(count: number, lines: (index: number) => number, wrap?: number): TestRow[] {
@@ -92,11 +92,11 @@ describe("VirtualList", () => {
 		const rows = makeRows(10_000, () => 3);
 		const list = new VirtualList(rowsOf(rows), { estimatedRowHeight: 3 });
 		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r0:1", "r0:2", "r1:0"]);
-		// New rows are measured in bounded batches; the tail re-renders every layout.
+		// New rows are measured in bounded batches.
 		const rendered = rows.filter((row) => row.renders > 0).length;
 		assert.ok(rendered < 300, `rendered ${rendered} rows`);
 		assert.strictEqual(rows[5000]!.renders, 0);
-		assert.strictEqual(rows[9999]!.renders, 1);
+		assert.strictEqual(rows[9999]!.renders, 0);
 
 		list.scrollTo(3 * 5000 + 1);
 		assert.deepStrictEqual(screen(list, 20, 3), ["r5000:1", "r5000:2", "r5001:0"]);
@@ -112,10 +112,10 @@ describe("VirtualList", () => {
 
 		const tail = new TestRow("r3", 1);
 		rows.push(tail);
-		list.setRows(rowsOf(rows));
+		list.setRows(rowsOf(rows, new Set(["r3"])));
 		assert.deepStrictEqual(screen(list, 20, 3), ["r2:0", "r2:1", "r3:0"]);
 
-		// The tail re-renders every frame, so growth shows without markDirty.
+		// A live row re-renders every frame, so growth shows without markDirty.
 		tail.lines = 3;
 		assert.deepStrictEqual(screen(list, 20, 3), ["r3:0", "r3:1", "r3:2"]);
 		assert.strictEqual(list.scrollTop, list.lineCount - 3);
@@ -159,7 +159,74 @@ describe("VirtualList", () => {
 		assert.deepStrictEqual(screen(list, 20, 4), ["r3:2", "r4:0", "r4:1", "r4:2"]);
 
 		rows[4]!.lines = 1;
+		list.markDirty("r4");
 		assert.deepStrictEqual(screen(list, 20, 4), ["r3:0", "r3:1", "r3:2", "r4:0"]);
+		list.dispose();
+	});
+
+	it("reuses visible rows' frames until they are marked dirty", () => {
+		const rows = makeRows(3, () => 1);
+		const list = new VirtualList(rowsOf(rows));
+		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r2:0"]);
+		const renders = rows.map((row) => row.renders);
+
+		rows[1]!.lines = 2;
+		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r2:0"]);
+		assert.deepStrictEqual(
+			rows.map((row) => row.renders),
+			renders,
+		);
+
+		list.markDirty("r1");
+		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r1:1"]);
+		assert.strictEqual(list.lineCount, 4);
+		list.dispose();
+	});
+
+	it("does not trust a live row's height from an earlier render at another width", () => {
+		const rows = makeRows(30, () => 1);
+		const streaming = new TestRow("r5", 1, 40);
+		rows[5] = streaming;
+		const list = new VirtualList(rowsOf(rows, new Set(["r5"])), { estimatedRowHeight: 1 });
+		screen(list, 40, 10);
+		screen(list, 20, 10);
+
+		// The row grows while laid out at width 20, then scrolls away before the width changes back.
+		streaming.lines = 3;
+		screen(list, 20, 10);
+		list.scrollTo(20);
+		screen(list, 20, 10);
+		screen(list, 40, 10);
+
+		assert.strictEqual(list.lineCount, 32);
+		assert.deepStrictEqual(
+			[5, 6, 7, 8].map((line) => list.lineAt(line)),
+			["r5:0", "r5:1", "r5:2", "r6:0"],
+		);
+		list.dispose();
+	});
+
+	it("measures live rows' current height when sized by content", () => {
+		const rows = makeRows(4, () => 1);
+		const list = new VirtualList(rowsOf(rows, new Set(["r1"])));
+		assert.strictEqual(list.measureHeight(20), 4);
+		screen(list, 20, 4);
+
+		rows[1]!.lines = 3;
+		assert.strictEqual(list.measureHeight(20), 6);
+		list.dispose();
+	});
+
+	it("re-measures a row whose live flag changes", () => {
+		const rows = makeRows(3, () => 1);
+		const list = new VirtualList(rowsOf(rows, new Set(["r1"])));
+		screen(list, 20, 4);
+
+		rows[1]!.lines = 2;
+		list.setRows(rowsOf(rows));
+		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r1:0", "r1:1", "r2:0"]);
+		rows[1]!.lines = 3;
+		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r1:0", "r1:1", "r2:0"]);
 		list.dispose();
 	});
 
