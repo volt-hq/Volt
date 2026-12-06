@@ -717,7 +717,9 @@ interface InteractiveStartupContext {
  * before its worker is ready.
  */
 async function runInteractive(parsed: Args, context: InteractiveStartupContext): Promise<void> {
-	const { cwd, agentDir, sessionDir, startupSettingsManager, requestedProfile } = context;
+	const { cwd, agentDir, startupSettingsManager, requestedProfile } = context;
+	// The daemon and its workers run elsewhere: a relative store is this directory's, as in-process.
+	const sessionDir = context.sessionDir === undefined ? undefined : resolvePath(context.sessionDir, cwd);
 	if (context.extensionFactories !== undefined && context.extensionFactories.length > 0) {
 		console.error(
 			chalk.red(

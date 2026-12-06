@@ -631,7 +631,8 @@ export async function decideTuiSessionStore(options: {
 	// Only what the opener's session holds is a decision: a prompt closed without an answer asks again next time.
 	const decided = project.trustPath === undefined ? undefined : cli.trust.session.get(project.trustPath);
 	return {
-		sessionDir: resolvePath(options.sessionDir ?? settingsDir ?? getDefaultSessionDir(agentDir)),
+		// A relative store is the conversation's directory's, as in-process: the worker runs in its workspace's root.
+		sessionDir: resolvePath(options.sessionDir ?? settingsDir ?? getDefaultSessionDir(agentDir), options.cwd),
 		...(project.trustPath === undefined || decided === undefined
 			? {}
 			: { projectTrust: { path: project.trustPath, trusted: decided } }),

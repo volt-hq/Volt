@@ -47,16 +47,24 @@ async function startHarness(): Promise<DaemonHarness> {
 	return harness;
 }
 
-/** A project in the harness's workspace whose settings name a store of its own. */
+/**
+ * A project in the harness's workspace whose settings name a store of its own, absolute or, given `relativeStore`,
+ * relative (to the project, not the workspace root its worker runs in).
+ */
 function project(
 	harness: DaemonHarness,
 	name: string,
 	answer?: ProjectTrustHookAnswer,
+	relativeStore?: string,
 ): { readonly cwd: string; readonly store: string } {
 	const cwd = join(harness.workspacePath, name);
-	const store = join(harness.workspacePath, `${name}-sessions`);
 	mkdirSync(join(cwd, ".volt"), { recursive: true });
-	writeFileSync(join(cwd, ".volt", "settings.json"), `${JSON.stringify({ sessionDir: store })}\n`);
+	// The worker runs the conversation in its directory's real path.
+	const store =
+		relativeStore === undefined
+			? join(harness.workspacePath, `${name}-sessions`)
+			: join(realpathSync.native(cwd), relativeStore);
+	writeFileSync(join(cwd, ".volt", "settings.json"), `${JSON.stringify({ sessionDir: relativeStore ?? store })}\n`);
 	const trustPath = projectTrustPath(harness.agentDir, cwd);
 	if (trustPath === undefined) throw new Error("The project has no trust path");
 	if (answer !== undefined) projectTrustHook().answers.set(trustPath, answer);
@@ -109,6 +117,21 @@ describe("#1127 an interactive TUI's new conversation", () => {
 		expect(opened.opened).toMatchObject({ selection: "created", sessionDir: trusted.store });
 		expect(await stored(trusted.store, opened.opened.sessionId)).toBe(true);
 		expect(await stored(getDefaultSessionDirPath(harness.agentDir), opened.opened.sessionId)).toBe(false);
+	}, 60_000);
+
+	it("is created in a trusted project's relative store under its own directory, not the worker's", async () => {
+		const harness = await startHarness();
+		const trusted = project(harness, "relative", "yes", join(".volt", "sessions"));
+		const tui = await harness.connect("tui");
+		const opened = await openDaemonConversation(tui, {
+			target: { kind: "new" },
+			spawn: { env: {}, config: {}, cwd: trusted.cwd, persist: true, session: {} },
+			clientKey: "tui",
+		});
+		cleanups.push(() => opened.transport.close());
+		expect(opened.opened).toMatchObject({ selection: "created", sessionDir: trusted.store });
+		expect(await stored(trusted.store, opened.opened.sessionId)).toBe(true);
+		expect(existsSync(join(harness.workspacePath, ".volt", "sessions"))).toBe(false);
 	}, 60_000);
 
 	it("is created in the user's store for an untrusted project, whose own store is never created", async () => {
