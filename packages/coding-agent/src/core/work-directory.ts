@@ -28,6 +28,8 @@ export interface WorkDirectoryEntryData {
 	 * another worktree, or a fork, does not change it.
 	 */
 	managed: boolean;
+	/** The daemon's id of the managed worktree, when the daemon named it; never for an unmanaged one. */
+	worktreeId?: string;
 	/** The managed worktree's trusted base ref, for the Git context's divergence. */
 	baseRef?: string;
 }
@@ -43,16 +45,18 @@ function optionalString(value: unknown): value is string | undefined {
 /** The entry data when `data` is well-formed, else undefined. */
 export function parseWorkDirectoryEntryData(data: unknown): WorkDirectoryEntryData | undefined {
 	if (!isRecord(data)) return undefined;
-	const { path, worktreeRoot, managed, baseRef } = data;
+	const { path, worktreeRoot, managed, worktreeId, baseRef } = data;
 	if (typeof path !== "string" || path.length === 0) return undefined;
-	if (!optionalString(worktreeRoot) || !optionalString(baseRef)) return undefined;
+	if (!optionalString(worktreeRoot) || !optionalString(worktreeId) || !optionalString(baseRef)) return undefined;
 	if (typeof managed !== "boolean") return undefined;
-	// A managed worktree names its checkout.
+	// A managed worktree names its checkout; only a managed one has a daemon id.
 	if (managed && worktreeRoot === undefined) return undefined;
+	if (!managed && worktreeId !== undefined) return undefined;
 	return {
 		path,
 		...(worktreeRoot === undefined ? {} : { worktreeRoot }),
 		managed,
+		...(worktreeId === undefined ? {} : { worktreeId }),
 		...(baseRef === undefined ? {} : { baseRef }),
 	};
 }

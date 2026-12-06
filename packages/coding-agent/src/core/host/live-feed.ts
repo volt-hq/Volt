@@ -381,6 +381,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 					kind: "work_directory",
 					path: event.path,
 					...(event.worktreeRoot === undefined ? {} : { worktreeRoot: event.worktreeRoot }),
+					...(event.worktreeId === undefined ? {} : { worktreeId: event.worktreeId }),
 				}));
 				return;
 			case "prompt_cache_changed":
@@ -434,11 +435,12 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 	updateUsage();
 	update("git", () => ({ kind: "git", gitContext: session.gitContext.getSnapshot() }));
 	update("work_directory", () => {
-		const worktreeRoot = session.workDirectoryState?.worktreeRoot;
+		const state = session.workDirectoryState;
 		return {
 			kind: "work_directory",
 			path: session.workDirectory,
-			...(worktreeRoot === undefined ? {} : { worktreeRoot }),
+			...(state?.worktreeRoot === undefined ? {} : { worktreeRoot: state.worktreeRoot }),
+			...(state?.worktreeId === undefined ? {} : { worktreeId: state.worktreeId }),
 		};
 	});
 	update("prompt_cache", () => ({ kind: "prompt_cache", promptCache: session.getPromptCacheStatus() ?? null }));

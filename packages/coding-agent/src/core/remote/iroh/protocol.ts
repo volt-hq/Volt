@@ -30,6 +30,8 @@ export const IROH_REMOTE_WORKTREES_FEATURE = "worktrees.v1";
 export const IROH_REMOTE_WORKING_DIRECTORIES_FEATURE = "working_directories.v1";
 export const IROH_REMOTE_SESSION_RUNTIME_STATE_FEATURE = "session_runtime_state.v1";
 export const IROH_REMOTE_AGENT_OPTIONS_FEATURE = "agent_options.v1";
+/** The host serves the opt-in `work_directory` live value to a client whose hello names it in `accepts.liveValues`. */
+export const IROH_REMOTE_WORK_DIRECTORY_FEATURE = "work_directory.v1";
 export const IROH_REMOTE_HOST_FEATURES = [
 	IROH_REMOTE_MULTI_STREAMS_FEATURE,
 	IROH_REMOTE_CONVERSATION_STREAMS_FEATURE,
@@ -37,6 +39,7 @@ export const IROH_REMOTE_HOST_FEATURES = [
 	IROH_REMOTE_WORKING_DIRECTORIES_FEATURE,
 	IROH_REMOTE_SESSION_RUNTIME_STATE_FEATURE,
 	IROH_REMOTE_AGENT_OPTIONS_FEATURE,
+	IROH_REMOTE_WORK_DIRECTORY_FEATURE,
 ] as const;
 
 /** Daemon-managed worktree ids: lowercase slug, unique per workspace. */

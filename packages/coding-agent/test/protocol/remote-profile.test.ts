@@ -26,11 +26,11 @@ function grantOf(...capabilities: RemoteCapability[]): RemoteGrant {
 	return { schemaVersion: 1, revision: 1, capabilities };
 }
 
-const hello = (hostRequests: string[] = []) => ({
+const hello = (hostRequests: string[] = [], liveValues?: string[]) => ({
 	type: "hello",
 	protocol: 1,
 	client: { name: "phone", version: "1" },
-	accepts: { hostRequests },
+	accepts: { hostRequests, ...(liveValues === undefined ? {} : { liveValues }) },
 });
 
 interface Phone {
@@ -177,6 +177,30 @@ describe("protocol server on the remote profile", () => {
 		const wire = JSON.stringify(device.frames);
 		expect(wire).not.toContain(workspace);
 		expect(wire).not.toMatch(/Signature"/);
+	});
+
+	it("sends the conversation's work directory, its host path as it is, only to a device whose hello asks for it", async () => {
+		const { harness, conversation, workspace } = await setup();
+		const workDirectories = (device: Phone) =>
+			device.frames.flatMap((frame) =>
+				frame.type === "live"
+					? frame.items.flatMap((item) =>
+							item.type === "set" && item.key === "work_directory" ? [item.value] : [],
+						)
+					: [],
+			);
+		const asking = phone(harness, conversation);
+		// A kind this host does not know is ignored, as a newer client may name one.
+		asking.send(hello([], ["work_directory", "some_future_kind"]));
+		await vi.waitFor(() => expect(asking.frames[0]).toMatchObject({ type: "welcome", profile: "remote" }));
+		await subscribed(asking, conversation);
+		const plain = phone(harness, conversation);
+		await welcomed(plain);
+		await subscribed(plain, conversation);
+
+		expect(workDirectories(asking)).toEqual([{ kind: "work_directory", path: workspace }]);
+		expect(workDirectories(plain)).toEqual([]);
+		expect(JSON.stringify(plain.frames)).not.toContain(workspace);
 	});
 
 	it("admits intents on the grant: remote-safe only, capabilities required, branch intents fenced", async () => {

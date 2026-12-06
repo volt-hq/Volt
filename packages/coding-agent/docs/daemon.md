@@ -831,6 +831,9 @@ What moves to the worktree, within the same turn:
   `(worktree of <starting directory>)`), and the directory reported to the
   terminal when `terminal.reportWorkingDirectory` is on, so a new tab or split
   opens in the worktree;
+- the work directory paired devices that ask for it are told (the `work_directory`
+  live value, with the managed worktree's id), so the app names the worktree the
+  conversation works in;
 - the language servers' project root;
 - the default directory of subagents the conversation starts.
 

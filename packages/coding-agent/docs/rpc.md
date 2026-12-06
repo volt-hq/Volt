@@ -42,6 +42,7 @@ The client's first frame is `hello`; the host answers `welcome`:
 ```
 
 - `accepts.hostRequests` lists the host request kinds the client shows and answers (`select`, `confirm`, `input`, `editor`, `form`, `dialog`, `approval`, `mcp_auth`, `provider_auth`, `editor_text`, `user_input`). It is asked only those; an extension dialog no attached client accepts resolves to its default at once.
+- `accepts.liveValues` (optional) lists the opt-in live values a remote client wants (`work_directory`). A remote client receives only those it names; a local client receives them all. A host ignores kinds it does not know, so a client may name one an older host lacks, but a host from before the field rejects a hello that carries it: a remote client sends it only to a host that advertises the matching feature (`work_directory.v1`, [Iroh remote protocol](iroh-remote-protocol.md)).
 - `welcome.conversation` is the conversation the host attached the client to. Subscribe to it.
 - The host attaches the client when it says hello, which binds the conversation's extensions (`session_start` runs then). The client may subscribe and answer host requests at once; its intents and queries run once the extensions are bound.
 - The prompts a client sends reach extensions' `input` event with `source: "rpc"`; the TUI's connection sets `"interactive"`.
@@ -144,7 +145,7 @@ Keyed values (`value.kind` is the key's family):
 | `phase` | `{busy, operation: turn|compaction|navigation|host|null, run?: {startedAt}, compaction?: {reason, startedAt}, retry?: {attempt, maxAttempts, retryAt?, error?}}`: the conversation's single busy state. `retry.retryAt` is when the next attempt starts after its backoff (Unix ms), and `retry.error` what failed the attempt before it. |
 | `usage` | `{tokens: {input, output, cacheRead, cacheWrite, total}, cost, contextUsage?: {tokens, contextWindow, percent}}`. |
 | `git` | `{gitContext}`: path-free Git metadata of the working tree, or `null`. |
-| `work_directory` | `{path, worktreeRoot?}`: the directory the conversation works in, where its tools run and what `git` describes. Its starting directory unless the agent's `worktree` tool moved it into a Git worktree, which `worktreeRoot` then names. Local clients only. |
+| `work_directory` | `{path, worktreeRoot?, worktreeId?}`: the directory the conversation works in, where its tools run and what `git` describes. Its starting directory unless the agent's `worktree` tool moved it into a Git worktree, which `worktreeRoot` then names, and `worktreeId` too when the daemon manages it. A remote client receives it only when its hello names it in `accepts.liveValues`, and then with its host paths as they are. |
 | `prompt_cache` | `{promptCache}`: the current model's prompt-cache retention, or `null`. |
 | `intents` | `{availability: [{name, enabled, reason?, state?}]}`: the intents whose availability and state follow the conversation (`set_fast_mode`, `set_agent_mode`, `set_auto_compaction`, `set_compaction_threshold`, `discard_client_input`). |
 | `work/<id>` | `{workId, progress?, detail?, output?: {bytes}}`: work this host runs (a job, subagent, review, approved host action, or extension work), set while its executor runs and cleared once it detaches; never output (`work_output` reads it). The client fold's `work` holds the items themselves. |

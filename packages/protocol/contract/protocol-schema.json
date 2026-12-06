@@ -5571,6 +5571,19 @@
 							},
 							"uniqueItems": true,
 							"maxItems": 64
+						},
+						"liveValues": {
+							"type": "array",
+							"items": {
+								"minLength": 1,
+								"maxLength": 64,
+								"type": "string",
+								"x-volt-known-values": [
+									"work_directory"
+								]
+							},
+							"uniqueItems": true,
+							"maxItems": 64
 						}
 					},
 					"additionalProperties": false
@@ -14162,6 +14175,9 @@
 					"type": "string"
 				},
 				"worktreeRoot": {
+					"type": "string"
+				},
+				"worktreeId": {
 					"type": "string"
 				}
 			},

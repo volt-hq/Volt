@@ -46,11 +46,11 @@ function getArray(value: unknown): unknown[] {
 }
 
 /** A remote connection's redactor for `workspace`, as `serveIrohRemoteConnection` creates it. */
-function redactorFor(workspace: string) {
+function redactorFor(workspace: string, liveValues: readonly string[] = []) {
 	return remoteProfile({
 		grant: { schemaVersion: 1, revision: 1, capabilities: [...REMOTE_CAPABILITIES] },
 		redaction: { workspacePath: workspace, remoteWorkspacePath: "/workspace" },
-	}).redactor();
+	}).redactor({ acceptsLiveValue: (kind) => liveValues.includes(kind) });
 }
 
 function assistantMessage(content: AssistantMessage["content"]): AssistantMessage {
@@ -634,7 +634,7 @@ describe("remote redaction of local-only live values", () => {
 		expect(redactor.redact(live(3, [{ type: "clear", key: "bash" }]))).toBeUndefined();
 	});
 
-	it("never sends the conversation's work directory, which a strict app build cannot read", () => {
+	it("never sends the conversation's work directory to a client that did not ask for it, as a strict app build cannot read it", () => {
 		const redactor = redactorFor(workspacePath);
 		const workDirectory = { kind: "work_directory" as const, path: hostFile, worktreeRoot: hostFile };
 		const reset = redactor.redact(
@@ -652,6 +652,41 @@ describe("remote redaction of local-only live values", () => {
 			redactor.redact(live(2, [{ type: "set", key: "work_directory", value: { ...workDirectory, path: "/x" } }])),
 		).toBeUndefined();
 		expect(redactor.redact(live(3, [{ type: "clear", key: "work_directory" }]))).toBeUndefined();
+	});
+
+	it("sends the work directory, its host paths as they are, to a client that asked for it", () => {
+		const redactor = redactorFor(workspacePath, ["work_directory"]);
+		const worktree = resolve("/Users/jordan/.volt/agent/worktrees/secret-project/fix-login");
+		const home = { kind: "work_directory" as const, path: `${workspacePath}${sep}packages` };
+		const moved = {
+			kind: "work_directory" as const,
+			path: `${worktree}${sep}packages`,
+			worktreeRoot: worktree,
+			worktreeId: "fix-login",
+		};
+		const reset = redactor.redact(
+			live(
+				1,
+				[
+					{ type: "set", key: "work_directory", value: home },
+					{ type: "set", key: "ext_status/ci/s", value: status },
+				],
+				true,
+			),
+		);
+		// A workspace path stays a host path here, where any other value names /workspace.
+		expect(items(reset)).toEqual([
+			{ type: "set", key: "work_directory", value: home },
+			{ type: "set", key: "ext_status/ci/s", value: status },
+		]);
+		expect(items(redactor.redact(live(2, [{ type: "set", key: "work_directory", value: moved }])))).toEqual([
+			{ type: "set", key: "work_directory", value: moved },
+		]);
+		expect(items(redactor.redact(live(3, [{ type: "clear", key: "work_directory" }])))).toEqual([
+			{ type: "clear", key: "work_directory" },
+		]);
+		// A shell command's output stays local-only for that client too.
+		expect(redactor.redact(live(4, [{ type: "set", key: "bash", value: bash }]))).toBeUndefined();
 	});
 
 	it("never sends a provider sign-in or a secret input, nor their clears", () => {

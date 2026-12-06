@@ -37,6 +37,8 @@
  * A user shell command's live output and a provider sign-in or secret input
  * asked of a local client never reach a remote client, nor do their patches
  * and clears; nor does a `set_theme` directive, which only a terminal shows.
+ * The conversation's work directory reaches only a client that named it in
+ * its hello (`accepts.liveValues`), and then with its host paths unredacted.
  */
 
 import { Buffer } from "node:buffer";
@@ -47,6 +49,7 @@ import type {
 	HostResponse,
 	LiveItem,
 	LiveValue,
+	OptInLiveValueKind,
 	ToolPresentation,
 	UiNode,
 	UiPatchOp,
@@ -92,6 +95,8 @@ export interface RemoteRedactionOptions extends IrohRemoteSanitizerOptions {
 	readonly assistantSnapshotBytes: number;
 	/** Largest tool presentation a client is sent, as serialized JSON in UTF-8 bytes. */
 	readonly presentationBytes: number;
+	/** Whether the client opted in to the live value `kind`; none by default. Read for every frame. */
+	readonly acceptsLiveValue?: (kind: OptInLiveValueKind) => boolean;
 }
 
 /** Identifiers the client sent, on the frame that answers it: never rewritten. */
@@ -147,12 +152,14 @@ function patchBetween(held: LiveValue, next: LiveValue): UiPatchOp[] | undefined
 
 /**
  * Whether a remote client never receives `value`: a user shell command's
- * output (`bash` is a local intent), the conversation's work directory (a
- * host path the remote contract does not carry), or a provider sign-in or
- * secret input, which the host asks only of the local client that started it.
+ * output (`bash` is a local intent), an opt-in value the client did not name
+ * in its hello (the conversation's work directory, a host path), or a
+ * provider sign-in or secret input, which the host asks only of the local
+ * client that started it.
  */
-function isLocalOnlyValue(value: LiveValue): boolean {
-	if (value.kind === "bash" || value.kind === "work_directory") return true;
+function isLocalOnlyValue(value: LiveValue, acceptsLiveValue: (kind: OptInLiveValueKind) => boolean): boolean {
+	if (value.kind === "bash") return true;
+	if (value.kind === "work_directory") return !acceptsLiveValue(value.kind);
 	if (value.kind !== "host_request") return false;
 	const request = value.request;
 	return request.kind === "provider_auth" || (request.kind === "input" && request.secret === true);
@@ -354,6 +361,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	/** Select and form-enum options as sent, mapped to the host's own, by request id. */
 	const optionMaps = new Map<string, { select?: Map<string, string>; fields?: Map<string, Map<string, string>> }>();
 
+	const acceptsLiveValue = options.acceptsLiveValue ?? (() => false);
 	const sanitizeText = (text: string): string => sanitizer.sanitizeText(text);
 	const sanitize = <T>(value: T): T => {
 		const frame = stripSignatures(value);
@@ -748,7 +756,9 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	const sanitizeUi = <T>(value: T): T => cutAware(sanitize(joinRootedSpans(value)));
 
 	const redactValue = (value: LiveValue): LiveValue | undefined => {
-		if (isLocalOnlyValue(value)) return undefined;
+		if (isLocalOnlyValue(value, acceptsLiveValue)) return undefined;
+		// The client opted in to the host paths it names: they are sent as they are.
+		if (value.kind === "work_directory") return value;
 		// Work progress the host cut loses a root's start the cut left; the value keeps the host's bound for it.
 		if (value.kind === "work") {
 			return redactedWorkPhase(
@@ -826,7 +836,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 				if (item.key.startsWith("host_request/") && item.value.kind !== "host_request") return [];
 				// Who else is attached is the host's to tell local clients only.
 				if (item.value.kind === "presence") return [];
-				if (isLocalOnlyValue(item.value)) {
+				if (isLocalOnlyValue(item.value, acceptsLiveValue)) {
 					view.withheld.add(item.key);
 					return [];
 				}
