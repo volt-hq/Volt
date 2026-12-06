@@ -53,6 +53,7 @@ export interface TerminalSettings {
 	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
 	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
 	programStatus?: boolean; // default: true (OSC 7501 program status reports: idle, working, blocked, done, error)
+	reportWorkingDirectory?: boolean; // default: true (OSC 7 report of the conversation's directory, for new tabs and splits)
 	turnDoneAlert?: TurnDoneAlert; // default: "off" (bell or desktop notification when a turn finishes while the terminal is unfocused)
 }
 
@@ -2005,6 +2006,23 @@ export class SettingsManager {
 				settings.terminal.programStatus = enabled;
 			},
 			"programStatus",
+		);
+	}
+
+	getReportWorkingDirectory(): boolean {
+		return this.settings.terminal?.reportWorkingDirectory ?? true;
+	}
+
+	setReportWorkingDirectory(enabled: boolean): void {
+		this.updateGlobalSettings(
+			"terminal",
+			(settings) => {
+				if (!settings.terminal) {
+					settings.terminal = {};
+				}
+				settings.terminal.reportWorkingDirectory = enabled;
+			},
+			"reportWorkingDirectory",
 		);
 	}
 

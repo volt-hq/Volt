@@ -52,6 +52,7 @@ function createConfig(personality: Personality): SettingsConfig {
 		clearOnShrink: false,
 		showTerminalProgress: true,
 		programStatus: true,
+		reportWorkingDirectory: true,
 		tuiMode: "regular",
 		fullscreenExitOutput: "transcript",
 		fullscreenScrollbar: "auto",
@@ -89,6 +90,7 @@ function createCallbacks(onPersonalityChange: (personality: Personality) => void
 		onClearOnShrinkChange: () => {},
 		onShowTerminalProgressChange: () => {},
 		onProgramStatusChange: () => {},
+		onReportWorkingDirectoryChange: () => {},
 		onTuiModeChange: () => {},
 		onFullscreenExitOutputChange: () => {},
 		onFullscreenScrollbarChange: () => {},
@@ -165,6 +167,18 @@ describe("SettingsSelectorComponent", () => {
 		list.handleInput(" ");
 		list.handleInput(" ");
 		expect(onProgramStatusChange.mock.calls).toEqual([[false], [true]]);
+	});
+
+	test("turns working directory reports off and on", () => {
+		const onReportWorkingDirectoryChange = vi.fn();
+		const callbacks = createCallbacks(() => undefined);
+		callbacks.onReportWorkingDirectoryChange = onReportWorkingDirectoryChange;
+		const list = new SettingsSelectorComponent(createConfig("default"), callbacks).getSettingsList();
+		for (const character of "reportworking") list.handleInput(character);
+		expect(stripAnsi(list.render(100).lines.join("\n"))).toContain("Report working directory");
+		list.handleInput(" ");
+		list.handleInput(" ");
+		expect(onReportWorkingDirectoryChange.mock.calls).toEqual([[false], [true]]);
 	});
 
 	test("changes the active session personality", async () => {

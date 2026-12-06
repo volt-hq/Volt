@@ -9,7 +9,10 @@
  */
 
 import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { PlanningState } from "@hansjm10/volt-protocol";
 import type { TerminalProgress } from "@hansjm10/volt-tui";
@@ -18,6 +21,7 @@ import { APP_NAME } from "../../src/config.ts";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionDefinition } from "../../src/core/extensions/index.ts";
 import { reviewWorkInput } from "../../src/core/review-work.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import { createSyntheticSourceInfo } from "../../src/core/source-info.ts";
 import type { SubagentDefinition } from "../../src/core/subagents/index.ts";
 import type { WorkExecution } from "../../src/core/work/registry.ts";
@@ -794,5 +798,58 @@ describe("the TUI's program resume (OSC 7577)", () => {
 		await waitForProgramStatus(tui, { state: "idle", app: "volt" });
 		await waitForScreen(tui, "faux-1");
 		expect(tui.terminal.programResumeReports).toEqual([]);
+	});
+});
+
+describe("the TUI's working directory (OSC 7)", () => {
+	/** The local path each OSC 7 report names; every report names this host. */
+	function reportedPaths(tui: TuiModeFixture): string[] {
+		const prefix = `file://${hostname()}/`;
+		return tui.terminal.workingDirectoryReports.map((href) => {
+			expect(href.startsWith(prefix)).toBe(true);
+			return fileURLToPath(`file:///${href.slice(prefix.length)}`);
+		});
+	}
+
+	it("reports the conversation's directory once it shows, and the process's own as it stops", async () => {
+		const { harness, tui } = await start();
+		await vi.waitFor(() => expect(reportedPaths(tui)).toEqual([harness.startup.cwd]), { timeout: 10_000 });
+
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(reportedPaths(tui)).toEqual([harness.startup.cwd, process.cwd()]);
+	});
+
+	it("reports nothing when terminal.reportWorkingDirectory is off", async () => {
+		const { tui } = await start({ globalSettings: { terminal: { reportWorkingDirectory: false } } });
+		await waitForScreen(tui, "faux-1");
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(tui.terminal.workingDirectoryReports).toEqual([]);
+	});
+
+	it("follows terminal.reportWorkingDirectory into a project whose settings turn it off", async () => {
+		const { harness, tui } = await start();
+		await vi.waitFor(() => expect(reportedPaths(tui)).toEqual([harness.startup.cwd]), { timeout: 10_000 });
+
+		const other = mkdtempSync(join(tmpdir(), "volt-tui-osc7-"));
+		try {
+			mkdirSync(join(other, ".volt"));
+			writeFileSync(
+				join(other, ".volt", "settings.json"),
+				JSON.stringify({ terminal: { reportWorkingDirectory: false } }),
+			);
+			const manager = await SessionManager.create(other, harness.sessionDir);
+			await manager.logWriter.appendSessionInfo("there");
+			const ref = manager.getSessionRef();
+			if (!ref) throw new Error("The session is not stored");
+			await manager.closePersistence();
+			expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
+
+			// Off there: the process's own directory stands in place of a report.
+			await vi.waitFor(() => expect(reportedPaths(tui).at(-1)).toBe(process.cwd()), { timeout: 10_000 });
+		} finally {
+			rmSync(other, { recursive: true, force: true });
+		}
 	});
 });
