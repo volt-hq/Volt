@@ -16,6 +16,7 @@ import { SettingsManager } from "../../../src/core/settings-manager.ts";
 import { SubagentManager } from "../../../src/core/subagents/index.ts";
 import { stopThemeWatcher } from "../../../src/core/theme/runtime.ts";
 import { main } from "../../../src/main.ts";
+import { DaemonConnector } from "../../../src/modes/interactive/daemon-connector.ts";
 import { InteractiveMode } from "../../../src/modes/interactive/interactive-mode.ts";
 import { createTestResourceLoader, registerOnCreatedModelRegistries } from "../../utilities.ts";
 import { createHarness, type Harness } from "../harness.ts";
@@ -115,6 +116,13 @@ describe("PR #329 manager ownership contract", () => {
 		process.env[ENV_SESSION_DIR] = join(harness.tempDir, `${mode}-sessions`);
 		Object.defineProperty(process.stdin, "isTTY", { configurable: true, value: true });
 		Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: true });
+		// The workspace's skills make a TUI lookup decide trust in a daemon worker first; no daemon runs here, so
+		// the untrusted project leads to the user store (restored with all mocks).
+		if (mode === "interactive") {
+			vi.spyOn(DaemonConnector.prototype, "preflightProjectTrust").mockImplementation(async () =>
+				getDefaultSessionDirPath(),
+			);
+		}
 		return [
 			...(mode === "print" ? ["--print"] : []),
 			"--offline",
