@@ -11,7 +11,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "vitest";
 import { type IrohRemoteAuditEvent, IrohRemoteAuditLogger } from "../src/core/remote/iroh/audit.ts";
 import type { IrohRemoteHostState, IrohRemoteWorkspace } from "../src/core/remote/iroh/state.ts";
@@ -528,6 +528,18 @@ describe("worktree manager (fake git)", () => {
 		expect(WORKTREE_ID_PATTERN.test("-leading")).toBe(false);
 		const path = getWorktreeCheckoutPath(agentDir, workspaceDir, "fine.1_a-b");
 		expect(path.startsWith(`${resolve(getWorktreesRoot(agentDir))}${sep}`)).toBe(true);
+	});
+
+	it("names workspace worktree directories by folder name and path hash", () => {
+		const root = resolve(getWorktreesRoot(agentDir));
+		const segment = (path: string) => relative(root, getWorkspaceWorktreesDir(agentDir, path));
+		expect(segment("/projects/team/Volt")).toMatch(/^Volt-[0-9a-f]{8}$/);
+		expect(segment("/projects/team/Volt")).toBe(segment("/projects/team/Volt/"));
+		// Paths the old dash encoding collapsed to the same name stay distinct.
+		expect(segment("/a/b-c")).not.toBe(segment("/a-b/c"));
+		expect(segment("/one/Volt")).not.toBe(segment("/two/Volt"));
+		expect(segment(`/deep/${"x".repeat(200)}`)).toMatch(/^x{48}-[0-9a-f]{8}$/);
+		expect(segment(resolve("/"))).toMatch(/^workspace-[0-9a-f]{8}$/);
 	});
 
 	it("validates git ref syntax", () => {
