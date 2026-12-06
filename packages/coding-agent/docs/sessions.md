@@ -6,7 +6,7 @@ Volt saves conversations as sessions so you can continue work, branch from earli
 
 Volt stores the sessions of every working directory in one SQLite database, `~/.volt/agent/sessions/sessions.sqlite`. When it creates a session, it records the session's directory by its real path, so a session started through a symlink belongs to the link's target. A custom `--session-dir` (or `VOLT_CODING_AGENT_SESSION_DIR`, or the `sessionDir` setting) contains its own `sessions.sqlite`. This SQLite database is the live authoritative store; sessions are addressed by stable IDs instead of live files.
 
-Project `sessionDir` applies only after project trust. In-process `--resume`, `--continue`, `--session`, `--fork`, and `--session-id` use a trusted project's store; an untrusted project's store is neither read nor written. Interactive sessions currently use only the CLI/env/user/global store, so a trusted project's `sessionDir` is not yet applied to them.
+Project `sessionDir` applies only after project trust. `--resume`, `--continue`, `--session`, `--fork`, and `--session-id` use a trusted project's store; an untrusted project's store is neither read nor written. In interactive mode, the worker that hosts a new conversation creates its session only after it decides the project's trust, and a lookup of a stored session waits for that decision first.
 
 A session ID names one session of a store, in one directory. `--session-id` with the ID of a session of another directory is refused instead of moving that session.
 

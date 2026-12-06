@@ -145,6 +145,14 @@ const REQUESTS: ByType<ControlRequest> = {
 		target: { kind: "session", sessionId: "s-1", sessionDir: "/sessions" },
 		spawn: SPAWN_OPTIONS,
 		clientKey: "tui-1",
+		projectTrust: { path: "/home/user/project", trusted: true },
+	},
+	project_trust_preflight: {
+		type: "project_trust_preflight",
+		id: "45",
+		spawn: SPAWN_OPTIONS,
+		clientKey: "tui-1",
+		workspaceRegistration: "local",
 	},
 	conversation_host_response: {
 		type: "conversation_host_response",
@@ -158,7 +166,19 @@ const REQUESTS: ByType<ControlRequest> = {
 		sessionId: "s-1",
 		request: { kind: "select", title: "Trust project folder?", options: ["Trust", "Do not trust"] },
 	},
-	worker_ready: { type: "worker_ready", id: "29", sessionId: "s-1" },
+	worker_ready: {
+		type: "worker_ready",
+		id: "29",
+		sessionId: "s-1",
+		sessionRef: { sessionDirectory: "/sessions", storeId: "store-1", sessionId: "s-1", sessionGeneration: "g-1" },
+	},
+	worker_trust_preflighted: {
+		type: "worker_trust_preflighted",
+		id: "46",
+		sessionId: "s-1",
+		sessionDir: "/home/user/project/.sessions",
+		projectTrust: { path: "/home/user/project", trusted: false },
+	},
 	worker_open_failed: {
 		type: "worker_open_failed",
 		id: "30",
@@ -327,7 +347,9 @@ const INVALID_REQUESTS: { [K in ControlRequest["type"]]?: Array<Record<string, u
 		{ spawn: { ...SPAWN_OPTIONS, session: { model: "sonnet", thinking: "huge" } } },
 		{ spawn: { ...SPAWN_OPTIONS, config: { flags: { "a=b": true } } } },
 		{ workspaceRegistration: "public" },
+		{ projectTrust: { path: "/p" } },
 	],
+	project_trust_preflight: [{ clientKey: "" }, { spawn: undefined }, { sessionDir: "/sessions" }],
 	conversation_host_response: [{ requestId: undefined }, { response: { value: 1 } }, { requestId: "x".repeat(65) }],
 	// A worker asks a TUI only questions in words: never its editor's text, a sign-in, or a dialog.
 	worker_host_request: [
@@ -336,7 +358,8 @@ const INVALID_REQUESTS: { [K in ControlRequest["type"]]?: Array<Record<string, u
 		{ request: { kind: "select", title: "t", options: [] } },
 		{ sessionId: undefined },
 	],
-	worker_ready: [{ sessionId: undefined }, { sessionId: 1 }],
+	worker_ready: [{ sessionId: undefined }, { sessionId: 1 }, { sessionRef: { sessionId: "s-1" } }],
+	worker_trust_preflighted: [{ sessionDir: undefined }, { projectTrust: { trusted: true } }],
 	worker_open_failed: [{ message: "x".repeat(1025) }, { message: 1 }, { sessionId: undefined }],
 	worker_activity: [
 		{ activeSessionIds: "s-1" },
@@ -482,6 +505,13 @@ const RESPONSES: ByType<ControlResponse> = {
 		workspaceName: "volt",
 		spawned: false,
 		ignoredOptions: ["extensions", "trust"],
+		sessionDir: "/sessions",
+	},
+	project_trust_preflighted: {
+		type: "project_trust_preflighted",
+		id: "23",
+		sessionDir: "/home/user/project/.sessions",
+		projectTrust: { path: "/home/user/project", trusted: true },
 	},
 	worker_host_response: { type: "worker_host_response", id: "21", response: { cancelled: true } },
 	worker_forward_result: {

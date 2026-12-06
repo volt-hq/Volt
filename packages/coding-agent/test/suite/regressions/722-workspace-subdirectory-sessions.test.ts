@@ -263,16 +263,17 @@ describe("#722 sessions started anywhere in a workspace", () => {
 	it("never reuse an id stored for another directory for a TUI's new conversation", async () => {
 		const f = await fixture();
 		const sibling = await terminalSession(f, f.sibling);
+		const store = getDefaultSessionDir(f.harness.agentDir);
 		const tui = await f.harness.connect("tui");
+		// The daemon checks the id in the store the TUI names (its `--session-dir`); without one, the worker chooses it.
 		await expect(
 			openDaemonConversation(tui, {
-				target: { kind: "new", sessionId: sibling.sessionId },
+				target: { kind: "new", sessionId: sibling.sessionId, sessionDir: store },
 				spawn: { env: {}, config: {}, cwd: f.subdirectory, persist: true, session: {} },
 				clientKey: "tui-722-reuse",
 			}),
 		).rejects.toSatisfy((error) => error instanceof DaemonConversationOpenError && error.code === "session_exists");
 		// The sibling's session is untouched, and still its own directory's.
-		const store = getDefaultSessionDir(f.harness.agentDir);
 		expect((await SessionManager.list(f.sibling, store)).map((session) => session.id)).toEqual([sibling.sessionId]);
 		expect(await SessionManager.list(f.subdirectory, store)).toEqual([]);
 	}, 60_000);
