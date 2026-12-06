@@ -126,13 +126,30 @@ describe("StdinBuffer", () => {
 		});
 
 		it("should flush incomplete sequence after timeout", async () => {
-			processInput("\x1b[<35");
+			processInput("\x1b[1;5");
 			assert.deepStrictEqual(emittedSequences, []);
 
 			// Wait for timeout
 			await wait(15);
 
-			assert.deepStrictEqual(emittedSequences, ["\x1b[<35"]);
+			assert.deepStrictEqual(emittedSequences, ["\x1b[1;5"]);
+		});
+
+		it("reassembles a mouse report whose tail arrives after the timeout", async () => {
+			processInput("\x1b[<35;26");
+			await wait(15);
+			assert.deepStrictEqual(emittedSequences, []);
+
+			processInput(";16Ma");
+			assert.deepStrictEqual(emittedSequences, ["\x1b[<35;26;16M", "a"]);
+		});
+
+		it("drops a timed-out mouse fragment when unrelated input follows", async () => {
+			processInput("\x1b[<3");
+			await wait(15);
+			processInput("hi");
+			processInput("5;1;1M");
+			assert.deepStrictEqual(emittedSequences, ["h", "i", "5", ";", "1", ";", "1", "M"]);
 		});
 
 		it("should flush a lone ESC as Escape when CR arrives after the timeout", async () => {
@@ -416,13 +433,13 @@ describe("StdinBuffer", () => {
 		});
 
 		it("should emit flushed data via timeout", async () => {
-			processInput("\x1b[<35");
+			processInput("\x1b[1;5");
 			assert.deepStrictEqual(emittedSequences, []);
 
 			// Wait for timeout to flush
 			await wait(15);
 
-			assert.deepStrictEqual(emittedSequences, ["\x1b[<35"]);
+			assert.deepStrictEqual(emittedSequences, ["\x1b[1;5"]);
 		});
 	});
 

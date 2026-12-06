@@ -7,7 +7,14 @@ import type { HostRequest, HostRequestKind, LiveItem, UiNodeStyledText } from "@
 import type { LiveClient, LiveUpdate } from "../../src/core/host/live-state.ts";
 
 /** Keys of the values a conversation's session feeds into its live state, beside the extensions' UI. */
-export const SESSION_FED_LIVE_KEYS: ReadonlySet<string> = new Set(["phase", "git", "prompt_cache", "usage", "intents"]);
+export const SESSION_FED_LIVE_KEYS: ReadonlySet<string> = new Set([
+	"phase",
+	"git",
+	"work_directory",
+	"prompt_cache",
+	"usage",
+	"intents",
+]);
 
 /** Styled text as plain text. */
 export function plainText(text: UiNodeStyledText): string {

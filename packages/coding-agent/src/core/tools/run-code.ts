@@ -53,7 +53,10 @@ const runCodeSchema = Type.Object({
 		description: "The script: the body of an async function, in JavaScript or erasable TypeScript",
 	}),
 	description: Type.Optional(
-		Type.String({ description: "A short label for the script, at most 80 characters, shown as its title" }),
+		Type.String({
+			description:
+				'User-facing label for what the script does, at most 80 characters (e.g. "Find open PRs that touch the remote handshake"). Shown as the call\'s title in place of the code.',
+		}),
 	),
 	timeoutMs: Type.Optional(
 		Type.Integer({
@@ -544,6 +547,7 @@ export function createRunCodeToolDefinition(
 			"Use direct calls for results you can read in full, such as one document of a few kilobytes that you must interpret, for trivial projections or filters, and for questions to the user. Stop the script for ambiguous evidence, an unfamiliar tool, or a new strategy.",
 			"Every run_code script is another model request: aim to answer from one script. Print the relevant fields, counts, and excerpts you need rather than whole tool results.",
 			"When a run_code script fails, check which nested calls completed before running it again.",
+			"Always give run_code a short description of what the script does; the user sees it as the call's title instead of the code.",
 		],
 		parameters: runCodeSchema,
 		// Sibling calls never run during a script, where a sibling MCP call would bypass the per-server limit.

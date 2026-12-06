@@ -62,6 +62,7 @@ import { handleConfigCommand, handlePackageCommand } from "./package-manager-cli
 import { handleStoreCommand } from "./store/store-cli.ts";
 import { normalizePath, resolvePath } from "./utils/paths.ts";
 import { cleanupSelfUpdateQuarantine } from "./utils/self-update-native-quarantine.ts";
+import { removeUncarriedEnvironment } from "./utils/uncarried-environment.ts";
 
 /**
  * Read all content from piped stdin.
@@ -836,12 +837,11 @@ export interface MainOptions {
 }
 
 export async function main(args: string[], options?: MainOptions) {
-	// A terminal's Program Resume (OSC 7577) token: whoever holds it can register a command the terminal runs later
-	// as the user. The protocol has a program that runs tools keep it from what it starts, so it leaves this
-	// process's environment before anything inherits it: a daemon, a worker, a tool, an editor. Only the
-	// interactive TUI keeps it, to report its own resume command.
+	// What Volt never carries, a terminal's Program Resume (OSC 7577) token among it, leaves this process's
+	// environment before anything inherits it: a daemon, a worker, a tool, an editor. Only the interactive TUI
+	// keeps the token, to report its own resume command.
 	const resumeToken = process.env.OSC7577_TOKEN;
-	delete process.env.OSC7577_TOKEN;
+	removeUncarriedEnvironment(process.env);
 	resetTimings();
 	const offlineMode = args.includes("--offline") || isTruthyEnvFlag(process.env.VOLT_OFFLINE);
 	if (offlineMode) {

@@ -24,6 +24,9 @@ const DEFAULT_SEQUENCE_TIMEOUT_MS = 50;
 const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";
+const SGR_MOUSE_PREFIX = /^\x1b\[<[\d;]*$/;
+const SGR_MOUSE_SEQUENCE = /^\x1b\[<\d+;\d+;\d+[Mm]$/;
+const SGR_MOUSE_TAIL = /^[\d;]*[Mm]/;
 
 /**
  * Check if a string is a complete escape sequence or needs more data
@@ -287,6 +290,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	private pasteMode: boolean = false;
 	private pasteBuffer: string = "";
 	private pendingKittyPrintableCodepoint: number | undefined;
+	private staleMouseFragment: string | undefined;
 
 	constructor(options: StdinBufferOptions = {}) {
 		super();
@@ -313,6 +317,17 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			}
 		} else {
 			str = data;
+		}
+
+		// Reattach the tail of a mouse report whose prefix timed out (slow transports such as SSH),
+		// so the tail is not typed into the focused input as text.
+		const staleMouseFragment = this.staleMouseFragment;
+		this.staleMouseFragment = undefined;
+		if (staleMouseFragment !== undefined) {
+			const tail = SGR_MOUSE_TAIL.exec(str)?.[0];
+			if (tail !== undefined && SGR_MOUSE_SEQUENCE.test(staleMouseFragment + tail)) {
+				str = staleMouseFragment + str;
+			}
 		}
 
 		if (str.length === 0 && this.buffer.length === 0) {
@@ -388,6 +403,13 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		if (this.buffer.length > 0) {
 			const timeoutMs = this.buffer === ESC ? this.escapeTimeoutMs : this.timeoutMs;
 			this.timeout = setTimeout(() => {
+				if (SGR_MOUSE_PREFIX.test(this.buffer)) {
+					// A partial mouse report is never a key; hold it until its tail arrives.
+					this.timeout = null;
+					this.staleMouseFragment = this.buffer;
+					this.buffer = "";
+					return;
+				}
 				const flushed = this.flush();
 
 				for (const sequence of flushed) {
@@ -433,6 +455,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.pasteMode = false;
 		this.pasteBuffer = "";
 		this.pendingKittyPrintableCodepoint = undefined;
+		this.staleMouseFragment = undefined;
 	}
 
 	getBuffer(): string {

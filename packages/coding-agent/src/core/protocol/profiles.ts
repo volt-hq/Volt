@@ -34,6 +34,7 @@ import {
 	HISTORY_PAGE_MAX_ENTRIES,
 	type HostRequestKind,
 	IROH_REMOTE_TRANSCRIPT_TEXT_MAX_SCALARS,
+	type OptInLiveValueKind,
 	PRESENTATION_MAX_SERIALIZED_BYTES,
 	PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
 	type RemoteCapability,
@@ -115,12 +116,18 @@ export interface Projection extends ProjectionBounds {
 	sourceCut(text: string): string;
 }
 
+/** What one connection's redactor asks of the connection. */
+export interface RedactorOptions {
+	/** Whether the client opted in to the live value `kind` (`hello.accepts.liveValues`); read for every frame. */
+	readonly acceptsLiveValue?: (kind: OptInLiveValueKind) => boolean;
+}
+
 export interface Profile {
 	readonly name: "local" | "remote";
 	/** What the profile's subscriptions and log reads project. */
 	readonly projection: Projection;
 	/** A redactor for one connection: every frame passes through it at the connection's send. */
-	redactor(): FrameRedactor;
+	redactor(options?: RedactorOptions): FrameRedactor;
 	readonly limits: ProfileLimits;
 	/** The host request kinds a client that accepts `accepts` is asked. */
 	hostRequests(accepts: readonly HostRequestKind[]): ReadonlySet<HostRequestKind>;
@@ -363,9 +370,12 @@ export function remoteProfile(options: RemoteProfileOptions): Profile {
 	return Object.freeze({
 		name: "remote",
 		projection,
-		redactor: () =>
+		redactor: (redactorOptions?: RedactorOptions) =>
 			createRemoteRedactor({
 				...options.redaction,
+				...(redactorOptions?.acceptsLiveValue === undefined
+					? {}
+					: { acceptsLiveValue: redactorOptions.acceptsLiveValue }),
 				frameBytes: limits.frameBytes,
 				textScalars: projection.textScalars,
 				assistantSnapshotBytes: limits.assistantSnapshotBytes,

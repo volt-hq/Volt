@@ -56,20 +56,17 @@ const MAX_RECOVERY_CHECKOUTS = 32;
 const RECOVERY_PURGE_MARKER = ".volt-safe-to-purge.json";
 
 /**
- * Encode a workspace path into the per-workspace worktrees directory segment,
- * reusing the `--<encoded-cwd>--` scheme from the session dirs so the layout
- * survives workspace renames. Long encodings are shortened with a hash suffix
- * to stay clear of Windows MAX_PATH limits.
+ * Name the per-workspace worktrees directory `<basename>-<hash>`: the
+ * workspace folder name for readability, plus a hash of its full path so
+ * workspaces sharing a folder name never share a directory. Keyed by path, not
+ * workspace name, so renaming the workspace keeps its checkouts in place. The
+ * name is capped to stay clear of Windows MAX_PATH limits.
  */
 function getWorkspaceWorktreesSegment(workspacePath: string): string {
-	const encoded = resolve(workspacePath)
-		.replace(/^[/\\]/, "")
-		.replace(/[/\\:]/g, "-");
-	if (encoded.length <= 80) {
-		return `--${encoded}--`;
-	}
-	const digest = createHash("sha1").update(encoded).digest("hex").slice(0, 8);
-	return `--${encoded.slice(0, 72)}-${digest}--`;
+	const resolvedPath = resolve(workspacePath);
+	const name = Array.from(basename(resolvedPath)).slice(0, 48).join("") || "workspace";
+	const digest = createHash("sha256").update(resolvedPath).digest("hex").slice(0, 8);
+	return `${name}-${digest}`;
 }
 
 /** Per-workspace directory holding that workspace's worktree checkouts. */
@@ -187,7 +184,7 @@ export function resolveWorktreeParentCheckout(agentDir: string, path: string): s
 	if (relativeSegments.length < 2) {
 		return undefined;
 	}
-	// Layout: <root>/<encoded-workspace-segment>/<worktreeId>/...
+	// Layout: <root>/<workspace-segment>/<worktreeId>/...
 	const checkoutPath = join(root, relativeSegments[0] ?? "", relativeSegments[1] ?? "");
 	let gitFileContents: string;
 	try {

@@ -207,6 +207,50 @@ describe.skipIf(process.platform === "win32")("resolveDaemonEnvironment", () => 
 		expect(result.droppedVariables).toEqual(["AD_HOC_TOKEN", "LC_ALL", "TERM_PROGRAM"]);
 	});
 
+	it("keeps a terminal's resume token in the session environment from the login shell and voltd", async () => {
+		const shell = writeProfileShell(['export SAW_RESUME_TOKEN="[$OSC7577_TOKEN]"']);
+		const session: Record<string, string> = {
+			HOME: tempDir,
+			USER: "tester",
+			PATH: "/session/bin:/usr/bin:/bin",
+			OSC7577_TOKEN: "imported-terminal-token",
+		};
+
+		for (const [serviceStart, base] of [
+			[true, "service"],
+			[false, "systemd"],
+		] as const) {
+			// A service start inherits the session environment; a terminal start reads the manager's.
+			const inherited: NodeJS.ProcessEnv = serviceStart ? { ...session } : terminalEnvironment();
+			const target = { ...inherited };
+
+			const result = await resolveDaemonEnvironment({
+				target,
+				inherited,
+				platform: "linux",
+				serviceStart,
+				shell,
+				readSessionEnvironment: async () => ({ ...session }),
+			});
+
+			expect(result.status, base).toMatchObject({ source: "login-shell", base });
+			expect(target.SAW_RESUME_TOKEN, base).toBe("[]");
+			expect(target, base).not.toHaveProperty("OSC7577_TOKEN");
+		}
+	});
+
+	it("drops a resume token the login shell's profile exports", async () => {
+		const shell = writeProfileShell(['export OSC7577_TOKEN="from-profile"']);
+		const inherited = terminalEnvironment();
+		const target = { ...inherited };
+
+		const result = await resolveDaemonEnvironment({ target, inherited, platform: "darwin", shell });
+
+		expect(result.status).toMatchObject({ source: "login-shell" });
+		expect(target.FROM_DOTFILES).toBe("1");
+		expect(target).not.toHaveProperty("OSC7577_TOKEN");
+	});
+
 	it("reads the session environment only for Linux terminal starts", async () => {
 		const shell = writeProfileShell();
 		const readSessionEnvironment = vi.fn(async () => ({ PATH: "/manager/bin" }));

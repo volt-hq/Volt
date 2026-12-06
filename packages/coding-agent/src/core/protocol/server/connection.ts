@@ -70,6 +70,8 @@ import {
 	type KnownQueryErrorCode,
 	type KnownRejectionCode,
 	LogSessionIdSchema,
+	OPT_IN_LIVE_VALUE_KINDS,
+	type OptInLiveValueKind,
 	PROTOCOL_VERSION,
 	QUERY_FRAME_SCHEMAS,
 	RELAY_INTENT_NAMES,
@@ -174,6 +176,7 @@ const RESERVED: ReadonlySet<string> = new Set(RESERVED_FRAME_TYPES);
 const RELAY_INTENTS: ReadonlySet<string> = new Set(RELAY_INTENT_NAMES);
 const RELAY_QUERIES: ReadonlySet<string> = new Set(RELAY_QUERY_NAMES);
 const HOST_REQUESTS: ReadonlySet<string> = new Set(HOST_REQUEST_KINDS);
+const OPT_IN_LIVE_VALUES: ReadonlySet<string> = new Set(OPT_IN_LIVE_VALUE_KINDS);
 
 export interface ProtocolPeer {
 	readonly name: string;
@@ -561,7 +564,9 @@ export function serveConnection(
 	const redirectClient = options.redirect !== undefined;
 	const anchor = options.anchor ?? !redirectClient;
 	const server = options.server ?? { name: "volt", version: VERSION };
-	const redactor = profile.redactor();
+	/** The opt-in live values the client's hello named; a remote client receives only these. */
+	let liveValues: ReadonlySet<OptInLiveValueKind> = new Set();
+	const redactor = profile.redactor({ acceptsLiveValue: (kind) => liveValues.has(kind) });
 	/** The outcome window scope of a connection without a host. */
 	const outcomeScope = {};
 	/** Where the editor text a move leaves for the client waits: for whichever connection of a client the host knows shows the target. */
@@ -1559,6 +1564,10 @@ export function serveConnection(
 		// A newer client may name kinds this host does not know: it is never asked those.
 		accepts = profile.hostRequests(
 			frame.accepts.hostRequests.filter((kind): kind is HostRequestKind => HOST_REQUESTS.has(kind)),
+		);
+		// Likewise for live values: a kind this host does not know is never sent.
+		liveValues = new Set(
+			(frame.accepts.liveValues ?? []).filter((kind): kind is OptInLiveValueKind => OPT_IN_LIVE_VALUES.has(kind)),
 		);
 		let joined: Promise<void>;
 		if (home && host) {

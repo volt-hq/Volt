@@ -149,7 +149,7 @@ import { killTrackedDetachedChildren } from "../../utils/shell.ts";
 import { ensureTool } from "../../utils/tools-manager.ts";
 import { checkForNewVoltVersion, type LatestVoltRelease } from "../../utils/version-check.ts";
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
-import { footerViewModel } from "./client/footer-model.ts";
+import { footerViewModel, shownWorkDirectory } from "./client/footer-model.ts";
 import { type Delivery, type InputDiagnostic, type Interruptible, TuiInput } from "./client/input.ts";
 import {
 	entryTree,
@@ -1362,11 +1362,12 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Update terminal title with session name and cwd, unless an extension set
-	 * one; without the cwd yet, once it is known.
+	 * Update terminal title with session name and the directory the
+	 * conversation works in, unless an extension set one; without the directory
+	 * yet, once it is known.
 	 */
 	private updateTerminalTitle(): void {
-		const cwd = this.catalogs.conversationInfo?.cwd;
+		const cwd = shownWorkDirectory(this.store, this.catalogs)?.path;
 		if (this.extensionTitle !== undefined || cwd === undefined) return;
 		const cwdBasename = path.basename(cwd);
 		const sessionName = this.store.state.name;
@@ -2328,6 +2329,10 @@ export class InteractiveMode {
 			case "live":
 				this.liveView.apply(change);
 				if (!this.connected || this.store.conversation === undefined) return;
+				if (change.reset || change.items.some((item) => "key" in item && item.key === "work_directory")) {
+					this.updateTerminalTitle();
+					this.syncWorkingDirectory();
+				}
 				this.transcript.sync(change.items);
 				this.syncStatus();
 				return;
@@ -4063,16 +4068,18 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Report the shown conversation's directory to the terminal (OSC 7), so a
-	 * new tab or split opens there, when `terminal.reportWorkingDirectory` is
-	 * on: from the catalogs, read again after each move to another
-	 * conversation (`/resume`, `/worktree`). While the directory is unread, the
-	 * last report stands; the TUI reports the process's own directory again
-	 * when it stops (a quit or a suspend).
+	 * Report the directory the shown conversation works in to the terminal
+	 * (OSC 7), so a new tab or split opens there, when
+	 * `terminal.reportWorkingDirectory` is on: the worktree the live
+	 * `work_directory` value names while the agent works in one, else the
+	 * starting directory from the catalogs, read again after each move to
+	 * another conversation (`/resume`, `/worktree`). While the directory is
+	 * unread, the last report stands; the TUI reports the process's own
+	 * directory again when it stops (a quit or a suspend).
 	 */
 	private syncWorkingDirectory(): void {
 		if (this.settingsManager.getReportWorkingDirectory()) {
-			const cwd = this.catalogs.conversationInfo?.cwd;
+			const cwd = shownWorkDirectory(this.store, this.catalogs)?.path;
 			if (cwd === undefined) return;
 			this.reportedWorkingDirectory = cwd;
 		} else {

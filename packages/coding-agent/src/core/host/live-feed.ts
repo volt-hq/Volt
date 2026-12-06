@@ -1,6 +1,6 @@
 /**
  * What feeds a conversation's live state from its session (RFC §6.1): the
- * run phase, Git and prompt-cache status, token use, the intents whose
+ * run phase, work directory, Git and prompt-cache status, token use, the intents whose
  * availability follows the conversation, the streaming assistant message,
  * running tools, and the MCP server calls they make. Each value is set when
  * it changes; streaming items are published as the session emits them and
@@ -376,6 +376,14 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			case "git_context_changed":
 				update("git", () => ({ kind: "git", gitContext: event.gitContext }));
 				return;
+			case "work_directory_changed":
+				update("work_directory", () => ({
+					kind: "work_directory",
+					path: event.path,
+					...(event.worktreeRoot === undefined ? {} : { worktreeRoot: event.worktreeRoot }),
+					...(event.worktreeId === undefined ? {} : { worktreeId: event.worktreeId }),
+				}));
+				return;
 			case "prompt_cache_changed":
 				update("prompt_cache", () => ({ kind: "prompt_cache", promptCache: event.promptCache }));
 				return;
@@ -426,6 +434,15 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 	updateIntents();
 	updateUsage();
 	update("git", () => ({ kind: "git", gitContext: session.gitContext.getSnapshot() }));
+	update("work_directory", () => {
+		const state = session.workDirectoryState;
+		return {
+			kind: "work_directory",
+			path: session.workDirectory,
+			...(state?.worktreeRoot === undefined ? {} : { worktreeRoot: state.worktreeRoot }),
+			...(state?.worktreeId === undefined ? {} : { worktreeId: state.worktreeId }),
+		};
+	});
 	update("prompt_cache", () => ({ kind: "prompt_cache", promptCache: session.getPromptCacheStatus() ?? null }));
 	// A subscription the conversation opens with is the `resources` query's to tell.
 	void usesAnthropicSubscription(session, session.model).then(

@@ -5,6 +5,7 @@ import { basename } from "node:path";
 import type { DaemonEnvironmentStatus } from "@hansjm10/volt-protocol/daemon-control";
 import { isStandaloneBinary } from "../config.ts";
 import { killProcessTree } from "../utils/shell.ts";
+import { removeUncarriedEnvironment } from "../utils/uncarried-environment.ts";
 
 export type { DaemonEnvironmentStatus } from "@hansjm10/volt-protocol/daemon-control";
 
@@ -26,6 +27,10 @@ export type { DaemonEnvironmentStatus } from "@hansjm10/volt-protocol/daemon-con
  *   available; the platform default PATH plus a small session allowlist.
  * Both start paths then converge on the environment a new terminal would have,
  * without the starting terminal's one-off exports.
+ *
+ * A session environment can hold what Volt never carries (a terminal's resume
+ * token, imported with the rest of a terminal's environment). Neither the login
+ * shell nor the environment voltd adopts gets it back.
  */
 
 export const DAEMON_ENVIRONMENT_TIMEOUT_MS = 10_000;
@@ -195,6 +200,7 @@ function createShellBase(
 	const defaultPath = platform === "darwin" ? DARWIN_DEFAULT_PATH : POSIX_DEFAULT_PATH;
 	if (serviceStart || sessionEnvironment) {
 		const environment: NodeJS.ProcessEnv = { ...(serviceStart ? inherited : sessionEnvironment) };
+		removeUncarriedEnvironment(environment);
 		environment.PATH ||= defaultPath;
 		return { base: serviceStart ? "service" : "systemd", environment };
 	}
@@ -371,6 +377,8 @@ function composeEnvironment(resolved: Record<string, string>, inherited: NodeJS.
 	for (const name of [...SHELL_STATE_VARIABLES, ...HELPER_VARIABLES]) {
 		delete environment[name];
 	}
+	// A profile can export it again, for example by sourcing a saved session environment.
+	removeUncarriedEnvironment(environment);
 	return environment;
 }
 

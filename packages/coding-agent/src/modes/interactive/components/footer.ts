@@ -91,8 +91,10 @@ export interface FooterUsage {
 
 /** What the footer shows: the conversation's workspace, model, usage, and status items. */
 export interface FooterViewModel {
-	/** The conversation's working directory; empty until it is known. */
+	/** The directory the conversation works in; empty until it is known. */
 	readonly cwd: string;
+	/** The directory the conversation started in, while it works in a worktree elsewhere. */
+	readonly worktreeOf?: string;
 	/** The Git branch, `detached`, or null outside a repository. */
 	readonly gitBranch: string | null;
 	readonly sessionName: string | null;
@@ -177,10 +179,13 @@ export class FooterComponent implements Component {
 		const fastModeEnabled = view.fastMode;
 
 		const cwd = view.cwd;
+		const home = process.env.HOME || process.env.USERPROFILE;
 		const workspace =
 			width < 100
 				? basename(resolve(cwd)) || cwd
-				: formatCwdForFooter(cwd, process.env.HOME || process.env.USERPROFILE);
+				: view.worktreeOf === undefined
+					? formatCwdForFooter(cwd, home)
+					: `${formatCwdForFooter(cwd, home)} (worktree of ${formatCwdForFooter(view.worktreeOf, home)})`;
 		const workspaceParts = [workspace];
 		if (view.gitBranch) workspaceParts.push(view.gitBranch);
 		if (view.sessionName) workspaceParts.push(view.sessionName);

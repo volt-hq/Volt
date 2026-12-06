@@ -8,8 +8,9 @@
  * the keyboard from an empty editor and send their actions as intents.
  */
 
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -818,6 +819,54 @@ describe("the TUI's working directory (OSC 7)", () => {
 		tui.mode.stop("resume-hint");
 		await tui.terminal.flush();
 		expect(reportedPaths(tui)).toEqual([harness.startup.cwd, process.cwd()]);
+	});
+
+	it("follows the agent's worktree moves in the footer, the terminal title, and the report", async () => {
+		const root = realpathSync(mkdtempSync(join(tmpdir(), "volt-tui-wt-")));
+		try {
+			const home = join(root, "repo");
+			const worktree = join(root, "repo-feature");
+			mkdirSync(home);
+			const git = (...args: string[]) => execFileSync("git", args, { cwd: home, stdio: "ignore" });
+			git("init", "-q", "-b", "main");
+			writeFileSync(join(home, "README.md"), "home\n");
+			git("add", ".");
+			git("-c", "user.name=Volt Test", "-c", "user.email=test@volt.invalid", "commit", "-q", "-m", "init");
+			git("worktree", "add", "-q", "-b", "feature", worktree);
+			// The footer names directories under the home directory with `~`.
+			vi.stubEnv("HOME", root);
+			vi.stubEnv("USERPROFILE", root);
+
+			const { harness, tui } = await start({ startup: { cwd: home } });
+			const titles: string[] = [];
+			const setTitle = tui.terminal.setTitle.bind(tui.terminal);
+			vi.spyOn(tui.terminal, "setTitle").mockImplementation((title) => {
+				titles.push(title);
+				setTitle(title);
+			});
+			await vi.waitFor(() => expect(reportedPaths(tui)).toEqual([home]), { timeout: 10_000 });
+			await waitForScreen(tui, "~/repo");
+
+			const move = async (args: { action: "enter" | "exit"; path?: string }) => {
+				harness.faux.setResponses([
+					fauxAssistantMessage(fauxToolCall("worktree", args), { stopReason: "toolUse" }),
+					fauxAssistantMessage("moved"),
+				]);
+				await harness.startup.session.prompt("move");
+			};
+
+			await move({ action: "enter", path: worktree });
+			await vi.waitFor(() => expect(reportedPaths(tui).at(-1)).toBe(worktree), { timeout: 10_000 });
+			await waitForScreen(tui, "~/repo-feature (worktree of ~/repo)");
+			expect(titles.at(-1)).toMatch(/ - repo-feature$/);
+
+			await move({ action: "exit" });
+			await vi.waitFor(() => expect(reportedPaths(tui).at(-1)).toBe(home), { timeout: 10_000 });
+			await waitForScreenWithout(tui, "worktree of");
+			expect(titles.at(-1)).toMatch(/ - repo$/);
+		} finally {
+			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+		}
 	});
 
 	it("reports nothing when terminal.reportWorkingDirectory is off", async () => {
