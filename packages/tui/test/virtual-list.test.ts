@@ -200,6 +200,23 @@ describe("VirtualList", () => {
 		list.dispose();
 	});
 
+	it("measures dirty rows beyond the layout budget in idle batches", async () => {
+		const rows = makeRows(600, () => 1);
+		// Zero estimates make `settle` wait until the first refinement pass has measured every row.
+		const list = new VirtualList(rowsOf(rows), { estimatedRowHeight: 0 });
+		screen(list, 20, 2);
+		await settle(list, 600);
+
+		for (const row of rows.slice(100, 500)) {
+			row.lines = 2;
+			list.markDirty(row.key);
+		}
+		assert.deepStrictEqual(screen(list, 20, 2), ["r0:0", "r1:0"]);
+		assert.ok(list.lineCount < 1000);
+		await settle(list, 1000);
+		list.dispose();
+	});
+
 	it("re-measures every row after markAllDirty", async () => {
 		const rows = makeRows(30, () => 1);
 		const list = new VirtualList(rowsOf(rows));
@@ -256,6 +273,22 @@ describe("VirtualList", () => {
 		assert.strictEqual(list.isFollowingEnd, false);
 		list.scrollToStart();
 		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r0:1", "r1:0", "r1:1"]);
+		list.dispose();
+	});
+
+	it("lets a scroll before the next layout override a pending scrollToEnd", () => {
+		const list = new VirtualList(rowsOf(makeRows(10, () => 2)), { follow: "end" });
+		screen(list, 20, 4);
+		list.scrollToEnd();
+		list.scrollBy(-3);
+		assert.deepStrictEqual(screen(list, 20, 4), ["r6:1", "r7:0", "r7:1", "r8:0"]);
+		assert.strictEqual(list.scrollTop, 13);
+		assert.strictEqual(list.isFollowingEnd, false);
+
+		list.scrollToEnd();
+		list.scrollTo(5);
+		assert.deepStrictEqual(screen(list, 20, 4), ["r2:1", "r3:0", "r3:1", "r4:0"]);
+		assert.strictEqual(list.isFollowingEnd, false);
 		list.dispose();
 	});
 

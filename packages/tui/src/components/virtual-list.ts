@@ -349,6 +349,7 @@ export class VirtualList implements Component, ListLayoutState {
 		this.setAnchorAt(next);
 		this.followingEnd = nextFollowingEnd;
 		this.followSuppressedAtEnd = nextFollowSuppressedAtEnd;
+		if (next !== maxScrollTop) this.endRequested = false;
 		if (next !== current) this.scrollbarVisibility.markActivity(this.isOverflowing);
 		this.requestRenderCallback?.();
 	}
@@ -364,6 +365,7 @@ export class VirtualList implements Component, ListLayoutState {
 		this.setAnchorAt(next);
 		this.followingEnd = this.followEnd && next === maxScrollTop;
 		this.followSuppressedAtEnd = false;
+		if (next !== maxScrollTop) this.endRequested = false;
 		if (moved !== 0) this.scrollbarVisibility.markActivity(this.isOverflowing);
 		if (moved !== 0 || this.followingEnd !== wasFollowingEnd) this.requestRenderCallback?.();
 		return requested - moved;
@@ -678,8 +680,15 @@ export class VirtualList implements Component, ListLayoutState {
 		if (position !== undefined) this.scheduleRefinement();
 	}
 
-	/** Next row without an exact height at `width`, alternating below and above the anchor. */
+	/**
+	 * Next row without an exact height at `width`: rows marked dirty first, since the refinement cursors may have
+	 * already passed them, then rows alternating below and above the anchor.
+	 */
 	private nextInexactPosition(width: number): number | undefined {
+		for (const row of this.pendingRows) {
+			const position = this.keyIndex.get(row.key);
+			if (position !== undefined) return position;
+		}
 		while (this.refineDown < this.rows.length || this.refineUp >= 0) {
 			if (this.refineDown < this.rows.length) {
 				const position = this.refineDown++;
