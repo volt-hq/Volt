@@ -82,11 +82,12 @@ export default async function setup(project: TestProject): Promise<() => Promise
 		await bundleSessionStoreWorker(sessionStoreWorkerBundle);
 		// Compile the shared Jiti source cache before parallel workers contend for
 		// CPU. CLI behavior tests keep their existing per-process deadlines.
+		// A lone `--version` returns before the app loads, so a second flag takes the full startup path.
 		const warmupDir = resolve(agentDir, "source-cli-warmup");
 		await mkdir(warmupDir, { mode: 0o700 });
 		await promisify(execFile)(
 			process.execPath,
-			[fileURLToPath(new URL("./source-cli-runner.mjs", import.meta.url)), "--version"],
+			[fileURLToPath(new URL("./source-cli-runner.mjs", import.meta.url)), "--offline", "--version"],
 			{
 				cwd: warmupDir,
 				env: {
