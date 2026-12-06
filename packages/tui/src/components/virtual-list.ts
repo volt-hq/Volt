@@ -378,15 +378,41 @@ export class VirtualList implements Component, ListLayoutState {
 	scrollBy(lines: number): number {
 		const requested = Number.isFinite(lines) ? Math.trunc(lines) : 0;
 		if (requested === 0) return 0;
-		const maxScrollTop = this.maxScrollTop;
-		const start = this.scrollTop;
-		const next = Math.max(0, Math.min(maxScrollTop, start + requested));
-		const moved = next - start;
+		const width = this.width;
+		const last = this.rows.length - 1;
+		const height = this.currentViewportHeight;
 		const wasFollowingEnd = this.followingEnd;
-		this.setAnchorAt(next);
-		this.followingEnd = this.followEnd && next === maxScrollTop;
+		let moved = 0;
+		let atEnd = true;
+		if (width === undefined || last < 0) {
+			this.setAnchorAt(0);
+		} else {
+			// Walk from the first line in view rather than resolving `scrollTop + lines` through the height index:
+			// rows the walk crosses may only have estimated heights, so each one is measured first.
+			const measure = (position: number): number => this.rowHeight(this.rows[position]!, width);
+			let [position, offset] = this.viewStart(last, height, measure);
+			offset += requested;
+			while (offset < 0 && position > 0) offset += measure(--position);
+			while (position < last && offset >= measure(position)) offset -= measure(position++);
+			moved = requested;
+			if (offset < 0) {
+				moved -= offset;
+				offset = 0;
+			}
+			let below = -offset;
+			for (let next = position; next <= last && below <= height; next++) below += measure(next);
+			atEnd = below <= height;
+			if (below < height) {
+				// Past the end: stop where the last line is at the bottom.
+				if (requested > 0) moved = Math.max(0, moved - (height - below));
+				[position, offset] = this.fillFromEnd(last, height, measure);
+			}
+			this.anchor = this.rows[position];
+			this.anchorOffset = offset;
+		}
+		this.followingEnd = this.followEnd && atEnd;
 		this.followSuppressedAtEnd = false;
-		if (next !== maxScrollTop) this.endRequested = false;
+		if (!atEnd) this.endRequested = false;
 		if (moved !== 0) this.scrollbarVisibility.markActivity(this.isOverflowing);
 		if (moved !== 0 || this.followingEnd !== wasFollowingEnd) this.requestRenderCallback?.();
 		return requested - moved;
@@ -470,28 +496,7 @@ export class VirtualList implements Component, ListLayoutState {
 			return { frame: createRenderFrame([]), lineOffset: 0 };
 		}
 
-		let startPosition: number;
-		let startOffset: number;
-		if (this.followingEnd || this.endRequested) {
-			[startPosition, startOffset] = this.fillFromEnd(last, height, fresh);
-		} else {
-			startPosition = this.anchorPosition() ?? 0;
-			startOffset = this.anchorOffset;
-			// A row above may have shrunk past the offset: carry it into the following rows.
-			while (startPosition < last && startOffset >= fresh(startPosition).lines.length) {
-				startOffset -= fresh(startPosition).lines.length;
-				startPosition++;
-			}
-			startOffset = Math.max(0, Math.min(startOffset, fresh(startPosition).lines.length - 1));
-			let below = -startOffset;
-			for (let position = startPosition; position <= last && below < height; position++) {
-				below += fresh(position).lines.length;
-			}
-			if (below < height) {
-				// The content below the anchor no longer fills the viewport: keep the end at the bottom.
-				[startPosition, startOffset] = this.fillFromEnd(last, height, fresh);
-			}
-		}
+		const [startPosition, startOffset] = this.viewStart(last, height, (position) => fresh(position).lines.length);
 		this.endRequested = false;
 		this.anchor = this.rows[startPosition];
 		this.anchorOffset = startOffset;
@@ -547,11 +552,27 @@ export class VirtualList implements Component, ListLayoutState {
 		this.anchorOffset = Math.max(0, line - this.index.prefix(position));
 	}
 
+	/**
+	 * First row and line offset in view: the anchor, or the end when following it or when the content below the
+	 * anchor no longer fills a viewport of `height`.
+	 */
+	private viewStart(last: number, height: number, measure: (position: number) => number): [number, number] {
+		if (this.followingEnd || this.endRequested) return this.fillFromEnd(last, height, measure);
+		let position = this.anchorPosition() ?? 0;
+		let offset = this.anchorOffset;
+		// A row above may have shrunk past the offset: carry it into the following rows.
+		while (position < last && offset >= measure(position)) offset -= measure(position++);
+		offset = Math.max(0, Math.min(offset, measure(position) - 1));
+		let below = -offset;
+		for (let next = position; next <= last && below < height; next++) below += measure(next);
+		return below < height ? this.fillFromEnd(last, height, measure) : [position, offset];
+	}
+
 	/** First row and line offset that put the last line at the bottom of a viewport of `height`. */
-	private fillFromEnd(last: number, height: number, fresh: (position: number) => RenderFrame): [number, number] {
+	private fillFromEnd(last: number, height: number, measure: (position: number) => number): [number, number] {
 		let remaining = height;
 		for (let position = last; position >= 0; position--) {
-			const rowHeight = fresh(position).lines.length;
+			const rowHeight = measure(position);
 			if (rowHeight >= remaining) return [position, rowHeight - remaining];
 			remaining -= rowHeight;
 		}
@@ -609,6 +630,11 @@ export class VirtualList implements Component, ListLayoutState {
 			if (position !== undefined && this.rows[position] === row) this.index.set(position, frame.lines.length);
 		}
 		return frame;
+	}
+
+	/** Exact height of a row at `width`, rendering it only when that height is not known. */
+	private rowHeight(row: RowState, width: number): number {
+		return row.heights.get(width) ?? this.renderRow(row, width).lines.length;
 	}
 
 	private rowFrame(row: RowState, width: number): RenderFrame {

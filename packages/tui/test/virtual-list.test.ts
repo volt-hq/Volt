@@ -429,6 +429,44 @@ describe("VirtualList", () => {
 		list.dispose();
 	});
 
+	it("scrolls by exact lines through rows that only have estimated heights", () => {
+		const rows = makeRows(600, () => 5);
+		const list = new VirtualList(rowsOf(rows), { follow: "end" });
+		assert.deepStrictEqual(screen(list, 20, 3), ["r599:2", "r599:3", "r599:4"]);
+		// The layout budget measures the leading rows, so the rows above the tail still have estimated heights.
+		assert.strictEqual(rows[598]!.renders, 0);
+
+		assert.strictEqual(list.scrollBy(-1), 0);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r599:1", "r599:2", "r599:3"]);
+		assert.strictEqual(list.scrollBy(-3), 0);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r598:3", "r598:4", "r599:0"]);
+		assert.strictEqual(list.scrollBy(-10), 0);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r596:3", "r596:4", "r597:0"]);
+
+		// The unused delta counts exact lines, and reaching the end resumes following it.
+		assert.strictEqual(list.scrollBy(100), 86);
+		assert.strictEqual(list.isFollowingEnd, true);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r599:2", "r599:3", "r599:4"]);
+		list.dispose();
+	});
+
+	it("scrolls up by exact lines after a width change shrinks the rows above", async () => {
+		const rows = makeRows(50, () => 1, 40);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 20, 3);
+		await settle(list, 100);
+		list.scrollTo(40);
+		assert.deepStrictEqual(screen(list, 20, 3), ["r20:0", "r20:1", "r21:0"]);
+
+		// Rows above keep their two-line height from width 20 as an estimate; they are one line at width 40.
+		assert.deepStrictEqual(screen(list, 40, 3), ["r20:0", "r21:0", "r22:0"]);
+		assert.strictEqual(list.scrollBy(-1), 0);
+		assert.deepStrictEqual(screen(list, 40, 3), ["r19:0", "r20:0", "r21:0"]);
+		assert.strictEqual(list.scrollBy(-1000), -981);
+		assert.deepStrictEqual(screen(list, 40, 3), ["r0:0", "r1:0", "r2:0"]);
+		list.dispose();
+	});
+
 	it("lets a scroll before the next layout override a pending scrollToEnd", () => {
 		const list = new VirtualList(rowsOf(makeRows(10, () => 2)), { follow: "end" });
 		screen(list, 20, 4);
