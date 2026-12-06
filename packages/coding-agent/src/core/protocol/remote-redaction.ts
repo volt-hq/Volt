@@ -147,11 +147,12 @@ function patchBetween(held: LiveValue, next: LiveValue): UiPatchOp[] | undefined
 
 /**
  * Whether a remote client never receives `value`: a user shell command's
- * output (`bash` is a local intent), or a provider sign-in or secret input,
- * which the host asks only of the local client that started it.
+ * output (`bash` is a local intent), the conversation's work directory (a
+ * host path the remote contract does not carry), or a provider sign-in or
+ * secret input, which the host asks only of the local client that started it.
  */
 function isLocalOnlyValue(value: LiveValue): boolean {
-	if (value.kind === "bash") return true;
+	if (value.kind === "bash" || value.kind === "work_directory") return true;
 	if (value.kind !== "host_request") return false;
 	const request = value.request;
 	return request.kind === "provider_auth" || (request.kind === "input" && request.secret === true);

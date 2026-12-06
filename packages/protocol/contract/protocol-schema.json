@@ -13682,7 +13682,7 @@
 		},
 		"LiveKey": {
 			"type": "string",
-			"pattern": "^(?:(?:phase|git|prompt_cache|usage|intents|presence|ext_title|bash)|(?:host_request|work)/[^\\u0000-\\u001f\\u007f]{1,256}|(?:ext_status|ext_panel)/(?!(?:volt|core|builtin|host|ext)/)[a-z0-9][a-z0-9-]{0,63}/[^\\u0000-\\u001f\\u007f]{1,128})$",
+			"pattern": "^(?:(?:phase|git|work_directory|prompt_cache|usage|intents|presence|ext_title|bash)|(?:host_request|work)/[^\\u0000-\\u001f\\u007f]{1,256}|(?:ext_status|ext_panel)/(?!(?:volt|core|builtin|host|ext)/)[a-z0-9][a-z0-9-]{0,63}/[^\\u0000-\\u001f\\u007f]{1,128})$",
 			"x-volt-expected": "be a live key"
 		},
 		"LivePatchKey": {
@@ -13737,6 +13737,9 @@
 				},
 				{
 					"$ref": "#/$defs/LiveValue.git"
+				},
+				{
+					"$ref": "#/$defs/LiveValue.work_directory"
 				},
 				{
 					"$ref": "#/$defs/LiveValue.prompt_cache"
@@ -14140,6 +14143,26 @@
 						}
 					},
 					"additionalProperties": false
+				}
+			},
+			"additionalProperties": false
+		},
+		"LiveValue.work_directory": {
+			"type": "object",
+			"required": [
+				"kind",
+				"path"
+			],
+			"properties": {
+				"kind": {
+					"type": "string",
+					"const": "work_directory"
+				},
+				"path": {
+					"type": "string"
+				},
+				"worktreeRoot": {
+					"type": "string"
 				}
 			},
 			"additionalProperties": false

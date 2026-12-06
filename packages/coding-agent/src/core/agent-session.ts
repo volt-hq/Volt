@@ -196,6 +196,8 @@ export type AgentSessionEvent =
 	| { type: "thinking_level_changed"; level: ThinkingLevel }
 	| { type: "planning_state_changed"; planning: PlanningState }
 	| { type: "git_context_changed"; gitContext: RpcGitContext | null }
+	/** The conversation's work directory ({@link AgentSession.workDirectory}) moved; `worktreeRoot` names the worktree it works in. */
+	| { type: "work_directory_changed"; path: string; worktreeRoot?: string }
 	| { type: "prompt_cache_changed"; promptCache: PromptCacheStatus | null }
 	| { type: "fast_mode_changed"; enabled: boolean }
 	| {
@@ -596,6 +598,12 @@ export class AgentSession {
 				}),
 			retargetTools: (workRoot) => this._tools.retargetWorkDirectory(workRoot),
 			gitContextChanged: (gitContext) => this._events.emit({ type: "git_context_changed", gitContext }),
+			workDirectoryChanged: (state) =>
+				this._events.emit({
+					type: "work_directory_changed",
+					path: state?.path ?? this._cwd,
+					...(state?.worktreeRoot === undefined ? {} : { worktreeRoot: state.worktreeRoot }),
+				}),
 		});
 		this._modelRegistry = config.modelRegistry;
 		this._planning = new SessionPlanning({

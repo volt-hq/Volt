@@ -634,6 +634,26 @@ describe("remote redaction of local-only live values", () => {
 		expect(redactor.redact(live(3, [{ type: "clear", key: "bash" }]))).toBeUndefined();
 	});
 
+	it("never sends the conversation's work directory, which a strict app build cannot read", () => {
+		const redactor = redactorFor(workspacePath);
+		const workDirectory = { kind: "work_directory" as const, path: hostFile, worktreeRoot: hostFile };
+		const reset = redactor.redact(
+			live(
+				1,
+				[
+					{ type: "set", key: "work_directory", value: workDirectory },
+					{ type: "set", key: "ext_status/ci/s", value: status },
+				],
+				true,
+			),
+		);
+		expect(items(reset)).toEqual([{ type: "set", key: "ext_status/ci/s", value: status }]);
+		expect(
+			redactor.redact(live(2, [{ type: "set", key: "work_directory", value: { ...workDirectory, path: "/x" } }])),
+		).toBeUndefined();
+		expect(redactor.redact(live(3, [{ type: "clear", key: "work_directory" }]))).toBeUndefined();
+	});
+
 	it("never sends a provider sign-in or a secret input, nor their clears", () => {
 		const redactor = redactorFor(workspacePath);
 		const signIn: LiveItem = {

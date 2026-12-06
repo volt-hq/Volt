@@ -144,6 +144,7 @@ Keyed values (`value.kind` is the key's family):
 | `phase` | `{busy, operation: turn|compaction|navigation|host|null, run?: {startedAt}, compaction?: {reason, startedAt}, retry?: {attempt, maxAttempts, retryAt?, error?}}`: the conversation's single busy state. `retry.retryAt` is when the next attempt starts after its backoff (Unix ms), and `retry.error` what failed the attempt before it. |
 | `usage` | `{tokens: {input, output, cacheRead, cacheWrite, total}, cost, contextUsage?: {tokens, contextWindow, percent}}`. |
 | `git` | `{gitContext}`: path-free Git metadata of the working tree, or `null`. |
+| `work_directory` | `{path, worktreeRoot?}`: the directory the conversation works in, where its tools run and what `git` describes. Its starting directory unless the agent's `worktree` tool moved it into a Git worktree, which `worktreeRoot` then names. Local clients only. |
 | `prompt_cache` | `{promptCache}`: the current model's prompt-cache retention, or `null`. |
 | `intents` | `{availability: [{name, enabled, reason?, state?}]}`: the intents whose availability and state follow the conversation (`set_fast_mode`, `set_agent_mode`, `set_auto_compaction`, `set_compaction_threshold`, `discard_client_input`). |
 | `work/<id>` | `{workId, progress?, detail?, output?: {bytes}}`: work this host runs (a job, subagent, review, approved host action, or extension work), set while its executor runs and cleared once it detaches; never output (`work_output` reads it). The client fold's `work` holds the items themselves. |

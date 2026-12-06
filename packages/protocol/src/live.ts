@@ -13,7 +13,7 @@
  * and a gap in `seq` means the client must resubscribe after its position.
  *
  * Keys name a value family and, for keyed families, an id:
- * `phase`, `git`, `prompt_cache`, `usage`, `intents`, `presence`, `ext_title`, `bash`, or
+ * `phase`, `git`, `work_directory`, `prompt_cache`, `usage`, `intents`, `presence`, `ext_title`, `bash`, or
  * `host_request/<requestId>`, `ext_status/<extension>/<name>`,
  * `ext_panel/<extension>/<name>`, `work/<workId>`. A value's `kind` is its
  * key's family, and an extension's status items and panels are keyed by its
@@ -313,6 +313,16 @@ export const LiveGitValueSchema = Type.Object(
 	closed,
 );
 
+/**
+ * The directory the conversation works in: where its tools run and what its
+ * Git context observes. Its starting directory unless the agent moved it into
+ * a Git worktree, which `worktreeRoot` then names. Local clients only.
+ */
+export const LiveWorkDirectoryValueSchema = Type.Object(
+	{ kind: Type.Literal("work_directory"), path: Type.String(), worktreeRoot: Type.Optional(Type.String()) },
+	closed,
+);
+
 /** The current model's prompt-cache retention; null when nothing is cached. */
 export const LivePromptCacheValueSchema = Type.Object(
 	{ kind: Type.Literal("prompt_cache"), promptCache: Type.Union([RpcPromptCacheStatusSchema, Type.Null()]) },
@@ -444,6 +454,7 @@ export const LiveBashValueSchema = Type.Object(
 export const LIVE_VALUE_SCHEMAS = {
 	phase: LivePhaseValueSchema,
 	git: LiveGitValueSchema,
+	work_directory: LiveWorkDirectoryValueSchema,
 	prompt_cache: LivePromptCacheValueSchema,
 	usage: LiveUsageValueSchema,
 	intents: LiveIntentsValueSchema,
@@ -461,6 +472,7 @@ export type LiveValueKind = keyof typeof LIVE_VALUE_SCHEMAS;
 export const LiveValueSchema = Type.Union([
 	LivePhaseValueSchema,
 	LiveGitValueSchema,
+	LiveWorkDirectoryValueSchema,
 	LivePromptCacheValueSchema,
 	LiveUsageValueSchema,
 	LiveIntentsValueSchema,
@@ -478,6 +490,7 @@ export type LiveValue = Static<typeof LiveValueSchema>;
 export const LIVE_SINGLETON_KINDS = [
 	"phase",
 	"git",
+	"work_directory",
 	"prompt_cache",
 	"usage",
 	"intents",
