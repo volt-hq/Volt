@@ -5343,14 +5343,14 @@ export class InteractiveMode {
 		this.ui.setFocus(bar);
 	}
 
-	private closeTranscriptViewer(): void {
+	private closeTranscriptViewer(startRenderer = true): void {
 		const viewer = this.transcriptViewer;
 		if (!viewer) return;
 		this.transcriptViewer = undefined;
 		// The viewer's search shows as an overlay, which would keep the renderer from switching.
 		while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
 		this.activeView = viewer.returnView;
-		this.switchTuiMode("regular");
+		this.switchTuiMode("regular", startRenderer);
 		this.ui.setFocus(viewer.returnFocus);
 	}
 
@@ -8257,8 +8257,9 @@ export class InteractiveMode {
 		this.retryCountdown?.dispose();
 		this.retryCountdown = undefined;
 		if (this.isInitialized) {
-			// The viewer is regular mode's: Volt exits as regular mode does.
-			this.closeTranscriptViewer();
+			// The viewer is regular mode's: Volt exits as regular mode does, through a main screen renderer that never starts.
+			// Starting it would send the terminal queries whose replies nobody reads.
+			this.closeTranscriptViewer(false);
 			this.stopInteractiveTui(fullscreenExitOutput);
 			this.isInitialized = false;
 		}

@@ -168,6 +168,23 @@ describe("the transcript's rows", () => {
 		expect(shown).not.toContain("Transcript ·");
 	});
 
+	it("exits from the /transcript viewer as regular mode does, without starting the terminal again", async () => {
+		const tui = await start("regular", 2);
+		const access = tui.mode as unknown as ModeAccess;
+		await waitForScreen(tui, "answer 2 line two");
+		await tui.submit("/transcript");
+		await waitForScreen(tui, "Transcript", "answer 2 line two");
+		const terminalStart = vi.spyOn(tui.terminal, "start");
+
+		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		expect(terminalStart).not.toHaveBeenCalled();
+		expect(access.renderer.mode).toBe("regular");
+		const left = tui.screen();
+		expect(left).toContain("answer 2 line two");
+		expect(left).not.toContain("Transcript ·");
+	});
+
 	it("toggles tool output and thinking blocks from the /transcript viewer, which stays open", async () => {
 		const tui = await start("regular", 1, seedShellCall);
 		const access = tui.mode as unknown as ModeAccess;
