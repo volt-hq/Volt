@@ -435,6 +435,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			return;
 		}
 
+		// The document goes to the main screen: render it with the capabilities the alternate screen overrode.
+		const capabilityRestore = this.restoreSavedCapabilities();
 		let documentLines: string[] | undefined;
 		let transcriptError: unknown;
 		let transcriptFailed = false;
@@ -468,22 +470,26 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			outputFailed = true;
 		}
 
-		let capabilityError: unknown;
-		let capabilityRestoreFailed = false;
-		if (this.savedCapabilities) {
-			const savedCapabilities = this.savedCapabilities;
-			this.savedCapabilities = undefined;
-			try {
-				setCapabilities(savedCapabilities);
-			} catch (error) {
-				capabilityError = error;
-				capabilityRestoreFailed = true;
-			}
-		}
-
 		if (transcriptFailed) throw transcriptError;
 		if (outputFailed) throw outputError;
-		if (capabilityRestoreFailed) throw capabilityError;
+		if (capabilityRestore?.failed) throw capabilityRestore.error;
+	}
+
+	/**
+	 * Restore the capabilities the alternate screen overrode, then invalidate cached frames rendered without them,
+	 * such as image fallbacks. Returns the error to rethrow once the terminal is restored.
+	 */
+	private restoreSavedCapabilities(): { failed: true; error: unknown } | undefined {
+		const savedCapabilities = this.savedCapabilities;
+		if (!savedCapabilities) return undefined;
+		this.savedCapabilities = undefined;
+		try {
+			setCapabilities(savedCapabilities);
+			this.invalidate();
+		} catch (error) {
+			return { failed: true, error };
+		}
+		return undefined;
 	}
 
 	/** Lines of a frame as the main screen shows them after the alternate screen: no zone marks, cursor, or overflow. */
@@ -502,10 +508,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		let transcriptFailed = false;
 		let outputError: unknown;
 		let outputFailed = false;
+		let capabilityRestore: { failed: true; error: unknown } | undefined;
 		try {
-			this.terminal.write(
-				`${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}${END_SYNCHRONIZED_OUTPUT}${DISABLE_AUTOWRAP}`,
-			);
+			try {
+				this.terminal.write(
+					`${BEGIN_SYNCHRONIZED_OUTPUT}${EXIT_ALT_SCREEN}${END_SYNCHRONIZED_OUTPUT}${DISABLE_AUTOWRAP}`,
+				);
+			} finally {
+				// The transcript goes to the main screen: render it with the capabilities the alternate screen overrode.
+				capabilityRestore = this.restoreSavedCapabilities();
+			}
 			const width = Math.max(1, this.terminal.columns);
 			try {
 				for (const frame of transcript(width)) {
@@ -523,22 +535,9 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			outputFailed = true;
 		}
 
-		let capabilityError: unknown;
-		let capabilityRestoreFailed = false;
-		if (this.savedCapabilities) {
-			const savedCapabilities = this.savedCapabilities;
-			this.savedCapabilities = undefined;
-			try {
-				setCapabilities(savedCapabilities);
-			} catch (error) {
-				capabilityError = error;
-				capabilityRestoreFailed = true;
-			}
-		}
-
 		if (transcriptFailed) throw transcriptError;
 		if (outputFailed) throw outputError;
-		if (capabilityRestoreFailed) throw capabilityError;
+		if (capabilityRestore?.failed) throw capabilityRestore.error;
 	}
 
 	protected override onTerminalCapabilitiesChanged(): void {

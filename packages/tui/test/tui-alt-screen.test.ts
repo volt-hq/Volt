@@ -844,15 +844,64 @@ describe("TuiAltScreen", () => {
 			);
 			tui.start();
 			await terminal.waitForRender();
+			const fullscreenEvents = terminal.events.slice();
 			tui.stop();
 			assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b_G")));
 			assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b]133;")));
-			assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b]1337;File=")));
-			assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes("[Image:")));
+			assert.ok(
+				fullscreenEvents.every((event) => event.type !== "write" || !event.data.includes("\x1b]1337;File=")),
+			);
+			assert.ok(fullscreenEvents.some((event) => event.type === "write" && event.data.includes("[Image:")));
 		} finally {
 			resetCapabilitiesCache();
 		}
 	});
+
+	for (const exit of ["document", "exit transcript"] as const) {
+		it(`draws iTerm2 images in the ${exit} written to the main screen`, async () => {
+			setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+			try {
+				const terminal = new RecordingTerminal(20, 3);
+				const tui = new TuiAltScreen(terminal);
+				const image = new Image(
+					"AAAA",
+					"image/png",
+					{ fallbackColor: (value) => value },
+					{ filename: "example.png" },
+					{ widthPx: 10, heightPx: 10 },
+				);
+				// A parent that caches its frame, as transcript rows do: fullscreen caches the fallback.
+				let cached: { width: number; frame: RenderFrame } | undefined;
+				const row = {
+					render: (width: number) => {
+						if (cached?.width !== width) cached = { width, frame: image.render(width) };
+						return cached.frame;
+					},
+					invalidate: () => {
+						cached = undefined;
+						image.invalidate();
+					},
+				};
+				tui.addChild(row);
+				tui.start();
+				await terminal.waitForRender();
+				assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes("[Image:")));
+				const eventsBefore = terminal.events.length;
+				tui.stop(exit === "exit transcript" ? { exitTranscript: (width) => [row.render(width)] } : {});
+
+				const writes = terminal.events
+					.slice(eventsBefore)
+					.flatMap((event) => (event.type === "write" ? [event.data] : []));
+				const exitIndex = writes.findIndex((data) => data.includes("\x1b[?1049l"));
+				assert.ok(exitIndex >= 0);
+				const mainScreen = writes.slice(exitIndex).join("");
+				assert.ok(mainScreen.includes("\x1b]1337;File="), JSON.stringify(mainScreen));
+				assert.ok(!mainScreen.includes("[Image:"), JSON.stringify(mainScreen));
+			} finally {
+				resetCapabilitiesCache();
+			}
+		});
+	}
 
 	it("clears stale iTerm2 image placements when they leave the viewport", async () => {
 		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
