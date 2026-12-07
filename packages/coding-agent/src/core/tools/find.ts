@@ -5,7 +5,7 @@ import { type Static, Type } from "typebox";
 import { spawnProcess } from "../../utils/child-process.ts";
 import { ensureTool, getToolPath } from "../../utils/tools-manager.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { pathExists, resolveToCwd } from "./path-utils.ts";
+import { pathExists, resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentFind } from "./query-presenters.ts";
 import { getRepositoryObservationContext, RepositoryObservationError } from "./repository-observation.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -97,6 +97,8 @@ const defaultFindOperations: FindOperations = {
 export interface FindToolOptions {
 	/** Custom operations for find. Default: local filesystem plus fd */
 	operations?: FindOperations;
+	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
+	shellPath?: string;
 }
 
 export function createFindToolDefinition(
@@ -104,6 +106,7 @@ export function createFindToolDefinition(
 	options?: FindToolOptions,
 ): ToolDefinition<typeof findSchema, FindToolDetails | undefined> {
 	const customOps = options?.operations;
+	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
 		name: "find",
 		label: "find",
@@ -143,7 +146,7 @@ export function createFindToolDefinition(
 
 				(async () => {
 					try {
-						const searchPath = resolveToCwd(searchDir || ".", cwd);
+						const searchPath = resolveToCwd(searchDir || ".", cwd, shell);
 						const effectiveLimit = limit ?? DEFAULT_LIMIT;
 						const ops = customOps ?? defaultFindOperations;
 

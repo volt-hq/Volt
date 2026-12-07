@@ -6,7 +6,7 @@ import { type Static, Type } from "typebox";
 import { spawnProcess } from "../../utils/child-process.ts";
 import { ensureTool, getToolPath } from "../../utils/tools-manager.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { resolveToCwd } from "./path-utils.ts";
+import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentGrep } from "./query-presenters.ts";
 import { getRepositoryObservationContext, RepositoryObservationError } from "./repository-observation.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -61,6 +61,8 @@ const defaultGrepOperations: GrepOperations = {
 export interface GrepToolOptions {
 	/** Custom operations for grep. Default: local filesystem plus ripgrep */
 	operations?: GrepOperations;
+	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
+	shellPath?: string;
 }
 
 export function createGrepToolDefinition(
@@ -68,6 +70,7 @@ export function createGrepToolDefinition(
 	options?: GrepToolOptions,
 ): ToolDefinition<typeof grepSchema, GrepToolDetails | undefined> {
 	const customOps = options?.operations;
+	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
 		name: "grep",
 		label: "grep",
@@ -132,7 +135,7 @@ export function createGrepToolDefinition(
 							return;
 						}
 
-						const searchPath = resolveToCwd(searchDir || ".", cwd);
+						const searchPath = resolveToCwd(searchDir || ".", cwd, shell);
 						const ops = customOps ?? defaultGrepOperations;
 						let isDirectory: boolean;
 						try {

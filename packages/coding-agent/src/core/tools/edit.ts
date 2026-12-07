@@ -16,7 +16,7 @@ import {
 	stripBom,
 } from "./edit-diff.ts";
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
-import { resolveToCwd } from "./path-utils.ts";
+import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentEdit } from "./presenters.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -84,6 +84,8 @@ export interface EditToolOptions {
 	operations?: EditOperations;
 	/** Optional post-edit diagnostics provider (e.g. LSP). Failures are ignored. */
 	diagnosticsProvider?: ToolDiagnosticsProvider;
+	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
+	shellPath?: string;
 }
 
 function isEditLikeItem(item: unknown): item is Edit {
@@ -145,6 +147,7 @@ export function createEditToolDefinition(
 	options?: EditToolOptions,
 ): ToolDefinition<typeof editSchema, EditToolDetails | undefined> {
 	const ops = options?.operations ?? defaultEditOperations;
+	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
 		name: "edit",
 		label: "edit",
@@ -162,7 +165,7 @@ export function createEditToolDefinition(
 		prepareArguments: prepareEditArguments,
 		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, _ctx?) {
 			const { path, edits } = validateEditInput(input);
-			const absolutePath = resolveToCwd(path, cwd);
+			const absolutePath = resolveToCwd(path, cwd, shell);
 
 			return withFileMutationQueue(absolutePath, async () => {
 				// Do not reject from an abort event listener here: that would release the

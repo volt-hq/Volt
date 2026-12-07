@@ -44,6 +44,8 @@ export interface CodeModeHostTool {
 export interface CodeModeDispatchHost {
 	/** The session's working directory. */
 	readonly cwd: string;
+	/** The bash tool's shell, through which file tools resolve POSIX absolute paths (see `ToolPathShell`); undefined is the default shell. */
+	readonly shellPath?: string;
 	isToolActive(name: string): boolean;
 	/** The registered tool of that name and its trust, read together from the same registry. */
 	tool(name: string): CodeModeHostTool | undefined;
@@ -80,9 +82,11 @@ export function codeModeDispatchHostOf(
 	tools: SessionToolRuntime,
 	turnPolicy: SessionTurnPolicy,
 	cwd: string,
+	shellPath?: string,
 ): CodeModeDispatchHost {
 	return {
 		cwd,
+		shellPath,
 		isToolActive: (name) => tools.isToolActive(name),
 		tool: (name) => {
 			const tool = tools.registeredTool(name);
@@ -301,7 +305,7 @@ export function createCodeModeCallHandler(
 			{ name: toolName, trustedBuiltin: registered.trustedBuiltin },
 			input,
 			{ executed, reviewed },
-			{ cwd: host.cwd, images: call.images, maxValueBytes: call.maxValueBytes },
+			{ cwd: host.cwd, shellPath: host.shellPath, images: call.images, maxValueBytes: call.maxValueBytes },
 		);
 	};
 }

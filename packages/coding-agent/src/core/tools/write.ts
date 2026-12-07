@@ -6,7 +6,7 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import type { LspOperationMetadata } from "../lsp/outcome.ts";
 import { collectToolDiagnostics, type ToolDiagnosticsProvider } from "./diagnostics-provider.ts";
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
-import { resolveToCwd } from "./path-utils.ts";
+import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentWrite } from "./presenters.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -44,6 +44,8 @@ export interface WriteToolOptions {
 	operations?: WriteOperations;
 	/** Optional post-write diagnostics provider (e.g. LSP). Failures are ignored. */
 	diagnosticsProvider?: ToolDiagnosticsProvider;
+	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
+	shellPath?: string;
 }
 
 export function createWriteToolDefinition(
@@ -51,6 +53,7 @@ export function createWriteToolDefinition(
 	options?: WriteToolOptions,
 ): ToolDefinition<typeof writeSchema, WriteToolDetails | undefined> {
 	const ops = options?.operations ?? defaultWriteOperations;
+	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
 		name: "write",
 		label: "write",
@@ -66,7 +69,7 @@ export function createWriteToolDefinition(
 			_onUpdate?,
 			_ctx?,
 		) {
-			const absolutePath = resolveToCwd(path, cwd);
+			const absolutePath = resolveToCwd(path, cwd, shell);
 			const dir = dirname(absolutePath);
 			return withFileMutationQueue(absolutePath, async () => {
 				// Do not reject from an abort event listener here: that would release the
