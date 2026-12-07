@@ -13,7 +13,7 @@ import { basename, dirname, extname, isAbsolute, relative, resolve } from "node:
 import { fileURLToPath } from "node:url";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { HostActions } from "../session/host-actions.ts";
-import type { ToolDiagnosticsProvider } from "../tools/diagnostics-provider.ts";
+import type { ToolDiagnosticsProvider, ToolMutationBaseline } from "../tools/diagnostics-provider.ts";
 import type { LspNavigationProvider } from "../tools/lsp.ts";
 import type { LspClient, LspDiagnostic, LspDiagnosticResult, LspPosition, LspRange } from "./client.ts";
 import type { LspLaunchSource } from "./command-resolver.ts";
@@ -31,6 +31,7 @@ import {
 } from "./diagnostic-feedback.ts";
 import { isManagedLspObservation, recordManagedLspLocations, recordManagedLspSymbols } from "./managed-observation.ts";
 import {
+	type LspBaselineEvidence,
 	LspOperationError,
 	type LspProjectContext,
 	type LspResult,
@@ -129,6 +130,12 @@ interface LspOperationResult extends LspResult {
 }
 
 type LspClientErrorResult = { retry: true } | { retry: false; message?: string; failure?: LspResult };
+
+/** Pre-mutation findings for the mutated file, with the content they describe when established. */
+interface CollectedBaseline {
+	evidence: LspBaselineEvidence;
+	findings?: { diagnostics: LspDiagnostic[]; content: string };
+}
 
 const MAX_REFERENCES = 50;
 const MAX_SYMBOL_LINES = 200;
@@ -701,6 +708,12 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	/**
 	 * Collect diagnostics for a file that was just written.
 	 *
+	 * Reports only findings the mutation introduced, compared against the file's
+	 * findings for its `before` content. That baseline reuses the publication for
+	 * that content when the server already holds it, and otherwise syncs it and
+	 * collects once before the new content. Without `before`, findings are
+	 * compared against earlier deliveries and may be pre-existing.
+	 *
 	 * Also reports other open files that went from clean to failing as a result
 	 * of this change (best-effort: depends on the server republishing for open
 	 * documents within the settle window).
@@ -708,11 +721,16 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	 * Returns structured evidence even when display text is suppressed for a
 	 * clean/skipped check or an already reported failure transition.
 	 */
-	async getDiagnostics(absolutePath: string, content: string, signal?: AbortSignal): Promise<LspResult> {
+	async getDiagnostics(
+		absolutePath: string,
+		content: string,
+		before?: ToolMutationBaseline,
+		signal?: AbortSignal,
+	): Promise<LspResult> {
 		const sequence = ++this.feedbackSequence;
 		return this.runOperation(
 			absolutePath,
-			() => this.getDiagnosticsOperation(absolutePath, content, sequence, signal),
+			() => this.getDiagnosticsOperation(absolutePath, content, before, sequence, signal),
 			true,
 		);
 	}
@@ -720,6 +738,7 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	private async getDiagnosticsOperation(
 		absolutePath: string,
 		content: string,
+		before: ToolMutationBaseline | undefined,
 		sequence: number,
 		signal?: AbortSignal,
 	): Promise<LspOperationResult> {
@@ -769,9 +788,11 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 				});
 			}
 			const cleanBefore = this.collectCleanOpenDocuments(key, client, absolutePath);
+			let baseline: CollectedBaseline;
 			let diagnostics: LspDiagnosticResult;
 			try {
 				await this.core.ensureStarted(server, key, client, signal);
+				baseline = await this.collectBaseline(client, absolutePath, before, signal);
 				diagnostics = await client.getDiagnostics(
 					absolutePath,
 					content,
@@ -820,6 +841,15 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 					displayPath: this.displayPath(absolutePath),
 					diagnostics: diagnostics.diagnostics,
 					freshness: diagnostics.freshness,
+					...(baseline.findings
+						? {
+								baseline: {
+									diagnostics: baseline.findings.diagnostics,
+									before: baseline.findings.content,
+									after: content,
+								},
+							}
+						: {}),
 				});
 			}
 			// Even when the target timed out, independent current publications can
@@ -850,6 +880,7 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 			return {
 				...evidence,
 				projectContext,
+				baseline: baseline.evidence,
 				diagnosticsText,
 				text:
 					diagnosticsText ||
@@ -858,6 +889,47 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 		}
 
 		return lspResult("unavailable", "", { reason: "disposed" });
+	}
+
+	/**
+	 * Findings for the mutated file's pre-mutation content. A failed collection
+	 * leaves the baseline unavailable; the check then proceeds without one.
+	 */
+	private async collectBaseline(
+		client: LspClient,
+		absolutePath: string,
+		before: ToolMutationBaseline | undefined,
+		signal?: AbortSignal,
+	): Promise<CollectedBaseline> {
+		const evidence = (source: LspBaselineEvidence["source"], durationMs = 0, diagnosticCount = 0) => ({
+			source,
+			durationMs,
+			diagnosticCount,
+		});
+		if (!before) return { evidence: evidence("unavailable") };
+		if (before.kind === "absent")
+			return { evidence: evidence("new-file"), findings: { diagnostics: [], content: "" } };
+		const published = client.getContentPublication(absolutePath, before.content);
+		if (published)
+			return {
+				evidence: evidence("publication", 0, published.diagnostics.length),
+				findings: { diagnostics: published.diagnostics, content: before.content },
+			};
+		const startedAt = performance.now();
+		const result = await client.getDiagnostics(
+			absolutePath,
+			before.content,
+			this.config.settleMs,
+			this.config.firstSettleMs,
+			signal,
+		);
+		const durationMs = performance.now() - startedAt;
+		if (!lspSucceeded(result) || result.epoch !== client.getDiagnosticEpoch())
+			return { evidence: evidence("unavailable", durationMs) };
+		return {
+			evidence: evidence("collection", durationMs, result.diagnostics.length),
+			findings: { diagnostics: result.diagnostics, content: before.content },
+		};
 	}
 
 	/** Stop this view. A shared core keeps running until its last lease is released. */

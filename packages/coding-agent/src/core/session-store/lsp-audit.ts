@@ -47,6 +47,8 @@ export interface LspAuditTotals {
 	reasons: Counts;
 	freshness: Counts;
 	sources: Counts;
+	/** Automatic checks by how their pre-mutation baseline was established. */
+	baselines: Counts;
 	startupFailures: number;
 	diagnosticCount: number;
 	resultCount: number;
@@ -96,6 +98,8 @@ export interface LspAuditReport {
 		warm: Percentiles;
 		startup: Percentiles;
 		notStartedOrUnknown: Percentiles;
+		/** Time automatic checks spent collecting a pre-mutation baseline. */
+		baselineCollection: Percentiles;
 	};
 	latencyDefinition: string;
 	uninstrumented: { explicit: number; automaticChecksUnknown: number; outcome: "unknown" };
@@ -132,6 +136,7 @@ const outcomes = new Set([
 ]);
 const freshnessValues = new Set(["fresh", "unverified", "stale", "unknown"]);
 const sources = new Set(["pull", "push", "cache", "none"]);
+const baselineSources = new Set(["publication", "collection", "new-file", "unavailable"]);
 
 function totals(): LspAuditTotals {
 	return {
@@ -143,6 +148,7 @@ function totals(): LspAuditTotals {
 		reasons: {},
 		freshness: {},
 		sources: {},
+		baselines: {},
 		startupFailures: 0,
 		diagnosticCount: 0,
 		resultCount: 0,
@@ -190,8 +196,26 @@ function metadata(value: string | null): LspOperationMetadata | undefined {
 		)
 	)
 		return undefined;
+	const baseline = data.baseline as Record<string, unknown> | null | undefined;
+	const validBaseline =
+		typeof baseline === "object" &&
+		baseline !== null &&
+		baselineSources.has(String(baseline.source)) &&
+		["durationMs", "diagnosticCount"].every(
+			(key) => typeof baseline[key] === "number" && Number.isFinite(baseline[key]) && (baseline[key] as number) >= 0,
+		);
+	const { baseline: _baseline, ...rest } = data;
 	return {
-		...data,
+		...rest,
+		...(validBaseline
+			? {
+					baseline: {
+						source: baseline.source,
+						durationMs: baseline.durationMs,
+						diagnosticCount: baseline.diagnosticCount,
+					},
+				}
+			: {}),
 		action: actions.has(String(data.action)) ? String(data.action) : "unknown",
 		reason: token(data.reason),
 		language: token(data.language),
@@ -209,6 +233,7 @@ function accumulate(target: LspAuditTotals, operation: LspOperationMetadata, max
 		[target.reasons, operation.reason],
 		[target.freshness, operation.freshness],
 		[target.sources, operation.source],
+		...(operation.baseline ? ([[target.baselines, operation.baseline.source]] as const) : []),
 	] as const) {
 		increment(counts, Object.hasOwn(counts, key) || Object.keys(counts).length < maxGroups ? key : "other");
 	}
@@ -362,9 +387,10 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 			warm: percentiles([]),
 			startup: percentiles([]),
 			notStartedOrUnknown: percentiles([]),
+			baselineCollection: percentiles([]),
 		},
 		latencyDefinition:
-			"Nearest-rank percentiles of recorded durations. Cold means coldStartMs > 0; warm requires successful/completed server work or a diagnostic source, with no recorded startup. Skips and other uncertain zero-startup attempts are notStartedOrUnknown, not warm. Startup failures count affected operations, not distinct process launches.",
+			"Nearest-rank percentiles of recorded durations. Cold means coldStartMs > 0; warm requires successful/completed server work or a diagnostic source, with no recorded startup. Skips and other uncertain zero-startup attempts are notStartedOrUnknown, not warm. Startup failures count affected operations, not distinct process launches. baselineCollection is the part of an automatic check spent collecting pre-edit diagnostics when no current publication existed; it is included in that check's duration.",
 		uninstrumented: { explicit: 0, automaticChecksUnknown: 0, outcome: "unknown" },
 		contextOnly: {
 			grepResults: 0,
@@ -527,7 +553,8 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 		cold: number[] = [],
 		warm: number[] = [],
 		startup: number[] = [],
-		notStartedOrUnknown: number[] = [];
+		notStartedOrUnknown: number[] = [],
+		baselineCollection: number[] = [];
 	for (const candidate of candidates.values()) {
 		if (!candidate.inScope) continue;
 		const { operation, sessionKey, session } = candidate;
@@ -551,6 +578,7 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 			if (key === "other") hitLimit("groups");
 		}
 		durations.push(operation.durationMs);
+		if (operation.baseline?.source === "collection") baselineCollection.push(operation.baseline.durationMs);
 		if (operation.coldStartMs > 0) {
 			cold.push(operation.durationMs);
 			startup.push(operation.coldStartMs);
@@ -580,6 +608,7 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 		warm: percentiles(warm),
 		startup: percentiles(startup),
 		notStartedOrUnknown: percentiles(notStartedOrUnknown),
+		baselineCollection: percentiles(baselineCollection),
 	};
 	return report;
 }

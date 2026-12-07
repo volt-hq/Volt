@@ -885,6 +885,25 @@ export class LspClient {
 		return this.getPublicationSnapshot(absolutePath)?.diagnostics;
 	}
 
+	/**
+	 * The last publication computed for exactly `content`, the synced content of the
+	 * document: current, or published for the synced version. A versioned one stays
+	 * valid for that content after other documents sync, though their changes may
+	 * not be reflected yet.
+	 */
+	getContentPublication(absolutePath: string, content: string): LspPublicationSnapshot | undefined {
+		const key = normalizeUri(pathToFileURL(absolutePath).toString());
+		const entry = this.published.get(key);
+		const document = this.documents.get(key);
+		if (!this.isAlive || !entry || document?.content !== content) return undefined;
+		if (entry.epoch !== this.diagnosticEpoch && entry.version !== document.version) return undefined;
+		return {
+			diagnostics: entry.diagnostics,
+			freshness: entry.version === undefined ? "unverified" : "fresh",
+			epoch: entry.epoch,
+		};
+	}
+
 	/** Each file carries its own confidence; an edited file cannot vouch for its dependents. */
 	getPublicationSnapshot(absolutePath: string): LspPublicationSnapshot | undefined {
 		const key = normalizeUri(pathToFileURL(absolutePath).toString());

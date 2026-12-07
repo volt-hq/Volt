@@ -107,7 +107,7 @@ describe("manager-owned startup lifecycle", () => {
 		const { value, path } = manager(["--init-error"]);
 		const controller = new AbortController();
 		controller.abort();
-		expect(await value.getDiagnostics(path, "symbol\n", controller.signal)).toMatchObject({
+		expect(await value.getDiagnostics(path, "symbol\n", undefined, controller.signal)).toMatchObject({
 			outcome: "cancelled",
 			reason: "aborted",
 			coldStartMs: 0,
@@ -123,7 +123,7 @@ describe("manager-owned startup lifecycle", () => {
 		for (let attempt = 1; attempt <= 3; attempt++) {
 			const controller = new AbortController();
 			const spy = cancelAtStartup(controller);
-			expect(await value.getDiagnostics(path, "symbol\n", controller.signal)).toMatchObject({
+			expect(await value.getDiagnostics(path, "symbol\n", undefined, controller.signal)).toMatchObject({
 				outcome: "cancelled",
 			});
 			await expect
@@ -148,7 +148,7 @@ describe("manager-owned startup lifecycle", () => {
 		const controller = new AbortController();
 		cancelAtStartup(controller);
 		const [cancelled, active] = await Promise.all([
-			value.getDiagnostics(path, "symbol\n", controller.signal),
+			value.getDiagnostics(path, "symbol\n", undefined, controller.signal),
 			value.hover(path, "symbol"),
 		]);
 		expect(cancelled).toMatchObject({ outcome: "cancelled" });
@@ -173,7 +173,9 @@ describe("manager-owned startup lifecycle", () => {
 		const { value, path } = manager([], 100);
 		const controller = new AbortController();
 		cancelAtStartup(controller);
-		expect(await value.getDiagnostics(path, "symbol\n", controller.signal)).toMatchObject({ outcome: "cancelled" });
+		expect(await value.getDiagnostics(path, "symbol\n", undefined, controller.signal)).toMatchObject({
+			outcome: "cancelled",
+		});
 		await expect
 			.poll(() => value.getStatus().find((entry) => entry.name === "fake")?.serverInfo)
 			.toEqual({
@@ -196,7 +198,9 @@ describe("manager-owned startup lifecycle", () => {
 		const { value, path } = manager(["--hang-initialize"], 100);
 		const controller = new AbortController();
 		cancelAtStartup(controller);
-		expect(await value.getDiagnostics(path, "symbol\n", controller.signal)).toMatchObject({ outcome: "cancelled" });
+		expect(await value.getDiagnostics(path, "symbol\n", undefined, controller.signal)).toMatchObject({
+			outcome: "cancelled",
+		});
 		await vi.advanceTimersByTimeAsync(1000);
 		expect(value.getStatus().find((entry) => entry.name === "fake")).toMatchObject({
 			state: "starting",
@@ -225,7 +229,9 @@ describe("manager-owned startup lifecycle", () => {
 		const { value, path } = manager();
 		const controller = new AbortController();
 		cancelAtStartup(controller);
-		expect(await value.getDiagnostics(path, "symbol\n", controller.signal)).toMatchObject({ outcome: "cancelled" });
+		expect(await value.getDiagnostics(path, "symbol\n", undefined, controller.signal)).toMatchObject({
+			outcome: "cancelled",
+		});
 		exitCode = 2;
 		events.emit("exit", 2, null);
 
@@ -236,7 +242,9 @@ describe("manager-owned startup lifecycle", () => {
 			second.abort();
 			return [];
 		});
-		expect(await value.getDiagnostics(path, "symbol\n", second.signal)).toMatchObject({ outcome: "cancelled" });
+		expect(await value.getDiagnostics(path, "symbol\n", undefined, second.signal)).toMatchObject({
+			outcome: "cancelled",
+		});
 		expect(value.getStatus().find((entry) => entry.name === "fake")?.attempts).toBe(1);
 		expect(spawn).toHaveBeenCalledTimes(1);
 		stderr.end("late startup detail\n");
@@ -255,7 +263,9 @@ describe("manager-owned startup lifecycle", () => {
 		const { value, path } = manager();
 		const controller = new AbortController();
 		cancelAtStartup(controller);
-		expect(await value.getDiagnostics(path, "symbol\n", controller.signal)).toMatchObject({ outcome: "cancelled" });
+		expect(await value.getDiagnostics(path, "symbol\n", undefined, controller.signal)).toMatchObject({
+			outcome: "cancelled",
+		});
 		expect(value.restart()).toBe(1);
 		expect(await value.hover(path, "symbol")).toMatchObject({ outcome: "success" });
 		expect(value.getStatus().find((entry) => entry.name === "fake")).toMatchObject({
@@ -276,7 +286,9 @@ describe("manager-owned startup lifecycle", () => {
 			controller.abort();
 			return startup;
 		});
-		expect(await value.getDiagnostics(path, "symbol\n", controller.signal)).toMatchObject({ outcome: "cancelled" });
+		expect(await value.getDiagnostics(path, "symbol\n", undefined, controller.signal)).toMatchObject({
+			outcome: "cancelled",
+		});
 		value.dispose();
 		await expect(startup).rejects.toMatchObject({ outcome: "unavailable" });
 		expect(value.getStatus().find((entry) => entry.name === "fake")).toMatchObject({ state: "unused", attempts: 0 });

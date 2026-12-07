@@ -115,7 +115,7 @@ describe("bounded diagnostic delivery", () => {
 		const second = f.render(snapshots, 1);
 		expect(second).toContain("cross problem");
 		expect(second).toContain("unverified");
-		expect(second).not.toContain("Diagnostics (fresh)");
+		expect(second).not.toContain("Diagnostics (fresh");
 		const huge = snapshot([{ ...diagnostic, message: "界".repeat(5000) }]);
 		const bounded = f.render([huge]);
 		expect(Buffer.byteLength(bounded)).toBeLessThanOrEqual(MAX_AUTOMATIC_REPORT_BYTES);

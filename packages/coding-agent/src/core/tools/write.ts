@@ -1,10 +1,14 @@
 import type { AgentTool } from "@hansjm10/volt-agent-core";
-import { mkdir as fsMkdir, writeFile as fsWriteFile } from "fs/promises";
+import { mkdir as fsMkdir, readFile as fsReadFile, writeFile as fsWriteFile } from "fs/promises";
 import { dirname } from "path";
 import { type Static, Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { LspOperationMetadata } from "../lsp/outcome.ts";
-import { collectToolDiagnostics, type ToolDiagnosticsProvider } from "./diagnostics-provider.ts";
+import {
+	collectToolDiagnostics,
+	type ToolDiagnosticsProvider,
+	type ToolMutationBaseline,
+} from "./diagnostics-provider.ts";
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { presentWrite } from "./presenters.ts";
@@ -32,10 +36,17 @@ export interface WriteOperations {
 	writeFile: (absolutePath: string, content: string) => Promise<void>;
 	/** Create directory recursively */
 	mkdir: (dir: string) => Promise<void>;
+	/**
+	 * Read the existing file before it is replaced, rejecting with code ENOENT when
+	 * it does not exist. Lets diagnostics report only findings the write introduced;
+	 * without it, every finding may be reported as new.
+	 */
+	readFile?: (absolutePath: string) => Promise<Buffer>;
 }
 
 const defaultWriteOperations: WriteOperations = {
 	writeFile: (path, content) => fsWriteFile(path, content, "utf-8"),
+	readFile: (path) => fsReadFile(path),
 	mkdir: (dir) => fsMkdir(dir, { recursive: true }).then(() => {}),
 };
 
@@ -78,6 +89,16 @@ export function createWriteToolDefinition(
 				};
 
 				throwIfAborted();
+				let before: ToolMutationBaseline | undefined;
+				if (options?.diagnosticsProvider && ops.readFile) {
+					try {
+						before = { kind: "file", content: (await ops.readFile(absolutePath)).toString("utf-8") };
+					} catch (error) {
+						// Any other failure leaves the baseline unknown.
+						if ((error as NodeJS.ErrnoException).code === "ENOENT") before = { kind: "absent" };
+					}
+					throwIfAborted();
+				}
 				// Create parent directories if needed.
 				await ops.mkdir(dir);
 				throwIfAborted();
@@ -90,6 +111,7 @@ export function createWriteToolDefinition(
 					options?.diagnosticsProvider,
 					absolutePath,
 					content,
+					before,
 					"write",
 					signal,
 				);

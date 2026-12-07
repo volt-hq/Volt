@@ -17,7 +17,7 @@ export {
 	createBashToolDefinition,
 	createLocalBashOperations,
 } from "./bash.ts";
-export type { ToolDiagnosticsProvider } from "./diagnostics-provider.ts";
+export type { ToolDiagnosticsProvider, ToolMutationBaseline } from "./diagnostics-provider.ts";
 export {
 	createEditTool,
 	createEditToolDefinition,
