@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { deleteStoredSession } from "../src/core/session-delete.ts";
+import { SessionManager, type SessionReference } from "../src/core/session-manager.ts";
 import {
 	getScratchDirectoryName,
 	getScratchSessionsDirectory,
@@ -20,6 +22,7 @@ describe("session scratch directories", () => {
 	const open: SessionScratch[] = [];
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		vi.unstubAllEnvs();
 		for (const scratch of open.splice(0)) scratch.release();
 		for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -203,6 +206,44 @@ describe("session scratch directories", () => {
 			const scratch = openScratch({ root, sessionId: "open" });
 
 			expect(await removeSessionScratch("open", root)).toBe(false);
+			expect(existsSync(scratch.scratchDirectory)).toBe(true);
+		});
+
+		/** A stored session in a new session directory, and its released scratch directory under `root`. */
+		async function storedSessionWithScratch(
+			root: string,
+		): Promise<{ ref: SessionReference; scratch: SessionScratch }> {
+			const cwd = createRoot();
+			const sessionDir = join(cwd, "sessions");
+			const manager = await SessionManager.create(cwd, sessionDir);
+			const sessionId = manager.getSessionId();
+			try {
+				await manager.logWriter.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+			} finally {
+				await manager.closePersistence();
+			}
+			const ref = await SessionManager.findForResume(sessionDir, sessionId);
+			if (!ref) throw new Error("Expected the stored session");
+			const scratch = openScratch({ root, sessionId });
+			scratch.release();
+			return { ref, scratch };
+		}
+
+		it("removes a deleted stored session's directory under the scratch root it is given", async () => {
+			const root = createRoot();
+			const { ref, scratch } = await storedSessionWithScratch(root);
+
+			expect(await deleteStoredSession(ref, root)).toMatchObject({ deleted: true });
+			expect(existsSync(scratch.directory)).toBe(false);
+		});
+
+		it("keeps the directory when the stored session is not deleted", async () => {
+			const root = createRoot();
+			const { ref, scratch } = await storedSessionWithScratch(root);
+			// The session went away between the snapshot and the delete.
+			vi.spyOn(SessionManager, "delete").mockResolvedValue(false);
+
+			expect(await deleteStoredSession(ref, root)).toMatchObject({ deleted: false });
 			expect(existsSync(scratch.scratchDirectory)).toBe(true);
 		});
 	});
