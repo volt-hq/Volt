@@ -138,6 +138,8 @@ interface CollectedBaseline {
 }
 
 const MAX_REFERENCES = 50;
+/** Share of the settle window a pre-edit baseline may use; the post-edit collection keeps the full window. */
+const BASELINE_SETTLE_FRACTION = 0.5;
 const MAX_SYMBOL_LINES = 200;
 
 function pathEntryExists(path: string): boolean {
@@ -892,8 +894,9 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	}
 
 	/**
-	 * Findings for the mutated file's pre-mutation content. A failed collection
-	 * leaves the baseline unavailable; the check then proceeds without one.
+	 * Findings for the mutated file's pre-mutation content. A collection waits at
+	 * most half the settle window, pull requests included; a failed or cut-off
+	 * collection leaves the baseline unavailable and the check proceeds without one.
 	 */
 	private async collectBaseline(
 		client: LspClient,
@@ -915,14 +918,26 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 				evidence: evidence("publication", 0, published.diagnostics.length),
 				findings: { diagnostics: published.diagnostics, content: before.content },
 			};
-		const startedAt = performance.now();
-		const result = await client.getDiagnostics(
-			absolutePath,
-			before.content,
-			this.config.settleMs,
-			this.config.firstSettleMs,
-			signal,
+		const budgetMs = Math.round(
+			client.settleWindowMs(this.config.settleMs, this.config.firstSettleMs) * BASELINE_SETTLE_FRACTION,
 		);
+		const deadline = AbortSignal.timeout(budgetMs);
+		const startedAt = performance.now();
+		let result: LspDiagnosticResult;
+		try {
+			result = await client.getDiagnostics(
+				absolutePath,
+				before.content,
+				budgetMs,
+				budgetMs,
+				signal ? AbortSignal.any([signal, deadline]) : deadline,
+			);
+		} catch (error) {
+			// Only the caller's abort cancels the check; the baseline deadline just ends the baseline.
+			if (deadline.aborted && !signal?.aborted && lspErrorResult(error).outcome === "cancelled")
+				return { evidence: evidence("unavailable", performance.now() - startedAt) };
+			throw error;
+		}
 		const durationMs = performance.now() - startedAt;
 		if (!lspSucceeded(result) || result.epoch !== client.getDiagnosticEpoch())
 			return { evidence: evidence("unavailable", durationMs) };

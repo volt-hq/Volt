@@ -27,7 +27,7 @@ export type LspBaselineSource = "publication" | "collection" | "new-file" | "una
 
 export interface LspBaselineEvidence {
 	source: LspBaselineSource;
-	/** Time spent establishing the baseline; nonzero only for a collection. */
+	/** Time spent collecting the baseline; nonzero for any collection attempt, including a failed one recorded as `unavailable`. */
 	durationMs: number;
 	/** Baseline findings, before severity filtering. */
 	diagnosticCount: number;

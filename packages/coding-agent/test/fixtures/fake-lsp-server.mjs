@@ -11,6 +11,7 @@
 // - Cross-file rule: a document containing "CROSS" gets an error when any
 //   other open document contains "ERROR", mimicking dependency breakage.
 // - In pull mode, answers textDocument/diagnostic from the same scan.
+//   --hang-first-pull never answers the first pull request; later ones are answered.
 // - Answers definition/references/hover/documentSymbol with fixed shapes so
 //   navigation formatting can be tested.
 // - Publishes after a delay (default 50ms, configurable via --delay <ms>) to
@@ -54,6 +55,7 @@ const noPublish = process.argv.includes("--no-publish");
 const malformedPull = process.argv.includes("--malformed-pull");
 const rejectedPull = process.argv.includes("--rejected-pull");
 const hangPull = process.argv.includes("--hang-pull");
+let hangFirstPull = process.argv.includes("--hang-first-pull");
 const hangInitialize = process.argv.includes("--hang-initialize");
 const emptyCapabilities = process.argv.includes("--empty-capabilities");
 const absentCapabilities = process.argv.includes("--absent-capabilities");
@@ -708,6 +710,10 @@ function handle(message) {
 	}
 	if (method === "textDocument/diagnostic") {
 		if (hangPull) return;
+		if (hangFirstPull) {
+			hangFirstPull = false;
+			return;
+		}
 		if (malformedPull) { send({ jsonrpc: "2.0", id, result: { kind: "full", items: [{}] } }); return; }
 		if (rejectedPull) { send({ jsonrpc: "2.0", id, error: { code: -32603, message: "pull rejected" } }); return; }
 		pullRequests++;

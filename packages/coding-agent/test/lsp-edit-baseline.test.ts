@@ -14,14 +14,18 @@ afterEach(() => {
 	for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function setup(pull: boolean, serverArgs: string[] = []) {
+function setup(
+	pull: boolean,
+	serverArgs: string[] = [],
+	settle: { settleMs?: number; firstSettleMs?: number } = { settleMs: 3000 },
+) {
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "volt-edit-baseline-")));
 	roots.push(root);
 	const manager = new LspManager({
 		cwd: root,
 		config: resolveLspConfig({
 			idleShutdownMs: 0,
-			settleMs: 3000,
+			...settle,
 			servers: {
 				fake: {
 					command: [
@@ -85,6 +89,29 @@ describe.each([false, true])("automatic diagnostics against a pre-edit baseline 
 		const overwritten = await write("old.foo", "intro\nSTABLE one\n");
 		expect(overwritten?.diagnostics).toContain("1 pre-existing diagnostic not shown");
 		expect(overwritten?.diagnostics).not.toContain("found STABLE");
+	});
+});
+
+describe("pre-edit baseline collection budget", () => {
+	const settle = { settleMs: 1000, firstSettleMs: 1000 };
+
+	it("stops waiting for a pre-edit publication after half the settle window", async () => {
+		const { root, edit } = setup(false, ["--no-publish"], settle);
+		writeFileSync(join(root, "a.foo"), "STABLE one\n");
+		const details = await edit("a.foo", "STABLE one", "STABLE one\nmore");
+		expect(details?.lsp?.baseline?.source).toBe("unavailable");
+		expect(details?.lsp?.baseline?.durationMs).toBeGreaterThan(0);
+		expect(details?.lsp?.baseline?.durationMs).toBeLessThan(900);
+	});
+
+	it("bounds a hanging pre-edit pull by the same deadline and still checks the new content", async () => {
+		const { root, edit } = setup(true, ["--hang-first-pull"], settle);
+		writeFileSync(join(root, "a.foo"), "STABLE one\n");
+		const details = await edit("a.foo", "STABLE one", "STABLE one\nERROR two");
+		expect(details?.lsp?.baseline?.source).toBe("unavailable");
+		expect(details?.lsp?.baseline?.durationMs).toBeLessThan(900);
+		expect(details?.lsp).toMatchObject({ outcome: "success", source: "pull" });
+		expect(details?.diagnostics).toContain("found ERROR on line 2");
 	});
 });
 

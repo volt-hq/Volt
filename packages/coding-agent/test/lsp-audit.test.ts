@@ -250,6 +250,39 @@ describe("offline LSP audit", () => {
 		expect(files(sessionDir)).toEqual(before);
 	});
 
+	it("includes timed-out and failed baseline attempts in baseline collection latency", async () => {
+		const { db, cwd, sessionDir } = fixture();
+		session(db, "root", cwd);
+		const automatic = (id: string, baseline: LspOperationMetadata["baseline"]) =>
+			operation(id, { trigger: "edit", action: "diagnostics", resultCount: 0, baseline });
+		result(
+			db,
+			"root",
+			1,
+			"edit",
+			automatic("collected", { source: "collection", durationMs: 40, diagnosticCount: 2 }),
+		);
+		result(
+			db,
+			"root",
+			2,
+			"edit",
+			automatic("cut-off", { source: "unavailable", durationMs: 750, diagnosticCount: 0 }),
+		);
+		result(db, "root", 3, "edit", automatic("reused", { source: "publication", durationMs: 0, diagnosticCount: 1 }));
+		result(
+			db,
+			"root",
+			4,
+			"edit",
+			automatic("no-before", { source: "unavailable", durationMs: 0, diagnosticCount: 0 }),
+		);
+		db.close();
+		const report = await auditLsp({ cwd, sessionDir, now });
+		expect(report.totals.baselines).toEqual({ collection: 1, unavailable: 2, publication: 1 });
+		expect(report.latencyMs.baselineCollection).toEqual({ samples: 2, p50: 40, p95: 750 });
+	});
+
 	it("reads active WAL without checkpointing, modifying durable data, or changing permissions", async () => {
 		const { db, cwd, sessionDir } = fixture();
 		db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");

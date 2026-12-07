@@ -690,8 +690,7 @@ export class LspClient {
 			});
 		}
 
-		const timeoutMs = this.everPublished ? settleMs : Math.max(settleMs, firstSettleMs ?? settleMs);
-		const deadline = performance.now() + timeoutMs;
+		const deadline = performance.now() + this.settleWindowMs(settleMs, firstSettleMs);
 		let waitSinceSeq = sinceSeq;
 		let entry: PublishedDiagnostics | undefined;
 		while (true) {
@@ -758,6 +757,11 @@ export class LspClient {
 			),
 			diagnostics: [],
 		};
+	}
+
+	/** Publication wait for the next collection: firstSettleMs until the server has published anything. */
+	settleWindowMs(settleMs: number, firstSettleMs?: number): number {
+		return this.everPublished ? settleMs : Math.max(settleMs, firstSettleMs ?? settleMs);
 	}
 
 	/** Sync a document to the server and return its URI. Starts the server if needed. */

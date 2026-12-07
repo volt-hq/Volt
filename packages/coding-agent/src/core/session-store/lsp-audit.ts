@@ -98,7 +98,7 @@ export interface LspAuditReport {
 		warm: Percentiles;
 		startup: Percentiles;
 		notStartedOrUnknown: Percentiles;
-		/** Time automatic checks spent collecting a pre-mutation baseline. */
+		/** Time automatic checks spent collecting a pre-mutation baseline, including failed attempts. */
 		baselineCollection: Percentiles;
 	};
 	latencyDefinition: string;
@@ -390,7 +390,7 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 			baselineCollection: percentiles([]),
 		},
 		latencyDefinition:
-			"Nearest-rank percentiles of recorded durations. Cold means coldStartMs > 0; warm requires successful/completed server work or a diagnostic source, with no recorded startup. Skips and other uncertain zero-startup attempts are notStartedOrUnknown, not warm. Startup failures count affected operations, not distinct process launches. baselineCollection is the part of an automatic check spent collecting pre-edit diagnostics when no current publication existed; it is included in that check's duration.",
+			"Nearest-rank percentiles of recorded durations. Cold means coldStartMs > 0; warm requires successful/completed server work or a diagnostic source, with no recorded startup. Skips and other uncertain zero-startup attempts are notStartedOrUnknown, not warm. Startup failures count affected operations, not distinct process launches. baselineCollection is the part of an automatic check spent collecting pre-edit diagnostics when no current publication existed, including attempts that timed out or failed; it is included in that check's duration.",
 		uninstrumented: { explicit: 0, automaticChecksUnknown: 0, outcome: "unknown" },
 		contextOnly: {
 			grepResults: 0,
@@ -578,7 +578,8 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 			if (key === "other") hitLimit("groups");
 		}
 		durations.push(operation.durationMs);
-		if (operation.baseline?.source === "collection") baselineCollection.push(operation.baseline.durationMs);
+		if (operation.baseline && operation.baseline.durationMs > 0)
+			baselineCollection.push(operation.baseline.durationMs);
 		if (operation.coldStartMs > 0) {
 			cold.push(operation.durationMs);
 			startup.push(operation.coldStartMs);
