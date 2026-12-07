@@ -1,12 +1,14 @@
-import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	getScratchSessionsDirectory,
 	removeSessionScratch,
 	SessionScratch,
 	sweepScratchDirectories,
+	VOLT_SYSTEM_TEMP_DIR_ENV,
+	withoutSessionScratchEnv,
 } from "../src/core/session-scratch.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -17,6 +19,7 @@ describe("session scratch directories", () => {
 	const open: SessionScratch[] = [];
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		for (const scratch of open.splice(0)) scratch.release();
 		for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 	});
@@ -34,7 +37,56 @@ describe("session scratch directories", () => {
 	}
 
 	it("defaults to the system temp directory with short names resolved", () => {
+		vi.stubEnv(VOLT_SYSTEM_TEMP_DIR_ENV, undefined);
 		expect(getScratchSessionsDirectory()).toBe(join(realpathSync.native(tmpdir()), sessionsName));
+	});
+
+	it("keeps a Volt process a session's bash runs on the shared root, not inside that session's scratch", () => {
+		const systemTemp = createRoot();
+		vi.stubEnv(VOLT_SYSTEM_TEMP_DIR_ENV, undefined);
+		for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, systemTemp);
+		const outer = openScratch({ sessionId: "outer", ephemeral: true });
+
+		// The environment the bash tool gives the commands of session "outer".
+		vi.stubEnv(VOLT_SYSTEM_TEMP_DIR_ENV, systemTemp);
+		for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, outer.scratchDirectory);
+		expect(realpathSync.native(tmpdir())).toBe(realpathSync.native(outer.scratchDirectory));
+		const inner = openScratch({ sessionId: "inner" });
+
+		expect(inner.sessionsDirectory).toBe(outer.sessionsDirectory);
+		outer.release();
+		expect(existsSync(inner.scratchDirectory)).toBe(true);
+	});
+
+	it("ignores a relative VOLT_SYSTEM_TEMP_DIR", () => {
+		vi.stubEnv(VOLT_SYSTEM_TEMP_DIR_ENV, "relative");
+		expect(getScratchSessionsDirectory()).toBe(join(realpathSync.native(tmpdir()), sessionsName));
+	});
+
+	it("gives a process that outlives the session the system temp directory back", () => {
+		const systemTemp = createRoot();
+		const scratchDirectory = join(systemTemp, "session", "scratch");
+		mkdirSync(scratchDirectory, { recursive: true });
+		const env = withoutSessionScratchEnv({
+			PATH: "/bin",
+			VOLT_SCRATCH_DIR: scratchDirectory,
+			[VOLT_SYSTEM_TEMP_DIR_ENV]: systemTemp,
+			TMPDIR: scratchDirectory,
+			TMP: scratchDirectory,
+			TEMP: scratchDirectory,
+		});
+
+		expect(env).toEqual({
+			PATH: "/bin",
+			[VOLT_SYSTEM_TEMP_DIR_ENV]: systemTemp,
+			TMPDIR: systemTemp,
+			TMP: systemTemp,
+			TEMP: systemTemp,
+		});
+		expect(withoutSessionScratchEnv({ PATH: "/bin", TMPDIR: "/var/tmp" })).toEqual({
+			PATH: "/bin",
+			TMPDIR: "/var/tmp",
+		});
 	});
 
 	it("creates scratch and output directories under the session's directory", () => {

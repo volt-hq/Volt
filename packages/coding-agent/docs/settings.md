@@ -373,7 +373,7 @@ When multiple sources specify a session directory, precedence is `--session-dir`
 { "scratch": { "root": "D:/volt-scratch", "retentionDays": 14 } }
 ```
 
-Each session gets a scratch directory, `<root>/volt/<session-id>/` (`volt-<uid>` on macOS and Linux), with `scratch/` for the model's temporary files and `output/` for tool output too long for its result. A subagent's directory sits inside its parent's. The `bash` tool sets `TMPDIR`, `TMP`, `TEMP`, and `VOLT_SCRATCH_DIR` to `scratch/`, so `mktemp`, Node, Python, and PowerShell create their temporary files there, and the system prompt names the directory. Commands you run with `!` are unchanged.
+Each session gets a scratch directory, `<root>/volt/<session-id>/` (`volt-<uid>` on macOS and Linux), with `scratch/` for the model's temporary files and `output/` for tool output too long for its result. A subagent's directory sits inside its parent's. The `bash` tool sets `TMPDIR`, `TMP`, `TEMP`, and `VOLT_SCRATCH_DIR` to `scratch/`, so `mktemp`, Node, Python, and PowerShell create their temporary files there, and the system prompt names the directory. It also sets `VOLT_SYSTEM_TEMP_DIR` to the system temp directory, so a Volt process a command starts keeps its scratch directories under the same root, and a daemon it starts gets the system temp directory back. Commands you run with `!` are unchanged.
 
 Deleting a session deletes its scratch directory; a session that is not saved (`--no-session`) deletes its directory when it closes. The daemon removes directories no open session uses once they have gone unused for `scratch.retentionDays`, at startup and every six hours; it never removes an open session's directory. A resumed session whose directory was removed gets a new empty one.
 

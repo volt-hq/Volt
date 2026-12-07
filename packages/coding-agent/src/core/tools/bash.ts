@@ -13,6 +13,7 @@ import {
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { getSystemTempDirectory, VOLT_SYSTEM_TEMP_DIR_ENV } from "../session-scratch.ts";
 import { createBackgroundCleanupReceipt } from "./background-cleanup.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
 import { presentBash } from "./presenters.ts";
@@ -248,6 +249,8 @@ function resolveSpawnContext(
 	let scratchCommand = command;
 	if (scratch) {
 		env.VOLT_SCRATCH_DIR = scratch.scratchDirectory;
+		// A Volt process the command runs resolves the scratch root from this, not from the TMPDIR below.
+		env[VOLT_SYSTEM_TEMP_DIR_ENV] = getSystemTempDirectory();
 		env.TMPDIR = scratch.scratchDirectory;
 		if (process.platform === "win32") {
 			// An MSYS or Cygwin shell that starts with no other one running mounts `/tmp` at its TEMP for every such

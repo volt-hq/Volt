@@ -3,7 +3,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { getScratchSessionsDirectory } from "../../../src/core/session-scratch.ts";
+import {
+	getScratchSessionsDirectory,
+	getSystemTempDirectory,
+	VOLT_SYSTEM_TEMP_DIR_ENV,
+} from "../../../src/core/session-scratch.ts";
 import { createSyntheticSourceInfo } from "../../../src/core/source-info.ts";
 import { type BashToolDetails, createBashTool } from "../../../src/core/tools/bash.ts";
 import { getShellPathMapping, mapShellPath } from "../../../src/utils/shell-paths.ts";
@@ -15,6 +19,7 @@ describe("regression #1199: each session has a scratch directory for its tempora
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
+		vi.unstubAllEnvs();
 		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
@@ -109,6 +114,32 @@ describe("regression #1199: each session has a scratch directory for its tempora
 			expect(spawned?.env?.TEMP).toBe(scratchDirectory);
 			expect(spawned?.env?.TMP).toBe(scratchDirectory);
 			expect(spawned?.command).toBe("true");
+		}
+	});
+
+	it("tells a Volt process a command runs where the shared scratch root is", async () => {
+		let env: NodeJS.ProcessEnv | undefined;
+		const scratchDirectory = mkdtempSync(join(tmpdir(), "volt-1199-scratch-"));
+		const bash = createBashTool(process.cwd(), {
+			scratch: { scratchDirectory, outputDirectory: join(scratchDirectory, "output") },
+			operations: {
+				exec: async (_command, _cwd, options) => {
+					env = options.env;
+					return { exitCode: 0 };
+				},
+			},
+		});
+		const sessionsDirectory = getScratchSessionsDirectory();
+		try {
+			await bash.execute("call", { command: "volt -p hi" });
+
+			expect(env?.[VOLT_SYSTEM_TEMP_DIR_ENV]).toBe(getSystemTempDirectory());
+			// What the process sees once the shell has exported the scratch directory as TMP and TEMP too.
+			vi.stubEnv(VOLT_SYSTEM_TEMP_DIR_ENV, env?.[VOLT_SYSTEM_TEMP_DIR_ENV]);
+			for (const name of ["TMPDIR", "TMP", "TEMP"]) vi.stubEnv(name, scratchDirectory);
+			expect(getScratchSessionsDirectory()).toBe(sessionsDirectory);
+		} finally {
+			rmSync(scratchDirectory, { recursive: true, force: true });
 		}
 	});
 

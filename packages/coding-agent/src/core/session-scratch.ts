@@ -21,7 +21,7 @@
 import { lstatSync, mkdirSync, realpathSync, rmSync, utimesSync } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { type FileLock, tryAcquireFileLock } from "./file-lock.ts";
 import { isValidSessionId } from "./session-entry-codec.ts";
 
@@ -30,6 +30,36 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** How long opening a scratch directory waits for a sweep that holds its lock to finish. */
 const LEASE_WAIT_MS = 2_000;
 const LEASE_RETRY_MS = 50;
+
+/**
+ * The system temp directory as the outermost Volt process saw it. The bash tool exports it beside the scratch
+ * TMPDIR, so a Volt process a session's bash runs still finds the scratch root (and the leases) every other Volt
+ * process uses, not one nested inside that session's scratch directory.
+ */
+export const VOLT_SYSTEM_TEMP_DIR_ENV = "VOLT_SYSTEM_TEMP_DIR";
+
+/** The variables the bash tool points at a session's scratch directory. */
+const SCRATCH_TEMP_ENV_NAMES = ["TMPDIR", "TMP", "TEMP"] as const;
+
+/** The system temp directory: `VOLT_SYSTEM_TEMP_DIR` when a session's bash started this process, else `tmpdir()`. */
+export function getSystemTempDirectory(): string {
+	const inherited = process.env[VOLT_SYSTEM_TEMP_DIR_ENV];
+	return inherited && isAbsolute(inherited) ? inherited : tmpdir();
+}
+
+/**
+ * `env` for a process that outlives the session whose bash may have started it, such as the daemon: without
+ * `VOLT_SCRATCH_DIR`, and with TMPDIR, TMP, and TEMP back at the system temp directory.
+ */
+export function withoutSessionScratchEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+	const result: NodeJS.ProcessEnv = { ...env };
+	delete result.VOLT_SCRATCH_DIR;
+	const systemTemp = env[VOLT_SYSTEM_TEMP_DIR_ENV];
+	if (systemTemp && isAbsolute(systemTemp)) {
+		for (const name of SCRATCH_TEMP_ENV_NAMES) result[name] = systemTemp;
+	}
+	return result;
+}
 
 /** Where a session's scratch directory is, which its subagents nest theirs under. */
 export interface SessionScratchLocation {
@@ -44,11 +74,11 @@ export interface SessionScratchLocation {
 /**
  * The directory that holds every session's scratch directory for the scratch
  * root `root` (the `scratch.root` setting), else for the system temp
- * directory. On POSIX its name carries the uid, so users sharing `/tmp` never
- * share it.
+ * directory (`getSystemTempDirectory`). On POSIX its name carries the uid, so
+ * users sharing `/tmp` never share it.
  */
 export function getScratchSessionsDirectory(root?: string): string {
-	let base = root === undefined ? tmpdir() : resolve(root);
+	let base = root === undefined ? getSystemTempDirectory() : resolve(root);
 	try {
 		// Resolves Windows 8.3 short names (C:\Users\JORDA~1), which would otherwise reach model-visible paths.
 		base = realpathSync.native(base);
