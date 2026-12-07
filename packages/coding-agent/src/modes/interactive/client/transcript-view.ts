@@ -309,14 +309,15 @@ export class TranscriptView {
 		this.agentMode = "build";
 	}
 
-	private add(component: Component, options?: TranscriptRowOptions): void {
+	/** Every transcript row names what it stands for, so drawing the same log afresh keeps fullscreen's scroll position. */
+	private add(component: Component, options: TranscriptRowOptions): void {
 		this.container.addChild(component, options);
 	}
 
 	/** Expandable components follow the TUI's tool expansion. */
 	private addExpandable(
 		component: Component & { setExpanded(expanded: boolean): void },
-		options?: TranscriptRowOptions,
+		options: TranscriptRowOptions,
 	): void {
 		component.setExpanded(this.host.toolsExpanded());
 		this.add(component, options);
@@ -550,7 +551,8 @@ export class TranscriptView {
 		component.setExpanded(this.host.toolsExpanded());
 		// While a turn holds the conversation, the command's entry commits after the turn's.
 		const inTranscript = this.store.phase?.operation !== "turn";
-		if (inTranscript) this.add(component);
+		// A running command has no entry to stand for yet: its row is new to the list until `appendShell` identifies it.
+		if (inTranscript) this.container.addChild(component);
 		else this.host.pendingShellRows.addChild(component);
 		const row: ShellRow = { command: value.command, component, inTranscript, value };
 		this.shellRows.push(row);

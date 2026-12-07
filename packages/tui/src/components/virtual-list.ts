@@ -15,6 +15,7 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "../render-frame.ts";
+import { getImageRenderGeneration } from "../terminal-image.ts";
 import type { Component } from "../tui.ts";
 import { ScrollbarVisibility } from "./scrollbar.ts";
 
@@ -79,6 +80,9 @@ const MAX_LAYOUT_DIRTY_ROWS = 256;
  * The scroll position is an anchor (row key and line offset): height changes above the anchor do not move the
  * view, and follow-end keeps the tail in view as it grows. After a width change or `markAllDirty`, rows near the
  * anchor are measured first and the rest keep their previous heights as estimates until idle batches refine them.
+ *
+ * Rendered frames depend on the terminal's image support and cell size. When either changes, the list invalidates
+ * every row before it reads a frame again, whether or not the change reached it through `invalidate`.
  */
 export class VirtualList implements Component, ListLayoutState {
 	readonly overscroll: "chain" | "contain";
@@ -116,6 +120,8 @@ export class VirtualList implements Component, ListLayoutState {
 	private refineDown = 0;
 	/** Leading rows known to have exact heights at `width`; line positions within them are final. */
 	private exactRows = 0;
+	/** Image render generation the cached frames and heights were rendered at. */
+	private imageGeneration = getImageRenderGeneration();
 	private disposed = false;
 
 	constructor(rows: readonly VirtualListRow[] = [], options: VirtualListOptions = {}) {
@@ -252,6 +258,7 @@ export class VirtualList implements Component, ListLayoutState {
 	}
 
 	invalidate(): void {
+		this.imageGeneration = getImageRenderGeneration();
 		for (const row of this.rows) row.component.invalidate();
 		this.markAllDirty();
 	}
@@ -278,12 +285,14 @@ export class VirtualList implements Component, ListLayoutState {
 	 * the positions of lines read this way do not shift until a row above them changes.
 	 */
 	lineAt(line: number): string | undefined {
+		this.syncImageGeneration();
 		const located = this.locateMeasuredLine(line);
 		return located?.frame.lines[located.offset];
 	}
 
 	/** Content lines `[start, end)` at the last laid-out width, with their image placements. Measures like `lineAt`. */
 	renderRange(start: number, end: number): RenderFrame {
+		this.syncImageGeneration();
 		const width = this.width;
 		const safeStart = Number.isFinite(start) ? Math.max(0, Math.floor(start)) : 0;
 		// Not `index.total`: it still counts estimated heights, while the loop below measures each row it reads.
@@ -322,6 +331,7 @@ export class VirtualList implements Component, ListLayoutState {
 	renderRowAt(position: number): RenderFrame | undefined {
 		const row = Number.isInteger(position) ? this.rows[position] : undefined;
 		if (!row || this.width === undefined) return undefined;
+		this.syncImageGeneration();
 		return this.rowFrame(row, this.width);
 	}
 
@@ -339,6 +349,7 @@ export class VirtualList implements Component, ListLayoutState {
 
 	/** Every row rendered at `width`, for callers that need the whole content. */
 	render(width: number): RenderFrame {
+		this.syncImageGeneration();
 		const safeWidth = Math.max(1, Math.floor(width));
 		const contentWidth = this.getContentWidth(safeWidth);
 		const frame = concatRenderFrames(this.rows.map((row) => this.rowFrame(row, contentWidth)));
@@ -492,6 +503,7 @@ export class VirtualList implements Component, ListLayoutState {
 	// --- Layout -----------------------------------------------------------------------------------------------
 
 	measureHeight(width: number): number {
+		this.syncImageGeneration();
 		const safeWidth = Math.max(1, Math.floor(width));
 		let total = 0;
 		for (const row of this.rows) {
@@ -504,6 +516,7 @@ export class VirtualList implements Component, ListLayoutState {
 	layoutViewport(width: number, viewportHeight: number, requestRender: () => void): ListViewport {
 		const safeWidth = Math.max(1, Math.floor(width));
 		this.requestRenderCallback = requestRender;
+		this.syncImageGeneration();
 		this.syncWidth(safeWidth);
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));
 		const height = this.currentViewportHeight;
@@ -572,6 +585,11 @@ export class VirtualList implements Component, ListLayoutState {
 	}
 
 	// --- Internals --------------------------------------------------------------------------------------------
+
+	/** Frames rendered before the image support or cell size changed are stale: invalidate every row first. */
+	private syncImageGeneration(): void {
+		if (this.imageGeneration !== getImageRenderGeneration()) this.invalidate();
+	}
 
 	private get maxScrollTop(): number {
 		return Math.max(0, this.lineCount - this.currentViewportHeight);
@@ -761,6 +779,7 @@ export class VirtualList implements Component, ListLayoutState {
 		this.idleTimer = undefined;
 		const width = this.width;
 		if (width === undefined || this.disposed) return;
+		this.syncImageGeneration();
 		const deadline = performance.now() + this.idleBatchMs;
 		let changed = false;
 		let position = this.nextInexactPosition(width);

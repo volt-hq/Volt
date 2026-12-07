@@ -4,13 +4,19 @@ import { VirtualList, type VirtualListRow } from "../src/components/virtual-list
 import { HeightIndex } from "../src/height-index.ts";
 import { renderLayoutFrame } from "../src/layout.ts";
 import { createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
-import { encodeKitty, registerKittyImageMetadata } from "../src/terminal-image.ts";
+import {
+	encodeKitty,
+	getCellDimensions,
+	registerKittyImageMetadata,
+	setCellDimensions,
+} from "../src/terminal-image.ts";
 import type { Component } from "../src/tui.ts";
 import { stripTerminalSequences } from "../src/utils.ts";
 
 /** A row of `lines` lines that wraps to `ceil(text / width)` lines per line when `wrap` is set. */
 class TestRow implements Component {
 	renders = 0;
+	invalidations = 0;
 	readonly key: string;
 	lines: number;
 	wrap: number | undefined;
@@ -27,7 +33,9 @@ class TestRow implements Component {
 		return createRenderFrame(Array.from({ length: this.lines * perLine }, (_value, index) => `${this.key}:${index}`));
 	}
 
-	invalidate(): void {}
+	invalidate(): void {
+		this.invalidations++;
+	}
 }
 
 function rowsOf(components: readonly TestRow[], live: ReadonlySet<string> = new Set()): VirtualListRow[] {
@@ -529,18 +537,61 @@ describe("VirtualList", () => {
 		list.dispose();
 	});
 
-	it("changes a row's revision only when its rendered frame changes", () => {
+	it("changes a row's revision whenever it renders a different frame object", () => {
+		// Returns the same frame object until its content changes, as a component caching its frame does.
+		let steadyFrame = createRenderFrame(["steady"]);
+		const steady: Component = { render: () => steadyFrame, invalidate: () => {} };
+		const rows = makeRows(30, () => 1);
+		const list = new VirtualList([{ key: "steady", component: steady }, ...rowsOf(rows)]);
+		const revision = (key: string): number | undefined => list.rowAt(list.rowPosition(key) ?? -1)?.revision;
+		screen(list, 20, 2);
+
+		const inView = { steady: revision("steady"), r0: revision("r0") };
+		screen(list, 20, 2);
+		assert.strictEqual(revision("steady"), inView.steady, "a row in view that renders the same frame");
+		// Rows in view re-render on every layout: a new frame object takes a new revision, even with the same lines.
+		assert.notStrictEqual(revision("r0"), inView.r0, "a row in view that renders a new frame object");
+
+		steadyFrame = createRenderFrame(["changed"]);
+		screen(list, 20, 2);
+		assert.notStrictEqual(revision("steady"), inView.steady, "a row in view that changed without markDirty");
+
+		const offscreen = revision("r20");
+		list.renderRowAt(list.rowPosition("r20")!);
+		assert.strictEqual(revision("r20"), offscreen, "an off-screen row read from its cached frame");
+		list.markDirty("r20");
+		assert.notStrictEqual(revision("r20"), offscreen, "an off-screen row marked dirty");
+		list.dispose();
+	});
+
+	it("invalidates every row before it reads a frame once the image render generation changed", async () => {
+		const cellDimensions = getCellDimensions();
 		const rows = makeRows(30, () => 1);
 		const list = new VirtualList(rowsOf(rows));
-		screen(list, 20, 2);
-		const revision = (position: number): number | undefined => list.rowAt(position)?.revision;
+		try {
+			screen(list, 20, 2);
+			await settle(list, 30);
+			// Changed off screen without markDirty: only the generation change re-measures it.
+			rows[20]!.lines = 3;
+			screen(list, 20, 2);
+			assert.strictEqual(list.lineCount, 30);
 
-		const offscreen = revision(20);
-		list.renderRowAt(20);
-		assert.strictEqual(revision(20), offscreen, "a cached frame is the same frame");
-		list.markDirty("r20");
-		assert.notStrictEqual(revision(20), offscreen);
-		list.dispose();
+			setCellDimensions({ widthPx: cellDimensions.widthPx + 1, heightPx: cellDimensions.heightPx });
+			assert.deepStrictEqual(screen(list, 20, 2), ["r0:0", "r1:0"]);
+			assert.deepStrictEqual(
+				rows.map((row) => row.invalidations),
+				rows.map(() => 1),
+			);
+			await settle(list, 32);
+			screen(list, 20, 2);
+			assert.ok(
+				rows.every((row) => row.invalidations === 1),
+				"the list invalidates once per change",
+			);
+		} finally {
+			setCellDimensions(cellDimensions);
+			list.dispose();
+		}
 	});
 
 	it("rejects duplicate keys", () => {

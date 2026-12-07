@@ -5291,8 +5291,6 @@ export class InteractiveMode {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			// The transcript's rows, not the view that shows, go to the main screen one at a time.
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
-			// Mount the transcript so the renderer invalidates its rows' cached frames when it restores image support.
-			this.activateView(this.conversationView, null, false);
 			const suspension = this.sessionRenderSuspension;
 			this.sessionRenderSuspension = undefined;
 			suspension?.release();

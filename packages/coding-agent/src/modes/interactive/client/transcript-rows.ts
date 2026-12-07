@@ -15,12 +15,18 @@
  * a row added again under the same key, such as when the transcript draws
  * afresh, takes the place of the one before it, so the scroll position stays
  * on it and its measured height serves as an estimate until it is measured
- * again. A row without a key is new to the list each time it is added.
+ * again. A row added without options, such as a notice, is new to the list
+ * each time it is added.
+ *
+ * Rows render images as the terminal supports them. When that support or the
+ * cell size changes, every row renders afresh before it is read again, whether
+ * or not the change reached the rows through `invalidate`.
  */
 
 import {
 	type Component,
 	concatRenderFrames,
+	getImageRenderGeneration,
 	type ListViewport,
 	type RenderFrame,
 	VirtualList,
@@ -35,7 +41,7 @@ export interface TranscriptRowOptions {
 	 * What the row stands for, unique among the rows: a row added later under the same key, even after `clear`,
 	 * is the same row to the list. A key another row holds is ignored.
 	 */
-	readonly key?: string;
+	readonly key: string;
 }
 
 interface Row {
@@ -86,6 +92,8 @@ export class TranscriptRows implements Component {
 	private nextKey = 0;
 	/** Rows were added or removed since the list last took them; the list starts without the header. */
 	private changed = true;
+	/** Image render generation the rows were last invalidated at. */
+	private imageGeneration = getImageRenderGeneration();
 
 	constructor(header: Component, options: VirtualListOptions = {}) {
 		this.header = header;
@@ -97,15 +105,16 @@ export class TranscriptRows implements Component {
 		return this.components;
 	}
 
-	addChild(component: Component, options: TranscriptRowOptions = {}): void {
+	/** Add a row: with `options`, the row stands for its key; without, it is new to the list, as a notice is. */
+	addChild(component: Component, options?: TranscriptRowOptions): void {
 		if (this.keys.has(component)) this.removeChild(component);
-		const identity = options.key;
+		const identity = options?.key;
 		const candidate = identity === undefined ? undefined : (this.identities.get(identity) ?? `key:${identity}`);
 		const key = candidate !== undefined && !this.used.has(candidate) ? candidate : `row-${this.nextKey++}`;
 		if (identity !== undefined && key === candidate) this.identities.set(identity, key);
 		this.keys.set(component, key);
 		this.used.add(key);
-		this.rows.push({ key, component, prompt: options.prompt === true });
+		this.rows.push({ key, component, prompt: options?.prompt === true });
 		this.components.push(component);
 		this.changed = true;
 	}
@@ -152,18 +161,33 @@ export class TranscriptRows implements Component {
 
 	/** The header and every row, each rendered at `width` when it is read: a long transcript never builds one frame. */
 	*frames(width: number): Generator<RenderFrame> {
+		this.syncImageGeneration();
 		yield this.header.render(width);
 		for (const row of [...this.rows]) yield row.component.render(width);
 	}
 
 	/** Regular mode: every row, rendered afresh. */
 	render(width: number): RenderFrame {
+		this.syncImageGeneration();
 		return concatRenderFrames(this.rows.map((row) => row.component.render(width)));
 	}
 
 	invalidate(): void {
+		this.imageGeneration = getImageRenderGeneration();
 		for (const row of this.rows) row.component.invalidate();
 		this.list.markAllDirty();
+	}
+
+	/**
+	 * Frames rendered before the image support or cell size changed are stale, even when the rows were not mounted
+	 * to take the renderer's invalidation: invalidate the header and every row first, through the list.
+	 */
+	private syncImageGeneration(): void {
+		const generation = getImageRenderGeneration();
+		if (generation === this.imageGeneration) return;
+		this.imageGeneration = generation;
+		this.flush();
+		this.list.invalidate();
 	}
 
 	private flush(): void {

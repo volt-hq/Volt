@@ -2,7 +2,8 @@
  * The transcript as virtualized rows: fullscreen lays the transcript's rows
  * out through a list, whose prompt rows prompt navigation stops at, and
  * `/transcript` opens the same view from regular mode on the alternate
- * screen, returning to regular mode when it closes.
+ * screen, returning to regular mode when it closes. Its bar holds the focus,
+ * so the tool output and thinking toggles reach it.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +21,7 @@ const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, c
 const ESC = "\x1b";
 const PREVIOUS_PROMPT = "\x1b[1;6A";
 const TOGGLE_THINKING = "\x14";
+const TOGGLE_TOOL_OUTPUT = "\x0f";
 
 const harnesses: TuiHarness[] = [];
 
@@ -54,10 +56,46 @@ async function seed(session: AgentSession, count: number): Promise<void> {
 	}
 }
 
-async function start(tuiMode: "regular" | "fullscreen", count: number): Promise<TuiModeFixture> {
+/** A bash call whose 40 lines of output show only once tool output is expanded. */
+async function seedShellCall(session: AgentSession): Promise<void> {
+	const model = session.model;
+	if (!model) throw new Error("The session has no model");
+	await session.sessionWriter.appendMessage({
+		role: "assistant",
+		content: [{ type: "toolCall", id: "call-1", name: "bash", arguments: { command: "seq 40" } }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 2,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "toolUse",
+		timestamp: Date.now(),
+	});
+	await session.sessionWriter.appendMessage({
+		role: "toolResult",
+		toolCallId: "call-1",
+		toolName: "bash",
+		content: [{ type: "text", text: Array.from({ length: 40 }, (_, index) => `out ${index + 1}`).join("\n") }],
+		isError: false,
+		timestamp: Date.now(),
+	});
+}
+
+async function start(
+	tuiMode: "regular" | "fullscreen",
+	count: number,
+	seedMore?: (session: AgentSession) => Promise<void>,
+): Promise<TuiModeFixture> {
 	const harness = await createTuiHarness({ globalSettings: SETTINGS });
 	harnesses.push(harness);
 	await seed(harness.startup.session, count);
+	await seedMore?.(harness.startup.session);
 	return harness.startMode({ tuiMode, columns: 80, rows: 20 });
 }
 
@@ -128,6 +166,29 @@ describe("the transcript's rows", () => {
 		expect(tui.ui.getFocusedComponent()).toBe(access.editor);
 		const shown = await waitForScreen(tui, "answer 8 line two");
 		expect(shown).not.toContain("Transcript ·");
+	});
+
+	it("toggles tool output and thinking blocks from the /transcript viewer, which stays open", async () => {
+		const tui = await start("regular", 1, seedShellCall);
+		const access = tui.mode as unknown as ModeAccess;
+		await waitForScreen(tui, "$ seq 40", "ctrl+o to expand");
+		await tui.submit("/transcript");
+		await waitForScreen(tui, "Transcript", "ctrl+o to expand");
+		const bar = tui.ui.getFocusedComponent();
+		expect(bar).not.toBe(access.editor);
+
+		tui.terminal.sendInput(TOGGLE_TOOL_OUTPUT);
+		const expanded = await waitForScreen(tui, "Transcript", "out 40");
+		expect(expanded).not.toContain("ctrl+o to expand");
+
+		tui.terminal.sendInput(TOGGLE_THINKING);
+		await waitForScreen(tui, "Transcript", "out 40", "Thinking blocks: hidden");
+		expect(access.renderer.mode).toBe("fullscreen");
+		expect(tui.ui.getFocusedComponent()).toBe(bar);
+
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(() => expect(access.renderer.mode).toBe("regular"));
+		await waitForScreen(tui, "out 40", "Thinking blocks: hidden");
 	});
 
 	it("says the transcript already scrolls when /transcript runs in fullscreen mode", async () => {

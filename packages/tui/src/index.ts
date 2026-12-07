@@ -195,6 +195,7 @@ export {
 	getCellDimensions,
 	getGifDimensions,
 	getImageDimensions,
+	getImageRenderGeneration,
 	getJpegDimensions,
 	getPngDimensions,
 	getWebpDimensions,
