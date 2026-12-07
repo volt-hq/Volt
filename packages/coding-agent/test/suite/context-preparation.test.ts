@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { type Context, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contextPreparation from "../../examples/extensions/context-preparation.ts";
+import { getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
 import {
 	type ExtensionAPI,
 	type ExtensionFactory,
@@ -97,6 +98,14 @@ async function setup(
 	harness.session.resourceLoader.getSkills = () => skills;
 	return { harness, api, operations };
 }
+/** The system prompt with the harness's cwd and session scratch directory, both per run, replaced. */
+function normalizedSystemPrompt(context: Context, harness: Harness): string | undefined {
+	// System prompts render paths with forward slashes, including on Windows.
+	const scratch = join(getScratchSessionsDirectory(harness.scratchRoot), harness.session.sessionId, "scratch");
+	return context.systemPrompt
+		?.replaceAll(scratch.replaceAll("\\", "/"), "<scratch>")
+		.replaceAll(harness.tempDir.replaceAll("\\", "/"), "<cwd>");
+}
 async function run(harness: Harness, prompt: string) {
 	let projection: Context | undefined;
 	harness.setResponses([
@@ -142,9 +151,8 @@ describe("context-preparation SDK evaluation", () => {
 			expect(baseline.operations).toEqual([]);
 			expect(baseline.api.getServicesStatus().tasks).toEqual([]);
 			expect(disabled.messages.map(getMessageText)).toEqual([example.prompt]);
-			// System prompts render cwd with forward slashes, including on Windows.
-			expect(enabled.systemPrompt?.replaceAll(consumer.harness.tempDir.replaceAll("\\", "/"), "<cwd>")).toBe(
-				disabled.systemPrompt?.replaceAll(baseline.harness.tempDir.replaceAll("\\", "/"), "<cwd>"),
+			expect(normalizedSystemPrompt(enabled, consumer.harness)).toBe(
+				normalizedSystemPrompt(disabled, baseline.harness),
 			);
 			expect(enabled.messages.slice(0, disabled.messages.length).map(getMessageText)).toEqual(
 				disabled.messages.map(getMessageText),

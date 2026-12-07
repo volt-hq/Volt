@@ -26,7 +26,7 @@ describe("regression #1199: each session has a scratch directory for its tempora
 	async function sessionScratch(): Promise<{ harness: Harness; directory: string }> {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		const directory = join(getScratchSessionsDirectory(harness.tempDir), harness.session.sessionId);
+		const directory = join(getScratchSessionsDirectory(harness.scratchRoot), harness.session.sessionId);
 		return { harness, directory };
 	}
 
@@ -89,7 +89,7 @@ describe("regression #1199: each session has a scratch directory for its tempora
 		expect(existsSync(directory)).toBe(false);
 	});
 
-	it("starts the shell without a redirected TEMP on Windows, so an MSYS shell keeps the user's /tmp mount", async () => {
+	it("gives custom operations the command unchanged, and on Windows the user's TEMP for the shell's /tmp mount", async () => {
 		let spawned: { command: string; env: NodeJS.ProcessEnv | undefined } | undefined;
 		const scratchDirectory = join("scratch-root", "scratch");
 		const bash = createBashTool(process.cwd(), {
@@ -109,12 +109,11 @@ describe("regression #1199: each session has a scratch directory for its tempora
 		if (process.platform === "win32") {
 			expect(spawned?.env?.TEMP).toBe(process.env.TEMP);
 			expect(spawned?.env?.TMP).toBe(process.env.TMP);
-			expect(spawned?.command).toBe('export TMP="$VOLT_SCRATCH_DIR" TEMP="$VOLT_SCRATCH_DIR"\ntrue');
 		} else {
 			expect(spawned?.env?.TEMP).toBe(scratchDirectory);
 			expect(spawned?.env?.TMP).toBe(scratchDirectory);
-			expect(spawned?.command).toBe("true");
 		}
+		expect(spawned?.command).toBe("true");
 	});
 
 	it("tells a Volt process a command runs where the shared scratch root is", async () => {

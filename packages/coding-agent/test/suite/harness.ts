@@ -143,6 +143,8 @@ export interface Harness {
 	events: DeepReadonly<AgentSessionEvent>[];
 	eventsOfType<T extends AgentSessionEvent["type"]>(type: T): Extract<DeepReadonly<AgentSessionEvent>, { type: T }>[];
 	tempDir: string;
+	/** The `scratch.root` of the harness's sessions: outside `tempDir`, which tests use as a repository. */
+	scratchRoot: string;
 	cleanup: () => Promise<void>;
 }
 
@@ -184,6 +186,7 @@ async function openLogSession(
 export async function createHarness(options: HarnessOptions = {}): Promise<Harness> {
 	// Leave room for nested worktree/quarantine paths within Git for Windows' path limit.
 	const tempDir = mkdtempSync(join(tmpdir(), "volt-"));
+	const scratchRoot = mkdtempSync(join(tmpdir(), "volt-scratch-"));
 	const fauxProvider = createFauxProvider({
 		provider: options.provider,
 		models: options.models,
@@ -202,8 +205,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			? await openLogSession(options, tempDir, model)
 			: undefined;
 	const sessionManager = fromLog?.sessionManager ?? options.sessionManager ?? SessionManager.inMemory();
-	// Session scratch directories stay in the harness's temp directory.
-	const settingsManager = SettingsManager.inMemory({ scratch: { root: tempDir }, ...options.settings });
+	const settingsManager = SettingsManager.inMemory({ scratch: { root: scratchRoot }, ...options.settings });
 
 	const authStorage = AuthStorage.inMemory();
 	if (withConfiguredAuth) {
@@ -290,17 +292,20 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			);
 		},
 		tempDir,
+		scratchRoot,
 		async cleanup() {
 			assertSessionViewMatchesLog(harness, await rereadSessionLog(harness));
 			session.dispose();
 			try {
 				await session.waitForClosed();
 			} finally {
-				await rm(tempDir, {
-					recursive: true,
-					force: true,
-					...(process.platform === "win32" ? { maxRetries: 10, retryDelay: 50 } : {}),
-				});
+				for (const directory of [tempDir, scratchRoot]) {
+					await rm(directory, {
+						recursive: true,
+						force: true,
+						...(process.platform === "win32" ? { maxRetries: 10, retryDelay: 50 } : {}),
+					});
+				}
 			}
 		},
 	};

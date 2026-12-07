@@ -157,7 +157,15 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 				throw new Error("aborted");
 			}
 
-			const child = spawn(shell, [...args, command], {
+			// An MSYS or Cygwin shell that starts with no other one running mounts `/tmp` at its TEMP for every such
+			// process of the user while it lives, other terminals included. With a session's scratch directory, the shell
+			// therefore starts with the user's TEMP and TMP and exports the scratch directory as them itself, for the
+			// Windows programs it runs.
+			const shellCommand =
+				process.platform === "win32" && env?.VOLT_SCRATCH_DIR !== undefined
+					? `export TMP="$VOLT_SCRATCH_DIR" TEMP="$VOLT_SCRATCH_DIR"\n${command}`
+					: command;
+			const child = spawn(shell, [...args, shellCommand], {
 				cwd,
 				detached: process.platform !== "win32",
 				env: env ?? getShellEnv(),
@@ -246,23 +254,18 @@ function resolveSpawnContext(
 	scratch: BashScratchDirectories | undefined,
 ): BashSpawnContext {
 	const env: NodeJS.ProcessEnv = { ...getShellEnv() };
-	let scratchCommand = command;
 	if (scratch) {
 		env.VOLT_SCRATCH_DIR = scratch.scratchDirectory;
 		// A Volt process the command runs resolves the scratch root from this, not from the TMPDIR below.
 		env[VOLT_SYSTEM_TEMP_DIR_ENV] = getSystemTempDirectory();
 		env.TMPDIR = scratch.scratchDirectory;
-		if (process.platform === "win32") {
-			// An MSYS or Cygwin shell that starts with no other one running mounts `/tmp` at its TEMP for every such
-			// process of the user while it lives, other terminals included. The shell therefore starts with the user's
-			// TEMP and TMP and exports the scratch directory as them itself, for the Windows programs it runs.
-			scratchCommand = `export TMP="$VOLT_SCRATCH_DIR" TEMP="$VOLT_SCRATCH_DIR"\n${command}`;
-		} else {
+		// On Windows the local shell exports TMP and TEMP itself (createLocalBashOperations), keeping its /tmp mount.
+		if (process.platform !== "win32") {
 			env.TMP = scratch.scratchDirectory;
 			env.TEMP = scratch.scratchDirectory;
 		}
 	}
-	const baseContext: BashSpawnContext = { command: scratchCommand, cwd, env };
+	const baseContext: BashSpawnContext = { command, cwd, env };
 	return spawnHook ? spawnHook(baseContext) : baseContext;
 }
 
