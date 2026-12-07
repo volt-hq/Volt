@@ -11,7 +11,7 @@
 			"dependencies": {
 				"@hansjm10/volt-agent-core": "^0.9.1",
 				"@hansjm10/volt-ai": "^0.9.1",
-				"@hansjm10/volt-iroh": "1.1.1-volt.2",
+				"@hansjm10/volt-iroh": "1.1.1-volt.6",
 				"@hansjm10/volt-protocol": "^0.9.1",
 				"@hansjm10/volt-tui": "^0.9.1",
 				"@jimp/core": "1.7.0",
@@ -548,31 +548,31 @@
 			}
 		},
 		"node_modules/@hansjm10/volt-iroh": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh/-/volt-iroh-1.1.1-volt.2.tgz",
-			"integrity": "sha512-WeBzTp+FZKsD45EnuzYXi6Dl4JgLaMB/GdpDHKU+Mo+SGQaOIhQxYRVIxAMfg+O75MX6dv1hZCfI7+zLci4caA==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh/-/volt-iroh-1.1.1-volt.6.tgz",
+			"integrity": "sha512-2gKuaxy3HJdq69FB5Is//Uw5z/pF3D9csfa+5jrBi1ADN4nz0TS9OiHB07Jo3ulDgXwXB4pECE37FS0SvJq2AQ==",
 			"license": "MIT OR Apache-2.0",
 			"optionalDependencies": {
-				"@hansjm10/volt-iroh-android-arm-eabi": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-android-arm64": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-darwin-arm64": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-linux-arm-gnueabihf": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-linux-arm-musleabihf": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-linux-arm64-gnu": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-linux-arm64-musl": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-linux-x64-gnu": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-linux-x64-musl": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-win32-arm64-msvc": "1.1.1-volt.2",
-				"@hansjm10/volt-iroh-win32-x64-msvc": "1.1.1-volt.2"
+				"@hansjm10/volt-iroh-android-arm-eabi": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-android-arm64": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-darwin-arm64": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-linux-arm-gnueabihf": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-linux-arm-musleabihf": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-linux-arm64-gnu": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-linux-arm64-musl": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-linux-x64-gnu": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-linux-x64-musl": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-win32-arm64-msvc": "1.1.1-volt.6",
+				"@hansjm10/volt-iroh-win32-x64-msvc": "1.1.1-volt.6"
 			},
 			"engines": {
 				"node": ">= 20.3.0"
 			}
 		},
 		"node_modules/@hansjm10/volt-iroh-android-arm-eabi": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-android-arm-eabi/-/volt-iroh-android-arm-eabi-1.1.1-volt.2.tgz",
-			"integrity": "sha512-EjH6Qwvnzd+fTDusPqz7L4ByyYPDzXkpRAhWvRkDkg4N+TAKqVt0pXSfhtoCCEtpO2AGk1NbzWMVpD1TXzO+0g==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-android-arm-eabi/-/volt-iroh-android-arm-eabi-1.1.1-volt.6.tgz",
+			"integrity": "sha512-zaJ24xNMoF9+R/qbvCPFbk034EWhVDvaec8Bx01bD7qpMQjPlFbkrU37JSyGwZXX/gc3S65pg5TO1X0YNFsv8A==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -586,9 +586,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-android-arm64": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-android-arm64/-/volt-iroh-android-arm64-1.1.1-volt.2.tgz",
-			"integrity": "sha512-n7FSJ93ehXhS36ctAE1osF+ms0D+BF1ac2O9x/7LulzTiJQ88wKgRSda0l6SSQvy8WCiDSpqn93PipxT8frT0Q==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-android-arm64/-/volt-iroh-android-arm64-1.1.1-volt.6.tgz",
+			"integrity": "sha512-eD7PTOtwNzO2/CDTMgWQdNuwRawQc1QEZibi3Rx/64odTCDh+i4U6labikRdHpuvDBvxVlReXvcvD7k1Ew8Owg==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -602,9 +602,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-darwin-arm64": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-darwin-arm64/-/volt-iroh-darwin-arm64-1.1.1-volt.2.tgz",
-			"integrity": "sha512-ijLqaWbekIOL1wPw4tqKYFPa5DWbHf6x8hqkqWQnPgWN+676JZ2nz9DarOTkj7GXH8tXorkJWSmmAqrpqTSMcQ==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-darwin-arm64/-/volt-iroh-darwin-arm64-1.1.1-volt.6.tgz",
+			"integrity": "sha512-fpyFMH+FPAWvq81a3wv/e3zeMFZIYpz8/bK3v5RFnmPio7v1chnbO5NyAnLyaFpWw890SII6EK+8Lnr61AXTAA==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -618,9 +618,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-linux-arm-gnueabihf": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm-gnueabihf/-/volt-iroh-linux-arm-gnueabihf-1.1.1-volt.2.tgz",
-			"integrity": "sha512-zO1mDsJiHv7zGcBsTFiJVrms5z5pQmUScel+C3uLo7qD7eOeFXrzSukeBLf1dlHHVhKBkcwLlEQX07whRal6jg==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm-gnueabihf/-/volt-iroh-linux-arm-gnueabihf-1.1.1-volt.6.tgz",
+			"integrity": "sha512-RxjuEawx7k9odB652/C79fAl4s7a3z2fY7APUZZUNv0Du43KVNgg2f8s1UwQY3YcEo1vAXy8D8e55lcjhd3ChQ==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -637,9 +637,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-linux-arm-musleabihf": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm-musleabihf/-/volt-iroh-linux-arm-musleabihf-1.1.1-volt.2.tgz",
-			"integrity": "sha512-sohPW6K57TS4HMVtxhRkjGXGDSOOVipFdIBCwqxLHhfhPAtLzMw8BMsoJho9dbTETJc5MCU29fmgHO8/dyzg/Q==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm-musleabihf/-/volt-iroh-linux-arm-musleabihf-1.1.1-volt.6.tgz",
+			"integrity": "sha512-TlfuFnaBrSTroW7eXASLXOmn1LfLNHfx8DNfsJypzHrhisz50Qr+8/VWa2Od8eGW46NMD8q/IVB2fBZAGTDgpA==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -656,9 +656,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-linux-arm64-gnu": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm64-gnu/-/volt-iroh-linux-arm64-gnu-1.1.1-volt.2.tgz",
-			"integrity": "sha512-dQQMJNwaT3LlfSwrE8TPk8Z4e8C7jgZgTDw5uOgT5Cjeu/ky/wEEooIGMbUv5cYNDblERzrw5zUmXyBbmS8cEQ==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm64-gnu/-/volt-iroh-linux-arm64-gnu-1.1.1-volt.6.tgz",
+			"integrity": "sha512-pxmw5T3rI2fyCeClmlqsNy/piWc6NKMW3IabEy8NFTh5s4INuZ1d4lPppk/gkllovZWFWkaDUXcK6xGHufA4VA==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -675,9 +675,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-linux-arm64-musl": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm64-musl/-/volt-iroh-linux-arm64-musl-1.1.1-volt.2.tgz",
-			"integrity": "sha512-qOM6BxrY7QFmhPORe5/XFCjpIkxIlCxO33b0l8ODn0+9jwur1oWjo9qGh9I0pNIczReguoIBitgAApQ3xj5DRA==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-arm64-musl/-/volt-iroh-linux-arm64-musl-1.1.1-volt.6.tgz",
+			"integrity": "sha512-6B3ondSNcZqGcizeeuzFYMIWz+JU5dJN+R8IGH6RHCbPe5yNQDSIoym58oQxxq452m3zfaeUO1fqLMp8Ue+57A==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -694,9 +694,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-linux-x64-gnu": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-x64-gnu/-/volt-iroh-linux-x64-gnu-1.1.1-volt.2.tgz",
-			"integrity": "sha512-CTfCnSLbgNG6LPUwrQ9fndOssV98AjM1AX4hFt/tYQ/g4Qrmb3Ytr0yBBPim8anPI6M3twN1Kz3TFeRXz8vsoQ==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-x64-gnu/-/volt-iroh-linux-x64-gnu-1.1.1-volt.6.tgz",
+			"integrity": "sha512-Ya9Zxh3RoJSr1oko6klzPvosR6fAaQBhmL1qb4DYllBhpnN2aPLxpiPu4p6EAPGeljc+r1rtNOId0UvhxB1CmA==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -713,9 +713,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-linux-x64-musl": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-x64-musl/-/volt-iroh-linux-x64-musl-1.1.1-volt.2.tgz",
-			"integrity": "sha512-6jl5eN6woFoohDofE2IFBz4M6xk1uEelWUp/50qkXMlaiEwbtMP2tFRu/OwK0nnGmQnYoapRAJZosz8brXaCkw==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-linux-x64-musl/-/volt-iroh-linux-x64-musl-1.1.1-volt.6.tgz",
+			"integrity": "sha512-Zj0u7qx6IZ0zOHEsbFJdH1to/fFILw+qeZcsGJUrhZnRCCY8mWckAeZCiplYxfrPC9f4H7hd14MsCD3Ox3ahpg==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -732,9 +732,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-win32-arm64-msvc": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-win32-arm64-msvc/-/volt-iroh-win32-arm64-msvc-1.1.1-volt.2.tgz",
-			"integrity": "sha512-ozH56qyhhSpQ4TBP9L73W9CKbpjXqsM8RRlsZMw3ofS8aVum67AsogtavY1pCZaHXRNkT7Hb2ioaZFbZjY7nrA==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-win32-arm64-msvc/-/volt-iroh-win32-arm64-msvc-1.1.1-volt.6.tgz",
+			"integrity": "sha512-3P5wXwsh8Sd1i+A+8WUUTUEBxbJDMX6FVSXO5Hybuld1Xs5/RibTNNUNOT+SlOAMNoZgdjs4fuVNWVbrluB6zQ==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
@@ -748,9 +748,9 @@
 			"optional": true
 		},
 		"node_modules/@hansjm10/volt-iroh-win32-x64-msvc": {
-			"version": "1.1.1-volt.2",
-			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-win32-x64-msvc/-/volt-iroh-win32-x64-msvc-1.1.1-volt.2.tgz",
-			"integrity": "sha512-Y3hVYDumolnw9z2twQWLcR5IZInlxhdcGUItOYzSwLIwf66zEsQpsR2RcNa5Rb4PX6lbWpTx0oaHytxup7W8VA==",
+			"version": "1.1.1-volt.6",
+			"resolved": "https://registry.npmjs.org/@hansjm10/volt-iroh-win32-x64-msvc/-/volt-iroh-win32-x64-msvc-1.1.1-volt.6.tgz",
+			"integrity": "sha512-R8b5nJGi10GmuRWeXE4L1fh/wRknoX+hpHv2rUqKs8QnvO8NkjK+kRr+/dnD289Cun7GN+84h4ykT7eT2q4mfA==",
 			"license": "MIT OR Apache-2.0",
 			"engines": {
 				"node": ">= 10"
