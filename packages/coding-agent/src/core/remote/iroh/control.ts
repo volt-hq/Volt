@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, rm } from "node:fs/promises";
 import { connect, type Server } from "node:net";
 import { basename, dirname, join } from "node:path";
+import { getSystemTempDirectory } from "../../session-scratch.ts";
 import { type IrohRemoteRelayMode, isIrohRemoteRelayMode } from "./protocol.ts";
 
 export const IROH_REMOTE_PAIR_CONTROL_REQUEST_TYPE = "volt_iroh_pair_request";
@@ -12,8 +13,9 @@ export const DEFAULT_IROH_REMOTE_CONTROL_TIMEOUT_MS = 5_000;
 
 const DEFAULT_IROH_REMOTE_CONTROL_ACTIVE_RETRY_ATTEMPTS = 10;
 const DEFAULT_IROH_REMOTE_CONTROL_ACTIVE_RETRY_DELAY_MS = 250;
-/** The control sockets' directory under /tmp; per user, since /tmp is shared. */
+/** The control sockets' directory under the system temp directory; per user, since /tmp is shared. */
 const IROH_REMOTE_CONTROL_ROOT_DIR = `volt-iroh-remote${process.getuid === undefined ? "" : `-${process.getuid()}`}`;
+const IROH_REMOTE_UNIX_CONTROL_PATH_MAX_BYTES = 100;
 
 export type IrohRemoteUnsafeApproval = "tty_confirmation" | "yes_flag";
 
@@ -79,8 +81,12 @@ export function getIrohRemoteControlPath(statePath: string): string {
 	if (process.platform === "win32") {
 		return `\\\\.\\pipe\\volt-iroh-remote-${hash}`;
 	}
-	// Not under tmpdir(): a client a session's bash runs sees TMPDIR as the session's scratch directory, and must
-	// still reach the host. /tmp also keeps the path within the Unix socket path limit.
+	// The system temp directory, not tmpdir(): a client a session's bash runs sees TMPDIR as the session's scratch
+	// directory, and must still reach the host. /tmp when that path exceeds the Unix socket path limit.
+	const defaultPath = join(getSystemTempDirectory(), IROH_REMOTE_CONTROL_ROOT_DIR, hash, "control.sock");
+	if (Buffer.byteLength(defaultPath, "utf8") <= IROH_REMOTE_UNIX_CONTROL_PATH_MAX_BYTES) {
+		return defaultPath;
+	}
 	return join("/tmp", IROH_REMOTE_CONTROL_ROOT_DIR, hash, "control.sock");
 }
 

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	getScratchDirectoryName,
 	getScratchSessionsDirectory,
 	getSystemTempDirectory,
 	VOLT_SYSTEM_TEMP_DIR_ENV,
@@ -26,7 +27,10 @@ describe("regression #1199: each session has a scratch directory for its tempora
 	async function sessionScratch(): Promise<{ harness: Harness; directory: string }> {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		const directory = join(getScratchSessionsDirectory(harness.scratchRoot), harness.session.sessionId);
+		const directory = join(
+			getScratchSessionsDirectory(harness.scratchRoot),
+			getScratchDirectoryName(harness.session.sessionId),
+		);
 		return { harness, directory };
 	}
 
@@ -116,6 +120,38 @@ describe("regression #1199: each session has a scratch directory for its tempora
 		expect(spawned?.command).toBe("true");
 	});
 
+	it.skipIf(process.platform === "win32")(
+		"keeps the system temp directory when a Unix socket path under the scratch directory would be too long",
+		async () => {
+			const envs: Array<NodeJS.ProcessEnv | undefined> = [];
+			const run = async (scratchDirectory: string) => {
+				const bash = createBashTool(process.cwd(), {
+					scratch: { scratchDirectory, outputDirectory: join(scratchDirectory, "..", "output") },
+					operations: {
+						exec: async (_command, _cwd, options) => {
+							envs.push(options.env);
+							return { exitCode: 0 };
+						},
+					},
+				});
+				await bash.execute("call", { command: "true" });
+				return envs.at(-1);
+			};
+			vi.stubEnv("TMPDIR", "/system-temp");
+			vi.stubEnv("TMP", "/system-temp");
+			vi.stubEnv("TEMP", "/system-temp");
+
+			const longScratch = `/${"d".repeat(60)}/scratch`;
+			const long = await run(longScratch);
+			expect(long?.VOLT_SCRATCH_DIR).toBe(longScratch);
+			expect([long?.TMPDIR, long?.TMP, long?.TEMP]).toEqual(["/system-temp", "/system-temp", "/system-temp"]);
+
+			const shortScratch = "/tmp/volt-1000/0123456789abcdef/scratch";
+			const short = await run(shortScratch);
+			expect([short?.TMPDIR, short?.TMP, short?.TEMP]).toEqual([shortScratch, shortScratch, shortScratch]);
+		},
+	);
+
 	it("tells a Volt process a command runs where the shared scratch root is", async () => {
 		let env: NodeJS.ProcessEnv | undefined;
 		const scratchDirectory = mkdtempSync(join(tmpdir(), "volt-1199-scratch-"));
@@ -188,8 +224,11 @@ describe("regression #1199: each session has a scratch directory for its tempora
 			const child = manager?.childConversation?.(started.conversation);
 			if (!child) throw new Error("Expected the running child");
 
-			const parentDirectory = join(getScratchSessionsDirectory(root), parent.session.sessionId);
-			const childScratch = join(parentDirectory, child.session.sessionId, "scratch");
+			const parentDirectory = join(
+				getScratchSessionsDirectory(root),
+				getScratchDirectoryName(parent.session.sessionId),
+			);
+			const childScratch = join(parentDirectory, getScratchDirectoryName(child.session.sessionId), "scratch");
 			expect(existsSync(childScratch)).toBe(true);
 			expect(child.session.systemPrompt).toContain(`Scratch directory: ${childScratch.replace(/\\/g, "/")} `);
 

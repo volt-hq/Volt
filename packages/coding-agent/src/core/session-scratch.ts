@@ -5,19 +5,24 @@
  * Layout under the scratch root (`scratch.root`, else the system temp
  * directory with 8.3 short names resolved):
  *
- *   volt[-<uid>]/<session-id>/scratch/   the model's files ($VOLT_SCRATCH_DIR)
- *   volt[-<uid>]/<session-id>/output/    overflow output of tools
- *   volt[-<uid>]/<session-id>/<child-id>/...  a subagent's, nested under its parent's
- *   volt[-<uid>]/.locks/                 the lease locks
+ *   volt[-<uid>]/<name>/scratch/          the model's files ($VOLT_SCRATCH_DIR)
+ *   volt[-<uid>]/<name>/output/           overflow output of tools
+ *   volt[-<uid>]/<name>/<child-name>/...  a subagent's, nested under its parent's
+ *   volt[-<uid>]/.locks/                  the lease locks
+ *
+ * A session's directory name is a short hash of its id (`getScratchDirectoryName`), not the id itself: programs
+ * the bash tool runs get `scratch/` as TMPDIR, and a Unix socket path under it must stay within the socket path
+ * limit, nested subagents included.
  *
  * A live session holds a shared OS lock (its lease) keyed by its top-level
- * session id, which its subagents hold too. The daemon's sweep and session
+ * directory name, which its subagents hold too. The daemon's sweep and session
  * deletion take that lock exclusively before they remove a directory, so they
  * never remove an open session's files. The OS releases a lease when its
  * holder exits. Where the native lock addon is unavailable, no lease is held
  * and nothing is swept: removal fails closed.
  */
 
+import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, realpathSync, rmSync, utimesSync } from "node:fs";
 import { readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,6 +35,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 /** How long opening a scratch directory waits for a sweep that holds its lock to finish. */
 const LEASE_WAIT_MS = 2_000;
 const LEASE_RETRY_MS = 50;
+const DIRECTORY_NAME_PATTERN = /^[0-9a-f]{16}$/;
 
 /**
  * The system temp directory as the outermost Volt process saw it. The bash tool exports it beside the scratch
@@ -61,12 +67,17 @@ export function withoutSessionScratchEnv(env: NodeJS.ProcessEnv): NodeJS.Process
 	return result;
 }
 
+/** The name of session `sessionId`'s scratch directory: the first 16 hex digits of the SHA-256 of its id. */
+export function getScratchDirectoryName(sessionId: string): string {
+	return createHash("sha256").update(sessionId).digest("hex").slice(0, 16);
+}
+
 /** Where a session's scratch directory is, which its subagents nest theirs under. */
 export interface SessionScratchLocation {
 	/** The directory holding every top-level session's directory: `<root>/volt[-<uid>]`. */
 	readonly sessionsDirectory: string;
-	/** The top-level session whose lease covers this directory. */
-	readonly rootSessionId: string;
+	/** The directory name of the top-level session whose lease covers this directory. */
+	readonly rootDirectoryName: string;
 	/** The session's own directory, which holds `scratch/`, `output/`, and its subagents' directories. */
 	readonly directory: string;
 }
@@ -102,17 +113,17 @@ function ensureSessionsDirectory(directory: string): void {
 	}
 }
 
-function tryLock(sessionsDirectory: string, rootSessionId: string, shared: boolean): FileLock | undefined {
-	return tryAcquireFileLock(join(sessionsDirectory, LOCKS_DIRECTORY_NAME), rootSessionId, shared);
+function tryLock(sessionsDirectory: string, rootDirectoryName: string, shared: boolean): FileLock | undefined {
+	return tryAcquireFileLock(join(sessionsDirectory, LOCKS_DIRECTORY_NAME), rootDirectoryName, shared);
 }
 
 /** Take the shared lease, waiting briefly for a sweep that holds the lock; undefined where no lease can be held. */
-function acquireLease(sessionsDirectory: string, rootSessionId: string): FileLock | undefined {
+function acquireLease(sessionsDirectory: string, rootDirectoryName: string): FileLock | undefined {
 	const deadline = Date.now() + LEASE_WAIT_MS;
 	for (;;) {
 		let lease: FileLock | undefined;
 		try {
-			lease = tryLock(sessionsDirectory, rootSessionId, true);
+			lease = tryLock(sessionsDirectory, rootDirectoryName, true);
 		} catch {
 			// No native lock addon: no lease, and no sweep either.
 			return undefined;
@@ -148,7 +159,7 @@ export interface OpenSessionScratchOptions {
  */
 export class SessionScratch implements SessionScratchLocation {
 	readonly sessionsDirectory: string;
-	readonly rootSessionId: string;
+	readonly rootDirectoryName: string;
 	readonly directory: string;
 	/** Where the model puts its files: `$VOLT_SCRATCH_DIR`, and TMPDIR, TMP, and TEMP in bash. */
 	readonly scratchDirectory: string;
@@ -160,7 +171,7 @@ export class SessionScratch implements SessionScratchLocation {
 
 	private constructor(location: SessionScratchLocation, ephemeral: boolean, lease: FileLock | undefined) {
 		this.sessionsDirectory = location.sessionsDirectory;
-		this.rootSessionId = location.rootSessionId;
+		this.rootDirectoryName = location.rootDirectoryName;
 		this.directory = location.directory;
 		this.scratchDirectory = join(location.directory, "scratch");
 		this.outputDirectory = join(location.directory, "output");
@@ -176,13 +187,14 @@ export class SessionScratch implements SessionScratchLocation {
 	static open(options: OpenSessionScratchOptions): SessionScratch {
 		if (!isValidSessionId(options.sessionId)) throw new Error(`Invalid session id: ${options.sessionId}`);
 		const sessionsDirectory = options.parent?.sessionsDirectory ?? getScratchSessionsDirectory(options.root);
+		const name = getScratchDirectoryName(options.sessionId);
 		const location: SessionScratchLocation = {
 			sessionsDirectory,
-			rootSessionId: options.parent?.rootSessionId ?? options.sessionId,
-			directory: join(options.parent?.directory ?? sessionsDirectory, options.sessionId),
+			rootDirectoryName: options.parent?.rootDirectoryName ?? name,
+			directory: join(options.parent?.directory ?? sessionsDirectory, name),
 		};
 		ensureSessionsDirectory(location.sessionsDirectory);
-		const lease = acquireLease(location.sessionsDirectory, location.rootSessionId);
+		const lease = acquireLease(location.sessionsDirectory, location.rootDirectoryName);
 		const scratch = new SessionScratch(location, options.ephemeral === true, lease);
 		try {
 			mkdirSync(scratch.scratchDirectory, { recursive: true, mode: 0o700 });
@@ -191,7 +203,7 @@ export class SessionScratch implements SessionScratchLocation {
 			scratch.release();
 			throw error;
 		}
-		touch(join(location.sessionsDirectory, location.rootSessionId));
+		touch(join(location.sessionsDirectory, location.rootDirectoryName));
 		return scratch;
 	}
 
@@ -206,22 +218,22 @@ export class SessionScratch implements SessionScratchLocation {
 				// Left for the sweep.
 			}
 		}
-		touch(join(this.sessionsDirectory, this.rootSessionId));
+		touch(join(this.sessionsDirectory, this.rootDirectoryName));
 		this.lease?.close();
 		this.lease = undefined;
 	}
 }
 
-/** Remove `directory` while holding the exclusive lock of `rootSessionId`; false when a live session holds it. */
+/** Remove `directory` while holding the exclusive lock of `rootDirectoryName`; false when a live session holds it. */
 async function removeUnleased(
 	sessionsDirectory: string,
-	rootSessionId: string,
+	rootDirectoryName: string,
 	directory: string,
 	stillDue?: () => Promise<boolean>,
 ): Promise<boolean> {
 	let lock: FileLock | undefined;
 	try {
-		lock = tryLock(sessionsDirectory, rootSessionId, false);
+		lock = tryLock(sessionsDirectory, rootDirectoryName, false);
 	} catch {
 		return false;
 	}
@@ -245,13 +257,14 @@ async function removeUnleased(
 export async function removeSessionScratch(sessionId: string, root?: string): Promise<boolean> {
 	if (!isValidSessionId(sessionId)) return false;
 	const sessionsDirectory = getScratchSessionsDirectory(root);
-	const directory = join(sessionsDirectory, sessionId);
+	const name = getScratchDirectoryName(sessionId);
+	const directory = join(sessionsDirectory, name);
 	try {
 		await stat(directory);
 	} catch {
 		return false;
 	}
-	return await removeUnleased(sessionsDirectory, sessionId, directory);
+	return await removeUnleased(sessionsDirectory, name, directory);
 }
 
 export interface SweepScratchOptions {
@@ -264,8 +277,8 @@ export interface SweepScratchOptions {
 
 /**
  * Remove the top-level scratch directories that no live session leases and
- * that went unused for longer than the retention. Resolves the session ids
- * removed. Never rejects.
+ * that went unused for longer than the retention. Resolves the directory
+ * names removed. Never rejects.
  */
 export async function sweepScratchDirectories(options: SweepScratchOptions): Promise<string[]> {
 	if (!(options.retentionDays > 0) || !Number.isFinite(options.retentionDays)) return [];
@@ -281,17 +294,17 @@ export async function sweepScratchDirectories(options: SweepScratchOptions): Pro
 	let entries: string[];
 	try {
 		entries = (await readdir(sessionsDirectory, { withFileTypes: true }))
-			.filter((entry) => entry.isDirectory() && isValidSessionId(entry.name))
+			.filter((entry) => entry.isDirectory() && DIRECTORY_NAME_PATTERN.test(entry.name))
 			.map((entry) => entry.name);
 	} catch {
 		return [];
 	}
 	const removed: string[] = [];
-	for (const sessionId of entries) {
-		const directory = join(sessionsDirectory, sessionId);
+	for (const name of entries) {
+		const directory = join(sessionsDirectory, name);
 		if (!(await idle(directory))) continue;
 		// Checked again under the lock: a session may have opened and closed it since.
-		if (await removeUnleased(sessionsDirectory, sessionId, directory, () => idle(directory))) removed.push(sessionId);
+		if (await removeUnleased(sessionsDirectory, name, directory, () => idle(directory))) removed.push(name);
 	}
 	return removed;
 }

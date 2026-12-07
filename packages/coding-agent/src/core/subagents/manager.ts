@@ -1667,7 +1667,7 @@ export class SubagentManager {
 				: {
 						scratchParent: {
 							sessionsDirectory: scratch.sessionsDirectory,
-							rootSessionId: scratch.rootSessionId,
+							rootDirectoryName: scratch.rootDirectoryName,
 							directory: scratch.directory,
 						},
 					}),

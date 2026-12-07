@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+	getScratchDirectoryName,
 	getScratchSessionsDirectory,
 	removeSessionScratch,
 	SessionScratch,
@@ -93,7 +94,7 @@ describe("session scratch directories", () => {
 		const root = createRoot();
 		const scratch = openScratch({ root, sessionId: "session-a" });
 
-		const sessionDirectory = join(realpathSync.native(root), sessionsName, "session-a");
+		const sessionDirectory = join(realpathSync.native(root), sessionsName, getScratchDirectoryName("session-a"));
 		expect(scratch.directory).toBe(sessionDirectory);
 		expect(scratch.scratchDirectory).toBe(join(sessionDirectory, "scratch"));
 		expect(scratch.outputDirectory).toBe(join(sessionDirectory, "output"));
@@ -106,9 +107,22 @@ describe("session scratch directories", () => {
 		const parent = openScratch({ root, sessionId: "parent" });
 		const child = openScratch({ root, sessionId: "child", parent });
 
-		expect(child.directory).toBe(join(parent.directory, "child"));
-		expect(child.rootSessionId).toBe("parent");
+		expect(child.directory).toBe(join(parent.directory, getScratchDirectoryName("child")));
+		expect(child.rootDirectoryName).toBe(getScratchDirectoryName("parent"));
 		expect(existsSync(child.scratchDirectory)).toBe(true);
+	});
+
+	it("names directories by a short hash of the session id, so nested scratch paths stay short", () => {
+		const root = createRoot();
+		const sessionId = "019a0000-0000-7000-8000-000000000000";
+		const parent = openScratch({ root, sessionId });
+		const child = openScratch({ root, sessionId: "019a0000-0000-7000-8000-000000000001", parent });
+
+		expect(getScratchDirectoryName(sessionId)).toMatch(/^[0-9a-f]{16}$/);
+		expect(getScratchDirectoryName(sessionId)).toBe(getScratchDirectoryName(sessionId));
+		expect(getScratchDirectoryName(sessionId)).not.toBe(getScratchDirectoryName(`${sessionId}1`));
+		// Each nesting level adds 17 bytes, not a full session id.
+		expect(child.scratchDirectory.length - parent.scratchDirectory.length).toBe(17);
 	});
 
 	it("keeps a resumable session's files and removes an ephemeral session's when it closes", () => {
@@ -137,7 +151,7 @@ describe("session scratch directories", () => {
 
 			const removed = await sweepScratchDirectories({ root, retentionDays: 30, now: Date.now() + 31 * DAY_MS });
 
-			expect(removed).toEqual(["closed"]);
+			expect(removed).toEqual([getScratchDirectoryName("closed")]);
 			expect(existsSync(closed.directory)).toBe(false);
 			expect(existsSync(live.scratchDirectory)).toBe(true);
 		});
@@ -148,7 +162,7 @@ describe("session scratch directories", () => {
 
 			expect(await sweepScratchDirectories({ root, retentionDays: 30, now: Date.now() + 29 * DAY_MS })).toEqual([]);
 			expect(await sweepScratchDirectories({ root, retentionDays: 0, now: Date.now() + 365 * DAY_MS })).toEqual([]);
-			expect(readdirSync(getScratchSessionsDirectory(root))).toContain("recent");
+			expect(readdirSync(getScratchSessionsDirectory(root))).toContain(getScratchDirectoryName("recent"));
 		});
 
 		it("keeps a closed parent's directory while its subagent is live", async () => {

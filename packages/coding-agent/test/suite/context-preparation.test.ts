@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { type Context, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import contextPreparation from "../../examples/extensions/context-preparation.ts";
-import { getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
+import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
 import {
 	type ExtensionAPI,
 	type ExtensionFactory,
@@ -101,7 +101,11 @@ async function setup(
 /** The system prompt with the harness's cwd and session scratch directory, both per run, replaced. */
 function normalizedSystemPrompt(context: Context, harness: Harness): string | undefined {
 	// System prompts render paths with forward slashes, including on Windows.
-	const scratch = join(getScratchSessionsDirectory(harness.scratchRoot), harness.session.sessionId, "scratch");
+	const scratch = join(
+		getScratchSessionsDirectory(harness.scratchRoot),
+		getScratchDirectoryName(harness.session.sessionId),
+		"scratch",
+	);
 	return context.systemPrompt
 		?.replaceAll(scratch.replaceAll("\\", "/"), "<scratch>")
 		.replaceAll(harness.tempDir.replaceAll("\\", "/"), "<cwd>");

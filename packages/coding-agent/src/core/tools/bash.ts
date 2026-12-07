@@ -239,9 +239,15 @@ export interface BashSpawnContext {
 
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
 
+/**
+ * The longest scratch directory exported as TMPDIR on macOS and Linux: the smallest Unix socket path limit (104
+ * bytes, macOS) less room for a socket a program makes under it, such as `<mkdtemp dir>/<name>.sock`.
+ */
+const SCRATCH_TMPDIR_MAX_BYTES = 104 - 40;
+
 /** A session's scratch directories, as the bash tool uses them. */
 export interface BashScratchDirectories {
-	/** Commands get it as TMPDIR, TMP, TEMP, and VOLT_SCRATCH_DIR. */
+	/** Commands get it as VOLT_SCRATCH_DIR, and as TMPDIR, TMP, and TEMP unless too long for socket paths under it. */
 	scratchDirectory: string;
 	/** Where the full output of a truncated result goes. */
 	outputDirectory: string;
@@ -258,9 +264,12 @@ function resolveSpawnContext(
 		env.VOLT_SCRATCH_DIR = scratch.scratchDirectory;
 		// A Volt process the command runs resolves the scratch root from this, not from the TMPDIR below.
 		env[VOLT_SYSTEM_TEMP_DIR_ENV] = getSystemTempDirectory();
-		env.TMPDIR = scratch.scratchDirectory;
-		// On Windows the local shell exports TMP and TEMP itself (createLocalBashOperations), keeping its /tmp mount.
-		if (process.platform !== "win32") {
+		if (process.platform === "win32") {
+			// The local shell exports TMP and TEMP itself (createLocalBashOperations), keeping its /tmp mount.
+			env.TMPDIR = scratch.scratchDirectory;
+		} else if (Buffer.byteLength(scratch.scratchDirectory, "utf8") <= SCRATCH_TMPDIR_MAX_BYTES) {
+			// Otherwise commands keep the system temp directory, so the Unix sockets programs make there still bind.
+			env.TMPDIR = scratch.scratchDirectory;
 			env.TMP = scratch.scratchDirectory;
 			env.TEMP = scratch.scratchDirectory;
 		}
