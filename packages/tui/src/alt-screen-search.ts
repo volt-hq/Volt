@@ -108,6 +108,7 @@ export class AltScreenSearchComponent implements Component, Focusable {
 	private readonly onQueryChange: (query: string) => void;
 	private resultCount = 0;
 	private resultIndex = -1;
+	private resultPending = false;
 	private _focused = false;
 
 	constructor(onQueryChange: (query: string) => void) {
@@ -123,9 +124,11 @@ export class AltScreenSearchComponent implements Component, Focusable {
 		this.input.focused = value;
 	}
 
-	setResult(index: number, count: number): void {
+	/** Show the selected match and the match count; `pending` while the transcript is still being searched. */
+	setResult(index: number, count: number, pending = false): void {
 		this.resultIndex = index;
 		this.resultCount = count;
+		this.resultPending = pending;
 	}
 
 	handleInput(data: string): void {
@@ -143,11 +146,14 @@ export class AltScreenSearchComponent implements Component, Focusable {
 		const safeWidth = Math.max(1, width);
 		const label = " Find transcript";
 		const query = this.input.getValue();
+		const more = this.resultPending ? "+" : "";
 		const status = !query
 			? ""
 			: this.resultCount === 0
-				? "No matches "
-				: `${this.resultIndex + 1}/${this.resultCount} `;
+				? this.resultPending
+					? "Searching "
+					: "No matches "
+				: `${this.resultIndex + 1}/${this.resultCount}${more} `;
 		const labelWidth = visibleWidth(label);
 		const statusWidth = visibleWidth(status);
 		const gap = " ".repeat(Math.max(1, safeWidth - labelWidth - statusWidth));

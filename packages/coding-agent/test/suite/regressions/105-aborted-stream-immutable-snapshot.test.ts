@@ -3,6 +3,7 @@ import { emptyLiveFold, foldLiveItems, type LiveFoldState, type ProjectedEntry }
 import { Container, type TUI } from "@hansjm10/volt-tui";
 import { describe, expect, test, vi } from "vitest";
 import { getMarkdownTheme, initTheme } from "../../../src/core/theme/runtime.ts";
+import { TranscriptRows } from "../../../src/modes/interactive/client/transcript-rows.ts";
 import { TranscriptView } from "../../../src/modes/interactive/client/transcript-view.ts";
 import type { TuiStore } from "../../../src/modes/interactive/client/tui-store.ts";
 import { stripAnsi } from "../../../src/utils/ansi.ts";
@@ -67,7 +68,7 @@ describe("InteractiveMode aborted stream snapshots (#105)", () => {
 				return phase?.kind === "phase" ? phase : undefined;
 			},
 		} as unknown as TuiStore;
-		const container = new Container();
+		const container = new TranscriptRows(new Container());
 		const view = new TranscriptView(store, container, {
 			ui: { requestRender: vi.fn() } as unknown as TUI,
 			markdownTheme: () => getMarkdownTheme(),

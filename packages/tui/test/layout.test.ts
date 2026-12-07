@@ -6,7 +6,7 @@ import { Image } from "../src/components/image.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
-import { getScrollViewsAt, renderLayoutFrame } from "../src/layout.ts";
+import { getScrollersAt, renderLayoutFrame } from "../src/layout.ts";
 import { createRenderFrame } from "../src/render-frame.ts";
 import {
 	encodeKitty,
@@ -727,8 +727,8 @@ describe("viewport layout", () => {
 			overscroll: "chain",
 		});
 		const frame = renderLayoutFrame(primary, 10, 2, () => {});
-		assert.deepStrictEqual(getScrollViewsAt(frame, 0, 0), [inner, primary]);
-		assert.strictEqual(frame.primaryScrollView, primary);
+		assert.deepStrictEqual(getScrollersAt(frame, 0, 0), [inner, primary]);
+		assert.strictEqual(frame.primaryScroller, primary);
 		assert.strictEqual(inner.overscroll, "contain");
 		assert.strictEqual(primary.overscroll, "chain");
 		assert.strictEqual(inner.scrollBy(-1), -1);
@@ -739,10 +739,10 @@ describe("viewport layout", () => {
 		const inspector = new ScrollView(new Text("inspector", 0, 0));
 		const root = new HStack([conversation, inspector]);
 
-		assert.strictEqual(renderLayoutFrame(root, 20, 2, () => {}).primaryScrollView, conversation);
+		assert.strictEqual(renderLayoutFrame(root, 20, 2, () => {}).primaryScroller, conversation);
 		conversation.setPrimary(false);
 		inspector.setPrimary(true);
-		assert.strictEqual(renderLayoutFrame(root, 20, 2, () => {}).primaryScrollView, inspector);
+		assert.strictEqual(renderLayoutFrame(root, 20, 2, () => {}).primaryScroller, inspector);
 	});
 
 	it("keeps ANSI-safe horizontal composition within its allocation", () => {

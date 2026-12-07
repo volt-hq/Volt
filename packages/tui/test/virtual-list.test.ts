@@ -164,22 +164,19 @@ describe("VirtualList", () => {
 		list.dispose();
 	});
 
-	it("reuses visible rows' frames until they are marked dirty", () => {
-		const rows = makeRows(3, () => 1);
+	it("re-renders the rows in view on every layout, marked dirty or not", () => {
+		const rows = makeRows(10, () => 1);
 		const list = new VirtualList(rowsOf(rows));
 		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r2:0"]);
 		const renders = rows.map((row) => row.renders);
 
 		rows[1]!.lines = 2;
-		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r2:0"]);
-		assert.deepStrictEqual(
-			rows.map((row) => row.renders),
-			renders,
-		);
-
-		list.markDirty("r1");
 		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r1:1"]);
-		assert.strictEqual(list.lineCount, 4);
+		assert.strictEqual(list.lineCount, 11);
+		assert.deepStrictEqual(
+			rows.map((row, index) => row.renders - renders[index]!),
+			[1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+		);
 		list.dispose();
 	});
 
@@ -189,42 +186,38 @@ describe("VirtualList", () => {
 		const renders = (): number[] => rows.map((row) => row.renders);
 		const rerendered = (before: readonly number[], keys: readonly number[]): number[] =>
 			keys.map((index) => rows[index]!.renders - before[index]!);
-		const top = ["r0:0", "r1:0", "r2:0"];
+		const read = (lines: readonly number[]): void => {
+			for (const line of lines) list.lineAt(line);
+		};
 
-		// The first layout measures every new row, which evicts the visible rows' frames once.
-		assert.deepStrictEqual(screen(list, 20, 3), top);
-		assert.deepStrictEqual(screen(list, 20, 3), top);
+		// The first layout measures every new row in order, so the last three rows hold the cache.
+		screen(list, 20, 3);
 		let before = renders();
-		assert.deepStrictEqual(screen(list, 20, 3), top);
-		assert.deepStrictEqual(renders(), before, "visible rows that fit the cache are reused");
+		read([17, 18, 19]);
+		assert.deepStrictEqual(renders(), before, "cached frames are reused off screen");
 
-		// Rows shown elsewhere evict the top rows, which render again when shown again.
-		list.scrollTo(10);
-		assert.deepStrictEqual(screen(list, 20, 3), ["r10:0", "r11:0", "r12:0"]);
+		// Reading another row evicts the least recently used frame, which renders again when read again.
+		read([10]);
 		before = renders();
-		list.scrollTo(0);
-		assert.deepStrictEqual(screen(list, 20, 3), top);
-		assert.deepStrictEqual(rerendered(before, [0, 1, 2]), [1, 1, 1]);
+		read([18, 19, 10]);
+		assert.deepStrictEqual(rerendered(before, [18, 19, 10]), [0, 0, 0]);
+		read([17]);
+		assert.deepStrictEqual(rerendered(before, [17]), [1]);
 
-		// Replaced, dropped, and removed frames keep the line accounting exact: a view that fits is still reused,
-		// and rows outside it are still evicted.
+		// Replaced, dropped, and removed frames keep the line accounting exact: three single-line frames still fit.
 		rows[1]!.lines = 2;
 		list.markDirty("r1");
-		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r1:1"]);
 		list.markAllDirty();
-		assert.deepStrictEqual(screen(list, 20, 3), ["r0:0", "r1:0", "r1:1"]);
 		list.setRows(rowsOf(rows.filter((row) => row.key !== "r0")));
 		assert.deepStrictEqual(screen(list, 20, 3), ["r1:0", "r1:1", "r2:0"]);
+		read([10, 11, 12]);
 		before = renders();
-		assert.deepStrictEqual(screen(list, 20, 3), ["r1:0", "r1:1", "r2:0"]);
+		read([10, 11, 12]);
 		assert.deepStrictEqual(renders(), before);
-
-		list.scrollTo(10);
-		assert.deepStrictEqual(screen(list, 20, 3), ["r10:0", "r11:0", "r12:0"]);
+		read([13]);
 		before = renders();
-		list.scrollTo(0);
-		assert.deepStrictEqual(screen(list, 20, 3), ["r1:0", "r1:1", "r2:0"]);
-		assert.deepStrictEqual(rerendered(before, [1, 2]), [1, 1]);
+		read([10]);
+		assert.deepStrictEqual(rerendered(before, [10]), [1]);
 		list.dispose();
 	});
 
@@ -235,7 +228,7 @@ describe("VirtualList", () => {
 		assert.deepStrictEqual(screen(list, 20, 2), top);
 		assert.deepStrictEqual(screen(list, 20, 2), top);
 
-		// r15 fills the cache, the next layout reuses r0 and r1, so r16 must evict r15 rather than r0.
+		// r15 fills the cache and the next layout renders r0 and r1 again, so r16 must evict r15 rather than r0.
 		assert.strictEqual(list.lineAt(15), "r15:0");
 		assert.deepStrictEqual(screen(list, 20, 2), top);
 		assert.strictEqual(list.lineAt(16), "r16:0");
@@ -244,7 +237,7 @@ describe("VirtualList", () => {
 		assert.strictEqual(list.lineAt(15), "r15:0");
 		assert.deepStrictEqual(
 			[0, 1, 15, 16].map((index) => rows[index]!.renders - before[index]!),
-			[0, 0, 1, 0],
+			[1, 1, 1, 0],
 		);
 		list.dispose();
 	});
@@ -253,7 +246,7 @@ describe("VirtualList", () => {
 		const big = new TestRow("big", 6);
 		const list = new VirtualList(rowsOf([big]), { frameCacheLines: 4 });
 		assert.deepStrictEqual(screen(list, 20, 3), ["big:0", "big:1", "big:2"]);
-		assert.deepStrictEqual(screen(list, 20, 3), ["big:0", "big:1", "big:2"]);
+		assert.strictEqual(list.lineAt(5), "big:5");
 		assert.strictEqual(big.renders, 1);
 		list.dispose();
 	});
@@ -297,11 +290,14 @@ describe("VirtualList", () => {
 		const list = new VirtualList(rowsOf(rows, new Set(["r1"])));
 		screen(list, 20, 4);
 
+		list.scrollTo(2);
 		rows[1]!.lines = 2;
 		list.setRows(rowsOf(rows));
-		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r1:0", "r1:1", "r2:0"]);
-		rows[1]!.lines = 3;
-		assert.deepStrictEqual(screen(list, 20, 4), ["r0:0", "r1:0", "r1:1", "r2:0"]);
+		assert.deepStrictEqual(
+			[1, 2, 3].map((line) => list.lineAt(line)),
+			["r1:0", "r1:1", "r2:0"],
+		);
+		assert.strictEqual(list.lineCount, 4);
 		list.dispose();
 	});
 
@@ -497,6 +493,53 @@ describe("VirtualList", () => {
 	it("renders the full frame for callers outside layout", () => {
 		const list = new VirtualList(rowsOf(makeRows(3, () => 2)));
 		assert.deepStrictEqual(list.render(10).lines, ["r0:0", "r0:1", "r1:0", "r1:1", "r2:0", "r2:1"]);
+		list.dispose();
+	});
+
+	it("exposes rows by position and key without rendering them", () => {
+		const rows = makeRows(5, () => 2);
+		const list = new VirtualList(
+			rowsOf(rows).map((row) => ({ ...row, prompt: row.key === "r3" })),
+			{ estimatedRowHeight: 2 },
+		);
+		assert.strictEqual(list.rowAt(0)?.start, 0, "rows before the first layout start at 0");
+		screen(list, 20, 2);
+		const renders = rows.map((row) => row.renders);
+
+		assert.deepStrictEqual(
+			[0, 3].map((position) => {
+				const row = list.rowAt(position);
+				return row && { key: row.key, start: row.start, prompt: row.prompt };
+			}),
+			[
+				{ key: "r0", start: 0, prompt: false },
+				{ key: "r3", start: 6, prompt: true },
+			],
+		);
+		assert.strictEqual(list.rowAt(5), undefined);
+		assert.strictEqual(list.rowPosition("r4"), 4);
+		assert.strictEqual(list.rowPosition("missing"), undefined);
+		assert.deepStrictEqual(list.locateLine(7), { position: 3, offset: 1 });
+		assert.strictEqual(list.locateLine(10), undefined);
+		assert.deepStrictEqual(
+			rows.map((row, index) => row.renders - renders[index]!),
+			[0, 0, 0, 0, 0],
+		);
+		assert.deepStrictEqual(list.renderRowAt(2)?.lines, ["r2:0", "r2:1"]);
+		list.dispose();
+	});
+
+	it("changes a row's revision only when its rendered frame changes", () => {
+		const rows = makeRows(30, () => 1);
+		const list = new VirtualList(rowsOf(rows));
+		screen(list, 20, 2);
+		const revision = (position: number): number | undefined => list.rowAt(position)?.revision;
+
+		const offscreen = revision(20);
+		list.renderRowAt(20);
+		assert.strictEqual(revision(20), offscreen, "a cached frame is the same frame");
+		list.markDirty("r20");
+		assert.notStrictEqual(revision(20), offscreen);
 		list.dispose();
 	});
 

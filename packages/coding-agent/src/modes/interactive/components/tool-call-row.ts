@@ -22,6 +22,8 @@ export interface ToolCallRowOptions {
 	readonly work?: () => readonly ToolCardWork[];
 	/** Where the presentation's actions send their intents. */
 	readonly intents?: UiIntentSink;
+	/** The row's rendered content changed: its state, time, images, work, expansion, or card. */
+	readonly onChange?: () => void;
 }
 
 /** How the call is now. */
@@ -161,11 +163,13 @@ export class ToolCallRow implements Component {
 		if (this.disposed) return;
 		this.card.dispose();
 		this.card = this.createCard();
+		this.options.onChange?.();
 	}
 
 	private sync(): void {
 		if (this.disposed) return;
 		this.card.setProps(this.props());
+		this.options.onChange?.();
 	}
 
 	private props() {

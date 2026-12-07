@@ -113,7 +113,13 @@ export {
 	parseKey,
 	setKittyProtocolActive,
 } from "./keys.ts";
-export type { Scrollable, ScrollViewScrollbar, ScrollViewScrollToOptions } from "./layout-node.ts";
+export type {
+	ListRowInfo,
+	ListViewport,
+	Scrollable,
+	ScrollViewScrollbar,
+	ScrollViewScrollToOptions,
+} from "./layout-node.ts";
 // Program resume reports (OSC 7577)
 export { type ProgramResume, type ProgramResumeReport, programResumeSequence } from "./program-resume.ts";
 // Program status reports (OSC 7501)

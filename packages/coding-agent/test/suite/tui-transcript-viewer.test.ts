@@ -1,0 +1,113 @@
+/**
+ * The transcript as virtualized rows: fullscreen lays the transcript's rows
+ * out through a list, whose prompt rows prompt navigation stops at, and
+ * `/transcript` opens the same view from regular mode on the alternate
+ * screen, returning to regular mode when it closes.
+ */
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSession } from "../../src/core/agent-session.ts";
+import type { TranscriptRows } from "../../src/modes/interactive/client/transcript-rows.ts";
+import { createTuiHarness, type TuiHarness, type TuiModeFixture, waitForScreen } from "./tui-harness.ts";
+
+type ModeAccess = {
+	renderer: { readonly mode: "regular" | "fullscreen" };
+	editor: unknown;
+	chatContainer: TranscriptRows;
+};
+
+const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
+const ESC = "\x1b";
+const PREVIOUS_PROMPT = "\x1b[1;6A";
+
+const harnesses: TuiHarness[] = [];
+
+afterEach(async () => {
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
+	vi.restoreAllMocks();
+});
+
+/** A conversation of `count` questions, each with a three-line answer. */
+async function seed(session: AgentSession, count: number): Promise<void> {
+	const model = session.model;
+	if (!model) throw new Error("The session has no model");
+	for (let index = 1; index <= count; index++) {
+		await session.sessionWriter.appendMessage({ role: "user", content: `question ${index}`, timestamp: Date.now() });
+		await session.sessionWriter.appendMessage({
+			role: "assistant",
+			content: [{ type: "text", text: `answer ${index} line one\n\nanswer ${index} line two` }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 1,
+				output: 1,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 2,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: Date.now(),
+		});
+	}
+}
+
+async function start(tuiMode: "regular" | "fullscreen", count: number): Promise<TuiModeFixture> {
+	const harness = await createTuiHarness({ globalSettings: SETTINGS });
+	harnesses.push(harness);
+	await seed(harness.startup.session, count);
+	return harness.startMode({ tuiMode, columns: 80, rows: 20 });
+}
+
+describe("the transcript's rows", () => {
+	it("lays out fullscreen's transcript as a list whose user messages are prompt rows", async () => {
+		const tui = await start("fullscreen", 12);
+		const access = tui.mode as unknown as ModeAccess;
+		await waitForScreen(tui, "answer 12 line two");
+		const list = access.chatContainer.list;
+		const prompts: string[] = [];
+		for (let position = 0; position < list.rowCount; position++) {
+			const row = list.rowAt(position);
+			if (row?.prompt) prompts.push(list.renderRowAt(position)?.lines.join("\n") ?? "");
+		}
+		expect(prompts).toHaveLength(12);
+		expect(prompts[0]).toContain("question 1");
+
+		// The previous prompt above the top of the view moves to the top.
+		const top = (): string => tui.screen().split("\n").slice(0, 2).join("\n");
+		tui.terminal.sendInput(PREVIOUS_PROMPT);
+		await vi.waitFor(() => expect(top()).toMatch(/question \d+/));
+		const first = /question (\d+)/.exec(top())?.[1];
+		tui.terminal.sendInput(PREVIOUS_PROMPT);
+		await vi.waitFor(() => expect(top()).toContain(`question ${Number(first) - 1}`));
+		expect(list.isFollowingEnd).toBe(false);
+	});
+
+	it("opens /transcript from regular mode on the alternate screen and returns to regular mode", async () => {
+		const tui = await start("regular", 8);
+		const access = tui.mode as unknown as ModeAccess;
+		await waitForScreen(tui, "answer 8 line two");
+
+		await tui.submit("/transcript");
+		expect(access.renderer.mode).toBe("fullscreen");
+		await waitForScreen(tui, "Transcript", "esc", "answer 8 line two");
+		expect(tui.ui.getFocusedComponent()).not.toBe(access.editor);
+
+		tui.terminal.sendInput(PREVIOUS_PROMPT);
+		await waitForScreen(tui, "question 8");
+
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(() => expect(access.renderer.mode).toBe("regular"));
+		expect(tui.ui.getFocusedComponent()).toBe(access.editor);
+		const shown = await waitForScreen(tui, "answer 8 line two");
+		expect(shown).not.toContain("Transcript ·");
+	});
+
+	it("says the transcript already scrolls when /transcript runs in fullscreen mode", async () => {
+		const tui = await start("fullscreen", 1);
+		await tui.submit("/transcript");
+		await waitForScreen(tui, "The transcript already scrolls in fullscreen mode");
+		expect((tui.mode as unknown as ModeAccess).renderer.mode).toBe("fullscreen");
+	});
+});

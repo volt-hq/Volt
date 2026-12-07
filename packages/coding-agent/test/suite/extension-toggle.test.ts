@@ -32,6 +32,7 @@ import { localProfile } from "../../src/core/protocol/profiles.ts";
 import { conversationProjectionSource, projectEntry } from "../../src/core/protocol/projection/entries.ts";
 import { queryRegistry } from "../../src/core/protocol/queries/index.ts";
 import { getMarkdownTheme, initTheme } from "../../src/core/theme/runtime.ts";
+import { TranscriptRows } from "../../src/modes/interactive/client/transcript-rows.ts";
 import { TranscriptView } from "../../src/modes/interactive/client/transcript-view.ts";
 import { stripAnsi } from "../../src/utils/ansi.ts";
 import { createHostHarness, type HostHarness } from "./host-harness.ts";
@@ -329,7 +330,7 @@ describe("extension runtime toggle", () => {
 		const generation = session.presenters.generation;
 		// The TUI draws the host's projected entries, without invoking presenters locally.
 		initTheme("dark");
-		const container = new Container();
+		const container = new TranscriptRows(new Container());
 		const view = new TranscriptView({ transcript, live: emptyLiveFold(), phase: undefined }, container, {
 			ui: { requestRender: () => {} } as unknown as TUI,
 			markdownTheme: () => getMarkdownTheme(),

@@ -3,6 +3,7 @@ import {
 	LAYOUT_NODE,
 	type ListLayoutNode,
 	type ListLayoutState,
+	type ListRowInfo,
 	type ListViewport,
 	type ScrollViewScrollbar,
 	type ScrollViewScrollToOptions,
@@ -26,6 +27,8 @@ export interface VirtualListRow {
 	 * layout and keeps only the height from its latest render. Default false.
 	 */
 	readonly live?: boolean;
+	/** The row starts a user prompt: prompt navigation stops at its first line. Default false. */
+	readonly prompt?: boolean;
 }
 
 export interface VirtualListOptions {
@@ -47,6 +50,8 @@ interface RowState {
 	readonly key: string;
 	component: Component;
 	live: boolean;
+	prompt: boolean;
+	revision: number;
 	/**
 	 * Exact heights by content width, valid until the row is marked dirty. A live row keeps only the width of its
 	 * latest render, since its content may have changed since any earlier one.
@@ -64,11 +69,12 @@ const MAX_LAYOUT_DIRTY_ROWS = 256;
 /**
  * A scrollable list of keyed rows of varying height that renders only the rows in view.
  *
- * Row heights live in a prefix-sum index at the laid-out width. A row's rendered frame and its heights at every
- * measured width stay valid until `markDirty`, `markAllDirty`, or a component change through `setRows`, so callers
- * must mark a row dirty whenever its content changes, on screen or off. Rows whose content changes continuously
- * are marked `live` instead: they re-render on every layout and never reuse a height from an earlier render at
- * another width.
+ * Row heights live in a prefix-sum index at the laid-out width. Rows in view re-render on every layout, so what
+ * the viewport shows is always current. Off-screen rows keep their cached frame and their heights at every measured
+ * width until `markDirty`, `markAllDirty`, or a component change through `setRows`, so callers mark a row dirty
+ * whenever its content changes to keep line counts, scroll positions, and line reads exact. Rows whose content
+ * changes continuously are marked `live` instead: they re-render on every layout, in view or not, and never reuse a
+ * height from an earlier render at another width.
  *
  * The scroll position is an anchor (row key and line offset): height changes above the anchor do not move the
  * view, and follow-end keeps the tail in view as it grows. After a width change or `markAllDirty`, rows near the
@@ -159,6 +165,8 @@ export class VirtualList implements Component, ListLayoutState {
 					key: row.key,
 					component: row.component,
 					live,
+					prompt: row.prompt ?? false,
+					revision: 0,
 					heights: new Map(),
 					frame: undefined,
 					frameWidth: 0,
@@ -173,6 +181,7 @@ export class VirtualList implements Component, ListLayoutState {
 				this.invalidateRow(state);
 				componentChanged = true;
 			}
+			state.prompt = row.prompt ?? false;
 			if (previous[position] !== state) {
 				changed = true;
 				this.lowerExactRows(position);
@@ -269,7 +278,7 @@ export class VirtualList implements Component, ListLayoutState {
 	 * the positions of lines read this way do not shift until a row above them changes.
 	 */
 	lineAt(line: number): string | undefined {
-		const located = this.locateLine(line);
+		const located = this.locateMeasuredLine(line);
 		return located?.frame.lines[located.offset];
 	}
 
@@ -279,7 +288,7 @@ export class VirtualList implements Component, ListLayoutState {
 		const safeStart = Number.isFinite(start) ? Math.max(0, Math.floor(start)) : 0;
 		// Not `index.total`: it still counts estimated heights, while the loop below measures each row it reads.
 		const safeEnd = Number.isFinite(end) ? Math.floor(end) : Number.POSITIVE_INFINITY;
-		const first = safeEnd > safeStart ? this.locateLine(safeStart) : undefined;
+		const first = safeEnd > safeStart ? this.locateMeasuredLine(safeStart) : undefined;
 		if (width === undefined || !first) return createRenderFrame([]);
 		const firstRowStart = safeStart - first.offset;
 		const frames = [first.frame];
@@ -290,6 +299,42 @@ export class VirtualList implements Component, ListLayoutState {
 			covered += frame.lines.length;
 		}
 		return sliceRenderFrame(concatRenderFrames(frames), first.offset, Math.min(safeEnd, covered) - firstRowStart);
+	}
+
+	/** The row at `position`, without rendering it. */
+	rowAt(position: number): ListRowInfo | undefined {
+		const row = Number.isInteger(position) ? this.rows[position] : undefined;
+		if (!row) return undefined;
+		return {
+			key: row.key,
+			start: this.width === undefined ? 0 : this.index.prefix(position),
+			prompt: row.prompt,
+			revision: row.revision,
+		};
+	}
+
+	/** Position of the row with `key`, if the list holds it. */
+	rowPosition(key: string): number | undefined {
+		return this.keyIndex.get(key);
+	}
+
+	/** The row at `position` rendered at the last laid-out width. Measures only that row. */
+	renderRowAt(position: number): RenderFrame | undefined {
+		const row = Number.isInteger(position) ? this.rows[position] : undefined;
+		if (!row || this.width === undefined) return undefined;
+		return this.rowFrame(row, this.width);
+	}
+
+	/**
+	 * Row and line offset holding content line `line` at the last laid-out width, without measuring: rows not yet
+	 * measured count with estimated heights, as in `scrollTop`.
+	 */
+	locateLine(line: number): { position: number; offset: number } | undefined {
+		if (this.width === undefined || !Number.isFinite(line) || line < 0) return undefined;
+		const target = Math.floor(line);
+		if (target >= this.index.total) return undefined;
+		const position = this.index.find(target);
+		return position < 0 ? undefined : { position, offset: target - this.index.prefix(position) };
 	}
 
 	/** Every row rendered at `width`, for callers that need the whole content. */
@@ -463,13 +508,13 @@ export class VirtualList implements Component, ListLayoutState {
 		this.currentViewportHeight = Math.max(0, Math.floor(viewportHeight));
 		const height = this.currentViewportHeight;
 
-		// One frame per row for this layout: live rows render once, other rows reuse their cached frame.
+		// Every row this layout reads renders once: the rows in view, live rows, and dirty rows within the budget.
 		const frames = new Map<RowState, RenderFrame>();
 		const fresh = (position: number): RenderFrame => {
 			const row = this.rows[position]!;
 			let frame = frames.get(row);
 			if (!frame) {
-				frame = this.rowFrame(row, safeWidth);
+				frame = this.renderRow(row, safeWidth);
 				frames.set(row, frame);
 			}
 			return frame;
@@ -608,6 +653,7 @@ export class VirtualList implements Component, ListLayoutState {
 	}
 
 	private invalidateRow(row: RowState): void {
+		row.revision++;
 		row.heights.clear();
 		this.dropFrame(row);
 		this.pendingRows.add(row);
@@ -617,6 +663,7 @@ export class VirtualList implements Component, ListLayoutState {
 
 	private renderRow(row: RowState, width: number): RenderFrame {
 		const frame = row.component.render(width);
+		if (frame !== row.frame) row.revision++;
 		this.storeFrame(row, width, frame);
 		if (row.live) row.heights.clear();
 		else if (!row.heights.has(width) && row.heights.size >= MAX_HEIGHT_WIDTHS) {
@@ -646,7 +693,7 @@ export class VirtualList implements Component, ListLayoutState {
 		return this.renderRow(row, width);
 	}
 
-	private locateLine(line: number): { frame: RenderFrame; position: number; offset: number } | undefined {
+	private locateMeasuredLine(line: number): { frame: RenderFrame; position: number; offset: number } | undefined {
 		const width = this.width;
 		if (width === undefined || !Number.isFinite(line) || line < 0) return undefined;
 		const target = Math.floor(line);

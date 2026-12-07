@@ -11,6 +11,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
+import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import {
 	createInteractiveTui,
 	createInteractiveTuiReference,
@@ -297,7 +298,7 @@ describe("createInteractiveTui", () => {
 		}
 	});
 
-	it("prints the conversation transcript instead of a temporary active view on fullscreen exit", async () => {
+	it("prints the transcript's rows one at a time instead of a temporary active view on fullscreen exit", async () => {
 		const terminal = new RecordingTerminal(40, 8);
 		const renderer = createInteractiveTui({
 			tuiMode: "fullscreen",
@@ -305,35 +306,31 @@ describe("createInteractiveTui", () => {
 			logDirectory: "/tmp",
 			terminal,
 		});
-		const transcript = {
-			render: () => createRenderFrame(["FINAL TRANSCRIPT"]),
+		const header = {
+			render: () => createRenderFrame(["HEADER"]),
 			invalidate: () => {},
 		} satisfies Component;
+		const chatContainer = new TranscriptRows(header);
+		for (const text of ["FIRST ROW", "FINAL TRANSCRIPT"]) {
+			chatContainer.addChild({ render: () => createRenderFrame([text]), invalidate: () => {} });
+		}
 		const temporary = {
 			render: () => createRenderFrame(["TEMP SETTINGS"]),
 			invalidate: () => {},
 		} satisfies Component;
-		const conversationView = { regularComponents: [transcript], fullscreenRoot: transcript };
-		const temporaryView = { regularComponents: [temporary], fullscreenRoot: temporary };
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
 			renderer,
 			ui: undefined as unknown as TUI,
-			activeView: temporaryView,
-			conversationView,
-			planDetails: undefined,
-			mainScreenRenderState: undefined,
+			chatContainer,
 			sessionRenderSuspension: undefined,
-			options: { tuiMode: "fullscreen" as TuiMode },
-			onRightClickPaste: () => undefined,
-			extensionTerminalInputSubscriptions: new Set(),
 		});
-		const stableUi = createInteractiveTuiReference(() => context.renderer);
-		context.ui = stableUi;
+		context.ui = createInteractiveTuiReference(() => context.renderer);
 		renderer.addChild(temporary);
 		if (!isViewportTUI(renderer)) throw new Error("expected fullscreen renderer");
 		renderer.setLayoutRoot(temporary);
 		renderer.start();
 		await terminal.waitForRender();
+		const writesBefore = terminal.writes.length;
 
 		const prototype = InteractiveMode.prototype as unknown as {
 			stopInteractiveTui(this: typeof context, output: "transcript" | "resume-hint"): void;
@@ -341,11 +338,14 @@ describe("createInteractiveTui", () => {
 		prototype.stopInteractiveTui.call(context, "transcript");
 		await terminal.flush();
 
-		expect(context.renderer.mode).toBe("regular");
 		const exitOutput = terminal.getScrollBuffer().join("\n");
-		expect(exitOutput).toContain("FINAL TRANSCRIPT");
+		expect(exitOutput).toContain("HEADER");
+		expect(exitOutput.indexOf("FIRST ROW")).toBeLessThan(exitOutput.indexOf("FINAL TRANSCRIPT"));
+		expect(
+			terminal.writes.slice(writesBefore).filter((data) => /HEADER|FIRST ROW|FINAL TRANSCRIPT/.test(data)),
+		).toHaveLength(3);
 		expect(exitOutput).not.toContain("TEMP SETTINGS");
-		expect([terminal.startCount, terminal.stopCount]).toEqual([1, 2]);
+		expect([terminal.startCount, terminal.stopCount]).toEqual([1, 1]);
 	});
 });
 

@@ -1,6 +1,6 @@
 /**
  * The TUI's transcript (architecture rewrite §10): the store's transcript as
- * rows in a container (user and assistant messages, tool calls, user shell
+ * rows in the transcript's row model (user and assistant messages, tool calls, user shell
  * commands, custom messages, summaries, and a divider where a planning change
  * switches between Build and Plan mode), then what streams: the
  * assistant message the live lane builds and the tool calls it runs. Rows
@@ -22,6 +22,10 @@
  * transcript (a compaction, another branch) draws it afresh. A snapshot of
  * the same log keeps the rows of the entries it still shows and presents
  * them as the snapshot does.
+ *
+ * A row whose content changes after it is added is marked dirty in the row
+ * model, so fullscreen measures it again: a tool call row reports its own
+ * changes, the streaming message each draw, a shell row each output.
  *
  * Rows are kept by entry id, which names the same entry only within one log
  * generation: a snapshot of another log, even of the same conversation id,
@@ -68,6 +72,7 @@ import { isCoalescableAssistantUpdate, StreamingRenderCoalescer } from "../compo
 import { ToolCallRow } from "../components/tool-call-row.ts";
 import { UserMessageComponent } from "../components/user-message.ts";
 import type { ToolCardWork } from "../ui-node/tool-card.ts";
+import type { TranscriptRowOptions, TranscriptRows } from "./transcript-rows.ts";
 
 type PhaseValue = Extract<LiveValue, { kind: "phase" }>;
 
@@ -172,7 +177,7 @@ function extendsRendered(rendered: readonly ProjectedEntry[], next: readonly Pro
 
 export class TranscriptView {
 	private readonly store: TranscriptSource;
-	private readonly container: Container;
+	private readonly container: TranscriptRows;
 	private readonly host: TranscriptViewHost;
 	/** The transcript entries drawn, in order. */
 	private rendered: ProjectedEntry[] = [];
@@ -194,7 +199,7 @@ export class TranscriptView {
 	/** The agent mode as of the entries drawn; a conversation starts in Build mode. */
 	private agentMode: AgentMode = "build";
 
-	constructor(store: TranscriptSource, container: Container, host: TranscriptViewHost) {
+	constructor(store: TranscriptSource, container: TranscriptRows, host: TranscriptViewHost) {
 		this.store = store;
 		this.container = container;
 		this.host = host;
@@ -291,8 +296,8 @@ export class TranscriptView {
 		this.agentMode = "build";
 	}
 
-	private add(component: Component): void {
-		this.container.addChild(component);
+	private add(component: Component, options?: TranscriptRowOptions): void {
+		this.container.addChild(component, options);
 	}
 
 	/** Expandable components follow the TUI's tool expansion. */
@@ -363,13 +368,13 @@ export class TranscriptView {
 				if (this.container.children.length > 0) this.add(new Spacer(1));
 				const skillBlock = parseSkillBlock(text);
 				if (!skillBlock) {
-					this.add(new UserMessageComponent(text, this.host.markdownTheme()));
+					this.add(new UserMessageComponent(text, this.host.markdownTheme()), { prompt: true });
 					return;
 				}
 				this.addExpandable(new SkillInvocationMessageComponent(skillBlock, this.host.markdownTheme()));
 				if (skillBlock.userMessage) {
 					this.add(new Spacer(1));
-					this.add(new UserMessageComponent(skillBlock.userMessage, this.host.markdownTheme()));
+					this.add(new UserMessageComponent(skillBlock.userMessage, this.host.markdownTheme()), { prompt: true });
 				}
 				return;
 			}
@@ -459,7 +464,10 @@ export class TranscriptView {
 			message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
 			message.fullOutputPath,
 		);
-		if (row?.inTranscript === true) return;
+		if (row?.inTranscript === true) {
+			this.container.markDirty(component);
+			return;
+		}
 		if (row !== undefined) this.host.pendingShellRows.removeChild(row.component);
 		this.addExpandable(component);
 	}
@@ -497,6 +505,7 @@ export class TranscriptView {
 				shell.truncated === true ? ({ truncated: true } as TruncationResult) : undefined,
 			);
 		}
+		this.container.markDirty(current.component);
 	}
 
 	private createShell(value: ShellValue): ShellRow {
@@ -546,19 +555,23 @@ export class TranscriptView {
 	/** Present a drawn entry as its newer projection does. */
 	private represent(entry: ProjectedEntry): void {
 		this.entries.set(entry.id, entry);
-		this.messages.get(entry.id)?.refreshPresentation();
+		const message = this.messages.get(entry.id);
+		if (message) {
+			message.refreshPresentation();
+			this.container.markDirty(message);
+		}
 		if (entry.type !== "message") return;
-		const message = entry.payload?.message;
-		if (message?.role !== "toolResult") return;
-		const row = this.tools.get(message.toolCallId);
+		const result = entry.payload?.message;
+		if (result?.role !== "toolResult") return;
+		const row = this.tools.get(result.toolCallId);
 		const presentation = toolPresentation(entry.view);
 		if (!row || presentation === undefined) return;
 		row.update({
 			presentation,
 			state: "done",
-			isError: message.isError,
-			content: message.content,
-			...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
+			isError: result.isError,
+			content: result.content,
+			...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
 		});
 	}
 
@@ -567,6 +580,7 @@ export class TranscriptView {
 			showImages: this.host.showImages(),
 			imageWidthCells: this.host.imageWidthCells(),
 			work: () => this.host.toolCallWork(toolCallId),
+			onChange: () => this.container.markDirty(row),
 		});
 		this.tools.set(toolCallId, row);
 		this.addExpandable(row);
@@ -594,6 +608,7 @@ export class TranscriptView {
 				this.add(component);
 				const coalescer = new StreamingRenderCoalescer<DeepReadonly<AssistantMessage>>((message) => {
 					component.updateContent(message);
+					this.container.markDirty(component);
 					this.host.ui.requestRender();
 				});
 				streaming = { component, coalescer, timestamp: assistant.message.timestamp, calls: [] };
