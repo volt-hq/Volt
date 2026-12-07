@@ -10,7 +10,7 @@ import { decodeImageToPng } from "../../utils/image-codec.ts";
 import { detectSupportedImageMimeType } from "../../utils/mime.ts";
 import { getVoltUserAgent } from "../../utils/volt-user-agent.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { resolveToCwd } from "./path-utils.ts";
+import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const IMAGE_MODEL = "gpt-image-2";
@@ -84,6 +84,8 @@ export interface ImageGenToolOptions {
 	outputRoot?: string;
 	referenceFileOperations?: ImageGenReferenceFileOperations;
 	timeoutMs?: number;
+	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
+	shellPath?: string;
 }
 
 export interface ImageGenToolDetails {
@@ -225,10 +227,11 @@ function ensureReferenceBudget(size: number, description: string, totalBytes: nu
 async function referenceImage(
 	path: string,
 	cwd: string,
+	shell: ToolPathShell,
 	totalBytes: number,
 	operations: ImageGenReferenceFileOperations,
 ): Promise<{ reference: ImageReference; size: number }> {
-	const absolutePath = resolveToCwd(path, cwd);
+	const absolutePath = resolveToCwd(path, cwd, shell);
 	const description = `Referenced file ${path}`;
 	const handle = await operations.open(absolutePath, "r").catch((error: unknown) => {
 		throw new Error(`${description} could not be opened: ${error instanceof Error ? error.message : String(error)}`);
@@ -326,6 +329,7 @@ export function createImageGenToolDefinition(
 	const outputRoot = options.outputRoot ?? join(getAgentDir(), "generated_images");
 	const referenceFileOperations = options.referenceFileOperations ?? DEFAULT_REFERENCE_FILE_OPERATIONS;
 	const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+	const shell: ToolPathShell = { shellPath: options.shellPath };
 
 	return {
 		name: "image_gen",
@@ -345,7 +349,7 @@ export function createImageGenToolDefinition(
 			const prompt = params.prompt.trim();
 			if (!prompt) throw new Error("image_gen prompt must not be empty");
 			const outputPath = params.output_path
-				? resolveToCwd(params.output_path, cwd)
+				? resolveToCwd(params.output_path, cwd, shell)
 				: defaultOutputPath(outputRoot, toolCallId);
 			ensurePngOutputPath(outputPath);
 
@@ -378,7 +382,7 @@ export function createImageGenToolDefinition(
 			let totalReferenceBytes = 0;
 			if (requestedPaths.length > 0) {
 				for (const path of requestedPaths) {
-					const loaded = await referenceImage(path, cwd, totalReferenceBytes, referenceFileOperations);
+					const loaded = await referenceImage(path, cwd, shell, totalReferenceBytes, referenceFileOperations);
 					references.push(loaded.reference);
 					totalReferenceBytes += loaded.size;
 				}

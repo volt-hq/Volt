@@ -1054,11 +1054,15 @@ export class SessionToolRuntime {
 						ask: (request, signal) => userInputFromClients(this.host.liveState, request, signal),
 					},
 					jobs: { jobs: this.host.jobs().runtime },
-					read: { autoResizeImages },
+					read: { autoResizeImages, shellPath },
 					bash: { commandPrefix: shellCommandPrefix, shellPath },
-					edit: { diagnosticsProvider: this.lspManager },
-					write: { diagnosticsProvider: this.lspManager },
+					edit: { diagnosticsProvider: this.lspManager, shellPath },
+					write: { diagnosticsProvider: this.lspManager, shellPath },
+					grep: { shellPath },
+					find: { shellPath },
+					ls: { shellPath },
 					imageGen: {
+						shellPath,
 						modelContext: async () => {
 							const model = this.host.model();
 							if (!isCodexImageGenerationModel(model)) return undefined;
@@ -1126,7 +1130,7 @@ export class SessionToolRuntime {
 					webFetch: {
 						urlPolicy: { type: "conversation", urls: () => this.collectFetchableUrls() },
 					},
-					lsp: { provider: this.lspManager },
+					lsp: { provider: this.lspManager, shellPath },
 					worktree: { host: this.host.worktree },
 					...(subagentToolManager
 						? {
@@ -1155,7 +1159,8 @@ export class SessionToolRuntime {
 						: {}),
 					runCode: {
 						bindingSources: () => this.codeModeBindingSources(),
-						dispatchHost: () => codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.workDirectory()),
+						dispatchHost: () =>
+							codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.workDirectory(), shellPath),
 						callIsReadOnly: (target, args) => this.codeModeCallIsReadOnly(target, args),
 						autoResizeImages,
 						storedValues: () => foldCodeModeStore(this.host.sessionManager.getBranch()),
@@ -1187,6 +1192,7 @@ export class SessionToolRuntime {
 					workDirectory,
 					homeDirectory: this.host.cwd,
 					worktreeRoot,
+					shellPath,
 				});
 			}
 		}

@@ -18,6 +18,8 @@ import { CodeModeCallError } from "./runtime.ts";
 export interface CodeModeProjectionContext {
 	/** The session's working directory, against which file arguments resolve. */
 	cwd: string;
+	/** The bash tool's shell, through which file arguments resolve POSIX absolute paths (see `ToolPathShell`); undefined is the default shell. */
+	shellPath?: string;
 	/** Where the value's images go (`CodeModeCall.images`); the value carries their references. */
 	images: CodeModeCallImages;
 	/** UTF-8 bytes the encoded value may take (`CodeModeCall.maxValueBytes`); bash output is cut to fit. */
@@ -63,8 +65,7 @@ export async function projectToolResult(
 	if (tool.trustedBuiltin && (tool.name === "read" || tool.name === "image_gen")) {
 		const image = result.content.find((part): part is ImageContent => part.type === "image");
 		if (image) {
-			const path =
-				tool.name === "read" ? await readPath(args, context.cwd) : stringField(result.details, "outputPath");
+			const path = tool.name === "read" ? await readPath(args, context) : stringField(result.details, "outputPath");
 			const [ref] = context.images.add([
 				{ data: image.data, mimeType: image.mimeType, ...(path === undefined ? {} : { path }) },
 			]);
@@ -120,8 +121,11 @@ function stringField(value: unknown, key: string): string | undefined {
 	return typeof field === "string" ? field : undefined;
 }
 
-async function readPath(args: Record<string, unknown>, cwd: string): Promise<string | undefined> {
-	return typeof args.path === "string" ? resolveReadPathAsync(args.path, cwd) : undefined;
+async function readPath(
+	args: Record<string, unknown>,
+	{ cwd, shellPath }: CodeModeProjectionContext,
+): Promise<string | undefined> {
+	return typeof args.path === "string" ? resolveReadPathAsync(args.path, cwd, { shellPath }) : undefined;
 }
 
 function mcpImage(part: unknown): CodeModeImageInput | undefined {

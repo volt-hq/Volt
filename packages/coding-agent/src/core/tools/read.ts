@@ -9,7 +9,7 @@ import { type Static, Type } from "typebox";
 import { formatDimensionNote, resizeImage } from "../../utils/image-resize.ts";
 import { detectSupportedImageMimeType, detectSupportedImageMimeTypeFromFile } from "../../utils/mime.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { resolveReadPathAsync, resolveToCwd } from "./path-utils.ts";
+import { resolveReadPathAsync, resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentRead } from "./presenters.ts";
 import { getRepositoryObservationContext, RepositoryObservationError } from "./repository-observation.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
@@ -51,6 +51,8 @@ export interface ReadToolOptions {
 	autoResizeImages?: boolean;
 	/** Custom operations for file reading. Default: local filesystem */
 	operations?: ReadOperations;
+	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
+	shellPath?: string;
 }
 
 function getNonVisionImageNote(model: Model<Api> | undefined): string | undefined {
@@ -67,6 +69,7 @@ export function createReadToolDefinition(
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	const customOps = options?.operations;
 	const ops = customOps ?? defaultReadOperations;
+	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
 		name: "read",
 		label: "read",
@@ -99,7 +102,9 @@ export function createReadToolDefinition(
 					(async () => {
 						try {
 							const absolutePath =
-								observation && customOps ? resolveToCwd(path, cwd) : await resolveReadPathAsync(path, cwd);
+								observation && customOps
+									? resolveToCwd(path, cwd, shell)
+									: await resolveReadPathAsync(path, cwd, shell);
 							if (aborted) throw new Error("Operation aborted");
 							// Pin local managed reads to their canonical source. Custom backends must not
 							// acquire local identity evidence for potentially unrelated remote content.

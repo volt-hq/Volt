@@ -1,6 +1,7 @@
 import { accessSync, constants } from "node:fs";
 import { access } from "node:fs/promises";
-import { normalizePath, resolvePath } from "../../utils/paths.ts";
+import { normalizePath, type PathInputOptions, resolvePath } from "../../utils/paths.ts";
+import { toShellWindowsPath } from "../../utils/shell-paths.ts";
 
 const NARROW_NO_BREAK_SPACE = "\u202F";
 
@@ -42,15 +43,27 @@ export function expandPath(filePath: string): string {
 }
 
 /**
- * Resolve a path relative to the given cwd.
- * Handles ~ expansion and absolute paths.
+ * The shell a tool's paths share with the bash tool. On Windows with an MSYS or Cygwin shell, POSIX absolute paths
+ * (`/tmp/x`, `/c/Users/x`) resolve through that shell's mounts, so a file tool and bash name the same file.
  */
-export function resolveToCwd(filePath: string, cwd: string): string {
-	return resolvePath(filePath, cwd, { normalizeUnicodeSpaces: true, stripAtPrefix: true });
+export interface ToolPathShell {
+	/** The bash tool's shell (the `shellPath` setting); undefined is the default shell. */
+	shellPath: string | undefined;
 }
 
-export function resolveReadPath(filePath: string, cwd: string): string {
-	const resolved = resolveToCwd(filePath, cwd);
+const TOOL_PATH_INPUT: PathInputOptions = { normalizeUnicodeSpaces: true, stripAtPrefix: true };
+
+/**
+ * Resolve a path relative to the given cwd.
+ * Handles ~ expansion and absolute paths. With `shell`, a POSIX absolute path resolves as that shell resolves it.
+ */
+export function resolveToCwd(filePath: string, cwd: string, shell?: ToolPathShell): string {
+	const mapped = shell && toShellWindowsPath(normalizePath(filePath, TOOL_PATH_INPUT), shell.shellPath);
+	return mapped ?? resolvePath(filePath, cwd, TOOL_PATH_INPUT);
+}
+
+export function resolveReadPath(filePath: string, cwd: string, shell?: ToolPathShell): string {
+	const resolved = resolveToCwd(filePath, cwd, shell);
 
 	if (fileExists(resolved)) {
 		return resolved;
@@ -83,8 +96,8 @@ export function resolveReadPath(filePath: string, cwd: string): string {
 	return resolved;
 }
 
-export async function resolveReadPathAsync(filePath: string, cwd: string): Promise<string> {
-	const resolved = resolveToCwd(filePath, cwd);
+export async function resolveReadPathAsync(filePath: string, cwd: string, shell?: ToolPathShell): Promise<string> {
+	const resolved = resolveToCwd(filePath, cwd, shell);
 
 	if (await pathExists(resolved)) {
 		return resolved;

@@ -15,3 +15,7 @@ For most users, [Git for Windows](https://git-scm.com/download/win) is sufficien
   "shellPath": "C:\\cygwin64\\bin\\bash.exe"
 }
 ```
+
+## POSIX Paths in File Tools
+
+With Git Bash, MSYS2, or Cygwin as the shell, the file tools (`read`, `write`, `edit`, `ls`, `find`, `grep`, `lsp`, `image_gen`) resolve POSIX absolute paths through that shell's mounts, so they name the same file as `bash`. `/tmp/x` is the shell's `/tmp` (your `TEMP` directory under Git Bash), and `/c/Users/x` (or `/cygdrive/c/Users/x` under Cygwin) is `C:\Users\x`. Volt reads the mount table from the shell the first time a tool sees such a path. Windows paths (`C:\...`, `C:/...`), relative paths, and `~/` paths are unchanged, and paths are not translated for WSL bash.

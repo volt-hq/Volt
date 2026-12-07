@@ -403,7 +403,13 @@ export function createWorktreeTool(
  */
 export function warnOnHomeCheckoutWrites<T extends ToolDefinition<any, any>>(
 	definition: T,
-	options: { workDirectory: string; homeDirectory: string; worktreeRoot: string | undefined },
+	options: {
+		workDirectory: string;
+		homeDirectory: string;
+		worktreeRoot: string | undefined;
+		/** The shell `definition` resolves paths with (see `ToolPathShell`). */
+		shellPath: string | undefined;
+	},
 ): T {
 	const { workDirectory, worktreeRoot } = options;
 	if (worktreeRoot === undefined) return definition;
@@ -416,7 +422,7 @@ export function warnOnHomeCheckoutWrites<T extends ToolDefinition<any, any>>(
 			const result = await execute(toolCallId, params, signal, onUpdate, ctx);
 			const path = isRecord(params) && typeof params.path === "string" ? params.path : undefined;
 			if (path === undefined) return result;
-			const absolute = resolveToCwd(path, workDirectory);
+			const absolute = resolveToCwd(path, workDirectory, { shellPath: options.shellPath });
 			if (!isPathInside(resolve(homeRoot), absolute) || isPathInside(resolve(worktreeRoot), absolute)) return result;
 			const warning = `Warning: ${absolute} is in the checkout this conversation started in (${homeRoot}), not in the worktree it works in (${worktreeRoot}). Make the change in the worktree unless the home checkout was meant.`;
 			return { ...result, content: [...result.content, { type: "text", text: warning }] };

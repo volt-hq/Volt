@@ -20,7 +20,7 @@ import {
 	lspResult,
 	lspSucceeded,
 } from "../lsp/outcome.ts";
-import { resolveToCwd } from "./path-utils.ts";
+import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentLsp } from "./query-presenters.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
@@ -125,6 +125,8 @@ export interface LspToolDetails {
 export interface LspToolOptions {
 	/** Navigation provider (the LspManager). When absent, the tool reports that LSP is disabled. */
 	provider?: LspNavigationProvider;
+	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
+	shellPath?: string;
 }
 
 export function createLspToolDefinition(
@@ -132,6 +134,7 @@ export function createLspToolDefinition(
 	options?: LspToolOptions,
 ): ToolDefinition<typeof lspSchema, LspToolDetails | undefined> {
 	const provider = options?.provider;
+	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
 		name: "lsp",
 		label: "lsp",
@@ -171,7 +174,7 @@ export function createLspToolDefinition(
 				);
 			if (input.action !== "status" && !input.path)
 				return finish(lspResult("invalid-input", `lsp ${input.action} requires path.`));
-			const absolutePath = input.path ? resolveToCwd(input.path, cwd) : cwd;
+			const absolutePath = input.path ? resolveToCwd(input.path, cwd, shell) : cwd;
 			const needsSymbol =
 				input.action === "definition" ||
 				input.action === "references" ||
