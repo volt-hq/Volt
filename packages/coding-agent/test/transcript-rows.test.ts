@@ -24,6 +24,12 @@ function layOut(rows: TranscriptRows, height = 2): number {
 	return rows.list.lineCount;
 }
 
+/** The lines fullscreen shows in a viewport of `height`. */
+function view(rows: TranscriptRows, height: number): string[] {
+	const { frame, lineOffset } = rows.list.layoutViewport(20, height, () => {});
+	return frame.lines.slice(lineOffset, lineOffset + height);
+}
+
 describe("TranscriptRows", () => {
 	it("renders the rows without the header in regular mode, and the header first in fullscreen and on exit", () => {
 		const rows = new TranscriptRows(new Row("header"));
@@ -50,6 +56,49 @@ describe("TranscriptRows", () => {
 		expect(layOut(rows)).toBe(6);
 		rows.markDirty(changing);
 		expect(layOut(rows)).toBe(8);
+	});
+
+	it("keeps the scroll position on a keyed row drawn again after clear", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		const draw = (): void => {
+			for (let index = 0; index < 10; index++) rows.addChild(new Row(`row ${index}`, "more"), { key: `${index}` });
+		};
+		draw();
+		layOut(rows, 3);
+		rows.list.scrollTo(11);
+		expect(view(rows, 3)).toEqual(["row 5", "more", "row 6"]);
+
+		rows.clear();
+		draw();
+		expect(view(rows, 3)).toEqual(["row 5", "more", "row 6"]);
+		expect(rows.list.scrollTop).toBe(11);
+	});
+
+	it("keeps the scroll position on a row identified after it was added", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		const draw = (message: Row, options: { key?: string }): void => {
+			for (let index = 0; index < 4; index++) rows.addChild(new Row(`before ${index}`), { key: `before ${index}` });
+			rows.addChild(message, options);
+			for (let index = 0; index < 4; index++) rows.addChild(new Row(`after ${index}`), { key: `after ${index}` });
+		};
+		const streamed = new Row("streamed", "message");
+		draw(streamed, {});
+		layOut(rows, 2);
+		rows.list.scrollTo(6);
+		expect(view(rows, 2)).toEqual(["message", "after 0"]);
+
+		rows.identify(streamed, "committed");
+		rows.clear();
+		draw(new Row("committed", "message"), { key: "committed" });
+		expect(view(rows, 2)).toEqual(["message", "after 0"]);
+	});
+
+	it("ignores a key another row holds", () => {
+		const rows = new TranscriptRows(new Row());
+		rows.addChild(new Row("first"), { key: "same" });
+		rows.addChild(new Row("second"), { key: "same" });
+		expect(layOut(rows, 5)).toBe(2);
+		expect(rows.list.render(20).lines).toEqual(["first", "second"]);
 	});
 
 	it("takes added and removed rows at the next layout", () => {

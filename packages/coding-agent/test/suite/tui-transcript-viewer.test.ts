@@ -19,6 +19,7 @@ type ModeAccess = {
 const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
 const ESC = "\x1b";
 const PREVIOUS_PROMPT = "\x1b[1;6A";
+const TOGGLE_THINKING = "\x14";
 
 const harnesses: TuiHarness[] = [];
 
@@ -81,6 +82,31 @@ describe("the transcript's rows", () => {
 		const first = /question (\d+)/.exec(top())?.[1];
 		tui.terminal.sendInput(PREVIOUS_PROMPT);
 		await vi.waitFor(() => expect(top()).toContain(`question ${Number(first) - 1}`));
+		expect(list.isFollowingEnd).toBe(false);
+	});
+
+	it("keeps fullscreen's scroll position when the transcript draws afresh", async () => {
+		const tui = await start("fullscreen", 12);
+		const access = tui.mode as unknown as ModeAccess;
+		await waitForScreen(tui, "answer 12 line two");
+		const list = access.chatContainer.list;
+		const top = (): string => tui.screen().split("\n").slice(0, 2).join("\n");
+		for (let step = 0; step < 4; step++) {
+			const before = list.scrollTop;
+			tui.terminal.sendInput(PREVIOUS_PROMPT);
+			await vi.waitFor(() => expect(list.scrollTop).toBeLessThan(before));
+		}
+		await vi.waitFor(() => expect(top()).toMatch(/question \d+/));
+		const question = /question \d+/.exec(top())?.[0] ?? "";
+		const scrollTop = list.scrollTop;
+
+		tui.terminal.sendInput(TOGGLE_THINKING);
+		// The status shows at the end of the transcript, below the view: the list laid out the rows drawn afresh.
+		await vi.waitFor(() =>
+			expect(list.renderRowAt(list.rowCount - 1)?.lines.join("\n")).toContain("Thinking blocks: hidden"),
+		);
+		await vi.waitFor(() => expect(top()).toContain(question));
+		expect(list.scrollTop).toBe(scrollTop);
 		expect(list.isFollowingEnd).toBe(false);
 	});
 

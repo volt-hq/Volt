@@ -2502,7 +2502,7 @@ export class InteractiveMode {
 	 * often the conversation was compacted.
 	 */
 	private renderTranscript(options: { afresh: boolean }): void {
-		if (options.afresh) this.transcript.rebuild();
+		if (options.afresh) this.transcript.showAnotherLog();
 		else this.transcript.show();
 		for (const entry of this.store.transcript()) {
 			const message = entry.type === "message" ? entry.payload?.message : undefined;

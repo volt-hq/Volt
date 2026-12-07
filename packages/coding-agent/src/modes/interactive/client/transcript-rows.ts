@@ -10,6 +10,12 @@
  * height until it is marked dirty, so whoever changes a row's content calls
  * `markDirty` (or `markAllDirty` for a change to every row) to keep line
  * counts, scroll positions, search, and selection exact.
+ *
+ * A row added with a `key` keeps its identity in the list across `clear`:
+ * a row added again under the same key, such as when the transcript draws
+ * afresh, takes the place of the one before it, so the scroll position stays
+ * on it and its measured height serves as an estimate until it is measured
+ * again. A row without a key is new to the list each time it is added.
  */
 
 import {
@@ -25,6 +31,11 @@ import {
 export interface TranscriptRowOptions {
 	/** The row starts a user prompt: fullscreen prompt navigation stops at it. */
 	readonly prompt?: boolean;
+	/**
+	 * What the row stands for, unique among the rows: a row added later under the same key, even after `clear`,
+	 * is the same row to the list. A key another row holds is ignored.
+	 */
+	readonly key?: string;
 }
 
 interface Row {
@@ -68,6 +79,10 @@ export class TranscriptRows implements Component {
 	/** The rows' components, in order, kept with `rows`. */
 	private components: Component[] = [];
 	private readonly keys = new Map<Component, string>();
+	/** The list keys the rows hold. */
+	private readonly used = new Set<string>();
+	/** The list key of the row each row key stands for; kept across `clear` until the list takes rows without it. */
+	private readonly identities = new Map<string, string>();
 	private nextKey = 0;
 	/** Rows were added or removed since the list last took them; the list starts without the header. */
 	private changed = true;
@@ -84,15 +99,32 @@ export class TranscriptRows implements Component {
 
 	addChild(component: Component, options: TranscriptRowOptions = {}): void {
 		if (this.keys.has(component)) this.removeChild(component);
-		const key = `row-${this.nextKey++}`;
+		const identity = options.key;
+		const candidate = identity === undefined ? undefined : (this.identities.get(identity) ?? `key:${identity}`);
+		const key = candidate !== undefined && !this.used.has(candidate) ? candidate : `row-${this.nextKey++}`;
+		if (identity !== undefined && key === candidate) this.identities.set(identity, key);
 		this.keys.set(component, key);
+		this.used.add(key);
 		this.rows.push({ key, component, prompt: options.prompt === true });
 		this.components.push(component);
 		this.changed = true;
 	}
 
+	/**
+	 * The row of `component` stands for `key` from now on, such as a streaming message once its entry commits: a
+	 * row added later under `key`, even after `clear`, is the same row to the list. Components that are not rows
+	 * are ignored.
+	 */
+	identify(component: Component, key: string): void {
+		const listKey = this.keys.get(component);
+		if (listKey !== undefined) this.identities.set(key, listKey);
+	}
+
 	removeChild(component: Component): void {
-		if (!this.keys.delete(component)) return;
+		const key = this.keys.get(component);
+		if (key === undefined) return;
+		this.keys.delete(component);
+		this.used.delete(key);
 		this.rows = this.rows.filter((row) => row.component !== component);
 		this.components = this.components.filter((candidate) => candidate !== component);
 		this.changed = true;
@@ -103,6 +135,7 @@ export class TranscriptRows implements Component {
 		this.rows = [];
 		this.components = [];
 		this.keys.clear();
+		this.used.clear();
 		this.changed = true;
 	}
 
@@ -139,5 +172,7 @@ export class TranscriptRows implements Component {
 		const rows: VirtualListRow[] = [{ key: HEADER_KEY, component: this.header, live: true }];
 		for (const row of this.rows) rows.push({ key: row.key, component: row.component, prompt: row.prompt });
 		this.list.setRows(rows);
+		// The list dropped every row it did not take: a key standing for one of them names nothing.
+		for (const [identity, key] of this.identities) if (!this.used.has(key)) this.identities.delete(identity);
 	}
 }
