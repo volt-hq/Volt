@@ -146,6 +146,7 @@ describe("offline LSP audit", () => {
 				reason: "no-diagnostics",
 				durationMs: 20,
 				resultCount: 0,
+				baseline: { source: "collection", durationMs: 12, diagnosticCount: 4 },
 			}),
 		);
 		result(db, "clone", 1, "lsp", first);
@@ -181,6 +182,8 @@ describe("offline LSP audit", () => {
 				source: "none",
 				durationMs: 0,
 				resultCount: 0,
+				// Malformed evidence is dropped, not counted.
+				baseline: { source: "guessed", durationMs: -1, diagnosticCount: 0 } as never,
 			}),
 		);
 		result(
@@ -212,6 +215,7 @@ describe("offline LSP audit", () => {
 			automatic: 3,
 			startupFailures: 1,
 			reasons: { disabled: 1, "no-server": 1 },
+			baselines: { collection: 1 },
 		});
 		expect(report.deduplication).toMatchObject({ copiesRemoved: 1, originalContextUnavailable: 0 });
 		expect(report.utilization).toMatchObject({
@@ -232,7 +236,9 @@ describe("offline LSP audit", () => {
 			warm: { samples: 1, p50: 20, p95: 20 },
 			startup: { samples: 2, p50: 300, p95: 900 },
 			notStartedOrUnknown: { samples: 2, p50: 0, p95: 0 },
+			baselineCollection: { samples: 1, p50: 12, p95: 12 },
 		});
+		expect(formatLspAudit(report)).toContain("Edit baselines: collection=1");
 		expect(report.uninstrumented).toEqual({ explicit: 1, automaticChecksUnknown: 1, outcome: "unknown" });
 		expect(report.contextOnly).toMatchObject({ grepResults: 1, bashResults: 1 });
 		for (const text of [JSON.stringify(report), formatLspAudit(report)]) {
@@ -242,6 +248,39 @@ describe("offline LSP audit", () => {
 			expect(text).not.toContain('"operationId"');
 		}
 		expect(files(sessionDir)).toEqual(before);
+	});
+
+	it("includes timed-out and failed baseline attempts in baseline collection latency", async () => {
+		const { db, cwd, sessionDir } = fixture();
+		session(db, "root", cwd);
+		const automatic = (id: string, baseline: LspOperationMetadata["baseline"]) =>
+			operation(id, { trigger: "edit", action: "diagnostics", resultCount: 0, baseline });
+		result(
+			db,
+			"root",
+			1,
+			"edit",
+			automatic("collected", { source: "collection", durationMs: 40, diagnosticCount: 2 }),
+		);
+		result(
+			db,
+			"root",
+			2,
+			"edit",
+			automatic("cut-off", { source: "unavailable", durationMs: 750, diagnosticCount: 0 }),
+		);
+		result(db, "root", 3, "edit", automatic("reused", { source: "publication", durationMs: 0, diagnosticCount: 1 }));
+		result(
+			db,
+			"root",
+			4,
+			"edit",
+			automatic("no-before", { source: "unavailable", durationMs: 0, diagnosticCount: 0 }),
+		);
+		db.close();
+		const report = await auditLsp({ cwd, sessionDir, now });
+		expect(report.totals.baselines).toEqual({ collection: 1, unavailable: 2, publication: 1 });
+		expect(report.latencyMs.baselineCollection).toEqual({ samples: 2, p50: 40, p95: 750 });
 	});
 
 	it("reads active WAL without checkpointing, modifying durable data, or changing permissions", async () => {

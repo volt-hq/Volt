@@ -209,6 +209,7 @@ export function createEditToolDefinition(
 					options?.diagnosticsProvider,
 					absolutePath,
 					finalContent,
+					{ kind: "file", content: rawContent },
 					"edit",
 					signal,
 				);

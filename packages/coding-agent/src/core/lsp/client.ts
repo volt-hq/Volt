@@ -690,8 +690,7 @@ export class LspClient {
 			});
 		}
 
-		const timeoutMs = this.everPublished ? settleMs : Math.max(settleMs, firstSettleMs ?? settleMs);
-		const deadline = performance.now() + timeoutMs;
+		const deadline = performance.now() + this.settleWindowMs(settleMs, firstSettleMs);
 		let waitSinceSeq = sinceSeq;
 		let entry: PublishedDiagnostics | undefined;
 		while (true) {
@@ -758,6 +757,11 @@ export class LspClient {
 			),
 			diagnostics: [],
 		};
+	}
+
+	/** Publication wait for the next collection: firstSettleMs until the server has published anything. */
+	settleWindowMs(settleMs: number, firstSettleMs?: number): number {
+		return this.everPublished ? settleMs : Math.max(settleMs, firstSettleMs ?? settleMs);
 	}
 
 	/** Sync a document to the server and return its URI. Starts the server if needed. */
@@ -883,6 +887,25 @@ export class LspClient {
 	/** Current-epoch publication, or undefined when missing/stale. Only a published [] is known clean. */
 	getPublishedDiagnostics(absolutePath: string): LspDiagnostic[] | undefined {
 		return this.getPublicationSnapshot(absolutePath)?.diagnostics;
+	}
+
+	/**
+	 * The last publication computed for exactly `content`, the synced content of the
+	 * document: current, or published for the synced version. A versioned one stays
+	 * valid for that content after other documents sync, though their changes may
+	 * not be reflected yet.
+	 */
+	getContentPublication(absolutePath: string, content: string): LspPublicationSnapshot | undefined {
+		const key = normalizeUri(pathToFileURL(absolutePath).toString());
+		const entry = this.published.get(key);
+		const document = this.documents.get(key);
+		if (!this.isAlive || !entry || document?.content !== content) return undefined;
+		if (entry.epoch !== this.diagnosticEpoch && entry.version !== document.version) return undefined;
+		return {
+			diagnostics: entry.diagnostics,
+			freshness: entry.version === undefined ? "unverified" : "fresh",
+			epoch: entry.epoch,
+		};
 	}
 
 	/** Each file carries its own confidence; an edited file cannot vouch for its dependents. */

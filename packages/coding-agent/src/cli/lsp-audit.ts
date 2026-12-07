@@ -54,6 +54,7 @@ export function formatLspAudit(report: LspAuditReport): string {
 		`Outcomes: ${counts(report.totals.outcomes)}`,
 		`Reasons: ${counts(report.totals.reasons)}`,
 		`Freshness: ${counts(report.totals.freshness)}; source: ${counts(report.totals.sources)}`,
+		`Edit baselines: ${counts(report.totals.baselines)}`,
 		`Startup failures: ${report.totals.startupFailures}; diagnostics: ${report.totals.diagnosticCount}; results: ${report.totals.resultCount}`,
 	];
 	for (const [label, groups] of [

@@ -7,9 +7,11 @@
 //   line containing "ERROR" (severity 1) or "WARN" (severity 2), after a short
 //   delay to exercise the publish wait path. Like real servers, it republishes
 //   for all open documents on every change.
+// - Lines containing "STABLE" get an error whose message omits the line number.
 // - Cross-file rule: a document containing "CROSS" gets an error when any
 //   other open document contains "ERROR", mimicking dependency breakage.
 // - In pull mode, answers textDocument/diagnostic from the same scan.
+//   --hang-first-pull never answers the first pull request; later ones are answered.
 // - Answers definition/references/hover/documentSymbol with fixed shapes so
 //   navigation formatting can be tested.
 // - Publishes after a delay (default 50ms, configurable via --delay <ms>) to
@@ -53,6 +55,7 @@ const noPublish = process.argv.includes("--no-publish");
 const malformedPull = process.argv.includes("--malformed-pull");
 const rejectedPull = process.argv.includes("--rejected-pull");
 const hangPull = process.argv.includes("--hang-pull");
+let hangFirstPull = process.argv.includes("--hang-first-pull");
 const hangInitialize = process.argv.includes("--hang-initialize");
 const emptyCapabilities = process.argv.includes("--empty-capabilities");
 const absentCapabilities = process.argv.includes("--absent-capabilities");
@@ -67,6 +70,8 @@ const staleCrossMode = process.argv.includes("--stale-cross");
 const staleDepMode = process.argv.includes("--stale-dep");
 const noVersionMode = process.argv.includes("--no-version");
 const eofUnversionedMode = process.argv.includes("--eof-unversioned");
+// Publish only the opened/changed document, like servers that never republish unchanged ones.
+const publishChangedOnly = process.argv.includes("--publish-changed-only");
 const hangMode = process.argv.includes("--hang");
 const initErrorMode = process.argv.includes("--init-error");
 const delayIndex = process.argv.indexOf("--delay");
@@ -157,6 +162,16 @@ function scan(text, uri) {
 				code: 1234,
 				source: "fake",
 				message: `found ERROR on line ${i + 1}`,
+			});
+		}
+		// Position-independent message, like most real servers: line shifts keep it identical.
+		const stableIndex = lines[i].indexOf("STABLE");
+		if (stableIndex !== -1) {
+			diagnostics.push({
+				range: { start: { line: i, character: stableIndex }, end: { line: i, character: stableIndex + 6 } },
+				severity: 1,
+				source: "fake",
+				message: "found STABLE",
 			});
 		}
 		const warnIndex = lines[i].indexOf("WARN");
@@ -279,7 +294,7 @@ function handle(message) {
 		documents.set(params.textDocument.uri, params.textDocument.text);
 		versions.set(params.textDocument.uri, params.textDocument.version);
 		state.opens.push(params.textDocument.uri);
-		publishLater();
+		publishLater(publishChangedOnly ? params.textDocument.uri : undefined);
 		return;
 	}
 	if (method === "textDocument/didChange") {
@@ -366,7 +381,7 @@ function handle(message) {
 				});
 			}
 		}
-		publishLater();
+		publishLater(publishChangedOnly ? params.textDocument.uri : undefined);
 		return;
 	}
 	if (method === "textDocument/didClose") {
@@ -695,6 +710,10 @@ function handle(message) {
 	}
 	if (method === "textDocument/diagnostic") {
 		if (hangPull) return;
+		if (hangFirstPull) {
+			hangFirstPull = false;
+			return;
+		}
 		if (malformedPull) { send({ jsonrpc: "2.0", id, result: { kind: "full", items: [{}] } }); return; }
 		if (rejectedPull) { send({ jsonrpc: "2.0", id, error: { code: -32603, message: "pull rejected" } }); return; }
 		pullRequests++;

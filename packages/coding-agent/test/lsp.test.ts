@@ -739,12 +739,16 @@ describe("LspManager", () => {
 		expect(written.details?.diagnostics).toContain("error: found ERROR on line 1");
 		const edited = await edit.execute(
 			"external-edit",
-			{ path: join(external, "file.foo"), edits: [{ oldText: "ERROR first", newText: "second ERROR" }] },
+			{
+				path: join(external, "file.foo"),
+				edits: [{ oldText: "ERROR first", newText: "ERROR first\nsecond ERROR" }],
+			},
 			undefined,
 			undefined,
 			{} as never,
 		);
-		expect(edited.details?.diagnostics).toContain("file.foo(1,8): error: found ERROR on line 1");
+		expect(edited.details?.diagnostics).toContain("file.foo(2,8): error: found ERROR on line 2");
+		expect(edited.details?.diagnostics).not.toContain("found ERROR on line 1");
 		expect(manager.getStatus().filter((entry) => entry.attempts > 0)[0].root).toBe(realpathSync.native(external));
 	});
 
@@ -2020,7 +2024,7 @@ describe("LspManager", () => {
 			const firstController = new AbortController();
 
 			const firstOperation = manager
-				.getDiagnostics(firstFile, "ERROR first\n", firstController.signal)
+				.getDiagnostics(firstFile, "ERROR first\n", undefined, firstController.signal)
 				.then((result) => result.text);
 			await promptStarted.promise;
 			const secondOperation = manager.getDiagnostics(secondFile, "ERROR second\n").then((result) => result.text);
@@ -2076,7 +2080,7 @@ describe("LspManager", () => {
 			for (let attempt = 0; attempt < 3; attempt++) {
 				const controller = new AbortController();
 				const operation = manager
-					.getDiagnostics(filePath, content, controller.signal)
+					.getDiagnostics(filePath, content, undefined, controller.signal)
 					.then((result) => result.text);
 				if (attempt === 0) await promptStarted.promise;
 				controller.abort();

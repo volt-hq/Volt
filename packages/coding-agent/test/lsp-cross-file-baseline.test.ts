@@ -283,7 +283,7 @@ describe("cross-file diagnostics require a known clean baseline", () => {
 		const result = await f.editB(() => f.publish(f.b, [{ ...diagnostic, message: "New error in B" }]));
 		expect(result).toMatchObject({
 			outcome: "success",
-			text: "Diagnostics (fresh):\nb.foo(1,1): error: New error in B",
+			text: "Diagnostics (fresh; pre-edit baseline unavailable, may include pre-existing findings):\nb.foo(1,1): error: New error in B",
 		});
 	});
 

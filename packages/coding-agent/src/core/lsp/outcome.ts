@@ -18,6 +18,21 @@ export type LspDiagnosticSource = "pull" | "push" | "cache" | "none";
 /** Read-only filesystem evidence, not proof of active build settings or indexing. */
 export type LspProjectContext = "build-server-detected" | "swiftpm-detected" | "not-detected" | "unknown";
 
+/**
+ * How an automatic check established the pre-mutation findings it compared against:
+ * the current publication for the unchanged document, a collection of the pre-edit
+ * content, an empty baseline for a created file, or none.
+ */
+export type LspBaselineSource = "publication" | "collection" | "new-file" | "unavailable";
+
+export interface LspBaselineEvidence {
+	source: LspBaselineSource;
+	/** Time spent collecting the baseline; nonzero for any collection attempt, including a failed one recorded as `unavailable`. */
+	durationMs: number;
+	/** Baseline findings, before severity filtering. */
+	diagnosticCount: number;
+}
+
 /** Human-readable output and machine-readable evidence are independent. */
 export interface LspResult {
 	text: string;
@@ -32,6 +47,7 @@ export interface LspResult {
 	projectContext?: LspProjectContext;
 	server?: string;
 	root?: string;
+	baseline?: LspBaselineEvidence;
 }
 
 /** Bounded, content-free operation evidence stored in tool-result details.lsp. */
@@ -51,6 +67,8 @@ export interface LspOperationMetadata {
 	resultCount: number;
 	freshness: LspFreshness;
 	source: LspDiagnosticSource;
+	/** Automatic checks only. */
+	baseline?: LspBaselineEvidence;
 }
 
 export function lspResult(
@@ -141,5 +159,6 @@ export function lspOperationMetadata(
 		resultCount: result.resultCount,
 		freshness: result.freshness,
 		source: result.source,
+		...(result.baseline ? { baseline: { ...result.baseline } } : {}),
 	};
 }

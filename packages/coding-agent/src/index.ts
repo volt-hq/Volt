@@ -301,6 +301,8 @@ export {
 export {
 	installHintForCommand,
 	installRecipeForCommand,
+	type LspBaselineEvidence,
+	type LspBaselineSource,
 	LspClient,
 	type LspClientOptions,
 	type LspDiagnostic,
@@ -960,6 +962,7 @@ export {
 	type SubagentToolOptions,
 	type SubagentToolUsageDetails,
 	type ToolDiagnosticsProvider,
+	type ToolMutationBaseline,
 	type ToolsOptions,
 	type TruncationOptions,
 	type TruncationResult,

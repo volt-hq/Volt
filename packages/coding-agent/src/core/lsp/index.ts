@@ -27,6 +27,8 @@ export {
 	runDefaultLspInstallCommand,
 } from "./manager.ts";
 export {
+	type LspBaselineEvidence,
+	type LspBaselineSource,
 	type LspDiagnosticSource,
 	type LspFreshness,
 	type LspOperationMetadata,

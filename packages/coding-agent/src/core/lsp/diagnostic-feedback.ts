@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { LspDiagnostic } from "./client.ts";
 import { SEVERITY_NAMES } from "./config.ts";
+import { compareWithBaseline } from "./diagnostic-baseline.ts";
 import type { LspFreshness, LspProjectContext } from "./outcome.ts";
 
 export const MAX_FEEDBACK_FILES = 256;
@@ -17,11 +18,18 @@ export interface DiagnosticFeedbackSnapshot {
 	/** Other files require a known-clean baseline or prior automatic eligibility. */
 	otherFile?: boolean;
 	wasClean?: boolean;
+	/**
+	 * Mutated file only: its findings before the mutation and the content each set
+	 * describes. Without it, findings are compared against earlier deliveries.
+	 */
+	baseline?: { diagnostics: LspDiagnostic[]; before: string; after: string };
 }
 
 interface Delivery {
 	sequence: number;
 	crossEligible: boolean;
+	/** The one-line count of pre-existing findings was delivered. */
+	summarized: boolean;
 	fingerprints: Map<string, string>;
 }
 
@@ -40,6 +48,20 @@ function fingerprint(diagnostic: LspDiagnostic): string {
 			]),
 		)
 		.digest("hex");
+}
+
+function plural(count: number, noun: string): string {
+	return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+function label(snapshot: DiagnosticFeedbackSnapshot, mode: "new" | "unbaselined" | "other"): string {
+	const limitedContext = snapshot.projectContext === "not-detected" || snapshot.projectContext === "unknown";
+	const qualifiers = snapshot.freshness === "unverified" ? ["unversioned", "freshness: unverified"] : ["fresh"];
+	if (limitedContext) qualifiers.push("Swift context unverified");
+	if (mode === "unbaselined") qualifiers.push("pre-edit baseline unavailable, may include pre-existing findings");
+	const noun = snapshot.freshness === "unverified" || limitedContext ? "best-effort diagnostics" : "diagnostics";
+	const text = `${mode === "new" ? `New ${noun}` : noun[0].toUpperCase() + noun.slice(1)} (${qualifiers.join("; ")}):`;
+	return mode === "other" ? `Newly failing in other open files:\n${text}` : text;
 }
 
 /** Bounded automatic-delivery state, independent of the client's publication cache. */
@@ -64,7 +86,11 @@ export class LspDiagnosticFeedback {
 		this.files.delete(key);
 	}
 
-	/** Called synchronously with current snapshots; only fully emitted findings consume delivery state. */
+	/**
+	 * Called synchronously with current snapshots. A mutated file with a baseline
+	 * reports only findings the mutation introduced; otherwise only fully emitted
+	 * findings consume delivery state.
+	 */
 	render(
 		serverKey: string,
 		sequence: number,
@@ -86,6 +112,10 @@ export class LspDiagnosticFeedback {
 			bytes += size;
 			return true;
 		};
+		const reportable = (diagnostics: LspDiagnostic[]) =>
+			diagnostics
+				.filter((item) => (item.severity ?? 1) <= maxSeverity)
+				.sort((a, b) => (a.severity ?? 1) - (b.severity ?? 1) || a.range.start.line - b.range.start.line);
 		if (prefix) append(prefix);
 		for (const snapshot of snapshots) {
 			if (snapshot.freshness !== "fresh" && snapshot.freshness !== "unverified") continue;
@@ -93,7 +123,7 @@ export class LspDiagnosticFeedback {
 			let delivery = this.files.get(key);
 			if (delivery && delivery.sequence > sequence) continue;
 			if (snapshot.otherFile && !snapshot.wasClean && !delivery?.crossEligible) continue;
-			if (!delivery) delivery = { sequence, crossEligible: false, fingerprints: new Map() };
+			if (!delivery) delivery = { sequence, crossEligible: false, summarized: false, fingerprints: new Map() };
 			if (snapshot.otherFile && snapshot.wasClean) {
 				// A known-clean baseline already resolved every earlier delivery.
 				delivery.crossEligible = true;
@@ -104,34 +134,44 @@ export class LspDiagnosticFeedback {
 			// Touch LRU before reconciliation, keeping both files and fixed-size hashes bounded.
 			this.files.delete(key);
 			this.files.set(key, delivery);
-			const current = new Map(
-				snapshot.diagnostics
-					.filter((item) => (item.severity ?? 1) <= maxSeverity)
-					.sort((a, b) => (a.severity ?? 1) - (b.severity ?? 1) || a.range.start.line - b.range.start.line)
-					.map((item) => [fingerprint(item), item]),
-			);
-			let removed = 0;
-			for (const hash of delivery.fingerprints.keys()) {
-				if (!current.has(hash)) {
-					delivery.fingerprints.delete(hash);
-					this.fingerprintCount--;
-					removed++;
-				}
-			}
+			const items = reportable(snapshot.diagnostics);
+			const current = new Map(items.map((item) => [fingerprint(item), item]));
 			const confidence = `${snapshot.freshness}:${snapshot.projectContext ?? ""}`;
-			const changed = [...current].filter(([hash]) => delivery.fingerprints.get(hash) !== confidence);
-			const recovery =
-				removed && snapshot.freshness === "fresh"
-					? `${snapshot.displayPath}: ${removed} previously reported diagnostic${removed === 1 ? "" : "s"} no longer reported (fresh snapshot; not a build check).`
-					: "";
-			const limitedContext = snapshot.projectContext === "not-detected" || snapshot.projectContext === "unknown";
-			const label =
-				snapshot.freshness === "unverified"
-					? `Best-effort diagnostics (unversioned; freshness: unverified${limitedContext ? "; Swift context unverified" : ""}):`
-					: limitedContext
-						? "Best-effort diagnostics (fresh; Swift context unverified):"
-						: "Diagnostics (fresh):";
-			let header = snapshot.otherFile ? `Newly failing in other open files:\n${label}` : label;
+			const baseline = snapshot.baseline;
+			let changed: [string, LspDiagnostic][];
+			let recovery = "";
+			let summary = "";
+			if (baseline) {
+				const comparison = compareWithBaseline(
+					reportable(baseline.diagnostics),
+					baseline.before,
+					items,
+					baseline.after,
+				);
+				const introduced = new Set(comparison.introduced);
+				changed = [...current].filter(([, diagnostic]) => introduced.has(diagnostic));
+				// The baseline accounts for every earlier delivery; later checks without one
+				// (and cross-file checks) compare against this snapshot.
+				this.fingerprintCount += current.size - delivery.fingerprints.size;
+				delivery.fingerprints = new Map([...current.keys()].map((hash) => [hash, confidence]));
+				if (comparison.resolved && snapshot.freshness === "fresh")
+					recovery = `${snapshot.displayPath}: ${plural(comparison.resolved, "diagnostic")} present before this edit no longer reported (fresh snapshot; not a build check).`;
+				if (comparison.preexisting && !delivery.summarized)
+					summary = `${snapshot.displayPath}: ${plural(comparison.preexisting, "pre-existing diagnostic")} not shown (present before this edit; use lsp diagnostics for the full list).`;
+			} else {
+				let removed = 0;
+				for (const hash of delivery.fingerprints.keys()) {
+					if (!current.has(hash)) {
+						delivery.fingerprints.delete(hash);
+						this.fingerprintCount--;
+						removed++;
+					}
+				}
+				changed = [...current].filter(([hash]) => delivery.fingerprints.get(hash) !== confidence);
+				if (removed && snapshot.freshness === "fresh")
+					recovery = `${snapshot.displayPath}: ${plural(removed, "previously reported diagnostic")} no longer reported (fresh snapshot; not a build check).`;
+			}
+			let header = label(snapshot, snapshot.otherFile ? "other" : baseline ? "new" : "unbaselined");
 			if (snapshot.otherFile && (changed.length || recovery)) {
 				if (otherFiles >= MAX_CROSS_FILE_REPORTS) {
 					omitted += changed.length || 1;
@@ -139,7 +179,8 @@ export class LspDiagnosticFeedback {
 				}
 				otherFiles++;
 			}
-			if (recovery && !append(recovery)) omitted++;
+			// Without a baseline, recovery leads; with one, the introduced findings do.
+			if (!baseline && recovery && !append(recovery)) omitted++;
 			for (const [hash, diagnostic] of changed) {
 				const severity = SEVERITY_NAMES[diagnostic.severity ?? 1] ?? "error";
 				const code =
@@ -154,8 +195,16 @@ export class LspDiagnosticFeedback {
 				}
 				header = "";
 				emitted++;
+				if (baseline) continue;
 				if (!delivery.fingerprints.has(hash)) this.fingerprintCount++;
 				delivery.fingerprints.set(hash, confidence);
+			}
+			if (baseline && recovery && !append(recovery)) omitted++;
+			// After a report for the mutated file, every current finding was listed,
+			// summarized, or covered by a truncation notice; later edits summarize nothing.
+			if (!snapshot.otherFile) {
+				if (!summary || append(summary)) delivery.summarized = true;
+				else omitted++;
 			}
 		}
 		while (this.files.size > MAX_FEEDBACK_FILES || this.fingerprintCount > MAX_FEEDBACK_FINGERPRINTS) {
