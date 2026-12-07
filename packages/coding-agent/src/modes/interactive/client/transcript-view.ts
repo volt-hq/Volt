@@ -1,6 +1,6 @@
 /**
  * The TUI's transcript (architecture rewrite §10): the store's transcript as
- * rows in a container (user and assistant messages, tool calls, user shell
+ * rows in the transcript's row model (user and assistant messages, tool calls, user shell
  * commands, custom messages, summaries, and a divider where a planning change
  * switches between Build and Plan mode), then what streams: the
  * assistant message the live lane builds and the tool calls it runs. Rows
@@ -23,9 +23,18 @@
  * the same log keeps the rows of the entries it still shows and presents
  * them as the snapshot does.
  *
+ * A row whose content changes after it is added is marked dirty in the row
+ * model, so fullscreen measures it again: a tool call row reports its own
+ * changes, the streaming message each draw, a shell row each output.
+ *
  * Rows are kept by entry id, which names the same entry only within one log
  * generation: a snapshot of another log, even of the same conversation id,
- * is drawn with `rebuild`, never `sync` or `refresh`.
+ * is drawn with `showAnotherLog`, never `sync` or `refresh`.
+ *
+ * Each row's key in the row model names what it stands for: an entry and its
+ * part, or a tool call. Drawing the same log afresh adds the rows under the
+ * same keys, so fullscreen keeps its scroll position; rows of another log
+ * take new keys.
  */
 
 import {
@@ -68,6 +77,7 @@ import { isCoalescableAssistantUpdate, StreamingRenderCoalescer } from "../compo
 import { ToolCallRow } from "../components/tool-call-row.ts";
 import { UserMessageComponent } from "../components/user-message.ts";
 import type { ToolCardWork } from "../ui-node/tool-card.ts";
+import type { TranscriptRowOptions, TranscriptRows } from "./transcript-rows.ts";
 
 type PhaseValue = Extract<LiveValue, { kind: "phase" }>;
 
@@ -172,7 +182,7 @@ function extendsRendered(rendered: readonly ProjectedEntry[], next: readonly Pro
 
 export class TranscriptView {
 	private readonly store: TranscriptSource;
-	private readonly container: Container;
+	private readonly container: TranscriptRows;
 	private readonly host: TranscriptViewHost;
 	/** The transcript entries drawn, in order. */
 	private rendered: ProjectedEntry[] = [];
@@ -193,8 +203,10 @@ export class TranscriptView {
 	private liveShell: ShellRow | undefined;
 	/** The agent mode as of the entries drawn; a conversation starts in Build mode. */
 	private agentMode: AgentMode = "build";
+	/** Which log the rows' keys name entries of: each other log drawn takes the next. */
+	private log = 0;
 
-	constructor(store: TranscriptSource, container: Container, host: TranscriptViewHost) {
+	constructor(store: TranscriptSource, container: TranscriptRows, host: TranscriptViewHost) {
 		this.store = store;
 		this.container = container;
 		this.host = host;
@@ -204,6 +216,12 @@ export class TranscriptView {
 	rebuild(): void {
 		this.container.clear();
 		this.show();
+	}
+
+	/** Draw the store's transcript of another log afresh: no row stands for one drawn before. */
+	showAnotherLog(): void {
+		this.log++;
+		this.rebuild();
 	}
 
 	/** Draw the store's transcript after what the container shows, then what streams. */
@@ -291,14 +309,28 @@ export class TranscriptView {
 		this.agentMode = "build";
 	}
 
-	private add(component: Component): void {
-		this.container.addChild(component);
+	/** Every transcript row names what it stands for, so drawing the same log afresh keeps fullscreen's scroll position. */
+	private add(component: Component, options: TranscriptRowOptions): void {
+		this.container.addChild(component, options);
 	}
 
 	/** Expandable components follow the TUI's tool expansion. */
-	private addExpandable(component: Component & { setExpanded(expanded: boolean): void }): void {
+	private addExpandable(
+		component: Component & { setExpanded(expanded: boolean): void },
+		options: TranscriptRowOptions,
+	): void {
 		component.setExpanded(this.host.toolsExpanded());
-		this.add(component);
+		this.add(component, options);
+	}
+
+	/** The key of the row that draws `part` of the entry `entryId` in this log. */
+	private entryKey(entryId: string, part: string): string {
+		return `${this.log}:entry:${entryId}:${part}`;
+	}
+
+	/** The key of the row that draws the tool call `toolCallId` in this log. */
+	private toolKey(toolCallId: string): string {
+		return `${this.log}:tool:${toolCallId}`;
 	}
 
 	private append(entry: ProjectedEntry, live: boolean): void {
@@ -321,31 +353,33 @@ export class TranscriptView {
 				return;
 			case "compaction":
 				if (!entry.payload) return;
-				this.add(new Spacer(1));
+				this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
 				this.addExpandable(
 					new CompactionSummaryMessageComponent(
 						createCompactionSummaryMessage(entry.payload.summary, entry.payload.tokensBefore, entry.timestamp),
 						this.host.markdownTheme(),
 						readCompactionOutcome(entry.payload.fromHook ? undefined : entry.payload.details),
 					),
+					{ key: this.entryKey(entry.id, "summary") },
 				);
 				return;
 			case "branch_summary":
 				if (!entry.payload?.summary) return;
-				this.add(new Spacer(1));
+				this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
 				this.addExpandable(
 					new BranchSummaryMessageComponent(
 						createBranchSummaryMessage(entry.payload.summary, entry.payload.fromId, entry.timestamp),
 						this.host.markdownTheme(),
 					),
+					{ key: this.entryKey(entry.id, "summary") },
 				);
 				return;
 			case "planning_state_change": {
 				const mode = entry.payload?.planning.mode;
 				if (mode === undefined || mode === this.agentMode) return;
 				this.agentMode = mode;
-				if (this.container.children.length > 0) this.add(new Spacer(1));
-				this.add(new AgentModeDividerComponent(mode));
+				if (this.container.children.length > 0) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
+				this.add(new AgentModeDividerComponent(mode), { key: this.entryKey(entry.id, "divider") });
 				return;
 			}
 			default:
@@ -360,21 +394,24 @@ export class TranscriptView {
 			case "user": {
 				const text = textOf(message.content);
 				if (!text) return;
-				if (this.container.children.length > 0) this.add(new Spacer(1));
+				if (this.container.children.length > 0) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
 				const skillBlock = parseSkillBlock(text);
+				const user = { prompt: true, key: this.entryKey(entry.id, "user") };
 				if (!skillBlock) {
-					this.add(new UserMessageComponent(text, this.host.markdownTheme()));
+					this.add(new UserMessageComponent(text, this.host.markdownTheme()), user);
 					return;
 				}
-				this.addExpandable(new SkillInvocationMessageComponent(skillBlock, this.host.markdownTheme()));
+				this.addExpandable(new SkillInvocationMessageComponent(skillBlock, this.host.markdownTheme()), {
+					key: this.entryKey(entry.id, "skill"),
+				});
 				if (skillBlock.userMessage) {
-					this.add(new Spacer(1));
-					this.add(new UserMessageComponent(skillBlock.userMessage, this.host.markdownTheme()));
+					this.add(new Spacer(1), { key: this.entryKey(entry.id, "skill-gap") });
+					this.add(new UserMessageComponent(skillBlock.userMessage, this.host.markdownTheme()), user);
 				}
 				return;
 			}
 			case "assistant":
-				this.appendAssistant(message, live);
+				this.appendAssistant(entry.id, message, live);
 				return;
 			case "toolResult": {
 				const row = this.tools.get(message.toolCallId) ?? this.createRow(message.toolName, message.toolCallId);
@@ -390,7 +427,7 @@ export class TranscriptView {
 				return;
 			}
 			case "bashExecution":
-				this.appendShell(message, live);
+				this.appendShell(entry.id, message, live);
 				return;
 			case "custom":
 				if (message.display) this.appendCustom(entry, { ...message, display: true });
@@ -405,7 +442,7 @@ export class TranscriptView {
 	 * becomes the committed one, with the rows of the calls it made. The calls
 	 * of a message that was aborted or failed show why they never ran.
 	 */
-	private appendAssistant(message: AssistantMessage, live: boolean): void {
+	private appendAssistant(entryId: string, message: AssistantMessage, live: boolean): void {
 		const streaming = this.streaming;
 		const aborted = message.stopReason === "aborted" || message.stopReason === "error";
 		let shown = message;
@@ -415,11 +452,15 @@ export class TranscriptView {
 			if (attempts > 0) reason = `Aborted after ${attempts} retry attempt${attempts > 1 ? "s" : ""}`;
 			shown = { ...message, error: createProviderError("aborted", reason) };
 		}
+		const key = this.entryKey(entryId, "assistant");
 		if (live && streaming !== undefined) {
 			this.streaming = undefined;
 			streaming.coalescer.finish(shown);
+			this.container.identify(streaming.component, key);
 		} else {
-			this.add(new AssistantMessageComponent(shown, this.host.hideThinkingBlock(), this.host.markdownTheme()));
+			this.add(new AssistantMessageComponent(shown, this.host.hideThinkingBlock(), this.host.markdownTheme()), {
+				key,
+			});
 		}
 		for (const block of message.content) {
 			if (block.type !== "toolCall") continue;
@@ -443,7 +484,7 @@ export class TranscriptView {
 	 * ran stands for it, moved into the transcript when it waited below it;
 	 * without one, a new row.
 	 */
-	private appendShell(message: ShellMessage, live: boolean): void {
+	private appendShell(entryId: string, message: ShellMessage, live: boolean): void {
 		const index = live ? this.shellRows.findIndex((row) => row.command === message.command) : -1;
 		const row = index === -1 ? undefined : this.shellRows[index];
 		if (row !== undefined) {
@@ -459,9 +500,14 @@ export class TranscriptView {
 			message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
 			message.fullOutputPath,
 		);
-		if (row?.inTranscript === true) return;
+		const key = this.entryKey(entryId, "shell");
+		if (row?.inTranscript === true) {
+			this.container.identify(component, key);
+			this.container.markDirty(component);
+			return;
+		}
 		if (row !== undefined) this.host.pendingShellRows.removeChild(row.component);
-		this.addExpandable(component);
+		this.addExpandable(component, { key });
 	}
 
 	/**
@@ -497,6 +543,7 @@ export class TranscriptView {
 				shell.truncated === true ? ({ truncated: true } as TruncationResult) : undefined,
 			);
 		}
+		this.container.markDirty(current.component);
 	}
 
 	private createShell(value: ShellValue): ShellRow {
@@ -504,7 +551,8 @@ export class TranscriptView {
 		component.setExpanded(this.host.toolsExpanded());
 		// While a turn holds the conversation, the command's entry commits after the turn's.
 		const inTranscript = this.store.phase?.operation !== "turn";
-		if (inTranscript) this.add(component);
+		// A running command has no entry to stand for yet: its row is new to the list until `appendShell` identifies it.
+		if (inTranscript) this.container.addChild(component);
 		else this.host.pendingShellRows.addChild(component);
 		const row: ShellRow = { command: value.command, component, inTranscript, value };
 		this.shellRows.push(row);
@@ -539,26 +587,30 @@ export class TranscriptView {
 			this.host.markdownTheme(),
 		);
 		this.messages.set(entry.id, component);
-		this.addExpandable(component);
+		this.addExpandable(component, { key: this.entryKey(entry.id, "message") });
 		if (message.customType === WORK_NOTICE_CUSTOM_TYPE) this.host.workNoticeShown();
 	}
 
 	/** Present a drawn entry as its newer projection does. */
 	private represent(entry: ProjectedEntry): void {
 		this.entries.set(entry.id, entry);
-		this.messages.get(entry.id)?.refreshPresentation();
+		const message = this.messages.get(entry.id);
+		if (message) {
+			message.refreshPresentation();
+			this.container.markDirty(message);
+		}
 		if (entry.type !== "message") return;
-		const message = entry.payload?.message;
-		if (message?.role !== "toolResult") return;
-		const row = this.tools.get(message.toolCallId);
+		const result = entry.payload?.message;
+		if (result?.role !== "toolResult") return;
+		const row = this.tools.get(result.toolCallId);
 		const presentation = toolPresentation(entry.view);
 		if (!row || presentation === undefined) return;
 		row.update({
 			presentation,
 			state: "done",
-			isError: message.isError,
-			content: message.content,
-			...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
+			isError: result.isError,
+			content: result.content,
+			...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
 		});
 	}
 
@@ -567,9 +619,10 @@ export class TranscriptView {
 			showImages: this.host.showImages(),
 			imageWidthCells: this.host.imageWidthCells(),
 			work: () => this.host.toolCallWork(toolCallId),
+			onChange: () => this.container.markDirty(row),
 		});
 		this.tools.set(toolCallId, row);
-		this.addExpandable(row);
+		this.addExpandable(row, { key: this.toolKey(toolCallId) });
 		return row;
 	}
 
@@ -591,9 +644,11 @@ export class TranscriptView {
 					this.host.hideThinkingBlock(),
 					this.host.markdownTheme(),
 				);
-				this.add(component);
+				// The message streams under its timestamp's key until its entry commits: drawn afresh, it keeps its row.
+				this.add(component, { key: `${this.log}:stream:${assistant.message.timestamp}` });
 				const coalescer = new StreamingRenderCoalescer<DeepReadonly<AssistantMessage>>((message) => {
 					component.updateContent(message);
+					this.container.markDirty(component);
 					this.host.ui.requestRender();
 				});
 				streaming = { component, coalescer, timestamp: assistant.message.timestamp, calls: [] };

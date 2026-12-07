@@ -40,7 +40,8 @@ export interface LayoutFrame {
 	height: number;
 	lines: string[];
 	images: ImagePlacement[];
-	primaryScrollView?: ScrollView;
+	/** The scroller that keyboard scrolling, search, and prompt navigation act on. */
+	primaryScroller?: Scrollable;
 }
 
 export interface ScrollbarGeometry {
@@ -56,7 +57,7 @@ interface LayoutContext {
 	viewport: { width: number; height: number };
 	renderCache: Map<Component, Map<number, RenderFrame>>;
 	requestRender: () => void;
-	primaryScrollView: ScrollView | undefined;
+	primaryScroller: Scrollable | undefined;
 	geometryChanged: boolean;
 }
 
@@ -165,7 +166,7 @@ function layoutComponent(
 		}
 		translateBox(childBox, previousScrollTop - node.state.scrollTop);
 		const scrollView = node.state as ScrollView;
-		if (node.state.primary || !context.primaryScrollView) context.primaryScrollView = scrollView;
+		if (node.state.primary || !context.primaryScroller) context.primaryScroller = scrollView;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		const childClip = intersect(clip, rect);
 		const box: LayoutBox = {
@@ -188,6 +189,7 @@ function layoutComponent(
 		const viewportHeight =
 			height === undefined ? node.state.measureHeight(contentWidth) : Math.max(0, Math.floor(height));
 		const viewport = node.state.layoutViewport(contentWidth, viewportHeight, context.requestRender);
+		if (node.state.primary || !context.primaryScroller) context.primaryScroller = node.state;
 		const rect = { x, y, width: safeWidth, height: viewportHeight };
 		return {
 			component,
@@ -496,7 +498,7 @@ export function renderLayoutFrame(
 			viewport: { width: safeWidth, height: safeHeight },
 			renderCache: new Map(),
 			requestRender,
-			primaryScrollView: undefined,
+			primaryScroller: undefined,
 			geometryChanged: false,
 		};
 		const rootBox = layoutComponent(context, root, 0, 0, safeWidth, safeHeight, {
@@ -520,7 +522,7 @@ export function renderLayoutFrame(
 			height: safeHeight,
 			lines,
 			images,
-			...(context.primaryScrollView === undefined ? {} : { primaryScrollView: context.primaryScrollView }),
+			...(context.primaryScroller === undefined ? {} : { primaryScroller: context.primaryScroller }),
 		};
 	}
 	throw new Error("Viewport layout failed to produce a frame");
@@ -530,9 +532,10 @@ function containsPoint(rect: LayoutRect, x: number, y: number): boolean {
 	return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
 }
 
-export function getScrollViewBox(frame: LayoutFrame, scrollView: ScrollView): LayoutBox | undefined {
+/** The box a scroll view or list was laid out in. */
+export function getScrollerBox(frame: LayoutFrame, scroller: Scrollable): LayoutBox | undefined {
 	const visit = (box: LayoutBox): LayoutBox | undefined => {
-		if (box.scrollView === scrollView) return box;
+		if (getBoxScroller(box) === scroller) return box;
 		for (const child of box.children) {
 			const match = visit(child);
 			if (match) return match;
@@ -542,14 +545,16 @@ export function getScrollViewBox(frame: LayoutFrame, scrollView: ScrollView): La
 	return visit(frame.root);
 }
 
-export function getScrollViewsAt(frame: LayoutFrame, x: number, y: number): ScrollView[] {
-	const result: Array<{ scrollView: ScrollView; depth: number }> = [];
+/** The scroll views and lists under a cell, innermost first. */
+export function getScrollersAt(frame: LayoutFrame, x: number, y: number): Scrollable[] {
+	const result: Array<{ scroller: Scrollable; depth: number }> = [];
 	const visit = (box: LayoutBox, depth: number): void => {
 		if (!containsPoint(box.clip, x, y)) return;
-		if (box.scrollView && containsPoint(box.rect, x, y)) result.push({ scrollView: box.scrollView, depth });
+		const scroller = getBoxScroller(box);
+		if (scroller && containsPoint(box.rect, x, y)) result.push({ scroller, depth });
 		for (const child of box.children) visit(child, depth + 1);
 	};
 	visit(frame.root, 0);
 	result.sort((a, b) => b.depth - a.depth);
-	return result.map((entry) => entry.scrollView);
+	return result.map((entry) => entry.scroller);
 }

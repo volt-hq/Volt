@@ -318,6 +318,11 @@ export type TuiMode = "regular" | "fullscreen";
 export interface TuiStopOptions {
 	/** Leave renderer output in place for another TUI taking over the same terminal. */
 	preserveScreen?: boolean;
+	/**
+	 * Fullscreen only: after leaving the alternate screen, write these frames to the main screen one at a time
+	 * instead of the rendered document, so a long transcript never builds one frame. Ignored with `preserveScreen`.
+	 */
+	exitTranscript?: (width: number) => Iterable<RenderFrame>;
 }
 
 export interface TUI extends Component {

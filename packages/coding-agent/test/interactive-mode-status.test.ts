@@ -16,15 +16,16 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { SourceInfo } from "../src/core/source-info.ts";
 import { getCurrentThemeName, initTheme } from "../src/core/theme/runtime.ts";
+import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
-function renderLastLine(container: Container, width = 120): string {
+function renderLastLine(container: { readonly children: readonly Component[] }, width = 120): string {
 	const last = container.children[container.children.length - 1];
 	if (!last) return "";
 	return last.render(width).lines.join("\n");
 }
 
-function renderAll(container: Container, width = 120): string {
+function renderAll(container: { readonly children: readonly Component[] }, width = 120): string {
 	return container.children.flatMap((child) => child.render(width).lines).join("\n");
 }
 
@@ -75,7 +76,7 @@ async function flushTui(tui: TUI, terminal: VirtualTerminal): Promise<void> {
 	await terminal.waitForRender();
 }
 
-function normalizeRenderedOutput(container: Container, width = 220): string {
+function normalizeRenderedOutput(container: { readonly children: readonly Component[] }, width = 220): string {
 	return renderAll(container, width)
 		.replace(/\u001b\[[0-9;]*m/g, "")
 		.replace(/\\/g, "/")
@@ -98,7 +99,7 @@ describe("InteractiveMode.showStatus", () => {
 
 	test("coalesces immediately-sequential status messages", () => {
 		const fakeThis: any = {
-			chatContainer: new Container(),
+			chatContainer: new TranscriptRows(new Container()),
 			ui: { requestRender: vi.fn() },
 			lastStatusSpacer: undefined,
 			lastStatusText: undefined,
@@ -117,7 +118,7 @@ describe("InteractiveMode.showStatus", () => {
 
 	test("appends a new status line if something else was added in between", () => {
 		const fakeThis: any = {
-			chatContainer: new Container(),
+			chatContainer: new TranscriptRows(new Container()),
 			ui: { requestRender: vi.fn() },
 			lastStatusSpacer: undefined,
 			lastStatusText: undefined,
@@ -305,7 +306,7 @@ describe("InteractiveMode.scheduleWorkSummary", () => {
 			isShuttingDown: false,
 			// The store's run phase: a run or compaction keeps the summary from showing.
 			store: { phase: undefined as Record<string, unknown> | undefined },
-			chatContainer: new Container(),
+			chatContainer: new TranscriptRows(new Container()),
 			ui: { requestRender: vi.fn() },
 			clearWorkSummaryTimer: (InteractiveMode as any).prototype.clearWorkSummaryTimer,
 			runActive: (InteractiveMode as any).prototype.runActive,
@@ -370,7 +371,7 @@ describe("InteractiveMode.setToolsExpanded", () => {
 		const fakeThis: any = {
 			toolOutputExpanded: false,
 			builtInHeader: header,
-			chatContainer: { children: [chatChild] },
+			chatContainer: { children: [chatChild], markAllDirty: vi.fn() },
 			ui: { requestRender: vi.fn() },
 		};
 
@@ -379,6 +380,8 @@ describe("InteractiveMode.setToolsExpanded", () => {
 		expect(fakeThis.toolOutputExpanded).toBe(true);
 		expect(header.setExpanded).toHaveBeenCalledWith(true);
 		expect(chatChild.setExpanded).toHaveBeenCalledWith(true);
+		// Fullscreen measures every row again at the new expansion.
+		expect(fakeThis.chatContainer.markAllDirty).toHaveBeenCalledTimes(1);
 		expect(fakeThis.ui.requestRender).toHaveBeenCalledTimes(1);
 	});
 });
@@ -1196,7 +1199,7 @@ describe("InteractiveMode.showLoadedResources", () => {
 		const fakeThis: any = {
 			options: { verbose: options.verbose ?? false },
 			toolOutputExpanded: options.toolOutputExpanded ?? false,
-			chatContainer: new Container(),
+			chatContainer: new TranscriptRows(new Container()),
 			settingsManager: {
 				getQuietStartup: () => options.quietStartup,
 			},

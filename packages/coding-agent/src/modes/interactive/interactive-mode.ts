@@ -72,7 +72,6 @@ import {
 	Markdown,
 	ProcessTerminal,
 	renderStyledText,
-	ScrollView,
 	Spacer,
 	sanitizeText,
 	setKeybindings,
@@ -82,6 +81,7 @@ import {
 	type TUI,
 	TuiAltScreen,
 	TuiMainScreen,
+	type VirtualList,
 	VStack,
 } from "@hansjm10/volt-tui";
 import chalk from "chalk";
@@ -161,6 +161,7 @@ import {
 	sessionItem,
 	TuiSessions,
 } from "./client/session-commands.ts";
+import { TranscriptRows } from "./client/transcript-rows.ts";
 import { TranscriptView } from "./client/transcript-view.ts";
 import { TuiCatalogs } from "./client/tui-catalogs.ts";
 import { TuiStore, type TuiStoreChange } from "./client/tui-store.ts";
@@ -249,6 +250,7 @@ import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./c
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
 import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
 import { SettingsSelectorComponent } from "./components/settings-selector.ts";
+import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
 import { TreeSelectorComponent } from "./components/tree-selector.ts";
 import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { promptUserInput, type UserInputDialogFactory } from "./components/user-input-dialog.ts";
@@ -572,7 +574,8 @@ export class InteractiveMode {
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private sessionRenderSuspension: RenderSuspensionLease | undefined;
-	private chatContainer: Container;
+	/** The transcript's rows: regular mode renders them all, fullscreen through a virtualized list. */
+	private chatContainer: TranscriptRows;
 	/** Below the chat: shell commands run while a turn holds the conversation, then the queued input. */
 	private pendingMessagesContainer: Container;
 	/** Shell commands run while a turn holds the conversation, until their entries commit. */
@@ -595,13 +598,17 @@ export class InteractiveMode {
 	private workStatus: WorkStatus;
 	private planStatusContainer: Container;
 	private planDetailsContainer: Container;
-	private documentContainer: Container;
 	private footerContainer: Container;
-	private fullscreenTranscript: ScrollView;
+	/** Fullscreen's transcript: the header and the transcript's rows, laid out as a virtualized list. */
+	private fullscreenTranscript: VirtualList;
 	private fullscreenFlexibleSlot: VStack;
 	private fullscreenConversationRoot: VStack;
 	private conversationView: ActiveViewDescriptor;
 	private activeView: ActiveViewDescriptor;
+	/** The transcript viewer `/transcript` opened from regular mode, with the view and focus it returns to. */
+	private transcriptViewer:
+		| { readonly returnView: ActiveViewDescriptor; readonly returnFocus: Component | null }
+		| undefined;
 	/** The full-screen loading animation: while the TUI starts, moves to a new session, or reloads. */
 	private readonly loadingScreen: LoadingScreenComponent;
 	private readonly loadingView: ActiveViewDescriptor;
@@ -822,7 +829,12 @@ export class InteractiveMode {
 		});
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
-		this.chatContainer = new Container();
+		this.chatContainer = new TranscriptRows(this.headerContainer, {
+			follow: "end",
+			primary: true,
+			scrollbar: this.settingsManager.getFullscreenScrollbar(),
+			scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
+		});
 		this.pendingMessagesContainer = new Container();
 		this.pendingMessagesContainer.addChild(this.pendingShellRows);
 		this.pendingMessagesContainer.addChild(this.queueContainer);
@@ -833,9 +845,6 @@ export class InteractiveMode {
 		this.planDetailsContainer = new Container();
 		this.widgetContainerAbove = new Container();
 		this.widgetContainerBelow = new Container();
-		this.documentContainer = new Container();
-		this.documentContainer.addChild(this.headerContainer);
-		this.documentContainer.addChild(this.chatContainer);
 		this.transcript = new TranscriptView(this.store, this.chatContainer, {
 			ui: this.ui,
 			markdownTheme: () => this.getMarkdownThemeWithSettings(),
@@ -895,14 +904,9 @@ export class InteractiveMode {
 		);
 		this.footerContainer.addChild(this.footer);
 		this.footerContainer.addChild(this.workStatus);
-		this.fullscreenTranscript = new ScrollView(this.documentContainer, {
-			follow: "end",
-			primary: true,
-			scrollbar: this.settingsManager.getFullscreenScrollbar(),
-			scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
-		});
+		this.fullscreenTranscript = this.chatContainer.list;
 		this.fullscreenFlexibleSlot = new VStack([
-			{ component: this.fullscreenTranscript, grow: 1, shrink: 1, minSize: 0 },
+			{ component: this.fullscreenTranscript, basis: 0, grow: 1, shrink: 1, minSize: 0 },
 		]);
 		const fullscreenDock = new VStack([
 			{ component: this.pendingMessagesContainer, shrink: 4, minSize: 0 },
@@ -2498,7 +2502,7 @@ export class InteractiveMode {
 	 * often the conversation was compacted.
 	 */
 	private renderTranscript(options: { afresh: boolean }): void {
-		if (options.afresh) this.transcript.rebuild();
+		if (options.afresh) this.transcript.showAnotherLog();
 		else this.transcript.show();
 		for (const entry of this.store.transcript()) {
 			const message = entry.type === "message" ? entry.payload?.message : undefined;
@@ -3773,6 +3777,11 @@ export class InteractiveMode {
 				this.editor.setText("");
 				return;
 			}
+			if (text === "/transcript") {
+				this.editor.setText("");
+				this.openTranscriptViewer();
+				return;
+			}
 			if (text === "/remote") {
 				this.editor.setText("");
 				await this.showRemoteControlCenter();
@@ -4254,6 +4263,7 @@ export class InteractiveMode {
 
 		if (last && secondLast && last === this.lastStatusText && secondLast === this.lastStatusSpacer) {
 			this.lastStatusText.setText(theme.fg("dim", message));
+			this.chatContainer.markDirty(this.lastStatusText);
 			this.ui.requestRender();
 			return;
 		}
@@ -4866,7 +4876,7 @@ export class InteractiveMode {
 		this.planStatusContainer.clear();
 		this.planStatusContainer.addChild(this.planStatus);
 		this.fullscreenFlexibleSlot.clear();
-		this.fullscreenFlexibleSlot.addChild(this.fullscreenTranscript, { grow: 1, shrink: 1, minSize: 0 });
+		this.fullscreenFlexibleSlot.addChild(this.fullscreenTranscript, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
 		if (options.focusConversation !== false && this.activeView === this.conversationView) {
 			this.focusConversation();
 		} else {
@@ -5079,6 +5089,7 @@ export class InteractiveMode {
 				child.setExpanded(expanded);
 			}
 		}
+		this.chatContainer.markAllDirty();
 		this.ui.requestRender();
 	}
 
@@ -5278,20 +5289,69 @@ export class InteractiveMode {
 
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
+			// The transcript's rows, not the view that shows, go to the main screen one at a time.
 			while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
-			this.switchTuiMode("regular", false);
-			this.activateView(this.conversationView, null, false);
 			const suspension = this.sessionRenderSuspension;
 			this.sessionRenderSuspension = undefined;
 			suspension?.release();
-			this.renderer.renderNow();
-		} else if (this.activeView === this.loadingView && this.renderer instanceof TuiMainScreen) {
+			this.ui.stop({ exitTranscript: (width) => this.chatContainer.frames(width) });
+			return;
+		}
+		if (this.activeView === this.loadingView && this.renderer instanceof TuiMainScreen) {
 			// The main screen keeps its last frame: the conversation, not the loading screen that filled it.
 			this.activateView(this.conversationView, null, false);
 			this.renderer.resetViewportOnNextRender();
 			this.renderer.renderNow();
 		}
 		this.ui.stop({ preserveScreen: this.renderer.mode === "fullscreen" });
+	}
+
+	/**
+	 * Open the transcript on the alternate screen from regular mode, with the current tool output expansion and
+	 * thinking block visibility, and fullscreen's scrolling, search, selection, and copy. Closing it returns to
+	 * regular mode; the terminal restores the main screen, so its scrollback stays untouched.
+	 */
+	private openTranscriptViewer(): void {
+		if (this.transcriptViewer) return;
+		if (this.renderer.mode === "fullscreen") {
+			this.showStatus("The transcript already scrolls in fullscreen mode");
+			return;
+		}
+		if (this.renderer.hasOverlayEntries) return;
+		const bar = new TranscriptViewerBar(this.keybindings, {
+			close: () => this.closeTranscriptViewer(),
+			toggleToolOutput: () => this.toggleToolOutputExpansion(),
+			toggleThinking: () => this.toggleThinkingBlockVisibility(),
+		});
+		const view: ActiveViewDescriptor = {
+			regularComponents: [bar],
+			fullscreenRoot: new VStack([
+				{ component: this.fullscreenTranscript, basis: 0, grow: 1, shrink: 1, minSize: 0 },
+				{ component: bar, shrink: 0, minSize: 1 },
+			]),
+		};
+		const returnView = this.activeView;
+		this.transcriptViewer = { returnView, returnFocus: this.ui.getFocusedComponent() };
+		this.activeView = view;
+		this.fullscreenTranscript.scrollToEnd();
+		if (!this.switchTuiMode("fullscreen")) {
+			this.activeView = returnView;
+			this.transcriptViewer = undefined;
+			return;
+		}
+		this.fullscreenTranscript.setPrimary(true);
+		this.ui.setFocus(bar);
+	}
+
+	private closeTranscriptViewer(startRenderer = true): void {
+		const viewer = this.transcriptViewer;
+		if (!viewer) return;
+		this.transcriptViewer = undefined;
+		// The viewer's search shows as an overlay, which would keep the renderer from switching.
+		while (this.renderer.hasOverlayEntries) this.renderer.hideOverlay();
+		this.activeView = viewer.returnView;
+		this.switchTuiMode("regular", startRenderer);
+		this.ui.setFocus(viewer.returnFocus);
 	}
 
 	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
@@ -8183,7 +8243,6 @@ export class InteractiveMode {
 		this.clearPromptCacheAlertTimer();
 		this.clearWorkSummaryTimer();
 		this.stopWorkingElapsedTicker();
-		this.transcript.dispose();
 		if (this.loadingAnimation) {
 			this.loadingAnimation.stop();
 			this.loadingAnimation = undefined;
@@ -8198,9 +8257,14 @@ export class InteractiveMode {
 		this.retryCountdown?.dispose();
 		this.retryCountdown = undefined;
 		if (this.isInitialized) {
+			// The viewer is regular mode's: Volt exits as regular mode does, through a main screen renderer that never starts.
+			// Starting it would send the terminal queries whose replies nobody reads.
+			this.closeTranscriptViewer(false);
 			this.stopInteractiveTui(fullscreenExitOutput);
 			this.isInitialized = false;
 		}
+		// After the exit transcript rendered the rows: disposed tool call rows render nothing.
+		this.transcript.dispose();
 		this.cleanupAllScratchDirectories();
 		this.unregisterSignalHandlers();
 	}

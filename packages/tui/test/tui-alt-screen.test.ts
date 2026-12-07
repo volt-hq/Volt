@@ -7,6 +7,7 @@ import { Image } from "../src/components/image.ts";
 import { ScrollView } from "../src/components/scroll-view.ts";
 import { Text } from "../src/components/text.ts";
 import { VStack } from "../src/components/v-stack.ts";
+import { VirtualList, type VirtualListRow } from "../src/components/virtual-list.ts";
 import { getKeybindings, KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "../src/keybindings.ts";
 import { createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
 import { ProcessTerminal } from "../src/terminal.ts";
@@ -20,7 +21,7 @@ import {
 	setCapabilities,
 	setCellDimensions,
 } from "../src/terminal-image.ts";
-import { TuiAltScreen } from "../src/tui-alt-screen.ts";
+import { TuiAltScreen, type TuiAltScreenOptions } from "../src/tui-alt-screen.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -843,15 +844,64 @@ describe("TuiAltScreen", () => {
 			);
 			tui.start();
 			await terminal.waitForRender();
+			const fullscreenEvents = terminal.events.slice();
 			tui.stop();
 			assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b_G")));
 			assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b]133;")));
-			assert.ok(terminal.events.every((event) => event.type !== "write" || !event.data.includes("\x1b]1337;File=")));
-			assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes("[Image:")));
+			assert.ok(
+				fullscreenEvents.every((event) => event.type !== "write" || !event.data.includes("\x1b]1337;File=")),
+			);
+			assert.ok(fullscreenEvents.some((event) => event.type === "write" && event.data.includes("[Image:")));
 		} finally {
 			resetCapabilitiesCache();
 		}
 	});
+
+	for (const exit of ["document", "exit transcript"] as const) {
+		it(`draws iTerm2 images in the ${exit} written to the main screen`, async () => {
+			setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+			try {
+				const terminal = new RecordingTerminal(20, 3);
+				const tui = new TuiAltScreen(terminal);
+				const image = new Image(
+					"AAAA",
+					"image/png",
+					{ fallbackColor: (value) => value },
+					{ filename: "example.png" },
+					{ widthPx: 10, heightPx: 10 },
+				);
+				// A parent that caches its frame, as transcript rows do: fullscreen caches the fallback.
+				let cached: { width: number; frame: RenderFrame } | undefined;
+				const row = {
+					render: (width: number) => {
+						if (cached?.width !== width) cached = { width, frame: image.render(width) };
+						return cached.frame;
+					},
+					invalidate: () => {
+						cached = undefined;
+						image.invalidate();
+					},
+				};
+				tui.addChild(row);
+				tui.start();
+				await terminal.waitForRender();
+				assert.ok(terminal.events.some((event) => event.type === "write" && event.data.includes("[Image:")));
+				const eventsBefore = terminal.events.length;
+				tui.stop(exit === "exit transcript" ? { exitTranscript: (width) => [row.render(width)] } : {});
+
+				const writes = terminal.events
+					.slice(eventsBefore)
+					.flatMap((event) => (event.type === "write" ? [event.data] : []));
+				const exitIndex = writes.findIndex((data) => data.includes("\x1b[?1049l"));
+				assert.ok(exitIndex >= 0);
+				const mainScreen = writes.slice(exitIndex).join("");
+				assert.ok(mainScreen.includes("\x1b]1337;File="), JSON.stringify(mainScreen));
+				assert.ok(!mainScreen.includes("[Image:"), JSON.stringify(mainScreen));
+			} finally {
+				resetCapabilitiesCache();
+			}
+		});
+	}
 
 	it("clears stale iTerm2 image placements when they leave the viewport", async () => {
 		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
@@ -1957,5 +2007,225 @@ describe("TuiAltScreen", () => {
 		assert.ok(tui.viewportTop < topBefore);
 		assert.ok(terminal.getViewport().some((line) => line.includes("Find transcript")));
 		tui.stop();
+	});
+});
+
+/** A list row of fixed lines; `delayMs` makes each render take that long, so a search spans several frames. */
+class ListRow {
+	lines: string[];
+	renders = 0;
+	private readonly delayMs: number;
+
+	constructor(lines: string[], delayMs = 0) {
+		this.lines = lines;
+		this.delayMs = delayMs;
+	}
+
+	render(): RenderFrame {
+		this.renders++;
+		const until = performance.now() + this.delayMs;
+		while (performance.now() < until) {
+			// Busy wait: a slow row.
+		}
+		return createRenderFrame([...this.lines]);
+	}
+
+	invalidate(): void {}
+}
+
+function listRows(rows: readonly ListRow[], prompts: ReadonlySet<number> = new Set()): VirtualListRow[] {
+	return rows.map((component, index) => ({ key: `row${index}`, component, prompt: prompts.has(index) }));
+}
+
+async function waitForViewport(
+	terminal: VirtualTerminal,
+	predicate: (viewport: string[]) => boolean,
+): Promise<string[]> {
+	for (let attempt = 0; attempt < 200; attempt++) {
+		await terminal.waitForRender();
+		const viewport = terminal.getViewport();
+		if (predicate(viewport)) return viewport;
+	}
+	assert.fail(`viewport never matched: ${JSON.stringify(terminal.getViewport())}`);
+}
+
+describe("TuiAltScreen with a VirtualList transcript", () => {
+	function mount(terminal: VirtualTerminal, list: VirtualList, options: TuiAltScreenOptions = {}): TuiAltScreen {
+		const tui = new TuiAltScreen(terminal, undefined, undefined, options);
+		tui.setLayoutRoot(
+			new VStack([
+				{ component: list, basis: 0, grow: 1, minSize: 1 },
+				{ component: new Text("editor", 0, 0), basis: 1, shrink: 0 },
+			]),
+		);
+		return tui;
+	}
+
+	it("scrolls the primary list with the wheel and keys and jumps between prompt rows", async () => {
+		const terminal = new VirtualTerminal(20, 4);
+		const rows = [1, 2, 3, 4].map((message) => new ListRow([`message ${message}`, "detail"]));
+		const list = new VirtualList(listRows(rows, new Set([0, 1, 2, 3])), { follow: "end", primary: true });
+		const tui = mount(terminal, list);
+		tui.start();
+		await terminal.waitForRender();
+		assert.strictEqual(tui.viewportTop, 5);
+
+		terminal.sendInput("\x1b[<64;1;1M");
+		await terminal.waitForRender();
+		assert.strictEqual(tui.viewportTop, 2);
+		assert.strictEqual(tui.isFollowingOutput, false);
+
+		terminal.sendInput("\x1b[1;6A");
+		await terminal.waitForRender();
+		assert.strictEqual(tui.viewportTop, 0);
+		assert.strictEqual(terminal.getViewport()[0]?.trimEnd(), "message 1");
+
+		terminal.sendInput("\x1b[1;6B");
+		await terminal.waitForRender();
+		assert.strictEqual(tui.viewportTop, 2);
+		assert.strictEqual(terminal.getViewport()[0]?.trimEnd(), "message 2");
+
+		terminal.sendInput("\x1b[1;6B");
+		terminal.sendInput("\x1b[1;6B");
+		await terminal.waitForRender();
+		assert.strictEqual(tui.viewportTop, 5);
+		assert.strictEqual(tui.isFollowingOutput, true);
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+
+	it("searches rows across frames and keeps the current match on its text when rows above grow", async () => {
+		const terminal = new RecordingTerminal(40, 6);
+		const rows = Array.from({ length: 40 }, (_, index) => new ListRow([`row ${index}`], 1));
+		rows[5]!.lines = ["row 5 needle one"];
+		rows[30]!.lines = ["row 30 needle two"];
+		const list = new VirtualList(listRows(rows), { follow: "end", primary: true });
+		const tui = mount(terminal, list);
+		tui.start();
+		await terminal.waitForRender();
+
+		terminal.sendInput("\x1b[102;6u");
+		terminal.sendInput("needle");
+		// The scan starts at the row in view and wraps around; each frame scans only a few slow rows.
+		// No match follows the end the view was at, so the search wraps to the first one once the rows before it are scanned.
+		const first = await waitForViewport(terminal, (lines) => lines.some((line) => / 1\/2 *$/.test(line)));
+		assert.ok(
+			first.some((line) => line.includes("row 5 needle")),
+			JSON.stringify(first),
+		);
+		assert.ok(
+			terminal.events.some((event) => event.type === "write" && /Searching|\d+\/\d+\+/.test(event.data)),
+			"the status shows the search is still running before every row is scanned",
+		);
+		terminal.sendInput("\x1b[103;6u");
+		const second = await waitForViewport(terminal, (lines) => lines.some((line) => / 2\/2 *$/.test(line)));
+		assert.ok(
+			second.some((line) => line.includes("row 30 needle")),
+			JSON.stringify(second),
+		);
+
+		// A row above both matches grows: the current match stays on its text.
+		rows[1]!.lines = ["row 1", "grown", "grown"];
+		list.markDirty("row1");
+		const grown = await waitForViewport(terminal, (lines) => lines.some((line) => / 2\/2 *$/.test(line)));
+		assert.ok(
+			grown.some((line) => line.includes("row 30 needle")),
+			JSON.stringify(grown),
+		);
+		terminal.sendInput("\x07");
+		const previous = await waitForViewport(terminal, (lines) => lines.some((line) => / 1\/2 *$/.test(line)));
+		assert.ok(
+			previous.some((line) => line.includes("row 5 needle")),
+			JSON.stringify(previous),
+		);
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+
+	it("steps to the previous match only after scanning the rows between, even once the scan has wrapped", async () => {
+		const terminal = new VirtualTerminal(40, 6);
+		const rows = Array.from({ length: 40 }, (_, index) => new ListRow([`row ${index}`], 5));
+		rows[2]!.lines = ["row 2 needle"];
+		rows[20]!.lines = ["row 20 needle"];
+		rows[37]!.lines = ["row 37 needle"];
+		const list = new VirtualList(listRows(rows), { follow: "end", primary: true });
+		const tui = mount(terminal, list);
+		tui.start();
+		try {
+			// Search before idle measuring has rendered the rows, so each scanned row renders slowly.
+			terminal.sendInput("\x1b[102;6u");
+			terminal.sendInput("needle");
+			// The view is at row 35: the query selects row 37, and the scan wraps past the end to row 2 while row 20 is
+			// not scanned yet.
+			const first = await waitForViewport(terminal, (lines) => lines.some((line) => / 2\/2\+ *$/.test(line)));
+			assert.ok(
+				first.some((line) => line.includes("row 37 needle")),
+				JSON.stringify(first),
+			);
+			terminal.sendInput("\x1b[103;6u");
+			const previous = await waitForViewport(terminal, (lines) => lines.some((line) => / \d+\/3 *$/.test(line)));
+			assert.ok(
+				previous.some((line) => / 2\/3 *$/.test(line)) && previous.some((line) => line.includes("row 20 needle")),
+				JSON.stringify(previous),
+			);
+		} finally {
+			tui.stop({ preserveScreen: true });
+			list.dispose();
+		}
+	});
+
+	it("selects across rows and copies the selected range rendered row by row", async () => {
+		const terminal = new VirtualTerminal(20, 4);
+		const copied: string[] = [];
+		const rows = Array.from({ length: 20 }, (_, index) => new ListRow([`a${index}`, `b${index}`]));
+		const list = new VirtualList(listRows(rows), { follow: "end", primary: true });
+		const tui = mount(terminal, list, {
+			copySelection: async (text) => {
+				copied.push(text);
+				return true;
+			},
+		});
+		tui.start();
+		await terminal.waitForRender();
+		assert.deepStrictEqual(
+			terminal.getViewport().map((line) => line.trimEnd()),
+			["b18", "a19", "b19", "editor"],
+		);
+
+		// Drag from the top line to the end of the next row; a row above the view grows in between.
+		terminal.sendInput("\x1b[<0;1;1M");
+		rows[3]!.lines = ["a3", "x", "x", "b3"];
+		list.markDirty("row3");
+		await terminal.waitForRender();
+		terminal.sendInput("\x1b[<32;3;3M");
+		terminal.sendInput("\x1b[<0;3;3m");
+		await waitForViewport(terminal, (viewport) => viewport.some((line) => line.includes("Copied!")));
+		assert.deepStrictEqual(copied, ["b18\na19\nb19"]);
+		tui.stop({ preserveScreen: true });
+		list.dispose();
+	});
+
+	it("writes an exit transcript to the main screen one frame at a time", async () => {
+		const terminal = new RecordingTerminal(20, 3);
+		const tui = new TuiAltScreen(terminal);
+		tui.addChild(new Text("screen only", 0, 0));
+		tui.start();
+		await terminal.waitForRender();
+		const writesBefore = terminal.events.length;
+		const frames = ["first", "second", "third"].map((text) => createRenderFrame([`${OSC133_ZONE_START}${text}`, ""]));
+		tui.stop({ exitTranscript: () => frames });
+		await terminal.flush();
+
+		const writes = terminal.events
+			.slice(writesBefore)
+			.flatMap((event) => (event.type === "write" ? [event.data] : []));
+		const exitIndex = writes.findIndex((data) => data.includes("\x1b[?1049l"));
+		assert.ok(exitIndex >= 0);
+		const frameWrites = writes.slice(exitIndex + 1).filter((data) => /first|second|third/.test(data));
+		assert.strictEqual(frameWrites.length, 3);
+		assert.ok(frameWrites.every((data) => !data.includes("\x1b]133;")));
+		const scrollBuffer = terminal.getScrollBuffer().join("\n");
+		assert.ok(scrollBuffer.indexOf("first") < scrollBuffer.indexOf("third"));
+		assert.ok(!writes.slice(exitIndex).some((data) => data.includes("screen only")));
 	});
 });

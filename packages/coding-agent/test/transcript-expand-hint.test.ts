@@ -4,6 +4,7 @@ import { Container, getKeybindings, setKeybindings, type TUI } from "@hansjm10/v
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { getMarkdownTheme, initTheme } from "../src/core/theme/runtime.ts";
+import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import { type TranscriptSource, TranscriptView } from "../src/modes/interactive/client/transcript-view.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
@@ -81,7 +82,7 @@ function createView(transcript: ProjectedEntry[]) {
 		live: emptyLiveFold(0),
 		phase: undefined,
 	};
-	const container = new Container();
+	const container = new TranscriptRows(new Container());
 	const view = new TranscriptView(store, container, {
 		ui: { requestRender: vi.fn() } as unknown as TUI,
 		markdownTheme: () => getMarkdownTheme(),

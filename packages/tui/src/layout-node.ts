@@ -69,9 +69,28 @@ export interface ListViewport {
 	readonly lineOffset: number;
 }
 
+/** A list row's identity and position at the last laid-out width. */
+export interface ListRowInfo {
+	readonly key: string;
+	/** First content line of the row; rows above it that are not measured yet count with estimated heights. */
+	readonly start: number;
+	/** The row starts a user prompt. */
+	readonly prompt: boolean;
+	/** Changes whenever the row's rendered lines may have changed. */
+	readonly revision: number;
+}
+
 export interface ListLayoutState extends Scrollable {
 	/** Content lines at the last laid-out width. Rows not yet measured at that width count with estimated heights. */
 	readonly lineCount: number;
+	readonly rowCount: number;
+	/** The row at `position`, without rendering it. */
+	rowAt(position: number): ListRowInfo | undefined;
+	rowPosition(key: string): number | undefined;
+	/** The row at `position` rendered at the last laid-out width. */
+	renderRowAt(position: number): RenderFrame | undefined;
+	/** Row and line offset holding content line `line`, without measuring rows. */
+	locateLine(line: number): { position: number; offset: number } | undefined;
 	getContentWidth(width: number): number;
 	/** Exact content height at `width`; measures every row that has no exact height at that width. */
 	measureHeight(width: number): number;

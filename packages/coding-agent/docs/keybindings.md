@@ -94,7 +94,7 @@ Used in forms, dialogs, cards, tabs, and extension panels. From an empty editor,
 
 ### TUI Fullscreen Viewport
 
-These actions apply in `--tui-mode fullscreen` and target the primary transcript `ScrollView`. Two-finger trackpad and mouse-wheel input instead target the deepest scroll view under the pointer, with unused movement chaining outward and input over the fixed dock falling back to the transcript. Pointer routing does not change keyboard focus or the primary keyboard scroll target.
+These actions apply in `--tui-mode fullscreen` and in the `/transcript` viewer, and target the transcript. Previous/next prompt stops at each user message. Two-finger trackpad and mouse-wheel input instead target the deepest scroll view under the pointer, with unused movement chaining outward and input over the fixed dock falling back to the transcript. Pointer routing does not change keyboard focus or the primary keyboard scroll target.
 
 Clicking an OSC 8 hyperlink opens it in the default browser. Dragging with the primary mouse button selects rendered text and copies it to the clipboard; holding the drag at a scroll region's top or bottom edge auto-scrolls into off-screen content. On Windows, a secondary-button press pastes clipboard text into the focused input. See [Terminal setup](terminal-setup.md) for terminal-specific mouse, link, and trackpad behavior.
 

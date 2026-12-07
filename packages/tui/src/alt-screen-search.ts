@@ -97,10 +97,166 @@ export function findAltScreenSearchMatches(lines: readonly string[], query: stri
 	return matches;
 }
 
-export function getAltScreenSearchMatchKey(match: AltScreenSearchMatch): string {
+function getAltScreenSearchMatchKey(match: AltScreenSearchMatch): string {
 	const first = match.segments[0];
 	const last = match.segments[match.segments.length - 1];
 	return first && last ? `${first.row}:${first.startCol}:${last.row}:${last.endCol}` : "";
+}
+
+/** Searchable content: rows in content order, each with a stable key and a revision that changes with its lines. */
+export interface AltScreenSearchContent {
+	readonly rowCount: number;
+	rowKey(position: number): string | undefined;
+	/** First content line of a row. */
+	rowStart(position: number): number;
+	/** Changes whenever the row's lines may have changed. */
+	rowRevision(position: number): unknown;
+	rowLines(position: number): readonly string[];
+}
+
+/** A place in searchable content: a row, and a line and column within that row's own lines. */
+export interface AltScreenSearchPoint {
+	position: number;
+	line: number;
+	col: number;
+}
+
+/** Identity of one match: a stable key, and its row's key and start within that row's own lines. */
+export interface AltScreenSearchMatchRef {
+	key: string;
+	rowKey: string;
+	line: number;
+	col: number;
+}
+
+/**
+ * The nearest match in a walk: a match in a covered row, the first row on the way that must be scanned before the
+ * answer is known, or no match anywhere.
+ */
+export type AltScreenSearchResolution =
+	| { kind: "match"; ref: AltScreenSearchMatchRef }
+	| { kind: "wait"; position: number }
+	| { kind: "none" };
+
+function wrapPosition(position: number, count: number): number {
+	return ((position % count) + count) % count;
+}
+
+function getMatchRef(rowKey: string, match: AltScreenSearchMatch): AltScreenSearchMatchRef {
+	const first = match.segments[0];
+	return {
+		key: `${rowKey}\n${getAltScreenSearchMatchKey(match)}`,
+		rowKey,
+		line: first?.row ?? 0,
+		col: first?.startCol ?? 0,
+	};
+}
+
+/**
+ * Matches for one query, kept per content row with the revision the row was scanned at. A row is covered only when it
+ * was scanned at its current revision; finding the nearest match never steps over a row that is not covered.
+ */
+export class AltScreenSearchIndex {
+	private readonly rows = new Map<string, { revision: unknown; matches: AltScreenSearchMatch[] }>();
+	private query = "";
+
+	/** Forget every scanned row and search for `query` from now on. */
+	reset(query: string): void {
+		this.rows.clear();
+		this.query = query;
+	}
+
+	/** Whether the row at `position` was scanned at its current revision. A row without a key has nothing to search. */
+	isCovered(content: AltScreenSearchContent, position: number): boolean {
+		const key = content.rowKey(position);
+		if (key === undefined) return true;
+		const row = this.rows.get(key);
+		return row !== undefined && row.revision === content.rowRevision(position);
+	}
+
+	/**
+	 * Scan rows that are not covered, walking from `start` in `direction` and wrapping around, until `budgetMs` has
+	 * passed. At least one row is scanned per call so the search always progresses. Returns whether uncovered rows remain.
+	 */
+	scan(content: AltScreenSearchContent, start: number, direction: -1 | 1, budgetMs: number): boolean {
+		const deadline = performance.now() + budgetMs;
+		const count = content.rowCount;
+		let scanned = false;
+		for (let step = 0; step < count; step++) {
+			const position = wrapPosition(start + direction * step, count);
+			const key = content.rowKey(position);
+			if (key === undefined || this.isCovered(content, position)) continue;
+			if (scanned && performance.now() >= deadline) return true;
+			// Read the lines first: rendering them can move the row to a new revision.
+			const lines = content.rowLines(position);
+			this.rows.set(key, {
+				revision: content.rowRevision(position),
+				matches: findAltScreenSearchMatches(lines, this.query),
+			});
+			scanned = true;
+		}
+		return false;
+	}
+
+	/**
+	 * Every match found so far, in content order, with rows in content lines, and the identity of each. Matches in a row
+	 * that changed since its scan stay until the row is scanned again. Drops rows no longer in `content`.
+	 */
+	collect(content: AltScreenSearchContent): { matches: AltScreenSearchMatch[]; refs: AltScreenSearchMatchRef[] } {
+		const matches: AltScreenSearchMatch[] = [];
+		const refs: AltScreenSearchMatchRef[] = [];
+		const present = new Set<string>();
+		for (let position = 0; position < content.rowCount; position++) {
+			const key = content.rowKey(position);
+			if (key === undefined) continue;
+			present.add(key);
+			const row = this.rows.get(key);
+			if (!row || row.matches.length === 0) continue;
+			const rowStart = content.rowStart(position);
+			for (const match of row.matches) {
+				matches.push({ segments: match.segments.map((segment) => ({ ...segment, row: rowStart + segment.row })) });
+				refs.push(getMatchRef(key, match));
+			}
+		}
+		if (present.size < this.rows.size) {
+			for (const key of this.rows.keys()) if (!present.has(key)) this.rows.delete(key);
+		}
+		return { matches, refs };
+	}
+
+	/**
+	 * Walk from `origin` in `direction` to the nearest match, wrapping around once; `inclusive` counts a match that starts
+	 * exactly at `origin`. Stops with `wait` at the first row on the way that is not covered, since a nearer match may be
+	 * there, so the answer is always the one a fully scanned index would give.
+	 */
+	resolve(
+		content: AltScreenSearchContent,
+		origin: AltScreenSearchPoint,
+		direction: -1 | 1,
+		inclusive: boolean,
+	): AltScreenSearchResolution {
+		const count = content.rowCount;
+		if (count === 0) return { kind: "none" };
+		const start = wrapPosition(origin.position, count);
+		const ahead = (match: AltScreenSearchMatch): boolean => {
+			const first = match.segments[0];
+			const order = ((first?.row ?? 0) - origin.line || (first?.startCol ?? 0) - origin.col) * direction;
+			return order > 0 || (inclusive && order === 0);
+		};
+		for (let step = 0; step <= count; step++) {
+			const position = wrapPosition(start + direction * step, count);
+			if (!this.isCovered(content, position)) return { kind: "wait", position };
+			const key = content.rowKey(position);
+			const matches = key === undefined ? undefined : this.rows.get(key)?.matches;
+			if (key === undefined || !matches) continue;
+			// The origin row is visited twice: first for its matches ahead of the origin, then, after wrapping, the rest.
+			const candidates =
+				step === 0 ? matches.filter(ahead) : step === count ? matches.filter((m) => !ahead(m)) : matches;
+			const match = direction > 0 ? candidates[0] : candidates[candidates.length - 1];
+			if (match) return { kind: "match", ref: getMatchRef(key, match) };
+		}
+		return { kind: "none" };
+	}
 }
 
 export class AltScreenSearchComponent implements Component, Focusable {
@@ -108,6 +264,7 @@ export class AltScreenSearchComponent implements Component, Focusable {
 	private readonly onQueryChange: (query: string) => void;
 	private resultCount = 0;
 	private resultIndex = -1;
+	private resultPending = false;
 	private _focused = false;
 
 	constructor(onQueryChange: (query: string) => void) {
@@ -123,9 +280,11 @@ export class AltScreenSearchComponent implements Component, Focusable {
 		this.input.focused = value;
 	}
 
-	setResult(index: number, count: number): void {
+	/** Show the selected match and the match count; `pending` while the transcript is still being searched. */
+	setResult(index: number, count: number, pending = false): void {
 		this.resultIndex = index;
 		this.resultCount = count;
+		this.resultPending = pending;
 	}
 
 	handleInput(data: string): void {
@@ -143,11 +302,14 @@ export class AltScreenSearchComponent implements Component, Focusable {
 		const safeWidth = Math.max(1, width);
 		const label = " Find transcript";
 		const query = this.input.getValue();
+		const more = this.resultPending ? "+" : "";
 		const status = !query
 			? ""
 			: this.resultCount === 0
-				? "No matches "
-				: `${this.resultIndex + 1}/${this.resultCount} `;
+				? this.resultPending
+					? "Searching "
+					: "No matches "
+				: `${this.resultIndex + 1}/${this.resultCount}${more} `;
 		const labelWidth = visibleWidth(label);
 		const statusWidth = visibleWidth(status);
 		const gap = " ".repeat(Math.max(1, safeWidth - labelWidth - statusWidth));

@@ -63,6 +63,7 @@ Type `/` in the editor to open command completion. Extensions can register custo
 | `/extensions` | Show extensions, enable or disable them, and edit their settings |
 | `/store` | Search, inspect, install, remove, and update store packages |
 | `/hotkeys` | Show all keyboard shortcuts |
+| `/transcript` | Open the transcript in a scrollable, searchable viewer on the alternate screen (regular mode) |
 | `/remote` | Manage the daemon: status, conversation workers, pairing, devices, workspaces, and phone tool policy |
 | `/changelog` | Display version history |
 | `/quit` | Quit volt |
@@ -558,7 +559,9 @@ volt --no-extensions -e ./my-extension.ts
 | `-h`, `--help` | Show help |
 | `-v`, `--version` | Show version |
 
-In `regular` mode, Volt renders in the main terminal buffer and leaves scrolling to native terminal scrollback. In `fullscreen` mode, the transcript scrolls inside the terminal viewport while queued messages, working status, extension panels, Plan status, editor, and footer remain fixed at the bottom. Mouse and trackpad input scroll the region under the pointer; keyboard viewport actions target the transcript.
+In `regular` mode, Volt renders in the main terminal buffer and leaves scrolling to native terminal scrollback. In `fullscreen` mode, the transcript scrolls inside the terminal viewport while queued messages, working status, extension panels, Plan status, editor, and footer remain fixed at the bottom. Mouse and trackpad input scroll the region under the pointer; keyboard viewport actions target the transcript. Fullscreen renders only the transcript rows in view, so long conversations stay responsive.
+
+In regular mode, `/transcript` opens the same scrollable transcript on the alternate screen, with the current tool output expansion and thinking block visibility, search, selection, and copy. Escape closes it and returns to regular mode with native scrollback untouched.
 
 Inline images work in fullscreen terminals that support Kitty, including Kitty and Ghostty, and in Windows Terminal 1.22+ through negotiated Sixel. Volt enables Sixel only when Windows Terminal reports support, converts supported non-PNG tool images before rendering, and re-encodes visible image regions while scrolling. Because Sixel cannot delete individual placements, image changes and movement repaint the full viewport; text-only updates remain differential. Sixel is disabled under tmux and GNU screen. In iTerm2, fullscreen images render as text placeholders because its protocol cannot delete or crop placements during application-owned scrolling; regular mode continues to render them normally. See [Terminal setup](terminal-setup.md) for terminal-specific behavior.
 
