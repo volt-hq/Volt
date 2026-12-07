@@ -906,7 +906,7 @@ export class InteractiveMode {
 		this.footerContainer.addChild(this.workStatus);
 		this.fullscreenTranscript = this.chatContainer.list;
 		this.fullscreenFlexibleSlot = new VStack([
-			{ component: this.fullscreenTranscript, grow: 1, shrink: 1, minSize: 0 },
+			{ component: this.fullscreenTranscript, basis: 0, grow: 1, shrink: 1, minSize: 0 },
 		]);
 		const fullscreenDock = new VStack([
 			{ component: this.pendingMessagesContainer, shrink: 4, minSize: 0 },
@@ -4876,7 +4876,7 @@ export class InteractiveMode {
 		this.planStatusContainer.clear();
 		this.planStatusContainer.addChild(this.planStatus);
 		this.fullscreenFlexibleSlot.clear();
-		this.fullscreenFlexibleSlot.addChild(this.fullscreenTranscript, { grow: 1, shrink: 1, minSize: 0 });
+		this.fullscreenFlexibleSlot.addChild(this.fullscreenTranscript, { basis: 0, grow: 1, shrink: 1, minSize: 0 });
 		if (options.focusConversation !== false && this.activeView === this.conversationView) {
 			this.focusConversation();
 		} else {
@@ -5326,7 +5326,7 @@ export class InteractiveMode {
 		const view: ActiveViewDescriptor = {
 			regularComponents: [bar],
 			fullscreenRoot: new VStack([
-				{ component: this.fullscreenTranscript, grow: 1, shrink: 1, minSize: 0 },
+				{ component: this.fullscreenTranscript, basis: 0, grow: 1, shrink: 1, minSize: 0 },
 				{ component: bar, shrink: 0, minSize: 1 },
 			]),
 		};

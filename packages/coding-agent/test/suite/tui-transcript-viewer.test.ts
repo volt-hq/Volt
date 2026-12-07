@@ -198,3 +198,47 @@ describe("the transcript's rows", () => {
 		expect((tui.mode as unknown as ModeAccess).renderer.mode).toBe("fullscreen");
 	});
 });
+
+/** How many of the transcript's rows render while `act` runs. */
+function countRowRenders(rows: TranscriptRows, act: () => void): number {
+	const spies = rows.children.map((child) => vi.spyOn(child, "render"));
+	act();
+	const count = spies.reduce((sum, spy) => sum + spy.mock.calls.length, 0);
+	for (const spy of spies) spy.mockRestore();
+	return count;
+}
+
+describe("a long transcript on the alternate screen", () => {
+	// Hundreds of rows: more than one layout measures afresh after the width changes.
+	const EXCHANGES = 300;
+
+	it("renders only part of fullscreen's transcript when the terminal resizes", async () => {
+		const tui = await start("fullscreen", EXCHANGES);
+		const rows = (tui.mode as unknown as ModeAccess).chatContainer;
+		await waitForScreen(tui, `answer ${EXCHANGES} line two`);
+
+		const rendered = countRowRenders(rows, () => {
+			tui.terminal.resize(100, 20);
+			tui.ui.renderNow(true);
+		});
+		expect(rendered).toBeGreaterThan(0);
+		expect(rendered).toBeLessThan(rows.children.length);
+		await waitForScreen(tui, `answer ${EXCHANGES} line two`);
+	});
+
+	it("renders only part of the /transcript viewer's transcript when the terminal resizes", async () => {
+		const tui = await start("regular", EXCHANGES);
+		const rows = (tui.mode as unknown as ModeAccess).chatContainer;
+		await waitForScreen(tui, `answer ${EXCHANGES} line two`);
+		await tui.submit("/transcript");
+		await waitForScreen(tui, "Transcript", `answer ${EXCHANGES} line two`);
+
+		const rendered = countRowRenders(rows, () => {
+			tui.terminal.resize(100, 20);
+			tui.ui.renderNow(true);
+		});
+		expect(rendered).toBeGreaterThan(0);
+		expect(rendered).toBeLessThan(rows.children.length);
+		await waitForScreen(tui, "Transcript", `answer ${EXCHANGES} line two`);
+	});
+});
