@@ -35,7 +35,7 @@ license file. The small number of packages whose npm tarballs omit their
 repository-level license use checksum-pinned, version- or commit-specific
 authoritative copies declared in `compliance/npm-license-overrides.json`.
 
-The npm CLI requires `@hansjm10/volt-iroh@1.1.1-volt.2`, Volt's
+The npm CLI requires `@hansjm10/volt-iroh@1.1.1-volt.6`, Volt's
 MIT/Apache-2.0 fork of Iroh FFI 1.1.0; npm selects its optional native platform
 package. The wrapper and platform packages ship their own license texts and
 provenance. Installing with `--omit=optional` keeps the wrapper but omits phone
