@@ -37,6 +37,8 @@ export interface BuildSystemPromptOptions {
 	appendSystemPrompt?: string;
 	/** Working directory. */
 	cwd: string;
+	/** The session's scratch directory for temporary files, also `$VOLT_SCRATCH_DIR` in bash. */
+	scratchDirectory?: string;
 	/** Pre-loaded context files. */
 	contextFiles?: Array<{ path: string; content: string }>;
 	/** Pre-loaded skills. */
@@ -53,6 +55,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 		promptGuidelines,
 		appendSystemPrompt,
 		cwd,
+		scratchDirectory,
 		contextFiles: providedContextFiles,
 		skills: providedSkills,
 	} = options;
@@ -66,6 +69,10 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const date = `${year}-${month}-${day}`;
 
 	const appendSection = appendSystemPrompt ? `\n\n${appendSystemPrompt}` : "";
+	const scratchLine =
+		scratchDirectory === undefined
+			? ""
+			: `\nScratch directory: ${scratchDirectory.replace(/\\/g, "/")} ($VOLT_SCRATCH_DIR in bash). Put temporary files there, not in /tmp.`;
 
 	const contextFiles = providedContextFiles ?? [];
 	const skills = providedSkills ?? [];
@@ -96,6 +103,7 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 		// Add date and working directory last
 		prompt += `\nCurrent date: ${date}`;
 		prompt += `\nCurrent working directory: ${promptCwd}`;
+		prompt += scratchLine;
 
 		return prompt;
 	}
@@ -261,6 +269,7 @@ Additional system-prompt text may be appended after this base prompt. Project-sp
 	// Add date and working directory last
 	prompt += `\nCurrent date: ${date}`;
 	prompt += `\nCurrent working directory: ${promptCwd}`;
+	prompt += scratchLine;
 
 	return prompt;
 }

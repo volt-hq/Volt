@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
@@ -62,6 +62,8 @@ export interface CodeModeRenderInput {
 	 * the images it reads (the image auto-resize setting). Defaults to true.
 	 */
 	autoResizeImages?: boolean;
+	/** Where the full rendering of a truncated result and shown images without a file go. Default: the system temp directory. */
+	outputDirectory?: string;
 }
 
 export interface CodeModeRenderedResult {
@@ -210,7 +212,9 @@ function textLines(text: string): Line[] {
  */
 export async function renderCodeModeResult(input: CodeModeRenderInput): Promise<CodeModeRenderedResult> {
 	const { result } = input;
-	const images = await showImages(result.output, input.images, input.autoResizeImages ?? true);
+	const writeTempFile = (extension: string, data: string | Buffer) =>
+		writeOutputFile(input.outputDirectory, extension, data);
+	const images = await showImages(result.output, input.images, input.autoResizeImages ?? true, writeTempFile);
 	const stream = streamBlocks(result.output, images.captions);
 	let returned: Sections["returned"];
 	if (result.ok && result.hasValue) {
@@ -408,13 +412,19 @@ function withinBudget(lines: Line[], marker: OmissionMarker): Line[] {
 }
 
 /**
- * Writes `data` to a new temp file only the user can read, `volt-run-code-<random>.<extension>`, and returns its
- * path, or undefined when the file could not be written. The full rendering of a truncated result and shown images
- * without a file go here. Temp files are left for the OS to clean up, as bash's are.
+ * Writes `data` to a new file only the user can read, `volt-run-code-<random>.<extension>`, in `directory` (the
+ * session's output directory, created when missing) or else the system temp directory, and returns its path, or
+ * undefined when the file could not be written. The full rendering of a truncated result and shown images without a
+ * file go here. They go when the session's scratch directory does, as bash's do.
  */
-async function writeTempFile(extension: string, data: string | Buffer): Promise<string | undefined> {
-	const path = join(tmpdir(), `volt-run-code-${randomBytes(8).toString("hex")}.${extension}`);
+async function writeOutputFile(
+	directory: string | undefined,
+	extension: string,
+	data: string | Buffer,
+): Promise<string | undefined> {
+	const path = join(directory ?? tmpdir(), `volt-run-code-${randomBytes(8).toString("hex")}.${extension}`);
 	try {
+		if (directory !== undefined) await mkdir(directory, { recursive: true, mode: 0o700 });
 		await writeFile(path, data, { mode: 0o600, flag: "wx" });
 		return path;
 	} catch {
@@ -1120,6 +1130,7 @@ async function showImages(
 	output: readonly CodeModeOutputItem[],
 	received: readonly CodeModeRenderImage[],
 	autoResizeImages: boolean,
+	writeTempFile: (extension: string, data: string | Buffer) => Promise<string | undefined>,
 ): Promise<ShownImages> {
 	const byRef = new Map(received.map((image) => [image.stored.ref.ref, image]));
 	const captions = new Map<string, Block>();

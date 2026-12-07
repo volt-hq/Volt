@@ -160,23 +160,15 @@ async function closeListeningServer(server: Server): Promise<void> {
 }
 
 /**
- * Runs with TMPDIR pointed at a private root so remote control directories stay out of the shared
- * volt-iroh-remote root. getIrohRemoteControlPath falls back to /tmp/volt-iroh-remote when
- * <tmpdir>/volt-iroh-remote/<hash>/control.sock exceeds 100 bytes, so the root must stay short.
+ * Runs with a control path laid out as getIrohRemoteControlPath lays it out under /tmp
+ * (<root>/<hash>/control.sock), but in a private directory, so the tests stay out of the shared root.
  */
-async function withPrivateIrohControlTmpdir(run: (tmpRoot: string) => Promise<void>): Promise<void> {
-	const sampleControlPath = join(tmpdir(), "vic-XXXXXX", "volt-iroh-remote", "0".repeat(32), "control.sock");
-	const tmpRoot = await mkdtemp(join(Buffer.byteLength(sampleControlPath) <= 100 ? tmpdir() : "/tmp", "vic-"));
-	const previousTmpdir = process.env.TMPDIR;
+async function withPrivateIrohControlPath(run: (controlPath: string, tmpRoot: string) => Promise<void>): Promise<void> {
+	const tmpRoot = await mkdtemp(join(tmpdir(), "vic-"));
+	const rootName = basename(dirname(dirname(getIrohRemoteControlPath(join(tmpRoot, "state", "host.json")))));
 	try {
-		process.env.TMPDIR = tmpRoot;
-		await run(tmpRoot);
+		await run(join(tmpRoot, rootName, "0".repeat(32), "control.sock"), join(tmpRoot, rootName));
 	} finally {
-		if (previousTmpdir === undefined) {
-			delete process.env.TMPDIR;
-		} else {
-			process.env.TMPDIR = previousTmpdir;
-		}
 		await rm(tmpRoot, { force: true, recursive: true });
 	}
 }
@@ -368,6 +360,21 @@ describe("Iroh remote core helpers", () => {
 		} else {
 			expect(basename(controlPath)).toBe("control.sock");
 			expect(basename(dirname(controlPath))).toMatch(/^[a-f0-9]{32}$/);
+			expect(dirname(dirname(controlPath))).toBe(`/tmp/volt-iroh-remote-${process.getuid?.()}`);
+		}
+	});
+
+	test("keeps the remote control socket path when TMPDIR changes", () => {
+		// A client run from a session's bash sees TMPDIR as the session's scratch directory (#1199).
+		const statePath = join(tmpdir(), "volt-iroh-control-test", "host.json");
+		const before = getIrohRemoteControlPath(statePath);
+		const previousTmpdir = process.env.TMPDIR;
+		try {
+			process.env.TMPDIR = join(tmpdir(), "volt-scratch-elsewhere");
+			expect(getIrohRemoteControlPath(statePath)).toBe(before);
+		} finally {
+			if (previousTmpdir === undefined) delete process.env.TMPDIR;
+			else process.env.TMPDIR = previousTmpdir;
 		}
 	});
 
@@ -376,10 +383,8 @@ describe("Iroh remote core helpers", () => {
 			return;
 		}
 
-		await withPrivateIrohControlTmpdir(async (tmpRoot) => {
-			const controlPath = getIrohRemoteControlPath(join(tmpRoot, "state", "host.json"));
+		await withPrivateIrohControlPath(async (controlPath) => {
 			const controlDir = dirname(controlPath);
-			expect(dirname(controlDir)).toBe(join(tmpRoot, "volt-iroh-remote"));
 			await mkdir(controlDir, { mode: 0o755, recursive: true });
 			await chmod(controlDir, 0o755);
 
@@ -394,10 +399,7 @@ describe("Iroh remote core helpers", () => {
 			return;
 		}
 
-		await withPrivateIrohControlTmpdir(async (tmpRoot) => {
-			const controlPath = getIrohRemoteControlPath(join(tmpRoot, "state", "host.json"));
-			const controlRoot = dirname(dirname(controlPath));
-			expect(controlRoot).toBe(join(tmpRoot, "volt-iroh-remote"));
+		await withPrivateIrohControlPath(async (controlPath, controlRoot) => {
 			await mkdir(controlRoot, { mode: 0o777, recursive: true });
 			await chmod(controlRoot, 0o777);
 

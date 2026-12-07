@@ -4,7 +4,7 @@ import { REVIEW_SETUP_COMMAND_MAX_CHARS, REVIEW_SETUP_TIMEOUT_MAX_MS } from "@ha
 import type { TuiMode as RendererTuiMode, ScrollViewScrollbar } from "@hansjm10/volt-tui";
 import { randomUUID } from "crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync } from "fs";
-import { dirname, join } from "path";
+import { dirname, isAbsolute, join } from "path";
 import lockfile from "proper-lockfile";
 import { CONFIG_DIR_NAME, getAgentDir } from "../config.ts";
 import { writeDurableAtomicFileSync } from "../utils/durable-atomic-write.ts";
@@ -198,6 +198,7 @@ export interface Settings {
 	websocketConnectTimeoutMs?: number; // WebSocket connect/open handshake timeout in milliseconds; 0 disables it
 	lsp?: LspSettings; // LSP diagnostics after edit/write (see docs/lsp.md)
 	codeMode?: CodeModeSettings;
+	scratch?: ScratchSettings; // per-session scratch directories; global setting only
 	remote?: RemoteSettings; // voltd daemon / remote access (see docs/daemon.md)
 	tuiMode?: TuiMode; // default: "regular"
 	fullscreenExitOutput?: FullscreenExitOutput; // default: "transcript"; no effect in regular mode
@@ -221,6 +222,17 @@ export interface ExtensionEntrySettings {
 export interface CodeModeSettings {
 	/** Adds `run_code` to a conversation's default active tools. Default: false. */
 	enabled?: boolean;
+}
+
+/** How long an unused scratch directory is kept before the daemon removes it, by default. */
+export const DEFAULT_SCRATCH_RETENTION_DAYS = 30;
+
+/** Per-session scratch directories (see docs/settings.md). Global settings only: every session must agree on them. */
+export interface ScratchSettings {
+	/** Absolute directory (or `~/...`) that holds the scratch directories. Default: the system temp directory. */
+	root?: string;
+	/** Days an unused scratch directory is kept before the daemon removes it; 0 keeps them. Default: 30. */
+	retentionDays?: number;
 }
 
 export interface RemoteSettings {
@@ -1610,6 +1622,20 @@ export class SettingsManager {
 		this.globalSettings.defaultProjectTrust = defaultProjectTrust;
 		this.markModified("defaultProjectTrust");
 		this.save();
+	}
+
+	/** The scratch root from global settings, when it names an absolute directory. */
+	getScratchRoot(): string | undefined {
+		const root = this.globalSettings.scratch?.root;
+		if (typeof root !== "string" || root.trim() === "") return undefined;
+		const normalized = normalizePath(root.trim());
+		return isAbsolute(normalized) ? normalized : undefined;
+	}
+
+	/** Days an unused scratch directory is kept, from global settings. */
+	getScratchRetentionDays(): number {
+		const days = this.globalSettings.scratch?.retentionDays;
+		return typeof days === "number" && Number.isFinite(days) && days >= 0 ? days : DEFAULT_SCRATCH_RETENTION_DAYS;
 	}
 
 	getShellCommandPrefix(): string | undefined {

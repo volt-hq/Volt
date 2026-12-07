@@ -1,0 +1,183 @@
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { getScratchSessionsDirectory } from "../../../src/core/session-scratch.ts";
+import { createSyntheticSourceInfo } from "../../../src/core/source-info.ts";
+import { type BashToolDetails, createBashTool } from "../../../src/core/tools/bash.ts";
+import { getShellPathMapping, mapShellPath } from "../../../src/utils/shell-paths.ts";
+import { createHarness, getMessageText, type Harness } from "../harness.ts";
+import { createHostHarness } from "../host-harness.ts";
+
+// Agents wrote temporary files wherever they guessed the platform's temp directory was, and nothing removed them.
+describe("regression #1199: each session has a scratch directory for its temporary files", () => {
+	const harnesses: Harness[] = [];
+
+	afterEach(async () => {
+		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
+	});
+
+	async function sessionScratch(): Promise<{ harness: Harness; directory: string }> {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		const directory = join(getScratchSessionsDirectory(harness.tempDir), harness.session.sessionId);
+		return { harness, directory };
+	}
+
+	function toolResults(harness: Harness) {
+		return harness.session.messages.filter((message) => message.role === "toolResult");
+	}
+
+	it("names the scratch directory in the system prompt", async () => {
+		const { harness, directory } = await sessionScratch();
+
+		expect(harness.session.systemPrompt).toContain(
+			`Scratch directory: ${join(directory, "scratch").replace(/\\/g, "/")} ($VOLT_SCRATCH_DIR in bash).`,
+		);
+	});
+
+	it("points bash commands and the programs they run at the scratch directory", async () => {
+		const { harness, directory } = await sessionScratch();
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("bash", {
+						command: `node -e "console.log(require('os').tmpdir() === process.env.VOLT_SCRATCH_DIR)"; mktemp`,
+					}),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("make a temp file");
+
+		const [result] = toolResults(harness);
+		expect(result.isError).toBe(false);
+		const [nodeSeesScratch, tempFile] = getMessageText(result).trim().split(/\r?\n/);
+		expect(nodeSeesScratch).toBe("true");
+		const tempFileName = tempFile.split("/").pop() ?? "";
+		expect(existsSync(join(directory, "scratch", tempFileName))).toBe(true);
+	});
+
+	it("writes the full output of a truncated bash result to the output directory", async () => {
+		const { harness, directory } = await sessionScratch();
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "seq 1 5000" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("print a lot");
+
+		const details = toolResults(harness)[0]?.details as BashToolDetails | undefined;
+		expect(details?.fullOutputPath?.startsWith(join(directory, "output"))).toBe(true);
+	});
+
+	it("removes an in-memory session's scratch directory when it closes", async () => {
+		const { harness, directory } = await sessionScratch();
+		expect(existsSync(join(directory, "scratch"))).toBe(true);
+
+		harness.session.dispose();
+		await harness.session.waitForClosed();
+
+		expect(existsSync(directory)).toBe(false);
+	});
+
+	it("starts the shell without a redirected TEMP on Windows, so an MSYS shell keeps the user's /tmp mount", async () => {
+		let spawned: { command: string; env: NodeJS.ProcessEnv | undefined } | undefined;
+		const scratchDirectory = join("scratch-root", "scratch");
+		const bash = createBashTool(process.cwd(), {
+			scratch: { scratchDirectory, outputDirectory: join("scratch-root", "output") },
+			operations: {
+				exec: async (command, _cwd, { env }) => {
+					spawned = { command, env };
+					return { exitCode: 0 };
+				},
+			},
+		});
+
+		await bash.execute("call", { command: "true" });
+
+		expect(spawned?.env?.VOLT_SCRATCH_DIR).toBe(scratchDirectory);
+		expect(spawned?.env?.TMPDIR).toBe(scratchDirectory);
+		if (process.platform === "win32") {
+			expect(spawned?.env?.TEMP).toBe(process.env.TEMP);
+			expect(spawned?.env?.TMP).toBe(process.env.TMP);
+			expect(spawned?.command).toBe('export TMP="$VOLT_SCRATCH_DIR" TEMP="$VOLT_SCRATCH_DIR"\ntrue');
+		} else {
+			expect(spawned?.env?.TEMP).toBe(scratchDirectory);
+			expect(spawned?.env?.TMP).toBe(scratchDirectory);
+			expect(spawned?.command).toBe("true");
+		}
+	});
+
+	// Holds when this shell is the first MSYS process; with another one running, the mount is that one's anyway.
+	const mapping = process.platform === "win32" ? getShellPathMapping(undefined) : undefined;
+	it.skipIf(mapping === undefined)("keeps the shell's /tmp mount where the file tools resolve it", async () => {
+		const { harness } = await sessionScratch();
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("bash", { command: "cygpath -w /tmp" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("where is /tmp");
+
+		const expected = mapping && mapShellPath(mapping, "/tmp");
+		expect(getMessageText(toolResults(harness)[0]).trim().toLowerCase()).toBe(expected?.toLowerCase());
+	});
+
+	it("nests a subagent's scratch directory under its parent's", async () => {
+		const root = mkdtempSync(join(tmpdir(), "volt-1199-"));
+		const baseDir = join(root, ".volt", "agents");
+		const harness = await createHostHarness({
+			globalSettings: { scratch: { root } },
+			subagents: [
+				{
+					name: "scout",
+					description: "scout description",
+					tools: ["read"],
+					systemPrompt: "scout system prompt",
+					source: "project",
+					sourceInfo: createSyntheticSourceInfo(join(baseDir, "scout.md"), {
+						source: "local",
+						scope: "project",
+						baseDir,
+					}),
+					filePath: join(baseDir, "scout.md"),
+				},
+			],
+		});
+		try {
+			const parent = await harness.openStartup();
+			harness.faux.setResponses([runsUntilStopped]);
+			const manager = parent.session.getSubagentToolManager();
+			const started = await manager?.startWork?.("scout", "inspect auth");
+			if (!started) throw new Error("Expected the subagent to start");
+			await vi.waitFor(() => expect(harness.faux.state.callCount).toBe(1));
+			const child = manager?.childConversation?.(started.conversation);
+			if (!child) throw new Error("Expected the running child");
+
+			const parentDirectory = join(getScratchSessionsDirectory(root), parent.session.sessionId);
+			const childScratch = join(parentDirectory, child.session.sessionId, "scratch");
+			expect(existsSync(childScratch)).toBe(true);
+			expect(child.session.systemPrompt).toContain(`Scratch directory: ${childScratch.replace(/\\/g, "/")} `);
+
+			await parent.work.cancel(started.workId);
+			await vi.waitFor(() => expect(manager?.childConversation?.(started.conversation)).toBeUndefined());
+		} finally {
+			await harness.cleanup();
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+});
+
+/** A child response that runs until the child's run is aborted. */
+const runsUntilStopped: FauxResponseStep = async (_context, options) => {
+	const signal = options?.signal;
+	await new Promise<void>((resolve) => {
+		if (signal?.aborted) resolve();
+		signal?.addEventListener("abort", () => resolve(), { once: true });
+	});
+	return fauxAssistantMessage("", { stopReason: "aborted" });
+};

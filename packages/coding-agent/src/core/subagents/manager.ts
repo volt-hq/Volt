@@ -15,6 +15,7 @@ import type { HostClient } from "../host/targets.ts";
 import { parseModelPattern } from "../model-resolver.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
 import { SessionManager, type SessionReference } from "../session-manager.ts";
+import type { SessionScratchLocation } from "../session-scratch.ts";
 import {
 	type WorkContext,
 	WorkError,
@@ -213,6 +214,8 @@ export interface SubagentWorkBinding {
 	allowedTools(): string[] | undefined;
 	/** The directory the conversation works in now: where a child runs unless its start names another. */
 	workDirectory?(): string;
+	/** The conversation's scratch directory, which its children nest theirs under. */
+	scratch?(): SessionScratchLocation | undefined;
 }
 
 /** How a manager runs one child beyond its start options. */
@@ -922,6 +925,11 @@ export class SubagentManager {
 
 	isSubagentRuntime(): boolean {
 		return this.subagentContext !== undefined;
+	}
+
+	/** The parent conversation's scratch directory, in a child runtime: its own nests under it. */
+	scratchParent(): SessionScratchLocation | undefined {
+		return this.subagentContext?.scratchParent;
 	}
 
 	/** An open child conversation this manager started, by conversation id. */
@@ -1643,6 +1651,7 @@ export class SubagentManager {
 				: definitionMaxDepth === undefined
 					? inheritedMaxDepth
 					: Math.min(inheritedMaxDepth, definitionMaxDepth);
+		const scratch = this.workBinding?.scratch?.();
 		return {
 			depth: (this.subagentContext?.depth ?? 0) + 1,
 			agentName,
@@ -1653,6 +1662,15 @@ export class SubagentManager {
 			allowedSubagents: definition?.allowedSubagents ?? [],
 			...(maxSubagentDepth !== undefined ? { maxSubagentDepth } : {}),
 			...(definition?.maxChildAgents !== undefined ? { maxChildAgents: definition.maxChildAgents } : {}),
+			...(scratch === undefined
+				? {}
+				: {
+						scratchParent: {
+							sessionsDirectory: scratch.sessionsDirectory,
+							rootSessionId: scratch.rootSessionId,
+							directory: scratch.directory,
+						},
+					}),
 		};
 	}
 

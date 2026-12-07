@@ -362,6 +362,23 @@ Add `"maxDurationMs": 1800000` to opt into a 30-minute total preparation cap per
 
 When multiple sources specify a session directory, precedence is `--session-dir`, `VOLT_CODING_AGENT_SESSION_DIR`, then `sessionDir` in settings.json. Project `sessionDir` applies only after project trust: startup reads user/global settings only, and in-process `--resume`, `--continue`, `--session`, `--fork`, and `--session-id` use a trusted project's store. An untrusted project's store is neither read nor written. Interactive sessions follow the same rule: their worker decides the project's trust before it creates or looks up a session.
 
+### Scratch Directories
+
+| Setting | Type | Default | Description |
+|---------|------|---------|-------------|
+| `scratch.root` | string | system temp directory | Absolute directory (or `~/...`) that holds the per-session scratch directories, for example a Dev Drive |
+| `scratch.retentionDays` | number | `30` | Days an unused scratch directory is kept before the daemon removes it; `0` keeps them |
+
+```json
+{ "scratch": { "root": "D:/volt-scratch", "retentionDays": 14 } }
+```
+
+Each session gets a scratch directory, `<root>/volt/<session-id>/` (`volt-<uid>` on macOS and Linux), with `scratch/` for the model's temporary files and `output/` for tool output too long for its result. A subagent's directory sits inside its parent's. The `bash` tool sets `TMPDIR`, `TMP`, `TEMP`, and `VOLT_SCRATCH_DIR` to `scratch/`, so `mktemp`, Node, Python, and PowerShell create their temporary files there, and the system prompt names the directory. Commands you run with `!` are unchanged.
+
+Deleting a session deletes its scratch directory; a session that is not saved (`--no-session`) deletes its directory when it closes. The daemon removes directories no open session uses once they have gone unused for `scratch.retentionDays`, at startup and every six hours; it never removes an open session's directory. A resumed session whose directory was removed gets a new empty one.
+
+Both settings are read from global settings only, so every session and the daemon agree on where the directories are.
+
 ### Model Cycling
 
 | Setting | Type | Default | Description |

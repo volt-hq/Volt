@@ -230,8 +230,36 @@ export interface BashSpawnContext {
 
 export type BashSpawnHook = (context: BashSpawnContext) => BashSpawnContext;
 
-function resolveSpawnContext(command: string, cwd: string, spawnHook?: BashSpawnHook): BashSpawnContext {
-	const baseContext: BashSpawnContext = { command, cwd, env: { ...getShellEnv() } };
+/** A session's scratch directories, as the bash tool uses them. */
+export interface BashScratchDirectories {
+	/** Commands get it as TMPDIR, TMP, TEMP, and VOLT_SCRATCH_DIR. */
+	scratchDirectory: string;
+	/** Where the full output of a truncated result goes. */
+	outputDirectory: string;
+}
+
+function resolveSpawnContext(
+	command: string,
+	cwd: string,
+	spawnHook: BashSpawnHook | undefined,
+	scratch: BashScratchDirectories | undefined,
+): BashSpawnContext {
+	const env: NodeJS.ProcessEnv = { ...getShellEnv() };
+	let scratchCommand = command;
+	if (scratch) {
+		env.VOLT_SCRATCH_DIR = scratch.scratchDirectory;
+		env.TMPDIR = scratch.scratchDirectory;
+		if (process.platform === "win32") {
+			// An MSYS or Cygwin shell that starts with no other one running mounts `/tmp` at its TEMP for every such
+			// process of the user while it lives, other terminals included. The shell therefore starts with the user's
+			// TEMP and TMP and exports the scratch directory as them itself, for the Windows programs it runs.
+			scratchCommand = `export TMP="$VOLT_SCRATCH_DIR" TEMP="$VOLT_SCRATCH_DIR"\n${command}`;
+		} else {
+			env.TMP = scratch.scratchDirectory;
+			env.TEMP = scratch.scratchDirectory;
+		}
+	}
+	const baseContext: BashSpawnContext = { command: scratchCommand, cwd, env };
 	return spawnHook ? spawnHook(baseContext) : baseContext;
 }
 
@@ -244,6 +272,8 @@ export interface BashToolOptions {
 	shellPath?: string;
 	/** Hook to adjust command, cwd, or env before execution */
 	spawnHook?: BashSpawnHook;
+	/** The session's scratch directories; without them commands keep the system temp directory. */
+	scratch?: BashScratchDirectories;
 }
 
 const BASH_UPDATE_THROTTLE_MS = 100;
@@ -255,6 +285,7 @@ export function createBashToolDefinition(
 	const ops = options?.operations ?? createLocalBashOperations({ shellPath: options?.shellPath });
 	const commandPrefix = options?.commandPrefix;
 	const spawnHook = options?.spawnHook;
+	const scratch = options?.scratch;
 	return {
 		name: "bash",
 		label: "bash",
@@ -275,8 +306,11 @@ export function createBashToolDefinition(
 			const stallSeconds = resolveStallSeconds(stallTimeout);
 			const moveOnStall = stallMoveContext.getStore();
 			const resolvedCommand = commandPrefix ? `${commandPrefix}\n${command}` : command;
-			const spawnContext = resolveSpawnContext(resolvedCommand, cwd, spawnHook);
-			const output = new OutputAccumulator({ tempFilePrefix: "volt-bash" });
+			const spawnContext = resolveSpawnContext(resolvedCommand, cwd, spawnHook, scratch);
+			const output = new OutputAccumulator({
+				tempFilePrefix: "volt-bash",
+				...(scratch === undefined ? {} : { tempDirectory: scratch.outputDirectory }),
+			});
 			let acceptingOutput = true;
 			let updateTimer: NodeJS.Timeout | undefined;
 			let updateDirty = false;

@@ -39,6 +39,8 @@ export function sessionSelectorItem(info: SessionInfo): SessionSelectorItem {
 export async function selectSession(
 	currentSessionsLoader: SessionsLoader,
 	allSessionsLoader: SessionsLoader,
+	/** The scratch root (the `scratch.root` setting), where a deleted session's scratch directory is removed. */
+	scratchRoot: string | undefined,
 ): Promise<SessionReference | null> {
 	// The selector lists sessions by key; the references they stand for, by the same key.
 	const refs = new Map<string, SessionReference>();
@@ -83,7 +85,11 @@ export async function selectSession(
 				process.exit(0);
 			},
 			() => ui.requestRender(),
-			{ showRenameHint: false, keybindings, deleteSession: (session) => deleteStoredSession(refOf(session)) },
+			{
+				showRenameHint: false,
+				keybindings,
+				deleteSession: (session) => deleteStoredSession(refOf(session), scratchRoot),
+			},
 		);
 
 		ui.addChild(selector);

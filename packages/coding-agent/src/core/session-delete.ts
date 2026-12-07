@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { ensurePrivateDirectorySync } from "../utils/private-files.ts";
 import { SessionManager, type SessionReference } from "./session-manager.ts";
+import { removeSessionScratch } from "./session-scratch.ts";
 
 /** How long a `trash` command may take before the snapshot stays where it is. */
 const TRASH_TIMEOUT_MS = 10_000;
@@ -37,13 +38,20 @@ function moveToTrash(path: string): Promise<boolean> {
 	});
 }
 
-/** Delete the stored session `ref` after snapshotting it: whether it was deleted, and whether its snapshot went to the trash. */
-export async function deleteStoredSession(ref: SessionReference): Promise<{ deleted: boolean; trashed: boolean }> {
+/**
+ * Delete the stored session `ref` after snapshotting it, and its scratch directory under the scratch root
+ * `scratchRoot` (the `scratch.root` setting): whether it was deleted, and whether its snapshot went to the trash.
+ */
+export async function deleteStoredSession(
+	ref: SessionReference,
+	scratchRoot: string | undefined,
+): Promise<{ deleted: boolean; trashed: boolean }> {
 	const recoveryDirectory = join(ref.sessionDirectory, "deleted-session-snapshots");
 	ensurePrivateDirectorySync(recoveryDirectory);
 	const snapshotPath = join(recoveryDirectory, `volt-session-${ref.sessionId}-${randomUUID()}.jsonl`);
 	const snapshot = await SessionManager.exportJsonlSnapshot(ref, snapshotPath);
 	const trashed = await moveToTrash(snapshotPath);
 	const deleted = await SessionManager.delete(ref, snapshot.lastOrdinal);
+	if (deleted) await removeSessionScratch(ref.sessionId, scratchRoot);
 	return { deleted, trashed };
 }

@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import type { Skill } from "../src/core/skills.ts";
@@ -336,6 +337,22 @@ describe("buildSystemPrompt", () => {
 			expectBefore(prompt, "</available_skills>", "Current date:");
 			expect(prompt).toMatch(/Current date: \d{4}-\d{2}-\d{2}\nCurrent working directory:/);
 			expect(prompt.endsWith(`Current working directory: ${cwd}`)).toBe(true);
+		});
+
+		test("names the session's scratch directory after the working directory", () => {
+			const scratchDirectory = join(process.cwd(), "scratch-root", "session", "scratch");
+			const line = `\nScratch directory: ${scratchDirectory.replace(/\\/g, "/")} ($VOLT_SCRATCH_DIR in bash). Put temporary files there, not in /tmp.`;
+
+			for (const customPrompt of [undefined, "CUSTOM PROMPT"]) {
+				const prompt = buildSystemPrompt({
+					...(customPrompt === undefined ? {} : { customPrompt }),
+					cwd: process.cwd(),
+					scratchDirectory,
+				});
+				expect(prompt.endsWith(line)).toBe(true);
+				expectBefore(prompt, "Current working directory:", "Scratch directory:");
+			}
+			expect(buildSystemPrompt({ cwd: process.cwd() })).not.toContain("Scratch directory:");
 		});
 
 		test("omits skills when read is unavailable", () => {

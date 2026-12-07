@@ -574,6 +574,7 @@ async function createSessionManager(
 					query ? SessionManager.search(cwd, query, sessionDir) : SessionManager.list(cwd, sessionDir, onProgress),
 				(onProgress, query) =>
 					query ? SessionManager.searchAll(query, sessionDir) : SessionManager.listAll(sessionDir, onProgress),
+				settingsManager.getScratchRoot(),
 			);
 			if (!selectedRef) {
 				console.log(chalk.dim("No session selected"));

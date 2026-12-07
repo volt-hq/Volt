@@ -202,7 +202,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 			? await openLogSession(options, tempDir, model)
 			: undefined;
 	const sessionManager = fromLog?.sessionManager ?? options.sessionManager ?? SessionManager.inMemory();
-	const settingsManager = SettingsManager.inMemory(options.settings);
+	// Session scratch directories stay in the harness's temp directory.
+	const settingsManager = SettingsManager.inMemory({ scratch: { root: tempDir }, ...options.settings });
 
 	const authStorage = AuthStorage.inMemory();
 	if (withConfiguredAuth) {

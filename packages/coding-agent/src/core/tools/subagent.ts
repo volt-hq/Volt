@@ -6,6 +6,7 @@ import { type Static, Type } from "typebox";
 import type { SessionStats } from "../agent-session.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { HostedConversation } from "../host/hosted-conversation.ts";
+import type { SessionScratchLocation } from "../session-scratch.ts";
 import type {
 	SubagentActivity,
 	SubagentActivityListener,
@@ -318,6 +319,8 @@ export interface SubagentToolManager {
 	getDefinition(agentName: string): SubagentDefinition;
 	/** Whether this manager belongs to a child subagent runtime. */
 	isSubagentRuntime?(): boolean;
+	/** The parent conversation's scratch directory, in a child runtime: the child's nests under it. */
+	scratchParent?(): SessionScratchLocation | undefined;
 	/** An open child conversation this manager started, by conversation id. */
 	childConversation?(id: string): HostedConversation | undefined;
 	/**

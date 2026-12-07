@@ -146,6 +146,8 @@ export interface RunCodeToolOptions {
 	callIsReadOnly(target: CodeModeBindingTarget, args: Record<string, unknown>): boolean;
 	/** Whether shown images are resized to fit providers' inline limits, as `read` resizes its images. */
 	autoResizeImages: boolean;
+	/** Where the full rendering of a truncated result and saved images go: the session's output directory. */
+	outputDirectory?: string;
 	/**
 	 * The conversation's stored values along its current branch (section 5.17): keys and the codec text of their
 	 * values. Read when a script starts.
@@ -636,6 +638,7 @@ export function createRunCodeToolDefinition(
 				calls,
 				images: received,
 				autoResizeImages: options.autoResizeImages,
+				...(options.outputDirectory === undefined ? {} : { outputDirectory: options.outputDirectory }),
 			});
 			const details = buildRunCodeDetails({
 				result,

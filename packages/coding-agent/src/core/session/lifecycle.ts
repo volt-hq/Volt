@@ -108,6 +108,8 @@ export interface SessionLifecycleHost {
 	 */
 	releaseObservers(): Promise<void>;
 	closeDiagnostics(): Promise<void>;
+	/** Give back the lease on the session's scratch directory once its work, subagents, and jobs have ended. */
+	releaseScratch(): void;
 }
 
 export class SessionLifecycle {
@@ -233,8 +235,12 @@ export class SessionLifecycle {
 			workDrain,
 			observersDrain,
 		]);
-		await this.host.closeDiagnostics();
-		await this.host.promptCache().close();
+		try {
+			await this.host.closeDiagnostics();
+			await this.host.promptCache().close();
+		} finally {
+			this.host.releaseScratch();
+		}
 		const rejected = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
 		if (rejected.length === 1) throw rejected[0].reason;
 		if (rejected.length > 1) {
