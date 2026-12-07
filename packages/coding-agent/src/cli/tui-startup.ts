@@ -230,6 +230,7 @@ async function resolveStartupTarget(
 					query ? SessionManager.search(cwd, query, sessionDir) : SessionManager.list(cwd, sessionDir, onProgress),
 				(onProgress, query) =>
 					query ? SessionManager.searchAll(query, sessionDir) : SessionManager.listAll(sessionDir, onProgress),
+				context.settingsManager.getScratchRoot(),
 			);
 		} finally {
 			stopThemeWatcher();

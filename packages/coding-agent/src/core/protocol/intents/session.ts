@@ -166,7 +166,10 @@ export const deleteSessionIntent = defineIntent({
 			throw new IntentRejectedError("invalid_input", `Session not found in current workspace: ${input.sessionId}`);
 		}
 		refuseOpen();
-		const { deleted, trashed } = await deleteStoredSession(stored.ref);
+		const { deleted, trashed } = await deleteStoredSession(
+			stored.ref,
+			conversation.session.settingsManager.getScratchRoot(),
+		);
 		if (!deleted) throw new IntentRejectedError("invalid_input", `Session not found: ${input.sessionId}`);
 		return { trashed };
 	},

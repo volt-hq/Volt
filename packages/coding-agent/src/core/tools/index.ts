@@ -8,6 +8,7 @@ export {
 export { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
 export {
 	type BashOperations,
+	type BashScratchDirectories,
 	type BashSpawnContext,
 	type BashSpawnHook,
 	type BashToolDetails,

@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { closeSync, existsSync, openSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { ENV_AGENT_DIR, getAgentDir, getPackageDir, isStandaloneBinary, VERSION } from "../config.ts";
+import { withoutSessionScratchEnv } from "../core/session-scratch.ts";
 import { type ControlSocketProbe, probeControlSocket } from "./control-server.ts";
 import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./main.ts";
 import { type DaemonPaths, ensureDaemonDirs, getDaemonPaths } from "./paths.ts";
@@ -327,7 +328,8 @@ export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Pro
 			windowsHide: true,
 			stdio: ["ignore", logFd, logFd],
 			cwd: agentDir,
-			env: { ...process.env, [ENV_AGENT_DIR]: agentDir },
+			// The daemon outlives and serves every session, so it never keeps the temp directory of one whose bash started it.
+			env: { ...withoutSessionScratchEnv(process.env), [ENV_AGENT_DIR]: agentDir },
 		},
 	);
 	// An unhandled "error" event would crash the calling CLI process; capture it

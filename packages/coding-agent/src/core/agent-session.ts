@@ -103,6 +103,7 @@ import {
 import { SessionWorkDirectory } from "./session/work-directory.ts";
 import { PRODUCT_SESSION_ENTRY_TYPES } from "./session-entry-types.ts";
 import type { SessionManager, SessionReference } from "./session-manager.ts";
+import { SessionScratch } from "./session-scratch.ts";
 import { ConversationSessionWriter, type SessionWriter } from "./session-writer.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { ToolProgressDiagnostics } from "./tool-progress-diagnostics.ts";
@@ -535,6 +536,8 @@ export class AgentSession {
 	/** The conversation's route to the daemon's managed worktrees, in a conversation the daemon hosts. */
 	private readonly _worktreeDaemon: SessionWorktreeDaemon | undefined;
 	private _disposed = false;
+	/** The session's scratch directory and its lease, from open until disposal; absent where it could not open. */
+	private _scratch: SessionScratch | undefined;
 
 	// Model registry for API key resolution
 	private _modelRegistry: ModelRegistry;
@@ -713,6 +716,7 @@ export class AgentSession {
 				},
 				holdWorkDirectory: (root) => this._workDirectory.hold(root),
 				agentDir: this._agentDir,
+				scratch: () => this._scratch,
 				lostSignal: this._lostAbort.signal,
 				planningController: this,
 				liveState: this.liveState,
@@ -852,6 +856,7 @@ export class AgentSession {
 			work: () => this._work,
 			allowedTools: () => this._tools.subagentAllowedTools(),
 			workDirectory: () => this.workDirectory,
+			scratch: () => this._scratch,
 		});
 		if (subagentKind) this._work.register(subagentKind);
 		this._events = new SessionEvents({
@@ -974,6 +979,22 @@ export class AgentSession {
 		const ownsGitContextProvider = config.gitContextProvider === undefined;
 		const gitContextSubscriptionFinalizers: Array<() => void> = [];
 		try {
+			try {
+				// Before the first tool exists: bash, code mode, and the system prompt name it.
+				const parent = config.subagentToolManager?.scratchParent?.();
+				const root = this.settingsManager.getScratchRoot();
+				this._scratch = SessionScratch.open({
+					sessionId: this.sessionManager.getSessionId(),
+					...(root === undefined ? {} : { root }),
+					...(parent === undefined ? {} : { parent }),
+					ephemeral: !this.sessionManager.isPersisted(),
+				});
+			} catch (error) {
+				// The session runs without one: its tools keep the system temp directory.
+				console.error(
+					`Could not open the session's scratch directory: ${error instanceof Error ? error.message : String(error)}`,
+				);
+			}
 			if (ownsGitContextProvider) void this.gitContext.refresh();
 			this._tools.attachMcpManagerEvents();
 			this._extensionServices = this._createExtensionServices(config.extensionServicesLimits);
@@ -1054,6 +1075,7 @@ export class AgentSession {
 			this._clientInputs.publishAmbiguous();
 		} catch (error) {
 			this._disposed = true;
+			this._scratch?.release();
 			void this._extensionServices?.close();
 			void this._work.cancelAll("closed").catch(() => undefined);
 			void this._diagnostics.close();
@@ -1582,6 +1604,7 @@ export class AgentSession {
 				return Promise.all([this._homeGitContextProvider.waitForClosed(), worktreeClosed]).then(() => undefined);
 			},
 			closeDiagnostics: () => this._diagnostics.close(),
+			releaseScratch: () => this._scratch?.release(),
 		});
 	}
 

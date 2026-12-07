@@ -876,6 +876,7 @@ export {
 // Tools
 export {
 	type BashOperations,
+	type BashScratchDirectories,
 	type BashSpawnContext,
 	type BashSpawnHook,
 	type BashToolDetails,

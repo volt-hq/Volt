@@ -47,6 +47,7 @@ import { createSyntheticSourceInfo, type SourceInfo } from "../source-info.ts";
 import { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
 import { type BuildSystemPromptOptions, buildSystemPrompt } from "../system-prompt.ts";
 import {
+	type BashScratchDirectories,
 	BRAVE_SEARCH_AUTH_PROVIDER,
 	createAllToolDefinitions,
 	createDefaultWebSearchOperations,
@@ -160,6 +161,8 @@ export interface SessionToolRuntimeHost {
 	holdWorkDirectory(root: string): () => void;
 	/** Global config directory for session-owned artifacts. */
 	readonly agentDir: string;
+	/** The session's scratch directories, which bash, code mode, and the system prompt name; absent where none opened. */
+	scratch(): BashScratchDirectories | undefined;
 	/** Aborted when the session loses its log; in-flight extension tools are abandoned on it. */
 	readonly lostSignal: AbortSignal;
 	/** The session, which the planning tools drive. */
@@ -757,9 +760,11 @@ export class SessionToolRuntime {
 			loaderAppendSystemPrompt.length > 0 ? loaderAppendSystemPrompt.join("\n\n") : undefined;
 		const loadedSkills = this.host.resourceLoader.getSkills().skills;
 		const loadedContextFiles = this.host.resourceLoader.getAgentsFiles().agentsFiles;
+		const scratchDirectory = this.host.scratch()?.scratchDirectory;
 
 		this.baseSystemPromptBuildOptions = {
 			cwd: this.host.cwd,
+			...(scratchDirectory === undefined ? {} : { scratchDirectory }),
 			personality: this.host.settingsManager.getPersonality(),
 			skills: loadedSkills,
 			contextFiles: loadedContextFiles,
@@ -1006,6 +1011,7 @@ export class SessionToolRuntime {
 		const autoResizeImages = this.host.settingsManager.getImageAutoResize();
 		const shellCommandPrefix = this.host.settingsManager.getShellCommandPrefix();
 		const shellPath = this.host.settingsManager.getShellPath();
+		const scratch = this.host.scratch();
 
 		const lspConfig = resolveLspConfig(this.host.settingsManager.getLspSettings());
 		this.lspEnabled = lspConfig.enabled;
@@ -1055,7 +1061,11 @@ export class SessionToolRuntime {
 					},
 					jobs: { jobs: this.host.jobs().runtime },
 					read: { autoResizeImages, shellPath },
-					bash: { commandPrefix: shellCommandPrefix, shellPath },
+					bash: {
+						commandPrefix: shellCommandPrefix,
+						shellPath,
+						...(scratch === undefined ? {} : { scratch }),
+					},
 					edit: { diagnosticsProvider: this.lspManager, shellPath },
 					write: { diagnosticsProvider: this.lspManager, shellPath },
 					grep: { shellPath },
@@ -1163,6 +1173,7 @@ export class SessionToolRuntime {
 							codeModeDispatchHostOf(this, this.host.turnPolicy(), this.host.workDirectory(), shellPath),
 						callIsReadOnly: (target, args) => this.codeModeCallIsReadOnly(target, args),
 						autoResizeImages,
+						...(scratch === undefined ? {} : { outputDirectory: scratch.outputDirectory }),
 						storedValues: () => foldCodeModeStore(this.host.sessionManager.getBranch()),
 						recordStoreWrites: async (writes) => {
 							await this.host

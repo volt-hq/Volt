@@ -1,6 +1,6 @@
-import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, join } from "node:path";
+import { dirname, extname, join } from "node:path";
 import type { ImageContent, TextContent } from "@hansjm10/volt-ai";
 import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
@@ -282,6 +282,24 @@ describe("code mode result rendering of a successful script", () => {
 		expect(readFileSync(path).toString("base64")).toBe(PNG_1X1);
 		if (process.platform !== "win32") expect(statSync(path).mode & 0o777).toBe(0o600);
 		expect(textOf(rendered).split("\n")[1]).toBe(`[image img_1: image/png 1x1, ${path}]`);
+	});
+
+	it("writes saved images and the full output into the session's output directory, creating it", async () => {
+		const outputDirectory = join(mkdtempSync(join(tmpdir(), "volt-run-code-output-")), "output");
+		try {
+			const rendered = await renderCodeModeResult({
+				result: succeeded([{ type: "image", ref: "img_1" }, ...lines(2500, () => "x")]),
+				calls: [],
+				images: [image("img_1", "MCP browser.screenshot")],
+				outputDirectory,
+			});
+			const [shown] = rendered.shownImages as [CodeModeImageRef];
+			expect(shown.path?.startsWith(outputDirectory)).toBe(true);
+			expect(rendered.fullOutputPath?.startsWith(outputDirectory)).toBe(true);
+			expect(existsSync(rendered.fullOutputPath as string)).toBe(true);
+		} finally {
+			rmSync(dirname(outputDirectory), { recursive: true, force: true });
+		}
 	});
 
 	it("captions an image without a size or a stored copy without failing", async () => {

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { createWriteStream, type WriteStream } from "node:fs";
+import { createWriteStream, mkdirSync, type WriteStream } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, type TruncationResult, truncateTail } from "./truncate.ts";
@@ -8,17 +8,14 @@ export interface OutputAccumulatorOptions {
 	maxLines?: number;
 	maxBytes?: number;
 	tempFilePrefix?: string;
+	/** Where the temp file goes, created when missing. Default: the system temp directory. */
+	tempDirectory?: string;
 }
 
 export interface OutputSnapshot {
 	content: string;
 	truncation: TruncationResult;
 	fullOutputPath?: string;
-}
-
-function defaultTempFilePath(prefix: string): string {
-	const id = randomBytes(8).toString("hex");
-	return join(tmpdir(), `${prefix}-${id}.log`);
 }
 
 function byteLength(text: string): number {
@@ -37,6 +34,7 @@ export class OutputAccumulator {
 	private readonly maxBytes: number;
 	private readonly maxRollingBytes: number;
 	private readonly tempFilePrefix: string;
+	private readonly tempDirectory: string | undefined;
 	private readonly decoder = new TextDecoder();
 
 	private rawChunks: Buffer[] = [];
@@ -59,6 +57,7 @@ export class OutputAccumulator {
 		this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
 		this.maxRollingBytes = Math.max(this.maxBytes * 2, 1);
 		this.tempFilePrefix = options.tempFilePrefix ?? "volt-output";
+		this.tempDirectory = options.tempDirectory;
 	}
 
 	append(data: Buffer): void {
@@ -212,7 +211,18 @@ export class OutputAccumulator {
 		if (this.tempFilePath) {
 			return;
 		}
-		this.tempFilePath = defaultTempFilePath(this.tempFilePrefix);
+		// A session's output directory may have been removed by a command since it was created.
+		if (this.tempDirectory !== undefined) {
+			try {
+				mkdirSync(this.tempDirectory, { recursive: true, mode: 0o700 });
+			} catch {
+				// The stream reports the failure to open the file.
+			}
+		}
+		this.tempFilePath = join(
+			this.tempDirectory ?? tmpdir(),
+			`${this.tempFilePrefix}-${randomBytes(8).toString("hex")}.log`,
+		);
 		this.tempFileStream = createWriteStream(this.tempFilePath, { flags: "wx", mode: 0o600 });
 		for (const chunk of this.rawChunks) {
 			this.tempFileStream.write(chunk);

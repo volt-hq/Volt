@@ -8,7 +8,8 @@
  * remote profile is refused every local-only addition.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AssistantMessage } from "@hansjm10/volt-ai";
 import {
@@ -34,6 +35,7 @@ import { createIrohRpcTransport } from "../../src/core/protocol/transport/iroh-t
 import { createLoopbackRpcTransportPair } from "../../src/core/protocol/transport/loopback-transport.ts";
 import { serveIrohRemoteConnection } from "../../src/core/remote/iroh/connection.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
 import { createHostHarness, type HostHarness, type HostHarnessOptions } from "../suite/host-harness.ts";
 import { createIrohStreamPair } from "../utilities/iroh-stream-pair.ts";
 
@@ -255,6 +257,26 @@ describe("the session surface on the local profile", () => {
 			cwd: elsewhere,
 			sessionName: "other workspace",
 		});
+	});
+
+	it("removes a deleted session's scratch directory under the configured scratch root", async () => {
+		const scratchRoot = mkdtempSync(join(tmpdir(), "volt-scratch-"));
+		cleanups.push(async () => rmSync(scratchRoot, { recursive: true, force: true }));
+		const { harness, conversation } = await setup({ globalSettings: { scratch: { root: scratchRoot } } });
+		const { client } = await connect(harness, conversation);
+		await client.promptAndWait("to be deleted");
+		const deletedId = conversation.id;
+		const scratchDirectory = join(getScratchSessionsDirectory(scratchRoot), getScratchDirectoryName(deletedId));
+		expect(existsSync(scratchDirectory)).toBe(true);
+
+		const moved = await client.intent("new_session", {}, { expectedOrdinal: client.state.ordinal });
+		await vi.waitFor(() => expect(client.conversation).toBe(moved.conversation));
+		// The closed session gives back its lease on the directory once its disposal ends.
+		await conversation.session.waitForClosed();
+		expect(existsSync(scratchDirectory)).toBe(true);
+
+		await client.intent("delete_session", { sessionId: deletedId });
+		expect(existsSync(scratchDirectory)).toBe(false);
 	});
 
 	it("lists sessions by scope and search, with each one's cwd and parent, and renames another session", async () => {

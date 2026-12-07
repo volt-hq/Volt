@@ -19,6 +19,7 @@ import {
 	IrohRemoteHostStateManager,
 	isIrohRemoteWorkspaceHasWorktreesError,
 } from "../core/remote/iroh/state-manager.ts";
+import { sweepScratchDirectories } from "../core/session-scratch.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
 import {
 	getCurrentThemeName,
@@ -161,6 +162,8 @@ const DAEMON_BIND_WAIT_POLL_MS = 200;
 export const DAEMON_IDLE_EXIT_MS = 5 * 60_000;
 /** How often an idle-exiting daemon checks whether anything needs it. */
 const DAEMON_IDLE_SAMPLE_MS = 15_000;
+/** How often a running daemon sweeps unused session scratch directories, besides once at startup. */
+const SCRATCH_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const VOLTD_EXTENSION_DISPOSE_TIMEOUT_MS = 5_000;
 
 const defaultProcessLifecycle: VoltdProcessLifecycle = {
@@ -1291,8 +1294,36 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		sampleIdle();
 	}
 
+	// Session scratch directories no live session leases, unused longer than `scratch.retentionDays`. Measured by the
+	// wall clock, as the directories' modification times are, not by `clock`.
+	let scratchSweep: Promise<void> | undefined;
+	const sweepScratch = (): void => {
+		if (scratchSweep || shutdownPhase !== "running") return;
+		scratchSweep = (async () => {
+			// Read afresh: `scratch` settings may have changed since startup.
+			const scratchSettings = SettingsManager.create(agentDir, agentDir, { projectTrusted: false });
+			const root = scratchSettings.getScratchRoot();
+			const removed = await sweepScratchDirectories({
+				...(root === undefined ? {} : { root }),
+				retentionDays: scratchSettings.getScratchRetentionDays(),
+			});
+			if (removed.length > 0) log("info", `removed ${removed.length} unused session scratch directories`);
+		})()
+			.catch((error: unknown) => {
+				log("warn", `session scratch sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+			})
+			.finally(() => {
+				scratchSweep = undefined;
+			});
+	};
+	const scratchSweepTimer = setInterval(sweepScratch, SCRATCH_SWEEP_INTERVAL_MS);
+	scratchSweepTimer.unref?.();
+	sweepScratch();
+
 	const code = await exitPromise;
 	clearInterval(idleTimer);
+	clearInterval(scratchSweepTimer);
+	await scratchSweep;
 	processLifecycle.removeShutdownSignalHandler(onSignal);
 	return code;
 }

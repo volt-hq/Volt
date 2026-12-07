@@ -13,6 +13,7 @@ import { emitSessionShutdownEvent } from "../extensions/runner.ts";
 import type { CreateAgentSessionResult } from "../sdk.ts";
 import { wakingInputRecovery } from "../session/client-inputs.ts";
 import type { SessionManager } from "../session-manager.ts";
+import type { SessionScratchLocation } from "../session-scratch.ts";
 import type { SubagentDelegationScope } from "../subagents/delegation-scope.ts";
 import type { SubagentRegistry } from "../subagents/registry.ts";
 import type { WorkRegistry } from "../work/registry.ts";
@@ -46,6 +47,8 @@ export interface SubagentRuntimeContext {
 	allowedSubagents?: string[];
 	maxSubagentDepth?: number;
 	maxChildAgents?: number;
+	/** The parent conversation's scratch directory: the child's nests under it. */
+	scratchParent?: SessionScratchLocation;
 }
 
 /**
