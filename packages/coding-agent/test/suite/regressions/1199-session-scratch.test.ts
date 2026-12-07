@@ -65,9 +65,13 @@ describe("regression #1199: each session has a scratch directory for its tempora
 		const [result] = toolResults(harness);
 		expect(result.isError).toBe(false);
 		const [nodeSeesScratch, tempFile] = getMessageText(result).trim().split(/\r?\n/);
-		expect(nodeSeesScratch).toBe("true");
+		// On macOS and Linux a scratch path over 64 bytes (a long tmpdir(), such as macOS's) keeps the system TMPDIR.
+		const scratchIsTemp =
+			process.platform === "win32" || Buffer.byteLength(join(directory, "scratch"), "utf8") <= 104 - 40;
+		expect(nodeSeesScratch).toBe(String(scratchIsTemp));
 		const tempFileName = tempFile.split("/").pop() ?? "";
-		expect(existsSync(join(directory, "scratch", tempFileName))).toBe(true);
+		expect(existsSync(join(directory, "scratch", tempFileName))).toBe(scratchIsTemp);
+		if (!scratchIsTemp) rmSync(tempFile, { force: true });
 	});
 
 	it("writes the full output of a truncated bash result to the output directory", async () => {
