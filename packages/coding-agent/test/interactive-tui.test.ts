@@ -322,6 +322,7 @@ describe("createInteractiveTui", () => {
 			renderer,
 			ui: undefined as unknown as TUI,
 			chatContainer,
+			conversationView: { regularComponents: [chatContainer], fullscreenRoot: chatContainer.list },
 			sessionRenderSuspension: undefined,
 		});
 		context.ui = createInteractiveTuiReference(() => context.renderer);
@@ -346,6 +347,83 @@ describe("createInteractiveTui", () => {
 		).toHaveLength(3);
 		expect(exitOutput).not.toContain("TEMP SETTINGS");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([1, 1]);
+	});
+
+	it("draws iTerm2 transcript images on fullscreen exit while a temporary view is active", async () => {
+		setCapabilities({ images: "iterm2", trueColor: true, hyperlinks: true });
+		const terminal = new RecordingTerminal(40, 8);
+		const renderer = createInteractiveTui({
+			tuiMode: "fullscreen",
+			showHardwareCursor: false,
+			logDirectory: "/tmp",
+			terminal,
+		});
+		const chatContainer = new TranscriptRows({ render: () => createRenderFrame(["HEADER"]), invalidate: () => {} });
+		const image = new Image(
+			"AAAA",
+			"image/png",
+			{ fallbackColor: (value) => value },
+			{ maxWidthCells: 2 },
+			{ widthPx: 20, heightPx: 20 },
+		);
+		// Transcript rows such as tool cards cache their frame: fullscreen caches the image fallback.
+		let cached: { width: number; frame: ReturnType<Component["render"]> } | undefined;
+		chatContainer.addChild({
+			render: (width) => {
+				if (cached?.width !== width) cached = { width, frame: image.render(width) };
+				return cached.frame;
+			},
+			invalidate: () => {
+				cached = undefined;
+				image.invalidate();
+			},
+		});
+		const temporary = {
+			render: () => createRenderFrame(["TEMP SETTINGS"]),
+			invalidate: () => {},
+		} satisfies Component;
+		const conversationView = { regularComponents: [chatContainer], fullscreenRoot: chatContainer.list };
+		const temporaryView = { regularComponents: [temporary], fullscreenRoot: temporary };
+		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			renderer,
+			ui: undefined as unknown as TUI,
+			chatContainer,
+			activeView: conversationView,
+			conversationView,
+			fullscreenTranscript: chatContainer.list,
+			sessionRenderSuspension: undefined,
+		});
+		context.ui = createInteractiveTuiReference(() => context.renderer);
+		const prototype = InteractiveMode.prototype as unknown as {
+			activateView(
+				this: typeof context,
+				view: typeof conversationView | typeof temporaryView,
+				focus: Component | null,
+			): void;
+			stopInteractiveTui(this: typeof context, output: "transcript" | "resume-hint"): void;
+		};
+		try {
+			prototype.activateView.call(context, conversationView, null);
+			renderer.start();
+			await terminal.waitForRender();
+			expect(terminal.writes.join("")).toContain("[Image:");
+			prototype.activateView.call(context, temporaryView, null);
+			await terminal.waitForRender();
+			const writesBefore = terminal.writes.length;
+
+			prototype.stopInteractiveTui.call(context, "transcript");
+			await terminal.flush();
+
+			const writes = terminal.writes.slice(writesBefore);
+			const exitIndex = writes.findIndex((data) => data.includes("\x1b[?1049l"));
+			expect(exitIndex).toBeGreaterThanOrEqual(0);
+			const mainScreen = writes.slice(exitIndex).join("");
+			expect(mainScreen).toContain("\x1b]1337;File=");
+			expect(mainScreen).not.toContain("[Image:");
+			expect(mainScreen).not.toContain("TEMP SETTINGS");
+		} finally {
+			resetCapabilitiesCache();
+		}
 	});
 });
 
