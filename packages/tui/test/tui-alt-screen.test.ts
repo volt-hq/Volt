@@ -2107,7 +2107,7 @@ describe("TuiAltScreen with a VirtualList transcript", () => {
 		terminal.sendInput("\x1b[102;6u");
 		terminal.sendInput("needle");
 		// The scan starts at the row in view and wraps around; each frame scans only a few slow rows.
-		// No match follows the end the view was at, so the search wraps to the first one once every row is scanned.
+		// No match follows the end the view was at, so the search wraps to the first one once the rows before it are scanned.
 		const first = await waitForViewport(terminal, (lines) => lines.some((line) => / 1\/2 *$/.test(line)));
 		assert.ok(
 			first.some((line) => line.includes("row 5 needle")),
@@ -2140,6 +2140,38 @@ describe("TuiAltScreen with a VirtualList transcript", () => {
 		);
 		tui.stop({ preserveScreen: true });
 		list.dispose();
+	});
+
+	it("steps to the previous match only after scanning the rows between, even once the scan has wrapped", async () => {
+		const terminal = new VirtualTerminal(40, 6);
+		const rows = Array.from({ length: 40 }, (_, index) => new ListRow([`row ${index}`], 5));
+		rows[2]!.lines = ["row 2 needle"];
+		rows[20]!.lines = ["row 20 needle"];
+		rows[37]!.lines = ["row 37 needle"];
+		const list = new VirtualList(listRows(rows), { follow: "end", primary: true });
+		const tui = mount(terminal, list);
+		tui.start();
+		try {
+			// Search before idle measuring has rendered the rows, so each scanned row renders slowly.
+			terminal.sendInput("\x1b[102;6u");
+			terminal.sendInput("needle");
+			// The view is at row 35: the query selects row 37, and the scan wraps past the end to row 2 while row 20 is
+			// not scanned yet.
+			const first = await waitForViewport(terminal, (lines) => lines.some((line) => / 2\/2\+ *$/.test(line)));
+			assert.ok(
+				first.some((line) => line.includes("row 37 needle")),
+				JSON.stringify(first),
+			);
+			terminal.sendInput("\x1b[103;6u");
+			const previous = await waitForViewport(terminal, (lines) => lines.some((line) => / \d+\/3 *$/.test(line)));
+			assert.ok(
+				previous.some((line) => / 2\/3 *$/.test(line)) && previous.some((line) => line.includes("row 20 needle")),
+				JSON.stringify(previous),
+			);
+		} finally {
+			tui.stop({ preserveScreen: true });
+			list.dispose();
+		}
 	});
 
 	it("selects across rows and copies the selected range rendered row by row", async () => {

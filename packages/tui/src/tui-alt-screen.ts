@@ -1,8 +1,9 @@
 import {
 	AltScreenSearchComponent,
+	AltScreenSearchIndex,
 	type AltScreenSearchMatch,
-	findAltScreenSearchMatches,
-	getAltScreenSearchMatchKey,
+	type AltScreenSearchMatchRef,
+	type AltScreenSearchPoint,
 } from "./alt-screen-search.ts";
 import { AltScreenFlashContainer } from "./components/alt-screen-flash.ts";
 import { ScrollView } from "./components/scroll-view.ts";
@@ -197,28 +198,21 @@ interface ScrollbarTarget {
 
 type SearchSelectionMode = "query" | "retain" | "next" | "previous";
 
-/** Matches in one content row, with rows of the row's own lines, as of one revision of the row. */
-interface SearchRowResult {
-	revision: unknown;
-	matches: AltScreenSearchMatch[];
-}
-
 interface ActiveSearch {
 	component: AltScreenSearchComponent;
 	overlay: OverlayHandle | undefined;
 	query: string;
 	/** Every match found so far, in content order, with content-line rows as of the current layout. */
 	matches: AltScreenSearchMatch[];
-	/** Stable identity of each match in `matches`: its content row's key and its place in that row. */
-	matchKeys: string[];
 	selectedIndex: number;
-	selectedKey: string | undefined;
+	/** The current match, kept while the match itself is gone so navigation can continue from where it was. */
+	selection: AltScreenSearchMatchRef | undefined;
 	/** Where the query started: the content row in view and the line within it. */
 	anchor: { key: string; line: number } | undefined;
 	selectionMode: SearchSelectionMode;
-	/** Rows scanned so far for the query, by key; a row whose revision changed is scanned again. */
-	rows: Map<string, SearchRowResult>;
-	/** What `rows` was scanned in: a new scroller, width, or query scans afresh. */
+	/** Rows scanned so far for the query; a row whose revision changed is scanned again. */
+	index: AltScreenSearchIndex;
+	/** What `index` was scanned in: a new scroller, width, or query scans afresh. */
 	scanScroller: Scrollable | undefined;
 	scanWidth: number;
 	scanQuery: string;
@@ -673,12 +667,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			overlay: undefined,
 			query: "",
 			matches: [],
-			matchKeys: [],
 			selectedIndex: -1,
-			selectedKey: undefined,
+			selection: undefined,
 			anchor: this.getViewAnchor(),
 			selectionMode: "query",
-			rows: new Map(),
+			index: new AltScreenSearchIndex(),
 			scanScroller: undefined,
 			scanWidth: 0,
 			scanQuery: "",
@@ -704,17 +697,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	private updateSearchQuery(query: string): void {
 		const search = this.activeSearch;
 		if (!search || query === search.query) return;
-		const selectedKey = search.selectedKey;
-		const selected = selectedKey === undefined ? -1 : search.matchKeys.indexOf(selectedKey);
-		const selectedRow = search.matches[selected]?.segments[0]?.row;
-		if (selectedRow === undefined) {
-			search.anchor = this.getViewAnchor();
-		} else {
-			const content = this.getContent(this.getPrimaryScroller())?.content;
-			const located = content?.locate(selectedRow);
-			const key = located ? content?.rowKey(located.position) : undefined;
-			search.anchor = located && key !== undefined ? { key, line: located.offset } : this.getViewAnchor();
-		}
+		const selection = search.selection;
+		search.anchor = selection === undefined ? this.getViewAnchor() : { key: selection.rowKey, line: selection.line };
 		search.query = query;
 		search.selectionMode = "query";
 		search.component.setResult(-1, 0);
@@ -730,40 +714,31 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private clearSearchResults(search: ActiveSearch): void {
 		search.matches = [];
-		search.matchKeys = [];
 		search.selectedIndex = -1;
-		search.selectedKey = undefined;
+		search.selection = undefined;
 		search.selectionMode = "retain";
-		search.rows.clear();
+		search.index.reset(search.query);
 		search.scanScroller = undefined;
 		search.pending = false;
 		search.component.setResult(-1, 0);
 	}
 
-	/**
-	 * Scan the content rows not yet scanned for the query, nearest the anchor first, within one frame's budget. A
-	 * row whose lines changed since its scan is scanned again. Returns whether rows still wait.
-	 */
-	private scanSearchRows(search: ActiveSearch, content: ScrollContent, start: number): boolean {
-		const deadline = performance.now() + SEARCH_BATCH_MS;
-		const count = content.rowCount;
-		let scanned = false;
-		for (let step = 0; step < count; step++) {
-			const position = (start + step) % count;
-			const key = content.rowKey(position);
-			if (key === undefined) continue;
-			const known = search.rows.get(key);
-			if (known && known.revision === content.rowRevision(position)) continue;
-			// Scan at least one row per frame so the search always progresses.
-			if (scanned && performance.now() >= deadline) return true;
-			const lines = content.rowLines(position);
-			search.rows.set(key, {
-				revision: content.rowRevision(position),
-				matches: findAltScreenSearchMatches(lines, search.query),
-			});
-			scanned = true;
-		}
-		return false;
+	/** Where the query started: the anchor row and line, or the line at the top of the view once that row is gone. */
+	private getSearchStart(search: ActiveSearch, content: ScrollContent, scroller: Scrollable): AltScreenSearchPoint {
+		const anchor = search.anchor;
+		const position = anchor === undefined ? undefined : content.rowPosition(anchor.key);
+		if (anchor !== undefined && position !== undefined) return { position, line: anchor.line, col: 0 };
+		const located = content.locate(scroller.scrollTop);
+		return { position: located?.position ?? 0, line: located?.offset ?? 0, col: 0 };
+	}
+
+	/** Where the current match is, while its row is still in the content. */
+	private getSearchSelectionPoint(search: ActiveSearch, content: ScrollContent): AltScreenSearchPoint | undefined {
+		const selection = search.selection;
+		const position = selection === undefined ? undefined : content.rowPosition(selection.rowKey);
+		return selection !== undefined && position !== undefined
+			? { position, line: selection.line, col: selection.col }
+			: undefined;
 	}
 
 	private refreshSearch(layout: LayoutFrame): boolean {
@@ -781,80 +756,65 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			search.scanWidth !== box.rect.width ||
 			search.scanQuery !== search.query
 		) {
-			search.rows.clear();
+			search.index.reset(search.query);
 			search.scanScroller = scroller;
 			search.scanWidth = box.rect.width;
 			search.scanQuery = search.query;
 		}
 
-		const anchorPosition = search.anchor === undefined ? undefined : content.rowPosition(search.anchor.key);
-		search.pending = this.scanSearchRows(
-			search,
-			content,
-			anchorPosition ?? content.locate(scroller.scrollTop)?.position ?? 0,
-		);
+		// A pending query or navigation is a walk to the nearest match: the query from where it started, a step from
+		// the current match, or from where the query started when there is none.
+		const index = search.index;
+		const mode = search.selectionMode;
+		const start = this.getSearchStart(search, content, scroller);
+		let request: { origin: AltScreenSearchPoint; direction: -1 | 1; inclusive: boolean } | undefined;
+		if (mode === "query") {
+			request = { origin: start, direction: 1, inclusive: true };
+		} else if (mode === "next" || mode === "previous") {
+			const selected = this.getSearchSelectionPoint(search, content);
+			request = {
+				origin: selected ?? start,
+				direction: mode === "next" ? 1 : -1,
+				inclusive: mode === "next" && selected === undefined,
+			};
+		}
+
+		// Scan first the rows the walk waits on; otherwise keep scanning on from where the query started.
+		const blocked = request && index.resolve(content, request.origin, request.direction, request.inclusive);
+		search.pending =
+			request && blocked?.kind === "wait"
+				? index.scan(content, blocked.position, request.direction, SEARCH_BATCH_MS)
+				: index.scan(content, start.position, 1, SEARCH_BATCH_MS);
 		if (search.pending) this.requestRender();
 
-		// Every match found so far, in content order, with content lines as of this layout.
-		const matches: AltScreenSearchMatch[] = [];
-		const matchKeys: string[] = [];
-		const present = new Set<string>();
-		for (let position = 0; position < content.rowCount; position++) {
-			const key = content.rowKey(position);
-			if (key === undefined) continue;
-			present.add(key);
-			const result = search.rows.get(key);
-			if (!result || result.matches.length === 0) continue;
-			const rowStart = content.rowStart(position);
-			for (const match of result.matches) {
-				matches.push({
-					segments: match.segments.map((segment) => ({ ...segment, row: rowStart + segment.row })),
-				});
-				matchKeys.push(`${key}\n${getAltScreenSearchMatchKey(match)}`);
-			}
-		}
-		if (present.size < search.rows.size) {
-			for (const key of search.rows.keys()) if (!present.has(key)) search.rows.delete(key);
-		}
-
-		const anchorRow =
-			anchorPosition === undefined || search.anchor === undefined
-				? scroller.scrollTop
-				: content.rowStart(anchorPosition) + search.anchor.line;
-		const exactIndex = search.selectedKey ? matchKeys.indexOf(search.selectedKey) : -1;
+		const { matches, refs } = index.collect(content);
+		const indexOf = (key: string | undefined): number =>
+			key === undefined ? -1 : refs.findIndex((ref) => ref.key === key);
+		const resolution = request && index.resolve(content, request.origin, request.direction, request.inclusive);
 		let selectedIndex = -1;
-		let mode = search.selectionMode;
-		if (matches.length > 0) {
-			if (mode === "query") {
-				selectedIndex = matches.findIndex((match) => (match.segments[0]?.row ?? 0) >= anchorRow);
-				// The match after the anchor may be in a row not scanned yet: wait for it before wrapping around.
-				if (selectedIndex < 0 && !search.pending) selectedIndex = 0;
-			} else if (mode === "next" || mode === "previous") {
-				const baseIndex = exactIndex >= 0 ? exactIndex : Math.min(search.selectedIndex, matches.length - 1);
-				const next =
-					baseIndex < 0 ? (mode === "next" ? 0 : matches.length - 1) : baseIndex + (mode === "next" ? 1 : -1);
-				if (next >= 0 && next < matches.length) selectedIndex = next;
-				else if (!search.pending) selectedIndex = (next + matches.length) % matches.length;
-				else selectedIndex = baseIndex;
-			} else {
-				selectedIndex =
-					exactIndex >= 0 ? exactIndex : Math.min(Math.max(0, search.selectedIndex), matches.length - 1);
-			}
+		if (resolution?.kind === "match") {
+			selectedIndex = indexOf(resolution.ref.key);
+		} else if (resolution?.kind === "wait") {
+			// A waiting step keeps showing the match it steps from; a waiting query has no match yet.
+			if (mode !== "query") selectedIndex = indexOf(search.selection?.key);
+		} else if (resolution === undefined && matches.length > 0) {
+			// Retain the current match, or take the nearest one after it once it is gone.
+			selectedIndex = indexOf(search.selection?.key);
+			const point = selectedIndex < 0 ? this.getSearchSelectionPoint(search, content) : undefined;
+			const nearest = point && index.resolve(content, point, 1, true);
+			if (nearest?.kind === "match") selectedIndex = indexOf(nearest.ref.key);
+			else if (selectedIndex < 0) selectedIndex = Math.min(Math.max(0, search.selectedIndex), matches.length - 1);
 		}
-		const resolved =
-			mode === "retain" ||
-			!search.pending ||
-			(mode === "query" ? selectedIndex >= 0 : selectedIndex >= 0 && selectedIndex !== exactIndex);
-		if (resolved) mode = "retain";
+		const resolved = resolution?.kind !== "wait";
 
 		search.matches = matches;
-		search.matchKeys = matchKeys;
 		search.selectedIndex = selectedIndex;
-		search.selectedKey = selectedIndex >= 0 ? matchKeys[selectedIndex] : undefined;
-		const shouldRevealSelection = search.selectionMode !== "retain" && resolved;
-		search.selectionMode = mode;
+		if (resolved) {
+			search.selection = refs[selectedIndex];
+			search.selectionMode = "retain";
+		}
 		search.component.setResult(selectedIndex, matches.length, search.pending);
-		if (!shouldRevealSelection) return false;
+		if (mode === "retain" || !resolved) return false;
 
 		const selected = matches[selectedIndex];
 		const firstSegment = selected?.segments[0];
