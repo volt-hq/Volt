@@ -65,7 +65,7 @@
 	"dependencies": {
 		"@hansjm10/volt-agent-core": "^0.9.1",
 		"@hansjm10/volt-ai": "^0.9.1",
-		"@hansjm10/volt-iroh": "1.1.1-volt.6",
+		"@hansjm10/volt-iroh": "1.1.1-volt.7",
 		"@hansjm10/volt-protocol": "^0.9.1",
 		"@hansjm10/volt-tui": "^0.9.1",
 		"@jimp/core": "1.7.0",
