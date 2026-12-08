@@ -5120,6 +5120,7 @@ export class InteractiveMode {
 				child.setExpanded(expanded);
 			}
 		}
+		this.chatContainer.recutCommitPoint();
 		this.chatContainer.markAllDirty();
 		this.ui.requestRender();
 	}
@@ -5130,6 +5131,7 @@ export class InteractiveMode {
 
 		// The transcript draws afresh, what streams included.
 		this.transcript.rebuild();
+		this.chatContainer.recutCommitPoint();
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 

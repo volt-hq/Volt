@@ -253,6 +253,22 @@ describe("TranscriptRows scrollback", () => {
 		expect(frame(rows, 3).live).toEqual(["rewritten"]);
 	});
 
+	it("cuts the row at the commit point afresh after it changed above its lines in scrollback, keeping scrollback", () => {
+		const rows = new TranscriptRows(new Row());
+		const tool = new Row("tool", "out 1", "out 2");
+		rows.addChild(tool, { key: "tool", final: () => false });
+		expect(frame(rows, 1)).toEqual({ live: ["out 2"], committed: ["tool", "out 1"], replay: false });
+
+		// Expanded, as a toggle does: the row shows whole again rather than cut at the old line count.
+		tool.lines = ["tool", "head", "out 1", "out 2"];
+		rows.recutCommitPoint();
+		expect(frame(rows, 5)).toEqual({ live: ["tool", "head", "out 1", "out 2"], committed: [], replay: false });
+		expect(frame(rows, 1)).toEqual({ live: ["out 2"], committed: ["tool", "head", "out 1"], replay: false });
+
+		tool.lines = [...tool.lines, "out 3"];
+		expect(frame(rows, 1)).toEqual({ live: ["out 3"], committed: ["out 2"], replay: false });
+	});
+
 	it("keeps a row that can still change live when all of it is in scrollback, so lines it gains show", () => {
 		const rows = new TranscriptRows(new Row());
 		const streaming = new Row("chunk 1");

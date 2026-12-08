@@ -240,6 +240,14 @@ export class TranscriptRows implements Component {
 		this.replaying = true;
 	}
 
+	/**
+	 * The row at the commit point changed above the lines of it in scrollback, such as after a toggle: it shows whole
+	 * again and is cut afresh. Scrollback stays as written, so lines repeat rather than go missing or misalign.
+	 */
+	recutCommitPoint(): void {
+		this.partial = undefined;
+	}
+
 	/** Regular mode redraws scrollback from scratch at the next take. */
 	requestReplay(): void {
 		this.replaying = true;
