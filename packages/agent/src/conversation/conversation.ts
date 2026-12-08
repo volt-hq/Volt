@@ -384,6 +384,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	private readonly deliveryEntries = new Map<string, readonly EntryBody[]>();
 	/** Turns whose host input is refused, newest last; changed only in the commit lane. */
 	private readonly fencedTurns: string[] = [];
+	/** The turn each open work item belongs to in this runtime; changed only in the commit lane. */
+	private readonly workTurns = new Map<string, string>();
+	/** Open work whose turn was fenced: it finishes without a notice, however many fences come later. */
+	private readonly fencedWork = new Set<string>();
 	private readonly listeners = new Set<ConversationListener>();
 	private tools: TTool[];
 	private streamOptions: ConversationStreamOptions;
@@ -715,11 +719,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	}
 
 	/**
-	 * Fence the host input `turnId` produced (`queueMessages` and work notices
-	 * given that turn), as a host does once the turn stopped for good. One lane
-	 * step records the fence and withdraws the turn's queued host inputs that
-	 * no turn took yet; host input of the turn admitted afterwards is refused.
-	 * The newest {@link FENCED_TURNS_MAX} fences are remembered.
+	 * Fence the host input `turnId` produced (`queueMessages` and the notices
+	 * of work that belongs to that turn), as a host does once the turn stopped
+	 * for good. One lane step records the fence, fences the turn's open work
+	 * until it finishes, and withdraws the turn's queued host inputs that no
+	 * turn took yet; host input of the turn admitted afterwards is refused.
+	 * The newest {@link FENCED_TURNS_MAX} fences are remembered for host input
+	 * that arrives after its fence.
 	 */
 	async fenceTurn(turnId: string): Promise<void> {
 		this.assertActive();
@@ -727,6 +733,9 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			if (!this.fencedTurns.includes(turnId)) {
 				this.fencedTurns.push(turnId);
 				if (this.fencedTurns.length > FENCED_TURNS_MAX) this.fencedTurns.shift();
+			}
+			for (const [workId, workTurn] of this.workTurns) {
+				if (workTurn === turnId) this.fencedWork.add(workId);
 			}
 			const withdrawn: string[] = [];
 			for (const [deliveryId, meta] of this.deliveryMeta) {
@@ -757,6 +766,19 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/** Whether host input of `turnId` is refused. Read only in the commit lane. */
 	private isFenced(turnId: string | undefined): boolean {
 		return turnId !== undefined && this.fencedTurns.includes(turnId);
+	}
+
+	/** Bind open work to `turnId` from now on; work of a fenced turn is fenced at once. In the commit lane only. */
+	private bindWorkTurn(workId: string, turnId: string): void {
+		this.workTurns.set(workId, turnId);
+		if (this.isFenced(turnId)) this.fencedWork.add(workId);
+		else this.fencedWork.delete(workId);
+	}
+
+	/** Forget the turn of work that finished. In the commit lane only. */
+	private forgetWorkTurn(workId: string): void {
+		this.workTurns.delete(workId);
+		this.fencedWork.delete(workId);
 	}
 
 	/** A host input's receipt and queue intent: its messages are delivered as one batch. */
@@ -2517,25 +2539,33 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		if (!this.workReconciled) {
 			throw new ConversationError("invalid_state", "Open work must be reconciled before new work starts");
 		}
-		const { workId, state, ...rest } = work;
-		return await this.commitWork({
-			type: "work_started",
-			payload: { ...rest, workId: workId ?? this.createId(), state: state ?? "running" },
-		});
+		const { workId, state, turnId, ...rest } = work;
+		return await this.commitWork(
+			{
+				type: "work_started",
+				payload: { ...rest, workId: workId ?? this.createId(), state: state ?? "running" },
+			},
+			turnId,
+		);
 	}
 
 	private async checkpointWork(workId: string, checkpoint: ConversationWorkCheckpoint): Promise<WorkRecord> {
 		this.assertActive();
-		return await this.commitWork({ type: "work_checkpoint", payload: { ...checkpoint, workId } });
+		const { turnId, ...rest } = checkpoint;
+		return await this.commitWork({ type: "work_checkpoint", payload: { ...rest, workId } }, turnId);
 	}
 
-	/** Commit one work entry; the fold rejects one that breaks the work lifecycle. */
-	private async commitWork(entry: WorkEntryPayload): Promise<WorkRecord> {
+	/**
+	 * Commit one work entry, then bind the work to `turnId` when given; the
+	 * fold rejects an entry that breaks the work lifecycle.
+	 */
+	private async commitWork(entry: WorkEntryPayload, turnId: string | undefined): Promise<WorkRecord> {
 		this.assertWorkPayload(entry);
 		return await this.enqueueLane(async () => {
 			await this.commitInLane((drafts) => {
 				drafts.add({ type: entry.type, visibility: "host", payload: entry.payload } as EntryBody);
 			});
+			if (turnId !== undefined) this.bindWorkTurn(entry.payload.workId, turnId);
 			return this.workRecord(entry.payload.workId);
 		});
 	}
@@ -2557,12 +2587,12 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/**
 	 * Finish open work. A completed or failed result of a delivering kind
 	 * commits its notice in the same batch, as a host steer; a `wake` notice
-	 * then starts a turn on an idle conversation. The work of a fenced turn
+	 * then starts a turn on an idle conversation. Work fenced with its turn
 	 * finishes without one.
 	 */
 	private async finishWork(workId: string, finish: ConversationWorkFinish): Promise<ConversationWorkFinished> {
 		this.assertActive();
-		const { deliver, turnId, ...rest } = finish;
+		const { deliver, ...rest } = finish;
 		const payload: WorkFinishedEntryPayload = { ...rest, workId };
 		this.assertWorkPayload({ type: "work_finished", payload });
 		const finished = await this.enqueueLane(async (): Promise<ConversationWorkFinished> => {
@@ -2570,9 +2600,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			if (!record || record.outcome !== undefined) {
 				throw new ConversationError("invalid_argument", `Work ${JSON.stringify(workId)} is not open`);
 			}
+			const turnId = this.workTurns.get(workId);
 			const notice =
 				deliver !== false &&
-				!this.isFenced(turnId) &&
+				!this.fencedWork.has(workId) &&
 				record.delivery !== "none" &&
 				(payload.outcome === "completed" || payload.outcome === "failed")
 					? workNotice(record, payload, deliver?.text)
@@ -2581,6 +2612,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				await this.commitInLane((drafts) => {
 					drafts.add({ type: "work_finished", visibility: "host", payload });
 				});
+				this.forgetWorkTurn(workId);
 				return { record: this.workRecord(workId) };
 			}
 			const wake = record.delivery === "wake";
@@ -2600,6 +2632,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				drafts.add({ type: "work_finished", visibility: "host", payload });
 				this.addHostInput(drafts, clientMessageId, digest, queuedInput);
 			});
+			this.forgetWorkTurn(workId);
 			this.enqueueDelivery("steer", [notice], {
 				kind: "steer",
 				clientMessageId,

@@ -355,10 +355,10 @@ describe("Conversation work", () => {
 			display: true,
 			timestamp: 0,
 		});
-		await conversation.work.start({ ...JOB, workId: "early", delivery: "message" });
-		await conversation.work.start({ ...JOB, workId: "late", delivery: "message" });
-		await conversation.work.start({ ...JOB, workId: "other", delivery: "message" });
-		const early = await conversation.work.finish("early", { outcome: "completed", turnId: "turn-1" });
+		await conversation.work.start({ ...JOB, workId: "early", delivery: "message", turnId: "turn-1" });
+		await conversation.work.start({ ...JOB, workId: "late", delivery: "message", turnId: "turn-1" });
+		await conversation.work.start({ ...JOB, workId: "other", delivery: "message", turnId: "turn-2" });
+		const early = await conversation.work.finish("early", { outcome: "completed" });
 		const queued = await conversation.queueMessages("steer", [custom("queued")], { turnId: "turn-1" });
 		const other = await conversation.queueMessages("steer", [custom("other")], { turnId: "turn-2" });
 
@@ -373,14 +373,40 @@ describe("Conversation work", () => {
 		const refused = await conversation.queueMessages("steer", [custom("refused")], { turnId: "turn-1" });
 		expect(refused.ordinals).toEqual([]);
 		expect(await refused.completion).toEqual({ state: "withdrawn" });
-		const late = await conversation.work.finish("late", { outcome: "completed", turnId: "turn-1" });
+		const late = await conversation.work.finish("late", { outcome: "completed" });
 		expect(late.notice).toBeUndefined();
 		expect(late.record.outcome).toBe("completed");
 		expect(conversation.state.ordinal).toBe(ordinal + 1);
+		// Work the fenced turn starts afterwards is fenced at once.
+		await conversation.work.start({ ...JOB, workId: "after", delivery: "message", turnId: "turn-1" });
+		expect((await conversation.work.finish("after", { outcome: "completed" })).notice).toBeUndefined();
 		// Other turns' host input is unaffected.
-		expect(
-			(await conversation.work.finish("other", { outcome: "completed", turnId: "turn-2" })).notice,
-		).toBeDefined();
+		expect((await conversation.work.finish("other", { outcome: "completed" })).notice).toBeDefined();
+		expect(conversation.state).toEqual(fold(await readLog(log)));
+	});
+
+	it("keeps open work of a fenced turn fenced however many turns are fenced later", async () => {
+		const { conversation, log, faux } = await reconciled({ withModel: false });
+		faux.setResponses([]);
+		await conversation.work.start({ ...JOB, workId: "long", delivery: "wake", turnId: "turn-1" });
+		// A resume binds suspended work to the turn that resumes it with its running checkpoint.
+		await conversation.work.start({ ...JOB, workId: "resumed", state: "awaiting_approval" });
+		await conversation.work.checkpoint("resumed", { state: "running", turnId: "turn-1" });
+		await conversation.work.start({ ...JOB, workId: "rebound", delivery: "message", turnId: "turn-1" });
+		await conversation.fenceTurn("turn-1");
+		await conversation.work.checkpoint("rebound", { progress: { text: "next" }, turnId: "turn-2" });
+		// More fences than the conversation remembers turns for.
+		for (let turn = 2; turn <= 40; turn++) await conversation.fenceTurn(`turn-${turn}`);
+		await conversation.work.start({ ...JOB, workId: "fresh", delivery: "message", turnId: "turn-41" });
+		await conversation.fenceTurn("turn-41");
+
+		for (const workId of ["long", "resumed", "rebound", "fresh"]) {
+			const finished = await conversation.work.finish(workId, { outcome: "completed" });
+			expect(finished.notice).toBeUndefined();
+			expect(finished.record.outcome).toBe("completed");
+		}
+		expect(hostInputStates(conversation)).toEqual([]);
+		expect(conversation.operation).toBeUndefined();
 		expect(conversation.state).toEqual(fold(await readLog(log)));
 	});
 
@@ -388,7 +414,7 @@ describe("Conversation work", () => {
 		const log = new HeldLog("held");
 		const { conversation, faux } = await reconciled({ log, withModel: false });
 		faux.setResponses([]);
-		await conversation.work.start({ ...JOB, workId: "job", delivery: "wake" });
+		await conversation.work.start({ ...JOB, workId: "job", delivery: "wake", turnId: "turn-2" });
 		const note = { role: "custom" as const, customType: "note", content: "late", display: true, timestamp: 0 };
 
 		const waiting = log.hold();
@@ -402,7 +428,7 @@ describe("Conversation work", () => {
 		expect(await admission.completion).toEqual({ state: "withdrawn" });
 
 		const finishing = log.hold();
-		const finish = conversation.work.finish("job", { outcome: "completed", turnId: "turn-2" });
+		const finish = conversation.work.finish("job", { outcome: "completed" });
 		await finishing;
 		const fencingNotice = conversation.fenceTurn("turn-2");
 		log.release();

@@ -514,14 +514,30 @@ export interface ConversationHostOperationContext {
 // Work
 // ============================================================================
 
-/** Work to start: its `work_started` payload. The id is generated when absent; the state is `running` by default. */
-export type ConversationWorkStart = Omit<WorkStartedEntryPayload, "workId" | "state"> & {
-	readonly workId?: string;
-	readonly state?: WorkStartedEntryPayload["state"];
-};
+/** The turn work belongs to in this runtime; never written to the log. */
+export interface ConversationWorkTurn {
+	/**
+	 * The turn (its operation id) the work belongs to: once the host fences
+	 * it (`fenceTurn`), the work finishes without a notice, however long it
+	 * runs afterwards, and a fence withdraws its notice while queued. Work of
+	 * an already fenced turn is fenced at once.
+	 */
+	readonly turnId?: string;
+}
 
-/** A coarse checkpoint: a state transition or a kind phase. */
-export type ConversationWorkCheckpoint = Omit<WorkCheckpointEntryPayload, "workId">;
+/** Work to start: its `work_started` payload. The id is generated when absent; the state is `running` by default. */
+export type ConversationWorkStart = Omit<WorkStartedEntryPayload, "workId" | "state"> &
+	ConversationWorkTurn & {
+		readonly workId?: string;
+		readonly state?: WorkStartedEntryPayload["state"];
+	};
+
+/**
+ * A coarse checkpoint: a state transition or a kind phase. A `turnId` binds
+ * the work to that turn from now on, as a resume does with its `running`
+ * checkpoint.
+ */
+export type ConversationWorkCheckpoint = Omit<WorkCheckpointEntryPayload, "workId"> & ConversationWorkTurn;
 
 export type ConversationWorkFinish = Omit<WorkFinishedEntryPayload, "workId"> & {
 	/**
@@ -530,12 +546,6 @@ export type ConversationWorkFinish = Omit<WorkFinishedEntryPayload, "workId"> & 
 	 * deliver nothing.
 	 */
 	readonly deliver?: false | { readonly text: string };
-	/**
-	 * The turn (its operation id) that started the work: once the host fences
-	 * it (`fenceTurn`), the finish queues no notice, and a fence withdraws the
-	 * notice while queued.
-	 */
-	readonly turnId?: string;
 };
 
 export interface ConversationWorkFinished {

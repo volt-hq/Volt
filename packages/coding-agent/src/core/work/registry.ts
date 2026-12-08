@@ -22,10 +22,10 @@
  * the kind's detail reach clients through the live `work/<workId>` value
  * (live.ts), so clients read output again only when its value changes; a
  * finished item's notice follows its kind's delivery (RFC §7.1): it commits
- * with the finish and carries metadata only. The finish names the turn that
- * started the work, so once the host fences that turn
- * (`Conversation.fenceTurn`) the work finishes without a notice, and a notice
- * still queued is withdrawn.
+ * with the finish and carries metadata only. Work belongs to the turn that
+ * started (or resumed) it, so once the host fences that turn
+ * (`Conversation.fenceTurn`) the work finishes without a notice, however long
+ * it runs afterwards, and a notice still queued is withdrawn.
  *
  * Work of a kind that needs approval starts `awaiting_approval`; its
  * executor runs once `approve` checkpoints `running`, and a cancel or close
@@ -458,7 +458,6 @@ interface ActiveWork {
 	readonly workId: string;
 	readonly definition: WorkKindDefinition;
 	readonly controller: AbortController;
-	readonly turnId: string | undefined;
 	readonly output: OutputTail;
 	readonly done: PromiseWithResolvers<void>;
 	/** The registry's writes of this item, in order: a cancel's checkpoint commits before the finish. */
@@ -616,7 +615,10 @@ export class WorkRegistry {
 		try {
 			await this.reconcile();
 			this.assertOpen();
+			const turnId = this.host.turnId();
 			const record = await this.host.work().start({
+				// Its turn's fence drops the work's notice, however long the work runs.
+				...(turnId === undefined ? {} : { turnId }),
 				workId,
 				kind: definition.kind,
 				title,
@@ -745,6 +747,8 @@ export class WorkRegistry {
 			throw new WorkError("unavailable", `Work of kind ${record.kind} cannot resume in this host`);
 		}
 		this.reserve(definition, workId);
+		// Resumed work belongs to the turn that resumes it.
+		const turnId = this.host.turnId();
 		let active: ActiveWork;
 		try {
 			active = this.attach(record, definition);
@@ -768,7 +772,9 @@ export class WorkRegistry {
 		}
 		if (!active.controller.signal.aborted) {
 			try {
-				await this.write(active, () => this.host.work().checkpoint(workId, { state: "running" }));
+				await this.write(active, () =>
+					this.host.work().checkpoint(workId, { state: "running", ...(turnId === undefined ? {} : { turnId }) }),
+				);
 			} catch (error) {
 				// The prepared executor still runs, stopped, to release what it holds; the work stays suspended.
 				active.closing = true;
@@ -1055,7 +1061,6 @@ export class WorkRegistry {
 			workId: record.workId,
 			definition,
 			controller: new AbortController(),
-			turnId: this.host.turnId(),
 			output: new OutputTail(),
 			done: Promise.withResolvers<void>(),
 			writes: Promise.resolve(),
@@ -1233,8 +1238,6 @@ export class WorkRegistry {
 			...(Object.keys(result).length === 0 ? {} : { result }),
 			...(typeof error === "string" ? { error: workText(error) } : {}),
 			...(!delivers ? { deliver: false as const } : own === undefined ? {} : { deliver: { text: own } }),
-			// The conversation leaves the notice out once the work's turn is fenced.
-			...(active.turnId === undefined ? {} : { turnId: active.turnId }),
 		};
 	}
 
