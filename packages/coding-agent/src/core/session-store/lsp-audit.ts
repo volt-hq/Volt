@@ -18,7 +18,7 @@ import { SESSION_STORE_SCHEMA_VERSION } from "./types.ts";
 export const LSP_AUDIT_LIMITS = {
 	maxSessions: 10_000,
 	maxEntries: 100_000,
-	maxBytes: 64 * 1024 * 1024,
+	maxBytes: 256 * 1024 * 1024,
 	maxEntryBytes: 256 * 1024,
 	maxStoreMs: 5_000,
 	maxDurationMs: 30_000,
@@ -70,10 +70,13 @@ export interface LspAuditReport {
 		storesDiscovered: number;
 		storesRead: number;
 		skippedStores: Counts;
+		/** Sessions with at least one window entry read. */
 		sessionsScanned: number;
 		entriesScanned: number;
 		bytesScanned: number;
 		oversizedEntries: number;
+		/** Entries are read newest first: every entry recorded from here to `until` was read. Later than `since` when a limit cut the scan; null when no store was read. */
+		coveredSince: string | null;
 		limitsReached: string[];
 		limits: Record<keyof typeof LSP_AUDIT_LIMITS, number>;
 	};
@@ -320,6 +323,7 @@ async function snapshot(
 				scannedBytes: 0,
 				oversizedEntries: 0,
 				limited: false,
+				truncatedAt: null,
 			}),
 		);
 		worker.once("exit", () => {
@@ -367,6 +371,7 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 			entriesScanned: 0,
 			bytesScanned: 0,
 			oversizedEntries: 0,
+			coveredSince: null,
 			limitsReached: [],
 			limits,
 		},
@@ -407,7 +412,7 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 			copiesRemoved: 0,
 			originalContextUnavailable: 0,
 			definition:
-				"All branches, once per operationId; completedAt selects the window. Prefer a session created before completion, then earliest result timestamp/session creation. If original execution is unavailable, attribute the earliest observed copy and report uncertainty.",
+				"All branches, once per operationId; an operation is in the window when it completed and was recorded there (one still unrecorded at until is not). Prefer a session created before completion, then earliest result timestamp/session creation. If original execution is unavailable, attribute the earliest observed copy and report uncertainty.",
 		},
 	};
 	const coverage = report.coverage;
@@ -473,6 +478,8 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 		const data = await snapshot(
 			{
 				path,
+				since: report.window.since,
+				until: report.window.until,
 				schemaSql: SESSION_STORE_SCHEMA_SQL,
 				schemaId: SESSION_STORE_SCHEMA_ID,
 				schemaVersion: SESSION_STORE_SCHEMA_VERSION,
@@ -505,6 +512,12 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 		coverage.entriesScanned += data.scannedEntries;
 		coverage.bytesScanned += data.scannedBytes;
 		coverage.oversizedEntries += data.oversizedEntries;
+		// Everything after the newest unread entry was read; entries sharing its timestamp may not have been.
+		const coveredSince =
+			data.truncatedAt === null
+				? report.window.since
+				: new Date(Math.max(Date.parse(data.truncatedAt) + 1, since.getTime())).toISOString();
+		if (coverage.coveredSince === null || coveredSince > coverage.coveredSince) coverage.coveredSince = coveredSince;
 		if (data.limited) hitLimit("scan");
 		if (data.oversizedEntries) hitLimit("entry-bytes");
 		const sessions = new Map(data.sessions.map((session) => [session.id, session]));
