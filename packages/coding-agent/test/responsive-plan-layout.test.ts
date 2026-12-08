@@ -179,6 +179,7 @@ function createLayout(options: {
 		layout,
 		inspector,
 		transcript,
+		transcriptRows,
 		controls,
 		splitChanges,
 		preserveScrollbackChanges,
@@ -307,6 +308,42 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(viewport.join("\n")).toContain("Responsive Plan");
 		expect(viewport.at(-1)).toBe("F".repeat(160));
 		for (const line of [...committed, ...live]) expect(visibleWidth(line)).toBeLessThanOrEqual(160);
+	});
+
+	it("keeps finished rows in the split's conversation column until they scroll out, unlike compact flow", () => {
+		const finished = (columns: number) => {
+			const created = createLayout({
+				columns,
+				rows: 24,
+				header: new LinesComponent(["HEADER"]),
+				transcript: new LinesComponent(["PROMPT"]),
+			});
+			created.transcriptRows.addChild(new LinesComponent(["TOOL_CALL", "TOOL_OUTPUT"]));
+			created.transcriptRows.addChild(new LinesComponent(["REPLY"]));
+			return created;
+		};
+
+		// The split fills the screen, so a row committed now would land above it, out of view.
+		const split = finished(160);
+		const frame = renderFrame(split.layout, 160);
+		expect(frame.committed).toEqual([]);
+		const conversation = frame.live.map((line) => stripAnsi(line).slice(0, 80).trimEnd());
+		expect(conversation.slice(0, 5)).toEqual(["HEADER", "PROMPT", "TOOL_CALL", "TOOL_OUTPUT", "REPLY"]);
+
+		// Rows commit once they no longer fit, oldest first, and the column still ends with the newest row.
+		for (let index = 1; index <= 20; index++) split.transcriptRows.addChild(new LinesComponent([`ROW_${index}`]));
+		const overflow = renderFrame(split.layout, 160);
+		expect(overflow.committed.map(stripAnsi)).toEqual(["HEADER", "PROMPT", "TOOL_CALL"]);
+		const column = overflow.live.slice(0, 22).map((line) => stripAnsi(line).slice(0, 80).trimEnd());
+		expect(column[0]).toBe("TOOL_OUTPUT");
+		expect(column.at(-1)).toBe("ROW_20");
+
+		// Compact flow shows committed rows right above its live frame, so final rows commit at once.
+		const compact = finished(100);
+		expect(renderFrame(compact.layout, 100)).toEqual({
+			committed: ["HEADER", "PROMPT", "TOOL_CALL", "TOOL_OUTPUT"],
+			live: ["REPLY", "editor", "F".repeat(100)],
+		});
 	});
 
 	it("uses native fullscreen layout, plan scrolling, and compact resize fallback", async () => {

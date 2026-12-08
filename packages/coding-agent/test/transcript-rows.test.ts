@@ -218,6 +218,25 @@ describe("TranscriptRows scrollback", () => {
 		expect(frame(rows, 10)).toEqual({ live: ["last"], committed: ["tool: running", "notice"], replay: false });
 	});
 
+	it("keeps final rows live while they fit when final rows must not commit first, as the plan split asks", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		rows.addChild(new Row("question"), { key: "question" });
+		rows.addChild(new Row("tool", "output"), { key: "tool" });
+		rows.addChild(new Row("answer"));
+		const take = (budget: number): { live: string[]; committed: string[] } => {
+			const live = [...rows.renderLive(20, budget, { commitFinal: false }).lines];
+			return { live, committed: rows.takeCommitted(20).frames.flatMap((committed) => committed.lines) };
+		};
+		expect(take(10)).toEqual({ live: ["header", "question", "tool", "output", "answer"], committed: [] });
+
+		// Rows above what fits commit, oldest first; a final row that fits only in part commits its first lines.
+		expect(take(2)).toEqual({ live: ["output", "answer"], committed: ["header", "question", "tool"] });
+		expect(take(2)).toEqual({ live: ["output", "answer"], committed: [] });
+
+		// Final rows commit first again once the layout allows it.
+		expect(frame(rows, 10)).toEqual({ live: ["answer"], committed: ["output"], replay: false });
+	});
+
 	it("commits rows that no longer fit whether or not they are final, and the first lines of a taller row", () => {
 		const rows = new TranscriptRows(new Row());
 		rows.addChild(new Row("tool"), { final: () => false });
@@ -275,7 +294,7 @@ describe("TranscriptRows scrollback", () => {
 		const rows = new TranscriptRows(new Row());
 		rows.addChild(new WrappedRow("abcdefghijklmnopqrstuvwx"), { final: () => false });
 		const take = (width: number, budget: number): { live: string[]; committed: string[]; replay: boolean } => {
-			const live = [...rows.renderLive(width, budget, true).lines];
+			const live = [...rows.renderLive(width, budget, { keepScrollback: true }).lines];
 			const commit = rows.takeCommitted(width);
 			return { live, committed: commit.frames.flatMap((committed) => committed.lines), replay: commit.replay };
 		};

@@ -254,7 +254,7 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 			const controls = renderComponents(this.compactComponents, width);
 			const transcriptRows = Math.max(0, rows - controls.lines.length - footerFrame.lines.length);
 			return concatRenderFrames([
-				this.transcript.renderLive(width, transcriptRows, keepScrollback),
+				this.transcript.renderLive(width, transcriptRows, { keepScrollback }),
 				controls,
 				footerFrame,
 			]);
@@ -266,11 +266,11 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 		const controlStart = safeTailStart(controls, mainRows);
 		const visibleControls = sliceRenderFrame(controls, controlStart);
 		const transcriptRows = Math.max(0, mainRows - visibleControls.lines.length);
-		const visibleTranscript = this.transcript.renderLive(
-			dimensions.conversationColumns,
-			transcriptRows,
+		// The split fills the screen, so rows committed now would land above it: final rows stay live while they fit.
+		const visibleTranscript = this.transcript.renderLive(dimensions.conversationColumns, transcriptRows, {
 			keepScrollback,
-		);
+			commitFinal: false,
+		});
 		const padding = createRenderFrame(
 			Array.from({ length: Math.max(0, transcriptRows - visibleTranscript.lines.length) }, () => ""),
 		);

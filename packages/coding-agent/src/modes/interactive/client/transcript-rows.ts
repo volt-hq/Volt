@@ -64,6 +64,20 @@ export interface TranscriptScrollbackOptions {
 	readonly replayNotice?: (width: number) => RenderFrame;
 }
 
+export interface TranscriptLiveOptions {
+	/**
+	 * The renderer keeps scrollback through a resize: the row at the commit point is cut afresh at another width
+	 * instead of scrollback replaying.
+	 */
+	readonly keepScrollback?: boolean;
+	/**
+	 * Final rows commit before the budget is filled, so they show as scrollback right above the live frame. Default
+	 * true. A layout that fills the screen below the live frame, as the plan split does, passes false: committed rows
+	 * would land above the viewport, so final rows stay live until they no longer fit.
+	 */
+	readonly commitFinal?: boolean;
+}
+
 /** What the rows committed to regular mode's scrollback since it last took them. */
 export interface TranscriptCommit {
 	readonly frames: readonly RenderFrame[];
@@ -235,14 +249,19 @@ export class TranscriptRows implements Component {
 
 	/**
 	 * Regular mode's live rows at `width`, at most `budget` lines unless an image would split: rows that are final
-	 * commit first, then rows above what fits, then the first lines of the row that does not fit whole.
+	 * commit first (unless `commitFinal` is false), then rows above what fits, then the first lines of the row that
+	 * does not fit whole.
 	 *
 	 * The lines of the row at the commit point in scrollback hold other content at another width, such as after a
 	 * plan split changed the transcript's width, so scrollback replays at `width`. With `keepScrollback`, as when the
 	 * renderer keeps scrollback through a resize, that row is cut afresh at `width` instead: the start of it in
 	 * scrollback shows again rather than goes missing.
 	 */
-	renderLive(width: number, budget: number, keepScrollback = false): RenderFrame {
+	renderLive(
+		width: number,
+		budget: number,
+		{ keepScrollback = false, commitFinal = true }: TranscriptLiveOptions = {},
+	): RenderFrame {
 		this.syncImageGeneration();
 		this.syncCommitPoint();
 		if (this.partial !== undefined && this.partial.width !== width) {
@@ -250,7 +269,7 @@ export class TranscriptRows implements Component {
 			if (!keepScrollback) this.replaying = true;
 		}
 		const count = this.rows.length + 1;
-		while (this.commitPoint < count - 1 && this.isFinal(this.commitPoint)) this.commitRow(width);
+		if (commitFinal) while (this.commitPoint < count - 1 && this.isFinal(this.commitPoint)) this.commitRow(width);
 
 		const limit = Math.max(0, Math.floor(budget));
 		const frames: RenderFrame[] = [];
