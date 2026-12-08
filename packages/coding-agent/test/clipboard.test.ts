@@ -47,6 +47,7 @@ const mockedSpawn = vi.mocked(spawn);
 const mockedPlatform = vi.mocked(platform);
 
 let originalWrite: typeof process.stdout.write;
+let originalIsTTY: PropertyDescriptor | undefined;
 let stdoutWrites: string[];
 let spawnedProcesses: MockClipboardProcess[];
 
@@ -78,11 +79,16 @@ function osc52Writes(): string[] {
 	return stdoutWrites.filter((write) => write.startsWith("\x1b]52;c;"));
 }
 
+function osc52Write(text: string): string {
+	return `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
+}
+
+function setStdoutIsTTY(isTTY: boolean): void {
+	Object.defineProperty(process.stdout, "isTTY", { configurable: true, value: isTTY });
+}
+
 beforeEach(() => {
 	vi.unstubAllEnvs();
-	vi.stubEnv("SSH_CONNECTION", "");
-	vi.stubEnv("SSH_CLIENT", "");
-	vi.stubEnv("MOSH_CONNECTION", "");
 	vi.stubEnv("TERMUX_VERSION", "");
 	vi.stubEnv("WAYLAND_DISPLAY", "");
 	vi.stubEnv("DISPLAY", "");
@@ -105,6 +111,8 @@ beforeEach(() => {
 		queueMicrotask(() => clipboardProcess.close());
 		return clipboardProcess.child;
 	});
+	originalIsTTY = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
+	setStdoutIsTTY(true);
 	originalWrite = process.stdout.write.bind(process.stdout);
 	process.stdout.write = ((...args: Parameters<typeof process.stdout.write>) => {
 		const [chunk] = args;
@@ -118,6 +126,8 @@ beforeEach(() => {
 
 afterEach(() => {
 	process.stdout.write = originalWrite;
+	if (originalIsTTY) Object.defineProperty(process.stdout, "isTTY", originalIsTTY);
+	else Reflect.deleteProperty(process.stdout, "isTTY");
 	vi.unstubAllEnvs();
 });
 
@@ -179,7 +189,7 @@ describe("readClipboardText", () => {
 });
 
 describe("copyToClipboard", () => {
-	test("waits asynchronously for pbcopy and skips OSC 52 after local success", async () => {
+	test("waits asynchronously for pbcopy and also writes OSC 52", async () => {
 		const clipboardProcess = createMockClipboardProcess();
 		mocks.spawn.mockReturnValue(clipboardProcess.child);
 
@@ -198,17 +208,38 @@ describe("copyToClipboard", () => {
 		expect(clipboardProcess.input()).toBe("hello");
 		clipboardProcess.close();
 		await expect(copy).resolves.toBeUndefined();
-		expect(osc52Writes()).toHaveLength(0);
+		expect(osc52Writes()).toEqual([osc52Write("hello")]);
 	});
 
-	test("remote macOS success writes pbcopy and OSC 52", async () => {
-		vi.stubEnv("SSH_CONNECTION", "client server");
+	test("Windows success writes clip and OSC 52", async () => {
+		mockedPlatform.mockReturnValue("win32");
 
 		await copyToClipboard("hello");
 
-		expect(mockedSpawn).toHaveBeenCalledWith("pbcopy", [], expect.any(Object));
+		expect(mockedSpawn.mock.calls.map(([command]) => command)).toEqual(["clip"]);
 		expect(spawnedProcesses[0]?.input()).toBe("hello");
-		expect(osc52Writes()).toHaveLength(1);
+		expect(osc52Writes()).toEqual([osc52Write("hello")]);
+	});
+
+	test("skips OSC 52 when stdout is not a terminal", async () => {
+		setStdoutIsTTY(false);
+
+		await copyToClipboard("hello");
+
+		expect(spawnedProcesses[0]?.input()).toBe("hello");
+		expect(osc52Writes()).toHaveLength(0);
+	});
+
+	test("fails when native tools fail and stdout is not a terminal", async () => {
+		setStdoutIsTTY(false);
+		mocks.spawn.mockImplementation(() => {
+			const clipboardProcess = createMockClipboardProcess();
+			queueMicrotask(() => clipboardProcess.close(1));
+			return clipboardProcess.child;
+		});
+
+		await expect(copyToClipboard("hello")).rejects.toThrow("Failed to copy to clipboard");
+		expect(osc52Writes()).toHaveLength(0);
 	});
 
 	test("runs the Wayland probe asynchronously before writing", async () => {
@@ -241,7 +272,7 @@ describe("copyToClipboard", () => {
 		await expect(copy).resolves.toBeUndefined();
 		expect(mockedSpawn).toHaveBeenCalledWith("wl-copy", [], expect.any(Object));
 		expect(spawnedProcesses[0]?.input()).toBe("hello");
-		expect(osc52Writes()).toHaveLength(0);
+		expect(osc52Writes()).toEqual([osc52Write("hello")]);
 	});
 
 	test("preserves Termux, Wayland, and X11 writer fallback order", async () => {
@@ -272,7 +303,7 @@ describe("copyToClipboard", () => {
 			"hello",
 			"hello",
 		]);
-		expect(osc52Writes()).toHaveLength(0);
+		expect(osc52Writes()).toEqual([osc52Write("hello")]);
 	});
 
 	test("cleans up a timed-out writer and uses OSC 52 fallback", async () => {
@@ -299,6 +330,13 @@ describe("copyToClipboard", () => {
 		await copyToClipboard("hello");
 
 		expect(osc52Writes()).toHaveLength(1);
+	});
+
+	test("native success still copies payloads too large for OSC 52", async () => {
+		await expect(copyToClipboard("x".repeat(80_000))).resolves.toBeUndefined();
+
+		expect(spawnedProcesses[0]?.input()).toHaveLength(80_000);
+		expect(osc52Writes()).toHaveLength(0);
 	});
 
 	test("does not emit oversized OSC 52 payloads", async () => {
