@@ -42,6 +42,23 @@ class CachedRow extends Row {
 	}
 }
 
+/** A row of `text` wrapped at the render width, as a message is. */
+class WrappedRow implements Component {
+	text: string;
+
+	constructor(text: string) {
+		this.text = text;
+	}
+
+	render(width: number): RenderFrame {
+		const lines: string[] = [];
+		for (let start = 0; start < this.text.length; start += width) lines.push(this.text.slice(start, start + width));
+		return createRenderFrame(lines);
+	}
+
+	invalidate(): void {}
+}
+
 /** Regular mode's frame: the live lines in `budget`, then the lines committed to scrollback during it. */
 function frame(rows: TranscriptRows, budget: number): { live: string[]; committed: string[]; replay: boolean } {
 	const live = [...rows.renderLive(20, budget).lines];
@@ -226,6 +243,45 @@ describe("TranscriptRows scrollback", () => {
 
 		streaming.lines = ["chunk 1", "chunk 2"];
 		expect(frame(rows, 1)).toEqual({ live: ["chunk 2"], committed: [], replay: false });
+	});
+
+	it("replays scrollback when the row cut at the commit point renders at another width, as a plan split changes it", () => {
+		const rows = new TranscriptRows(new Row());
+		const streaming = new WrappedRow("abcdefghijklmnopqrstuvwx");
+		rows.addChild(streaming, { final: () => false });
+		const take = (width: number, budget: number): { live: string[]; committed: string[]; replay: boolean } => {
+			const live = [...rows.renderLive(width, budget).lines];
+			const commit = rows.takeCommitted(width);
+			return { live, committed: commit.frames.flatMap((committed) => committed.lines), replay: commit.replay };
+		};
+		expect(take(8, 1)).toEqual({ live: ["qrstuvwx"], committed: ["abcdefgh", "ijklmnop"], replay: false });
+
+		// Narrower: the lines in scrollback cover less of the row than before, so none repeat live.
+		expect(take(4, 1)).toEqual({
+			live: ["uvwx"],
+			committed: ["abcd", "efgh", "ijkl", "mnop", "qrst"],
+			replay: true,
+		});
+
+		// Wider: the lines in scrollback cover more of the row than before, so none go missing.
+		expect(take(12, 1)).toEqual({ live: ["mnopqrstuvwx"], committed: ["abcdefghijkl"], replay: true });
+
+		// At an unchanged width, the row keeps committing its first lines without a replay.
+		streaming.text += "yz";
+		expect(take(12, 1)).toEqual({ live: ["yz"], committed: ["mnopqrstuvwx"], replay: false });
+	});
+
+	it("cuts the row at the commit point afresh at another width when scrollback must stay, repeating rather than losing lines", () => {
+		const rows = new TranscriptRows(new Row());
+		rows.addChild(new WrappedRow("abcdefghijklmnopqrstuvwx"), { final: () => false });
+		const take = (width: number, budget: number): { live: string[]; committed: string[]; replay: boolean } => {
+			const live = [...rows.renderLive(width, budget, true).lines];
+			const commit = rows.takeCommitted(width);
+			return { live, committed: commit.frames.flatMap((committed) => committed.lines), replay: commit.replay };
+		};
+		expect(take(12, 1)).toEqual({ live: ["mnopqrstuvwx"], committed: ["abcdefghijkl"], replay: false });
+		expect(take(8, 1)).toEqual({ live: ["qrstuvwx"], committed: ["abcdefgh", "ijklmnop"], replay: false });
+		expect(take(8, 1)).toEqual({ live: ["qrstuvwx"], committed: [], replay: false });
 	});
 
 	it("replays the newest committed rows up to the cap, under a notice when older rows were left out", () => {

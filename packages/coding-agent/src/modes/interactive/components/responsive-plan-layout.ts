@@ -137,6 +137,7 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 	private readonly fullscreenRoot: VStack;
 	private lastSplit: boolean | undefined;
 	private lastWidth: number | undefined;
+	private lastRows: number | undefined;
 
 	constructor(options: {
 		planning: PlanningState;
@@ -244,11 +245,19 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 		const dimensions = getResponsivePlanDimensions(width, rows, this.planning);
 		this.syncSplit(dimensions !== undefined, this.lastWidth === width);
 		this.lastWidth = width;
+		// The main screen replays scrollback for a row resize except where it keeps it (Termux, whose keyboard resizes
+		// the rows), so the transcript must not replay for the width a split change gives it then.
+		const keepScrollback = this.lastRows !== undefined && this.lastRows !== rows;
+		this.lastRows = rows;
 		const footerFrame = this.footer.render(width);
 		if (!dimensions) {
 			const controls = renderComponents(this.compactComponents, width);
 			const transcriptRows = Math.max(0, rows - controls.lines.length - footerFrame.lines.length);
-			return concatRenderFrames([this.transcript.renderLive(width, transcriptRows), controls, footerFrame]);
+			return concatRenderFrames([
+				this.transcript.renderLive(width, transcriptRows, keepScrollback),
+				controls,
+				footerFrame,
+			]);
 		}
 
 		const mainRows = Math.max(0, rows - footerFrame.lines.length);
@@ -257,7 +266,11 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 		const controlStart = safeTailStart(controls, mainRows);
 		const visibleControls = sliceRenderFrame(controls, controlStart);
 		const transcriptRows = Math.max(0, mainRows - visibleControls.lines.length);
-		const visibleTranscript = this.transcript.renderLive(dimensions.conversationColumns, transcriptRows);
+		const visibleTranscript = this.transcript.renderLive(
+			dimensions.conversationColumns,
+			transcriptRows,
+			keepScrollback,
+		);
 		const padding = createRenderFrame(
 			Array.from({ length: Math.max(0, transcriptRows - visibleTranscript.lines.length) }, () => ""),
 		);

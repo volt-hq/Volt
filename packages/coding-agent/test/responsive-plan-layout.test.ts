@@ -45,6 +45,22 @@ class LinesComponent implements Component {
 	invalidate(): void {}
 }
 
+/** Text wrapped at the render width, as a message is. */
+class WrappedLines extends LinesComponent {
+	private readonly text: string;
+
+	constructor(text: string) {
+		super([]);
+		this.text = text;
+	}
+
+	override render(width: number): RenderFrame {
+		const lines: string[] = [];
+		for (let start = 0; start < this.text.length; start += width) lines.push(this.text.slice(start, start + width));
+		return createRenderFrame(lines);
+	}
+}
+
 class FullWidthFooter implements Component {
 	render(width: number): RenderFrame {
 		return createRenderFrame(["F".repeat(width)]);
@@ -928,5 +944,32 @@ describe("ResponsivePlanLayoutComponent", () => {
 		layout.render(160).lines;
 		expect(splitChanges).toEqual([true, false]);
 		expect(preserveScrollbackChanges).toEqual([true, true]);
+	});
+
+	it("replays scrollback at the new transcript width when a state-only split change finds a tall row partly committed", () => {
+		const compactPlanning: PlanningState = { mode: "plan", plan: null };
+		const splitPlanning: PlanningState = { mode: "plan", plan: plan("draft") };
+		const text = Array.from({ length: 6000 }, (_, index) => String.fromCharCode(97 + (index % 26))).join("");
+		const { layout, inspector } = createLayout({
+			columns: 160,
+			rows: 24,
+			planning: compactPlanning,
+			transcript: new WrappedLines(text),
+		});
+		// Each frame shows 22 transcript rows above the editor and footer; the split pads the conversation column.
+		const transcriptText = (columns: number): { text: string; replay: boolean } => {
+			const live = layout.render(160).lines.slice(0, 22);
+			const commit = layout.takeCommitted(160);
+			const committed = commit.frames.flatMap((frame) => frame.lines);
+			const shown = live.map((line) => stripAnsi(line).slice(0, columns).trimEnd());
+			return { text: [...committed, ...shown].join(""), replay: commit.replay };
+		};
+		expect(transcriptText(160)).toEqual({ text, replay: false });
+
+		layout.setPlanning(splitPlanning);
+		inspector.setPlanning(splitPlanning);
+		const columns = getResponsivePlanDimensions(160, 24, splitPlanning)!.conversationColumns;
+		expect(columns).toBeLessThan(160);
+		expect(transcriptText(columns)).toEqual({ text, replay: true });
 	});
 });

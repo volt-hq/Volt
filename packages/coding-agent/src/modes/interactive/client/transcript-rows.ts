@@ -144,8 +144,8 @@ export class TranscriptRows implements Component {
 	private commitPoint = 0;
 	/** Rows were added or removed since the commit point was found. */
 	private commitPointStale = true;
-	/** The row at the commit point whose first `lines` lines are in scrollback already. */
-	private partial: { readonly key: string; readonly lines: number } | undefined;
+	/** The row at the commit point whose first `lines` lines, rendered at `width`, are in scrollback already. */
+	private partial: { readonly key: string; readonly lines: number; readonly width: number } | undefined;
 	/** Frames committed since regular mode last took them. */
 	private pending: RenderFrame[] = [];
 	/** The next take redraws scrollback from scratch. */
@@ -236,10 +236,19 @@ export class TranscriptRows implements Component {
 	/**
 	 * Regular mode's live rows at `width`, at most `budget` lines unless an image would split: rows that are final
 	 * commit first, then rows above what fits, then the first lines of the row that does not fit whole.
+	 *
+	 * The lines of the row at the commit point in scrollback hold other content at another width, such as after a
+	 * plan split changed the transcript's width, so scrollback replays at `width`. With `keepScrollback`, as when the
+	 * renderer keeps scrollback through a resize, that row is cut afresh at `width` instead: the start of it in
+	 * scrollback shows again rather than goes missing.
 	 */
-	renderLive(width: number, budget: number): RenderFrame {
+	renderLive(width: number, budget: number, keepScrollback = false): RenderFrame {
 		this.syncImageGeneration();
 		this.syncCommitPoint();
+		if (this.partial !== undefined && this.partial.width !== width) {
+			this.partial = undefined;
+			if (!keepScrollback) this.replaying = true;
+		}
 		const count = this.rows.length + 1;
 		while (this.commitPoint < count - 1 && this.isFinal(this.commitPoint)) this.commitRow(width);
 
@@ -269,7 +278,7 @@ export class TranscriptRows implements Component {
 			} else {
 				const key = this.keyAt(position);
 				if (!this.replaying) this.pending.push(sliceRenderFrame(overflowing, 0, cut));
-				this.partial = { key, lines: (this.partial?.key === key ? this.partial.lines : 0) + cut };
+				this.partial = { key, lines: (this.partial?.key === key ? this.partial.lines : 0) + cut, width };
 				frames.push(sliceRenderFrame(overflowing, cut));
 			}
 		}
