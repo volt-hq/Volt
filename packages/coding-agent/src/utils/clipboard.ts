@@ -124,11 +124,11 @@ export async function readClipboardText(): Promise<string | null> {
 	return readClipboardCommand("xsel", ["--clipboard", "--output"]);
 }
 
-function isRemoteSession(env: NodeJS.ProcessEnv = process.env): boolean {
-	return Boolean(env.SSH_CONNECTION || env.SSH_CLIENT || env.MOSH_CONNECTION);
-}
-
 function emitOsc52(text: string): boolean {
+	// Escape bytes only reach a terminal through a TTY; on a pipe (RPC, print mode) they corrupt the output.
+	if (!process.stdout.isTTY) {
+		return false;
+	}
 	const encoded = Buffer.from(text).toString("base64");
 	if (encoded.length > MAX_OSC52_ENCODED_LENGTH) {
 		return false;
@@ -137,12 +137,17 @@ function emitOsc52(text: string): boolean {
 	return true;
 }
 
+/**
+ * Copy text with the platform clipboard tools and also with OSC 52.
+ *
+ * Platform tools write the clipboard of the machine Volt runs on. OSC 52 asks the terminal to write the
+ * clipboard of the machine displaying it. Those differ when Volt runs remotely, which is not always
+ * detectable (SSH sets environment variables; remote multiplexer panes may not), so both are sent.
+ */
 export async function copyToClipboard(text: string): Promise<void> {
 	let copied = false;
 
 	const p = platform();
-
-	const remote = isRemoteSession();
 
 	if (!copied) {
 		try {
@@ -189,12 +194,9 @@ export async function copyToClipboard(text: string): Promise<void> {
 		}
 	}
 
-	if (remote || !copied) {
-		const osc52Copied = emitOsc52(text);
-		copied = copied || osc52Copied;
-	}
+	const osc52Copied = emitOsc52(text);
 
-	if (!copied) {
+	if (!copied && !osc52Copied) {
 		throw new Error("Failed to copy to clipboard");
 	}
 }
