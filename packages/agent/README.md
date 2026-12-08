@@ -120,7 +120,7 @@ admission.completion; // completed | failed | withdrawn
 - `input.prepared` is delivered instead of `message` (templates, input hooks). `input.attachments` are delivered right after the user message, in the same batch.
 - `reserve()` claims the idle conversation for one turn while the host prepares input. Pass it as `prompt(input, { reservation })`, or call `reservation.cancel()`.
 - `admitInput(command, input, { deliver: false })` records input the host runs itself. Call `markInputStarted(id)` before running it, then `settleClientInput(id, outcome)`. A started input without an outcome is never run again.
-- `queueMessages(kind, messages)` queues host messages as one durable input with a host origin.
+- `queueMessages(kind, messages, { wake? })` queues host messages as one durable input with a host origin. A quiet steer (`wake: false`) rides a request a turn makes anyway and never starts or extends a turn.
 - `clearQueue()` withdraws every queued steer and follow-up and returns them.
 - `continue()` runs a turn over pending input, a paused continuation, or a context that ends with input.
 

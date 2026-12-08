@@ -16,6 +16,8 @@ export interface AuditSnapshotOptions {
 	maxEntryBytes: number;
 	/** Read only the sessions whose `session_cwd_index.cwd_key` is this canonical cwd; null reads every session. */
 	cwdKey: string | null;
+	/** The custom entry type recording deferred automatic checks; read with role `lspDeferredCheck`. */
+	deferredCheckEntryType: string;
 }
 
 export interface AuditSession {
@@ -151,11 +153,12 @@ export function runLspAuditSnapshot(loadBuiltin: (name: string) => unknown): voi
 			"SELECT ordinal, length(CAST(payload_json AS BLOB)) AS bytes FROM entries WHERE session_id = ? AND ordinal > ? ORDER BY ordinal LIMIT 256",
 		);
 		const entry = db.prepare(`SELECT session_id AS sessionId, ordinal, timestamp,
-			json_extract(payload_json, '$.message.role') AS role,
+			CASE WHEN entry_type = 'custom' AND json_extract(payload_json, '$.customType') = ?
+			THEN 'lspDeferredCheck' ELSE json_extract(payload_json, '$.message.role') END AS role,
 			json_extract(payload_json, '$.message.toolName') AS toolName,
-			json_extract(payload_json, '$.message.toolCallId') AS toolCallId,
-			CASE WHEN length(json_extract(payload_json, '$.message.details.lsp')) <= 4096
-			THEN json_extract(payload_json, '$.message.details.lsp') END AS lsp,
+			COALESCE(json_extract(payload_json, '$.message.toolCallId'), json_extract(payload_json, '$.data.toolCallId')) AS toolCallId,
+			CASE WHEN length(COALESCE(json_extract(payload_json, '$.message.details.lsp'), json_extract(payload_json, '$.data.lsp'))) <= 4096
+			THEN COALESCE(json_extract(payload_json, '$.message.details.lsp'), json_extract(payload_json, '$.data.lsp')) END AS lsp,
 			CASE WHEN json_extract(payload_json, '$.message.role') = 'assistant' THEN
 			(SELECT json_group_array(json_extract(value, '$.name')) FROM json_each(payload_json, '$.message.content')
 			 WHERE json_extract(value, '$.type') = 'toolCall') ELSE '[]' END AS calls
@@ -180,9 +183,14 @@ export function runLspAuditSnapshot(loadBuiltin: (name: string) => unknown): voi
 						continue;
 					}
 					result.scannedBytes += Number(row.bytes);
-					const value = entry.get(session.id, ordinal);
+					const value = entry.get(options.deferredCheckEntryType, session.id, ordinal);
 					if (!value) continue;
-					if (value.role === "toolResult" || value.role === "assistant" || value.role === "bashExecution") {
+					if (
+						value.role === "toolResult" ||
+						value.role === "assistant" ||
+						value.role === "bashExecution" ||
+						value.role === "lspDeferredCheck"
+					) {
 						result.entries.push({ ...value, calls: JSON.parse(String(value.calls)) } as unknown as AuditEntry);
 					}
 				}

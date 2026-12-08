@@ -405,6 +405,14 @@ export interface ConversationAdmitOptions {
 	readonly deliver: false;
 }
 
+export interface ConversationQueueMessagesOptions {
+	/**
+	 * Queue quietly (steer only): the messages ride a request a turn makes
+	 * anyway and never start or extend a turn themselves.
+	 */
+	readonly wake?: false;
+}
+
 export type ConversationInputOutcome =
 	/** The input's user message committed and the turn that delivered it settled. */
 	| { readonly state: "completed"; readonly entryId: string; readonly ordinal: number }

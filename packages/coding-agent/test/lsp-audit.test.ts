@@ -283,6 +283,48 @@ describe("offline LSP audit", () => {
 		expect(report.latencyMs.baselineCollection).toEqual({ samples: 2, p50: 40, p95: 750 });
 	});
 
+	it("reports pending inline checks and their deferred completions separately", async () => {
+		const { db, cwd, sessionDir } = fixture();
+		session(db, "root", cwd);
+		const automatic = { trigger: "edit", action: "diagnostics", language: "python", server: "python" } as const;
+		result(
+			db,
+			"root",
+			1,
+			"edit",
+			operation("pending", { ...automatic, outcome: "pending", reason: "inline-budget" }),
+		);
+		result(db, "root", 2, "edit", operation("inline", { ...automatic, outcome: "empty", reason: "current-pull" }));
+		const deferred = {
+			type: "custom",
+			id: "root-3",
+			parentId: null,
+			timestamp: completedAt,
+			customType: "lsp_deferred_check",
+			data: {
+				toolCallId: "root-1",
+				lsp: operation("late", {
+					...automatic,
+					outcome: "success",
+					reason: "current-publication",
+					durationMs: 1800,
+					diagnosticCount: 2,
+					source: "push",
+					deferredFrom: "pending",
+				}),
+			},
+		};
+		db.prepare(
+			"INSERT INTO entries (session_id, entry_id, ordinal, entry_type, timestamp, is_host_only, payload_json) VALUES (?, ?, ?, 'custom', ?, 1, ?)",
+		).run("root", deferred.id, 3, completedAt, JSON.stringify(deferred));
+		const report = await auditLsp({ cwd, sessionDir, now });
+		expect(report.totals).toMatchObject({ operations: 3, automatic: 3, diagnosticCount: 2 });
+		expect(report.byDelivery.inline).toMatchObject({ operations: 2, outcomes: { pending: 1, empty: 1 } });
+		expect(report.byDelivery.deferred).toMatchObject({ operations: 1, outcomes: { success: 1 } });
+		expect(report.utilization.withAutomaticLsp).toBe(1);
+		expect(formatLspAudit(report)).toContain("Delivery deferred: 1");
+	});
+
 	it("reads active WAL without checkpointing, modifying durable data, or changing permissions", async () => {
 		const { db, cwd, sessionDir } = fixture();
 		db.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0");

@@ -92,6 +92,7 @@ import {
 	type ConversationPromptCacheRefreshResult,
 	type ConversationPromptOptions,
 	type ConversationQueue,
+	type ConversationQueueMessagesOptions,
 	type ConversationQueueModes,
 	type ConversationRequestBoundary,
 	type ConversationRequestContext,
@@ -647,16 +648,26 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/**
 	 * Queue host messages (extension messages, notices, checkpoints) as one
 	 * durable input with a host origin; a turn delivers them as one batch.
+	 * A quiet steer (`wake: false`) never starts or extends a turn.
 	 */
 	async queueMessages(
 		kind: "steer" | "followUp",
 		messages: readonly AgentMessage[],
+		options: ConversationQueueMessagesOptions = {},
 	): Promise<ConversationInputAdmission> {
 		this.assertActive();
 		if (messages.length === 0) throw new ConversationError("invalid_argument", "A delivery needs a message");
+		const quiet = options.wake === false;
+		if (quiet && kind !== "steer") throw new ConversationError("invalid_argument", "Only a steer can be quiet");
 		const owned = cloneAgentMessages(messages).map(withoutClientMessageId);
 		const command = kind === "steer" ? "steer" : "follow_up";
-		const queuedInput = { delivery: command, message: "", images: [], messages: owned };
+		const queuedInput = {
+			delivery: command,
+			message: "",
+			images: [],
+			messages: owned,
+			...(quiet ? { wake: false as const } : {}),
+		};
 		if (!Check(ClientInputQueuedPayloadSchema, queuedInput)) {
 			throw new ConversationError("invalid_argument", "Host messages must be log messages");
 		}
@@ -666,14 +677,19 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			const entries = await this.commitInLane((drafts) => {
 				this.addHostInput(drafts, clientMessageId, digest, queuedInput);
 			});
-			this.enqueueDelivery(kind, owned, { kind, clientMessageId, requestInput: false });
+			this.enqueueDelivery(kind, owned, {
+				kind,
+				clientMessageId,
+				requestInput: false,
+				...(quiet ? { wake: false } : {}),
+			});
 			return {
 				clientMessageId,
 				ordinals: entries.map((entry) => entry.ordinal),
 				completion: this.createWaiter(clientMessageId).promise,
 			};
 		});
-		this.startTurnForQueuedInput();
+		if (!quiet) this.startTurnForQueuedInput();
 		return admission;
 	}
 

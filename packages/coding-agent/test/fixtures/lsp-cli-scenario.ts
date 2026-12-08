@@ -339,6 +339,8 @@ export async function runLspCliScenario(scenario: LspCliScenario, signal?: Abort
 					...(scenario === "global-disabled" || scenario === "server-enabled" ? { autoDiagnostics: false } : {}),
 					settleMs: 500,
 					firstSettleMs: 2000,
+					// These scenarios assert inline tool-result evidence; deferred delivery has its own regression.
+					inlineDiagnosticsMs: 30_000,
 					idleShutdownMs: 0,
 					severity: "warning",
 					servers: {

@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { ENV_SESSION_DIR, expandTildePath } from "../../config.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
-import type { LspOperationMetadata } from "../lsp/outcome.ts";
+import { LSP_DEFERRED_CHECK_ENTRY_TYPE, type LspOperationMetadata } from "../lsp/outcome.ts";
 import { getDefaultSessionDirPath } from "../session-manager.ts";
 import {
 	type AuditEntry,
@@ -92,6 +92,8 @@ export interface LspAuditReport {
 	byLanguage: Record<string, LspAuditTotals>;
 	byDay: Record<string, LspAuditTotals>;
 	byCohort: Record<"root" | "subagent", LspAuditTotals>;
+	/** Inline: recorded in the tool result (an automatic check that outlived the inline wait is `pending`). Deferred: that check's own completion. */
+	byDelivery: Record<"inline" | "deferred", LspAuditTotals>;
 	latencyMs: {
 		all: Percentiles;
 		cold: Percentiles;
@@ -133,10 +135,11 @@ const outcomes = new Set([
 	"cancelled",
 	"request-failed",
 	"edit-failed",
+	"pending",
 ]);
 const freshnessValues = new Set(["fresh", "unverified", "stale", "unknown"]);
 const sources = new Set(["pull", "push", "cache", "none"]);
-const baselineSources = new Set(["publication", "collection", "new-file", "unavailable"]);
+const baselineSources = new Set(["publication", "collection", "new-file", "carried", "unavailable"]);
 
 function totals(): LspAuditTotals {
 	return {
@@ -187,7 +190,9 @@ function metadata(value: string | null): LspOperationMetadata | undefined {
 		!["explicit", "edit", "write"].includes(String(data.trigger)) ||
 		!outcomes.has(String(data.outcome)) ||
 		!freshnessValues.has(String(data.freshness)) ||
-		!sources.has(String(data.source))
+		!sources.has(String(data.source)) ||
+		(data.deferredFrom !== undefined &&
+			(typeof data.deferredFrom !== "string" || data.deferredFrom.length === 0 || data.deferredFrom.length > 128))
 	)
 		return undefined;
 	if (
@@ -381,6 +386,7 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 		byLanguage: {},
 		byDay: {},
 		byCohort: { root: totals(), subagent: totals() },
+		byDelivery: { inline: totals(), deferred: totals() },
 		latencyMs: {
 			all: percentiles([]),
 			cold: percentiles([]),
@@ -475,6 +481,7 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 				maxBytes: limits.maxBytes - coverage.bytesScanned,
 				maxEntryBytes: limits.maxEntryBytes,
 				cwdKey,
+				deferredCheckEntryType: LSP_DEFERRED_CHECK_ENTRY_TYPE,
 			},
 			Math.min(limits.maxStoreMs, remainingMs),
 			options.signal,
@@ -510,7 +517,8 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 			const sessionKey = `${directory}\0${session.id}`;
 			const inScope = scopeCache.get(session.cwd) === true;
 			const cohort = session.origin === "subagent" ? "subagent" : "root";
-			const operation = entry.role === "toolResult" ? metadata(entry.lsp) : undefined;
+			const operation =
+				entry.role === "toolResult" || entry.role === "lspDeferredCheck" ? metadata(entry.lsp) : undefined;
 			if (operation) {
 				if (!inWindow(operation.completedAt)) continue;
 				const candidate: Candidate = {
@@ -566,6 +574,11 @@ export async function auditLsp(options: LspAuditOptions = {}): Promise<LspAuditR
 		}
 		accumulate(report.totals, operation, limits.maxGroups);
 		accumulate(report.byCohort[cohort], operation, limits.maxGroups);
+		accumulate(
+			report.byDelivery[operation.deferredFrom === undefined ? "inline" : "deferred"],
+			operation,
+			limits.maxGroups,
+		);
 		for (const [groups, rawKey] of [
 			[report.byAction, operation.action],
 			[report.byLanguage, operation.language],

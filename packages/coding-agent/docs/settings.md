@@ -407,6 +407,7 @@ See [LSP Diagnostics](lsp.md) for the full reference, including built-in server 
 | `lsp.servers` | object | built-ins | Server definitions keyed by name, merged over the built-in defaults. Command paths and root discovery are confined to the canonical project workspace |
 | `lsp.settleMs` | number | `1500` | How long to wait for published diagnostics after a change |
 | `lsp.firstSettleMs` | number | `10000` | Wait window for the first diagnostics from a freshly started server |
+| `lsp.inlineDiagnosticsMs` | number | `500` | How long an `edit`/`write` result waits for automatic diagnostics; later findings arrive as a separate message |
 | `lsp.idleShutdownMs` | number | `600000` | Shut down servers idle for this long; `0` disables |
 | `lsp.traceFile` | string | | Append LSP protocol traffic, server stderr, and launch context to this file; relative paths resolve from the canonical project workspace |
 | `lsp.maxDiagnostics` | number | `20` | Maximum diagnostics reported per tool call |

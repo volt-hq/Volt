@@ -62,6 +62,7 @@ export function formatLspAudit(report: LspAuditReport): string {
 		["Language", report.byLanguage],
 		["Day", report.byDay],
 		["Cohort", report.byCohort],
+		["Delivery", report.byDelivery],
 	] as const) {
 		for (const [key, value] of Object.entries(groups))
 			lines.push(

@@ -6,6 +6,8 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import type { LspOperationMetadata } from "../lsp/outcome.ts";
 import {
 	collectToolDiagnostics,
+	PENDING_DIAGNOSTICS_TEXT,
+	type ToolDiagnosticsDeferral,
 	type ToolDiagnosticsProvider,
 	type ToolMutationBaseline,
 } from "./diagnostics-provider.ts";
@@ -55,6 +57,8 @@ export interface WriteToolOptions {
 	operations?: WriteOperations;
 	/** Optional post-write diagnostics provider (e.g. LSP). Failures are ignored. */
 	diagnosticsProvider?: ToolDiagnosticsProvider;
+	/** Where checks that outlive the inline wait report; without one, the result waits for the whole check. */
+	diagnosticsDeferral?: ToolDiagnosticsDeferral;
 	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
 	shellPath?: string;
 }
@@ -74,7 +78,7 @@ export function createWriteToolDefinition(
 		promptGuidelines: ["Use write only for new files or complete rewrites."],
 		parameters: writeSchema,
 		async execute(
-			_toolCallId,
+			toolCallId,
 			{ path, content }: { path: string; content: string },
 			signal?: AbortSignal,
 			_onUpdate?,
@@ -110,19 +114,18 @@ export function createWriteToolDefinition(
 				await ops.writeFile(absolutePath, content);
 				throwIfAborted();
 
-				const { diagnostics, lsp } = await collectToolDiagnostics(
+				const { diagnostics, lsp, pending } = await collectToolDiagnostics(
 					options?.diagnosticsProvider,
 					absolutePath,
 					content,
-					before,
-					"write",
-					signal,
+					{ trigger: "write", before, signal, toolCallId, path, deferral: options?.diagnosticsDeferral },
 				);
 
 				return {
 					content: [
 						{ type: "text", text: `Successfully wrote ${content.length} bytes to ${path}` },
 						...(diagnostics ? [{ type: "text" as const, text: `Diagnostics:\n${diagnostics}` }] : []),
+						...(pending ? [{ type: "text" as const, text: PENDING_DIAGNOSTICS_TEXT }] : []),
 					],
 					details: { lsp, ...(diagnostics ? { diagnostics } : {}) },
 				};

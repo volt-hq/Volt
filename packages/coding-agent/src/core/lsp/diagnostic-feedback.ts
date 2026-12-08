@@ -8,6 +8,8 @@ export const MAX_FEEDBACK_FILES = 256;
 export const MAX_FEEDBACK_FINGERPRINTS = 4096;
 export const MAX_AUTOMATIC_REPORT_BYTES = 8 * 1024;
 const MAX_CROSS_FILE_REPORTS = 5;
+/** Reports whose emitted findings stay retractable; the oldest is forgotten first. */
+const MAX_RETRACTABLE_REPORTS = 64;
 
 export interface DiagnosticFeedbackSnapshot {
 	path: string;
@@ -68,10 +70,35 @@ function label(snapshot: DiagnosticFeedbackSnapshot, mode: "new" | "unbaselined"
 export class LspDiagnosticFeedback {
 	private files = new Map<string, Delivery>();
 	private fingerprintCount = 0;
+	/** Findings each recent report emitted, and the files whose pre-existing summary it settled, by sequence. */
+	private emitted = new Map<
+		number,
+		{ findings: Array<{ key: string; hash: string; confidence: string }>; summarized: string[] }
+	>();
 
 	clear(): void {
 		this.files.clear();
 		this.fingerprintCount = 0;
+		this.emitted.clear();
+	}
+
+	/**
+	 * Make the findings report `sequence` emitted reportable again: the report
+	 * was never shown. Findings a later report re-emitted stay delivered.
+	 */
+	retract(sequence: number): void {
+		const report = this.emitted.get(sequence);
+		this.emitted.delete(sequence);
+		for (const { key, hash, confidence } of report?.findings ?? []) {
+			const delivery = this.files.get(key);
+			if (delivery?.fingerprints.get(hash) !== confidence) continue;
+			delivery.fingerprints.delete(hash);
+			this.fingerprintCount--;
+		}
+		for (const key of report?.summarized ?? []) {
+			const delivery = this.files.get(key);
+			if (delivery) delivery.summarized = false;
+		}
 	}
 
 	forget(serverKey: string, path?: string): void {
@@ -104,6 +131,8 @@ export class LspDiagnosticFeedback {
 		let emitted = 0;
 		let otherFiles = 0;
 		let omitted = 0;
+		const delivered: Array<{ key: string; hash: string; confidence: string }> = [];
+		const summarized: string[] = [];
 		const append = (text: string): boolean => {
 			const size = Buffer.byteLength(text) + (lines.length ? 1 : 0);
 			// Reserve space for an explicit truncation notice, regardless of message/path size.
@@ -198,14 +227,21 @@ export class LspDiagnosticFeedback {
 				if (baseline) continue;
 				if (!delivery.fingerprints.has(hash)) this.fingerprintCount++;
 				delivery.fingerprints.set(hash, confidence);
+				delivered.push({ key, hash, confidence });
 			}
 			if (baseline && recovery && !append(recovery)) omitted++;
 			// After a report for the mutated file, every current finding was listed,
 			// summarized, or covered by a truncation notice; later edits summarize nothing.
 			if (!snapshot.otherFile) {
-				if (!summary || append(summary)) delivery.summarized = true;
-				else omitted++;
+				if (!summary || append(summary)) {
+					if (!delivery.summarized) summarized.push(key);
+					delivery.summarized = true;
+				} else omitted++;
 			}
+		}
+		if (delivered.length || summarized.length) {
+			this.emitted.set(sequence, { findings: delivered, summarized });
+			if (this.emitted.size > MAX_RETRACTABLE_REPORTS) this.emitted.delete(this.emitted.keys().next().value!);
 		}
 		while (this.files.size > MAX_FEEDBACK_FILES || this.fingerprintCount > MAX_FEEDBACK_FINGERPRINTS) {
 			this.remove(this.files.keys().next().value!);

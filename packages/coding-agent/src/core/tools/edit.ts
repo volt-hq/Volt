@@ -4,7 +4,12 @@ import { access as fsAccess, readFile as fsReadFile, writeFile as fsWriteFile } 
 import { type Static, Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { LspOperationMetadata } from "../lsp/outcome.ts";
-import { collectToolDiagnostics, type ToolDiagnosticsProvider } from "./diagnostics-provider.ts";
+import {
+	collectToolDiagnostics,
+	PENDING_DIAGNOSTICS_TEXT,
+	type ToolDiagnosticsDeferral,
+	type ToolDiagnosticsProvider,
+} from "./diagnostics-provider.ts";
 import {
 	applyEditsToNormalizedContent,
 	detectLineEnding,
@@ -84,6 +89,8 @@ export interface EditToolOptions {
 	operations?: EditOperations;
 	/** Optional post-edit diagnostics provider (e.g. LSP). Failures are ignored. */
 	diagnosticsProvider?: ToolDiagnosticsProvider;
+	/** Where checks that outlive the inline wait report; without one, the result waits for the whole check. */
+	diagnosticsDeferral?: ToolDiagnosticsDeferral;
 	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
 	shellPath?: string;
 }
@@ -163,7 +170,7 @@ export function createEditToolDefinition(
 		],
 		parameters: editSchema,
 		prepareArguments: prepareEditArguments,
-		async execute(_toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, _ctx?) {
+		async execute(toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, _ctx?) {
 			const { path, edits } = validateEditInput(input);
 			const absolutePath = resolveToCwd(path, cwd, shell);
 
@@ -205,13 +212,18 @@ export function createEditToolDefinition(
 				await ops.writeFile(absolutePath, finalContent);
 				throwIfAborted();
 
-				const { diagnostics, lsp } = await collectToolDiagnostics(
+				const { diagnostics, lsp, pending } = await collectToolDiagnostics(
 					options?.diagnosticsProvider,
 					absolutePath,
 					finalContent,
-					{ kind: "file", content: rawContent },
-					"edit",
-					signal,
+					{
+						trigger: "edit",
+						before: { kind: "file", content: rawContent },
+						signal,
+						toolCallId,
+						path,
+						deferral: options?.diagnosticsDeferral,
+					},
 				);
 
 				const diffResult = generateDiffString(baseContent, newContent);
@@ -223,6 +235,7 @@ export function createEditToolDefinition(
 							text: `Successfully replaced ${edits.length} block(s) in ${path}.`,
 						},
 						...(diagnostics ? [{ type: "text" as const, text: `Diagnostics:\n${diagnostics}` }] : []),
+						...(pending ? [{ type: "text" as const, text: PENDING_DIAGNOSTICS_TEXT }] : []),
 					],
 					details: {
 						lsp,
