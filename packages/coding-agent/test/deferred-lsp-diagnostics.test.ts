@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { LspOperationMetadata } from "../src/core/lsp/outcome.ts";
 import { SessionDeferredLspDiagnostics } from "../src/core/session/deferred-lsp-diagnostics.ts";
 import type { SessionWriter } from "../src/core/session-writer.ts";
-import type { DeferredToolDiagnostics } from "../src/core/tools/diagnostics-provider.ts";
+import type { DeferredToolDiagnostics, ToolDiagnosticsReport } from "../src/core/tools/diagnostics-provider.ts";
 
 const PATH = "/work/a.foo";
 
@@ -16,7 +16,7 @@ function deferred<T>() {
 }
 
 /** Tracks whether `promise` settled, after giving pending work a chance to run. */
-async function settlement(promise: Promise<void>): Promise<() => boolean> {
+async function settlement(promise: Promise<unknown>): Promise<() => boolean> {
 	let settled = false;
 	void promise.then(() => {
 		settled = true;
@@ -52,7 +52,7 @@ interface Fixture {
 	retract: ReturnType<typeof vi.fn>;
 	/** Settles the `lsp_deferred_check` entry write. */
 	recorded: () => void;
-	check: () => DeferredToolDiagnostics;
+	check: (sequence?: number) => DeferredToolDiagnostics;
 }
 
 function fixture(options: { wakes?: boolean } = {}): Fixture {
@@ -83,12 +83,13 @@ function fixture(options: { wakes?: boolean } = {}): Fixture {
 		retract,
 		admit: () => admission.resolve({ clientMessageId: "late-1", ordinals: [1], completion: new Promise(() => {}) }),
 		recorded: () => entry.resolve("entry-1"),
-		check: () => ({
+		check: (sequence = 0) => ({
 			toolCallId: "call-1",
 			absolutePath: PATH,
 			path: "a.foo",
 			trigger: "edit",
 			pendingOperationId: "op-pending",
+			sequence,
 			report: Promise.resolve({ diagnostics: "a.foo(1,1): error: late", lsp: lsp(), retract }),
 		}),
 	};
@@ -153,6 +154,49 @@ describe("SessionDeferredLspDiagnostics", () => {
 		// The admitted report is still withdrawable by a newer check.
 		await deferral.supersede(PATH);
 		expect(withdrawHostInput).toHaveBeenCalledWith("late-1");
+	});
+
+	it("keeps a newer check's admitted report withdrawable when an earlier check finishes after it", async () => {
+		const { deferral, queueMessages, withdrawHostInput, admit, recorded } = fixture();
+		recorded();
+		const newerRetract = vi.fn<() => void>();
+		const older = deferred<ToolDiagnosticsReport>();
+		const olderRetract = vi.fn<() => void>();
+		const base = { absolutePath: PATH, path: "a.foo", trigger: "edit" as const, pendingOperationId: "op-pending" };
+		deferral.defer({
+			...base,
+			toolCallId: "call-old",
+			sequence: await deferral.supersede(PATH),
+			report: older.promise,
+		});
+		const newerReport: ToolDiagnosticsReport = {
+			diagnostics: "a.foo(2,1): error: newer",
+			lsp: lsp(),
+			retract: newerRetract,
+		};
+		deferral.defer({
+			...base,
+			toolCallId: "call-new",
+			sequence: await deferral.supersede(PATH),
+			report: Promise.resolve(newerReport),
+		});
+		await vi.waitFor(() => expect(queueMessages).toHaveBeenCalledOnce());
+		admit();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		// The earlier check fails late with text of its own: it is retracted, never delivered.
+		older.resolve({
+			diagnostics: "Diagnostics unavailable; file mutation succeeded.",
+			lsp: { ...lsp(), outcome: "request-failed", reason: "request-failed" },
+			retract: olderRetract,
+		});
+		await vi.waitFor(() => expect(olderRetract).toHaveBeenCalled());
+		expect(queueMessages).toHaveBeenCalledOnce();
+
+		// The newer report is still withdrawn by the next check of the file.
+		await deferral.supersede(PATH);
+		expect(withdrawHostInput).toHaveBeenCalledWith("late-1");
+		expect(newerRetract).toHaveBeenCalled();
 	});
 
 	it("queues a waking steer, or a quiet one where the host does not wake", async () => {

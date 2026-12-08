@@ -51,7 +51,8 @@ export type LspDiagnosticsMessageDetails = {
  * queued as a waking host steer, so a running turn takes them with its next
  * request and an idle conversation starts a turn for them (a quiet steer
  * where the host does not wake: it rides the next request). A newer check of
- * the same file withdraws a report no turn took yet, and a turn that stops on
+ * the same file withdraws a report no turn took yet and silences earlier
+ * checks of it still running, and a turn that stops on
  * a final response, a policy, or a tool fences the reports of checks it
  * started. A withdrawn or undelivered report is retracted, so its findings
  * are reported again by the next check.
@@ -60,6 +61,9 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 	private readonly host: DeferredLspDiagnosticsHost;
 	/** Reports being decided, admitted, or queued and not yet taken, by file. */
 	private readonly queued = new Map<string, QueuedReport>();
+	/** Sequence of the latest check started, by file; an earlier check finishing later reports nothing. */
+	private readonly latest = new Map<string, number>();
+	private sequence = 0;
 	private readonly fenced: string[] = [];
 
 	constructor(host: DeferredLspDiagnosticsHost) {
@@ -70,11 +74,16 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 		return this.host.inlineMs();
 	}
 
-	async supersede(absolutePath: string): Promise<void> {
+	async supersede(absolutePath: string): Promise<number> {
+		// Taken before any await, so checks of the file are ordered by when they start.
+		const sequence = ++this.sequence;
+		this.latest.set(absolutePath, sequence);
 		const report = this.queued.get(absolutePath);
-		if (!report) return;
-		this.queued.delete(absolutePath);
-		await this.withdraw(report);
+		if (report) {
+			this.queued.delete(absolutePath);
+			await this.withdraw(report);
+		}
+		return sequence;
 	}
 
 	defer(check: DeferredToolDiagnostics): void {
@@ -123,10 +132,13 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 		report: ToolDiagnosticsReport,
 	): Promise<void> {
 		if (this.host.isDisposed()) return;
-		// Registered before any await, so a newer check of the file or a fence withdraws it from here on.
+		// A newer check of the file started: this report is recorded and retracted, and never
+		// registered, so it cannot displace the newer check's report.
+		const superseded = (this.latest.get(check.absolutePath) ?? check.sequence) > check.sequence;
 		const settled = Promise.withResolvers<void>();
-		const queued: QueuedReport = { turnId, retract: report.retract, withdrawn: false, settled: settled.promise };
-		this.queued.set(check.absolutePath, queued);
+		const queued: QueuedReport = { turnId, retract: report.retract, withdrawn: superseded, settled: settled.promise };
+		// Registered before any await, so a newer check of the file or a fence withdraws it from here on.
+		if (!superseded) this.queued.set(check.absolutePath, queued);
 		try {
 			await this.deliver(check, turnId, report, queued);
 		} finally {

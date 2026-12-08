@@ -49,6 +49,8 @@ export interface DeferredToolDiagnostics {
 	readonly trigger: "edit" | "write";
 	/** The operationId of the tool result that reported the check pending. */
 	readonly pendingOperationId: string;
+	/** What `ToolDiagnosticsDeferral.supersede` returned when the check started. */
+	readonly sequence: number;
 	readonly report: Promise<ToolDiagnosticsReport>;
 }
 
@@ -59,8 +61,12 @@ export interface DeferredToolDiagnostics {
 export interface ToolDiagnosticsDeferral {
 	/** How long a tool result waits for its check, in milliseconds. */
 	inlineMs(): number;
-	/** A check of `absolutePath` starts: reports of earlier checks of it not yet shown are withdrawn first. */
-	supersede(absolutePath: string): Promise<void>;
+	/**
+	 * A check of `absolutePath` starts: reports of earlier checks of it not yet
+	 * shown are withdrawn first, and earlier checks still running report nothing.
+	 * Resolves to the check's sequence, passed back with `defer`.
+	 */
+	supersede(absolutePath: string): Promise<number>;
 	/** Take over a check that outlived the inline wait. */
 	defer(check: DeferredToolDiagnostics): void;
 }
@@ -122,7 +128,7 @@ export async function collectToolDiagnostics(
 		const { retract: _retract, ...report } = await runCheck(provider, absolutePath, content, options, startedAt);
 		return report;
 	}
-	await deferral.supersede(absolutePath);
+	const sequence = await deferral.supersede(absolutePath);
 	const check = runCheck(provider, absolutePath, content, options, startedAt);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const inline = await Promise.race([
@@ -148,6 +154,7 @@ export async function collectToolDiagnostics(
 		path: options.path,
 		trigger,
 		pendingOperationId: lsp.operationId,
+		sequence,
 		report: check,
 	});
 	return { lsp, pending: true };
