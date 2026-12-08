@@ -524,6 +524,8 @@ describe("extension commands' session control", () => {
 
 		submit(tui, "/xswitch");
 		await waitForScreen(tui, "Session cwd not found", gone, "continue in current cwd");
+		// The host asks it as a live confirmation: "No" comes first.
+		tui.terminal.sendInput(DOWN);
 		tui.terminal.sendInput(ENTER);
 		await vi.waitFor(() => expect(tui.store.conversation).toBe(target?.sessionId));
 		expect(userTexts(tui)).toEqual(["homeless session question"]);
