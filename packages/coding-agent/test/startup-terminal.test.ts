@@ -1,10 +1,11 @@
-import type { HostPromptRequest } from "@hansjm10/volt-protocol";
+import type { HostResponse } from "@hansjm10/volt-protocol";
 import type * as VoltTui from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
-import { answerStartupHostRequest } from "../src/cli/project-trust.ts";
 import { StartupTerminal } from "../src/cli/startup-ui.ts";
+import { answerHostPrompt } from "../src/client/host-prompt.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { HOST_PROMPT_CASES } from "./utilities/host-prompt-cases.ts";
 
 interface RecordingTerminal extends VirtualTerminal {
 	readonly index: number;
@@ -42,6 +43,7 @@ vi.mock("@hansjm10/volt-tui", async (importOriginal) => ({
 }));
 
 const ENTER = "\r";
+const ESCAPE = "\x1b";
 
 function createTerminal(): StartupTerminal {
 	return new StartupTerminal(SettingsManager.inMemory());
@@ -58,86 +60,79 @@ afterEach(() => {
 	events.length = 0;
 });
 
+const DISMISSED = { kind: "dismissed" };
+
 describe("StartupTerminal", () => {
-	it("resolves the selected value and frees the terminal on dispose", async () => {
+	it("resolves the label picked, a cancel, and frees the terminal on dispose", async () => {
 		const terminal = createTerminal();
-		const answer = terminal.select("Pick", [
-			{ label: "First", value: 1 },
-			{ label: "Second", value: 2 },
-		]);
+		const answer = terminal.select("Pick", ["First", "Second"]);
 		(await shown(0)).sendInput(ENTER);
-		await expect(answer).resolves.toBe(1);
+		await expect(answer).resolves.toEqual({ kind: "answered", value: "First" });
+		const cancelled = terminal.input("Name");
+		(await shown(1)).sendInput(ESCAPE);
+		await expect(cancelled).resolves.toEqual({ kind: "cancelled" });
 		await terminal.dispose();
-		expect(events).toEqual(["start 0", "stop 0"]);
+		expect(events).toEqual(["start 0", "stop 0", "start 1", "stop 1"]);
 	});
 
-	it("closes a prompt whose signal aborts, and never shows one whose signal already aborted", async () => {
+	it("dismisses a prompt whose signal aborts, and never shows one whose signal already aborted", async () => {
 		const terminal = createTerminal();
 		const question = new AbortController();
-		const answer = terminal.select("Pick", [{ label: "Only", value: "only" }], { signal: question.signal });
+		const answer = terminal.select("Pick", ["Only"], { signal: question.signal });
 		await shown(0);
 		question.abort();
-		await expect(answer).resolves.toBeUndefined();
+		await expect(answer).resolves.toEqual(DISMISSED);
 
-		await expect(terminal.input("Name", undefined, { signal: AbortSignal.abort() })).resolves.toBeUndefined();
+		await expect(terminal.input("Name", undefined, { signal: AbortSignal.abort() })).resolves.toEqual(DISMISSED);
 		await terminal.dispose();
 		expect(events).toEqual(["start 0", "stop 0"]);
 	});
 
-	it("closes a prompt once its timeout passes", async () => {
+	it("cancels a prompt once its timeout passes", async () => {
 		const terminal = createTerminal();
-		await expect(terminal.input("Name", undefined, { timeout: 50 })).resolves.toBeUndefined();
+		await expect(terminal.input("Name", undefined, { timeout: 50 })).resolves.toEqual({ kind: "cancelled" });
 		await terminal.dispose();
 		expect(events).toEqual(["start 0", "stop 0"]);
 	});
 
 	it("shows a newer prompt in place of the shown one, only once its terminal stopped", async () => {
 		const terminal = createTerminal();
-		const first = terminal.select("First", [{ label: "A", value: "a" }]);
+		const first = terminal.select("First", ["A"]);
 		await shown(0);
-		const second = terminal.select("Second", [{ label: "B", value: "b" }]);
-		await expect(first).resolves.toBeUndefined();
+		const second = terminal.select("Second", ["B"]);
+		await expect(first).resolves.toEqual(DISMISSED);
 		(await shown(1)).sendInput(ENTER);
-		await expect(second).resolves.toBe("b");
+		await expect(second).resolves.toEqual({ kind: "answered", value: "B" });
 		await terminal.dispose();
 		expect(events).toEqual(["start 0", "stop 0", "start 1", "stop 1"]);
 	});
 
 	it("ends the shown prompt on dispose and resolves once the terminal is free", async () => {
 		const terminal = createTerminal();
-		const answer = terminal.select("Pick", [{ label: "Only", value: "only" }]);
+		const answer = terminal.select("Pick", ["Only"]);
 		const ui = await shown(0);
 		await terminal.dispose();
 		expect(ui.stopped).toBe(true);
-		await expect(answer).resolves.toBeUndefined();
-		await expect(terminal.select("Later", [{ label: "Only", value: "only" }])).resolves.toBeUndefined();
+		await expect(answer).resolves.toEqual(DISMISSED);
+		await expect(terminal.select("Later", ["Only"])).resolves.toEqual(DISMISSED);
 		expect(terminals).toHaveLength(1);
 	});
 });
 
-describe("answerStartupHostRequest", () => {
-	it("answers a worker's confirm on the terminal", async () => {
+describe("host prompts on the startup terminal", () => {
+	it("answers each prompt as the TUI answers it (test/suite/tui-open-questions.test.ts)", async () => {
 		const terminal = createTerminal();
-		const request: HostPromptRequest = { kind: "confirm", title: "Trust?", message: "Project" };
-		const answer = answerStartupHostRequest(terminal, request, new AbortController().signal);
-		(await shown(0)).sendInput(ENTER);
-		await expect(answer).resolves.toEqual({ confirmed: false });
+		const answers: Array<HostResponse | undefined> = [];
+		for (const [index, prompt] of HOST_PROMPT_CASES.entries()) {
+			const question = new AbortController();
+			const answer = answerHostPrompt(terminal, prompt.request, question.signal);
+			const ui = await shown(index);
+			if (prompt.abort === true) question.abort();
+			for (const key of prompt.keys) ui.sendInput(key);
+			answers.push(await answer);
+		}
 		await terminal.dispose();
-	});
-
-	it("closes the prompt and answers nothing once the worker stops waiting or the request times out", async () => {
-		const terminal = createTerminal();
-		const question = new AbortController();
-		const request: HostPromptRequest = { kind: "select", title: "Trust?", options: ["Yes", "No"] };
-		const answer = answerStartupHostRequest(terminal, request, question.signal);
-		const ui = await shown(0);
-		question.abort();
-		await expect(answer).resolves.toBeUndefined();
-
-		const timed: HostPromptRequest = { kind: "input", title: "Why?", timeoutMs: 50 };
-		await expect(answerStartupHostRequest(terminal, timed, new AbortController().signal)).resolves.toBeUndefined();
-		await terminal.dispose();
-		expect(ui.stopped).toBe(true);
-		expect(events).toEqual(["start 0", "stop 0", "start 1", "stop 1"]);
-	});
+		expect(answers).toEqual(HOST_PROMPT_CASES.map((prompt) => prompt.expected));
+		expect(terminals.every((ui) => ui.stopped)).toBe(true);
+	}, 30_000);
 });

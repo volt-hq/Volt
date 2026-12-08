@@ -1,5 +1,12 @@
+import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { ProcessTerminal, setKeybindings, type TUI, TuiMainScreen } from "@hansjm10/volt-tui";
 import { existsSync } from "fs";
+import {
+	answerHostPrompt,
+	type HostPromptDialogOptions,
+	type HostPromptDialogs,
+	type HostPromptOutcome,
+} from "../client/host-prompt.ts";
 import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getSettingsPath, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
@@ -70,21 +77,15 @@ export function shouldRunFirstTimeSetup(settingsPath: string = getSettingsPath()
 	return !existsSync(settingsPath);
 }
 
-/** What ends a startup prompt besides the user's answer: its `signal` aborting, or `timeout` milliseconds passing. */
-export interface StartupPromptOptions {
-	readonly signal?: AbortSignal;
-	readonly timeout?: number;
-}
-
 /**
  * The terminal before the interactive TUI starts. Each prompt shows in a TUI
  * of its own that holds the terminal (raw mode, input) only while it shows,
  * and one starts only once the last one stopped. A prompt shows until the
- * user answers or cancels it, its timeout passes, its signal aborts, a newer
- * prompt replaces it, or `dispose` ends it; all but an answer resolve
- * undefined. Await `dispose` before anything else takes the terminal.
+ * user answers or cancels it, its timeout passes (a cancel), its signal
+ * aborts, a newer prompt replaces it, or `dispose` ends it (all three a
+ * dismissal). Await `dispose` before anything else takes the terminal.
  */
-export class StartupTerminal {
+export class StartupTerminal implements HostPromptDialogs {
 	private readonly settingsManager: SettingsManager;
 	/** Ends the prompt shown, if any. */
 	private closeShown: (() => void) | undefined;
@@ -96,49 +97,60 @@ export class StartupTerminal {
 		this.settingsManager = settingsManager;
 	}
 
-	select<T>(
+	select(
 		title: string,
-		options: ReadonlyArray<{ label: string; value: T }>,
-		promptOptions: StartupPromptOptions = {},
-	): Promise<T | undefined> {
-		return this.show<T>(
+		labels: readonly string[],
+		promptOptions: HostPromptDialogOptions = {},
+	): Promise<HostPromptOutcome> {
+		return this.show(
 			(ui, settle) =>
 				new ExtensionSelectorComponent(
 					title,
-					options.map((option) => option.label),
-					(label) => settle(options.find((option) => option.label === label)?.value),
-					() => settle(undefined),
+					[...labels],
+					(value) => settle({ kind: "answered", value }),
+					() => settle({ kind: "cancelled" }),
 					{ tui: ui, ...(promptOptions.timeout === undefined ? {} : { timeout: promptOptions.timeout }) },
 				),
 			promptOptions.signal,
 		);
 	}
 
-	input(title: string, placeholder?: string, promptOptions: StartupPromptOptions = {}): Promise<string | undefined> {
-		return this.show<string>(
+	input(
+		title: string,
+		placeholder?: string,
+		promptOptions: HostPromptDialogOptions & { readonly secret?: boolean } = {},
+	): Promise<HostPromptOutcome> {
+		return this.show(
 			(ui, settle) =>
 				new ExtensionInputComponent(
 					title,
 					placeholder,
-					(value) => settle(value),
-					() => settle(undefined),
-					{ tui: ui, ...(promptOptions.timeout === undefined ? {} : { timeout: promptOptions.timeout }) },
+					(value) => settle({ kind: "answered", value }),
+					() => settle({ kind: "cancelled" }),
+					{
+						tui: ui,
+						secret: promptOptions.secret === true,
+						...(promptOptions.timeout === undefined ? {} : { timeout: promptOptions.timeout }),
+					},
 				),
 			promptOptions.signal,
 		);
 	}
 
-	/** End the prompt shown and resolve once the terminal is free; later prompts resolve undefined at once. */
+	/** End the prompt shown and resolve once the terminal is free; later prompts are dismissed at once. */
 	async dispose(): Promise<void> {
 		this.disposed = true;
 		this.closeShown?.();
 		await this.stopped;
 	}
 
-	private async show<T>(
-		create: (ui: TUI, settle: (value: T | undefined) => void) => ExtensionSelectorComponent | ExtensionInputComponent,
+	private async show(
+		create: (
+			ui: TUI,
+			settle: (outcome: HostPromptOutcome) => void,
+		) => ExtensionSelectorComponent | ExtensionInputComponent,
 		signal: AbortSignal | undefined,
-	): Promise<T | undefined> {
+	): Promise<HostPromptOutcome> {
 		// Replace the prompt shown, and wait for its TUI (and any other prompt's) to give the terminal back.
 		for (;;) {
 			this.closeShown?.();
@@ -146,20 +158,20 @@ export class StartupTerminal {
 			await stopped;
 			if (this.stopped === stopped && this.closeShown === undefined) break;
 		}
-		if (this.disposed || signal?.aborted) return undefined;
+		if (this.disposed || signal?.aborted) return { kind: "dismissed" };
 		return new Promise((resolve) => {
 			const ui = createStartupTui(this.settingsManager);
 			let settled = false;
-			const settle = (value: T | undefined): void => {
+			const settle = (outcome: HostPromptOutcome): void => {
 				if (settled) return;
 				settled = true;
 				signal?.removeEventListener("abort", close);
 				this.closeShown = undefined;
 				component.dispose();
 				this.stopped = clearStartupTui(ui).then(() => ui.stop());
-				resolve(value);
+				resolve(outcome);
 			};
-			const close = (): void => settle(undefined);
+			const close = (): void => settle({ kind: "dismissed" });
 			const component = create(ui, settle);
 			this.closeShown = close;
 			signal?.addEventListener("abort", close, { once: true });
@@ -178,7 +190,40 @@ export async function showStartupSelector<T>(
 ): Promise<T | undefined> {
 	const terminal = new StartupTerminal(settingsManager);
 	try {
-		return await terminal.select(title, options);
+		return startupSelection(
+			options,
+			await terminal.select(
+				title,
+				options.map((option) => option.label),
+			),
+		);
+	} finally {
+		await terminal.dispose();
+	}
+}
+
+/** The value of the option a selector's `outcome` picked by its label, if it picked one. */
+export function startupSelection<T>(
+	options: ReadonlyArray<{ label: string; value: T }>,
+	outcome: HostPromptOutcome,
+): T | undefined {
+	return outcome.kind === "answered" ? options.find((option) => option.label === outcome.value)?.value : undefined;
+}
+
+/**
+ * Show one host prompt on the terminal, before the interactive TUI starts
+ * (an in-process command's project trust prompt): answered as every
+ * terminal client answers it (`answerHostPrompt`); resolves once the
+ * terminal is free.
+ */
+export async function showStartupHostPrompt(
+	settingsManager: SettingsManager,
+	request: HostPromptRequest,
+	signal?: AbortSignal,
+): Promise<HostResponse | undefined> {
+	const terminal = new StartupTerminal(settingsManager);
+	try {
+		return await answerHostPrompt(terminal, request, signal);
 	} finally {
 		await terminal.dispose();
 	}
@@ -225,18 +270,4 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 
 		void showSetup();
 	});
-}
-
-/** Show one text input on the terminal, before the interactive TUI starts; resolves once the terminal is free. */
-export async function showStartupInput(
-	settingsManager: SettingsManager,
-	title: string,
-	placeholder?: string,
-): Promise<string | undefined> {
-	const terminal = new StartupTerminal(settingsManager);
-	try {
-		return await terminal.input(title, placeholder);
-	} finally {
-		await terminal.dispose();
-	}
 }

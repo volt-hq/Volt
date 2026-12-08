@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { selectConfig } from "../../../src/cli/config-selector.ts";
-import { showStartupSelector } from "../../../src/cli/startup-ui.ts";
+import { showStartupHostPrompt } from "../../../src/cli/startup-ui.ts";
 import { ENV_AGENT_DIR } from "../../../src/config.ts";
 import type { ExtensionDefinition } from "../../../src/core/extensions/types.ts";
 import { DefaultPackageManager } from "../../../src/core/package-manager.ts";
@@ -19,7 +19,7 @@ import { testExtension } from "../../utilities.ts";
 // The trust prompt draws a terminal UI: each test answers it.
 vi.mock("../../../src/cli/startup-ui.ts", async (importOriginal) => ({
 	...(await importOriginal<Record<string, unknown>>()),
-	showStartupSelector: vi.fn(),
+	showStartupHostPrompt: vi.fn(),
 }));
 
 // So does `volt config`: tests read what it is given.
@@ -61,7 +61,7 @@ describe("#1041 package, config, store, and MCP commands in a managed checkout u
 			stderr.push(args.map(String).join(" "));
 		});
 		vi.spyOn(process, "exit").mockImplementation((() => undefined) as unknown as typeof process.exit);
-		vi.mocked(showStartupSelector).mockReset();
+		vi.mocked(showStartupHostPrompt).mockReset();
 		vi.mocked(selectConfig).mockReset();
 		process.exitCode = undefined;
 	});
@@ -210,12 +210,13 @@ describe("#1041 package, config, store, and MCP commands in a managed checkout u
 	function answerTrustPrompt(answer: string): string[] {
 		const prompts: string[] = [];
 		setTerminal(true);
-		vi.mocked(showStartupSelector).mockImplementation(async (_settings, title, options) => {
-			prompts.push(title);
+		vi.mocked(showStartupHostPrompt).mockImplementation(async (_settings, request) => {
+			prompts.push(request.title);
+			if (request.kind !== "select") return undefined;
 			const chosen =
-				options.find((option) => option.label === answer) ??
-				options.find((option) => option.label.startsWith(`${answer} (`));
-			return chosen?.value;
+				request.options.find((option) => option === answer) ??
+				request.options.find((option) => option.startsWith(`${answer} (`));
+			return chosen === undefined ? undefined : { value: chosen };
 		});
 		return prompts;
 	}
