@@ -1,5 +1,68 @@
 # Changelog
 
+## [0.9.2] - 2026-12-08
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- Use web search with your existing Claude subscription login, without a Brave key or Claude Code installation.
+  Search results retain source links and citations. Anthropic server-side searches no longer appear as local tool calls.
+- Each session now has its own [scratch directory](https://volt-cli.dev/docs/settings/#scratch-directories): bash points TMPDIR, TMP, TEMP, and VOLT_SCRATCH_DIR at it, overflow output from bash and run_code goes there, and it is removed when the session is deleted or unused for scratch.retentionDays (30 by default). ([#1199](https://github.com/volt-hq/Volt/issues/1199))
+- Fullscreen renders only the transcript rows in view, search scans the transcript in the background, and /transcript opens the same scrollable, searchable transcript from regular mode. ([#1164](https://github.com/volt-hq/Volt/issues/1164))
+  Fullscreen prompt navigation stops at each user message, and selection and copy read the transcript a row at a time. With `fullscreenExitOutput: "transcript"`, Volt now prints the transcript row by row on exit, without the editor and footer, and tool calls show in it.
+- The agent can move a conversation into a git worktree and back with the [worktree tool](https://volt-cli.dev/docs/daemon/#the-agents-worktree-tool), keeping project instructions, settings and trust from where the conversation started.
+
+### Improvements
+
+- **cli:** Made `volt --version` return without loading the app, and made other commands start faster by enabling Node's compile cache. ([#1168](https://github.com/volt-hq/Volt/issues/1168))
+- **code-mode:** Models are now asked to label every run_code call, so its card shows what the script does instead of its first line of code. ([#1183](https://github.com/volt-hq/Volt/issues/1183))
+- **daemon:** Worktree checkouts now live under a readable `<workspace-folder>-<hash>` directory instead of the dash-encoded workspace path, so workspaces with similar paths can no longer share a directory.
+  Existing worktrees stay usable and removable at their old paths, but idle-worktree reclamation skips them because their path no longer matches the expected layout. Remove and recreate them to move them to the new layout.
+- **lsp:** Automatic diagnostics after edit and write now report only findings the change introduced, compared with the file's diagnostics before the edit, instead of listing pre-existing problems on a file's first check or again after lines shift. ([#1191](https://github.com/volt-hq/Volt/issues/1191))
+- **lsp:** Edit and write results no longer wait for slow LSP diagnostics: checks still running after lsp.inlineDiagnosticsMs (500 ms by default) report their findings later in a separate message that wakes the agent. ([#1192](https://github.com/volt-hq/Volt/issues/1192))
+- **models:** Added Amazon Ergo 1.0 on OpenRouter and Vercel AI Gateway, without a thinking-off level because the model always reasons.
+- **models:** Refreshed the built-in model catalog, removing models their providers retired, including Claude Sonnet 4.5 on Anthropic and Gemini 2.5 on Vertex AI, and changed the OpenCode Zen default model to Kimi K3.
+  OpenCode Zen no longer lists `kimi-k2.7-code`, the previous default. Anthropic retired Claude Sonnet 4.5 on November 30, 2026 and recommends Claude Sonnet 5.5 in its place.
+- **remote:** Agents in conversations a paired device opens can use the worktree tool to move their work into a Git worktree and back, and paired devices can show which worktree a conversation works in.
+- **remote:** Conversations opened from a paired phone now get `run_code` under the default remote tool grant while `codeMode.enabled` is on. ([#1110](https://github.com/volt-hq/Volt/issues/1110))
+  A custom grant that names `run_code` no longer activates it while `codeMode.enabled` is off; a custom grant, workspace ceiling, or `remote.allowTools` list still has to name it.
+- **remote:** Updated the phone transport to Iroh 1.6, with relay connection fixes and support for the newer relay protocol, while staying compatible with existing phone app builds and relays ([#1190](https://github.com/volt-hq/Volt/issues/1190)).
+- **tui:** Volt reports the conversation's directory to the terminal (OSC 7), so a new tab or split opens there after /resume or a worktree move; turn it off with terminal.reportWorkingDirectory. ([#1139](https://github.com/volt-hq/Volt/issues/1139))
+- **tui:** Volt reports whether it is idle, working (including on background work such as a review, job, subagent, or host action), waiting on you, done, or failed to terminals that support OSC 7501 (kitty, Rex, herdr-core), with terminal.programStatus to turn it off. ([#1133](https://github.com/volt-hq/Volt/issues/1133))
+- **tui:** Volt tells terminals that support OSC 7577 how to bring back its session after the terminal restarts, and clears it when you quit. ([#1136](https://github.com/volt-hq/Volt/issues/1136))
+- **tui:** Added a VirtualList component to @hansjm10/volt-tui that renders only the rows in view for long lists of variable-height rows ([#1163](https://github.com/volt-hq/Volt/issues/1163)).
+- **tui:** Extension and project trust prompts now answer the same at startup, while a conversation opens, and in a live conversation: confirmations list No before Yes, and cancelling or a timeout answers as cancelled. ([#1184](https://github.com/volt-hq/Volt/issues/1184))
+  Project trust hook dialogs in CLI commands such as `volt install` now honor their signal and timeout.
+- **tui:** Regular mode writes finished transcript rows to terminal scrollback once and redraws only the rows that can still change, so long conversations stay responsive. ([#1165](https://github.com/volt-hq/Volt/issues/1165))
+  Expanding tool output (Ctrl+O) and toggling thinking blocks (Ctrl+T) now apply in place only to the rows that can still change and to rows written after; once rows are in scrollback, the key also opens the `/transcript` viewer, where the change shows on the whole transcript. Showing a conversation, a resize, a theme change, another conversation, or the new `/redraw` command writes the newest messages to scrollback, up to `terminal.scrollbackReplayLines` lines (3000 by default), under a line that points to `/transcript` for older ones. Opening and closing selectors no longer redraws scrollback.
+- **tui:** With terminal.showTerminalProgress on, the terminal's progress bar shows paused while Volt waits on you and error after a failed turn, and comes back after ctrl+z. ([#1134](https://github.com/volt-hq/Volt/issues/1134))
+- **tui:** The footer, terminal title, and the directory reported to the terminal (OSC 7) now follow the agent's worktree moves, showing the worktree while the conversation works there. ([#1158](https://github.com/volt-hq/Volt/issues/1158))
+- **tui:** Volt restores the terminal title from before it started when it exits, suspends, or opens the external editor ([#1135](https://github.com/volt-hq/Volt/issues/1135)).
+- **windows:** The standalone Windows volt.exe now identifies itself as Volt, with its own name, version, and icon in Task Manager, Explorer, and Process Explorer, instead of Node.js JavaScript Runtime.
+
+### Fixes
+
+- **agent:** A turn that stops on a final response, a policy, a tool, or an abort no longer gets background-work notices or edit diagnostics that arrive as it stops. ([#1205](https://github.com/volt-hq/Volt/issues/1205))
+- **agent:** Turns no longer stall when a response fails while a steer or background-job notice is queued.
+- **clipboard:** Copying from Volt now reaches the clipboard of the machine displaying it when Volt runs on another machine without SSH, such as in a remotely attached terminal multiplexer pane; copies also send OSC 52 alongside the native clipboard tools.
+- **daemon:** Stopped retrying relay access refreshes forever after the credential service revokes this computer's credential; relay access now shows as revoked with reset-and-pair guidance.
+- **daemon:** When Volt Pro is inactive for this computer, relay status now says to open Volt on a phone with an active subscription to renew or relink it, since a paired phone can move its own Volt Pro to the computer.
+- **lsp:** Fixed `volt lsp audit` undercounting recent windows on large session stores: it now reads only the requested window, newest first, reports how far back a limited scan reached, and allows 256 MiB per scan. ([#1193](https://github.com/volt-hq/Volt/issues/1193))
+- **mcp:** Prevented MCP servers from idle-disconnecting while a request, such as a long-running tool call that reports progress, is still in flight.
+- **remote:** Fixed a long `run_code` or bash card reaching a paired device with its script or command cut to a lone `…`, or without its output: a card over its size limit now shares the space between its code and its output. ([#1111](https://github.com/volt-hq/Volt/issues/1111))
+- **remote:** Fixed the host dropping off the managed relay for about 20 seconds after a phone pairing installed a new relay credential ([#1006](https://github.com/volt-hq/Volt/issues/1006)).
+- **remote:** Phone push now sends plan ready, like the terminal, when a run ends with a plan awaiting approval in Build mode. ([#1148](https://github.com/volt-hq/Volt/issues/1148))
+- **remote:** Restored remote access promptly after renewing a lapsed subscription without pairing again. ([#1100](https://github.com/volt-hq/Volt/issues/1100))
+- **security:** Project `sessionDir` now applies only after project trust, so an untrusted project's session store is never read or written; in a trusted project, new sessions and `--resume`, `--continue`, and `--session-id` use the project's store. ([#1080](https://github.com/volt-hq/Volt/issues/1080), [#1127](https://github.com/volt-hq/Volt/issues/1127))
+- **security:** Updated bundled dependencies, including cross-spawn, glob, minimatch, ws, Jimp, Hono, and the AWS XML builder, to clear the security advisories npm reported for the installed package. ([#1114](https://github.com/volt-hq/Volt/issues/1114), [#1118](https://github.com/volt-hq/Volt/issues/1118))
+- **security:** Volt no longer passes a terminal's Program Resume token (`OSC7577_TOKEN`) to the programs it starts, including tools, package installs, store lookups, language servers, and the git, gh, and az runs the daemon starts. ([#1131](https://github.com/volt-hq/Volt/issues/1131), [#1137](https://github.com/volt-hq/Volt/issues/1137), [#1154](https://github.com/volt-hq/Volt/issues/1154))
+- **settings:** Fixed settings and credentials reloading over and over on Windows after one of them changed.
+- **tools:** On Windows with Git Bash, MSYS2, or Cygwin, file tools now resolve POSIX paths such as /tmp/x and /c/Users/x through the shell's mounts, so they name the same file as bash. ([#1194](https://github.com/volt-hq/Volt/issues/1194))
+- **tui:** Fixed the TUI crashing with a RangeError once a long conversation's transcript passed about 125k rendered lines. ([#1161](https://github.com/volt-hq/Volt/issues/1161))
+- **tui:** Running tool calls, work items, and progress steps now show their elapsed time in whole seconds, so the timer no longer jumps by irregular fractions of a second.
+- **tui:** Fixed mouse-movement fragments like "5;26;16M" appearing as typed text in the input box over slow SSH connections.
+
 ## [0.9.1] - 2026-11-30
 
 Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
