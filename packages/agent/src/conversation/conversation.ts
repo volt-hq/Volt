@@ -241,6 +241,13 @@ interface TurnRun {
 	holdPrompts: boolean;
 	/** A tool-free length-stopped message this operation's requests leave out. */
 	dropEntryId: string | undefined;
+	/**
+	 * The waking deliveries pending when the loop last decided to stop or pause; undefined while its
+	 * last decision was a request, so the loop ended on its own (an error stop) without deciding.
+	 */
+	stopDecision: ReadonlySet<string> | undefined;
+	/** The loop threw: queued input it could not deliver is not retried by continuing. */
+	loopFailed: boolean;
 }
 
 interface RecordedRequest {
@@ -1172,6 +1179,8 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			lastAssistantEntryId: undefined,
 			holdPrompts: false,
 			dropEntryId: undefined,
+			stopDecision: undefined,
+			loopFailed: false,
 		};
 		try {
 			let start: DispatchStart = { ...initial, checkTail: true };
@@ -1200,10 +1209,38 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/** Retry backoff and compaction after a loop ends; returns how to continue, or undefined to finish. */
 	private async afterLoop(run: TurnRun): Promise<DispatchStart | undefined> {
 		const next = await this.nextStart(run);
-		if (next || !run.holdPrompts) return next;
-		// The retry that ran before a pending prompt ended without a paused continuation: deliver the prompt.
-		run.holdPrompts = false;
-		return this.continuation === undefined && this.inbox.hasPending("prompt") ? this.continueStart() : undefined;
+		if (next) return next;
+		if (run.holdPrompts) {
+			// The retry that ran before a pending prompt ended without a paused continuation: deliver the prompt.
+			run.holdPrompts = false;
+			if (this.continuation === undefined && this.inbox.hasPending("prompt")) return this.continueStart();
+		}
+		return this.continuesForInput(run) ? this.continueStart() : undefined;
+	}
+
+	/**
+	 * Whether a run that ends without a retry or compaction continues for waking input still queued.
+	 * Input that arrives while a turn executes waits for that turn, so the turn must not settle past
+	 * it: the loop ended without deciding on it (an error stop), or it arrived after the loop's last
+	 * stop decision. Once the turn seals or notifies, arriving input starts a successor turn instead.
+	 */
+	private continuesForInput(run: TurnRun): boolean {
+		if (run.signal.aborted || run.loopFailed || run.lease.stage !== "executing" || !this.coordinator.isOpen) {
+			return false;
+		}
+		const decided = run.stopDecision;
+		return this.inbox
+			.list()
+			.some((delivery) => this.wakes(delivery) && (decided === undefined || !decided.has(delivery.deliveryId)));
+	}
+
+	private pendingWakingDeliveries(): ReadonlySet<string> {
+		return new Set(
+			this.inbox
+				.list()
+				.filter((delivery) => this.wakes(delivery))
+				.map((delivery) => delivery.deliveryId),
+		);
 	}
 
 	private async nextStart(run: TurnRun): Promise<DispatchStart | undefined> {
@@ -1276,6 +1313,8 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		run.agentEnded = false;
 		run.turnOpen = false;
 		run.terminalSettling = false;
+		run.stopDecision = undefined;
+		run.loopFailed = false;
 		try {
 			await runAgentLoop(
 				[],
@@ -1286,6 +1325,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				this.requestStream(run),
 			);
 		} catch (error) {
+			run.loopFailed = true;
 			this.rollbackLease();
 			await this.settleLoopFailure(run, model, error);
 		} finally {
@@ -1310,7 +1350,11 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 					}),
 			...(policy.beforeToolCall === undefined ? {} : { beforeToolCall: policy.beforeToolCall }),
 			...(policy.afterToolCall === undefined ? {} : { afterToolCall: policy.afterToolCall }),
-			nextAction: async (context) => await this.resolveNextAction(run, context, start),
+			nextAction: async (context) => {
+				const action = await this.resolveNextAction(run, context, start);
+				run.stopDecision = action.type === "request" ? undefined : this.pendingWakingDeliveries();
+				return action;
+			},
 			beginDelivery: async (delivery) => await this.beginDelivery(run, delivery),
 			prepareRequest: async (request) => await this.prepareRequest(run, request),
 		};
@@ -1994,9 +2038,20 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				if (message.role === "assistant") run.lastAssistantEntryId = entry?.id;
 				run.committedMessages.add(message);
 				run.newMessages.push(message);
-				if (run.terminalSettling && message.role === "assistant" && !run.signal.aborted) {
+				// The loop ends on a response's error stop whatever input is queued, so its retry or
+				// compaction is decided even when queued input would otherwise have continued the turn.
+				// A prompt held behind a retried request runs instead of retrying it again.
+				const errorStop =
+					message.role === "assistant" &&
+					message.stopReason === "error" &&
+					!run.loopFailed &&
+					!(run.holdPrompts && this.inbox.hasPending("prompt"));
+				if (message.role === "assistant" && !run.signal.aborted && (run.terminalSettling || errorStop)) {
 					run.followUp = await this.decideFollowUp(run, message);
-					if (!run.followUp) this.coordinator.sealTerminal(run.lease);
+					// Input queued meanwhile continues this turn, which stays abortable until it settles.
+					if (!run.followUp && run.terminalSettling && !this.hasWakingInput()) {
+						this.coordinator.sealTerminal(run.lease);
+					}
 				}
 				await this.publishAgent({ ...event, message });
 				return message;
@@ -2011,7 +2066,9 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				break;
 			case "agent_end":
 				run.agentEnded = true;
-				if (!run.followUp && !run.pendingCompaction) this.coordinator.beginNotifications(run.lease);
+				if (!run.followUp && !run.pendingCompaction && !this.continuesForInput(run)) {
+					this.coordinator.beginNotifications(run.lease);
+				}
 				break;
 			default:
 				break;
