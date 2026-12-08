@@ -19,6 +19,8 @@ import type { MessagePresenter, MessagePresentInput } from "./presentation.ts";
 export const SUBAGENT_RECOVERY_NOTICE_CUSTOM_TYPE = "subagent_recovery";
 /** The custom type of a review's accounting and result messages. */
 export const REVIEW_CUSTOM_TYPE = "review";
+/** The custom type of the message reporting an edit/write check that outlived the inline wait. */
+export const LSP_DIAGNOSTICS_CUSTOM_TYPE = "lsp_diagnostics";
 
 /** The custom message types the host sends: extensions cannot present them. */
 export const HOST_CUSTOM_MESSAGE_TYPES: ReadonlySet<string> = new Set([
@@ -27,6 +29,7 @@ export const HOST_CUSTOM_MESSAGE_TYPES: ReadonlySet<string> = new Set([
 	SUBAGENT_RECOVERY_NOTICE_CUSTOM_TYPE,
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	PLAN_EXECUTION_CUSTOM_TYPE,
+	LSP_DIAGNOSTICS_CUSTOM_TYPE,
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {

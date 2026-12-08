@@ -47,6 +47,12 @@ export interface LspSettings {
 	 * has loaded, so the first collection gets a longer window. Default: 10000
 	 */
 	firstSettleMs?: number;
+	/**
+	 * How long an edit/write result waits for automatic diagnostics, in
+	 * milliseconds. A check still running then continues in the background and
+	 * reports its findings in a separate message. Default: 500
+	 */
+	inlineDiagnosticsMs?: number;
 	/** Maximum diagnostics reported per tool call. Default: 20 */
 	maxDiagnostics?: number;
 	/** Shut down language servers idle for this long, in milliseconds. 0 disables. Default: 600000 (10 minutes) */
@@ -87,6 +93,7 @@ export interface ResolvedLspConfig {
 	disabledServers?: ResolvedLspServerConfig[];
 	settleMs: number;
 	firstSettleMs: number;
+	inlineDiagnosticsMs: number;
 	maxDiagnostics: number;
 	idleShutdownMs: number;
 	traceFile?: string;
@@ -266,6 +273,7 @@ export function resolveLspConfig(settings: LspSettings | undefined): ResolvedLsp
 		disabledServers,
 		settleMs: settings?.settleMs ?? 1500,
 		firstSettleMs: settings?.firstSettleMs ?? 10000,
+		inlineDiagnosticsMs: settings?.inlineDiagnosticsMs ?? 500,
 		maxDiagnostics: settings?.maxDiagnostics ?? 20,
 		idleShutdownMs: settings?.idleShutdownMs ?? 600000,
 		traceFile: settings?.traceFile,

@@ -60,6 +60,21 @@ describe("bounded diagnostic delivery", () => {
 			change.severity === undefined && "severity" in change ? false : true,
 		);
 	});
+	it("retracts a report never shown, so its findings are reported again", () => {
+		const feedback = new LspDiagnosticFeedback();
+		const server = "fixture\u0000/root";
+		const other = { ...diagnostic, message: "other problem" };
+		expect(feedback.render(server, 1, [snapshot([diagnostic])], 1, 20)).toContain("existing problem");
+		expect(feedback.render(server, 2, [snapshot([diagnostic, other])], 1, 20)).toContain("other problem");
+		feedback.retract(2);
+		const again = feedback.render(server, 3, [snapshot([diagnostic, other])], 1, 20);
+		// Only the retracted report's finding returns; the shown one stays delivered.
+		expect(again).toContain("other problem");
+		expect(again).not.toContain("existing problem");
+		// Retracting again changes nothing: the later report delivered the finding.
+		feedback.retract(2);
+		expect(feedback.render(server, 4, [snapshot([diagnostic, other])], 1, 20)).toBe("");
+	});
 	it("repeats only changed confidence/context, not source transport changes", () => {
 		const f = fixture();
 		f.render();

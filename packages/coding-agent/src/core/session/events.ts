@@ -35,6 +35,7 @@ import type {
 } from "../extensions/index.ts";
 import { getClientMessageId } from "../messages.ts";
 import type { ToolProgressDiagnostics } from "../tool-progress-diagnostics.ts";
+import { LSP_DIAGNOSTICS_CUSTOM_TYPE } from "../ui/message-presenters.ts";
 import type { WorkRegistry } from "../work/registry.ts";
 import type { SessionBash } from "./bash.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
@@ -77,6 +78,8 @@ export interface SessionEventsHost {
 	providerStream(): SessionProviderStream;
 	jobs(): SessionJobs;
 	work(): WorkRegistry;
+	/** Fence late edit/write diagnostics of the checks `turnId` started. */
+	fenceDeferredDiagnostics(turnId: string): Promise<void>;
 	/** The running turn's operation id, if a turn runs. */
 	turnId(): string | undefined;
 	promptCache(): SessionPromptCache;
@@ -340,12 +343,15 @@ export class SessionEvents {
 				}
 				return;
 			case "queue_changed":
-				// A jobs wait ends for user steering, not for the notices of finished work.
+				// A jobs wait ends for user steering, not for the notices of finished work or late diagnostics.
 				this.host
 					.jobs()
 					.runtime.setSteering(
 						event.queue.steer.some(
-							(message) => message.role !== "custom" || message.customType !== WORK_NOTICE_CUSTOM_TYPE,
+							(message) =>
+								message.role !== "custom" ||
+								(message.customType !== WORK_NOTICE_CUSTOM_TYPE &&
+									message.customType !== LSP_DIAGNOSTICS_CUSTOM_TYPE),
 						),
 					);
 				this.host.clientInputs().publishQueue();
@@ -365,7 +371,10 @@ export class SessionEvents {
 						event.stopReason === "policy" ||
 						event.stopReason === "tool")
 				) {
-					await this.host.work().suppressDelivery(turnId);
+					await Promise.all([
+						this.host.work().suppressDelivery(turnId),
+						this.host.fenceDeferredDiagnostics(turnId),
+					]);
 				}
 				return;
 			}

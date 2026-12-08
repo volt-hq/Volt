@@ -67,6 +67,7 @@ import { createToolDefinitionFromAgentTool } from "../tools/tool-definition-wrap
 import { supportsClaudeSubscriptionSearch } from "../tools/web-search.ts";
 import { type WorktreeToolHost, warnOnHomeCheckoutWrites } from "../tools/worktree.ts";
 import { userInputFromClients } from "../user-input.ts";
+import { SessionDeferredLspDiagnostics } from "./deferred-lsp-diagnostics.ts";
 import type { SessionExtensionBinding } from "./extension-binding.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
 import type { HostActions } from "./host-actions.ts";
@@ -231,6 +232,9 @@ export class SessionToolRuntime {
 	private lspManager?: LspManager;
 	private readonly lspServerPool?: LspServerPool;
 	private lspEnabled = false;
+	private lspInlineDiagnosticsMs = 0;
+	/** Where edit/write checks that outlive the inline wait report. */
+	private readonly deferredDiagnostics: SessionDeferredLspDiagnostics;
 	private subagentToolManager?: SubagentToolManager;
 	private mcpManager?: McpManager;
 	private unsubscribeMcpManager?: () => void;
@@ -276,7 +280,20 @@ export class SessionToolRuntime {
 		this.mcpManager = options.mcpManager;
 		this.mcpManagerFactory = options.mcpManagerFactory;
 		this.mcpAuthRequests = new McpAuthRequests(host.liveState);
+		this.deferredDiagnostics = new SessionDeferredLspDiagnostics({
+			conversation: () => host.conversation(),
+			sessionWriter: () => host.sessionWriter(),
+			isDisposed: () => host.isDisposed(),
+			inlineMs: () => this.lspInlineDiagnosticsMs,
+			// A subagent's result is read once it is idle: a later turn would run unsupervised.
+			wakesWhenIdle: () => this.subagentToolManager?.isSubagentRuntime?.() !== true,
+		});
 		host.liveState.subscribeClients(() => this.liveClientsChanged());
+	}
+
+	/** A turn stopped on a final response, a policy, or a tool: late diagnostics of its checks are not delivered. */
+	fenceDeferredDiagnostics(turnId: string): Promise<void> {
+		return this.deferredDiagnostics.fence(turnId);
 	}
 
 	/** request_user_input is offered only while an attached client answers its questions (`user_input`). */
@@ -1015,6 +1032,7 @@ export class SessionToolRuntime {
 
 		const lspConfig = resolveLspConfig(this.host.settingsManager.getLspSettings());
 		this.lspEnabled = lspConfig.enabled;
+		this.lspInlineDiagnosticsMs = lspConfig.inlineDiagnosticsMs;
 		// Acquire the new lease before releasing the old one so a reload with
 		// unchanged server settings keeps shared servers running.
 		const previousLspManager = this.lspManager;
@@ -1066,8 +1084,16 @@ export class SessionToolRuntime {
 						shellPath,
 						...(scratch === undefined ? {} : { scratch }),
 					},
-					edit: { diagnosticsProvider: this.lspManager, shellPath },
-					write: { diagnosticsProvider: this.lspManager, shellPath },
+					edit: {
+						diagnosticsProvider: this.lspManager,
+						diagnosticsDeferral: this.deferredDiagnostics,
+						shellPath,
+					},
+					write: {
+						diagnosticsProvider: this.lspManager,
+						diagnosticsDeferral: this.deferredDiagnostics,
+						shellPath,
+					},
 					grep: { shellPath },
 					find: { shellPath },
 					ls: { shellPath },

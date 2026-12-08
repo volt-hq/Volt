@@ -106,6 +106,7 @@ function fixture(maxSeverity = 1, pull = false) {
 			autoDiagnostics: true,
 			settleMs: 0,
 			firstSettleMs: 0,
+			inlineDiagnosticsMs: 500,
 			idleShutdownMs: 0,
 			maxSeverity,
 			maxDiagnostics: 20,
