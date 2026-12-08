@@ -337,6 +337,16 @@ function toolCallMessage(harness: Harness, toolCallId: string, name: string, arg
 }
 
 /** The launch call and its result commit: the transcript draws the launch row, which shows the job it started. */
+/** Close the transcript viewer a toggle opened over the rows in scrollback, if it opened; resolves the screen after. */
+async function closeTranscriptViewer(fixture: Fixture): Promise<string> {
+	const { access, terminal } = fixture;
+	if (access.ui.getFocusedComponent() !== access.editor) {
+		terminal.sendInput("\x1b");
+		await terminal.waitForRender();
+	}
+	return terminal.getViewport().join("\n");
+}
+
 async function acknowledgeLaunch(fixture: Fixture): Promise<ToolCallRow> {
 	const { harness, access, job } = fixture;
 	const result = jobResult(job);
@@ -932,12 +942,14 @@ describe("interactive background jobs", () => {
 			});
 			// The first reconstruction must also flush any queued terminal-status repaint.
 			for (let index = 0; index < 3; index++) {
-				terminal.sendInput("\x14"); // Ctrl+T reconstructs the transcript.
+				// Ctrl+T reconstructs the transcript, and opens the transcript viewer over the rows in scrollback.
+				terminal.sendInput("\x14");
 				await terminal.waitForRender();
-				const output = terminal.getViewport().join("\n");
-				expect(output).toContain(outcome === "completed" ? "Completed" : "Failed");
-				expect(output).toContain("final output");
-				expect(output).not.toMatch(/Running\s+Command/);
+				for (const output of [terminal.getViewport().join("\n"), await closeTranscriptViewer(fixture)]) {
+					expect(output).toContain(outcome === "completed" ? "Completed" : "Failed");
+					expect(output).toContain("final output");
+					expect(output).not.toMatch(/Running\s+Command/);
+				}
 				expect(access.ui.getFocusedComponent()).toBe(access.editor);
 			}
 			expect(harness.sessionManager.getConversationState().context).toEqual(transcript);

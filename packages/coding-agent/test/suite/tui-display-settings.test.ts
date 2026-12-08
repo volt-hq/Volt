@@ -134,6 +134,9 @@ describe("the TUI's display settings through its client", () => {
 		});
 
 		access.showModelScope(await tui.store.client.query("models"));
+		// The header is in scrollback by now, where the app's loading screen keeps it out until startup ends: a
+		// redraw shows it as it stands.
+		await tui.submit("/redraw");
 		await waitForScreen(tui, "Model scope: faux-2:off, faux-1");
 	});
 });

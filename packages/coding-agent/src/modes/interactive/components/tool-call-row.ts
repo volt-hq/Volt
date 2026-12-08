@@ -44,6 +44,8 @@ export interface ToolCallRowUpdate {
 }
 
 const IMAGE_MIME_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+/** Work states that never change again. */
+const ENDED_WORK_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 export class ToolCallRow implements Component {
 	readonly toolName: string;
@@ -58,6 +60,8 @@ export class ToolCallRow implements Component {
 	/** PNG versions of the result's other images, for terminals that place PNG only, by source data. */
 	private readonly converted = new Map<string, ToolCardImage>();
 	private ticker: ReturnType<typeof setInterval> | undefined;
+	/** Image conversions still running: the row shows their images once they finish. */
+	private conversions = 0;
 	private disposed = false;
 
 	constructor(toolName: string, ui: TUI, options: ToolCallRowOptions = {}) {
@@ -77,6 +81,13 @@ export class ToolCallRow implements Component {
 	/** The presentation the row shows; none while the host has not presented the call. */
 	get presentation(): ToolPresentation | undefined {
 		return this.current.presentation;
+	}
+
+	/** Whether the row no longer changes on its own: the call is done, its images converted, and its work ended. */
+	get settled(): boolean {
+		if (this.disposed) return true;
+		if (this.current.state !== "done" || this.conversions > 0) return false;
+		return (this.options.work?.() ?? []).every((work) => ENDED_WORK_STATUSES.has(work.status));
 	}
 
 	/** Expanding shows more of the call: its presentation has a body. */
@@ -219,14 +230,18 @@ export class ToolCallRow implements Component {
 		for (const block of this.current.content ?? []) {
 			if (block.type !== "image" || block.mimeType === "image/png" || this.converted.has(block.data)) continue;
 			const source = block.data;
+			this.conversions++;
 			void convertToPng(source, block.mimeType)
 				.then((converted) => {
 					if (!converted || this.disposed || converted.mimeType !== "image/png") return;
 					this.converted.set(source, { data: converted.data, mimeType: "image/png" });
 					this.sync();
-					this.ui.requestRender();
 				})
-				.catch(() => {});
+				.catch(() => {})
+				.finally(() => {
+					this.conversions--;
+					if (!this.disposed) this.ui.requestRender();
+				});
 		}
 	}
 }

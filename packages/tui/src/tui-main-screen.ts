@@ -1,6 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { createRenderFrame, type ImagePlacement } from "./render-frame.ts";
+import {
+	concatRenderFrames,
+	createRenderFrame,
+	type ImagePlacement,
+	type RenderFrame,
+	sliceRenderFrame,
+} from "./render-frame.ts";
 import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
 import { visibleWidth } from "./utils.ts";
@@ -17,7 +23,41 @@ export interface TuiMainScreenRenderState {
 	hardwareCursorRow: number;
 	maxLinesRendered: number;
 	previousViewportTop: number;
+	committedFrame: RenderFrame;
+	scrollbackKittyImageIds: number[];
 }
+
+/** What a scrollback source committed during a render. */
+export interface ScrollbackCommit {
+	/** Frames to write above the live frame, oldest first. Each is written once and never rendered again. */
+	readonly frames: readonly RenderFrame[];
+	/**
+	 * Scrollback no longer shows what the source holds, or a replay was requested: the renderer clears the screen and
+	 * its scrollback, then writes `frames`, which hold the newest committed rows.
+	 */
+	readonly replay: boolean;
+}
+
+/**
+ * Content that enters the terminal's scrollback once and stays there, such as finished transcript rows. With a
+ * source, the main screen diffs only the live frame (what the root renders) and the committed lines still on screen,
+ * so a frame costs the same however long the scrollback grows.
+ */
+export interface ScrollbackSource {
+	/**
+	 * The next `takeCommitted` redraws scrollback from scratch: the first render, a resize, a theme change, or a
+	 * redraw the user asked for.
+	 */
+	requestReplay(): void;
+	/**
+	 * Called after each render: what committed during it, oldest first. A replay renders the newest committed rows at
+	 * `width`, up to a cap the source chooses.
+	 */
+	takeCommitted(width: number): ScrollbackCommit;
+}
+
+/** A resize settles this long before the main screen redraws scrollback for it. */
+const RESIZE_SETTLE_MS = 120;
 
 /** TUI implementation that renders into the terminal's main screen and scrollback. */
 export class TuiMainScreen extends TuiBase implements TUI {
@@ -32,6 +72,15 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	private maxLinesRendered = 0;
 	private previousViewportTop = 0;
 	private preserveScrollbackOnNextRender = false;
+	private scrollback: ScrollbackSource | undefined;
+	/** Committed lines still in the render document, ahead of the live frame: some may be on screen. */
+	private committedFrame: RenderFrame = createRenderFrame([]);
+	/** Kitty images written to scrollback: a replay deletes them with the scrollback that showed them. */
+	private scrollbackKittyImageIds = new Set<number>();
+	private replayRequested = false;
+	private repaintRequested = false;
+	private resizeSettle: { width: number; height: number; at: number } | undefined;
+	private resizeTimer: NodeJS.Timeout | undefined;
 
 	captureRenderState(): TuiMainScreenRenderState {
 		return {
@@ -42,6 +91,8 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			hardwareCursorRow: this.hardwareCursorRow,
 			maxLinesRendered: this.maxLinesRendered,
 			previousViewportTop: this.previousViewportTop,
+			committedFrame: this.committedFrame,
+			scrollbackKittyImageIds: [...this.scrollbackKittyImageIds],
 		};
 	}
 
@@ -55,14 +106,43 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		this.hardwareCursorRow = state.hardwareCursorRow;
 		this.maxLinesRendered = state.maxLinesRendered;
 		this.previousViewportTop = state.previousViewportTop;
+		this.committedFrame = state.committedFrame;
+		this.scrollbackKittyImageIds = new Set(state.scrollbackKittyImageIds);
+	}
+
+	/**
+	 * Write `source`'s committed content to scrollback once and diff only the live frame. Rendering already shown
+	 * replays scrollback on the next render.
+	 */
+	setScrollback(source: ScrollbackSource | undefined): void {
+		if (source === this.scrollback) return;
+		this.scrollback = source;
+		this.committedFrame = createRenderFrame([]);
+		if (this.previousWidth > 0) this.replayScrollback();
+	}
+
+	/** Redraw scrollback from the source on the next render: clear the screen and scrollback, then replay. */
+	replayScrollback(): void {
+		if (!this.scrollback) {
+			this.requestRender(true);
+			return;
+		}
+		this.replayRequested = true;
+		this.requestRender();
 	}
 
 	/** Repaint only the active viewport on the next render without clearing terminal scrollback. */
 	resetViewportOnNextRender(): void {
-		this.preserveScrollbackOnNextRender = true;
+		if (this.scrollback) this.repaintRequested = true;
+		else this.preserveScrollbackOnNextRender = true;
 	}
 
 	protected override resetRenderState(): void {
+		// A forced render repaints the screen; scrollback, written once, stays.
+		if (this.scrollback) {
+			if (this.previousWidth > 0) this.repaintRequested = true;
+			return;
+		}
 		this.previousLines = [];
 		this.previousImages = [];
 		this.previousWidth = -1;
@@ -75,7 +155,11 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	}
 
 	protected override beforeTerminalStop(options: TuiStopOptions): void {
+		if (this.resizeTimer) clearTimeout(this.resizeTimer);
+		this.resizeTimer = undefined;
 		if (options.preserveScreen || this.previousLines.length === 0) return;
+		// What runs while stopped may write to the screen: a restart replays scrollback below it.
+		if (this.scrollback) this.replayRequested = true;
 		const targetRow = this.previousLines.length;
 		const lineDiff = targetRow - this.hardwareCursorRow;
 		if (lineDiff > 0) this.terminal.write(`\x1b[${lineDiff}B`);
@@ -133,6 +217,20 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		}
 	}
 
+	/** First row a repaint from `viewportTop` rewrites: past any image block, previous or new, the viewport top cuts. */
+	private getRepaintStart(viewportTop: number, newImages: readonly ImagePlacement[]): number {
+		let start = viewportTop;
+		while (true) {
+			let nextStart = start;
+			for (const image of [...this.previousImages, ...newImages]) {
+				if (image.top < start && start < image.top + image.rows)
+					nextStart = Math.max(nextStart, image.top + image.rows);
+			}
+			if (nextStart === start) return start;
+			start = nextStart;
+		}
+	}
+
 	private expandChangedRangeForImages(
 		firstChanged: number,
 		lastChanged: number,
@@ -170,10 +268,67 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		return this.deleteKittyImages(ids);
 	}
 
+	/**
+	 * Hold renders while the terminal resizes, until its size settled: each scrollback replay clears the screen and
+	 * redraws the newest rows, so one replays per resize, not per resize event.
+	 */
+	private deferForResize(width: number, height: number): boolean {
+		const resized =
+			this.previousWidth > 0 &&
+			(width !== this.previousWidth || (height !== this.previousHeight && !isTermuxSession()));
+		if (!resized) {
+			this.resizeSettle = undefined;
+			return false;
+		}
+		const now = performance.now();
+		if (this.resizeSettle?.width !== width || this.resizeSettle.height !== height) {
+			this.resizeSettle = { width, height, at: now };
+		}
+		const wait = this.resizeSettle.at + RESIZE_SETTLE_MS - now;
+		if (wait <= 0) {
+			this.resizeSettle = undefined;
+			return false;
+		}
+		if (!this.resizeTimer) {
+			this.resizeTimer = setTimeout(() => {
+				this.resizeTimer = undefined;
+				this.requestRender();
+			}, wait);
+			this.resizeTimer.unref?.();
+		}
+		return true;
+	}
+
+	/**
+	 * Drop committed lines that scrolled above the viewport from the render document: they are terminal scrollback
+	 * now, never repainted, so the document stays about a screen of committed lines ahead of the live frame.
+	 */
+	private trimCommittedLines(): void {
+		const drop = Math.min(this.committedFrame.lines.length, this.previousViewportTop, this.previousLines.length);
+		if (drop <= 0) return;
+		this.committedFrame = sliceRenderFrame(this.committedFrame, drop);
+		this.previousLines = this.previousLines.slice(drop);
+		this.previousImages = this.previousImages
+			.filter((image) => image.top >= drop)
+			.map((image) => ({ ...image, top: image.top - drop, anchor: image.anchor - drop }));
+		this.cursorRow = Math.max(0, this.cursorRow - drop);
+		this.hardwareCursorRow = Math.max(0, this.hardwareCursorRow - drop);
+		this.maxLinesRendered = Math.max(0, this.maxLinesRendered - drop);
+		this.previousViewportTop -= drop;
+	}
+
 	protected doRender(): void {
+		this.renderDocument();
+		if (this.scrollback && !this.stopped) this.trimCommittedLines();
+	}
+
+	private renderDocument(): void {
 		if (this.stopped) return;
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
+		const source = this.scrollback;
+		if (source && this.deferForResize(width, height)) return;
+		const firstRender = this.previousWidth === 0;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
 		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
 		const previousBufferLength = this.previousHeight > 0 ? this.previousViewportTop + this.previousHeight : height;
@@ -186,8 +341,32 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			return targetScreenRow - currentScreenRow;
 		};
 
+		// With a scrollback source, a resize or the first render replays scrollback: the terminal rewrapped what it
+		// showed, so the document's rows no longer match the screen's.
+		let replay = false;
+		if (source) {
+			replay = this.replayRequested || firstRender || widthChanged || (heightChanged && !isTermuxSession());
+			this.replayRequested = false;
+			if (replay) source.requestReplay();
+		}
+
 		// Render all components and overlays into an explicit frame.
 		let newFrame = this.render(width);
+		let staleScrollbackKittyImageIds: number[] = [];
+		if (source) {
+			// The document: committed lines that may still be on screen, then the live frame.
+			const commit = source.takeCommitted(width);
+			replay ||= commit.replay;
+			if (replay) {
+				staleScrollbackKittyImageIds = [...this.scrollbackKittyImageIds];
+				this.scrollbackKittyImageIds.clear();
+			}
+			for (const id of this.collectKittyImageIds(commit.frames.flatMap((frame) => frame.images))) {
+				this.scrollbackKittyImageIds.add(id);
+			}
+			this.committedFrame = concatRenderFrames(replay ? commit.frames : [this.committedFrame, ...commit.frames]);
+			newFrame = concatRenderFrames([this.committedFrame, newFrame]);
+		}
 		if (this.hasOverlayEntries) newFrame = this.compositeOverlays(newFrame, width, height);
 		const newImages = newFrame.images.map((image) => ({ ...image }));
 		let newLines = [...newFrame.lines];
@@ -199,6 +378,12 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		// Helper to clear and repaint either all logical lines or only the active viewport.
 		const fullRender = (clear: boolean, preserveScrollback = false): void => {
+			if (source && clear && !preserveScrollback && !replay) {
+				// The document holds only the committed lines still on screen: clearing scrollback replays the source.
+				this.replayRequested = true;
+				this.renderDocument();
+				return;
+			}
 			this.fullRedrawCount += 1;
 			let buffer = "\x1b[?2026h"; // Begin synchronized output
 			if (clear) {
@@ -226,6 +411,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 					}
 				} else {
 					buffer += this.deleteKittyImages(this.previousKittyImageIds);
+					buffer += this.deleteKittyImages(staleScrollbackKittyImageIds);
 				}
 				buffer += preserveScrollback ? "\x1b[2J\x1b[H" : "\x1b[2J\x1b[H\x1b[3J";
 			}
@@ -286,6 +472,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		const resetViewport = this.preserveScrollbackOnNextRender;
 		this.preserveScrollbackOnNextRender = false;
+		const repaint = this.repaintRequested;
+		this.repaintRequested = false;
+
+		if (replay) {
+			logRedraw(firstRender ? "first render with scrollback" : "scrollback replay");
+			fullRender(!firstRender);
+			return;
+		}
 
 		// First render - just output everything without clearing (assumes clean screen)
 		if (this.previousLines.length === 0 && !widthChanged && !heightChanged) {
@@ -351,6 +545,18 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			const expandedRange = this.expandChangedRangeForImages(firstChanged, lastChanged, newImages, maxLines - 1);
 			firstChanged = expandedRange.firstChanged;
 			lastChanged = expandedRange.lastChanged;
+		}
+		if (repaint) {
+			// Repaint every row from the viewport top: the screen, not the scrollback above it, which keeps what it
+			// shows. An image block the viewport top cuts keeps its rows as they are.
+			const repaintStart = this.getRepaintStart(prevViewportTop, newImages);
+			if (repaintStart >= newLines.length) {
+				logRedraw(`repaint above the viewport (${newLines.length} <= ${repaintStart})`);
+				fullRender(true);
+				return;
+			}
+			firstChanged = repaintStart;
+			lastChanged = newLines.length - 1;
 		}
 		const appendStart = appendedLines && firstChanged === this.previousLines.length && firstChanged > 0;
 

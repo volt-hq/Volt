@@ -6,6 +6,8 @@ import {
 	HStack,
 	mapRenderFrameLines,
 	type RenderFrame,
+	type ScrollbackCommit,
+	type ScrollbackSource,
 	sliceRenderFrame,
 	truncateToWidth,
 	VStack,
@@ -13,6 +15,7 @@ import {
 } from "@hansjm10/volt-tui";
 import type { PlanningState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
+import type { TranscriptRows } from "../client/transcript-rows.ts";
 import { usesAsciiPlanMarkers } from "./plan-content.ts";
 import type { PlanInspectorComponent } from "./plan-inspector.ts";
 
@@ -67,8 +70,8 @@ function protectedImageRows(frame: RenderFrame): Set<number> {
 	return rows;
 }
 
-function safeTailStart(frame: RenderFrame, maximumRows: number, minimumStart = 0): number {
-	let start = Math.min(frame.lines.length, Math.max(minimumStart, frame.lines.length - Math.max(0, maximumRows)));
+function safeTailStart(frame: RenderFrame, maximumRows: number): number {
+	let start = Math.max(0, frame.lines.length - Math.max(0, maximumRows));
 	while (true) {
 		let nextStart = start;
 		for (const image of frame.images) {
@@ -115,51 +118,50 @@ class PlanPaneDivider implements Component {
 }
 
 /**
- * Renderer-aware interactive plan layout. Main-screen mode preserves native
- * terminal scrollback; fullscreen mode uses constrained stacks and scroll views.
+ * Renderer-aware interactive plan layout. Main-screen mode writes finished
+ * transcript rows to native terminal scrollback once and renders only the live
+ * rows, the controls, and the footer, at conversation width beside the plan
+ * pane when the terminal splits; fullscreen mode uses constrained stacks and
+ * scroll views.
  */
-export class ResponsivePlanLayoutComponent extends Container {
+export class ResponsivePlanLayoutComponent extends Container implements ScrollbackSource {
 	private planning: PlanningState;
 	private readonly footer: Component;
-	private readonly transcriptComponents: readonly Component[];
+	private readonly transcript: TranscriptRows;
 	private readonly controlComponents: readonly Component[];
 	private readonly compactComponents: readonly Component[];
 	private readonly inspector: PlanInspectorComponent;
 	private readonly getTerminalColumns: () => number;
 	private readonly getTerminalRows: () => number;
-	private readonly requestViewportReset: () => void;
 	private readonly onSplitChange: (split: boolean, preserveScrollback: boolean) => void;
 	private readonly fullscreenRoot: VStack;
 	private lastSplit: boolean | undefined;
 	private lastWidth: number | undefined;
-	private lastRows: number | undefined;
-	private committedTranscriptStart: number | undefined;
-	private previousCommittedTranscript: readonly string[] | undefined;
-	private previousTranscriptRows: number | undefined;
 
 	constructor(options: {
 		planning: PlanningState;
-		transcriptComponents: readonly Component[];
+		/** The transcript, header first: main-screen mode renders its live rows above the controls. */
+		transcript: TranscriptRows;
+		/** What shows below the transcript beside the plan pane. */
 		controlComponents: readonly Component[];
+		/** What shows below the transcript without the plan pane. */
 		compactComponents: readonly Component[];
 		fullscreenConversation: Component;
 		inspector: PlanInspectorComponent;
 		footer: Component;
 		getTerminalColumns: () => number;
 		getTerminalRows: () => number;
-		requestViewportReset: () => void;
 		onSplitChange: (split: boolean, preserveScrollback: boolean) => void;
 	}) {
 		super();
 		this.planning = options.planning;
-		this.transcriptComponents = options.transcriptComponents;
+		this.transcript = options.transcript;
 		this.controlComponents = options.controlComponents;
 		this.compactComponents = options.compactComponents;
 		this.inspector = options.inspector;
 		this.footer = options.footer;
 		this.getTerminalColumns = options.getTerminalColumns;
 		this.getTerminalRows = options.getTerminalRows;
-		this.requestViewportReset = options.requestViewportReset;
 		this.onSplitChange = options.onSplitChange;
 
 		const fullscreenSplit = new HStack([
@@ -209,7 +211,15 @@ export class ResponsivePlanLayoutComponent extends Container {
 			{ component: fullscreenBody, basis: 0, grow: 1, shrink: 1, minSize: 0 },
 			{ component: this.footer, shrink: 1, minSize: 0 },
 		]);
-		this.children = [...new Set([...this.compactComponents, this.inspector, this.footer])];
+		this.children = [
+			...new Set([
+				this.transcript,
+				...this.compactComponents,
+				...this.controlComponents,
+				this.inspector,
+				this.footer,
+			]),
+		];
 	}
 
 	setPlanning(planning: PlanningState): void {
@@ -232,50 +242,22 @@ export class ResponsivePlanLayoutComponent extends Container {
 		if (width <= 0) return createRenderFrame([]);
 		const rows = this.getTerminalRows();
 		const dimensions = getResponsivePlanDimensions(width, rows, this.planning);
-		const split = dimensions !== undefined;
-		const resetCommittedTranscript = this.lastSplit !== true || this.lastWidth !== width || this.lastRows !== rows;
-		this.syncSplit(split, this.lastWidth === width);
+		this.syncSplit(dimensions !== undefined, this.lastWidth === width);
 		this.lastWidth = width;
-		this.lastRows = rows;
 		const footerFrame = this.footer.render(width);
 		if (!dimensions) {
-			this.committedTranscriptStart = undefined;
-			this.previousCommittedTranscript = undefined;
-			this.previousTranscriptRows = undefined;
-			return concatRenderFrames([renderComponents(this.compactComponents, width), footerFrame]);
-		}
-		if (resetCommittedTranscript) {
-			this.committedTranscriptStart = undefined;
-			this.previousCommittedTranscript = undefined;
-			this.previousTranscriptRows = undefined;
+			const controls = renderComponents(this.compactComponents, width);
+			const transcriptRows = Math.max(0, rows - controls.lines.length - footerFrame.lines.length);
+			return concatRenderFrames([this.transcript.renderLive(width, transcriptRows), controls, footerFrame]);
 		}
 
 		const mainRows = Math.max(0, rows - footerFrame.lines.length);
 		if (mainRows === 0) return footerFrame;
-		const transcript = renderComponents(this.transcriptComponents, dimensions.conversationColumns);
 		const controls = renderComponents(this.controlComponents, dimensions.conversationColumns);
 		const controlStart = safeTailStart(controls, mainRows);
 		const visibleControls = sliceRenderFrame(controls, controlStart);
 		const transcriptRows = Math.max(0, mainRows - visibleControls.lines.length);
-		if (
-			this.previousTranscriptRows !== undefined &&
-			transcript.lines.length < this.previousTranscriptRows &&
-			this.committedTranscriptStart !== undefined &&
-			this.previousCommittedTranscript !== undefined &&
-			(transcript.lines.length < this.committedTranscriptStart ||
-				this.previousCommittedTranscript.length !== this.committedTranscriptStart ||
-				this.previousCommittedTranscript.some((line, index) => transcript.lines[index] !== line))
-		) {
-			this.requestViewportReset();
-			this.committedTranscriptStart = undefined;
-		}
-		const transcriptStart = safeTailStart(transcript, transcriptRows, this.committedTranscriptStart);
-		this.committedTranscriptStart = transcriptStart;
-		this.previousCommittedTranscript = transcript.lines.slice(0, transcriptStart);
-		this.previousTranscriptRows = transcript.lines.length;
-		const historicalTranscript = sliceRenderFrame(transcript, 0, transcriptStart);
-		const protectedHistoricalRows = protectedImageRows(historicalTranscript);
-		const visibleTranscript = sliceRenderFrame(transcript, transcriptStart);
+		const visibleTranscript = this.transcript.renderLive(dimensions.conversationColumns, transcriptRows);
 		const padding = createRenderFrame(
 			Array.from({ length: Math.max(0, transcriptRows - visibleTranscript.lines.length) }, () => ""),
 		);
@@ -291,17 +273,23 @@ export class ResponsivePlanLayoutComponent extends Container {
 			const right = inspectorFrame.lines[inspectorIndex++] ?? "";
 			return `${fitLine(line, dimensions.conversationColumns)}${PANE_SEGMENT_RESET}${divider}${fitLine(right, dimensions.planColumns)}`;
 		});
-		const historicalFrame = mapRenderFrameLines(historicalTranscript, (line, row) =>
-			protectedHistoricalRows.has(row) ? line : truncateToWidth(line, dimensions.conversationColumns, ""),
-		);
-		return concatRenderFrames([historicalFrame, visibleFrame, footerFrame]);
+		return concatRenderFrames([visibleFrame, footerFrame]);
+	}
+
+	requestReplay(): void {
+		this.transcript.requestReplay();
+	}
+
+	/** Committed transcript rows, at conversation width while the terminal splits. */
+	takeCommitted(width: number): ScrollbackCommit {
+		const dimensions = getResponsivePlanDimensions(width, this.getTerminalRows(), this.planning);
+		return this.transcript.takeCommitted(dimensions?.conversationColumns ?? width);
 	}
 
 	private resolveFullscreenSplit(width: number, rows: number): boolean {
 		const split = this.isSplit(width, rows);
 		this.syncSplit(split, false);
 		this.lastWidth = width;
-		this.lastRows = rows;
 		return split;
 	}
 

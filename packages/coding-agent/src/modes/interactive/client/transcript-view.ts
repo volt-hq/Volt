@@ -201,6 +201,8 @@ export class TranscriptView {
 	private shellRows: ShellRow[] = [];
 	/** The row of the shell command the live `bash` value shows. */
 	private liveShell: ShellRow | undefined;
+	/** The command whose entry committed while the live `bash` value still showed it: its row stands for the entry. */
+	private committedShellCommand: string | undefined;
 	/** The agent mode as of the entries drawn; a conversation starts in Build mode. */
 	private agentMode: AgentMode = "build";
 	/** Which log the rows' keys name entries of: each other log drawn takes the next. */
@@ -221,6 +223,12 @@ export class TranscriptView {
 	/** Draw the store's transcript of another log afresh: no row stands for one drawn before. */
 	showAnotherLog(): void {
 		this.log++;
+		this.redraw();
+	}
+
+	/** The transcript changed otherwise than by appending: draw it afresh, and regular mode replays its scrollback. */
+	private redraw(): void {
+		this.container.restartScrollback();
 		this.rebuild();
 	}
 
@@ -243,7 +251,7 @@ export class TranscriptView {
 	sync(items: readonly LiveItem[] = []): void {
 		const next = this.store.transcript();
 		if (!extendsRendered(this.rendered, next)) {
-			this.rebuild();
+			this.redraw();
 			return;
 		}
 		for (const entry of next.slice(this.rendered.length)) {
@@ -263,7 +271,7 @@ export class TranscriptView {
 	refresh(): void {
 		const next = this.store.transcript();
 		if (!extendsRendered(this.rendered, next)) {
-			this.rebuild();
+			this.redraw();
 			return;
 		}
 		for (const entry of next.slice(0, this.rendered.length)) this.represent(entry);
@@ -298,6 +306,7 @@ export class TranscriptView {
 		for (const row of this.shellRows) this.removeShell(row);
 		this.shellRows = [];
 		this.liveShell = undefined;
+		this.committedShellCommand = undefined;
 		for (const row of this.tools.values()) row.dispose();
 		for (const message of this.messages.values()) message.dispose();
 		this.tools.clear();
@@ -489,7 +498,10 @@ export class TranscriptView {
 		const row = index === -1 ? undefined : this.shellRows[index];
 		if (row !== undefined) {
 			this.shellRows.splice(index, 1);
-			if (this.liveShell === row) this.liveShell = undefined;
+			if (this.liveShell === row) {
+				this.liveShell = undefined;
+				this.committedShellCommand = row.command;
+			}
 		}
 		const component =
 			row?.component ?? new BashExecutionComponent(message.command, this.host.ui, message.excludeFromContext);
@@ -514,13 +526,15 @@ export class TranscriptView {
 	 * The shell command the live `bash` value shows: a row from when it
 	 * starts, showing its output and how it ended. A value that leaves before
 	 * the command's entry commits (the command failed to run or record) takes
-	 * its row along.
+	 * its row along. A value that stays after the entry committed shows
+	 * nothing more: the entry's row shows the command.
 	 */
 	private showShell(): void {
 		const value = this.store.live.values.get("bash");
 		const shell = value?.kind === "bash" ? value : undefined;
 		const row = this.liveShell;
 		if (shell === undefined) {
+			this.committedShellCommand = undefined;
 			if (row !== undefined) {
 				this.shellRows = this.shellRows.filter((candidate) => candidate !== row);
 				this.removeShell(row);
@@ -529,6 +543,8 @@ export class TranscriptView {
 			return;
 		}
 		if (row !== undefined && row.value === shell) return;
+		if (row === undefined && shellEnded(shell) && shell.command === this.committedShellCommand) return;
+		this.committedShellCommand = undefined;
 		// Another command replaced the one the value showed, which waits for its entry where it shows.
 		const current =
 			row === undefined || row.command !== shell.command || (shellEnded(row.value) && !shellEnded(shell))
@@ -552,7 +568,7 @@ export class TranscriptView {
 		// While a turn holds the conversation, the command's entry commits after the turn's.
 		const inTranscript = this.store.phase?.operation !== "turn";
 		// A running command has no entry to stand for yet: its row is new to the list until `appendShell` identifies it.
-		if (inTranscript) this.container.addChild(component);
+		if (inTranscript) this.container.addChild(component, { final: () => !component.running });
 		else this.host.pendingShellRows.addChild(component);
 		const row: ShellRow = { command: value.command, component, inTranscript, value };
 		this.shellRows.push(row);
@@ -622,7 +638,7 @@ export class TranscriptView {
 			onChange: () => this.container.markDirty(row),
 		});
 		this.tools.set(toolCallId, row);
-		this.addExpandable(row, { key: this.toolKey(toolCallId) });
+		this.addExpandable(row, { key: this.toolKey(toolCallId), final: () => row.settled });
 		return row;
 	}
 
@@ -645,7 +661,10 @@ export class TranscriptView {
 					this.host.markdownTheme(),
 				);
 				// The message streams under its timestamp's key until its entry commits: drawn afresh, it keeps its row.
-				this.add(component, { key: `${this.log}:stream:${assistant.message.timestamp}` });
+				this.add(component, {
+					key: `${this.log}:stream:${assistant.message.timestamp}`,
+					final: () => this.streaming?.component !== component,
+				});
 				const coalescer = new StreamingRenderCoalescer<DeepReadonly<AssistantMessage>>((message) => {
 					component.updateContent(message);
 					this.container.markDirty(component);

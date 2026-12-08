@@ -42,6 +42,13 @@ class CachedRow extends Row {
 	}
 }
 
+/** Regular mode's frame: the live lines in `budget`, then the lines committed to scrollback during it. */
+function frame(rows: TranscriptRows, budget: number): { live: string[]; committed: string[]; replay: boolean } {
+	const live = [...rows.renderLive(20, budget).lines];
+	const commit = rows.takeCommitted(20);
+	return { live, committed: commit.frames.flatMap((committed) => committed.lines), replay: commit.replay };
+}
+
 /** Lay out the list's viewport and read its line count, as fullscreen does. */
 function layOut(rows: TranscriptRows, height = 2): number {
 	rows.list.layoutViewport(20, height, () => {});
@@ -162,5 +169,138 @@ describe("TranscriptRows", () => {
 		rows.clear();
 		expect(rows.children).toEqual([]);
 		expect(layOut(rows, 5)).toBe(0);
+	});
+});
+
+describe("TranscriptRows scrollback", () => {
+	it("commits final rows to scrollback once, header first, and keeps the last row live", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		const question = new Row("question");
+		rows.addChild(question, { key: "question" });
+		expect(frame(rows, 10)).toEqual({ live: ["question"], committed: ["header"], replay: false });
+		expect(rows.hasScrollback).toBe(true);
+
+		const answer = new Row("answer");
+		rows.addChild(answer, { key: "answer" });
+		expect(frame(rows, 10)).toEqual({ live: ["answer"], committed: ["question"], replay: false });
+		expect(frame(rows, 10)).toEqual({ live: ["answer"], committed: [], replay: false });
+		const renders = question.renders;
+		frame(rows, 10);
+		expect(question.renders).toBe(renders);
+	});
+
+	it("keeps a row that can still change, and every row below it, live until it is final", () => {
+		const rows = new TranscriptRows(new Row());
+		let running = true;
+		rows.addChild(new Row("tool: running"), { key: "tool", final: () => !running });
+		rows.addChild(new Row("notice"));
+		rows.addChild(new Row("last"));
+		expect(frame(rows, 10).live).toEqual(["tool: running", "notice", "last"]);
+
+		running = false;
+		expect(frame(rows, 10)).toEqual({ live: ["last"], committed: ["tool: running", "notice"], replay: false });
+	});
+
+	it("commits rows that no longer fit whether or not they are final, and the first lines of a taller row", () => {
+		const rows = new TranscriptRows(new Row());
+		rows.addChild(new Row("tool"), { final: () => false });
+		const streaming = new Row("line 1", "line 2", "line 3");
+		rows.addChild(streaming, { final: () => false });
+		expect(frame(rows, 2)).toEqual({ live: ["line 2", "line 3"], committed: ["tool", "line 1"], replay: false });
+
+		streaming.lines = ["line 1", "line 2", "line 3", "line 4"];
+		expect(frame(rows, 2)).toEqual({ live: ["line 3", "line 4"], committed: ["line 2"], replay: false });
+		expect(frame(rows, 3)).toEqual({ live: ["line 3", "line 4"], committed: [], replay: false });
+
+		// A row that shrank within the lines in scrollback shows whole again.
+		streaming.lines = ["rewritten"];
+		expect(frame(rows, 3).live).toEqual(["rewritten"]);
+	});
+
+	it("keeps a row that can still change live when all of it is in scrollback, so lines it gains show", () => {
+		const rows = new TranscriptRows(new Row());
+		const streaming = new Row("chunk 1");
+		rows.addChild(streaming, { final: () => false });
+		rows.addChild(new Row());
+		expect(frame(rows, 0)).toEqual({ live: [], committed: ["chunk 1"], replay: false });
+
+		streaming.lines = ["chunk 1", "chunk 2"];
+		expect(frame(rows, 1)).toEqual({ live: ["chunk 2"], committed: [], replay: false });
+	});
+
+	it("replays the newest committed rows up to the cap, under a notice when older rows were left out", () => {
+		const rows = new TranscriptRows(
+			new Row("header"),
+			{},
+			{
+				replayLines: () => 3,
+				replayNotice: () => createRenderFrame(["(see /transcript)"]),
+			},
+		);
+		for (let index = 1; index <= 5; index++) rows.addChild(new Row(`row ${index}`), { key: `${index}` });
+		rows.addChild(new Row("live"));
+		frame(rows, 10);
+
+		rows.requestReplay();
+		expect(frame(rows, 10)).toEqual({
+			live: ["live"],
+			committed: ["(see /transcript)", "row 3", "row 4", "row 5"],
+			replay: true,
+		});
+		expect(frame(rows, 10).replay).toBe(false);
+	});
+
+	it("writes at most the replay cap of the newest committed lines in one take, under the notice", () => {
+		const rows = new TranscriptRows(
+			new Row(),
+			{},
+			{
+				replayLines: () => 3,
+				replayNotice: () => createRenderFrame(["(see /transcript)"]),
+			},
+		);
+		for (let index = 1; index <= 4; index++) rows.addChild(new Row(`row ${index}`, "more"), { key: `${index}` });
+		rows.addChild(new Row("live"));
+		expect(frame(rows, 10)).toEqual({
+			live: ["live"],
+			committed: ["(see /transcript)", "more", "row 4", "more"],
+			replay: false,
+		});
+	});
+
+	it("keeps scrollback when the rows are drawn afresh under the same keys, with or without notices among them", () => {
+		const rows = new TranscriptRows(new Row());
+		const draw = (): void => {
+			rows.addChild(new Row("question"), { key: "question" });
+			rows.addChild(new Row("answer"), { key: "answer" });
+		};
+		rows.addChild(new Row("notice"));
+		draw();
+		rows.addChild(new Row("live"));
+		expect(frame(rows, 10).committed).toEqual(["notice", "question", "answer"]);
+
+		rows.clear();
+		draw();
+		rows.addChild(new Row("live again"));
+		expect(frame(rows, 10)).toEqual({ live: ["live again"], committed: [], replay: false });
+	});
+
+	it("replays scrollback when committed rows come after one that is not, or the transcript restarts", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		rows.addChild(new Row("a"), { key: "a" });
+		rows.addChild(new Row("b"), { key: "b" });
+		frame(rows, 10);
+
+		rows.clear();
+		rows.addChild(new Row("inserted"), { key: "inserted" });
+		rows.addChild(new Row("a"), { key: "a" });
+		rows.addChild(new Row("b"), { key: "b" });
+		expect(frame(rows, 10)).toEqual({ live: ["b"], committed: ["header", "inserted", "a"], replay: true });
+
+		rows.restartScrollback();
+		rows.clear();
+		rows.addChild(new Row("other log"), { key: "other" });
+		rows.addChild(new Row("tail"), { key: "tail" });
+		expect(frame(rows, 10)).toEqual({ live: ["tail"], committed: ["header", "other log"], replay: true });
 	});
 });

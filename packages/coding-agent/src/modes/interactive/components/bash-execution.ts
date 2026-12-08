@@ -120,6 +120,11 @@ export class BashExecutionComponent extends Container {
 		this.displayDirty = true;
 	}
 
+	/** Whether the command still runs: its output and status can still change. */
+	get running(): boolean {
+		return this.status === "running";
+	}
+
 	/** Show `output` in place of what the component shows. */
 	setOutput(output: string): void {
 		this.outputLines = [];
