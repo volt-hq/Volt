@@ -8,7 +8,8 @@ in the canonical current workspace. --until is exclusive. --session-dir
 selects an existing sessions.sqlite directory, else the default store is read;
 --all-workspaces includes all workspaces in the store.
 No authentication, provider requests, or language servers are started.
-Reports are bounded and content-free; incomplete coverage is reported explicitly.
+Entries in the window are read newest first; reports are bounded and content-free,
+and incomplete coverage is reported explicitly.
 Exit status: 0 complete, 2 partial coverage/invalid arguments, 130 cancelled.`;
 
 export function parseLspAuditArgs(args: string[]): { options: LspAuditOptions; json: boolean; help: boolean } {
@@ -44,6 +45,7 @@ export function formatLspAudit(report: LspAuditReport): string {
 		`LSP audit: ${report.window.since} to ${report.window.until} (until exclusive)`,
 		`Scope: ${report.scope}; coverage: ${report.coverage.partial ? "PARTIAL" : "complete"}${report.coverage.cancelled ? " (cancelled)" : ""}`,
 		`Stores: ${report.coverage.storesRead}/${report.coverage.storesDiscovered}; skipped: ${counts(report.coverage.skippedStores)}`,
+		`Window read: ${report.coverage.coveredSince === null ? "none" : `${report.coverage.coveredSince} to ${report.window.until}`}${report.coverage.coveredSince !== null && report.coverage.coveredSince !== report.window.since ? " (newest first; older entries not read)" : ""}`,
 		`Scanned: ${report.coverage.sessionsScanned} sessions, ${report.coverage.entriesScanned} entries, ${report.coverage.bytesScanned} bytes; oversized: ${report.coverage.oversizedEntries}`,
 		`Limits: ${counts(report.coverage.limits)}; reached: ${report.coverage.limitsReached.join(", ") || "none"}`,
 		`Operations: ${report.totals.operations}; explicit: ${report.totals.explicit}; automatic: ${report.totals.automatic}`,

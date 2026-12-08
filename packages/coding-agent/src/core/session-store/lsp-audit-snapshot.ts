@@ -10,6 +10,9 @@ export interface AuditSnapshotOptions {
 	/** The supported store schema's id and version; any other store is unsupported. */
 	schemaId: string;
 	schemaVersion: number;
+	/** Canonical ISO window: only entries recorded at `since` or later and before `until` are read. */
+	since: string;
+	until: string;
 	maxSessions: number;
 	maxEntries: number;
 	maxBytes: number;
@@ -46,6 +49,8 @@ export interface AuditSnapshot {
 	scannedBytes: number;
 	oversizedEntries: number;
 	limited: boolean;
+	/** Timestamp of the newest window entry a limit left unread; every later entry was read. */
+	truncatedAt: string | null;
 }
 
 /**
@@ -70,6 +75,7 @@ export function runLspAuditSnapshot(loadBuiltin: (name: string) => unknown): voi
 		scannedBytes: 0,
 		oversizedEntries: 0,
 		limited: false,
+		truncatedAt: null,
 	};
 	let db: InstanceType<typeof DatabaseSync> | undefined;
 	try {
@@ -139,18 +145,21 @@ export function runLspAuditSnapshot(loadBuiltin: (name: string) => unknown): voi
 			result.status = "unsupported";
 			return;
 		}
-		// A workspace audit selects its cwd's sessions first, so other workspaces never spend its scan limits.
+		// Only entries recorded in the window are read, newest first, so the scan limits are spent on the
+		// requested window and a truncated scan loses only its oldest part. An entry is appended after its
+		// operation completes and clone copies keep their timestamps, so every copy of an operation completed
+		// in the window is in it unless still unrecorded at `until`. A workspace audit selects its cwd's
+		// sessions alone, so other workspaces never spend its scan limits.
 		const scope =
-			options.cwdKey === null ? "" : "WHERE id IN (SELECT session_id FROM session_cwd_index WHERE cwd_key = ?) ";
-		const sessions = db
-			.prepare(
-				`SELECT id, substr(cwd, 1, 8192) AS cwd, created_at AS createdAt, origin FROM sessions ${scope}ORDER BY id LIMIT ?`,
-			)
-			.all(...(options.cwdKey === null ? [] : [options.cwdKey]), options.maxSessions + 1);
-		result.limited = sessions.length > options.maxSessions;
-		result.sessions = sessions.slice(0, options.maxSessions) as unknown as AuditSession[];
-		const lengths = db.prepare(
-			"SELECT ordinal, length(CAST(payload_json AS BLOB)) AS bytes FROM entries WHERE session_id = ? AND ordinal > ? ORDER BY ordinal LIMIT 256",
+			options.cwdKey === null
+				? ""
+				: "AND session_id IN (SELECT session_id FROM session_cwd_index WHERE cwd_key = ?) ";
+		const window = db.prepare(
+			`SELECT session_id AS sessionId, ordinal, timestamp, length(CAST(payload_json AS BLOB)) AS bytes FROM entries
+			WHERE timestamp >= ? AND timestamp < ? ${scope}ORDER BY timestamp DESC, session_id, ordinal DESC LIMIT ?`,
+		);
+		const sessionRow = db.prepare(
+			"SELECT id, substr(cwd, 1, 8192) AS cwd, created_at AS createdAt, origin FROM sessions WHERE id = ?",
 		);
 		const entry = db.prepare(`SELECT session_id AS sessionId, ordinal, timestamp,
 			CASE WHEN entry_type = 'custom' AND json_extract(payload_json, '$.customType') = ?
@@ -163,39 +172,48 @@ export function runLspAuditSnapshot(loadBuiltin: (name: string) => unknown): voi
 			(SELECT json_group_array(json_extract(value, '$.name')) FROM json_each(payload_json, '$.message.content')
 			 WHERE json_extract(value, '$.type') = 'toolCall') ELSE '[]' END AS calls
 			FROM entries WHERE session_id = ? AND ordinal = ?`);
-		outer: for (const session of result.sessions) {
-			let ordinal = 0;
-			while (true) {
-				const batch = lengths.all(session.id, ordinal);
-				if (batch.length === 0) break;
-				for (const row of batch) {
-					if (
-						result.scannedEntries >= options.maxEntries ||
-						result.scannedBytes + Number(row.bytes) > options.maxBytes
-					) {
-						result.limited = true;
-						break outer;
-					}
-					ordinal = Number(row.ordinal);
-					result.scannedEntries++;
-					if (Number(row.bytes) > options.maxEntryBytes) {
-						result.oversizedEntries++;
-						continue;
-					}
-					result.scannedBytes += Number(row.bytes);
-					const value = entry.get(options.deferredCheckEntryType, session.id, ordinal);
-					if (!value) continue;
-					if (
-						value.role === "toolResult" ||
-						value.role === "assistant" ||
-						value.role === "bashExecution" ||
-						value.role === "lspDeferredCheck"
-					) {
-						result.entries.push({ ...value, calls: JSON.parse(String(value.calls)) } as unknown as AuditEntry);
-					}
-				}
+		const sessions = new Map<string, AuditSession>();
+		for (const row of window.iterate(
+			options.since,
+			options.until,
+			...(options.cwdKey === null ? [] : [options.cwdKey]),
+			options.maxEntries + 1,
+		)) {
+			const sessionId = String(row.sessionId);
+			const bytes = Number(row.bytes);
+			if (
+				result.scannedEntries >= options.maxEntries ||
+				result.scannedBytes + bytes > options.maxBytes ||
+				(!sessions.has(sessionId) && sessions.size >= options.maxSessions)
+			) {
+				result.limited = true;
+				result.truncatedAt = String(row.timestamp);
+				break;
+			}
+			if (!sessions.has(sessionId)) {
+				const session = sessionRow.get(sessionId);
+				if (!session) continue;
+				sessions.set(sessionId, session as unknown as AuditSession);
+			}
+			result.scannedEntries++;
+			if (bytes > options.maxEntryBytes) {
+				result.oversizedEntries++;
+				continue;
+			}
+			result.scannedBytes += bytes;
+			const value = entry.get(options.deferredCheckEntryType, sessionId, Number(row.ordinal));
+			if (!value) continue;
+			if (
+				value.role === "toolResult" ||
+				value.role === "assistant" ||
+				value.role === "bashExecution" ||
+				value.role === "lspDeferredCheck"
+			) {
+				result.entries.push({ ...value, calls: JSON.parse(String(value.calls)) } as unknown as AuditEntry);
 			}
 		}
+		// Sessions with at least one entry read, not every session the window touches.
+		result.sessions = [...sessions.values()];
 		if (!hasWal) {
 			const after = statSync(options.path);
 			if (

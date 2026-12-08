@@ -208,7 +208,7 @@ describe("offline LSP audit", () => {
 		db.close();
 		const before = files(sessionDir);
 		const report = await auditLsp({ cwd, sessionDir, now });
-		expect(report.coverage).toMatchObject({ partial: false, storesRead: 1, sessionsScanned: 6, entriesScanned: 10 });
+		expect(report.coverage).toMatchObject({ partial: false, storesRead: 1, sessionsScanned: 4, entriesScanned: 10 });
 		expect(report.totals).toMatchObject({
 			operations: 5,
 			explicit: 2,
