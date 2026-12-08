@@ -15,6 +15,16 @@ function deferred<T>() {
 	return { promise, resolve };
 }
 
+/** Tracks whether `promise` settled, after giving pending work a chance to run. */
+async function settlement(promise: Promise<void>): Promise<() => boolean> {
+	let settled = false;
+	void promise.then(() => {
+		settled = true;
+	});
+	await new Promise((resolve) => setTimeout(resolve, 10));
+	return () => settled;
+}
+
 function lsp(): LspOperationMetadata {
 	return {
 		operationId: "op-late",
@@ -91,11 +101,15 @@ describe("SessionDeferredLspDiagnostics", () => {
 		recorded();
 		await vi.waitFor(() => expect(queueMessages).toHaveBeenCalledOnce());
 
-		await deferral.supersede(PATH);
+		const superseding = deferral.supersede(PATH);
+		const superseded = await settlement(superseding);
+		expect(superseded()).toBe(false);
 		expect(withdrawHostInput).not.toHaveBeenCalled();
 		admit();
-		await vi.waitFor(() => expect(withdrawHostInput).toHaveBeenCalledWith("late-1"));
-		await vi.waitFor(() => expect(retract).toHaveBeenCalled());
+		// The newer check starts only once the report is retracted.
+		await superseding;
+		expect(withdrawHostInput).toHaveBeenCalledWith("late-1");
+		expect(retract).toHaveBeenCalled();
 	});
 
 	it("withdraws a report whose turn was fenced while it was admitted", async () => {
@@ -104,19 +118,26 @@ describe("SessionDeferredLspDiagnostics", () => {
 		recorded();
 		await vi.waitFor(() => expect(queueMessages).toHaveBeenCalledOnce());
 
-		await deferral.fence("turn-1");
+		const fencing = deferral.fence("turn-1");
+		const fenced = await settlement(fencing);
+		expect(fenced()).toBe(false);
 		admit();
-		await vi.waitFor(() => expect(withdrawHostInput).toHaveBeenCalledWith("late-1"));
-		await vi.waitFor(() => expect(retract).toHaveBeenCalled());
+		await fencing;
+		expect(withdrawHostInput).toHaveBeenCalledWith("late-1");
+		expect(retract).toHaveBeenCalled();
 	});
 
 	it("never queues a report superseded before it was decided", async () => {
 		const { deferral, queueMessages, retract, recorded, check } = fixture();
 		deferral.defer(check());
 		await Promise.resolve();
-		await deferral.supersede(PATH);
+		const superseding = deferral.supersede(PATH);
+		const superseded = await settlement(superseding);
+		expect(superseded()).toBe(false);
+		expect(retract).not.toHaveBeenCalled();
 		recorded();
-		await vi.waitFor(() => expect(retract).toHaveBeenCalled());
+		await superseding;
+		expect(retract).toHaveBeenCalled();
 		expect(queueMessages).not.toHaveBeenCalled();
 	});
 

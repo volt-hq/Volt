@@ -33,6 +33,8 @@ interface QueuedReport {
 	clientMessageId?: string;
 	/** A newer check or a fence withdrew the report, possibly before it was admitted. */
 	withdrawn: boolean;
+	/** Settles once `finish` retracted the report, or admitted it and withdrew it when asked to. */
+	readonly settled: Promise<void>;
 }
 
 /** Details of an `lsp_diagnostics` message. */
@@ -102,8 +104,12 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 
 	private async withdraw(report: QueuedReport): Promise<void> {
 		report.withdrawn = true;
-		// A report not admitted yet is withdrawn by `finish` once it is, or never queued.
-		if (report.clientMessageId === undefined) return;
+		// A report not admitted yet is withdrawn by `finish` once it is, or never queued and retracted.
+		// Waiting for that lets the next check of the file compare against the retracted report.
+		if (report.clientMessageId === undefined) {
+			await report.settled;
+			return;
+		}
 		try {
 			if (await this.host.conversation().work.withdrawHostInput(report.clientMessageId)) report.retract?.();
 		} catch {
@@ -118,8 +124,22 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 	): Promise<void> {
 		if (this.host.isDisposed()) return;
 		// Registered before any await, so a newer check of the file or a fence withdraws it from here on.
-		const queued: QueuedReport = { turnId, retract: report.retract, withdrawn: false };
+		const settled = Promise.withResolvers<void>();
+		const queued: QueuedReport = { turnId, retract: report.retract, withdrawn: false, settled: settled.promise };
 		this.queued.set(check.absolutePath, queued);
+		try {
+			await this.deliver(check, turnId, report, queued);
+		} finally {
+			settled.resolve();
+		}
+	}
+
+	private async deliver(
+		check: DeferredToolDiagnostics,
+		turnId: string | undefined,
+		report: ToolDiagnosticsReport,
+		queued: QueuedReport,
+	): Promise<void> {
 		const forget = () => {
 			if (this.queued.get(check.absolutePath) === queued) this.queued.delete(check.absolutePath);
 		};
