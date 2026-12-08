@@ -2,4 +2,4 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-feature(remote): Paired devices can show which worktree a conversation works in after the agent moves it with the worktree tool.
+improvement(remote): Agents in conversations a paired device opens can use the worktree tool to move their work into a Git worktree and back, and paired devices can show which worktree a conversation works in.
