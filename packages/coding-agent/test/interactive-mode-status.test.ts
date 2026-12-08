@@ -371,7 +371,7 @@ describe("InteractiveMode.setToolsExpanded", () => {
 		const fakeThis: any = {
 			toolOutputExpanded: false,
 			builtInHeader: header,
-			chatContainer: { children: [chatChild], markAllDirty: vi.fn() },
+			chatContainer: { children: [chatChild], recutCommitPoint: vi.fn(), markAllDirty: vi.fn() },
 			ui: { requestRender: vi.fn() },
 		};
 
@@ -380,6 +380,8 @@ describe("InteractiveMode.setToolsExpanded", () => {
 		expect(fakeThis.toolOutputExpanded).toBe(true);
 		expect(header.setExpanded).toHaveBeenCalledWith(true);
 		expect(chatChild.setExpanded).toHaveBeenCalledWith(true);
+		// Regular mode cuts a partly committed row afresh at the new expansion.
+		expect(fakeThis.chatContainer.recutCommitPoint).toHaveBeenCalledTimes(1);
 		// Fullscreen measures every row again at the new expansion.
 		expect(fakeThis.chatContainer.markAllDirty).toHaveBeenCalledTimes(1);
 		expect(fakeThis.ui.requestRender).toHaveBeenCalledTimes(1);
