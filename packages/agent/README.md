@@ -120,7 +120,8 @@ admission.completion; // completed | failed | withdrawn
 - `input.prepared` is delivered instead of `message` (templates, input hooks). `input.attachments` are delivered right after the user message, in the same batch.
 - `reserve()` claims the idle conversation for one turn while the host prepares input. Pass it as `prompt(input, { reservation })`, or call `reservation.cancel()`.
 - `admitInput(command, input, { deliver: false })` records input the host runs itself. Call `markInputStarted(id)` before running it, then `settleClientInput(id, outcome)`. A started input without an outcome is never run again.
-- `queueMessages(kind, messages, { wake? })` queues host messages as one durable input with a host origin. A quiet steer (`wake: false`) rides a request a turn makes anyway and never starts or extends a turn.
+- `queueMessages(kind, messages, { wake?, turnId? })` queues host messages as one durable input with a host origin. A quiet steer (`wake: false`) rides a request a turn makes anyway and never starts or extends a turn.
+- `fenceTurn(turnId)` fences the host input a turn produced: messages queued with that `turnId` and the notices of work that belongs to it (`work.start({ turnId })`, or a resume's `work.checkpoint(workId, { state: "running", turnId })`; the binding lives in this runtime only). In one commit-lane step it withdraws those still queued and fences the turn's open work until it finishes; later ones are refused (a refused `queueMessages` commits nothing and its completion settles `withdrawn`; fenced work finishes without its notice).
 - `clearQueue()` withdraws every queued steer and follow-up and returns them.
 - `continue()` runs a turn over pending input, a paused continuation, or a context that ends with input.
 

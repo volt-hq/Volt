@@ -870,7 +870,6 @@ export class AgentSession {
 			providerStream: () => this._providerStream,
 			jobs: () => this._jobs,
 			work: () => this._work,
-			fenceDeferredDiagnostics: (turnId) => this._tools.fenceDeferredDiagnostics(turnId),
 			turnId: () => this._turnId,
 			promptCache: () => this._promptCache,
 			turnPolicy: () => this._turnPolicy,
@@ -2208,9 +2207,9 @@ export class AgentSession {
 			},
 			() => this.abortRetry(),
 			() => this.abortCompaction(),
-			// A stop fences the notices of the work its turn started, and cancels running work.
-			() => (turnId === undefined ? undefined : this._work.suppressDelivery(turnId)),
-			() => (turnId === undefined ? undefined : this._tools.fenceDeferredDiagnostics(turnId)),
+			// A stop fences the host input its turn produced (work notices, late diagnostics), and cancels running work.
+			// A conversation that ended delivers nothing more.
+			() => (turnId === undefined ? undefined : this._conversation.fenceTurn(turnId).catch(() => undefined)),
 			() => this._work.cancelAll("cancelled"),
 			() => this._extensionServices.drain(),
 			// Queued input committing meanwhile stays queued; the stop does not wait for it.

@@ -445,7 +445,7 @@ describe("work registry", () => {
 				(record) => record.origin === "host" && record.queuedInput?.wake === false,
 			);
 		await vi.waitFor(() => expect(quiet()).toHaveLength(2));
-		await registry.suppressDelivery("turn-1");
+		await conversation.fenceTurn("turn-1");
 		late.release();
 		await registry.waitForIdle();
 		expect(registry.get(second.workId)?.outcome).toBe("completed");

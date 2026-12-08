@@ -411,6 +411,12 @@ export interface ConversationQueueMessagesOptions {
 	 * anyway and never start or extend a turn themselves.
 	 */
 	readonly wake?: false;
+	/**
+	 * The turn (its operation id) that produced the messages: once the host
+	 * fences it (`fenceTurn`), they are refused, and a fence withdraws them
+	 * while queued.
+	 */
+	readonly turnId?: string;
 }
 
 export type ConversationInputOutcome =
@@ -421,7 +427,11 @@ export type ConversationInputOutcome =
 
 export interface ConversationInputAdmission {
 	readonly clientMessageId: string;
-	/** Ordinals of the entries that admitted the input; empty for an idempotent resubmission. */
+	/**
+	 * Ordinals of the entries that admitted the input; empty when nothing was
+	 * committed: an idempotent resubmission, or host input of a fenced turn,
+	 * whose completion settles `withdrawn` at once.
+	 */
 	readonly ordinals: readonly number[];
 	/** Settles with the input's outcome; rejects when the conversation ends first. */
 	readonly completion: Promise<ConversationInputOutcome>;
@@ -504,14 +514,30 @@ export interface ConversationHostOperationContext {
 // Work
 // ============================================================================
 
-/** Work to start: its `work_started` payload. The id is generated when absent; the state is `running` by default. */
-export type ConversationWorkStart = Omit<WorkStartedEntryPayload, "workId" | "state"> & {
-	readonly workId?: string;
-	readonly state?: WorkStartedEntryPayload["state"];
-};
+/** The turn work belongs to in this runtime; never written to the log. */
+export interface ConversationWorkTurn {
+	/**
+	 * The turn (its operation id) the work belongs to: once the host fences
+	 * it (`fenceTurn`), the work finishes without a notice, however long it
+	 * runs afterwards, and a fence withdraws its notice while queued. Work of
+	 * an already fenced turn is fenced at once.
+	 */
+	readonly turnId?: string;
+}
 
-/** A coarse checkpoint: a state transition or a kind phase. */
-export type ConversationWorkCheckpoint = Omit<WorkCheckpointEntryPayload, "workId">;
+/** Work to start: its `work_started` payload. The id is generated when absent; the state is `running` by default. */
+export type ConversationWorkStart = Omit<WorkStartedEntryPayload, "workId" | "state"> &
+	ConversationWorkTurn & {
+		readonly workId?: string;
+		readonly state?: WorkStartedEntryPayload["state"];
+	};
+
+/**
+ * A coarse checkpoint: a state transition or a kind phase. A `turnId` binds
+ * the work to that turn from now on, as a resume does with its `running`
+ * checkpoint.
+ */
+export type ConversationWorkCheckpoint = Omit<WorkCheckpointEntryPayload, "workId"> & ConversationWorkTurn;
 
 export type ConversationWorkFinish = Omit<WorkFinishedEntryPayload, "workId"> & {
 	/**
