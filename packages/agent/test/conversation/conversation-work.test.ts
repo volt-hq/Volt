@@ -5,7 +5,11 @@ import type { ConversationWorkStart } from "../../src/conversation/api.ts";
 import type { Conversation } from "../../src/conversation/conversation.ts";
 import { fold } from "../../src/conversation/fold.ts";
 import { InMemoryConversationLog } from "../../src/conversation/in-memory-log.ts";
-import type { ConversationLogEntry } from "../../src/conversation/log.ts";
+import type {
+	ConversationLogAppend,
+	ConversationLogAppendResult,
+	ConversationLogEntry,
+} from "../../src/conversation/log.ts";
 import { calculateTool } from "../utils/calculate.ts";
 import {
 	openConversation,
@@ -39,6 +43,39 @@ async function copyLog(entries: readonly ConversationLogEntry[], id = "copied"):
 
 function committedTypes(events: Awaited<ReturnType<typeof openConversation>>["events"]): string[][] {
 	return events.flatMap((event) => (event.type === "committed" ? [event.entries.map((entry) => entry.type)] : []));
+}
+
+/** A log whose next appends wait until released, so a test can act while a commit is in flight. */
+class HeldLog extends InMemoryConversationLog {
+	private gate: PromiseWithResolvers<void> | undefined;
+	private appending = Promise.withResolvers<void>();
+
+	/** Hold appends from now on; resolves once one is waiting. */
+	hold(): Promise<void> {
+		this.gate = Promise.withResolvers<void>();
+		this.appending = Promise.withResolvers<void>();
+		return this.appending.promise;
+	}
+
+	release(): void {
+		this.gate?.resolve();
+		this.gate = undefined;
+	}
+
+	override async append(batch: ConversationLogAppend): Promise<ConversationLogAppendResult> {
+		const gate = this.gate;
+		if (gate) {
+			this.appending.resolve();
+			await gate.promise;
+		}
+		return await super.append(batch);
+	}
+}
+
+function hostInputStates(conversation: Conversation): string[] {
+	return [...conversation.state.clientInputs.inputs.values()]
+		.filter((record) => record.origin === "host")
+		.map((record) => record.state);
 }
 
 function noticeText(conversation: Conversation, clientMessageId: string): unknown {
@@ -306,5 +343,76 @@ describe("Conversation work", () => {
 			code: "invalid_argument",
 		});
 		expect(conversation.state).toEqual(fold(await readLog(log)));
+	});
+
+	it("fences a turn's host input: withdraws what is queued, refuses what comes later", async () => {
+		const { conversation, log, faux } = await reconciled({ withModel: false });
+		faux.setResponses([]);
+		const custom = (text: string) => ({
+			role: "custom" as const,
+			customType: "note",
+			content: text,
+			display: true,
+			timestamp: 0,
+		});
+		await conversation.work.start({ ...JOB, workId: "early", delivery: "message" });
+		await conversation.work.start({ ...JOB, workId: "late", delivery: "message" });
+		await conversation.work.start({ ...JOB, workId: "other", delivery: "message" });
+		const early = await conversation.work.finish("early", { outcome: "completed", turnId: "turn-1" });
+		const queued = await conversation.queueMessages("steer", [custom("queued")], { turnId: "turn-1" });
+		const other = await conversation.queueMessages("steer", [custom("other")], { turnId: "turn-2" });
+
+		await conversation.fenceTurn("turn-1");
+		expect(await queued.completion).toEqual({ state: "withdrawn" });
+		expect(conversation.state.clientInputs.inputs.get(early.notice?.clientMessageId ?? "")?.state).toBe("withdrawn");
+		expect(conversation.state.clientInputs.inputs.get(other.clientMessageId)?.state).toBe("accepted");
+		expect(conversation.queue.steer).toEqual([custom("other")]);
+
+		// Host input of the fenced turn admitted afterwards is refused without committing.
+		const ordinal = conversation.state.ordinal;
+		const refused = await conversation.queueMessages("steer", [custom("refused")], { turnId: "turn-1" });
+		expect(refused.ordinals).toEqual([]);
+		expect(await refused.completion).toEqual({ state: "withdrawn" });
+		const late = await conversation.work.finish("late", { outcome: "completed", turnId: "turn-1" });
+		expect(late.notice).toBeUndefined();
+		expect(late.record.outcome).toBe("completed");
+		expect(conversation.state.ordinal).toBe(ordinal + 1);
+		// Other turns' host input is unaffected.
+		expect(
+			(await conversation.work.finish("other", { outcome: "completed", turnId: "turn-2" })).notice,
+		).toBeDefined();
+		expect(conversation.state).toEqual(fold(await readLog(log)));
+	});
+
+	it("withdraws host input whose admission was committing when its turn was fenced", async () => {
+		const log = new HeldLog("held");
+		const { conversation, faux } = await reconciled({ log, withModel: false });
+		faux.setResponses([]);
+		await conversation.work.start({ ...JOB, workId: "job", delivery: "wake" });
+		const note = { role: "custom" as const, customType: "note", content: "late", display: true, timestamp: 0 };
+
+		const waiting = log.hold();
+		const queueing = conversation.queueMessages("steer", [note], { turnId: "turn-1" });
+		await waiting;
+		const fencing = conversation.fenceTurn("turn-1");
+		log.release();
+		const admission = await queueing;
+		await fencing;
+		expect(admission.ordinals).not.toEqual([]);
+		expect(await admission.completion).toEqual({ state: "withdrawn" });
+
+		const finishing = log.hold();
+		const finish = conversation.work.finish("job", { outcome: "completed", turnId: "turn-2" });
+		await finishing;
+		const fencingNotice = conversation.fenceTurn("turn-2");
+		log.release();
+		const finished = await finish;
+		await fencingNotice;
+		expect(finished.notice?.wake).toBe(true);
+		expect(conversation.state.clientInputs.inputs.get(finished.notice?.clientMessageId ?? "")?.state).toBe(
+			"withdrawn",
+		);
+		expect(hostInputStates(conversation)).toEqual(["withdrawn", "withdrawn"]);
+		expect(conversation.queue.steer).toEqual([]);
 	});
 });

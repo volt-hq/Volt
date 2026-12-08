@@ -19,6 +19,10 @@
  * finish is one batch, and a delivered result's notice commits with its
  * finish. A notice queued without waking (`message` delivery) never makes a
  * request by itself; it rides the next request a turn makes.
+ *
+ * Host input (queued messages, work notices) may name the turn that produced
+ * it. Fencing a turn and admitting its host input are both lane steps, so a
+ * fence either refuses the input or withdraws it while it is queued.
  */
 
 import {
@@ -162,6 +166,9 @@ type ClientUserMessage = UserMessage & { clientMessageId?: string };
 /** The input of a host input that queues messages instead of a user message. */
 const HOST_INPUT: ClientInputPayload = { message: "", images: [] };
 
+/** Fenced turns remembered for host input that arrives after its turn was fenced; the oldest is forgotten first. */
+const FENCED_TURNS_MAX = 32;
+
 interface DeliveryMeta {
 	readonly kind: AgentDeliveryKind;
 	readonly clientMessageId?: string;
@@ -169,6 +176,8 @@ interface DeliveryMeta {
 	readonly requestInput: boolean;
 	/** Quiet host input: it rides a request a turn makes anyway and never makes one itself. */
 	readonly wake?: false;
+	/** The turn that produced host input: fencing that turn withdraws it while queued. */
+	readonly turnId?: string;
 }
 
 interface InputWaiter {
@@ -373,6 +382,8 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	private readonly undelivered = new Set<string>();
 	/** Entries `prepareDelivery` returned, by prepared delivery, committed with it. */
 	private readonly deliveryEntries = new Map<string, readonly EntryBody[]>();
+	/** Turns whose host input is refused, newest last; changed only in the commit lane. */
+	private readonly fencedTurns: string[] = [];
 	private readonly listeners = new Set<ConversationListener>();
 	private tools: TTool[];
 	private streamOptions: ConversationStreamOptions;
@@ -648,7 +659,9 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/**
 	 * Queue host messages (extension messages, notices, checkpoints) as one
 	 * durable input with a host origin; a turn delivers them as one batch.
-	 * A quiet steer (`wake: false`) never starts or extends a turn.
+	 * A quiet steer (`wake: false`) never starts or extends a turn. Messages
+	 * of a fenced `turnId` are refused: nothing commits, and the completion
+	 * settles `withdrawn`.
 	 */
 	async queueMessages(
 		kind: "steer" | "followUp",
@@ -672,7 +685,14 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			throw new ConversationError("invalid_argument", "Host messages must be log messages");
 		}
 		const clientMessageId = this.createId();
+		const turnId = options.turnId;
+		let refused = false;
 		const admission = await this.enqueueLane(async (): Promise<ConversationInputAdmission> => {
+			// Decided in the lane, so a fence either refuses the input here or withdraws it once queued.
+			if (this.isFenced(turnId)) {
+				refused = true;
+				return { clientMessageId, ordinals: [], completion: Promise.resolve({ state: "withdrawn" }) };
+			}
 			const digest = await clientInputDigest(command, HOST_INPUT);
 			const entries = await this.commitInLane((drafts) => {
 				this.addHostInput(drafts, clientMessageId, digest, queuedInput);
@@ -682,6 +702,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				clientMessageId,
 				requestInput: false,
 				...(quiet ? { wake: false } : {}),
+				...(turnId === undefined ? {} : { turnId }),
 			});
 			return {
 				clientMessageId,
@@ -689,8 +710,53 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				completion: this.createWaiter(clientMessageId).promise,
 			};
 		});
-		if (!quiet) this.startTurnForQueuedInput();
+		if (!quiet && !refused) this.startTurnForQueuedInput();
 		return admission;
+	}
+
+	/**
+	 * Fence the host input `turnId` produced (`queueMessages` and work notices
+	 * given that turn), as a host does once the turn stopped for good. One lane
+	 * step records the fence and withdraws the turn's queued host inputs that
+	 * no turn took yet; host input of the turn admitted afterwards is refused.
+	 * The newest {@link FENCED_TURNS_MAX} fences are remembered.
+	 */
+	async fenceTurn(turnId: string): Promise<void> {
+		this.assertActive();
+		await this.enqueueLane(async () => {
+			if (!this.fencedTurns.includes(turnId)) {
+				this.fencedTurns.push(turnId);
+				if (this.fencedTurns.length > FENCED_TURNS_MAX) this.fencedTurns.shift();
+			}
+			const withdrawn: string[] = [];
+			for (const [deliveryId, meta] of this.deliveryMeta) {
+				if (meta.turnId !== turnId || meta.clientMessageId === undefined) continue;
+				// A delivery a turn already leased is being delivered.
+				if (!this.inbox.withdraw(deliveryId)) continue;
+				this.deliveryMeta.delete(deliveryId);
+				this.attemptIds.delete(deliveryId);
+				withdrawn.push(meta.clientMessageId);
+			}
+			if (withdrawn.length === 0) return;
+			this.publishQueue();
+			await this.commitInLane((drafts, state) => {
+				for (const clientMessageId of withdrawn) {
+					const record = state.clientInputs.inputs.get(clientMessageId);
+					if (record?.state !== "accepted") continue;
+					drafts.add({
+						type: "client_input_state",
+						visibility: "host",
+						payload: { receiptId: record.receiptId, clientMessageId, state: "withdrawn" },
+					});
+				}
+			});
+			for (const clientMessageId of withdrawn) this.settleWaiter(clientMessageId, { state: "withdrawn" });
+		});
+	}
+
+	/** Whether host input of `turnId` is refused. Read only in the commit lane. */
+	private isFenced(turnId: string | undefined): boolean {
+		return turnId !== undefined && this.fencedTurns.includes(turnId);
 	}
 
 	/** A host input's receipt and queue intent: its messages are delivered as one batch. */
@@ -2491,11 +2557,12 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/**
 	 * Finish open work. A completed or failed result of a delivering kind
 	 * commits its notice in the same batch, as a host steer; a `wake` notice
-	 * then starts a turn on an idle conversation.
+	 * then starts a turn on an idle conversation. The work of a fenced turn
+	 * finishes without one.
 	 */
 	private async finishWork(workId: string, finish: ConversationWorkFinish): Promise<ConversationWorkFinished> {
 		this.assertActive();
-		const { deliver, ...rest } = finish;
+		const { deliver, turnId, ...rest } = finish;
 		const payload: WorkFinishedEntryPayload = { ...rest, workId };
 		this.assertWorkPayload({ type: "work_finished", payload });
 		const finished = await this.enqueueLane(async (): Promise<ConversationWorkFinished> => {
@@ -2505,6 +2572,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			}
 			const notice =
 				deliver !== false &&
+				!this.isFenced(turnId) &&
 				record.delivery !== "none" &&
 				(payload.outcome === "completed" || payload.outcome === "failed")
 					? workNotice(record, payload, deliver?.text)
@@ -2537,6 +2605,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				clientMessageId,
 				requestInput: false,
 				...(wake ? {} : { wake: false }),
+				...(turnId === undefined ? {} : { turnId }),
 			});
 			return { record: this.workRecord(workId), notice: { clientMessageId, wake } };
 		});

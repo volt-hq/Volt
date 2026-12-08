@@ -78,8 +78,6 @@ export interface SessionEventsHost {
 	providerStream(): SessionProviderStream;
 	jobs(): SessionJobs;
 	work(): WorkRegistry;
-	/** Fence late edit/write diagnostics of the checks `turnId` started. */
-	fenceDeferredDiagnostics(turnId: string): Promise<void>;
 	/** The running turn's operation id, if a turn runs. */
 	turnId(): string | undefined;
 	promptCache(): SessionPromptCache;
@@ -362,8 +360,8 @@ export class SessionEvents {
 			case "next_action_resolved": {
 				if (event.stopReason === "policy" || event.stopReason === "tool")
 					this.host.extensionServices().invalidate();
-				// A stop on a final response, a policy, or a tool fences the notices of the work its turn
-				// started; the turn proceeds once its queued notices are withdrawn.
+				// A stop on a final response, a policy, or a tool fences the host input its turn produced
+				// (work notices, late diagnostics); the turn proceeds once that input is withdrawn.
 				const turnId = this.host.turnId();
 				if (
 					turnId !== undefined &&
@@ -371,10 +369,11 @@ export class SessionEvents {
 						event.stopReason === "policy" ||
 						event.stopReason === "tool")
 				) {
-					await Promise.all([
-						this.host.work().suppressDelivery(turnId),
-						this.host.fenceDeferredDiagnostics(turnId),
-					]);
+					// A closed conversation delivers nothing more.
+					await this.host
+						.conversation()
+						.fenceTurn(turnId)
+						.catch(() => undefined);
 				}
 				return;
 			}

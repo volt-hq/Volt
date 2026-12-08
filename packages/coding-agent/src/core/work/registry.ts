@@ -21,7 +21,11 @@
  * included; later phases stay live only. Fine-grained progress, output, and
  * the kind's detail reach clients through the live `work/<workId>` value
  * (live.ts), so clients read output again only when its value changes; a
- * finished item's notice follows its kind's delivery (delivery.ts).
+ * finished item's notice follows its kind's delivery (RFC §7.1): it commits
+ * with the finish and carries metadata only. The finish names the turn that
+ * started the work, so once the host fences that turn
+ * (`Conversation.fenceTurn`) the work finishes without a notice, and a notice
+ * still queued is withdrawn.
  *
  * Work of a kind that needs approval starts `awaiting_approval`; its
  * executor runs once `approve` checkpoints `running`, and a cancel or close
@@ -79,7 +83,6 @@ import type { ConversationHost } from "../host/conversation-host.ts";
 import type { LiveState } from "../host/live-state.ts";
 import type { HostClient } from "../host/targets.ts";
 import type { WorkDetailInput } from "../ui/presentation.ts";
-import { WorkDeliveries } from "./delivery.ts";
 import { WorkLiveFeed } from "./live.ts";
 
 /** The least time between two durable phase checkpoints of one item. */
@@ -286,7 +289,7 @@ export interface WorkRegistryHost {
 	state(): Pick<ConversationState, "work" | "clientInputs">;
 	/** The live state the `work/<workId>` values go to. */
 	live(): LiveState;
-	/** The turn running now: work started meanwhile belongs to it, and a stop of it fences its notices. */
+	/** The turn running now: work started meanwhile belongs to it, and fencing that turn drops its notices. */
 	turnId(): string | undefined;
 	/** An executor attached or detached: what `running()` returns changed. */
 	runningChanged?(): void;
@@ -464,8 +467,6 @@ interface ActiveWork {
 	cancelling: boolean;
 	/** The conversation is closing: a cancelled execution leaves resumable work open and interrupts other work. */
 	closing: boolean;
-	/** Its turn was fenced: the work finishes without a notice. */
-	fenced: boolean;
 	/** Work awaiting approval: resolves true once approved, false once it is stopped first. */
 	readonly approval?: PromiseWithResolvers<boolean>;
 	/** The executor's outcome no longer counts: the work is being finished, or was left. */
@@ -483,7 +484,6 @@ export class WorkRegistry {
 	private readonly active = new Map<string, ActiveWork>();
 	/** Starts admitted but not yet attached, by kind: they count against `maxActive`. */
 	private readonly starting = new Map<string, number>();
-	private readonly deliveries = new WorkDeliveries();
 	private readonly liveFeed: WorkLiveFeed;
 	private readonly listeners = new Set<() => void>();
 	private closed = false;
@@ -891,28 +891,6 @@ export class WorkRegistry {
 	}
 
 	/**
-	 * Fence the delivery of the work `turnId` started, when that turn stopped
-	 * on a final response, a policy, or a tool: running items finish without
-	 * a notice, and notices finished items queued that no turn took yet are
-	 * withdrawn.
-	 */
-	async suppressDelivery(turnId: string): Promise<void> {
-		for (const active of this.active.values()) {
-			if (active.turnId === turnId) active.fenced = true;
-		}
-		const notices = this.deliveries.fence(turnId);
-		await Promise.all(
-			notices.map((clientMessageId) =>
-				// A notice a turn already took is delivered; a lost log is reconciled by the next open.
-				this.host
-					.work()
-					.withdrawHostInput(clientMessageId)
-					.catch(() => false),
-			),
-		);
-	}
-
-	/**
 	 * Withdraw the queued notice of finished `workId`: a reader took its
 	 * result another way. False when it queued none, or a turn already took it.
 	 */
@@ -1083,7 +1061,6 @@ export class WorkRegistry {
 			writes: Promise.resolve(),
 			cancelling: false,
 			closing: false,
-			fenced: false,
 			...(record.state === "awaiting_approval" ? { approval: Promise.withResolvers<boolean>() } : {}),
 			detached: false,
 			lastCheckpoint: Number.NEGATIVE_INFINITY,
@@ -1242,8 +1219,7 @@ export class WorkRegistry {
 			active.output.received > 0 ? active.output.snapshot() : undefined,
 		);
 		const error = known ? known.error : "The work's executor returned no outcome";
-		const delivers =
-			known?.deliver !== false && !active.fenced && this.deliveries.delivers(active.turnId) && this.noticeFits();
+		const delivers = known?.deliver !== false && this.noticeFits();
 		const notice = isRecord(known?.deliver) && typeof known.deliver.text === "string" ? known.deliver.text : "";
 		const text = workText(notice, WORK_NOTICE_TEXT_MAX_CHARS);
 		const record = this.get(active.workId);
@@ -1257,13 +1233,14 @@ export class WorkRegistry {
 			...(Object.keys(result).length === 0 ? {} : { result }),
 			...(typeof error === "string" ? { error: workText(error) } : {}),
 			...(!delivers ? { deliver: false as const } : own === undefined ? {} : { deliver: { text: own } }),
+			// The conversation leaves the notice out once the work's turn is fenced.
+			...(active.turnId === undefined ? {} : { turnId: active.turnId }),
 		};
 	}
 
 	private async finish(active: ActiveWork, finish: ConversationWorkFinish): Promise<void> {
 		try {
-			const finished = await this.host.work().finish(active.workId, finish);
-			if (finished.notice) this.deliveries.queued(active.workId, active.turnId, finished.notice.clientMessageId);
+			await this.host.work().finish(active.workId, finish);
 		} catch (error) {
 			const refused =
 				error instanceof ConversationError &&

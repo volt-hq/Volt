@@ -9,9 +9,6 @@ import type {
 } from "../tools/diagnostics-provider.ts";
 import { LSP_DIAGNOSTICS_CUSTOM_TYPE } from "../ui/message-presenters.ts";
 
-/** Fenced turns remembered for checks that finish after their turn was fenced, newest last. */
-const FENCED_TURNS_MAX = 32;
-
 export interface DeferredLspDiagnosticsHost {
 	conversation(): Conversation<AgentTool>;
 	sessionWriter(): SessionWriter;
@@ -27,11 +24,10 @@ export interface DeferredLspDiagnosticsHost {
 }
 
 interface QueuedReport {
-	readonly turnId: string | undefined;
 	readonly retract: (() => void) | undefined;
 	/** Set once the conversation admitted the report. */
 	clientMessageId?: string;
-	/** A newer check or a fence withdrew the report, possibly before it was admitted. */
+	/** A newer check of the file withdrew the report, possibly before it was admitted. */
 	withdrawn: boolean;
 	/** Settles once `finish` retracted the report, or admitted it and withdrew it when asked to. */
 	readonly settled: Promise<void>;
@@ -52,10 +48,10 @@ export type LspDiagnosticsMessageDetails = {
  * request and an idle conversation starts a turn for them (a quiet steer
  * where the host does not wake: it rides the next request). A newer check of
  * the same file withdraws a report no turn took yet and silences earlier
- * checks of it still running, and a turn that stops on
- * a final response, a policy, or a tool fences the reports of checks it
- * started. A withdrawn or undelivered report is retracted, so its findings
- * are reported again by the next check.
+ * checks of it still running. A report is queued under the turn that started
+ * its check, so the conversation refuses or withdraws it once the host fences
+ * that turn (`Conversation.fenceTurn`). A withdrawn or undelivered report is
+ * retracted, so its findings are reported again by the next check.
  */
 export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 	private readonly host: DeferredLspDiagnosticsHost;
@@ -64,7 +60,6 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 	/** Sequence of the latest check started, by file; an earlier check finishing later reports nothing. */
 	private readonly latest = new Map<string, number>();
 	private sequence = 0;
-	private readonly fenced: string[] = [];
 
 	constructor(host: DeferredLspDiagnosticsHost) {
 		this.host = host;
@@ -92,17 +87,6 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 			(report) => this.finish(check, turnId, report),
 			() => undefined,
 		);
-	}
-
-	/** Fence the checks `turnId` started: their late reports are not delivered, and queued ones are withdrawn. */
-	async fence(turnId: string): Promise<void> {
-		if (!this.fenced.includes(turnId)) {
-			this.fenced.push(turnId);
-			if (this.fenced.length > FENCED_TURNS_MAX) this.fenced.shift();
-		}
-		const withdrawn = [...this.queued].filter(([, report]) => report.turnId === turnId);
-		for (const [path] of withdrawn) this.queued.delete(path);
-		await Promise.all(withdrawn.map(([, report]) => this.withdraw(report)));
 	}
 
 	private turnId(): string | undefined {
@@ -136,8 +120,8 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 		// registered, so it cannot displace the newer check's report.
 		const superseded = (this.latest.get(check.absolutePath) ?? check.sequence) > check.sequence;
 		const settled = Promise.withResolvers<void>();
-		const queued: QueuedReport = { turnId, retract: report.retract, withdrawn: superseded, settled: settled.promise };
-		// Registered before any await, so a newer check of the file or a fence withdraws it from here on.
+		const queued: QueuedReport = { retract: report.retract, withdrawn: superseded, settled: settled.promise };
+		// Registered before any await, so a newer check of the file withdraws it from here on.
 		if (!superseded) this.queued.set(check.absolutePath, queued);
 		try {
 			await this.deliver(check, turnId, report, queued);
@@ -172,7 +156,6 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 			lsp.outcome !== "cancelled" &&
 			(report.retract !== undefined || lsp.outcome !== "timeout") &&
 			!queued.withdrawn &&
-			(turnId === undefined || !this.fenced.includes(turnId)) &&
 			!this.host.isDisposed() &&
 			(wakes || this.turnId() !== undefined);
 		if (!delivers) {
@@ -196,9 +179,17 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 		};
 		try {
 			// A quiet steer never starts a turn, however the running one ends while it is admitted.
-			const admission = await this.host
-				.conversation()
-				.queueMessages("steer", [message], wakes ? {} : { wake: false });
+			// The conversation refuses or withdraws the report once the check's turn is fenced.
+			const admission = await this.host.conversation().queueMessages("steer", [message], {
+				...(wakes ? {} : { wake: false as const }),
+				...(turnId === undefined ? {} : { turnId }),
+			});
+			if (admission.ordinals.length === 0) {
+				// Refused: the check's turn was fenced first.
+				forget();
+				report.retract?.();
+				return;
+			}
 			queued.clientMessageId = admission.clientMessageId;
 			void admission.completion.then((completion) => {
 				forget();

@@ -49,6 +49,8 @@ interface Fixture {
 	queueMessages: ReturnType<typeof vi.fn>;
 	withdrawHostInput: ReturnType<typeof vi.fn>;
 	admit: () => void;
+	/** The conversation refuses the report: its turn was fenced. */
+	refuse: () => void;
 	retract: ReturnType<typeof vi.fn>;
 	/** Settles the `lsp_deferred_check` entry write. */
 	recorded: () => void;
@@ -59,7 +61,8 @@ function fixture(options: { wakes?: boolean } = {}): Fixture {
 	const admission = deferred<ConversationInputAdmission>();
 	const entry = deferred<string>();
 	const queueMessages = vi.fn(
-		(_kind: "steer", _messages: readonly AgentMessage[], _options?: { wake?: false }) => admission.promise,
+		(_kind: "steer", _messages: readonly AgentMessage[], _options?: { wake?: false; turnId?: string }) =>
+			admission.promise,
 	);
 	const withdrawHostInput = vi.fn(async (_clientMessageId: string) => true);
 	const conversation = {
@@ -82,6 +85,12 @@ function fixture(options: { wakes?: boolean } = {}): Fixture {
 		withdrawHostInput,
 		retract,
 		admit: () => admission.resolve({ clientMessageId: "late-1", ordinals: [1], completion: new Promise(() => {}) }),
+		refuse: () =>
+			admission.resolve({
+				clientMessageId: "late-1",
+				ordinals: [],
+				completion: Promise.resolve({ state: "withdrawn" }),
+			}),
 		recorded: () => entry.resolve("entry-1"),
 		check: (sequence = 0) => ({
 			toolCallId: "call-1",
@@ -113,19 +122,17 @@ describe("SessionDeferredLspDiagnostics", () => {
 		expect(retract).toHaveBeenCalled();
 	});
 
-	it("withdraws a report whose turn was fenced while it was admitted", async () => {
-		const { deferral, queueMessages, withdrawHostInput, admit, retract, recorded, check } = fixture();
+	it("retracts a report the conversation refused because its check's turn was fenced", async () => {
+		const { deferral, queueMessages, withdrawHostInput, refuse, retract, recorded, check } = fixture();
 		deferral.defer(check());
 		recorded();
 		await vi.waitFor(() => expect(queueMessages).toHaveBeenCalledOnce());
-
-		const fencing = deferral.fence("turn-1");
-		const fenced = await settlement(fencing);
-		expect(fenced()).toBe(false);
-		admit();
-		await fencing;
-		expect(withdrawHostInput).toHaveBeenCalledWith("late-1");
-		expect(retract).toHaveBeenCalled();
+		refuse();
+		await vi.waitFor(() => expect(retract).toHaveBeenCalledOnce());
+		// Nothing was queued, so a newer check of the file has nothing to withdraw.
+		await deferral.supersede(PATH);
+		expect(withdrawHostInput).not.toHaveBeenCalled();
+		expect(retract).toHaveBeenCalledOnce();
 	});
 
 	it("never queues a report superseded before it was decided", async () => {
@@ -199,13 +206,15 @@ describe("SessionDeferredLspDiagnostics", () => {
 		expect(newerRetract).toHaveBeenCalled();
 	});
 
-	it("queues a waking steer, or a quiet one where the host does not wake", async () => {
+	it("queues a waking steer, or a quiet one where the host does not wake, under its check's turn", async () => {
 		for (const wakes of [true, false]) {
 			const { deferral, queueMessages, recorded, check } = fixture({ wakes });
 			deferral.defer(check());
 			recorded();
 			await vi.waitFor(() => expect(queueMessages).toHaveBeenCalledOnce());
-			expect(queueMessages.mock.calls[0]?.[2]).toEqual(wakes ? {} : { wake: false });
+			expect(queueMessages.mock.calls[0]?.[2]).toEqual(
+				wakes ? { turnId: "turn-1" } : { wake: false, turnId: "turn-1" },
+			);
 		}
 	});
 });

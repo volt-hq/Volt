@@ -291,11 +291,6 @@ export class SessionToolRuntime {
 		host.liveState.subscribeClients(() => this.liveClientsChanged());
 	}
 
-	/** A turn stopped on a final response, a policy, or a tool: late diagnostics of its checks are not delivered. */
-	fenceDeferredDiagnostics(turnId: string): Promise<void> {
-		return this.deferredDiagnostics.fence(turnId);
-	}
-
 	/** request_user_input is offered only while an attached client answers its questions (`user_input`). */
 	private liveClientsChanged(): void {
 		const answered = this.host.liveState.accepts("user_input");

@@ -411,6 +411,12 @@ export interface ConversationQueueMessagesOptions {
 	 * anyway and never start or extend a turn themselves.
 	 */
 	readonly wake?: false;
+	/**
+	 * The turn (its operation id) that produced the messages: once the host
+	 * fences it (`fenceTurn`), they are refused, and a fence withdraws them
+	 * while queued.
+	 */
+	readonly turnId?: string;
 }
 
 export type ConversationInputOutcome =
@@ -421,7 +427,11 @@ export type ConversationInputOutcome =
 
 export interface ConversationInputAdmission {
 	readonly clientMessageId: string;
-	/** Ordinals of the entries that admitted the input; empty for an idempotent resubmission. */
+	/**
+	 * Ordinals of the entries that admitted the input; empty when nothing was
+	 * committed: an idempotent resubmission, or host input of a fenced turn,
+	 * whose completion settles `withdrawn` at once.
+	 */
 	readonly ordinals: readonly number[];
 	/** Settles with the input's outcome; rejects when the conversation ends first. */
 	readonly completion: Promise<ConversationInputOutcome>;
@@ -520,6 +530,12 @@ export type ConversationWorkFinish = Omit<WorkFinishedEntryPayload, "workId"> & 
 	 * deliver nothing.
 	 */
 	readonly deliver?: false | { readonly text: string };
+	/**
+	 * The turn (its operation id) that started the work: once the host fences
+	 * it (`fenceTurn`), the finish queues no notice, and a fence withdraws the
+	 * notice while queued.
+	 */
+	readonly turnId?: string;
 };
 
 export interface ConversationWorkFinished {
