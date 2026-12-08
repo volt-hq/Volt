@@ -373,6 +373,8 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	private reportBaselines = new Map<number, { path: string; findings: NonNullable<CollectedBaseline["findings"]> }>();
 	/** Baselines of retracted reports, which the next check of each file compares against instead. */
 	private carriedBaselines = new Map<string, NonNullable<CollectedBaseline["findings"]>>();
+	/** Baselines of automatic checks still able to be superseded, by file; a check that overtakes one compares against it. */
+	private pendingBaselines = new Map<string, Promise<CollectedBaseline["findings"]>>();
 	private contextTransitions = new Map<string, { sequence: number; context: LspProjectContext }>();
 	/** First start failure this view reported per shared failure record; later ones stay silent. */
 	private reportedFailures = new WeakMap<ServerFailureState, LspStartFailureEvent>();
@@ -720,7 +722,9 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	 * findings for its `before` content. That baseline reuses the publication for
 	 * that content when the server already holds it, and otherwise syncs it and
 	 * collects once before the new content. Without `before`, findings are
-	 * compared against earlier deliveries and may be pre-existing.
+	 * compared against earlier deliveries and may be pre-existing. A check that
+	 * overtakes a running check of the same file compares against that check's
+	 * baseline instead, since the overtaken check reports nothing.
 	 *
 	 * Also reports other open files that went from clean to failing as a result
 	 * of this change (best-effort: depends on the server republishing for open
@@ -736,11 +740,18 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 		signal?: AbortSignal,
 	): Promise<LspResult> {
 		const sequence = ++this.feedbackSequence;
-		return this.runOperation(
-			absolutePath,
-			() => this.getDiagnosticsOperation(absolutePath, content, before, sequence, signal),
-			true,
-		);
+		const baseline = Promise.withResolvers<CollectedBaseline["findings"]>();
+		try {
+			return await this.runOperation(
+				absolutePath,
+				() => this.getDiagnosticsOperation(absolutePath, content, before, sequence, baseline, signal),
+				true,
+			);
+		} finally {
+			baseline.resolve(undefined);
+			for (const [path, pending] of this.pendingBaselines)
+				if (pending === baseline.promise) this.pendingBaselines.delete(path);
+		}
 	}
 
 	private async getDiagnosticsOperation(
@@ -748,6 +759,7 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 		content: string,
 		before: ToolMutationBaseline | undefined,
 		sequence: number,
+		pendingBaseline: PromiseWithResolvers<CollectedBaseline["findings"]>,
 		signal?: AbortSignal,
 	): Promise<LspOperationResult> {
 		if (this.disposed) return lspResult("unavailable", "LSP manager disposed", { reason: "disposed" });
@@ -758,7 +770,13 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 			return lspResult("invalid-input", `lsp(workspace): ${canonical.error}`);
 		}
 		absolutePath = canonical.path;
+		// A check this one overtakes reports nothing, so this one compares against that check's baseline.
+		let overtaken: Promise<CollectedBaseline["findings"]> | undefined;
 		if (sequence > (this.latestChecks.get(absolutePath) ?? 0)) {
+			overtaken = this.pendingBaselines.get(absolutePath);
+			this.pendingBaselines.delete(absolutePath);
+			this.pendingBaselines.set(absolutePath, pendingBaseline.promise);
+			if (this.pendingBaselines.size > 256) this.pendingBaselines.delete(this.pendingBaselines.keys().next().value!);
 			this.latestChecks.delete(absolutePath);
 			this.latestChecks.set(absolutePath, sequence);
 			if (this.latestChecks.size > 256) this.latestChecks.delete(this.latestChecks.keys().next().value!);
@@ -807,12 +825,16 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 			const carried = this.carriedBaselines.get(absolutePath);
 			try {
 				await this.core.ensureStarted(server, key, client, signal);
-				baseline = carried
+				const inherited = carried ? { findings: carried } : overtaken ? { findings: await overtaken } : undefined;
+				baseline = inherited
 					? {
-							evidence: { source: "carried", durationMs: 0, diagnosticCount: carried.diagnostics.length },
-							findings: carried,
+							evidence: inherited.findings
+								? { source: "carried", durationMs: 0, diagnosticCount: inherited.findings.diagnostics.length }
+								: { source: "unavailable", durationMs: 0, diagnosticCount: 0 },
+							...(inherited.findings ? { findings: inherited.findings } : {}),
 						}
 					: await this.collectBaseline(client, absolutePath, before, signal);
+				pendingBaseline.resolve(baseline.findings);
 				diagnostics = await client.getDiagnostics(
 					absolutePath,
 					content,
@@ -830,6 +852,9 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 			if (this.disposed || this.core.clients.get(key) !== client)
 				return lspResult("unavailable", "", { reason: "disposed" });
 			if (client.isDocumentOpen(absolutePath)) this.recordSyncedDocument(key, absolutePath);
+			// From here this check either reports or is superseded; a later check collects its own baseline.
+			if (this.pendingBaselines.get(absolutePath) === pendingBaseline.promise)
+				this.pendingBaselines.delete(absolutePath);
 			// A deferred check a newer edit of the file overtook must not consume delivery history.
 			if ((this.latestChecks.get(absolutePath) ?? sequence) > sequence)
 				return lspResult("skipped", "", { reason: "superseded-check", freshness: "stale" });
@@ -1003,6 +1028,7 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 		this.latestChecks.clear();
 		this.reportBaselines.clear();
 		this.carriedBaselines.clear();
+		this.pendingBaselines.clear();
 		this.lease.release();
 	}
 

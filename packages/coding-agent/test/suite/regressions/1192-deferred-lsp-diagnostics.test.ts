@@ -160,7 +160,7 @@ describe("deferred LSP diagnostics (#1192)", () => {
 		expect(late).toContain("a.foo(1,1): error: found ERROR on line 1");
 	});
 
-	it("delivers nothing for a check whose turn the user stopped", async () => {
+	it("delivers nothing for a check the user's stop cancelled", async () => {
 		harness = await createHarness({ settings: { lsp: lspSettings(1000) } });
 		writeFileSync(join(harness.tempDir, "a.foo"), "value\n");
 		let release: () => void = () => {};
@@ -192,7 +192,55 @@ describe("deferred LSP diagnostics (#1192)", () => {
 		expect(harness.session.isBusy).toBe(false);
 	});
 
-	it("drops an automatic check a newer check of the same file overtook", async () => {
+	it("delivers nothing for a check whose turn stopped, and reports its findings again", async () => {
+		harness = await createHarness({ settings: { lsp: lspSettings(300) } });
+		writeFileSync(join(harness.tempDir, "a.foo"), "value\n");
+		// The edit's result stops the turn while its check still runs; the check itself is not cancelled.
+		const unregister = harness.control.onToolResult((event) =>
+			event.toolName === "edit" ? { disposition: "stop" } : undefined,
+		);
+		harness.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("edit", { path: "a.foo", edits: [{ oldText: "value", newText: "ERROR value" }] })],
+				{ stopReason: "toolUse" },
+			),
+		]);
+		await harness.session.prompt("edit it");
+		unregister();
+		const record = () =>
+			harness?.sessionManager
+				.getEntries()
+				.find((entry) => entry.type === "custom" && entry.customType === "lsp_deferred_check");
+		await vi.waitFor(() => expect(record()).toBeDefined(), { timeout: 10_000, interval: 50 });
+		expect(record()).toMatchObject({ data: { lsp: { outcome: "success", diagnosticCount: 1 } } });
+		await harness.session.waitForIdle();
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(lateDiagnostics(harness.session.messages)).toEqual([]);
+
+		// The retracted finding, still present, is reported for the next edit of the file.
+		harness.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("edit", { path: "a.foo", edits: [{ oldText: "value", newText: "value two" }] })],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage([fauxText("done")]),
+			fauxAssistantMessage([fauxText("noted")]),
+		]);
+		await harness.session.prompt("edit again");
+		await vi.waitFor(
+			() => {
+				expect(lateDiagnostics(harness?.session.messages ?? [])).toHaveLength(1);
+				expect(harness?.session.isBusy).toBe(false);
+			},
+			{ timeout: 15_000, interval: 50 },
+		);
+		const [, second] = editResults(harness);
+		const [late] = lateDiagnostics(harness.session.messages);
+		expect(late).toContain(`tool call ${second.toolCallId}`);
+		expect(late).toContain("a.foo(1,1): error: found ERROR on line 1");
+	});
+
+	it("drops an automatic check a newer check of the same file overtook, and reports its findings with the newer one", async () => {
 		const root = mkdtempSync(join(tmpdir(), "volt-lsp-deferred-"));
 		roots.push(root);
 		const manager = new LspManager({ cwd: root, config: resolveLspConfig(lspSettings(1000)) });
@@ -200,10 +248,11 @@ describe("deferred LSP diagnostics (#1192)", () => {
 		const path = join(root, "a.foo");
 		writeFileSync(path, "value\n");
 		await manager.getDiagnostics(path, "value\n");
-		const first = manager.getDiagnostics(path, "ERROR one\n");
+		const first = manager.getDiagnostics(path, "ERROR one\n", { kind: "file", content: "value\n" });
 		// As the edit tool's mutation queue orders them: the first check synced its content before the next edit.
 		await new Promise((resolve) => setTimeout(resolve, 200));
-		const second = manager.getDiagnostics(path, "ERROR two\n");
+		// As the edit tool passes it, the newer check's baseline is the content the overtaken edit left.
+		const second = manager.getDiagnostics(path, "ERROR two\n", { kind: "file", content: "ERROR one\n" });
 		expect(await first).toMatchObject({ outcome: "skipped", reason: "superseded-check", text: "" });
 		expect((await second).text).toContain("a.foo(1,1): error: found ERROR on line 1");
 	});
