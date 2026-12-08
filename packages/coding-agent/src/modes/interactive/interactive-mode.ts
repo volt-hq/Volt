@@ -87,6 +87,7 @@ import {
 import chalk from "chalk";
 import { spawn, spawnSync } from "child_process";
 import { type ConversationConnector, connectThrough } from "../../client/conversation-connector.ts";
+import { answerHostPrompt, type HostPromptDialogs, type HostPromptOutcome } from "../../client/host-prompt.ts";
 import {
 	completeIntentCommand,
 	formatIntentCommand,
@@ -293,9 +294,6 @@ type PhaseValue = Extract<LiveValue, { kind: "phase" }>;
 
 /** A problem loading resources, as the resources listing shows it. */
 type LoadDiagnostic = Omit<ResourceDiagnostic, "resource">;
-
-/** How an extension selector closed: an option picked, cancelled by the user, or dismissed by Volt or its signal. */
-type ExtensionSelectorOutcome = { kind: "selected"; option: string } | { kind: "cancelled" } | { kind: "dismissed" };
 
 /** A TUI dialog's options; a `live` dialog is closed by the live view, not by an extension UI reset. */
 type TuiDialogOptions = ExtensionUIDialogOptions & {
@@ -2086,30 +2084,16 @@ export class InteractiveMode {
 	 * shows even while the TUI waits for the conversation a move leads to
 	 * (which holds rendering until that conversation shows), and it can show
 	 * while the user types, so keys typed as a choice appears do not answer
-	 * it: a confirmation puts "No" first (the trust prompt lists its
-	 * untrusting answers first itself), letters do not move the selection,
-	 * and nothing but cancelling counts for its first moment.
+	 * its selector: letters do not move the selection, and nothing but
+	 * cancelling counts for its first moment (a confirmation puts "No" first,
+	 * and the trust prompt lists its untrusting answers first itself).
 	 */
 	private async askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
 		const suspension = this.sessionRenderSuspension;
 		this.sessionRenderSuspension = undefined;
 		suspension?.release();
 		try {
-			if (request.kind === "input") return await this.showLiveRequest(request, signal);
-			const confirm = request.kind === "confirm";
-			const outcome = await this.showExtensionSelectorOutcome(
-				confirm ? `${request.title}\n${request.message}` : request.title,
-				confirm ? ["No", "Yes"] : request.options,
-				{
-					signal,
-					live: true,
-					guardTyping: true,
-					...(request.timeoutMs === undefined ? {} : { timeout: request.timeoutMs }),
-				},
-			);
-			if (outcome.kind === "dismissed") return undefined;
-			if (outcome.kind === "cancelled") return { cancelled: true };
-			return confirm ? { confirmed: outcome.option === "Yes" } : { value: outcome.option };
+			return await answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal);
 		} finally {
 			// Still moving: rendering waits for the conversation again.
 			if (this.store.moving !== undefined) this.holdRendering();
@@ -2874,20 +2858,9 @@ export class InteractiveMode {
 	private async showLiveRequest(request: HostRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
 		const options = { signal, live: true, ...("timeoutMs" in request ? { timeout: request.timeoutMs } : {}) };
 		switch (request.kind) {
-			case "select": {
-				const outcome = await this.showExtensionSelectorOutcome(request.title, request.options, options);
-				if (outcome.kind === "dismissed") return undefined;
-				return outcome.kind === "selected" ? { value: outcome.option } : { cancelled: true };
-			}
-			case "confirm": {
-				const outcome = await this.showExtensionSelectorOutcome(
-					`${request.title}\n${request.message}`,
-					["Yes", "No"],
-					options,
-				);
-				if (outcome.kind === "dismissed") return undefined;
-				return outcome.kind === "selected" ? { confirmed: outcome.option === "Yes" } : { cancelled: true };
-			}
+			case "select":
+			case "confirm":
+				return answerHostPrompt(this.hostPromptDialogs({ guardTyping: false }), request, signal);
 			case "input": {
 				// What the provider login this TUI runs asks shows in its sign-in dialog, below the page to open.
 				const signIn = this.signIn === undefined ? undefined : this.signInView;
@@ -2903,12 +2876,7 @@ export class InteractiveMode {
 					]);
 					return signal.aborted ? undefined : answer;
 				}
-				const value = await this.showExtensionInput(request.title, request.placeholder, {
-					...options,
-					secret: request.secret === true,
-				});
-				if (signal.aborted) return undefined;
-				return value === undefined ? { cancelled: true } : { value };
+				return answerHostPrompt(this.hostPromptDialogs({ guardTyping: false }), request, signal);
 			}
 			case "editor": {
 				const value = await this.showExtensionEditor(request.title, request.prefill, options);
@@ -2925,7 +2893,7 @@ export class InteractiveMode {
 					options,
 				);
 				if (outcome.kind === "dismissed") return undefined;
-				return { decision: outcome.kind === "selected" && outcome.option === "Yes" ? "approved" : "denied" };
+				return { decision: outcome.kind === "answered" && outcome.value === "Yes" ? "approved" : "denied" };
 			}
 			case "form":
 			case "dialog":
@@ -3122,15 +3090,33 @@ export class InteractiveMode {
 		opts?: ExtensionUIDialogOptions,
 	): Promise<string | undefined> {
 		return this.showExtensionSelectorOutcome(title, options, opts).then((outcome) =>
-			outcome.kind === "selected" ? outcome.option : undefined,
+			outcome.kind === "answered" ? outcome.value : undefined,
 		);
+	}
+
+	/**
+	 * The dialogs host prompts show in (`answerHostPrompt`), closed by the
+	 * live view or their signal; `guardTyping` selectors can show while the
+	 * user types.
+	 */
+	private hostPromptDialogs(options: { guardTyping: boolean }): HostPromptDialogs {
+		return {
+			select: (title, labels, dialogOptions) =>
+				this.showExtensionSelectorOutcome(title, [...labels], {
+					...dialogOptions,
+					live: true,
+					guardTyping: options.guardTyping,
+				}),
+			input: (title, placeholder, dialogOptions) =>
+				this.showExtensionInputOutcome(title, placeholder, { ...dialogOptions, live: true }),
+		};
 	}
 
 	private showExtensionSelectorOutcome(
 		title: string,
 		options: string[],
 		opts?: TuiDialogOptions,
-	): Promise<ExtensionSelectorOutcome> {
+	): Promise<HostPromptOutcome> {
 		return new Promise((resolve) => {
 			if (opts?.signal?.aborted) {
 				resolve({ kind: "dismissed" });
@@ -3138,7 +3124,7 @@ export class InteractiveMode {
 			}
 
 			let settled = false;
-			const settle = (outcome: ExtensionSelectorOutcome) => {
+			const settle = (outcome: HostPromptOutcome) => {
 				if (settled) return;
 				settled = true;
 				opts?.signal?.removeEventListener("abort", dismiss);
@@ -3155,7 +3141,7 @@ export class InteractiveMode {
 			this.extensionSelector = new ExtensionSelectorComponent(
 				title,
 				options,
-				(option) => settle({ kind: "selected", option }),
+				(value) => settle({ kind: "answered", value }),
 				() => settle({ kind: "cancelled" }),
 				{
 					tui: this.ui,
@@ -3230,32 +3216,44 @@ export class InteractiveMode {
 		placeholder?: string,
 		opts?: TuiDialogOptions,
 	): Promise<string | undefined> {
+		return this.showExtensionInputOutcome(title, placeholder, opts).then((outcome) =>
+			outcome.kind === "answered" ? outcome.value : undefined,
+		);
+	}
+
+	private showExtensionInputOutcome(
+		title: string,
+		placeholder?: string,
+		opts?: TuiDialogOptions,
+	): Promise<HostPromptOutcome> {
 		return new Promise((resolve) => {
 			if (opts?.signal?.aborted) {
-				resolve(undefined);
+				resolve({ kind: "dismissed" });
 				return;
 			}
 
 			let settled = false;
-			const settle = (value: string | undefined) => {
+			const settle = (outcome: HostPromptOutcome) => {
 				if (settled) return;
 				settled = true;
 				opts?.signal?.removeEventListener("abort", dismiss);
 				this.pendingExtensionDialogs.delete(dismiss);
 				this.hideExtensionInput();
-				resolve(value);
+				resolve(outcome);
 			};
-			const dismiss = () => settle(undefined);
+			const dismiss = () => settle({ kind: "dismissed" });
 			opts?.signal?.addEventListener("abort", dismiss, { once: true });
 			if (!opts?.live) this.pendingExtensionDialogs.add(dismiss);
 
 			this.dismissWorkInspector?.();
 			this.extensionInputRestore = { view: this.activeView, focus: this.ui.getFocusedComponent() };
-			this.extensionInput = new ExtensionInputComponent(title, placeholder, (value) => settle(value), dismiss, {
-				tui: this.ui,
-				timeout: opts?.timeout,
-				secret: opts?.secret === true,
-			});
+			this.extensionInput = new ExtensionInputComponent(
+				title,
+				placeholder,
+				(value) => settle({ kind: "answered", value }),
+				() => settle({ kind: "cancelled" }),
+				{ tui: this.ui, timeout: opts?.timeout, secret: opts?.secret === true },
+			);
 
 			this.activateView(this.createDedicatedView(this.extensionInput), this.extensionInput);
 		});

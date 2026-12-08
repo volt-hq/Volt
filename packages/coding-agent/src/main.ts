@@ -13,14 +13,11 @@ import { type Args, type Mode, parseArgs, printHelp } from "./cli/args.ts";
 import { processFileArguments } from "./cli/file-processor.ts";
 import { buildInitialMessage } from "./cli/initial-message.ts";
 import { listModels } from "./cli/list-models.ts";
-import {
-	answerStartupHostRequest,
-	askStartupWorkspaceRegistration,
-	createProjectTrustContext,
-} from "./cli/project-trust.ts";
+import { askStartupWorkspaceRegistration, createProjectTrustContext } from "./cli/project-trust.ts";
 import { selectSession } from "./cli/session-picker.ts";
 import { StartupTerminal, shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
 import { resolveTuiStartupTarget, startupLooksUpStore } from "./cli/tui-startup.ts";
+import { answerHostPrompt } from "./client/host-prompt.ts";
 import { ENV_SESSION_DIR, expandTildePath, getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import {
 	type AgentSessionDiagnostic,
@@ -754,7 +751,7 @@ async function runInteractive(parsed: Args, context: InteractiveStartupContext):
 		try {
 			lookupSessionDir = await connector
 				.preflightProjectTrust(cwd, {
-					askHostRequest: (request, signal) => answerStartupHostRequest(terminal, request, signal),
+					askHostRequest: (request, signal) => answerHostPrompt(terminal, request, signal),
 					askWorkspaceRegistration: (directory) => askStartupWorkspaceRegistration(terminal, directory),
 				})
 				.finally(() => terminal.dispose());
