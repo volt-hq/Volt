@@ -1314,6 +1314,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		run.turnOpen = false;
 		run.terminalSettling = false;
 		run.stopDecision = undefined;
+		run.loopFailed = false;
 		try {
 			await runAgentLoop(
 				[],
