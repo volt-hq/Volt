@@ -334,6 +334,140 @@ describe("Conversation retry and failed deliveries", () => {
 	});
 });
 
+describe("Conversation input queued while a request fails", () => {
+	const transcript = (context: Context) =>
+		(context.messages as AgentMessage[]).map((message) => `${message.role}:${textOf(message)}`);
+
+	it("retries a retryable failure once and delivers the steer queued during it with the retry", async () => {
+		const retry = vi.fn<NonNullable<ConversationPolicy["retry"]>>((error, attempt) =>
+			error.retryable && attempt <= 3 ? 0 : undefined,
+		);
+		const { conversation, faux, events } = await openConversation({ policy: { retry } });
+		const requests: string[][] = [];
+		faux.setResponses([
+			async (context: Context) => {
+				requests.push(transcript(context));
+				await conversation.steer({ message: "steer during request" });
+				return fauxAssistantMessage("", {
+					stopReason: "error",
+					error: { kind: "overloaded", retryable: true, message: "overloaded" },
+				});
+			},
+			(context: Context) => {
+				requests.push(transcript(context));
+				return fauxAssistantMessage("recovered");
+			},
+		]);
+		await promptAndSettle(conversation, "hello");
+
+		expect(retry.mock.calls.map(([, attempt]) => attempt)).toEqual([1]);
+		expect(requests).toEqual([["user:hello"], ["user:hello", "user:steer during request"]]);
+		expect(textOf(lastAssistant(conversation)!)).toBe("recovered");
+		expect(conversation.queue.steer).toEqual([]);
+		const retryEvents = events.filter((event) => event.type === "retry_start" || event.type === "retry_end");
+		expect(retryEvents).toMatchObject([
+			{ type: "retry_start", attempt: 1 },
+			{ type: "retry_end", success: true },
+		]);
+		const phases = events.flatMap((event) => (event.type === "phase_changed" ? [event.phase.operation] : []));
+		expect(phases).toEqual(["turn", null]);
+	});
+
+	it("carries the rejection feedback of a rejected tool call and the queued steer into the retry", async () => {
+		const { conversation, faux } = await openConversation({
+			policy: { retry: (_error, attempt) => (attempt <= 1 ? 0 : undefined) },
+		});
+		const requests: string[][] = [];
+		faux.setResponses([
+			async (context: Context) => {
+				requests.push(transcript(context));
+				await conversation.steer({ message: "job finished" });
+				const rejected = fauxAssistantMessage(fauxToolCall("calculate", { expression: "1" }, { id: "bad" }), {
+					stopReason: "error",
+					error: { kind: "invalid_tool_call", retryable: false, message: "No tools were executed." },
+				});
+				rejected.diagnostics = [
+					{
+						type: "invalid_tool_arguments",
+						timestamp: 1,
+						details: {
+							code: "invalid_json",
+							contentIndex: 0,
+							reason: "unescaped_control_character",
+							codePoint: 9,
+						},
+					},
+				];
+				return rejected;
+			},
+			(context: Context) => {
+				requests.push(transcript(context));
+				return fauxAssistantMessage("corrected");
+			},
+		]);
+		await promptAndSettle(conversation, "hello");
+
+		expect(requests).toHaveLength(2);
+		expect(requests[1]?.[0]).toBe("user:hello");
+		expect(requests[1]?.[1]).toMatch(/^user:Your previous response was discarded.*unescaped tab \(U\+0009\)/);
+		expect(requests[1]?.[2]).toBe("user:job finished");
+		expect(textOf(lastAssistant(conversation)!)).toBe("corrected");
+		expect(conversation.queue.steer).toEqual([]);
+	});
+
+	it.each([
+		["a non-retryable failure", { kind: "invalid_request", retryable: false, message: "bad request" }, 0],
+		["exhausted retries", { kind: "overloaded", retryable: true, message: "overloaded" }, 1],
+	] as const)("delivers a steer queued during %s in the same turn", async (_name, error, retries) => {
+		const { conversation, faux, events } = await openConversation({
+			policy: { retry: (failure, attempt) => (failure.retryable && attempt <= retries ? 0 : undefined) },
+		});
+		const requests: string[][] = [];
+		const failing = async (context: Context) => {
+			requests.push(transcript(context));
+			// During the last failing attempt: an earlier steer would ride the retry.
+			if (requests.length === retries + 1) await conversation.steer({ message: "steer during request" });
+			return fauxAssistantMessage("", { stopReason: "error", error });
+		};
+		faux.setResponses([
+			...Array.from({ length: retries + 1 }, () => failing),
+			(context: Context) => {
+				requests.push(transcript(context));
+				return fauxAssistantMessage("answered the steer");
+			},
+		]);
+		await promptAndSettle(conversation, "hello");
+
+		expect(requests).toEqual([
+			...Array.from({ length: retries + 1 }, () => ["user:hello"]),
+			["user:hello", "user:steer during request"],
+		]);
+		expect(textOf(lastAssistant(conversation)!)).toBe("answered the steer");
+		expect(conversation.queue.steer).toEqual([]);
+		const phases = events.flatMap((event) => (event.type === "phase_changed" ? [event.phase.operation] : []));
+		expect(phases).toEqual(["turn", null]);
+	});
+
+	it("keeps a steer queued during a request the user aborts", async () => {
+		const { conversation, faux } = await openConversation({ policy: { retry: () => 0 } });
+		faux.setResponses([
+			async () => {
+				await conversation.steer({ message: "steer during request" });
+				conversation.abort("keyboard_interrupt");
+				return fauxAssistantMessage("", {
+					stopReason: "aborted",
+					error: { kind: "aborted", retryable: false, message: "Request was aborted" },
+				});
+			},
+			fauxAssistantMessage("must remain unused"),
+		]);
+		await promptAndSettle(conversation, "hello");
+
+		expect(faux.state.callCount).toBe(1);
+		expect(userTexts(conversation.queue.steer)).toEqual(["steer during request"]);
+	});
+});
+
 describe("Conversation compaction", () => {
 	function compactingSummarizer(calls: string[]): ConversationSummarizer {
 		return {

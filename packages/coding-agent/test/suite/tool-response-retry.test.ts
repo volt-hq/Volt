@@ -103,6 +103,60 @@ describe("tool response transport recovery", () => {
 		},
 	);
 
+	it("retries a tool call rejected for a raw tab at once with its feedback and the steer queued meanwhile", async () => {
+		const { harness, execute } = await setup();
+		const requests: string[][] = [];
+		const transcript = (messages: readonly { role: string; content: unknown }[]) =>
+			messages.map((message) =>
+				typeof message.content === "string"
+					? `${message.role}:${message.content}`
+					: `${message.role}:${(message.content as { type: string; text?: string }[])
+							.flatMap((part) => (part.type === "text" ? [part.text] : []))
+							.join("")}`,
+			);
+		harness.setResponses([
+			async (context, _options, _state, model) => {
+				requests.push(transcript(context.messages));
+				// A background job's notice or a user's steer arrives while the response streams.
+				await harness.session.steer("job finished");
+				const normalizer = new AssistantStreamNormalizer();
+				normalizer.push({
+					type: "start",
+					init: { api: model.api, provider: model.provider, model: model.id, timestamp: Date.now() },
+				});
+				normalizer.push({ type: "toolcall_start", contentIndex: 0, id: "tabbed", name: "echo" });
+				normalizer.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: '{"text":"a\tb"}' });
+				normalizer.push({ type: "toolcall_end", contentIndex: 0 });
+				// A valid parallel call is discarded with it.
+				normalizer.push({ type: "toolcall_start", contentIndex: 1, id: "valid", name: "echo" });
+				normalizer.push({ type: "toolcall_delta", contentIndex: 1, argsTextDelta: '{"text":"ok"}' });
+				normalizer.push({ type: "toolcall_end", contentIndex: 1 });
+				normalizer.push({ type: "done", reason: "toolUse" });
+				normalizer.end();
+				return normalizer.stream.result();
+			},
+			(context) => {
+				requests.push(transcript(context.messages));
+				return fauxAssistantMessage("corrected");
+			},
+		]);
+
+		await harness.session.prompt("edit the file");
+
+		expect(execute).not.toHaveBeenCalled();
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(requests[0]).toEqual(["user:edit the file"]);
+		expect(requests[1]).toHaveLength(3);
+		expect(requests[1]?.[0]).toBe("user:edit the file");
+		expect(requests[1]?.[1]).toMatch(/discarded.*`echo` tool call.*unescaped tab \(U\+0009\)/);
+		expect(requests[1]?.[2]).toBe("user:job finished");
+		expect(harness.eventsOfType("auto_retry_start")).toMatchObject([{ attempt: 1, delayMs: 0 }]);
+		expect(harness.eventsOfType("auto_retry_end")).toMatchObject([{ success: true }]);
+		expect(harness.eventsOfType("agent_settled")).toHaveLength(1);
+		expect(harness.session.messages.at(-1)).toMatchObject({ stopReason: "stop" });
+		expect(harness.session.pendingMessageCount).toBe(0);
+	});
+
 	it("exhausts the existing retry limit without executing any failed calls", async () => {
 		const { harness, execute } = await setup();
 		harness.setResponses([

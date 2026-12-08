@@ -169,6 +169,63 @@ describe("Conversation work", () => {
 		expect(conversation.state.clientInputs.inputs.get(notice)).toMatchObject({ origin: "host", state: "completed" });
 	});
 
+	it.each([
+		["retryable", { kind: "overloaded", retryable: true, message: "overloaded" }],
+		["non-retryable", { kind: "invalid_request", retryable: false, message: "bad request" }],
+	] as const)(
+		"delivers a wake notice finished during a %s failed request without a new prompt",
+		async (_name, error) => {
+			const { conversation, faux } = await reconciled({
+				policy: { retry: (failure, attempt) => (failure.retryable && attempt <= 1 ? 0 : undefined) },
+			});
+			const requests: string[][] = [];
+			const transcript = (context: Context) =>
+				context.messages.map((message) =>
+					message.role === "user" ? (userTexts([message])[0] ?? "") : message.role,
+				);
+			await conversation.work.start({ ...JOB, workId: "install", title: "npm ci" });
+			let notice: string | undefined;
+			faux.setResponses([
+				async (context: Context) => {
+					requests.push(transcript(context));
+					notice = (await conversation.work.finish("install", { outcome: "completed" })).notice?.clientMessageId;
+					return fauxAssistantMessage("", { stopReason: "error", error });
+				},
+				(context: Context) => {
+					requests.push(transcript(context));
+					return fauxAssistantMessage("noted");
+				},
+			]);
+			await promptAndSettle(conversation, "install deps");
+
+			expect(requests).toEqual([["install deps"], ["install deps", "npm ci (job install) completed."]]);
+			expect(conversation.queue.steer).toEqual([]);
+			expect(conversation.state.clientInputs.inputs.get(notice ?? "")).toMatchObject({
+				origin: "host",
+				state: "completed",
+			});
+		},
+	);
+
+	it("keeps a quiet notice finished during a failed request queued without another request", async () => {
+		const { conversation, faux } = await reconciled();
+		await conversation.work.start({ ...JOB, workId: "review", kind: "review", delivery: "message" });
+		faux.setResponses([
+			async () => {
+				await conversation.work.finish("review", { outcome: "completed", deliver: { text: "Review finished." } });
+				return fauxAssistantMessage("", {
+					stopReason: "error",
+					error: { kind: "invalid_request", retryable: false, message: "bad request" },
+				});
+			},
+			fauxAssistantMessage("must remain unused"),
+		]);
+		await promptAndSettle(conversation, "review");
+
+		expect(faux.state.callCount).toBe(1);
+		expect(conversation.queue.steer).toHaveLength(1);
+	});
+
 	it("queues a message notice without a turn; it rides the next request", async () => {
 		const { conversation, faux } = await reconciled();
 		const requests: string[][] = [];
