@@ -932,12 +932,19 @@ describe("interactive background jobs", () => {
 			});
 			// The first reconstruction must also flush any queued terminal-status repaint.
 			for (let index = 0; index < 3; index++) {
-				terminal.sendInput("\x14"); // Ctrl+T reconstructs the transcript.
+				// Ctrl+T reconstructs the transcript, and opens the transcript viewer over the rows in scrollback.
+				terminal.sendInput("\x14");
 				await terminal.waitForRender();
-				const output = terminal.getViewport().join("\n");
-				expect(output).toContain(outcome === "completed" ? "Completed" : "Failed");
-				expect(output).toContain("final output");
-				expect(output).not.toMatch(/Running\s+Command/);
+				expect(access.ui.getFocusedComponent()).not.toBe(access.editor);
+				const viewer = terminal.getViewport().join("\n");
+				// Escape closes the viewer, and the main screen repaints.
+				terminal.sendInput("\x1b");
+				await terminal.waitForRender();
+				for (const output of [viewer, terminal.getViewport().join("\n")]) {
+					expect(output).toContain(outcome === "completed" ? "Completed" : "Failed");
+					expect(output).toContain("final output");
+					expect(output).not.toMatch(/Running\s+Command/);
+				}
 				expect(access.ui.getFocusedComponent()).toBe(access.editor);
 			}
 			expect(harness.sessionManager.getConversationState().context).toEqual(transcript);

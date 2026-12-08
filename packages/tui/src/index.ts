@@ -237,7 +237,12 @@ export {
 	type ViewportTUI,
 } from "./tui.ts";
 export { TuiAltScreen, type TuiAltScreenOptions } from "./tui-alt-screen.ts";
-export { TuiMainScreen, type TuiMainScreenRenderState } from "./tui-main-screen.ts";
+export {
+	type ScrollbackCommit,
+	type ScrollbackSource,
+	TuiMainScreen,
+	type TuiMainScreenRenderState,
+} from "./tui-main-screen.ts";
 // Utilities
 export { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./utils.ts";
 // Working directory reports (OSC 7, OSC 9;9)

@@ -827,12 +827,24 @@ export class InteractiveMode {
 		});
 		this.ui.setClearOnShrink(this.settingsManager.getClearOnShrink());
 		this.headerContainer = new Container();
-		this.chatContainer = new TranscriptRows(this.headerContainer, {
-			follow: "end",
-			primary: true,
-			scrollbar: this.settingsManager.getFullscreenScrollbar(),
-			scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
-		});
+		this.chatContainer = new TranscriptRows(
+			this.headerContainer,
+			{
+				follow: "end",
+				primary: true,
+				scrollbar: this.settingsManager.getFullscreenScrollbar(),
+				scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
+			},
+			{
+				replayLines: () => this.settingsManager.getScrollbackReplayLines(),
+				replayNotice: (width) =>
+					new Text(
+						theme.fg("dim", "Earlier messages are not in the terminal's scrollback: /transcript shows them all."),
+						1,
+						0,
+					).render(width),
+			},
+		);
 		this.pendingMessagesContainer = new Container();
 		this.pendingMessagesContainer.addChild(this.pendingShellRows);
 		this.pendingMessagesContainer.addChild(this.queueContainer);
@@ -941,7 +953,7 @@ export class InteractiveMode {
 		]);
 		this.mainView = new ResponsivePlanLayoutComponent({
 			planning: this.planning(),
-			transcriptComponents: [this.headerContainer, this.chatContainer],
+			transcript: this.chatContainer,
 			controlComponents: [
 				this.pendingMessagesContainer,
 				this.statusContainer,
@@ -950,8 +962,6 @@ export class InteractiveMode {
 				this.widgetContainerBelow,
 			],
 			compactComponents: [
-				this.headerContainer,
-				this.chatContainer,
 				this.pendingMessagesContainer,
 				this.statusContainer,
 				this.widgetContainerAbove,
@@ -965,9 +975,6 @@ export class InteractiveMode {
 			footer: this.footerContainer,
 			getTerminalColumns: () => this.ui.terminal.columns,
 			getTerminalRows: () => this.ui.terminal.rows,
-			requestViewportReset: () => {
-				if (this.renderer instanceof TuiMainScreen) this.renderer.resetViewportOnNextRender();
-			},
 			onSplitChange: (split, preserveScrollback) => this.handlePlanSplitChange(split, preserveScrollback),
 		});
 		this.conversationView = {
@@ -1254,6 +1261,8 @@ export class InteractiveMode {
 		onThemeChange(() => {
 			this.ui.invalidate();
 			this.updateEditorBorderColor();
+			// Scrollback shows the old theme: regular mode redraws it.
+			if (this.renderer instanceof TuiMainScreen) this.renderer.replayScrollback();
 			this.ui.requestRender();
 		});
 
@@ -3487,8 +3496,14 @@ export class InteractiveMode {
 
 		this.setupGlobalInputRouting();
 		this.defaultEditor.onAction("app.model.select", () => this.runKeyAction(() => this.handleModelCommand()));
-		this.defaultEditor.onAction("app.tools.expand", () => this.toggleToolOutputExpansion());
-		this.defaultEditor.onAction("app.thinking.toggle", () => this.toggleThinkingBlockVisibility());
+		this.defaultEditor.onAction("app.tools.expand", () => {
+			this.toggleToolOutputExpansion();
+			this.showToggleInViewer();
+		});
+		this.defaultEditor.onAction("app.thinking.toggle", () => {
+			this.toggleThinkingBlockVisibility();
+			this.showToggleInViewer();
+		});
 		this.defaultEditor.onAction("app.editor.external", () => this.runKeyAction(() => this.openExternalEditor()));
 		this.defaultEditor.onAction("app.message.followUp", () => this.runKeyAction(() => this.handleFollowUp()));
 		this.defaultEditor.onAction("app.message.dequeue", () => this.runKeyAction(() => this.handleDequeue()));
@@ -3778,6 +3793,12 @@ export class InteractiveMode {
 			if (text === "/transcript") {
 				this.editor.setText("");
 				this.openTranscriptViewer();
+				return;
+			}
+			if (text === "/redraw") {
+				this.editor.setText("");
+				if (this.renderer instanceof TuiMainScreen) this.renderer.replayScrollback();
+				else this.ui.requestRender(true);
 				return;
 			}
 			if (text === "/remote") {
@@ -5077,6 +5098,16 @@ export class InteractiveMode {
 		this.setToolsExpanded(!this.toolOutputExpanded);
 	}
 
+	/**
+	 * Regular mode applies a tool output or thinking toggle to the live rows and the rows committed after it; the
+	 * rows already in scrollback stay as written, so the transcript viewer opens to show them with the toggle applied.
+	 */
+	private showToggleInViewer(): void {
+		if (this.renderer.mode !== "regular" || this.activeView !== this.conversationView) return;
+		if (!this.chatContainer.hasScrollback) return;
+		this.openTranscriptViewer();
+	}
+
 	private setToolsExpanded(expanded: boolean): void {
 		this.toolOutputExpanded = expanded;
 		if (isExpandable(this.builtInHeader)) {
@@ -5087,6 +5118,7 @@ export class InteractiveMode {
 				child.setExpanded(expanded);
 			}
 		}
+		this.chatContainer.recutCommitPoint();
 		this.chatContainer.markAllDirty();
 		this.ui.requestRender();
 	}
@@ -5097,6 +5129,7 @@ export class InteractiveMode {
 
 		// The transcript draws afresh, what streams included.
 		this.transcript.rebuild();
+		this.chatContainer.recutCommitPoint();
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
@@ -5379,8 +5412,9 @@ export class InteractiveMode {
 			onRightClickPaste: this.onRightClickPaste,
 		});
 		nextUi.setClearOnShrink(clearOnShrink);
-		if (nextUi instanceof TuiMainScreen && this.mainScreenRenderState) {
-			nextUi.restoreRenderState(this.mainScreenRenderState);
+		if (nextUi instanceof TuiMainScreen) {
+			nextUi.setScrollback(this.mainView);
+			if (this.mainScreenRenderState) nextUi.restoreRenderState(this.mainScreenRenderState);
 		}
 		const nextSuspension = previousSuspension ? nextUi.suspendRendering() : undefined;
 
@@ -5411,6 +5445,8 @@ export class InteractiveMode {
 		// A dedicated view must never receive input behind the work overlay.
 		if (focus === this.workInspector) focus = this.editor;
 		this.dismissWorkInspector?.();
+		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
+		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
 		this.ui.clear();
 		for (const component of view.regularComponents) this.ui.addChild(component);
 		if (isViewportTUI(this.ui)) this.ui.setLayoutRoot(view.fullscreenRoot);

@@ -21,6 +21,7 @@ import type { PlanningState, PlanPhase, PlanState } from "../../src/core/plannin
 import { getEditorTheme, initTheme, theme } from "../../src/core/theme/runtime.ts";
 import { BUILTIN_PRESENTERS } from "../../src/core/tools/presenters.ts";
 import { presentToolCall, type ToolPresentResult } from "../../src/core/ui/presentation.ts";
+import { TranscriptRows } from "../../src/modes/interactive/client/transcript-rows.ts";
 import { editorTopBorderLabelForState } from "../../src/modes/interactive/components/keybinding-hints.ts";
 import { PlanInspectorComponent } from "../../src/modes/interactive/components/plan-inspector.ts";
 import { PlanDetailsComponent, PlanStatusComponent } from "../../src/modes/interactive/components/plan-status.ts";
@@ -202,7 +203,7 @@ tool.update({
 });
 tool.setExpanded(process.env.VOLT_PLAN_EXPANDED === "1");
 
-const transcript = new Container();
+const transcript = new TranscriptRows(new Container());
 transcript.addChild(
 	new Text(
 		theme.fg("muted", "Conversation transcript remains available while planning state stays accessible."),
@@ -239,19 +240,17 @@ const fullscreenConversation = new VStack([
 ]);
 layout = new ResponsivePlanLayoutComponent({
 	planning,
-	transcriptComponents: [transcript],
+	transcript,
 	controlComponents: [editorContainer],
-	compactComponents: [transcript, statusContainer, detailsContainer, editorContainer],
+	compactComponents: [statusContainer, detailsContainer, editorContainer],
 	fullscreenConversation,
 	inspector,
 	footer,
 	getTerminalColumns: () => tui.terminal.columns,
 	getTerminalRows: () => tui.terminal.rows,
-	requestViewportReset: () => {
-		if (tui instanceof TuiMainScreen) tui.resetViewportOnNextRender();
-	},
 	onSplitChange: () => undefined,
 });
+if (tui instanceof TuiMainScreen) tui.setScrollback(layout);
 
 tui.addChild(layout);
 if (isViewportTUI(tui)) tui.setLayoutRoot(layout.getFullscreenLayout());

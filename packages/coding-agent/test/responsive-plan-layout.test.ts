@@ -17,6 +17,7 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanningState, PlanState } from "../src/core/planning.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
+import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import { usesAsciiPlanMarkers } from "../src/modes/interactive/components/plan-content.ts";
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsAction } from "../src/modes/interactive/components/plan-status.ts";
@@ -42,6 +43,22 @@ class LinesComponent implements Component {
 	}
 
 	invalidate(): void {}
+}
+
+/** Text wrapped at the render width, as a message is. */
+class WrappedLines extends LinesComponent {
+	private readonly text: string;
+
+	constructor(text: string) {
+		super([]);
+		this.text = text;
+	}
+
+	override render(width: number): RenderFrame {
+		const lines: string[] = [];
+		for (let start = 0; start < this.text.length; start += width) lines.push(this.text.slice(start, start + width));
+		return createRenderFrame(lines);
+	}
 }
 
 class FullWidthFooter implements Component {
@@ -112,24 +129,27 @@ function plan(phase: PlanState["phase"] = "active"): PlanState {
 	};
 }
 
+/** The transcript as one row under an empty header: the row is the last, so it stays live until it no longer fits. */
 function createLayout(options: {
 	columns: number;
 	rows: number;
 	planning?: PlanningState;
 	transcript?: LinesComponent;
+	header?: Component;
 	controls?: LinesComponent[];
 	compact?: LinesComponent[];
 	fullscreenConversation?: Component;
 	footer?: Component;
 	actions?: PlanDetailsAction[];
-	requestViewportReset?: () => void;
 	onSplitChange?: (split: boolean, preserveScrollback: boolean) => void;
 }) {
 	let rows = options.rows;
 	const planning = options.planning ?? { mode: "build", plan: plan() };
 	const transcript = options.transcript ?? new LinesComponent(["conversation"]);
+	const transcriptRows = new TranscriptRows(options.header ?? new LinesComponent([]));
+	transcriptRows.addChild(transcript);
 	const controls = options.controls ?? [new LinesComponent(["editor"])];
-	const compact = options.compact ?? [transcript, ...controls];
+	const compact = options.compact ?? controls;
 	const inspector = new PlanInspectorComponent({
 		planning,
 		onAction: (action) => options.actions?.push(action),
@@ -141,7 +161,7 @@ function createLayout(options: {
 	const preserveScrollbackChanges: boolean[] = [];
 	const layout = new ResponsivePlanLayoutComponent({
 		planning,
-		transcriptComponents: [transcript],
+		transcript: transcriptRows,
 		controlComponents: controls,
 		compactComponents: compact,
 		fullscreenConversation: options.fullscreenConversation ?? new LinesComponent(["FULLSCREEN_CONVERSATION"]),
@@ -149,7 +169,6 @@ function createLayout(options: {
 		footer: options.footer ?? new FullWidthFooter(),
 		getTerminalColumns: () => options.columns,
 		getTerminalRows: () => rows,
-		requestViewportReset: options.requestViewportReset ?? (() => undefined),
 		onSplitChange: (split, preserveScrollback) => {
 			splitChanges.push(split);
 			preserveScrollbackChanges.push(preserveScrollback);
@@ -160,6 +179,7 @@ function createLayout(options: {
 		layout,
 		inspector,
 		transcript,
+		transcriptRows,
 		controls,
 		splitChanges,
 		preserveScrollbackChanges,
@@ -167,6 +187,13 @@ function createLayout(options: {
 			rows = next;
 		},
 	};
+}
+
+/** One main-screen frame: the lines that committed to scrollback during it, and the live lines. */
+function renderFrame(layout: ResponsivePlanLayoutComponent, width: number): { committed: string[]; live: string[] } {
+	const live = [...layout.render(width).lines];
+	const committed = layout.takeCommitted(width).frames.flatMap((frame) => frame.lines);
+	return { committed, live };
 }
 
 beforeAll(() => {
@@ -237,10 +264,14 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const transcript = new LinesComponent(Array.from({ length: count }, (_, index) => `message-${index + 1}`));
 		for (const columns of [160, 100]) {
 			const { layout } = createLayout({ columns, rows: 24, transcript });
-			const rendered = layout.render(columns).lines;
-			expect(rendered.length).toBeGreaterThan(count);
-			expect(stripAnsi(rendered[0] ?? "")).toContain("message-1");
-			expect(rendered.slice(-24).map(stripAnsi).join("\n")).toContain(`message-${count}`);
+			const { committed, live } = renderFrame(layout, columns);
+			const shown = live.map(stripAnsi).join("\n");
+			expect(live).toHaveLength(24);
+			// One take writes at most the replay cap (3000 lines by default): the newest, just above the live rows.
+			expect(committed).toHaveLength(3000);
+			const newestCommitted = Number(stripAnsi(committed.at(-1) ?? "").replace("message-", ""));
+			expect(shown).toMatch(new RegExp(`message-${newestCommitted + 1}(?!\\d)`));
+			expect(shown).toContain(`message-${count}`);
 		}
 	});
 
@@ -263,20 +294,56 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(research.layout.render(160).lines.map(stripAnsi).join("\n")).toContain("COMPACT_WORKING_DRAFT");
 	});
 
-	it("pins controls and inspector while retaining older conversation rows in scrollback", () => {
+	it("pins controls and inspector while committing older conversation rows to scrollback", () => {
 		const transcript = new LinesComponent(Array.from({ length: 40 }, (_, index) => `message-${index + 1}`));
 		const editor = new LinesComponent(["EDITOR_TOP", "EDITOR_BOTTOM"]);
 		const { layout } = createLayout({ columns: 160, rows: 24, transcript, controls: [editor] });
-		const rendered = layout.render(160).lines.map(stripAnsi);
-		const viewport = rendered.slice(-24);
-		const output = rendered.join("\n");
-		expect(rendered.length).toBeGreaterThan(24);
-		expect(output).toContain("message-1");
+		const { committed, live } = renderFrame(layout, 160);
+		const viewport = live.map(stripAnsi);
+		expect(viewport).toHaveLength(24);
+		expect(committed.map(stripAnsi)).toContain("message-1");
 		expect(viewport.join("\n")).toContain("message-40");
+		expect(viewport.join("\n")).not.toContain("message-1\n");
 		expect(viewport.join("\n")).toContain("EDITOR_BOTTOM");
 		expect(viewport.join("\n")).toContain("Responsive Plan");
 		expect(viewport.at(-1)).toBe("F".repeat(160));
-		for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(160);
+		for (const line of [...committed, ...live]) expect(visibleWidth(line)).toBeLessThanOrEqual(160);
+	});
+
+	it("keeps finished rows in the split's conversation column until they scroll out, unlike compact flow", () => {
+		const finished = (columns: number) => {
+			const created = createLayout({
+				columns,
+				rows: 24,
+				header: new LinesComponent(["HEADER"]),
+				transcript: new LinesComponent(["PROMPT"]),
+			});
+			created.transcriptRows.addChild(new LinesComponent(["TOOL_CALL", "TOOL_OUTPUT"]));
+			created.transcriptRows.addChild(new LinesComponent(["REPLY"]));
+			return created;
+		};
+
+		// The split fills the screen, so a row committed now would land above it, out of view.
+		const split = finished(160);
+		const frame = renderFrame(split.layout, 160);
+		expect(frame.committed).toEqual([]);
+		const conversation = frame.live.map((line) => stripAnsi(line).slice(0, 80).trimEnd());
+		expect(conversation.slice(0, 5)).toEqual(["HEADER", "PROMPT", "TOOL_CALL", "TOOL_OUTPUT", "REPLY"]);
+
+		// Rows commit once they no longer fit, oldest first, and the column still ends with the newest row.
+		for (let index = 1; index <= 20; index++) split.transcriptRows.addChild(new LinesComponent([`ROW_${index}`]));
+		const overflow = renderFrame(split.layout, 160);
+		expect(overflow.committed.map(stripAnsi)).toEqual(["HEADER", "PROMPT", "TOOL_CALL"]);
+		const column = overflow.live.slice(0, 22).map((line) => stripAnsi(line).slice(0, 80).trimEnd());
+		expect(column[0]).toBe("TOOL_OUTPUT");
+		expect(column.at(-1)).toBe("ROW_20");
+
+		// Compact flow shows committed rows right above its live frame, so final rows commit at once.
+		const compact = finished(100);
+		expect(renderFrame(compact.layout, 100)).toEqual({
+			committed: ["HEADER", "PROMPT", "TOOL_CALL", "TOOL_OUTPUT"],
+			live: ["REPLY", "editor", "F".repeat(100)],
+		});
 	});
 
 	it("uses native fullscreen layout, plan scrolling, and compact resize fallback", async () => {
@@ -435,13 +502,13 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(output()).toContain(quiet);
 	});
 
-	it("leaves rows scrolled out of the viewport undecorated so scrollback stays readable", () => {
+	it("leaves rows committed to scrollback undecorated so scrollback stays readable", () => {
 		const transcript = new LinesComponent(Array.from({ length: 40 }, (_, index) => `message-${index + 1}`));
 		const editor = new LinesComponent(["EDITOR_TOP", "EDITOR_BOTTOM"]);
 		const { layout } = createLayout({ columns: 160, rows: 24, transcript, controls: [editor] });
-		const rendered = layout.render(160).lines.map(stripAnsi);
-		const historical = rendered.slice(0, rendered.length - 24);
-		const viewport = rendered.slice(-24);
+		const frame = renderFrame(layout, 160);
+		const historical = frame.committed.map(stripAnsi);
+		const viewport = frame.live.map(stripAnsi);
 
 		const divider = usesAsciiPlanMarkers() ? "|" : "\u2502";
 		expect(historical.length).toBeGreaterThan(0);
@@ -455,27 +522,26 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(viewport.some((line) => line.includes(divider))).toBe(true);
 	});
 
-	it("keeps rows byte-identical once they scroll out of the viewport", () => {
+	it("commits each transcript line to scrollback once, in order, as it scrolls out of the viewport", () => {
 		const lines: string[] = [];
 		const transcript = new LinesComponent(lines);
 		const editor = new LinesComponent(["EDITOR_TOP", "EDITOR_BOTTOM"]);
 		const rows = 24;
 		const { layout } = createLayout({ columns: 160, rows, transcript, controls: [editor] });
 
-		let previous: readonly string[] = [];
+		const scrollback: string[] = [];
+		let live: string[] = [];
 		for (let index = 1; index <= 60; index++) {
 			lines.push(`message-${index}`);
-			const current = layout.render(160).lines;
-			if (previous.length > 0) {
-				// Rows above the previous viewport are already committed to terminal scrollback
-				// and cannot be repainted, so they must never change between frames.
-				const frozenRows = Math.max(0, previous.length - rows);
-				for (let row = 0; row < frozenRows; row++) {
-					expect(current[row]).toBe(previous[row]);
-				}
-			}
-			previous = current;
+			const frame = renderFrame(layout, 160);
+			scrollback.push(...frame.committed);
+			live = frame.live;
+			expect(live).toHaveLength(rows);
 		}
+		expect(scrollback.length).toBeGreaterThan(0);
+		expect(scrollback).toEqual(lines.slice(0, scrollback.length));
+		expect(live.map(stripAnsi).join("\n")).toContain(`message-${scrollback.length + 1}`);
+		expect(live.map(stripAnsi).join("\n")).toContain("message-60");
 	});
 
 	it("preserves committed history when the working loader disappears", async () => {
@@ -490,12 +556,10 @@ describe("ResponsivePlanLayoutComponent", () => {
 			transcript,
 			controls: [workingLoader, editor],
 		});
-		const initialLines = layout.render(columns).lines;
-		const historicalRows = initialLines.length - rows;
-		const committedHistory = initialLines.slice(0, historicalRows);
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
+		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
 		try {
@@ -507,12 +571,15 @@ describe("ResponsivePlanLayoutComponent", () => {
 			tui.requestRender();
 			await terminal.waitForRender();
 
-			const currentLines = layout.render(columns).lines;
-			expect(currentLines).toHaveLength(initialLines.length);
-			expect(currentLines.slice(0, historicalRows)).toEqual(committedHistory);
+			const scrollback = terminal.getScrollBuffer().map(stripAnsi);
 			expect(tui.fullRedraws).toBe(initialFullRedraws);
 			expect(terminal.getWrites()).not.toContain("\x1b[3J");
-			expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
+			expect(scrollback).toContain("SHELL_SENTINEL");
+			for (let index = 1; index <= 40; index++) {
+				expect(
+					scrollback.filter((line) => line.startsWith(`message-${index} `) || line === `message-${index}`),
+				).toHaveLength(1);
+			}
 		} finally {
 			tui.stop();
 		}
@@ -524,12 +591,10 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const transcript = new LinesComponent(Array.from({ length: 90 }, (_, index) => `message-${index + 1}`));
 		const editor = new LinesComponent(["EDITOR"]);
 		const { layout } = createLayout({ columns, rows, transcript, controls: [editor] });
-		const initialLines = layout.render(columns).lines;
-		const historicalRows = initialLines.length - rows;
-		const committedHistory = initialLines.slice(0, historicalRows);
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
+		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
 		try {
@@ -537,22 +602,21 @@ describe("ResponsivePlanLayoutComponent", () => {
 			const initialFullRedraws = tui.fullRedraws;
 			terminal.clearWrites();
 
-			transcript.lines.splice(historicalRows + 2, 10);
+			transcript.lines.splice(80, 5);
 			tui.requestRender();
 			await terminal.waitForRender();
 
-			const currentLines = layout.render(columns).lines;
-			expect(currentLines).toHaveLength(initialLines.length);
-			expect(currentLines.slice(0, historicalRows)).toEqual(committedHistory);
 			expect(tui.fullRedraws).toBe(initialFullRedraws);
 			expect(terminal.getWrites()).not.toContain("\x1b[3J");
 			expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
+			expect(terminal.getScrollBuffer().map(stripAnsi).join("\n")).toContain("message-1");
+			expect(terminal.getViewport().map(stripAnsi).join("\n")).toContain("message-90");
 		} finally {
 			tui.stop();
 		}
 	});
 
-	it("rebases the viewport when contraction changes already committed transcript rows", async () => {
+	it("leaves scrollback as written when rows already committed change", async () => {
 		const columns = 160;
 		const rows = 24;
 		const transcript = new LinesComponent(Array.from({ length: 90 }, (_, index) => `message-${index + 1}`));
@@ -560,39 +624,30 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
-		let viewportResets = 0;
-		const { layout } = createLayout({
-			columns,
-			rows,
-			transcript,
-			controls: [editor],
-			requestViewportReset: () => {
-				viewportResets += 1;
-				tui.resetViewportOnNextRender();
-			},
-		});
+		const { layout } = createLayout({ columns, rows, transcript, controls: [editor] });
+		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
 		try {
 			await terminal.waitForRender();
+			const initialFullRedraws = tui.fullRedraws;
 			terminal.clearWrites();
 
 			transcript.lines.splice(10, 10);
 			tui.requestRender();
 			await terminal.waitForRender();
 
-			const viewport = layout.render(columns).lines.slice(-rows).map(stripAnsi);
-			expect(viewportResets).toBe(1);
-			expect(viewport.join("\n")).toContain("message-90");
-			expect(terminal.getWrites()).toContain("\x1b[2J\x1b[H");
+			expect(tui.fullRedraws).toBe(initialFullRedraws);
+			expect(terminal.getWrites()).not.toContain("\x1b[2J");
 			expect(terminal.getWrites()).not.toContain("\x1b[3J");
-			expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
+			expect(terminal.getScrollBuffer().map(stripAnsi).join("\n")).toContain("message-11");
+			expect(terminal.getViewport().map(stripAnsi).join("\n")).toContain("message-90");
 		} finally {
 			tui.stop();
 		}
 	});
 
-	it("does not rebase growing transcripts when streaming moves end markers", async () => {
+	it("keeps streamed lines that move end markers in scrollback", async () => {
 		const columns = 160;
 		const rows = 24;
 		const endMarker = "\x1b]133;D\x07";
@@ -600,35 +655,27 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const controls = [new LinesComponent(Array.from({ length: rows - 1 }, (_, index) => `CONTROL_${index + 1}`))];
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		const tui = new TuiMainScreen(terminal);
-		let viewportResets = 0;
-		const { layout } = createLayout({
-			columns,
-			rows,
-			transcript,
-			controls,
-			requestViewportReset: () => {
-				viewportResets += 1;
-				tui.resetViewportOnNextRender();
-			},
-		});
+		const { layout } = createLayout({ columns, rows, transcript, controls });
+		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
 		try {
 			await terminal.waitForRender();
+			const initialFullRedraws = tui.fullRedraws;
 			terminal.clearWrites();
 
 			transcript.lines = ["assistant chunk", `continued${endMarker}`];
 			tui.requestRender();
 			await terminal.waitForRender();
 
-			expect(viewportResets).toBe(0);
+			expect(tui.fullRedraws).toBe(initialFullRedraws);
 			expect(terminal.getScrollBuffer().map(stripAnsi).join("\n")).toContain("continued");
 		} finally {
 			tui.stop();
 		}
 	});
 
-	it("keeps the live transcript tail visible when contraction crosses committed history", async () => {
+	it("shows a partly committed row whole again when it shrinks within its committed lines", async () => {
 		const columns = 160;
 		const rows = 24;
 		const transcript = new LinesComponent(Array.from({ length: 40 }, (_, index) => `message-${index + 1}`));
@@ -636,13 +683,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
-		const { layout } = createLayout({
-			columns,
-			rows,
-			transcript,
-			controls: [editor],
-			requestViewportReset: () => tui.resetViewportOnNextRender(),
-		});
+		const { layout } = createLayout({ columns, rows, transcript, controls: [editor] });
+		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
 		try {
@@ -653,11 +695,10 @@ describe("ResponsivePlanLayoutComponent", () => {
 			tui.requestRender();
 			await terminal.waitForRender();
 
-			const viewport = layout.render(columns).lines.slice(-rows).map(stripAnsi);
+			const viewport = terminal.getViewport().map(stripAnsi);
 			const newestLine = viewport.find((line) => line.includes("collapsed-message-5"));
 			expect(newestLine).toBeDefined();
 			expect(newestLine).toContain(usesAsciiPlanMarkers() ? "|" : "\u2502");
-			expect(terminal.getWrites()).toContain("\x1b[2J\x1b[H");
 			expect(terminal.getWrites()).not.toContain("\x1b[3J");
 			expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
 		} finally {
@@ -680,15 +721,14 @@ describe("ResponsivePlanLayoutComponent", () => {
 		});
 		const layout = new ResponsivePlanLayoutComponent({
 			planning,
-			transcriptComponents: [header],
+			transcript: new TranscriptRows(header),
 			controlComponents: [widget, editor],
-			compactComponents: [header, widget, editor],
+			compactComponents: [widget, editor],
 			fullscreenConversation: new LinesComponent(["FULLSCREEN_CONVERSATION"]),
 			inspector,
 			footer,
 			getTerminalColumns: () => 129,
 			getTerminalRows: () => 24,
-			requestViewportReset: () => undefined,
 			onSplitChange: () => undefined,
 		});
 		const rendered = layout.render(129).lines.map(stripAnsi).join("\n");
@@ -730,7 +770,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(stripAnsi(rendered[imageIndex + 3] ?? "")).toContain("after");
 	});
 
-	it("preserves multi-row iTerm protocol rows in the viewport and historical scrollback", () => {
+	it("preserves multi-row iTerm protocol rows in the viewport and committed scrollback", () => {
 		const image = `\x1b[2A\x1b]1337;File=inline=1;width=60;height=auto:${"iVBORw0KGgoAAAANSUhEUg".repeat(8)}\x07`;
 		const transcript = new LinesComponent(
 			["before", "", "", image, "after"],
@@ -749,12 +789,11 @@ describe("ResponsivePlanLayoutComponent", () => {
 		);
 		const { layout } = createLayout({ columns: 129, rows: 24, transcript });
 
-		const visible = layout.render(129).lines.slice(-24);
+		const visible = renderFrame(layout, 129).live;
 		expect(visible.find((line) => line.includes("\x1b]1337;File="))).toBe(image);
 
 		transcript.lines.push(...Array.from({ length: 30 }, (_, index) => `later-${index + 1}`));
-		const rendered = layout.render(129).lines;
-		const historical = rendered.slice(0, rendered.length - 24);
+		const historical = renderFrame(layout, 129).committed;
 		expect(historical.find((line) => line.includes("\x1b]1337;File="))).toBe(image);
 	});
 
@@ -831,6 +870,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 						if (preserveScrollback) tui.resetViewportOnNextRender();
 					},
 				});
+				tui.setScrollback(layout);
 				tui.addChild(layout);
 				tui.start();
 				try {
@@ -843,7 +883,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 					await terminal.waitForRender();
 
 					const writes = terminal.getWrites();
-					expect(writes).toContain("\x1b[2J\x1b[H");
+					expect(writes).not.toContain("\x1b[3J");
 					expect(writes).not.toContain("\x1b]1337;File=");
 					expect(terminal.getViewport().map(stripAnsi).join("\n")).toContain("later-19");
 					expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
@@ -871,11 +911,12 @@ describe("ResponsivePlanLayoutComponent", () => {
 				rows: 24,
 				transcript,
 				controls: [editor],
-				compact: [transcript, compactStatus, editor],
+				compact: [compactStatus, editor],
 				onSplitChange: (_split, preserveScrollback) => {
 					if (preserveScrollback) tui.resetViewportOnNextRender();
 				},
 			});
+			tui.setScrollback(layout);
 			tui.addChild(layout);
 			tui.start();
 			try {
@@ -889,7 +930,6 @@ describe("ResponsivePlanLayoutComponent", () => {
 
 				const writes = terminal.getWrites();
 				const viewport = terminal.getViewport().map(stripAnsi).join("\n");
-				expect(writes).toContain("\x1b[2J\x1b[H");
 				expect(writes).not.toContain("\x1b[3J");
 				expect(viewport).toContain("COMPACT_PLAN_STATUS");
 				expect(viewport).toContain("message-40");
@@ -941,5 +981,32 @@ describe("ResponsivePlanLayoutComponent", () => {
 		layout.render(160).lines;
 		expect(splitChanges).toEqual([true, false]);
 		expect(preserveScrollbackChanges).toEqual([true, true]);
+	});
+
+	it("replays scrollback at the new transcript width when a state-only split change finds a tall row partly committed", () => {
+		const compactPlanning: PlanningState = { mode: "plan", plan: null };
+		const splitPlanning: PlanningState = { mode: "plan", plan: plan("draft") };
+		const text = Array.from({ length: 6000 }, (_, index) => String.fromCharCode(97 + (index % 26))).join("");
+		const { layout, inspector } = createLayout({
+			columns: 160,
+			rows: 24,
+			planning: compactPlanning,
+			transcript: new WrappedLines(text),
+		});
+		// Each frame shows 22 transcript rows above the editor and footer; the split pads the conversation column.
+		const transcriptText = (columns: number): { text: string; replay: boolean } => {
+			const live = layout.render(160).lines.slice(0, 22);
+			const commit = layout.takeCommitted(160);
+			const committed = commit.frames.flatMap((frame) => frame.lines);
+			const shown = live.map((line) => stripAnsi(line).slice(0, columns).trimEnd());
+			return { text: [...committed, ...shown].join(""), replay: commit.replay };
+		};
+		expect(transcriptText(160)).toEqual({ text, replay: false });
+
+		layout.setPlanning(splitPlanning);
+		inspector.setPlanning(splitPlanning);
+		const columns = getResponsivePlanDimensions(160, 24, splitPlanning)!.conversationColumns;
+		expect(columns).toBeLessThan(160);
+		expect(transcriptText(columns)).toEqual({ text, replay: true });
 	});
 });

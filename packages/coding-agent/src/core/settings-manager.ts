@@ -51,6 +51,7 @@ export interface TerminalSettings {
 	showImages?: boolean; // default: true (only relevant if terminal supports images)
 	imageWidthCells?: number; // default: 60 (preferred inline image width in terminal cells)
 	clearOnShrink?: boolean; // default: false (clear empty rows when content shrinks)
+	scrollbackReplayLines?: number; // default: 3000 (most transcript lines regular mode redraws into scrollback after a resize or theme change)
 	showTerminalProgress?: boolean; // default: false (OSC 9;4 terminal progress indicators)
 	programStatus?: boolean; // default: true (OSC 7501 program status reports: idle, working, blocked, done, error)
 	reportWorkingDirectory?: boolean; // default: true (OSC 7 report of the conversation's directory, for new tabs and splits)
@@ -1999,6 +2000,11 @@ export class SettingsManager {
 			},
 			"clearOnShrink",
 		);
+	}
+
+	getScrollbackReplayLines(): number {
+		const lines = this.settings.terminal?.scrollbackReplayLines;
+		return typeof lines === "number" && Number.isFinite(lines) ? Math.max(1, Math.floor(lines)) : 3000;
 	}
 
 	getShowTerminalProgress(): boolean {
