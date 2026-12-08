@@ -18,14 +18,21 @@ export interface DeferredLspDiagnosticsHost {
 	isDisposed(): boolean;
 	/** How long an edit/write result waits for its check, in milliseconds. */
 	inlineMs(): number;
-	/** Whether late findings start a turn on an idle conversation; otherwise they are delivered only during a turn. */
-	wakesWhenIdle(): boolean;
+	/**
+	 * Whether late findings wake the conversation: they extend a running turn
+	 * or start one on an idle conversation. Otherwise they are queued quietly
+	 * and ride the next request a turn makes.
+	 */
+	wakes(): boolean;
 }
 
 interface QueuedReport {
-	readonly clientMessageId: string;
 	readonly turnId: string | undefined;
 	readonly retract: (() => void) | undefined;
+	/** Set once the conversation admitted the report. */
+	clientMessageId?: string;
+	/** A newer check or a fence withdrew the report, possibly before it was admitted. */
+	withdrawn: boolean;
 }
 
 /** Details of an `lsp_diagnostics` message. */
@@ -40,7 +47,8 @@ export type LspDiagnosticsMessageDetails = {
  * Delivery of edit/write checks that outlived the inline wait. Every
  * completion is recorded as an `lsp_deferred_check` entry; findings are
  * queued as a waking host steer, so a running turn takes them with its next
- * request and an idle conversation starts a turn for them. A newer check of
+ * request and an idle conversation starts a turn for them (a quiet steer
+ * where the host does not wake: it rides the next request). A newer check of
  * the same file withdraws a report no turn took yet, and a turn that stops on
  * a final response, a policy, or a tool fences the reports of checks it
  * started. A withdrawn or undelivered report is retracted, so its findings
@@ -48,7 +56,7 @@ export type LspDiagnosticsMessageDetails = {
  */
 export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 	private readonly host: DeferredLspDiagnosticsHost;
-	/** Reports queued and not yet taken, by file. */
+	/** Reports being decided, admitted, or queued and not yet taken, by file. */
 	private readonly queued = new Map<string, QueuedReport>();
 	private readonly fenced: string[] = [];
 
@@ -93,6 +101,9 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 	}
 
 	private async withdraw(report: QueuedReport): Promise<void> {
+		report.withdrawn = true;
+		// A report not admitted yet is withdrawn by `finish` once it is, or never queued.
+		if (report.clientMessageId === undefined) return;
 		try {
 			if (await this.host.conversation().work.withdrawHostInput(report.clientMessageId)) report.retract?.();
 		} catch {
@@ -106,6 +117,12 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 		report: ToolDiagnosticsReport,
 	): Promise<void> {
 		if (this.host.isDisposed()) return;
+		// Registered before any await, so a newer check of the file or a fence withdraws it from here on.
+		const queued: QueuedReport = { turnId, retract: report.retract, withdrawn: false };
+		this.queued.set(check.absolutePath, queued);
+		const forget = () => {
+			if (this.queued.get(check.absolutePath) === queued) this.queued.delete(check.absolutePath);
+		};
 		const lsp: LspOperationMetadata = { ...report.lsp, deferredFrom: check.pendingOperationId };
 		try {
 			await this.host.sessionWriter().appendCustomEntry(LSP_DEFERRED_CHECK_ENTRY_TYPE, {
@@ -116,15 +133,18 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 			// Evidence is best-effort; delivery does not depend on it.
 		}
 		const text = report.diagnostics;
+		const wakes = this.host.wakes();
 		// Findings and actionable failures are delivered; a late timeout or cancellation says nothing new.
 		const delivers =
 			text !== undefined &&
 			lsp.outcome !== "cancelled" &&
 			(report.retract !== undefined || lsp.outcome !== "timeout") &&
+			!queued.withdrawn &&
 			(turnId === undefined || !this.fenced.includes(turnId)) &&
 			!this.host.isDisposed() &&
-			(this.host.wakesWhenIdle() || this.turnId() !== undefined);
+			(wakes || this.turnId() !== undefined);
 		if (!delivers) {
+			forget();
 			report.retract?.();
 			return;
 		}
@@ -142,23 +162,22 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 			details,
 			timestamp: Date.now(),
 		};
-		let queued: QueuedReport;
 		try {
-			const admission = await this.host.conversation().queueMessages("steer", [message]);
-			queued = { clientMessageId: admission.clientMessageId, turnId, retract: report.retract };
-			void admission.completion.then(
-				(completion) => {
-					if (this.queued.get(check.absolutePath) === queued) this.queued.delete(check.absolutePath);
-					if (completion.state === "withdrawn") queued.retract?.();
-				},
-				() => {
-					if (this.queued.get(check.absolutePath) === queued) this.queued.delete(check.absolutePath);
-				},
-			);
+			// A quiet steer never starts a turn, however the running one ends while it is admitted.
+			const admission = await this.host
+				.conversation()
+				.queueMessages("steer", [message], wakes ? {} : { wake: false });
+			queued.clientMessageId = admission.clientMessageId;
+			void admission.completion.then((completion) => {
+				forget();
+				if (completion.state === "withdrawn") queued.retract?.();
+			}, forget);
 		} catch {
+			forget();
 			report.retract?.();
 			return;
 		}
-		this.queued.set(check.absolutePath, queued);
+		// Withdrawn while it was admitted: withdraw it now, unless a turn already took it.
+		if (queued.withdrawn) await this.withdraw(queued);
 	}
 }

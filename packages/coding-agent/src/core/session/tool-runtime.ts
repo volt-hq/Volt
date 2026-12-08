@@ -286,7 +286,7 @@ export class SessionToolRuntime {
 			isDisposed: () => host.isDisposed(),
 			inlineMs: () => this.lspInlineDiagnosticsMs,
 			// A subagent's result is read once it is idle: a later turn would run unsupervised.
-			wakesWhenIdle: () => this.subagentToolManager?.isSubagentRuntime?.() !== true,
+			wakes: () => this.subagentToolManager?.isSubagentRuntime?.() !== true,
 		});
 		host.liveState.subscribeClients(() => this.liveClientsChanged());
 	}

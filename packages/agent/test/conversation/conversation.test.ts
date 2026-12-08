@@ -532,6 +532,33 @@ describe("Conversation client input", () => {
 		expect(faux.state.callCount).toBe(2);
 	});
 
+	it("queues a quiet host steer that never starts a turn and rides the next request", async () => {
+		const { conversation, faux } = await openConversation();
+		faux.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		await promptAndSettle(conversation, "first");
+
+		const notice = { role: "custom" as const, customType: "notice", content: "late", display: true, timestamp: 1 };
+		await expect(conversation.queueMessages("followUp", [notice], { wake: false })).rejects.toMatchObject({
+			code: "invalid_argument",
+		});
+		const admission = await conversation.queueMessages("steer", [notice], { wake: false });
+		await conversation.waitForIdle();
+		expect(conversation.operation).toBeUndefined();
+		expect(faux.state.callCount).toBe(1);
+		expect(conversation.queue.steer).toHaveLength(1);
+
+		await promptAndSettle(conversation, "second");
+		await expect(admission.completion).resolves.toMatchObject({ state: "completed" });
+		expect(faux.state.callCount).toBe(2);
+		expect(conversation.state.context.messages.map((message) => message.role)).toEqual([
+			"user",
+			"assistant",
+			"custom",
+			"user",
+			"assistant",
+		]);
+	});
+
 	it("records host-settled input and unblocks recovery past a started input", async () => {
 		const { conversation, log } = await openConversation();
 		const admission = await conversation.prompt({ clientMessageId: "handled", message: "/command" });
