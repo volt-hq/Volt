@@ -82,6 +82,9 @@ function commandExists(cmd: string): boolean {
 	}
 }
 
+/** Tools found on PATH. Finding one runs it, which blocks; a miss is not kept, so a later install is found. */
+const toolsOnPath = new Map<"fd" | "rg", string>();
+
 // Get the path to a tool (system-wide or in our tools dir)
 export function getToolPath(tool: "fd" | "rg"): string | null {
 	const config = TOOLS[tool];
@@ -94,9 +97,12 @@ export function getToolPath(tool: "fd" | "rg"): string | null {
 	}
 
 	// Check system PATH - if found, just return the command name (it's in PATH)
+	const onPath = toolsOnPath.get(tool);
+	if (onPath !== undefined) return onPath;
 	const systemBinaryNames = config.systemBinaryNames ?? [config.binaryName];
 	for (const systemBinaryName of systemBinaryNames) {
 		if (commandExists(systemBinaryName)) {
+			toolsOnPath.set(tool, systemBinaryName);
 			return systemBinaryName;
 		}
 	}
