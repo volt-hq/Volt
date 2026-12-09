@@ -107,26 +107,6 @@ export interface PresentedOutput {
 	readonly body: UiNode[];
 }
 
-/**
- * Output text as terminal lines: collapsed, its first `collapsedLines` and
- * how many more there are; expanded, every line. ANSI styling becomes
- * semantic tokens. Output the summary shows whole has no body.
- */
-export function headOutput(text: string, collapsedLines: number, key = "output"): PresentedOutput {
-	const lines = outputLines(text.trim());
-	if (lines.length === 0) return { summary: [], body: [] };
-	const shown = lines.slice(0, collapsedLines);
-	return {
-		summary: [{ type: "terminal", key, lines: shown }, ...moreLines(shown.length, lines.length)],
-		body: lines.length <= collapsedLines ? [] : [{ type: "terminal", key, lines }],
-	};
-}
-
-/** The text of the call's result, without trailing whitespace. */
-export function outputText(input: ToolPresentInput): string {
-	return resultText(input.result).trimEnd();
-}
-
 /** Styled text as spans. */
 export type StyledSpans = Exclude<UiNodeStyledText, string>;
 

@@ -1,24 +1,6 @@
 // Frozen exact v1 DDL. Used only to validate the explicitly supported one-time upgrade.
 export const SESSION_STORE_V1_SCHEMA_ID = "volt-session-store-v1";
 
-export const SESSION_STORE_V1_TABLE_NAMES = [
-	"store_metadata",
-	"sessions",
-	"entries",
-	"client_inputs",
-	"search_chunks",
-	"transaction_commits",
-] as const;
-
-export const SESSION_STORE_V1_INDEX_NAMES = [
-	"sessions_visible_updated_idx",
-	"entries_parent_idx",
-	"entries_type_idx",
-	"client_inputs_state_idx",
-	"search_chunks_entry_idx",
-	"transaction_commits_session_revision_idx",
-] as const;
-
 export const SESSION_STORE_V1_SCHEMA_SQL = `
 CREATE TABLE store_metadata (
 	key TEXT PRIMARY KEY NOT NULL,

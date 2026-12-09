@@ -141,15 +141,6 @@ export function getDaemonControlSecretPath(agentDir: string = getAgentDir()): st
 	return join(getDaemonDir(agentDir), WINDOWS_CONTROL_SECRET_FILE);
 }
 
-export function rotateWindowsDaemonSocketSecret(agentDir: string = getAgentDir()): string {
-	if (process.platform !== "win32") {
-		return getDaemonSocketPath(agentDir);
-	}
-	mkdirSync(getDaemonDir(agentDir), { recursive: true, mode: 0o700 });
-	replaceWindowsControlSecretFile(getDaemonControlSecretPath(agentDir));
-	return getWindowsNamedPipePath(agentDir);
-}
-
 function getFallbackSocketPath(agentDir: string): string {
 	const uid = typeof process.getuid === "function" ? process.getuid() : 0;
 	const scope = createHash("sha256").update(agentDir).digest("hex").slice(0, 32);

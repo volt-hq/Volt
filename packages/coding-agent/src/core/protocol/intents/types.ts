@@ -352,11 +352,6 @@ export class IntentRejectedError extends Error {
 	}
 }
 
-/** The profile of a client holding `grant`, or the local profile without one. */
-export function intentProfileFor(grant: RemoteGrant | undefined): IntentProfile {
-	return grant === undefined ? LOCAL_INTENT_PROFILE : { name: "remote", grant };
-}
-
 /** The first capability in `required` the grant lacks. */
 export function missingCapability(
 	grant: RemoteGrant,
