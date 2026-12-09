@@ -7,7 +7,6 @@ import { normalizeReviewPath } from "./review-path.ts";
 import { createReviewAccountingMessage } from "./review-presentation.ts";
 import {
 	type ParsedReview,
-	REVIEW_FOLLOW_UPS_MAX,
 	type ReviewFinding,
 	type ReviewFindingOutcomeReason,
 	type ReviewFindingStatus,
@@ -269,9 +268,19 @@ function cloneControls(controls: ReviewRunControls): ReviewRunControls {
 	};
 }
 
+/**
+ * How much of a public result a durable record gives up to fit its byte bound. Findings and follow-ups are the
+ * actionable part, already bounded by the report schemas, so they persist verbatim unless nothing else fits.
+ */
+type ReviewResultCompaction = "none" | "coverage" | "findings";
+
+const COMPACTED_COVERAGE_NOTE = "Durable coverage details were compacted to the host persistence bound.";
+const COMPACTED_FINDINGS_NOTE = "Durable finding text was compacted to the host persistence bound.";
+
 /** Bounds an already-declassified public result; private analysis reports must never reach persistence. */
-function boundPublicReviewResult(result: ParsedReview, includeEvidence: boolean): ParsedReview {
-	const maximumCoverageItems = includeEvidence ? MAX_PERSISTED_COVERAGE_ITEMS : MAX_COMPACT_COVERAGE_ITEMS;
+function boundPublicReviewResult(result: ParsedReview, compaction: ReviewResultCompaction): ParsedReview {
+	const maximumCoverageItems = compaction === "none" ? MAX_PERSISTED_COVERAGE_ITEMS : MAX_COMPACT_COVERAGE_ITEMS;
+	const compactFindings = compaction === "findings";
 	const filesInspected = result.coverage.filesInspected
 		.slice(0, maximumCoverageItems)
 		.filter((path) => Buffer.byteLength(path, "utf8") <= 1_000);
@@ -295,23 +304,22 @@ function boundPublicReviewResult(result: ParsedReview, includeEvidence: boolean)
 	return {
 		...structuredClone(result),
 		summary: truncateUtf8(result.summary, 4_000),
-		findings: result.findings.map((finding) => ({
-			...structuredClone(finding),
-			title: truncateUtf8(finding.title, includeEvidence ? 300 : 200),
-			body: truncateUtf8(finding.body, includeEvidence ? 2_000 : 1_000),
-			trigger: truncateUtf8(finding.trigger, includeEvidence ? 500 : 300),
-			impact: truncateUtf8(finding.impact, includeEvidence ? 500 : 300),
-			category: truncateUtf8(finding.category, 80),
-			rootCauseKey: truncateUtf8(finding.rootCauseKey, includeEvidence ? 160 : 100),
-			evidenceLocations: includeEvidence
-				? finding.evidenceLocations.slice(0, 4).map((location) => ({ ...location }))
-				: [],
-			verification: {
-				...finding.verification,
-				method: truncateUtf8(finding.verification.method, includeEvidence ? 500 : 300),
-				rationale: truncateUtf8(finding.verification.rationale, includeEvidence ? 1_000 : 500),
-			},
-		})),
+		findings: compactFindings
+			? result.findings.map((finding) => ({
+					...structuredClone(finding),
+					title: truncateUtf8(finding.title, 200),
+					body: truncateUtf8(finding.body, 1_000),
+					trigger: truncateUtf8(finding.trigger, 300),
+					impact: truncateUtf8(finding.impact, 300),
+					rootCauseKey: truncateUtf8(finding.rootCauseKey, 100),
+					evidenceLocations: [],
+					verification: {
+						...finding.verification,
+						method: truncateUtf8(finding.verification.method, 300),
+						rationale: truncateUtf8(finding.verification.rationale, 500),
+					},
+				}))
+			: structuredClone(result.findings),
 		coverage: {
 			changedFileInventoryComplete: result.coverage.changedFileInventoryComplete,
 			...(result.coverage.context
@@ -335,7 +343,8 @@ function boundPublicReviewResult(result: ParsedReview, includeEvidence: boolean)
 			uncheckedAreas: boundedStrings(result.coverage.uncheckedAreas, 1_000, maximumCoverageItems),
 			residualRisk: [
 				...boundedStrings(result.coverage.residualRisk, 1_000, maximumCoverageItems),
-				...(coverageWasCompacted ? ["Durable coverage details were compacted to the host persistence bound."] : []),
+				...(coverageWasCompacted ? [COMPACTED_COVERAGE_NOTE] : []),
+				...(compactFindings ? [COMPACTED_FINDINGS_NOTE] : []),
 			],
 			modelReportedLimitations: boundedStrings(
 				result.coverage.modelReportedLimitations,
@@ -349,17 +358,18 @@ function boundPublicReviewResult(result: ParsedReview, includeEvidence: boolean)
 			: {}),
 		...(result.followUps
 			? {
-					followUps: result.followUps.slice(0, REVIEW_FOLLOW_UPS_MAX).map((followUp) => ({
-						...structuredClone(followUp),
-						title: truncateUtf8(followUp.title, includeEvidence ? 300 : 200),
-						body: truncateUtf8(followUp.body, includeEvidence ? 2_000 : 1_000),
-						category: truncateUtf8(followUp.category, 80),
-						verification: {
-							...followUp.verification,
-							method: truncateUtf8(followUp.verification.method, includeEvidence ? 500 : 300),
-							rationale: truncateUtf8(followUp.verification.rationale, includeEvidence ? 1_000 : 500),
-						},
-					})),
+					followUps: compactFindings
+						? result.followUps.map((followUp) => ({
+								...structuredClone(followUp),
+								title: truncateUtf8(followUp.title, 200),
+								body: truncateUtf8(followUp.body, 1_000),
+								verification: {
+									...followUp.verification,
+									method: truncateUtf8(followUp.verification.method, 300),
+									rationale: truncateUtf8(followUp.verification.rationale, 500),
+								},
+							}))
+						: structuredClone(result.followUps),
 				}
 			: {}),
 	};
@@ -871,7 +881,7 @@ export function createReviewRunRecord(options: {
 		throw new Error(`Review engine ${options.engine.id} needs a label`);
 	}
 	const fileInventory = snapshotFileInventory(options.snapshot);
-	const createRecord = (includeEvidence: boolean): ReviewRunRecord => ({
+	const createRecord = (compaction: ReviewResultCompaction): ReviewRunRecord => ({
 		schemaVersion: REVIEW_RUN_SCHEMA_VERSION,
 		runId: options.workflowId,
 		workflowAction: options.workflowAction,
@@ -890,15 +900,16 @@ export function createReviewRunRecord(options: {
 			files: fileInventory.files.map((file) => ({ ...file, hunkIds: [...file.hunkIds] })),
 		},
 		options: cloneControls(options.controls),
-		...(options.result ? { result: boundPublicReviewResult(options.result, includeEvidence) } : {}),
+		...(options.result ? { result: boundPublicReviewResult(options.result, compaction) } : {}),
 		...(options.errorMessage ? { errorMessage: truncateUtf8(options.errorMessage, 4_000) } : {}),
 		...(options.incrementalPlan?.previousRun ? { parentRunId: options.incrementalPlan.previousRun.runId } : {}),
 		...(options.incrementalPlan?.fallbackReason
 			? { incrementalFallbackReason: truncateUtf8(options.incrementalPlan.fallbackReason, 4_000) }
 			: {}),
 	});
-	let record = createRecord(true);
-	if (serializedBytes(record) > MAX_REVIEW_STATE_RECORD_BYTES) record = createRecord(false);
+	let record = createRecord("none");
+	if (serializedBytes(record) > MAX_REVIEW_STATE_RECORD_BYTES) record = createRecord("coverage");
+	if (serializedBytes(record) > MAX_REVIEW_STATE_RECORD_BYTES) record = createRecord("findings");
 	assertRecordPaths(record);
 	assertRecordSize(record);
 	return record;
