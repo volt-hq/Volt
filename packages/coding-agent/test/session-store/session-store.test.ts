@@ -19,7 +19,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createClientInputSemanticDigest, type SessionInfo } from "../../src/core/session-manager.ts";
+import type { SessionInfo } from "../../src/core/session-manager.ts";
 import {
 	acquireSharedSQLiteSessionStore,
 	digestSessionStoreTransactionPayload,
@@ -37,6 +37,7 @@ import {
 } from "../../src/core/session-store/index.ts";
 import { SESSION_STORE_SCHEMA_SQL } from "../../src/core/session-store/schema.ts";
 import { matchSession, parseSearchQuery } from "../../src/modes/interactive/components/session-selector-search.ts";
+import { createClientInputSemanticDigest } from "../utilities/client-input-digest.ts";
 import type { OpenStoreChildRequest, OpenStoreChildResponse } from "./open-store-child.ts";
 import { foreignOpenPreservesWalIndex } from "./wal-index-probe.ts";
 

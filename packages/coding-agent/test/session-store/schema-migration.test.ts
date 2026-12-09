@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createClientInputSemanticDigest, SessionManager } from "../../src/core/session-manager.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import {
 	digestSessionStoreTransactionPayload,
 	stringifyCanonicalSessionStoreJson,
@@ -31,6 +31,7 @@ import { SESSION_STORE_V2_SCHEMA_SQL } from "../../src/core/session-store/schema
 import { SESSION_STORE_V3_SCHEMA_SQL } from "../../src/core/session-store/schema-v3.ts";
 import { SESSION_STORE_V4_SCHEMA_SQL } from "../../src/core/session-store/schema-v4.ts";
 import { SESSION_STORE_V5_SCHEMA_SQL } from "../../src/core/session-store/schema-v5.ts";
+import { createClientInputSemanticDigest } from "../utilities/client-input-digest.ts";
 
 const NOW = "2026-09-05T12:00:00.000Z";
 const VERSIONS = [1, 2, 3, 4, 5] as const;

@@ -62,13 +62,6 @@ export async function getLatestVoltRelease(
 	};
 }
 
-export async function getLatestVoltVersion(
-	currentVersion: string,
-	options: { timeoutMs?: number } = {},
-): Promise<string | undefined> {
-	return (await getLatestVoltRelease(currentVersion, options))?.version;
-}
-
 export async function checkForNewVoltVersion(currentVersion: string): Promise<LatestVoltRelease | undefined> {
 	try {
 		const latestRelease = await getLatestVoltRelease(currentVersion);

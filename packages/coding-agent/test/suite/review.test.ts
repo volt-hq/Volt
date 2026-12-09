@@ -20,7 +20,6 @@ import {
 	listBaseBranches,
 	listRecentCommits,
 	MAX_PULL_REQUEST_NUMBER,
-	normalizeReviewPullRequestNumber,
 	prepareReviewWorkflow,
 	REMOTE_REVIEW_FAILURE_MESSAGE,
 	type ReviewUsageSnapshot,
@@ -273,15 +272,6 @@ describe("review command controls", () => {
 				typeof reviewTargetForRerun
 			>[0]),
 		).toThrow("does not retain a base locator");
-	});
-
-	it("normalizes bounded canonical pull request numbers", () => {
-		expect(normalizeReviewPullRequestNumber(undefined)).toEqual({});
-		expect(normalizeReviewPullRequestNumber("42")).toEqual({ number: "42" });
-		expect(normalizeReviewPullRequestNumber("01")).toEqual({ error: expect.stringContaining("canonical") });
-		expect(normalizeReviewPullRequestNumber(String(MAX_PULL_REQUEST_NUMBER + 1))).toEqual({
-			error: expect.any(String),
-		});
 	});
 
 	it("rejects controls that cannot be persisted losslessly before resolving the target", async () => {

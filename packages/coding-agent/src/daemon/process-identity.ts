@@ -166,29 +166,6 @@ function processStartTimeMatches(startedAtMs: number, identity: ProcessIdentity,
 	);
 }
 
-/**
- * Verify only process creation identity. Unlike pidfile verification, this
- * distinguishes a verifiable recycled PID from an unavailable OS query so
- * startup-lock recovery can reap the former while failing closed on the latter.
- */
-export async function verifyProcessCreationTime(
-	record: { pid: number; startedAtMs: number },
-	options: VerifyPidfileOptions = {},
-): Promise<ProcessCreationVerification> {
-	if (!Number.isInteger(record.pid) || record.pid <= 0) {
-		return "mismatch";
-	}
-	const lookup = await lookupProcessIdentity(record.pid, options);
-	if (lookup.kind !== "found") {
-		return lookup.kind;
-	}
-	if (record.startedAtMs <= 0 || lookup.identity.startTimeMs === undefined) {
-		return "unknown";
-	}
-	const toleranceMs = options.toleranceMs ?? DEFAULT_START_TIME_TOLERANCE_MS;
-	return processStartTimeMatches(record.startedAtMs, lookup.identity, toleranceMs) ? "match" : "mismatch";
-}
-
 /** Verify both process creation identity and the voltd command marker. */
 export async function verifyVoltdProcessIdentity(
 	record: { pid: number; startedAtMs: number },

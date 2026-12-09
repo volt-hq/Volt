@@ -11,7 +11,6 @@ import {
 	CLIENT_INPUT_MAX_OUTSTANDING_BYTES,
 	CLIENT_INPUT_MAX_OUTSTANDING_ENTRIES,
 	CLIENT_INPUT_MAX_RECOVERABLE_QUEUE_ENTRIES,
-	createClientInputSemanticDigest,
 	type LabelEntry,
 	type SessionEntry,
 	SessionManager,
@@ -31,6 +30,7 @@ import {
 	type SQLiteSessionStoreLease,
 } from "../../../src/core/session-store/index.ts";
 import { createSessionManagerTestOwner } from "../../session-manager-owner.ts";
+import { createClientInputSemanticDigest } from "../../utilities/client-input-digest.ts";
 import { seedSession } from "../../utilities/seed-log.ts";
 
 const CREATED_AT = "2026-09-03T12:00:00.000Z";

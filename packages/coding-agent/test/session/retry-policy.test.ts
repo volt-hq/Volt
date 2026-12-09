@@ -1,19 +1,11 @@
-import type { AgentMessage } from "@hansjm10/volt-agent-core";
-import type {
-	AssistantMessage,
-	AssistantMessageDiagnostic,
-	ProviderErrorKind,
-	ToolResultMessage,
-} from "@hansjm10/volt-ai";
+import type { AssistantMessage, AssistantMessageDiagnostic, ProviderErrorKind } from "@hansjm10/volt-ai";
 import { describe, expect, it } from "vitest";
 import {
 	hasLocalStreamFailure,
 	isRejectedToolCallResponse,
 	isRetryableError,
 	type RetrySettings,
-	retryContextMessages,
 	retryDelayMs,
-	willRetryAfterRun,
 } from "../../src/core/session/retry-policy.ts";
 
 const SETTINGS: RetrySettings = { enabled: true, maxRetries: 3, baseDelayMs: 100 };
@@ -81,42 +73,5 @@ describe("retry policy", () => {
 		expect([1, 3, 4].map((attempt) => retryDelayMs(emptyReply, attempt, SETTINGS))).toEqual([0, 0, undefined]);
 		expect(retryDelayMs(failure(), 1, { ...SETTINGS, enabled: false })).toBeUndefined();
 		expect(retryDelayMs(failure({ retryable: false }), 1, SETTINGS)).toBeUndefined();
-	});
-
-	it("predicts a retry from the run's last response and the attempts already made", () => {
-		const user: AgentMessage = { role: "user", content: "hi", timestamp: 1 };
-		expect(willRetryAfterRun([user, failure()], 0, SETTINGS)).toBe(true);
-		expect(willRetryAfterRun([user, failure()], 3, SETTINGS)).toBe(false);
-		expect(willRetryAfterRun([user, failure()], 0, { ...SETTINGS, enabled: false })).toBe(false);
-		expect(willRetryAfterRun([user, success()], 0, SETTINGS)).toBe(false);
-		expect(willRetryAfterRun([user], 0, SETTINGS)).toBe(false);
-		const toolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "call-1",
-			toolName: "read",
-			content: [],
-			isError: false,
-			timestamp: 2,
-		};
-		expect(willRetryAfterRun([failure(), toolResult], 0, SETTINGS)).toBe(true);
-		const transactionFailure = failure({
-			diagnostics: [{ type: "delivery_transaction_failure", timestamp: 1 }],
-		});
-		expect(willRetryAfterRun([user, transactionFailure], 0, SETTINGS)).toBe(false);
-	});
-
-	it("leaves trailing failures out of a retried request and replaces rejected tool calls with feedback", () => {
-		const user: AgentMessage = { role: "user", content: "hi", timestamp: 1 };
-		const transient = failure();
-		const rejected = failure({ retryable: false, diagnostics: [REJECTED] });
-		expect(retryContextMessages([user, transient])).toEqual([user]);
-		const projected = retryContextMessages([user, transient, rejected]);
-		expect(projected.slice(0, 1)).toEqual([user]);
-		expect(projected).toHaveLength(2);
-		expect(projected[1]).toMatchObject({ role: "user" });
-		expect(JSON.stringify(projected[1])).toContain("none of its tool calls were executed");
-		expect(JSON.stringify(projected[1])).toContain("the `read` tool call");
-		const settled = [user, success()];
-		expect(retryContextMessages(settled)).toEqual(settled);
 	});
 });

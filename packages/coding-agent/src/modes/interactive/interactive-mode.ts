@@ -129,6 +129,7 @@ import { findExactModelReferenceMatch } from "../../core/model-resolver.ts";
 import { DefaultPackageManager } from "../../core/package-manager.ts";
 import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanState } from "../../core/planning.ts";
 import { resolveConversationProject } from "../../core/project-trust.ts";
+import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
 import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "../../core/review.ts";
 import { planReady, runOutcome } from "../../core/run-outcome.ts";
@@ -7090,15 +7091,9 @@ export class InteractiveMode {
 			this.showWarning(error instanceof Error ? error.message : String(error));
 			return;
 		}
-		if (enabled) {
-			this.showWarning(
-				wasEnabled
-					? "Fast mode already enabled. Priority processing may cost more."
-					: "Fast mode enabled. Priority processing may cost more.",
-			);
-		} else {
-			this.showStatus(wasEnabled ? "Fast mode disabled" : "Fast mode already disabled");
-		}
+		const message = describeFastModeChange({ requested: enabled, wasEnabled, enabled });
+		if (enabled) this.showWarning(message);
+		else this.showStatus(message);
 	}
 
 	/** `/session`: where the conversation's log lives, its messages from the client fold, and its usage from the live lane. */

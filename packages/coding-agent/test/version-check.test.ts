@@ -3,7 +3,6 @@ import {
 	checkForNewVoltVersion,
 	comparePackageVersions,
 	getLatestVoltRelease,
-	getLatestVoltVersion,
 	isNewerPackageVersion,
 } from "../src/utils/version-check.ts";
 
@@ -53,7 +52,7 @@ describe("version checks", () => {
 		const fetchMock = vi.fn();
 		vi.stubGlobal("fetch", fetchMock);
 
-		await expect(getLatestVoltVersion("1.2.3")).resolves.toBeUndefined();
+		await expect(getLatestVoltRelease("1.2.3")).resolves.toBeUndefined();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
@@ -62,7 +61,7 @@ describe("version checks", () => {
 		const fetchMock = vi.fn(async () => Response.json({ version: "1.2.4" }));
 		vi.stubGlobal("fetch", fetchMock);
 
-		await expect(getLatestVoltVersion("1.2.3")).resolves.toBe("1.2.4");
+		await expect(getLatestVoltRelease("1.2.3")).resolves.toEqual({ version: "1.2.4" });
 		expect(fetchMock).toHaveBeenCalledWith(
 			"https://updates.example/latest-version",
 			expect.objectContaining({
@@ -104,7 +103,7 @@ describe("version checks", () => {
 		const fetchMock = vi.fn();
 		vi.stubGlobal("fetch", fetchMock);
 
-		await expect(getLatestVoltVersion("1.2.3")).resolves.toBeUndefined();
+		await expect(getLatestVoltRelease("1.2.3")).resolves.toBeUndefined();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 });

@@ -68,11 +68,9 @@ import {
 } from "./review-log-state.ts";
 import {
 	decodeStoredSessionEntry,
-	digestClientInputPayload,
 	isHostOnlySessionEntryType,
 	isValidClientMessageId,
 	isValidSessionId,
-	normalizeClientInputPayload,
 	parseSessionEntryForAdmission,
 	parseSessionReference,
 	parseSessionSnapshotHeader,
@@ -426,17 +424,6 @@ export type SessionEntry =
 	| ReviewDiscussionResetEntry
 	| ReviewDiscussionLinkEntry;
 
-/** Host-only input admission WAL records. These never participate in the conversation branch or projection. */
-export function isClientInputWalEntry(
-	entry: FileEntry,
-): entry is ClientInputReceiptEntry | ClientInputQueuedEntry | ClientInputStateEntry {
-	return (
-		entry.type === "client_input_receipt" ||
-		entry.type === "client_input_queued" ||
-		entry.type === "client_input_state"
-	);
-}
-
 /**
  * Host-only sidecar records sharing the JSONL for crash recovery. They never
  * advance the branch leaf, never enter model context or transcript projection,
@@ -455,10 +442,6 @@ export {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function createClientInputSemanticDigest(command: ClientInputCommand, input: ClientInputPayloadInput): string {
-	return digestClientInputPayload(command, normalizeClientInputPayload(command, input));
 }
 
 /** An entry with its log position, as delivered to listeners and returned by readEntries(). */

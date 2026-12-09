@@ -4,7 +4,6 @@ import {
 	type ProcessQueryRunner,
 	parseElapsedTime,
 	verifyPidfileProcess,
-	verifyProcessCreationTime,
 	verifyVoltdProcessIdentity,
 } from "../src/daemon/process-identity.ts";
 
@@ -76,20 +75,13 @@ describe("verifyPidfileProcess (posix)", () => {
 		expect(verification).toBe("mismatch");
 	});
 
-	it("matches creation time independently and fails closed on a foreign lock-owner command", async () => {
-		const creationVerification = await verifyProcessCreationTime(pidfile, {
-			runner: posixRunner("01:00:00 /usr/bin/postgres -D /var/db"),
-			platform: "linux",
-			now: NOW,
-			isProcessAlive: alive,
-		});
+	it("fails closed on a foreign lock-owner command whose creation time matches", async () => {
 		const daemonVerification = await verifyVoltdProcessIdentity(pidfile, {
 			runner: posixRunner("01:00:00 /usr/bin/postgres -D /var/db"),
 			platform: "linux",
 			now: NOW,
 			isProcessAlive: alive,
 		});
-		expect(creationVerification).toBe("match");
 		expect(daemonVerification).toBe("unknown");
 	});
 
@@ -111,13 +103,13 @@ describe("verifyPidfileProcess (posix)", () => {
 	});
 
 	it("distinguishes an unavailable creation-time query from a recycled pid", async () => {
-		const unavailable = await verifyProcessCreationTime(pidfile, {
+		const unavailable = await verifyVoltdProcessIdentity(pidfile, {
 			runner: async () => ({ code: 127, output: "spawn ps ENOENT" }),
 			platform: "linux",
 			now: NOW,
 			isProcessAlive: alive,
 		});
-		const recycled = await verifyProcessCreationTime(pidfile, {
+		const recycled = await verifyVoltdProcessIdentity(pidfile, {
 			runner: posixRunner("05:00 /usr/bin/postgres"),
 			platform: "linux",
 			now: NOW,

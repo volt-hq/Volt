@@ -158,7 +158,6 @@ export const REMOTE_REVIEW_FAILURE_MESSAGE = "The review could not be completed.
 export const MAX_REVIEW_COMMIT_REF_BYTES = 1_024;
 export const MAX_PULL_REQUEST_NUMBER = 2_147_483_647;
 
-const MAX_PULL_REQUEST_NUMBER_TEXT = String(MAX_PULL_REQUEST_NUMBER);
 const CURRENT_PR_PROBE_TIMEOUT_MS = 1_500;
 const CURRENT_PR_TITLE_MAX_BYTES = 160;
 /** Tools a review never uses: they read or change the live workspace, not the review's immutable snapshot. */
@@ -191,18 +190,6 @@ function runCommand(command: string, args: string[], cwd: string): Promise<Comma
 		proc.on("error", (error) => resolveResult({ ok: false, stdout, stderr: error.message }));
 		proc.on("close", (code) => resolveResult({ ok: code === 0, stdout, stderr }));
 	});
-}
-
-export function normalizeReviewPullRequestNumber(value: string | undefined): { number?: string } | { error: string } {
-	const number = value?.trim();
-	if (!number) return {};
-	const exceedsMaximum =
-		number.length > MAX_PULL_REQUEST_NUMBER_TEXT.length ||
-		(number.length === MAX_PULL_REQUEST_NUMBER_TEXT.length && number > MAX_PULL_REQUEST_NUMBER_TEXT);
-	if (exceedsMaximum || !/^[1-9]\d*$/.test(number)) {
-		return { error: `PR number must be a canonical positive decimal no greater than ${MAX_PULL_REQUEST_NUMBER}.` };
-	}
-	return { number };
 }
 
 export async function resolveReviewTarget(
@@ -632,10 +619,6 @@ function buildPresentationPrompt(
 		"<task>Inspect every supplied finding hunk, render code-derived prose for each presentation id, and terminate with report_review_presentations.</task>",
 		"</review_presentation_request>",
 	].join("\n");
-}
-
-export function stripReviewEnvelopeForDisplay(text: string): string {
-	return text.trim();
 }
 
 async function readOptionalText(path: string): Promise<string | undefined> {

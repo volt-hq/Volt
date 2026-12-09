@@ -456,7 +456,3 @@ export function encodePreparedSixelRange(
 	append("\x1b\\\x1b8");
 	return chunks.join("");
 }
-
-export function encodeSixelRaster(raster: RgbaRaster, maxOutputBytes = SIXEL_LIMITS.maxEncodedBytes): string {
-	return encodePreparedSixelRange(prepareSixelRaster(raster), 0, raster.height, maxOutputBytes);
-}
