@@ -151,12 +151,20 @@ const CASES: StatusCase[] = [
 		remoteExitCode: 1,
 	},
 	{ name: "starting", remoteTransport: { state: "starting" }, daemonExitCode: 1, remoteExitCode: 1 },
-	...(["expired", "subscription_inactive", "revocation_pending"] as const).map((state) => ({
+	...(["expired", "revoked", "revocation_pending"] as const).map((state) => ({
 		name: `ready with ${state} relay access`,
 		remoteTransport: { state: "ready" } satisfies RemoteTransportHealth,
 		relayCredential: { state },
 		daemonExitCode: 1,
 		remoteExitCode: 1,
+	})),
+	// Relay connections are paused, but phones still connect directly.
+	...(["unpaired", "subscription_inactive"] as const).map((state) => ({
+		name: `ready with ${state} relay access`,
+		remoteTransport: { state: "ready" } satisfies RemoteTransportHealth,
+		relayCredential: { state },
+		daemonExitCode: 0,
+		remoteExitCode: 0,
 	})),
 ];
 
