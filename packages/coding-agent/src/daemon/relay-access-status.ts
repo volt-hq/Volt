@@ -24,7 +24,8 @@ const RELAY_ACCESS_GUIDANCE: Readonly<Partial<Record<RelayAccessState, string>>>
 	expired: "Phones still connect directly. Volt retries automatically. Check this computer's network connection.",
 	revoked:
 		"Phones still connect directly. Volt stopped retrying. Run `volt remote credential revoke`, then pair a phone again.",
-	revocation_pending: "Retry `volt remote credential revoke` when online, then pair again.",
+	revocation_pending:
+		"Phones still pair and connect directly. Retry `volt remote credential revoke` when online to set up relay access again.",
 };
 
 /** Relay access faults: what Volt cannot recover by itself. An inactive subscription is a billing state. */

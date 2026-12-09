@@ -446,11 +446,11 @@ describe("RemoteControlCenterComponent", () => {
 
 	it.each([
 		["unpaired", "Not set up", true],
-		["pairing", "Setup in progress", false],
+		["pairing", "Setup in progress", true],
 		["active", "Active", true],
 		["expired", "Access expired", true],
 		["subscription_inactive", "Volt Pro inactive for this computer", true],
-		["revocation_pending", "Credential reset pending", false],
+		["revocation_pending", "Credential reset pending", true],
 	] as const)("explains %s relay access separately from endpoint readiness", async (state, label, canPair) => {
 		const backend = new FakeBackend({ kind: "online", status: status({ relayCredential: { state } }) });
 		const { component } = createComponent(backend, 45);
@@ -558,7 +558,8 @@ describe("RemoteControlCenterComponent", () => {
 		const text = component.render(120).lines.map(stripAnsi).join("\n");
 		expect(text).toContain("Relay access: Credential reset pending");
 		expect(text).toContain("Retry credential reset and pair again…");
-		expect(text).not.toContain("  Pair a phone\n");
+		// A pending reset blocks relay access, not pairing: a new phone pairs for direct connections.
+		expect(text).toContain("  Pair a phone\n");
 	});
 
 	it("does not open pairing after the reset screen is disposed", async () => {
@@ -979,6 +980,28 @@ describe("RemoteControlCenterComponent", () => {
 		component.handleInput("\x1b");
 		expect(backend.pairDisposeCalls).toBe(1);
 		expect(component.render(40).lines.map(stripAnsi).join("\n")).toContain("HEADLESS POLICY");
+	});
+
+	it("says when a pairing ticket does not include relay access", async () => {
+		const backend = new FakeBackend({ kind: "online", status: status({ relayCredential: { state: "pairing" } }) });
+		const { component } = createComponent(backend, 36);
+		await component.start();
+		selectAction(component, "Pair a phone");
+		component.handleInput("\n");
+		await settle();
+		expect(backend.pairWorkspace).toBe("volt");
+		backend.pairingProgress?.({
+			type: "pairing_progress",
+			requestId: "pair-1",
+			phase: "ticket",
+			ticket: "volt+iroh://v1/test-pairing-ticket",
+			relayAccessUnavailable: "A paired phone is setting up relay access; it expires in 9 minutes.",
+		});
+		backend.pairingProgress?.({ type: "pairing_progress", requestId: "pair-1", phase: "waiting" });
+		const text = component.render(120).lines.map(stripAnsi).join("\n").replace(/\s+/g, " ");
+		expect(text).toContain(
+			"Relay access not included (A paired phone is setting up relay access; it expires in 9 minutes). The phone pairs for direct connections",
+		);
 	});
 
 	it("shows full safe pairing verification details at the narrow review size", async () => {

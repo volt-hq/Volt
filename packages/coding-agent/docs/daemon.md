@@ -546,6 +546,13 @@ phone needs its own Volt Pro subscription only when this computer has no active
 one. Turning it on again from the same phone replaces that phone's relay
 credential.
 
+A pairing ticket includes relay access when it can. When it cannot, because the
+credential service is unreachable, the relay credential was revoked, a
+credential reset is pending, or another pairing or phone is still waiting to
+approve relay access, **Pair a phone** and `volt remote pair` still issue a
+ticket and say why relay access is not included. That phone pairs for direct
+connections only and can turn on relay access later.
+
 If relay access shows **Revoked by the credential service**, the service no
 longer accepts this computer's relay credential (for example, its grant was
 revoked or unused for too long). Volt stops retrying; direct connections keep
@@ -569,17 +576,18 @@ hour. **Refresh status** reloads the display, not the subscription itself.
 To enroll using a different subscribed phone, choose **Reset credentials and
 pair again…**. Review the confirmation (Cancel is selected by default). Reset
 revokes the computer's entire managed relay grant, including its phones' relay
-credentials, and cancels outstanding pairing codes. It preserves the computer
+credentials, and cancels outstanding pairing codes that include relay access. It preserves the computer
 identity, workspaces, worktrees, conversations, and existing device permissions.
 **It does not revoke direct device access**; revoke old phones separately under
 **Paired devices**.
 
 After reset, choose the new phone's access level and workspace, then scan the
 fresh pairing QR and verify its details. No daemon restart is needed. If the
-broker is unavailable, the reset remains pending: retry it when online before
-pairing. On the CLI, the equivalent is `volt remote credential revoke`, followed
-by `volt remote pair` after revocation succeeds; the CLI revoke command runs
-without an interactive confirmation.
+broker is unavailable, the reset remains pending: retry it when online. Until it
+succeeds, new pairing codes pair phones for direct connections only. On the CLI,
+the equivalent is `volt remote credential revoke`, followed by `volt remote pair`
+after revocation succeeds; the CLI revoke command runs without an interactive
+confirmation.
 
 ## File layout
 

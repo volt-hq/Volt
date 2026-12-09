@@ -1412,6 +1412,11 @@ export const CONTROL_EVENT_SCHEMAS = {
 		requestId: Type.String(),
 		phase: stringEnum(["ticket", "qr", "waiting", "completed", "failed"]),
 		ticket: Type.Optional(Type.String()),
+		/**
+		 * With `ticket`: why it carries no managed relay claim on a host that uses the managed relay. The
+		 * phone pairs for direct connections only and can turn on relay access later.
+		 */
+		relayAccessUnavailable: Type.Optional(Type.String()),
 		qrLines: Type.Optional(Type.Array(Type.String())),
 		clientNodeId: Type.Optional(Type.String()),
 		error: Type.Optional(Type.String()),

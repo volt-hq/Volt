@@ -1028,6 +1028,9 @@
 				"ticket": {
 					"type": "string"
 				},
+				"relayAccessUnavailable": {
+					"type": "string"
+				},
 				"qrLines": {
 					"type": "array",
 					"items": {

@@ -217,7 +217,27 @@ const IROH_UNAUTHENTICATED_CONNECTION_TIMEOUT_MS = 15_000;
 const _SHUTDOWN_RUNTIME_IDLE_CAP_MS = 60_000;
 /** Local floor between broker refresh attempts started by a manual relay access check. */
 const RELAY_CREDENTIAL_CHECK_MIN_INTERVAL_MS = 5_000;
-const MANAGED_RELAY_CLAIM_PENDING_MESSAGE = "another managed relay credential pairing is already pending";
+const RELAY_CREDENTIAL_RESET_PENDING_MESSAGE = "A relay credential reset is pending. Retry the reset on this computer.";
+const RELAY_CREDENTIAL_RESET_INTERRUPTED_MESSAGE =
+	"A relay credential reset interrupted relay setup. Pair again to include relay access.";
+
+/** The daemon's one pending broker claim belongs to another pairing or device until it expires. */
+class ManagedRelayClaimPendingError extends Error {
+	constructor(claim: IrohManagedRelayCredentialClaim) {
+		const owner =
+			claim.clientNodeId === undefined
+				? "Another pairing ticket that includes relay access is pending"
+				: "A paired phone is setting up relay access";
+		const remainingMinutes =
+			claim.expiresAt === undefined ? undefined : Math.max(1, Math.ceil((claim.expiresAt - Date.now()) / 60_000));
+		super(
+			remainingMinutes === undefined
+				? `${owner}.`
+				: `${owner}; it expires in ${remainingMinutes} minute${remainingMinutes === 1 ? "" : "s"}.`,
+		);
+		this.name = "ManagedRelayClaimPendingError";
+	}
+}
 const RELAY_CREDENTIAL_REVOKED_MESSAGE =
 	"The credential service revoked this computer's relay access. Run `volt remote credential revoke`, then pair a phone again.";
 /** Pinned direct-port bind attempts; covers a predecessor daemon still releasing the socket. */
@@ -919,7 +939,8 @@ class IrohDaemonService {
 	private relayCredentialExchangeTask: Promise<void> | undefined;
 	/**
 	 * Pairings waiting on the next claim exchange attempt that starts after they asked: each learns
-	 * whether the broker still reports the claim pending (true) or the attempt could not tell (false).
+	 * whether the broker reported the claim still pending (true), or the attempt could not tell (false:
+	 * rate limited, failed, or superseded). Only a confirmed pending claim may be discarded.
 	 */
 	private relayCredentialExchangePolls: Array<(pending: boolean) => void> = [];
 	/** Ends the exchange loop's current pending-retry wait early; set exactly while it waits. */
@@ -1762,7 +1783,7 @@ class IrohDaemonService {
 		clientNodeId?: string,
 	): Promise<IrohManagedRelayCredentialClaim | undefined> {
 		if (this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined) {
-			throw new Error("Relay credential reset is pending. Retry the reset before pairing.");
+			throw new Error(RELAY_CREDENTIAL_RESET_PENDING_MESSAGE);
 		}
 		// Claims for an existing grant authenticate with its credential, which the broker rejects.
 		if (this.relayCredentialRevoked) {
@@ -1791,7 +1812,7 @@ class IrohDaemonService {
 			) {
 				return existingClaim;
 			} else {
-				throw new Error(MANAGED_RELAY_CLAIM_PENDING_MESSAGE);
+				throw new ManagedRelayClaimPendingError(existingClaim);
 			}
 		}
 
@@ -1929,13 +1950,9 @@ class IrohDaemonService {
 		try {
 			claim = await this.createManagedRelayCredentialClaim(clientNodeId);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			throw message === MANAGED_RELAY_CLAIM_PENDING_MESSAGE
-				? new IntentRejectedError(
-						"busy",
-						"Another phone is setting up relay access on this computer. Retry after it finishes.",
-					)
-				: unavailable(message);
+			throw error instanceof ManagedRelayClaimPendingError
+				? new IntentRejectedError("busy", error.message)
+				: unavailable(error instanceof Error ? error.message : String(error));
 		}
 		if (claim?.claimId === undefined || claim.expiresAt === undefined) {
 			throw unavailable("This computer does not use the managed relay.");
@@ -2036,7 +2053,8 @@ class IrohDaemonService {
 					continue;
 				}
 				if (result.status === "rate_limited") {
-					this.settleManagedRelayCredentialExchangePolls(polls, true);
+					// The broker did not say whether the claim is pending: an approval it already took must not be orphaned.
+					this.settleManagedRelayCredentialExchangePolls(polls, false);
 					await waitForRelayCredentialRetry(managedRelayCredentialRateLimitRetryMs(result.retryAfterMs));
 					continue;
 				}
@@ -2320,9 +2338,11 @@ class IrohDaemonService {
 				}
 			});
 
-			// Include tickets restored after a crash, not just this process's QR
-			// requests. Pairings admitted before the epoch fence self-cancel below.
+			// Cancel the tickets that carry a relay claim, including tickets restored after a crash,
+			// not just this process's QR requests. Pairings admitted before the epoch fence self-cancel
+			// below. A direct-only ticket has no relay authority and stays valid.
 			for (const [requestId, pending] of this.pendingPairRequests) {
+				if (pending.relayCredentialClaim === undefined) continue;
 				await this.cancelPendingPairing(requestId, pending);
 				this.services.controlServer.sendTo(pending.connectionId, {
 					type: "pairing_progress",
@@ -2332,6 +2352,7 @@ class IrohDaemonService {
 				});
 			}
 			for (const ticket of (await this.stateManager.getState()).pendingPairingTickets) {
+				if (ticket.relayCredentialClaimId === undefined) continue;
 				if (this.engine) await this.engine.cancelPairingSecretByHash(ticket.secretHash);
 				else await this.stateManager.removePendingPairingTicket(ticket.secretHash);
 			}
@@ -2349,7 +2370,7 @@ class IrohDaemonService {
 			this.relayCredentialRefreshFailureCount = 0;
 		} catch (error) {
 			throw new Error(
-				`Relay credential reset failed. Retry the reset before pairing: ${error instanceof Error ? error.message : String(error)}`,
+				`Relay credential reset failed. Retry the reset: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		} finally {
 			// A durable tombstone, not this in-flight guard, blocks pairing after
@@ -4722,16 +4743,6 @@ class IrohDaemonService {
 		connection: ControlConnection,
 		request: ControlRequest & { type: "pair_request" },
 	): Promise<void> {
-		if (this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined) {
-			connection.send({
-				type: "error",
-				id: request.id,
-				code: "relay_credential_revocation_pending",
-				message: "Relay credential reset is pending. Retry the reset before pairing.",
-			});
-			return;
-		}
-		const expectedEpoch = this.relayCredentialEpoch;
 		try {
 			await withTimeout(
 				this.ready.promise,
@@ -4790,9 +4801,22 @@ class IrohDaemonService {
 								parseIrohRemoteRpcCapabilities(request.rpcCapabilities),
 							)
 						: createIrohRemotePresetAccess("coding");
-			relayCredentialClaim = await this.createManagedRelayCredentialClaim();
-			if (this.relayCredentialIsRevoking || expectedEpoch !== this.relayCredentialEpoch) {
-				throw new Error("Relay credential reset cancelled pairing. Retry pairing after the reset completes.");
+			// The ticket's relay claim is best effort: it lets a phone with Volt Pro pair with relay access, while
+			// without one the phone pairs for direct connections only and can turn on relay access later.
+			const expectedEpoch = this.relayCredentialEpoch;
+			let relayAccessUnavailable: string | undefined;
+			try {
+				relayCredentialClaim = await this.createManagedRelayCredentialClaim();
+			} catch (error) {
+				relayAccessUnavailable = error instanceof Error ? error.message : String(error);
+			}
+			if (expectedEpoch !== this.relayCredentialEpoch) {
+				// A reset superseded the claim while it was created; the reset already dropped it.
+				relayCredentialClaim = undefined;
+				relayAccessUnavailable = RELAY_CREDENTIAL_RESET_INTERRUPTED_MESSAGE;
+			}
+			if (relayAccessUnavailable !== undefined) {
+				this.log("warn", "pairing ticket issued without managed relay access", { reason: relayAccessUnavailable });
 			}
 			const pairing = await engine.pair({
 				allowTools: access.allowedTools,
@@ -4824,7 +4848,10 @@ class IrohDaemonService {
 					: {}),
 				workspace: workspaceName,
 			});
-			if (this.relayCredentialIsRevoking || expectedEpoch !== this.relayCredentialEpoch) {
+			if (
+				relayCredentialClaim !== undefined &&
+				(this.relayCredentialIsRevoking || expectedEpoch !== this.relayCredentialEpoch)
+			) {
 				await engine.cancelPairingSecretByHash(hashIrohRemotePairingSecret(pairing.secret));
 				throw new Error("Relay credential reset cancelled pairing. Retry pairing after the reset completes.");
 			}
@@ -4835,6 +4862,7 @@ class IrohDaemonService {
 				requestId,
 				phase: "ticket",
 				ticket: pairing.ticket,
+				...(relayAccessUnavailable === undefined ? {} : { relayAccessUnavailable }),
 			});
 			pairingPublished = true;
 			connection.send({ type: "pairing_progress", requestId, phase: "waiting" });
@@ -5739,6 +5767,8 @@ class IrohDaemonService {
 			this.relayCredentialExpiryTimer = undefined;
 		}
 		await this.relayCredentialRefreshTask?.catch(() => {});
+		// A claim exchange waiting out a pending retry sees the closed admission now and ends.
+		this.relayCredentialExchangeWake?.();
 		await this.relayCredentialExchangeTask?.catch(() => {});
 		await this.relayConfigurationTask.catch(() => {});
 		this.worktreeRetention.dispose();
