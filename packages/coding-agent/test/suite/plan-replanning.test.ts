@@ -101,7 +101,8 @@ describe("automatic read-only plan revision", () => {
 				expect(context.tools?.map((tool) => tool.name)).toEqual(
 					expect.arrayContaining(["read", "update_plan", "submit_plan"]),
 				);
-				for (const name of ["write", "bash", "update_plan_progress", "request_replan"]) {
+				// write is offered for the session scratch directory only; the workspace write below is blocked.
+				for (const name of ["bash", "update_plan_progress", "request_replan"]) {
 					expect(context.tools?.map((tool) => tool.name)).not.toContain(name);
 				}
 				// The read that supported the original approval cannot satisfy this submission.

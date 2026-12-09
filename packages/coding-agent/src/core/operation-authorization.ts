@@ -1,8 +1,10 @@
 import { type InspectionToolInput, resolveInspectionCommand } from "./tools/inspect.ts";
+import { isScratchWriteTarget, type ScratchWriteContext } from "./tools/scratch-write.ts";
 
 export const OPERATION_CAPABILITIES = [
 	"workspace.read",
 	"workspace.write",
+	"scratch.write",
 	"network.read",
 	"network.write",
 	"process.inspect",
@@ -206,6 +208,21 @@ function createMcpResolver(authority: IntegrationReadAuthority): ToolOperationRe
 }
 
 /**
+ * The resolver of `write` and `edit` in a session with a scratch directory: a call whose target is inside that
+ * directory (`isScratchWriteTarget`) is a scratch write; any other call, including one whose path does not resolve,
+ * is a workspace write. The tools check the target again when the write runs (`WriteConfinement`).
+ */
+function createFileWriteResolver(context: ScratchWriteContext): ToolOperationResolver {
+	return {
+		advertisedCapabilitySets: [["workspace.write"], ["scratch.write"]],
+		resolve(args) {
+			const path = typeof args === "object" && args !== null && "path" in args ? args.path : undefined;
+			return isScratchWriteTarget(path, context) ? resolved("scratch.write") : resolved("workspace.write");
+		},
+	};
+}
+
+/**
  * The resolver of `run_code` (section 5.12 of docs/code-mode-design.md). A call resolves to no capabilities, because
  * the script itself performs no operation: each nested call is authorized as its own call under the same profile, and
  * a script's bindings are narrowed to what that profile authorizes. The outer call therefore provides no research
@@ -226,6 +243,7 @@ export const RESEARCH_OPERATION_GRANT_PROFILE: OperationGrantProfile = Object.fr
 		"process.inspect",
 		"integration.discover",
 		"integration.read",
+		"scratch.write",
 		"session.plan",
 		"session.input",
 	]),
@@ -233,8 +251,11 @@ export const RESEARCH_OPERATION_GRANT_PROFILE: OperationGrantProfile = Object.fr
 
 export function getTrustedToolOperationResolver(
 	toolName: string,
-	options: { integrationReadAuthority?: IntegrationReadAuthority } = {},
+	options: { integrationReadAuthority?: IntegrationReadAuthority; scratchWrite?: ScratchWriteContext } = {},
 ): ToolOperationResolver | undefined {
+	if ((toolName === "write" || toolName === "edit") && options.scratchWrite) {
+		return createFileWriteResolver(options.scratchWrite);
+	}
 	if (toolName === "lsp") return LSP_RESOLVER;
 	if (toolName === "inspect") return INSPECTION_RESOLVER;
 	if (toolName === "run_code") return RUN_CODE_RESOLVER;

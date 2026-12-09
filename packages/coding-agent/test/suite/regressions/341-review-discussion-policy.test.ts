@@ -298,7 +298,8 @@ describe("Regression #341: persisted review discussion policy", () => {
 			expect(item.session.getActiveToolNames()).not.toContain("bash");
 			expect(item.session.getActiveToolNames()).not.toContain("ls");
 			if (mode === "plan") {
-				expect(item.session.getActiveToolNames()).toEqual(["lsp", "update_plan", "submit_plan"]);
+				// write is offered for the session scratch directory only.
+				expect(item.session.getActiveToolNames()).toEqual(["write", "lsp", "update_plan", "submit_plan"]);
 			} else {
 				expect(item.session.getActiveToolNames()).toEqual(["read", "write", "lsp", "custom"]);
 				await item.session.state.tools.find((tool) => tool.name === "custom")!.execute("custom", {});

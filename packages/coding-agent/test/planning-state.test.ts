@@ -131,12 +131,15 @@ describe("native planning state", () => {
 		});
 	}
 
-	it("keeps Plan tools read-only and restores the exact requested Build set", async () => {
+	it("keeps Plan tools read-only outside the scratch directory and restores the exact requested Build set", async () => {
 		const { session } = await createPlanningSession();
 		const planTools = session.getActiveToolNames();
 		expect(await createAgentSessionTestControl(session).transformContext([])).toEqual([]);
+		// write and edit are offered for the session scratch directory only.
 		expect(planTools).toEqual([
 			"read",
+			"edit",
+			"write",
 			"web_search",
 			"web_fetch",
 			"grep",
@@ -186,6 +189,12 @@ describe("native planning state", () => {
 			args: { action: "fix" },
 		} as never);
 		expect(mutatingLsp).toMatchObject({ block: true });
+
+		const workspaceWrite = await createAgentSessionTestControl(session).evaluateToolCallRequest({
+			toolCall: { type: "toolCall", id: "write-workspace", name: "write", arguments: {} },
+			args: { path: "README.md", content: "changed" },
+		} as never);
+		expect(workspaceWrite).toMatchObject({ block: true, reason: expect.stringContaining("workspace.write") });
 
 		await session.setAgentMode("build");
 		const buildTools = session.getActiveToolNames();

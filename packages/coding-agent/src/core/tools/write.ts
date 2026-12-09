@@ -14,6 +14,7 @@ import {
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentWrite } from "./presenters.ts";
+import { replaceFileContents, type WriteConfinement, withConfinedFile } from "./scratch-write.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const writeSchema = Type.Object({
@@ -61,12 +62,20 @@ export interface WriteToolOptions {
 	diagnosticsDeferral?: ToolDiagnosticsDeferral;
 	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
 	shellPath?: string;
+	/**
+	 * Where writes are confined now, checked as each write runs (see `withConfinedFile`); undefined permits any path.
+	 * Confined writes use the local file system, so it cannot be combined with custom `operations`.
+	 */
+	writeConfinement?: () => WriteConfinement | undefined;
 }
 
 export function createWriteToolDefinition(
 	cwd: string,
 	options?: WriteToolOptions,
 ): ToolDefinition<typeof writeSchema, WriteToolDetails | undefined> {
+	if (options?.operations && options.writeConfinement) {
+		throw new Error("Write confinement requires the local file system operations");
+	}
 	const ops = options?.operations ?? defaultWriteOperations;
 	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
@@ -97,22 +106,43 @@ export function createWriteToolDefinition(
 
 				throwIfAborted();
 				let before: ToolMutationBaseline | undefined;
-				if (options?.diagnosticsProvider && ops.readFile) {
-					try {
-						before = { kind: "file", content: (await ops.readFile(absolutePath)).toString("utf-8") };
-					} catch (error) {
-						// Any other failure leaves the baseline unknown.
-						if ((error as NodeJS.ErrnoException).code === "ENOENT") before = { kind: "absent" };
+				const confinement = options?.writeConfinement?.();
+				if (confinement) {
+					before = await withConfinedFile(
+						absolutePath,
+						confinement,
+						{ create: true },
+						async (file, { created }): Promise<ToolMutationBaseline | undefined> => {
+							let previous: ToolMutationBaseline | undefined;
+							if (options?.diagnosticsProvider) {
+								previous = created
+									? { kind: "absent" }
+									: { kind: "file", content: (await file.readFile()).toString("utf-8") };
+							}
+							throwIfAborted();
+							await replaceFileContents(file, content);
+							return previous;
+						},
+					);
+					throwIfAborted();
+				} else {
+					if (options?.diagnosticsProvider && ops.readFile) {
+						try {
+							before = { kind: "file", content: (await ops.readFile(absolutePath)).toString("utf-8") };
+						} catch (error) {
+							// Any other failure leaves the baseline unknown.
+							if ((error as NodeJS.ErrnoException).code === "ENOENT") before = { kind: "absent" };
+						}
+						throwIfAborted();
 					}
+					// Create parent directories if needed.
+					await ops.mkdir(dir);
+					throwIfAborted();
+
+					// Write the file contents.
+					await ops.writeFile(absolutePath, content);
 					throwIfAborted();
 				}
-				// Create parent directories if needed.
-				await ops.mkdir(dir);
-				throwIfAborted();
-
-				// Write the file contents.
-				await ops.writeFile(absolutePath, content);
-				throwIfAborted();
 
 				const { diagnostics, lsp, pending } = await collectToolDiagnostics(
 					options?.diagnosticsProvider,

@@ -180,9 +180,10 @@ describe("code mode bindings of a session", () => {
 	it("binds only tools the research profile authorizes in Plan mode", async () => {
 		const session = await createSession({ agentMode: "plan" });
 		const paths = bindingPaths(session);
-		expect(paths).toEqual(expect.arrayContaining(["read", "mcp.fake.read_note"]));
+		// edit and write are bound for writes inside the session scratch directory.
+		expect(paths).toEqual(expect.arrayContaining(["read", "edit", "write", "mcp.fake.read_note"]));
 		expect(mcpRoute(session, "mcp.fake.read_note")).toBe("mcp");
-		for (const absent of ["bash", "edit", "write", "deploy", "mcp.fake.write_note"]) {
+		for (const absent of ["bash", "deploy", "mcp.fake.write_note"]) {
 			expect(paths, absent).not.toContain(absent);
 		}
 	});

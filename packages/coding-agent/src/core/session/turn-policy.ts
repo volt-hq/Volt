@@ -415,7 +415,7 @@ export class SessionTurnPolicy {
 			return {
 				block: true,
 				reason: this.host.operationGrantProfile()
-					? `The active read-only capability profile does not expose ${event.toolName}.`
+					? `The active capability profile does not expose ${event.toolName}.`
 					: `Tool ${event.toolName} is no longer active for this session.`,
 			};
 		}

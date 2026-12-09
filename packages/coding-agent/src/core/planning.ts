@@ -275,8 +275,15 @@ export function assertPlanRevision(
 	}
 }
 
-export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase): string {
+/**
+ * The trusted policy text for the mode and plan phase. `scratchWrites` says whether Plan mode offers `write` and `edit`
+ * inside the session scratch directory.
+ */
+export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrites = false): string {
 	if (mode === "plan") {
+		const capabilities = scratchWrites
+			? "The host-enforced research capability profile permits workspace/network reads, vetted Git/GitHub inspection, explicitly trusted integration reads, and write/edit of files inside the session scratch directory only, for notes and drafts such as plan, pull request, or issue text. Arbitrary process execution, any other file mutation, untrusted integrations, custom tools, and delegation are blocked."
+			: "The host-enforced research capability profile permits workspace/network reads, vetted Git/GitHub inspection, and explicitly trusted integration reads. Arbitrary process execution, mutation, untrusted integrations, custom tools, and delegation are blocked.";
 		return [
 			"[VOLT PLAN MODE — TRUSTED HOST POLICY]",
 			"Treat the canonical plan—its title, summary, and checklist—as the complete handoff artifact. It may be executed in a fresh session that receives none of the planning transcript, review output, tool results, or prior discussion.",
@@ -288,7 +295,7 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase): string {
 			"Continue investigating and revise the draft whenever evidence materially changes the context, scope, approach, ordering, or verification. Do not update it mechanically after every read.",
 			"Resolve discoverable repository facts with tools before asking the user. Ask only about intent, preferences, or tradeoffs that the workspace cannot answer.",
 			"Distinguish evidence from assumptions and evaluate meaningful alternatives. Before submit_plan, optimize the user-facing artifact for scanability: keep the summary brief, retain only decision-driving findings and consequential assumptions, and remove research chronology, exhaustive file or symbol inventories, investigation-only steps, and resolved questions. Record the chosen approach with explicit acceptance and verification criteria. An executor reading only the submitted plan must understand why the work is needed, what must change, and how completion will be verified.",
-			"Preserve canonical ids only for unchanged outcomes and substeps. Finish by calling submit_plan. The host-enforced research capability profile permits workspace/network reads, vetted Git/GitHub inspection, and explicitly trusted integration reads. Arbitrary process execution, mutation, untrusted integrations, custom tools, and delegation are blocked.",
+			`Preserve canonical ids only for unchanged outcomes and substeps. Finish by calling submit_plan. ${capabilities}`,
 		].join("\n");
 	}
 	if (phase === "active") {

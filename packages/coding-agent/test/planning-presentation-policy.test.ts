@@ -13,6 +13,14 @@ describe("Plan mode presentation policy", () => {
 		expect(policy).not.toContain("multiple leaves genuinely completed together");
 	});
 
+	it("names scratch writes in the Plan capability policy only when they are offered", () => {
+		expect(formatPlanPolicy("plan")).toContain("Arbitrary process execution, mutation,");
+		expect(formatPlanPolicy("plan")).not.toContain("scratch directory");
+		const policy = formatPlanPolicy("plan", undefined, true);
+		expect(policy).toContain("write/edit of files inside the session scratch directory only");
+		expect(policy).toContain("any other file mutation");
+	});
+
 	it("defaults to a scannable decision artifact instead of a research transcript", () => {
 		const policy = formatPlanPolicy("plan");
 

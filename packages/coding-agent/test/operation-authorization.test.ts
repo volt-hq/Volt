@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
 	authorizeToolOperation,
@@ -72,6 +75,52 @@ describe("operation authorization", () => {
 			allowed: false,
 			resolution: { kind: "unknown" },
 		});
+	});
+
+	it("resolves write and edit to scratch writes only inside the session scratch directory", () => {
+		const root = mkdtempSync(join(tmpdir(), "volt-scratch-resolver-"));
+		try {
+			const cwd = join(root, "repo");
+			const scratchDirectory = join(root, "session", "scratch");
+			mkdirSync(cwd);
+			mkdirSync(scratchDirectory, { recursive: true });
+			const scratchWrite = { scratchDirectory, cwd, shellPath: undefined };
+			for (const name of ["write", "edit"]) {
+				const resolver = getTrustedToolOperationResolver(name, { scratchWrite });
+				expect(isToolVisibleUnderGrant(resolver, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(true);
+				expect(resolverCanProvideResearchEvidence(resolver, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(false);
+
+				const inside = authorizeToolOperation(
+					resolver,
+					{ path: join(scratchDirectory, "notes", "plan.md") },
+					RESEARCH_OPERATION_GRANT_PROFILE,
+				);
+				expect(inside).toMatchObject({ allowed: true, resolution: { capabilities: ["scratch.write"] } });
+				expect(operationProvidesResearchEvidence(inside.resolution)).toBe(false);
+
+				for (const path of [
+					"README.md",
+					scratchDirectory,
+					join(scratchDirectory, "..", "output", "x"),
+					`${scratchDirectory}-sibling/x`,
+					"",
+					42,
+					undefined,
+				]) {
+					expect(authorizeToolOperation(resolver, { path }, RESEARCH_OPERATION_GRANT_PROFILE)).toMatchObject({
+						allowed: false,
+						missingCapabilities: ["workspace.write"],
+					});
+				}
+			}
+			// A relative path resolves against the tools' directory.
+			const inScratch = getTrustedToolOperationResolver("write", {
+				scratchWrite: { ...scratchWrite, cwd: scratchDirectory },
+			});
+			expect(inScratch?.resolve({ path: "note.md" })).toEqual({ kind: "resolved", capabilities: ["scratch.write"] });
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 
 	it("gives run_code no capabilities of its own, advertised or resolved", () => {
