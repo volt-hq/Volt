@@ -233,20 +233,6 @@ function createShellEnvironment(
 	return environment;
 }
 
-/**
- * `volt daemon print-env`: what ENV_SCRIPT prints, for a standalone binary.
- * Writes this process's environment, without the marker, between two copies of
- * the marker. False when no marker was given.
- */
-export function printLoginShellEnvironment(): boolean {
-	const { VOLT_ENV_MARKER: marker, ...printed } = process.env;
-	if (!marker) {
-		return false;
-	}
-	process.stdout.write(marker + JSON.stringify(printed) + marker);
-	return true;
-}
-
 function extractPayload(stdout: string, marker: string): string | undefined {
 	const start = stdout.indexOf(marker);
 	if (start < 0) {

@@ -8,11 +8,11 @@ import { createIrohDaemonService } from "./iroh-service.ts";
 import {
 	type DaemonEnvironmentBase,
 	type DaemonEnvironmentStatus,
-	printLoginShellEnvironment,
 	resolveDaemonEnvironment,
 } from "./login-environment.ts";
 import { DAEMON_IDLE_EXIT_MS, type PidfileContents, readPidfile, runVoltDaemon } from "./main.ts";
 import { getDaemonPaths } from "./paths.ts";
+import { runDaemonPrintEnv } from "./print-env.ts";
 import { verifyPidfileProcess } from "./process-identity.ts";
 import { endOwnDescendants } from "./process-tree.ts";
 import { formatRelayAccessStatus, isPhoneTransportAbsent, isRemoteAccessReady } from "./relay-access-status.ts";
@@ -648,11 +648,9 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 			return true;
 		}
 		case "print-env":
-			// Internal and unlisted: voltd runs it in the user's login shell from a standalone binary.
-			if (!printLoginShellEnvironment()) {
-				console.error("Error: volt daemon print-env is internal to voltd's environment resolution");
-				process.exitCode = 1;
-			}
+			// Internal and unlisted: voltd runs it in the user's login shell from a standalone binary. `cli.ts`
+			// answers the exact command before loading the app; this serves it with other arguments.
+			runDaemonPrintEnv();
 			return true;
 		case "worker": {
 			// Internal and unlisted: the daemon starts one per conversation worker.
