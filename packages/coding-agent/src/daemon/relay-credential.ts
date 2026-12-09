@@ -73,11 +73,6 @@ export interface IrohManagedRelayAppEndpoint {
 	revocationPending: boolean;
 }
 
-export interface IrohRelayCredentialClaimResponse {
-	claimId: string;
-	expiresAt: number;
-}
-
 export interface IrohRelayCredentialExchangeResponse {
 	grantId: string;
 	endpointId: string;

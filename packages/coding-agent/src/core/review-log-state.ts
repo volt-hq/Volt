@@ -85,18 +85,6 @@ export function findReviewDiscussion(
 	return undefined;
 }
 
-/** The discussion of `state` that `child` is, or was, a child of, and which child it is. */
-export function findReviewDiscussionChild(
-	state: ReviewLogState,
-	child: ReviewSessionIdentity,
-): { readonly discussion: ReviewDiscussionRecord; readonly child: ReviewDiscussionChild } | undefined {
-	for (const discussion of state.discussions.values()) {
-		const match = discussion.children.find((item) => sameReviewSession(item.child, child));
-		if (match) return { discussion, child: match };
-	}
-	return undefined;
-}
-
 /**
  * `state` with `entries` folded in. Records that do not apply (a General or
  * discussion of a run this log does not anchor, a second discussion of a

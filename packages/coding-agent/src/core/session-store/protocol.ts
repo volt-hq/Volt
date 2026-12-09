@@ -878,11 +878,3 @@ export function parseSessionStoreOperationResult(
 			return null;
 	}
 }
-
-export function toClientInput(value: SessionStoreClientInputWrite): SessionStoreClientInput {
-	return value;
-}
-
-export function toSearchChunk(value: SessionStoreSearchChunkWrite): SessionStoreSearchChunk {
-	return value;
-}

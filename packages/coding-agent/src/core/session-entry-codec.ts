@@ -959,14 +959,6 @@ function assertClientMessageIdValue(value: unknown, path: string): asserts value
 	if (!isValidClientMessageId(value)) fail(path, "invalid client input identity");
 }
 
-export function assertClientMessageId(clientMessageId: string): void {
-	if (!isValidClientMessageId(clientMessageId)) {
-		throw new Error(
-			`Client input id must match [A-Za-z0-9][A-Za-z0-9._:-]{0,255} and be at most ${RPC_CLIENT_MESSAGE_ID_MAX_CHARS} ASCII characters`,
-		);
-	}
-}
-
 function normalizeClientInputImages(value: unknown): ImageContent[] {
 	if (value === undefined) return [];
 	if (!Array.isArray(value)) throw new Error("Client input images must be an array");

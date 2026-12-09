@@ -386,20 +386,6 @@ export function mapStopReason(reason: FinishReason): Extract<StopReason, "stop" 
 	}
 }
 
-/**
- * Map string finish reason to our StopReason (for raw API responses).
- */
-export function mapStopReasonString(reason: string): StopReason {
-	switch (reason) {
-		case "STOP":
-			return "stop";
-		case "MAX_TOKENS":
-			return "length";
-		default:
-			return "error";
-	}
-}
-
 /** Terminal evidence of a Gemini stream, mapped by `mapGoogleStopReason`. */
 export interface GoogleStreamStop {
 	finishReason: FinishReason | undefined;

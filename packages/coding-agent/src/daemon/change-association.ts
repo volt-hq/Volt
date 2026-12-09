@@ -11,7 +11,6 @@ import type {
 	CodeHostPullRequestStatusTarget,
 } from "../core/code-host/types.ts";
 import {
-	type ChangeBindingMutationResult,
 	type ChangeDiscoveryApplyOutcome,
 	type ChangeDiscoveryFence,
 	type ChangePullRequestStatusUpdate,
@@ -657,15 +656,4 @@ export class ChangeAssociationService {
 		if (timer) clearTimeout(timer);
 		this.timers.delete(key);
 	}
-}
-
-export function createChangeAssociationService(
-	store: ChangeStore,
-	options: Omit<ChangeAssociationServiceOptions, "store"> = {},
-): ChangeAssociationService {
-	return new ChangeAssociationService({ store, ...options });
-}
-
-export function changeBindingNeedsDiscovery(binding: ChangeBindingMutationResult): boolean {
-	return binding.shouldDiscover;
 }

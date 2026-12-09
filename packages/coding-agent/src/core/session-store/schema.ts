@@ -1,30 +1,5 @@
 export const SESSION_STORE_SCHEMA_ID = "volt-session-store-v6";
 
-export const SESSION_STORE_TABLE_NAMES = [
-	"store_metadata",
-	"sessions",
-	"entries",
-	"client_inputs",
-	"search_chunks",
-	"transaction_commits",
-	"review_run_index",
-	"review_discussion_index",
-	"session_cwd_index",
-] as const;
-
-export const SESSION_STORE_INDEX_NAMES = [
-	"sessions_visible_updated_idx",
-	"entries_parent_idx",
-	"entries_type_idx",
-	"client_inputs_state_idx",
-	"search_chunks_entry_idx",
-	"transaction_commits_session_ordinal_idx",
-	"review_run_index_session_idx",
-	"review_discussion_index_finding_idx",
-	"review_discussion_index_session_idx",
-	"session_cwd_index_key_idx",
-] as const;
-
 /** Commit evidence fenced on the session's last entry ordinal. Every commit appends at least one entry. */
 export const SESSION_STORE_TRANSACTION_COMMITS_SCHEMA_SQL = `
 CREATE TABLE transaction_commits (

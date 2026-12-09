@@ -208,10 +208,6 @@ export function getMcpDirectToolName(serverId: string, toolName: string): string
 	return `mcp__${normalizeMcpDirectToolSegment(serverId)}__${normalizeMcpDirectToolSegment(toolName)}`;
 }
 
-export function getMcpSourceLabel(source: McpConfigSource): string {
-	return source.label;
-}
-
 export function sourceForMcpConfigPath(
 	path: string,
 	source: Omit<McpConfigSource, "baseDir" | "path">,
