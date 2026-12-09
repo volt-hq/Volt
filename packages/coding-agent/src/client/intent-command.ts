@@ -368,12 +368,6 @@ function keywordPhrase(command: IntentCommand, value: string): string {
 	return positional === undefined ? kebab(value) : `${kebab(value)} [${positional}]`;
 }
 
-/** The keywords with their positional words: `uncommitted | branch [base] | pr [number]`; the slash menu's hint. */
-export function intentCommandExample(command: IntentCommand): string {
-	const phrases = (command.keyword?.values ?? []).map((value) => keywordPhrase(command, value));
-	return `/${command.name}${phrases.length === 0 ? "" : ` ${phrases.join(" | ")}`}`;
-}
-
 function flagUsage(field: IntentCommandField): string {
 	if (field.bare) return `[${(field.options ?? []).map((value) => `--${kebab(value)}`).join("|")}]`;
 	const flag = `--${kebab(field.name)}`;

@@ -26,7 +26,7 @@ import {
 	MAX_HYDRATED_REVIEW_RUNS,
 	MAX_REVIEW_INVENTORY_FILES,
 	MAX_REVIEW_STATE_RECORD_BYTES,
-	planIncrementalReview,
+	planCanonicalIncrementalReview,
 	REVIEW_ACKNOWLEDGMENT_CUSTOM_ENTRY_TYPE,
 	REVIEW_RUN_CUSTOM_ENTRY_TYPE,
 	type ReviewRunRecord,
@@ -466,7 +466,7 @@ describe("durable review state", () => {
 			isComplete: false,
 			items: [],
 		});
-		expect(planIncrementalReview(reopened, source, controls)).toMatchObject({
+		expect(await planCanonicalIncrementalReview(reopened, source, controls)).toMatchObject({
 			mode: "full",
 			fallbackReason: "The prior changed-file inventory exceeded its persistence bound.",
 		});
@@ -566,7 +566,7 @@ describe("durable review state", () => {
 	it("plans compatible incremental scope and reconciles durable finding ids", async () => {
 		const manager = SessionManager.inMemory("/tmp/review-state");
 		await appendReviewRun(manager.logWriter, record("run-1", 1, [finding({ status: "accepted" })]));
-		const unchanged = planIncrementalReview(manager, snapshot("blob-run-1"), {
+		const unchanged = await planCanonicalIncrementalReview(manager, snapshot("blob-run-1"), {
 			scope: [],
 			effort: "standard",
 			includeOptional: false,
@@ -583,7 +583,7 @@ describe("durable review state", () => {
 			status: "accepted",
 		});
 
-		const changed = planIncrementalReview(manager, snapshot("new-blob", "new-hunk"), {
+		const changed = await planCanonicalIncrementalReview(manager, snapshot("new-blob", "new-hunk"), {
 			scope: [],
 			effort: "standard",
 			includeOptional: false,
@@ -595,7 +595,7 @@ describe("durable review state", () => {
 		boundedInventory.target.files = [];
 		await appendReviewRun(manager.logWriter, boundedInventory);
 		expect(
-			planIncrementalReview(manager, snapshot("newer-blob", "newer-hunk"), {
+			await planCanonicalIncrementalReview(manager, snapshot("newer-blob", "newer-hunk"), {
 				scope: [],
 				effort: "standard",
 				includeOptional: false,
@@ -637,14 +637,18 @@ describe("durable review state", () => {
 		await appendReviewRun(manager.logWriter, firstRecord);
 
 		expect(
-			planIncrementalReview(manager, prSnapshot("blob-context", "1".repeat(64), "other", "c".repeat(40)), controls),
+			await planCanonicalIncrementalReview(
+				manager,
+				prSnapshot("blob-context", "1".repeat(64), "other", "c".repeat(40)),
+				controls,
+			),
 		).toMatchObject({
 			mode: "incremental",
 			changedPaths: [],
 			priorOpenFindings: [{ id: "finding-1" }],
 		});
 		expect(
-			planIncrementalReview(manager, prSnapshot("blob-context", "2".repeat(64), "changed"), controls),
+			await planCanonicalIncrementalReview(manager, prSnapshot("blob-context", "2".repeat(64), "changed"), controls),
 		).toMatchObject({
 			mode: "full",
 			fallbackReason: "The pull request code-host context changed since the prior review.",
@@ -655,7 +659,7 @@ describe("durable review state", () => {
 		const manager = SessionManager.inMemory("/tmp/review-state");
 		await appendReviewRun(manager.logWriter, record("run-1", 1));
 		await appendReviewRun(manager.logWriter, record("run-2", 2));
-		const plan = planIncrementalReview(
+		const plan = await planCanonicalIncrementalReview(
 			manager,
 			snapshot("blob-run-1"),
 			{
@@ -683,7 +687,7 @@ describe("durable review state", () => {
 			confidence: 0.9,
 		});
 
-		it("reviews every changed path and decides the findings that run left open", () => {
+		it("reviews every changed path and decides the findings that run left open", async () => {
 			const previous = record("run-1", 1, [
 				finding({ id: "open-1" }),
 				finding({ id: "fixed-1", status: "fixed", fingerprint: "b".repeat(64) }),
@@ -701,7 +705,7 @@ describe("durable review state", () => {
 			const manager = SessionManager.inMemory("/tmp/review-state");
 			expect(
 				decidesPreviousFindings(
-					planIncrementalReview(manager, snapshot("blob-2"), {
+					await planCanonicalIncrementalReview(manager, snapshot("blob-2"), {
 						scope: [],
 						effort: "standard",
 						includeOptional: false,
@@ -1050,19 +1054,21 @@ describe("durable review state", () => {
 			await appendReviewRun(manager.logWriter, record("run-standard", 1));
 			// The newest run is the engine's: the built-in pipeline still continues its own.
 			await appendReviewRun(manager.logWriter, engineRecord("run-engine", 2));
-			expect(planIncrementalReview(manager, snapshot("blob-run-standard"), controls)).toMatchObject({
+			expect(await planCanonicalIncrementalReview(manager, snapshot("blob-run-standard"), controls)).toMatchObject({
 				mode: "incremental",
 				previousRun: { runId: "run-standard" },
 			});
-			expect(planIncrementalReview(manager, snapshot("blob-run-engine"), controls, { engine: SWARM })).toMatchObject(
-				{ mode: "incremental", previousRun: { runId: "run-engine" } },
-			);
+			expect(
+				await planCanonicalIncrementalReview(manager, snapshot("blob-run-engine"), controls, { engine: SWARM }),
+			).toMatchObject({ mode: "incremental", previousRun: { runId: "run-engine" } });
 			// A parent run of another engine is no prior run, even when named.
 			expect(
-				planIncrementalReview(manager, snapshot("blob-run-engine"), controls, { parentRunId: "run-engine" }),
+				await planCanonicalIncrementalReview(manager, snapshot("blob-run-engine"), controls, {
+					parentRunId: "run-engine",
+				}),
 			).toMatchObject({ mode: "full", fallbackReason: "The prior review came from another review engine." });
 			expect(
-				planIncrementalReview(manager, snapshot("blob-run-standard"), controls, {
+				await planCanonicalIncrementalReview(manager, snapshot("blob-run-standard"), controls, {
 					parentRunId: "run-standard",
 					engine: SWARM,
 				}),
@@ -1070,11 +1076,11 @@ describe("durable review state", () => {
 			// With no run of its own, an engine reviews in full.
 			const alone = SessionManager.inMemory("/tmp/review-state");
 			await appendReviewRun(alone.logWriter, record("run-standard", 1));
-			expect(planIncrementalReview(alone, snapshot("blob-run-standard"), controls, { engine: SWARM })).toMatchObject(
-				{
-					mode: "full",
-				},
-			);
+			expect(
+				await planCanonicalIncrementalReview(alone, snapshot("blob-run-standard"), controls, { engine: SWARM }),
+			).toMatchObject({
+				mode: "full",
+			});
 		});
 	});
 
@@ -1090,16 +1096,16 @@ describe("durable review state", () => {
 
 		const modeChanged = snapshot("blob-run-1");
 		modeChanged.changedFiles[0]!.head!.mode = "100755";
-		expect(planIncrementalReview(manager, modeChanged, controls, { parentRunId: "run-1" }).changedPaths).toEqual([
-			"src/value.ts",
-		]);
+		expect(
+			(await planCanonicalIncrementalReview(manager, modeChanged, controls, { parentRunId: "run-1" })).changedPaths,
+		).toEqual(["src/value.ts"]);
 
 		const renamed = snapshot("blob-run-1");
 		renamed.changedFiles[0]!.status = "renamed";
 		renamed.changedFiles[0]!.previousPath = "src/old-value.ts";
-		expect(planIncrementalReview(manager, renamed, controls, { parentRunId: "run-1" }).changedPaths).toEqual([
-			"src/value.ts",
-		]);
+		expect(
+			(await planCanonicalIncrementalReview(manager, renamed, controls, { parentRunId: "run-1" })).changedPaths,
+		).toEqual(["src/value.ts"]);
 	});
 
 	it("does not inherit findings across prior-to-current rename lineages", async () => {
@@ -1121,7 +1127,7 @@ describe("durable review state", () => {
 			scopeMode: "incremental" as const,
 		};
 		const plan = (current: ReviewSnapshot) =>
-			planIncrementalReview(manager, current, controls, { parentRunId: previous.runId });
+			planCanonicalIncrementalReview(manager, current, controls, { parentRunId: previous.runId });
 
 		const renamedAgain = snapshot("renamed-blob", "renamed-hunk");
 		renamedAgain.changedFiles[0] = {
@@ -1131,7 +1137,7 @@ describe("durable review state", () => {
 			status: "renamed",
 			head: { ...renamedAgain.changedFiles[0]!.head!, path: "src/final-value.ts" },
 		};
-		expect(plan(renamedAgain)).toMatchObject({
+		expect(await plan(renamedAgain)).toMatchObject({
 			changedPaths: ["src/final-value.ts"],
 			priorOpenFindings: [],
 		});
@@ -1142,7 +1148,7 @@ describe("durable review state", () => {
 			status: "deleted",
 			head: undefined,
 		};
-		expect(plan(deletedSource)).toMatchObject({ changedPaths: ["src/value.ts"], priorOpenFindings: [] });
+		expect(await plan(deletedSource)).toMatchObject({ changedPaths: ["src/value.ts"], priorOpenFindings: [] });
 
 		const typeChangedSource = snapshot("type-changed-blob", "type-changed-hunk");
 		typeChangedSource.changedFiles[0] = {
@@ -1150,7 +1156,7 @@ describe("durable review state", () => {
 			status: "type-changed",
 			head: { ...typeChangedSource.changedFiles[0]!.head!, mode: "120000" },
 		};
-		expect(plan(typeChangedSource)).toMatchObject({ changedPaths: ["src/value.ts"], priorOpenFindings: [] });
+		expect(await plan(typeChangedSource)).toMatchObject({ changedPaths: ["src/value.ts"], priorOpenFindings: [] });
 	});
 
 	it("falls back to full coverage for incomplete, narrower, or uncovered parents", async () => {
@@ -1166,7 +1172,7 @@ describe("durable review state", () => {
 		incomplete.status = "incomplete";
 		await appendReviewRun(manager.logWriter, incomplete);
 		expect(
-			planIncrementalReview(manager, snapshot("blob-incomplete"), controls, {
+			await planCanonicalIncrementalReview(manager, snapshot("blob-incomplete"), controls, {
 				parentRunId: incomplete.runId,
 			}),
 		).toMatchObject({ mode: "full", fallbackReason: expect.stringContaining("did not complete") });
@@ -1175,7 +1181,7 @@ describe("durable review state", () => {
 		narrower.options.scope = ["src/value.ts"];
 		await appendReviewRun(manager.logWriter, narrower);
 		expect(
-			planIncrementalReview(manager, snapshot("blob-narrower"), controls, {
+			await planCanonicalIncrementalReview(manager, snapshot("blob-narrower"), controls, {
 				parentRunId: narrower.runId,
 			}),
 		).toMatchObject({ mode: "full", fallbackReason: expect.stringContaining("controls") });
@@ -1184,7 +1190,7 @@ describe("durable review state", () => {
 		uncovered.result!.coverage.exclusions = [{ path: "src/value.ts", reason: "Excluded by prior scope." }];
 		await appendReviewRun(manager.logWriter, uncovered);
 		expect(
-			planIncrementalReview(manager, snapshot("blob-uncovered"), controls, {
+			await planCanonicalIncrementalReview(manager, snapshot("blob-uncovered"), controls, {
 				parentRunId: uncovered.runId,
 			}),
 		).toMatchObject({ mode: "full", fallbackReason: expect.stringContaining("lacks verified coverage") });
@@ -1237,7 +1243,7 @@ describe("durable review state", () => {
 		await manager.closePersistence();
 		const reopened = await SessionManager.open(ref);
 		expect(getReviewRun(reopened, run.runId)).toEqual(run);
-		expect(planIncrementalReview(reopened, source, controls)).toMatchObject({
+		expect(await planCanonicalIncrementalReview(reopened, source, controls)).toMatchObject({
 			mode: "incremental",
 			changedPaths: [],
 			priorOpenFindings: parsed.findings,
@@ -1245,7 +1251,7 @@ describe("durable review state", () => {
 		const changed = structuredClone(source.changedFiles);
 		changed[0]!.head!.oid = "changed-blob";
 		changed[0]!.hunks[0]!.id = "changed-hunk";
-		const next = planIncrementalReview(reopened, { ...source, changedFiles: changed }, controls);
+		const next = await planCanonicalIncrementalReview(reopened, { ...source, changedFiles: changed }, controls);
 		expect(next.changedPaths).toEqual([paths[0]]);
 		expect(next.priorOpenFindings.map((finding) => finding.changeLocation.path)).toEqual(paths.slice(1));
 	});
@@ -1260,7 +1266,9 @@ describe("durable review state", () => {
 		invalid.target.files[0]!.path = "literal%name";
 		await appendReviewRun(manager.logWriter, invalid);
 		expect(listReviewRuns(manager).runs).toEqual([]);
-		expect(planIncrementalReview(manager, snapshot("new"), invalid.options)).toMatchObject({ mode: "full" });
+		expect(await planCanonicalIncrementalReview(manager, snapshot("new"), invalid.options)).toMatchObject({
+			mode: "full",
+		});
 	});
 
 	it("omits whole long coverage references without truncating finding or inventory identities", () => {

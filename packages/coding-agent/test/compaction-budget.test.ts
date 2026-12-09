@@ -2,7 +2,8 @@ import type { AgentMessage } from "@hansjm10/volt-agent-core";
 import { type AssistantMessage, type Context, fauxAssistantMessage, type Model, type Usage } from "@hansjm10/volt-ai";
 import { describe, expect, it } from "vitest";
 import {
-	CHECKPOINT_MAX_CHARS,
+	CHECKPOINT_CHARS_PER_TOKEN,
+	CHECKPOINT_MAX_TOKENS,
 	checkpointMaxTokens,
 	checkpointTargetChars,
 	compactionResponseReserve,
@@ -98,7 +99,9 @@ describe("compaction budgets", () => {
 
 	it("tightens correction targets, aims fallback requests lower, and splits split-turn budgets 75/25", () => {
 		const targets = (purpose: "native" | "history" | "turn_prefix") =>
-			[0, 1, 2, 3].map((correction) => checkpointTargetChars(CHECKPOINT_MAX_CHARS, correction, purpose));
+			[0, 1, 2, 3].map((correction) =>
+				checkpointTargetChars(CHECKPOINT_MAX_TOKENS * CHECKPOINT_CHARS_PER_TOKEN, correction, purpose),
+			);
 		expect(targets("native")).toEqual([9830, 6553, 4096, 4096]);
 		expect(targets("history")).toEqual([7372, 4915, 3276, 3276]);
 		expect(targets("turn_prefix")).toEqual(targets("history"));

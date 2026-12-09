@@ -14,7 +14,6 @@ import {
 	type IntentCommand,
 	IntentCommandHintsError,
 	type IntentCommandInput,
-	intentCommandExample,
 	intentCommandFlagValue,
 	intentCommandForm,
 	intentCommandFormInput,
@@ -388,8 +387,7 @@ describe("the declaration", () => {
 			scopeMode: DEFAULT_REVIEW_RUN_CONTROLS.scopeMode,
 		});
 		expect(DEFAULT_REVIEW_RUN_CONTROLS.scope).toEqual([]);
-		expect(intentRegistry.get("review").slash?.example).toBe(intentCommandExample(review));
-		expect(intentCommandExample(review)).toBe(
+		expect(intentRegistry.get("review").slash?.example).toBe(
 			"/review uncommitted | branch [base] | branch-uncommitted [base] | pr [number] | commit [ref]",
 		);
 	});

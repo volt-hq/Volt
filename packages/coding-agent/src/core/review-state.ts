@@ -960,20 +960,6 @@ interface IncrementalReviewOptions {
 	engine?: string;
 }
 
-export function planIncrementalReview(
-	sessionManager: SessionManager | undefined,
-	snapshot: ReviewSnapshot,
-	controls: ReviewRunControls,
-	options: IncrementalReviewOptions = {},
-): ReviewIncrementalPlan {
-	if (controls.scopeMode === "full" || !sessionManager) return fullReviewPlan(snapshot);
-	const engine = options.engine ?? STANDARD_REVIEW_ENGINE;
-	const previousRun = options.parentRunId
-		? getReviewRun(sessionManager, options.parentRunId)
-		: listReviewRuns(sessionManager, { limit: 1, engine }).runs[0];
-	return planReviewFromPreviousRun(previousRun, snapshot, controls, { ...options, engine });
-}
-
 export async function planCanonicalIncrementalReview(
 	sessionManager: SessionManager | undefined,
 	snapshot: ReviewSnapshot,

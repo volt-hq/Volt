@@ -38,10 +38,6 @@ export async function pathExists(filePath: string): Promise<boolean> {
 	}
 }
 
-export function expandPath(filePath: string): string {
-	return normalizePath(filePath, { normalizeUnicodeSpaces: true, stripAtPrefix: true });
-}
-
 /**
  * The shell a tool's paths share with the bash tool. On Windows with an MSYS or Cygwin shell, POSIX absolute paths
  * (`/tmp/x`, `/c/Users/x`) resolve through that shell's mounts, so a file tool and bash name the same file.

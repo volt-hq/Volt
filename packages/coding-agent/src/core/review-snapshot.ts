@@ -3057,28 +3057,3 @@ export async function resolveReviewSnapshot(
 		return { error: error instanceof Error ? error.message : String(error) };
 	}
 }
-
-export async function readReviewPolicyFile(
-	snapshot: ReviewSnapshot,
-	revision: ReviewSnapshotRevision,
-	path: string,
-): Promise<string | undefined> {
-	const file = await snapshot.readFile(revision, path);
-	if (!file) return undefined;
-	if (!file.available) throw new Error(`Could not load snapshot policy ${path}: ${file.message}`);
-	if (file.binary) throw new Error(`Could not load snapshot policy ${path}: policy content is binary.`);
-	return file.content.toString("utf8");
-}
-
-export async function readUserReviewPolicy(agentDir: string): Promise<string | undefined> {
-	try {
-		return await readFile(join(agentDir, "REVIEW.md"), "utf8");
-	} catch (error) {
-		const code =
-			typeof error === "object" && error !== null && "code" in error
-				? (error as { code?: unknown }).code
-				: undefined;
-		if (code === "ENOENT") return undefined;
-		throw error;
-	}
-}

@@ -31,7 +31,6 @@ import {
 	type ClientInputPayloadInput,
 	type ClientInputQueuedPayload,
 	type ClientInputState,
-	createClientInputSemanticDigest,
 	getDefaultSessionDir,
 	isValidClientMessageId,
 	SessionManager,
@@ -41,6 +40,7 @@ import { listRemoteWorkspaceSessions } from "../src/daemon/remote-intents.ts";
 import { WorkspaceSessions } from "../src/daemon/workspace-sessions.ts";
 import { createSessionManagerTestOwner } from "./session-manager-owner.ts";
 import { createHarness, getUserTexts, type Harness } from "./suite/harness.ts";
+import { createClientInputSemanticDigest } from "./utilities/client-input-digest.ts";
 import { appendsEntryType, type ConversationLogBatchMatcher, lose } from "./utilities/faulty-log.ts";
 import { seedSession } from "./utilities/seed-log.ts";
 import { queueOf } from "./utilities/session-reads.ts";

@@ -25,7 +25,7 @@ This RFC replaces that model with:
 3. **Byte relay** — when the TUI owns a lease, the daemon authenticates the phone's Iroh conversation stream itself, then relays the framed JSONL bytes over the unix control socket to the TUI, which serves the stream with the existing `runIrohRemoteRpcMode(runtime, { stream: relayedStream, disposeRuntimeOnClose: false, ... })` against its in-process runtime. Phone prompts render live in the TUI because `InteractiveMode` renders user messages from `message_start` events regardless of origin (interactive-mode.ts L3008-3015).
 4. **Turn-boundary handoff** in both directions, with a draining state and a read-only viewer feed so a user opening the TUI mid-remote-turn watches the turn finish before taking ownership.
 5. **Abort redesign** — phone abort becomes "stop current turn" without stream closure or runtime disposal, deleting the host's `invalidateStreamAfterAbortResponse` behavior (iroh-host.mjs L1556-1564) and the iOS abort→expect-closure→reopen dance.
-6. **Theme engine lift** — the module-global theme Proxy singleton (`src/modes/interactive/theme/theme.ts`) becomes an instanced `ThemeService` in `src/core/theme/`, so daemon-owned runtimes can resolve themes without a terminal and the Pi facade (`ctx.ui.theme`, `getAllThemes`, `getTheme`, `setTheme`) is preserved exactly.
+6. **Theme engine lift** — the module-global theme Proxy singleton (`src/modes/interactive/theme/theme.ts`) becomes an instanced `ThemeService` in `src/core/theme/`, so daemon-owned runtimes can resolve themes without a terminal and the Pi facade (`ctx.ui.theme`, `getAllThemes`, `getTheme`, `setTheme`) is preserved exactly. (Landed differently; see §9.)
 
 The net user experience: start a task in the TUI, walk away, continue the same live conversation on the phone, come back, reopen the TUI, and see everything — with no host process to remember, no re-pairing, and no forked histories.
 
@@ -818,6 +818,8 @@ Guarantees the implementation must uphold:
 ---
 
 ## 9. Theme Service
+
+> **Outcome.** The lift landed as the module-level theme runtime in `src/core/theme/runtime.ts`, outside interactive mode, with the daemon's shared theme in `src/daemon/theme-push.ts`. The instanced `ThemeService` below was never adopted; its unused implementation was removed in [#1226](https://github.com/volt-hq/Volt/pull/1226). The rest of this section is the original design.
 
 ### 9.1 Problem
 

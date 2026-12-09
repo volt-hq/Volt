@@ -15,8 +15,6 @@ import type { CheckpointPurpose } from "./checkpoint.ts";
 export const CHECKPOINT_MAX_TOKENS = 4096;
 /** Characters per token used to turn checkpoint token budgets into character limits. */
 export const CHECKPOINT_CHARS_PER_TOKEN = 4;
-/** Hard limit on the text one built-in checkpoint request may generate. */
-export const CHECKPOINT_MAX_CHARS = CHECKPOINT_MAX_TOKENS * CHECKPOINT_CHARS_PER_TOKEN;
 /** Small context windows give the generated checkpoint at most this share of the window... */
 const CHECKPOINT_WINDOW_SHARE = 0.1;
 /** ...but never fewer tokens than this. */

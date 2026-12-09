@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createReadOnlyToolDefinitions, createReadOnlyTools, READ_ONLY_TOOL_NAMES } from "../src/core/tools/index.ts";
+import { createReadOnlyTools, READ_ONLY_TOOL_NAMES } from "../src/core/tools/index.ts";
 import {
 	createInspectionToolDefinition,
 	createLocalInspectionOperations,
@@ -45,8 +45,7 @@ afterEach(() => {
 });
 
 describe("inspection tool", () => {
-	it("keeps both read-only factories consistent with READ_ONLY_TOOL_NAMES", () => {
-		expect(createReadOnlyToolDefinitions(process.cwd()).map((tool) => tool.name)).toEqual(READ_ONLY_TOOL_NAMES);
+	it("keeps the read-only factory consistent with READ_ONLY_TOOL_NAMES", () => {
 		expect(createReadOnlyTools(process.cwd()).map((tool) => tool.name)).toEqual(READ_ONLY_TOOL_NAMES);
 	});
 

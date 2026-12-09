@@ -5,10 +5,22 @@ import { PRESENTATION_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
 import { Container, type Terminal, Text, TuiMainScreen } from "@hansjm10/volt-tui";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { initTheme } from "../src/core/theme/runtime.ts";
-import { computeEditsDiff, type Edit } from "../src/core/tools/edit-diff.ts";
+import {
+	applyEditsToNormalizedContent,
+	type Edit,
+	generateDiffString,
+	normalizeToLF,
+} from "../src/core/tools/edit-diff.ts";
 import { presentEdit } from "../src/core/tools/presenters.ts";
 import { HOST_UI_POLICY, presentToolCall, type ToolPresentInput } from "../src/core/ui/presentation.ts";
 import { ToolCallRow, type ToolCallRowUpdate } from "../src/modes/interactive/components/tool-call-row.ts";
+
+/** The diff the edit tool reports for `edits` to the file at `filePath`. */
+async function diffForEdits(filePath: string, edits: Edit[]) {
+	const content = normalizeToLF(await readFile(filePath, "utf8"));
+	const { baseContent, newContent } = applyEditsToNormalizedContent(content, edits, filePath);
+	return generateDiffString(baseContent, newContent);
+}
 
 function editSnapshot(input: ToolPresentInput): ToolCallRowUpdate {
 	return {
@@ -106,10 +118,7 @@ describe("edit tool TUI rendering", () => {
 		);
 		const lines = (await readFile(filePath, "utf8")).trimEnd().split("\n");
 		const edits = createLargeEdits(lines);
-		const diff = await computeEditsDiff(filePath, edits, process.cwd());
-		if ("error" in diff) {
-			throw new Error(diff.error);
-		}
+		const diff = await diffForEdits(filePath, edits);
 
 		const terminal = new FakeTerminal();
 		const tui = new TuiMainScreen(terminal);
@@ -181,10 +190,7 @@ describe("edit tool TUI rendering", () => {
 		);
 		const lines = (await readFile(filePath, "utf8")).trimEnd().split("\n");
 		const edits = createLargeEdits(lines).slice(0, 2);
-		const diff = await computeEditsDiff(filePath, edits, process.cwd());
-		if ("error" in diff) {
-			throw new Error(diff.error);
-		}
+		const diff = await diffForEdits(filePath, edits);
 		await rm(filePath, { force: true });
 
 		const terminal = new FakeTerminal();

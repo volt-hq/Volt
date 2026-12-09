@@ -168,10 +168,6 @@ export function normalizeNativeShiftEnterInput(
 	return data;
 }
 
-export function normalizeAppleTerminalInput(data: string, isAppleTerminal: boolean, isShiftPressed: boolean): string {
-	return normalizeNativeShiftEnterInput(data, isAppleTerminal, isShiftPressed);
-}
-
 /** Resolve the lone-Escape reassembly timeout without shortening fragmented CSI/mouse sequences. */
 export function resolveEscapeTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
 	const configured = Number(env["VOLT_TUI_ESC_TIMEOUT"]);

@@ -7,7 +7,6 @@ import type {
 	CodeHostPullRequestDiscoveryUnavailableReason,
 	CodeHostPullRequestStatus,
 	CodeHostPullRequestStatusOutcome,
-	CodeHostPullRequestStatusProvider,
 	CodeHostPullRequestStatusRequest,
 	CodeHostPullRequestStatusTarget,
 } from "./types.ts";
@@ -388,8 +387,3 @@ export async function refreshPullRequestStatusesWithGitHubCli(
 	}
 	return outcomes;
 }
-
-export const githubCliPullRequestStatusProvider: CodeHostPullRequestStatusProvider = {
-	id: "github",
-	refreshPullRequestStatuses: refreshPullRequestStatusesWithGitHubCli,
-};

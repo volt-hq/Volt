@@ -15,12 +15,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { toLogEntry } from "../src/core/conversation-log/entry-codec.ts";
 import { convertToLlm } from "../src/core/messages.ts";
 import { decodeStoredSessionEntry } from "../src/core/session-entry-codec.ts";
-import {
-	type ClientInputCommand,
-	createClientInputSemanticDigest,
-	SessionManager,
-} from "../src/core/session-manager.ts";
+import { type ClientInputCommand, SessionManager } from "../src/core/session-manager.ts";
 import { acquireSharedSQLiteSessionStore, type SQLiteSessionStoreLease } from "../src/core/session-store/index.ts";
+import { createClientInputSemanticDigest } from "./utilities/client-input-digest.ts";
 import { seedSession } from "./utilities/seed-log.ts";
 import { loadPersistedSessionSnapshot } from "./utilities.ts";
 

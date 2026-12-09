@@ -220,35 +220,29 @@ export {
 
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { createMcpTool, createMcpToolDefinition, type McpGatewayToolOptions } from "../mcp/gateway-tool.ts";
+import { createMcpToolDefinition, type McpGatewayToolOptions } from "../mcp/gateway-tool.ts";
 import { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
 import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
 import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
 import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";
 import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
-import { createImageGenTool, createImageGenToolDefinition, type ImageGenToolOptions } from "./image-gen.ts";
+import { createImageGenToolDefinition, type ImageGenToolOptions } from "./image-gen.ts";
 import { createInspectionTool, createInspectionToolDefinition, type InspectionToolOptions } from "./inspect.ts";
-import { createJobsTool, createJobsToolDefinition, type JobsToolOptions } from "./jobs.ts";
+import { createJobsToolDefinition, type JobsToolOptions } from "./jobs.ts";
 import { createLsTool, createLsToolDefinition, type LsToolOptions } from "./ls.ts";
-import { createLspTool, createLspToolDefinition, type LspToolOptions } from "./lsp.ts";
+import { createLspToolDefinition, type LspToolOptions } from "./lsp.ts";
 import { createReadTool, createReadToolDefinition, type ReadToolOptions } from "./read.ts";
+import { createRequestUserInputToolDefinition, type RequestUserInputToolOptions } from "./request-user-input.ts";
+import { createRunCodeToolDefinition, type RunCodeToolOptions } from "./run-code.ts";
 import {
-	createRequestUserInputTool,
-	createRequestUserInputToolDefinition,
-	type RequestUserInputToolOptions,
-} from "./request-user-input.ts";
-import { createRunCodeTool, createRunCodeToolDefinition, type RunCodeToolOptions } from "./run-code.ts";
-import {
-	createSubagentRegistryTool,
 	createSubagentRegistryToolDefinition,
-	createSubagentTool,
 	createSubagentToolDefinition,
 	type SubagentRegistryToolOptions,
 	type SubagentToolOptions,
 } from "./subagent.ts";
 import { createWebFetchTool, createWebFetchToolDefinition, type WebFetchToolOptions } from "./web-fetch.ts";
 import { createWebSearchTool, createWebSearchToolDefinition, type WebSearchToolOptions } from "./web-search.ts";
-import { createWorktreeTool, createWorktreeToolDefinition, type WorktreeToolOptions } from "./worktree.ts";
+import { createWorktreeToolDefinition, type WorktreeToolOptions } from "./worktree.ts";
 import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } from "./write.ts";
 
 export type Tool = AgentTool<any, any>;
@@ -335,143 +329,6 @@ export interface ToolsOptions {
 	worktree?: WorktreeToolOptions;
 }
 
-export function createToolDefinition(toolName: ToolName, cwd: string, options?: ToolsOptions): ToolDef {
-	switch (toolName) {
-		case "request_user_input":
-			return createRequestUserInputToolDefinition(options?.requestUserInput);
-		case "jobs":
-			return createJobsToolDefinition(options?.jobs);
-		case "read":
-			return createReadToolDefinition(cwd, options?.read);
-		case "bash":
-			return createBashToolDefinition(cwd, options?.bash);
-		case "edit":
-			return createEditToolDefinition(cwd, options?.edit);
-		case "write":
-			return createWriteToolDefinition(cwd, options?.write);
-		case "image_gen":
-			return createImageGenToolDefinition(cwd, options?.imageGen);
-		case "web_search":
-			return createWebSearchToolDefinition(cwd, options?.webSearch);
-		case "web_fetch":
-			return createWebFetchToolDefinition(cwd, options?.webFetch);
-		case "grep":
-			return createGrepToolDefinition(cwd, options?.grep);
-		case "find":
-			return createFindToolDefinition(cwd, options?.find);
-		case "ls":
-			return createLsToolDefinition(cwd, options?.ls);
-		case "inspect":
-			return createInspectionToolDefinition(cwd, options?.inspect);
-		case "lsp":
-			return createLspToolDefinition(cwd, options?.lsp);
-		case "worktree":
-			return createWorktreeToolDefinition(options?.worktree);
-		case "subagent":
-			if (!options?.subagent) {
-				throw new Error("Subagent tool requires SubagentToolOptions");
-			}
-			return createSubagentToolDefinition(options.subagent);
-		case SUBAGENT_REGISTRY_TOOL_NAME:
-			if (!options?.subagentRegistry) {
-				throw new Error("Subagent registry tool requires SubagentRegistryToolOptions");
-			}
-			return createSubagentRegistryToolDefinition(options.subagentRegistry);
-		case "mcp":
-			if (!options?.mcp) {
-				throw new Error("MCP tool requires McpGatewayToolOptions");
-			}
-			return createMcpToolDefinition(options.mcp);
-		case "run_code":
-			if (!options?.runCode) {
-				throw new Error("run_code tool requires RunCodeToolOptions");
-			}
-			return createRunCodeToolDefinition(options.runCode);
-		default:
-			throw new Error(`Unknown tool name: ${toolName}`);
-	}
-}
-
-export function createTool(toolName: ToolName, cwd: string, options?: ToolsOptions): Tool {
-	switch (toolName) {
-		case "request_user_input":
-			return createRequestUserInputTool(options?.requestUserInput);
-		case "jobs":
-			return createJobsTool(options?.jobs);
-		case "read":
-			return createReadTool(cwd, options?.read);
-		case "bash":
-			return createBashTool(cwd, options?.bash);
-		case "edit":
-			return createEditTool(cwd, options?.edit);
-		case "write":
-			return createWriteTool(cwd, options?.write);
-		case "image_gen":
-			return createImageGenTool(cwd, options?.imageGen);
-		case "web_search":
-			return createWebSearchTool(cwd, options?.webSearch);
-		case "web_fetch":
-			return createWebFetchTool(cwd, options?.webFetch);
-		case "grep":
-			return createGrepTool(cwd, options?.grep);
-		case "find":
-			return createFindTool(cwd, options?.find);
-		case "ls":
-			return createLsTool(cwd, options?.ls);
-		case "inspect":
-			return createInspectionTool(cwd, options?.inspect);
-		case "lsp":
-			return createLspTool(cwd, options?.lsp);
-		case "worktree":
-			return createWorktreeTool(options?.worktree);
-		case "subagent":
-			if (!options?.subagent) {
-				throw new Error("Subagent tool requires SubagentToolOptions");
-			}
-			return createSubagentTool(cwd, options.subagent);
-		case SUBAGENT_REGISTRY_TOOL_NAME:
-			if (!options?.subagentRegistry) {
-				throw new Error("Subagent registry tool requires SubagentRegistryToolOptions");
-			}
-			return createSubagentRegistryTool(cwd, options.subagentRegistry);
-		case "mcp":
-			if (!options?.mcp) {
-				throw new Error("MCP tool requires McpGatewayToolOptions");
-			}
-			return createMcpTool(options.mcp);
-		case "run_code":
-			if (!options?.runCode) {
-				throw new Error("run_code tool requires RunCodeToolOptions");
-			}
-			return createRunCodeTool(options.runCode);
-		default:
-			throw new Error(`Unknown tool name: ${toolName}`);
-	}
-}
-
-export function createCodingToolDefinitions(cwd: string, options?: ToolsOptions): ToolDef[] {
-	return [
-		createReadToolDefinition(cwd, options?.read),
-		createBashToolDefinition(cwd, options?.bash),
-		createEditToolDefinition(cwd, options?.edit),
-		createWriteToolDefinition(cwd, options?.write),
-		createWebSearchToolDefinition(cwd, options?.webSearch),
-		createWebFetchToolDefinition(cwd, options?.webFetch),
-	];
-}
-
-export function createReadOnlyToolDefinitions(cwd: string, options?: ToolsOptions): ToolDef[] {
-	return [
-		createReadToolDefinition(cwd, options?.read),
-		createWebSearchToolDefinition(cwd, options?.webSearch),
-		createWebFetchToolDefinition(cwd, options?.webFetch),
-		createGrepToolDefinition(cwd, options?.grep),
-		createFindToolDefinition(cwd, options?.find),
-		createLsToolDefinition(cwd, options?.ls),
-		createInspectionToolDefinition(cwd, options?.inspect),
-	];
-}
-
 export function createAllToolDefinitions(
 	cwd: string,
 	options?: ToolsOptions,
@@ -523,34 +380,4 @@ export function createReadOnlyTools(cwd: string, options?: ToolsOptions): Tool[]
 		createLsTool(cwd, options?.ls),
 		createInspectionTool(cwd, options?.inspect),
 	];
-}
-
-export function createAllTools(
-	cwd: string,
-	options?: ToolsOptions,
-): Record<CoreToolName, Tool> &
-	Partial<Record<"subagent" | typeof SUBAGENT_REGISTRY_TOOL_NAME | "mcp" | "run_code", Tool>> {
-	return {
-		request_user_input: createRequestUserInputTool(options?.requestUserInput),
-		jobs: createJobsTool(options?.jobs),
-		read: createReadTool(cwd, options?.read),
-		bash: createBashTool(cwd, options?.bash),
-		edit: createEditTool(cwd, options?.edit),
-		write: createWriteTool(cwd, options?.write),
-		image_gen: createImageGenTool(cwd, options?.imageGen),
-		web_search: createWebSearchTool(cwd, options?.webSearch),
-		web_fetch: createWebFetchTool(cwd, options?.webFetch),
-		grep: createGrepTool(cwd, options?.grep),
-		find: createFindTool(cwd, options?.find),
-		ls: createLsTool(cwd, options?.ls),
-		inspect: createInspectionTool(cwd, options?.inspect),
-		lsp: createLspTool(cwd, options?.lsp),
-		worktree: createWorktreeTool(options?.worktree),
-		...(options?.subagent ? { subagent: createSubagentTool(cwd, options.subagent) } : {}),
-		...(options?.subagentRegistry
-			? { [SUBAGENT_REGISTRY_TOOL_NAME]: createSubagentRegistryTool(cwd, options.subagentRegistry) }
-			: {}),
-		...(options?.mcp ? { mcp: createMcpTool(options.mcp) } : {}),
-		...(options?.runCode ? { run_code: createRunCodeTool(options.runCode) } : {}),
-	};
 }

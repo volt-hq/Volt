@@ -8,9 +8,11 @@ import { encode } from "fast-png";
 import { Image } from "../src/components/image.ts";
 import {
 	decodePngRaster,
-	encodeSixelRaster,
+	encodePreparedSixelRange,
 	isSixelPngSourceSizeAllowed,
 	isSixelTargetSizeAllowed,
+	prepareSixelRaster,
+	type RgbaRaster,
 	SIXEL_LIMITS,
 } from "../src/sixel.ts";
 import {
@@ -31,6 +33,11 @@ import {
 	setCapabilities,
 	setCellDimensions,
 } from "../src/terminal-image.ts";
+
+/** Encode a whole raster as one sixel image, as the terminal-image renderer does a full-height range. */
+function encodeSixelRaster(raster: RgbaRaster, maxOutputBytes = SIXEL_LIMITS.maxEncodedBytes): string {
+	return encodePreparedSixelRange(prepareSixelRaster(raster), 0, raster.height, maxOutputBytes);
+}
 
 function lineAt(lines: readonly string[], index: number): string {
 	const line = lines[index];

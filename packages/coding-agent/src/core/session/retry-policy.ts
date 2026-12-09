@@ -1,16 +1,14 @@
 /**
- * Automatic retry of failed provider requests: which failures retry, the
- * backoff before each attempt, and the context a retried request is built
- * from, as pure functions of their inputs; and the session's retry state
- * while a turn retries ({@link SessionRetry}).
+ * Automatic retry of failed provider requests: which failures retry and the
+ * backoff before each attempt, as pure functions of their inputs; and the
+ * session's retry state while a turn retries ({@link SessionRetry}).
  */
 
-import type { AgentMessage, AgentTool, Conversation, ConversationEvent } from "@hansjm10/volt-agent-core";
+import type { AgentTool, Conversation, ConversationEvent } from "@hansjm10/volt-agent-core";
 import {
 	type Api,
 	type AssistantMessage,
 	type AssistantMessageDiagnostic,
-	createRejectedToolCallFeedback,
 	EMPTY_RESPONSE_CODE,
 	isContextOverflow,
 	type Model,
@@ -71,42 +69,6 @@ export function retryDelayMs(message: AssistantMessage, attempt: number, setting
 	if (!settings.enabled || attempt > settings.maxRetries || !isRetryableError(message)) return undefined;
 	if (isRejectedToolCallResponse(message.diagnostics) || message.error?.providerCode === EMPTY_RESPONSE_CODE) return 0;
 	return settings.baseDelayMs * 2 ** (attempt - 1);
-}
-
-/**
- * Whether a run whose messages end with `messages` retries after `attempts`
- * retries already ran: its last response must be retryable, and must not
- * report a failed delivery transaction.
- */
-export function willRetryAfterRun(
-	messages: readonly AgentMessage[],
-	attempts: number,
-	settings: RetrySettings,
-): boolean {
-	if (!settings.enabled || attempts >= settings.maxRetries) return false;
-	const last = messages.findLast((message) => message.role === "assistant");
-	if (last?.role !== "assistant") return false;
-	if (last.diagnostics?.some((diagnostic) => diagnostic.type === "delivery_transaction_failure")) return false;
-	return isRetryableError(last);
-}
-
-/**
- * The context a retried request is built from. Trailing failed responses
- * stay in history but leave the request; a rejected tool call is replaced by
- * the feedback provider replay shows, so the model can correct it.
- */
-export function retryContextMessages(messages: readonly AgentMessage[]): AgentMessage[] {
-	let end = messages.length;
-	while (end > 0) {
-		const candidate = messages[end - 1];
-		if (candidate?.role !== "assistant" || candidate.stopReason !== "error") break;
-		end--;
-	}
-	const feedback = messages.slice(end).flatMap((failed) => {
-		const note = failed.role === "assistant" ? createRejectedToolCallFeedback(failed) : undefined;
-		return note ? [note] : [];
-	});
-	return [...messages.slice(0, end), ...feedback];
 }
 
 export interface SessionRetryHost {

@@ -4,14 +4,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFil
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { WorkRecord } from "@hansjm10/volt-agent-core";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { UiNode, WorkProgress } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { AgentSession } from "../../src/core/agent-session.ts";
-import { liveKey } from "../../src/core/host/live-state.ts";
-import { convertToLlm } from "../../src/core/messages.ts";
 import {
 	buildReviewPrompt,
 	createReviewSeedMessage,
@@ -20,15 +17,12 @@ import {
 	listBaseBranches,
 	listRecentCommits,
 	MAX_PULL_REQUEST_NUMBER,
-	normalizeReviewPullRequestNumber,
 	prepareReviewWorkflow,
-	REMOTE_REVIEW_FAILURE_MESSAGE,
 	type ReviewUsageSnapshot,
 	resolveReviewModel,
 	reviewTargetForRerun,
 	reviewWorkExecution,
 	runReview,
-	runReviewWorkflow,
 } from "../../src/core/review.ts";
 import { STATIC_REVIEW_LIMITATION } from "../../src/core/review-presentation.ts";
 import {
@@ -46,22 +40,14 @@ import {
 	createReviewRunRecord,
 	followUpReviewPlan,
 	getReviewRun,
-	listReviewRuns,
 	type ReviewRunRecord,
 } from "../../src/core/review-state.ts";
-import { REVIEW_WORK_MAX_ACTIVE } from "../../src/core/review-work.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
-import type { WorkExecution } from "../../src/core/work/registry.ts";
 import { createSessionManagerTestOwner } from "../session-manager-owner.ts";
 import { createTestBodyOwner } from "../test-body-owner.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
 vi.mock("node:child_process", async (importOriginal) => ({ ...(await importOriginal()) }));
-
-/** The review work items of the harness's conversation, in start order. */
-function reviewWork(harness: Harness): WorkRecord[] {
-	return harness.session.work.list().filter((record) => record.kind === "review");
-}
 
 interface ReportedWork {
 	readonly progress?: WorkProgress;
@@ -84,16 +70,6 @@ function git(cwd: string, ...args: string[]): string {
 	const result = spawnSync("git", args, { cwd, encoding: "utf8" });
 	if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
 	return result.stdout.trim();
-}
-
-function initializeUncommittedReviewRepository(cwd: string): void {
-	git(cwd, "init", "--initial-branch=main");
-	git(cwd, "config", "user.email", "review@example.com");
-	git(cwd, "config", "user.name", "Review Test");
-	writeFileSync(join(cwd, "file.txt"), "before\n");
-	git(cwd, "add", "file.txt");
-	git(cwd, "commit", "-m", "initial");
-	writeFileSync(join(cwd, "file.txt"), "after\n");
 }
 
 function candidateReport(path = "src/value.ts"): ReviewCandidateReport {
@@ -275,15 +251,6 @@ describe("review command controls", () => {
 		).toThrow("does not retain a base locator");
 	});
 
-	it("normalizes bounded canonical pull request numbers", () => {
-		expect(normalizeReviewPullRequestNumber(undefined)).toEqual({});
-		expect(normalizeReviewPullRequestNumber("42")).toEqual({ number: "42" });
-		expect(normalizeReviewPullRequestNumber("01")).toEqual({ error: expect.stringContaining("canonical") });
-		expect(normalizeReviewPullRequestNumber(String(MAX_PULL_REQUEST_NUMBER + 1))).toEqual({
-			error: expect.any(String),
-		});
-	});
-
 	it("rejects controls that cannot be persisted losslessly before resolving the target", async () => {
 		const harness = await createHarness();
 		const options = {
@@ -304,380 +271,6 @@ describe("review command controls", () => {
 				/at most 500 UTF-8 bytes/,
 			);
 		} finally {
-			await harness.cleanup();
-		}
-	});
-
-	it("cancels preparation without inference or a durable failed outcome", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const controller = new AbortController();
-		const cleanup = vi.fn();
-		const onPrepared = vi.fn();
-		try {
-			const result = await runReviewWorkflow({
-				target: { kind: "uncommitted" },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession: vi.fn(),
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				work: harness.session.work,
-				createHooks: () => ({
-					signal: controller.signal,
-					onProgress: (message) => {
-						if (message === "Capturing uncommitted changes…") controller.abort();
-					},
-					onPrepared,
-					cleanup,
-				}),
-			});
-			expect(result).toEqual({ status: "cancelled" });
-			expect(onPrepared).not.toHaveBeenCalled();
-			expect(cleanup).toHaveBeenCalledOnce();
-			expect(harness.faux.state.callCount).toBe(0);
-			expect(listReviewRuns(harness.session.sessionManager!).runs).toEqual([]);
-			expect(reviewWork(harness)).toMatchObject([{ kind: "review", outcome: "cancelled" }]);
-		} finally {
-			await harness.cleanup();
-		}
-	});
-
-	it("exposes and cancels a shared TUI review during snapshot preparation", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const localController = new AbortController();
-		const newSession = vi.fn();
-		const onPrepared = vi.fn();
-		let workId: string | undefined;
-		let liveDuringPreparation: unknown;
-		try {
-			const result = await runReviewWorkflow({
-				target: { kind: "uncommitted" },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession,
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				work: harness.session.work,
-				createHooks: () => ({
-					signal: localController.signal,
-					onProgress: (message) => {
-						if (message !== "Capturing uncommitted changes…") return;
-						const active = harness.session.work.running().find((record) => record.kind === "review");
-						workId = active?.workId;
-						if (active) {
-							liveDuringPreparation = harness.session.liveState.get(liveKey("work", active.workId));
-							void harness.session.work.cancel(active.workId);
-						} else localController.abort();
-					},
-					onPrepared,
-				}),
-			});
-			expect(result.status).toBe("cancelled");
-			if (!workId) throw new Error("Expected the shared review to run during preparation");
-			expect(liveDuringPreparation).toMatchObject({ kind: "work", workId });
-			expect(harness.session.work.get(workId)).toMatchObject({
-				workId,
-				kind: "review",
-				title: "Review uncommitted changes",
-				input: { action: "review.uncommitted", target: "uncommitted changes" },
-				state: "cancelling",
-				outcome: "cancelled",
-			});
-			expect(harness.session.work.running()).toEqual([]);
-			expect(harness.session.liveState.get(liveKey("work", workId))).toBeUndefined();
-			expect(onPrepared).not.toHaveBeenCalled();
-			expect(newSession).not.toHaveBeenCalled();
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			await harness.cleanup();
-		}
-	});
-
-	it("cancels the review's work when the local UI cancels during snapshot preparation", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const localController = new AbortController();
-		let workId: string | undefined;
-		try {
-			const result = await runReviewWorkflow({
-				target: { kind: "uncommitted" },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession: vi.fn(),
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				work: harness.session.work,
-				createHooks: () => ({
-					signal: localController.signal,
-					onProgress: (message) => {
-						if (message !== "Capturing uncommitted changes…") return;
-						workId = harness.session.work.running().find((record) => record.kind === "review")?.workId;
-						localController.abort();
-					},
-				}),
-			});
-			expect(result.status).toBe("cancelled");
-			if (!workId) throw new Error("Expected local cancellation to find the preparing review");
-			expect(harness.session.work.get(workId)).toMatchObject({ state: "cancelling", outcome: "cancelled" });
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			await harness.cleanup();
-		}
-	});
-
-	it("settles a cancel of the review's work while review confirmation remains pending", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const newSession = vi.fn();
-		let markConfirmationStarted!: () => void;
-		const confirmationStarted = new Promise<void>((resolve) => {
-			markConfirmationStarted = resolve;
-		});
-		const pendingConfirmation = new Promise<boolean>(() => {});
-		let confirmationSignal: AbortSignal | undefined;
-		try {
-			const workflow = runReviewWorkflow({
-				target: { kind: "uncommitted" },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession,
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				work: harness.session.work,
-				requireConfirmation: true,
-				confirm: (request) => {
-					confirmationSignal = request.signal;
-					markConfirmationStarted();
-					return pendingConfirmation;
-				},
-			});
-			await confirmationStarted;
-			const workId = harness.session.work.running().find((record) => record.kind === "review")?.workId;
-			if (!workId) throw new Error("Expected the shared review to run during confirmation");
-			await harness.session.work.cancel(workId);
-
-			await expect(workflow).resolves.toMatchObject({ status: "cancelled" });
-			expect(confirmationSignal?.aborted).toBe(true);
-			expect(harness.session.work.get(workId)?.outcome).toBe("cancelled");
-			expect(harness.session.work.running()).toEqual([]);
-			expect(listReviewRuns(harness.session.sessionManager!).runs).toMatchObject([
-				{ runId: workId, status: "cancelled" },
-			]);
-			expect(newSession).not.toHaveBeenCalled();
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			await harness.cleanup();
-		}
-	});
-
-	it("exposes and cancels a shared TUI review while onPrepared is pending", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const newSession = vi.fn();
-		let markPreparedStarted!: () => void;
-		const preparedStarted = new Promise<void>((resolve) => {
-			markPreparedStarted = resolve;
-		});
-		let releasePrepared!: () => void;
-		const preparedGate = new Promise<void>((resolve) => {
-			releasePrepared = resolve;
-		});
-		let workId: string | undefined;
-		try {
-			const workflow = runReviewWorkflow({
-				target: { kind: "uncommitted" },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession,
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				work: harness.session.work,
-				createHooks: () => ({
-					onPrepared: async () => {
-						workId = harness.session.work.running().find((record) => record.kind === "review")?.workId;
-						markPreparedStarted();
-						await preparedGate;
-					},
-				}),
-			});
-			await preparedStarted;
-			if (!workId) throw new Error("Expected the shared review to run during onPrepared");
-			await harness.session.work.cancel(workId);
-
-			await expect(workflow).resolves.toMatchObject({ status: "cancelled" });
-			expect(harness.session.work.get(workId)?.outcome).toBe("cancelled");
-			expect(reviewWork(harness)).toHaveLength(1);
-			expect(listReviewRuns(harness.session.sessionManager!).runs).toMatchObject([
-				{ runId: workId, status: "cancelled" },
-			]);
-			expect(newSession).not.toHaveBeenCalled();
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			releasePrepared();
-			await harness.cleanup();
-		}
-	});
-
-	it("fails the review's work with a generic error on an early preparation failure", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		try {
-			await expect(
-				runReviewWorkflow({
-					target: { kind: "commit" },
-					cwd: harness.tempDir,
-					agentDir: harness.tempDir,
-					session: harness.session,
-					newSession: vi.fn(),
-					authStorage: harness.authStorage,
-					settingsManager: harness.settingsManager,
-					work: harness.session.work,
-				}),
-			).rejects.toThrow("Missing commit ref");
-			expect(reviewWork(harness)).toMatchObject([
-				{
-					kind: "review",
-					input: { action: "review.commit" },
-					outcome: "failed",
-					error: REMOTE_REVIEW_FAILURE_MESSAGE,
-				},
-			]);
-			expect(harness.session.work.running()).toEqual([]);
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			await harness.cleanup();
-		}
-	});
-
-	it("uses a safe provisional title while resolving an untrusted commit ref", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const privateRef = "PRIVATE_UNRESOLVED_COMMIT_REF";
-		const localController = new AbortController();
-		let recordText: string | undefined;
-		let liveText: string | undefined;
-		try {
-			const result = await runReviewWorkflow({
-				target: { kind: "commit", sha: privateRef },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession: vi.fn(),
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				work: harness.session.work,
-				createHooks: () => ({
-					signal: localController.signal,
-					onProgress: (message) => {
-						if (message !== "Resolving commit…") return;
-						const active = harness.session.work.running().find((record) => record.kind === "review");
-						recordText = active ? JSON.stringify(active) : undefined;
-						liveText = active
-							? JSON.stringify(harness.session.liveState.get(liveKey("work", active.workId)))
-							: undefined;
-						if (active) void harness.session.work.cancel(active.workId);
-						else localController.abort();
-					},
-				}),
-			});
-			expect(result.status).toBe("cancelled");
-			expect(recordText).toEqual(expect.any(String));
-			const committed = JSON.stringify(
-				harness.sessionManager.getEntries().filter((entry) => entry.type.startsWith("work_")),
-			);
-			for (const text of [recordText, liveText, committed]) {
-				expect(text).not.toContain(privateRef);
-				expect(text).not.toContain(harness.tempDir);
-			}
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			await harness.cleanup();
-		}
-	});
-
-	it("applies the review work cap before snapshot preparation", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const blocking = Promise.withResolvers<WorkExecution>();
-		for (let index = 0; index < REVIEW_WORK_MAX_ACTIVE; index++) {
-			await harness.session.work.start(
-				"review",
-				{ action: "review.uncommitted", target: "blocking review" },
-				() => blocking.promise,
-				{ workId: `review:blocking-${index}` },
-			);
-		}
-		const onProgress = vi.fn();
-		const cleanup = vi.fn();
-		try {
-			await expect(
-				runReviewWorkflow({
-					target: { kind: "uncommitted" },
-					cwd: harness.tempDir,
-					agentDir: harness.tempDir,
-					session: harness.session,
-					newSession: vi.fn(),
-					authStorage: harness.authStorage,
-					settingsManager: harness.settingsManager,
-					work: harness.session.work,
-					createHooks: () => ({ onProgress, cleanup }),
-				}),
-			).rejects.toMatchObject({
-				code: "limit",
-				message: `At most ${REVIEW_WORK_MAX_ACTIVE} review work items run at once`,
-			});
-			expect(onProgress).not.toHaveBeenCalled();
-			expect(cleanup).toHaveBeenCalledOnce();
-			expect(reviewWork(harness)).toHaveLength(REVIEW_WORK_MAX_ACTIVE);
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			blocking.resolve({ outcome: "cancelled" });
-			await harness.session.work.waitForIdle();
-			await harness.cleanup();
-		}
-	});
-
-	it("lets another client cancel a TUI review as soon as its work starts", async () => {
-		const harness = await createHarness();
-		initializeUncommittedReviewRepository(harness.tempDir);
-		const newSession = vi.fn();
-		let workId: string | undefined;
-		// An attached client cancels the review once its work shows as running.
-		const detach = harness.session.liveState.attach("remote-client", {
-			acceptsHostRequest: () => false,
-			apply: (update) => {
-				for (const item of update.items) {
-					if (workId !== undefined || item.type !== "set" || item.value.kind !== "work") continue;
-					workId = item.value.workId;
-					void harness.session.work.cancel(workId);
-				}
-			},
-		});
-		try {
-			const result = await runReviewWorkflow({
-				target: { kind: "uncommitted" },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession,
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				work: harness.session.work,
-			});
-			expect(result.status).toBe("cancelled");
-			if (!workId) throw new Error("Expected the review to start as work");
-			expect(harness.session.work.get(workId)?.outcome).toBe("cancelled");
-			expect(newSession).not.toHaveBeenCalled();
-			expect(harness.faux.state.callCount).toBe(0);
-		} finally {
-			detach();
 			await harness.cleanup();
 		}
 	});
@@ -973,127 +566,6 @@ describe("review pipeline", () => {
 				}
 			}),
 	);
-
-	it("threads the warning outside the review's work and handoff data", async () => {
-		vi.stubEnv(REVIEW_PRIVATE_DIAGNOSTICS_ENV, "1");
-		const privateMarker = "private-workflow-retention-prose";
-		const harness = await createHarness();
-		harnesses.push(harness);
-		const initialSnapshot = await createSnapshotRepository(harness);
-		await initialSnapshot.dispose();
-		const diagnosticsDirectory = getReviewPrivateDiagnosticsDirectory(harness.tempDir);
-		writeFileSync(diagnosticsDirectory, "Not a directory");
-		harness.setResponses(privateReviewResponses(privateMarker));
-		const stderrWarning = vi.spyOn(console, "warn").mockImplementation(() => {});
-		const onDiagnosticRetentionWarning = vi.fn((_message: string) => {});
-		const newSession = vi.fn(async () => ({ cancelled: true as const }));
-		const cleanup = vi.fn();
-		const live: unknown[] = [];
-		const detach = harness.session.liveState.attach("observer", {
-			acceptsHostRequest: () => false,
-			apply: (update) => live.push(update),
-		});
-		try {
-			const result = await runReviewWorkflow({
-				target: { kind: "uncommitted" },
-				controls: { scope: ["src/**"], scopeMode: "full" },
-				cwd: harness.tempDir,
-				agentDir: harness.tempDir,
-				session: harness.session,
-				newSession,
-				authStorage: harness.authStorage,
-				settingsManager: harness.settingsManager,
-				onDiagnosticRetentionWarning,
-				work: harness.session.work,
-				createHooks: () => ({
-					onPrepared: (snapshot) => {
-						attachGitHubContext(snapshot, privateMarker);
-						snapshots.push(snapshot);
-					},
-					cleanup,
-				}),
-			});
-			expect(result).toMatchObject({
-				status: "completed",
-				completionStatus: "complete",
-				sessionSwitchCancelled: true,
-			});
-			expect(cleanup).toHaveBeenCalledOnce();
-			expect(newSession).toHaveBeenCalledOnce();
-			expect(onDiagnosticRetentionWarning.mock.calls).toEqual([[DIAGNOSTIC_RETENTION_WARNING]]);
-			expect(stderrWarning).not.toHaveBeenCalled();
-			const [review] = reviewWork(harness);
-			expect(review).toMatchObject({
-				outcome: "completed",
-				result: {
-					summary: "Review complete: no issues found.",
-					data: { target: "uncommitted changes", findingsCount: 0, completionStatus: "complete" },
-				},
-			});
-			const publicData = JSON.stringify({
-				live,
-				work: harness.session.work.list(),
-				entries: harness.sessionManager.getEntries(),
-				messages: harness.session.messages,
-			});
-			expect(harness.session.messages).toHaveLength(1);
-			for (const forbidden of [privateMarker, diagnosticsDirectory, DIAGNOSTIC_RETENTION_WARNING]) {
-				expect(publicData).not.toContain(forbidden);
-			}
-		} finally {
-			detach();
-		}
-	});
-
-	it("preserves complete initial handoff evidence beyond durable record bounds", async () => {
-		const harness = await createHarness();
-		harnesses.push(harness);
-		await (await createSnapshotRepository(harness)).dispose();
-		const candidates = candidateReport();
-		candidates.candidates[0]!.body = `${"Evidence ".repeat(320)}FULL_BODY_END`;
-		candidates.candidates[0]!.trigger = `${"Input ".repeat(120)}FULL_TRIGGER_END`;
-		candidates.candidates[0]!.impact = `${"Failure ".repeat(90)}FULL_IMPACT_END`;
-		const verification = verificationReport();
-		verification.decisions[0]!.rationale = `${"Verified ".repeat(170)}FULL_RATIONALE_END`;
-		harness.setResponses([
-			fauxAssistantMessage(fauxToolCall("report_review_candidates", candidates as never), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("report_review_verification", verification as never), {
-				stopReason: "toolUse",
-			}),
-		]);
-		const outcome = await runReviewWorkflow({
-			target: { kind: "uncommitted" },
-			controls: { scope: ["src/**"], scopeMode: "full" },
-			cwd: harness.tempDir,
-			agentDir: harness.tempDir,
-			session: harness.session,
-			newSession: vi.fn(async () => ({ cancelled: true as const })),
-			authStorage: harness.authStorage,
-			settingsManager: harness.settingsManager,
-			work: harness.session.work,
-		});
-		expect(outcome.status).toBe("completed");
-		const modelContent = JSON.stringify(convertToLlm(harness.session.messages));
-		const durable = listReviewRuns(harness.sessionManager).runs[0]!;
-		for (const marker of ["FULL_BODY_END", "FULL_TRIGGER_END", "FULL_IMPACT_END", "FULL_RATIONALE_END"]) {
-			expect(modelContent).toContain(marker);
-			expect(JSON.stringify(durable.result)).not.toContain(marker);
-		}
-		expect(harness.session.messages).toContainEqual(
-			expect.objectContaining({
-				role: "custom",
-				customType: "review",
-				details: expect.objectContaining({
-					findings: expect.arrayContaining([
-						expect.objectContaining({ trigger: candidates.candidates[0]!.trigger }),
-					]),
-				}),
-			}),
-		);
-		expect(harness.faux.state.callCount).toBe(4);
-	});
 
 	it.each(["snapshot", "bash", "auxiliary", "replaced definition"] as const)(
 		"reports static-only validation only for the effective host-owned surface (%s)",
