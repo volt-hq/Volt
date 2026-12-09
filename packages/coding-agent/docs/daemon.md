@@ -537,7 +537,8 @@ separately from the local daemon endpoint. An endpoint marked ready does not
 mean relay access is active.
 
 Relay access only adds reachability from anywhere through the Volt-operated
-relay. Paired phones connect directly, for example on the same network, in every
+relay, and the daemon connects to that relay only while it has relay access.
+Paired phones connect directly, for example on the same network, in every
 relay access state, and pairing does not need Volt Pro: a phone that does not
 approve relay access while it pairs is paired for direct connections only. A
 paired phone can turn on relay access later from the app without pairing again;

@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { createServer } from "node:http";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { IrohBiStreamLike } from "../../../src/core/protocol/transport/iroh-transport.ts";
 import { readIrohJsonlLine } from "../../../src/core/protocol/transport/iroh-transport.ts";
@@ -523,8 +524,32 @@ describe.runIf(nativeIrohAvailable || process.env.VOLT_TEST_REQUIRE_NATIVE_IROH 
 			if (!iroh) throw new Error("native iroh unavailable");
 			// The free steady state: the ticket carries a relay claim the phone never approves.
 			const broker = mockBroker({ claims: [PAIRING_CLAIM], exchange: () => pending() });
+			// The relay modes the daemon binds with: the real binding's, recorded.
+			const relayModes: string[] = [];
+			const recordingIroh: IrohModuleLike = {
+				...iroh,
+				RelayMode: {
+					disabled: () => {
+						relayModes.push("disabled");
+						return iroh.RelayMode.disabled();
+					},
+					custom: (map) => {
+						relayModes.push(`custom:${(map as unknown as { len(): number }).len()}`);
+						return iroh.RelayMode.custom(map);
+					},
+					customFromUrls: (urls) => {
+						relayModes.push(`customFromUrls:${urls.length}`);
+						return iroh.RelayMode.customFromUrls(urls);
+					},
+				},
+			};
 			const harness = await createDaemonHarness({
-				extensions: [createIrohDaemonService({ relayMode: "production" })],
+				extensions: [
+					createIrohDaemonService(
+						{ relayMode: "production" },
+						{ loadIrohModule: () => ({ iroh: recordingIroh, capabilities: iroh.bindingCapabilities() }) },
+					),
+				],
 			});
 			cleanups.push(() => harness.dispose());
 			const events: ControlEvent[] = [];
@@ -541,11 +566,13 @@ describe.runIf(nativeIrohAvailable || process.env.VOLT_TEST_REQUIRE_NATIVE_IROH 
 				return found.ticket;
 			});
 			const payload = decodeIrohRemoteTicketPayload(ticket);
+			// Without a credential the daemon binds its relay transport with no relays: it never dials Volt's relays.
+			expect(relayModes).toEqual(["custom:0"]);
 			expect(payload).toMatchObject({ relayMode: "production", relayUrls: [...VOLT_PRODUCTION_RELAY_URLS] });
 			expect(payload.relayAuthToken).toBeUndefined();
 			expect(payload.relayCredentialClaim?.claimId).toBe(PAIRING_CLAIM);
 
-			// The phone binds against the same relays without a token: only direct paths can reach the daemon.
+			// The phone binds against the same relays without a token, as the app does: only direct paths reach the daemon.
 			const builder = iroh.Endpoint.builder();
 			iroh.presetN0DisableRelay(builder);
 			builder.relayMode(iroh.RelayMode.customFromUrls(payload.relayUrls ?? []));
@@ -583,5 +610,52 @@ describe.runIf(nativeIrohAvailable || process.env.VOLT_TEST_REQUIRE_NATIVE_IROH 
 			expect(await open({})).toMatchObject({ success: true });
 			expect((await harness.status()).relayCredential).toEqual({ state: "unpaired" });
 		}, 60_000);
+
+		it("dials no relay from an endpoint bound without relays until a credential's install adds one", async () => {
+			const iroh = loadIrohModule().iroh;
+			if (!iroh) throw new Error("native iroh unavailable");
+			// A stand-in relay that refuses every connection, counting the attempts.
+			let dials = 0;
+			const relay = createServer((_request, response) => {
+				response.writeHead(503);
+				response.end();
+			});
+			relay.on("connection", () => {
+				dials++;
+			});
+			await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+			cleanups.push(
+				() =>
+					new Promise<void>((resolve) => {
+						relay.closeAllConnections();
+						relay.close(() => resolve());
+					}),
+			);
+			const address = relay.address();
+			if (!address || typeof address === "string") throw new Error("the stand-in relay did not listen");
+			const url = `http://127.0.0.1:${address.port}`;
+			const bind = async (mode: unknown) => {
+				const builder = iroh.Endpoint.builder();
+				iroh.presetN0DisableRelay(builder);
+				builder.relayMode(mode);
+				const endpoint = await builder.bind();
+				cleanups.push(() => endpoint.close());
+				return endpoint;
+			};
+
+			// The old binding: a relay listed at bind is dialed at once, credential or not.
+			const listed = await bind(iroh.RelayMode.customFromUrls([url]));
+			await vi.waitFor(() => expect(dials).toBeGreaterThan(0), { timeout: 10_000 });
+			await listed.close();
+			const afterListed = dials;
+
+			// The managed binding without a credential dials nothing...
+			const managed = await bind(iroh.RelayMode.custom(iroh.RelayMap.empty()));
+			await new Promise((resolve) => setTimeout(resolve, 2_000));
+			expect(dials).toBe(afterListed);
+			// ...until installing a credential adds the relay.
+			await managed.reconnectRelay?.({ url, authToken: "credential.payload.signature" });
+			await vi.waitFor(() => expect(dials).toBeGreaterThan(afterListed), { timeout: 10_000 });
+		}, 30_000);
 	},
 );

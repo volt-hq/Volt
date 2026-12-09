@@ -1676,6 +1676,11 @@ class IrohDaemonService {
 					relayMap.insert({ url, authToken: relayAuthToken });
 				}
 				builder.relayMode(iroh.RelayMode.custom(relayMap));
+			} else if (this.relayCredentialServiceUrl !== undefined) {
+				// Volt's managed relays refuse an endpoint without a credential, and Iroh would redial them
+				// forever. Keep the relay transport with no relays: a credential's install adds each one
+				// (reconnectRelay), and direct connections work meanwhile.
+				builder.relayMode(iroh.RelayMode.custom(iroh.RelayMap.empty()));
 			} else {
 				builder.relayMode(iroh.RelayMode.customFromUrls(this.relayUrls));
 			}
