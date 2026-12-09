@@ -103,14 +103,15 @@ function assertScratchWriteTarget(absolutePath: string, scratchDirectory: string
  * Run `use` on the file `absolutePath` opened for reading and writing, as `confinement` permits. With a scratch
  * directory, the target is checked before the file opens and again after: the handle must be the regular, singly
  * linked file the path names, not a link swapped in meanwhile. The final component is opened without following
- * links where the platform supports it. `create` creates the file and its missing parent directories. The file is
- * never truncated on open, so a rejected target is left as it was.
+ * links where the platform supports it. `create` creates the file and its missing parent directories, and `use`
+ * learns whether this call created the file. The file is never truncated on open, so a rejected target is left as
+ * it was.
  */
 export async function withConfinedFile<T>(
 	absolutePath: string,
 	confinement: WriteConfinement,
 	options: { create: boolean },
-	use: (file: FileHandle) => Promise<T>,
+	use: (file: FileHandle, opened: { created: boolean }) => Promise<T>,
 ): Promise<T> {
 	const { scratchDirectory } = confinement;
 	if (scratchDirectory === undefined) {
@@ -121,7 +122,21 @@ export async function withConfinedFile<T>(
 		await mkdir(dirname(absolutePath), { recursive: true });
 		assertScratchWriteTarget(absolutePath, scratchDirectory);
 	}
-	const file = await open(absolutePath, constants.O_RDWR | NO_FOLLOW | (options.create ? constants.O_CREAT : 0));
+	const flags = constants.O_RDWR | NO_FOLLOW;
+	let file: FileHandle;
+	let created = false;
+	if (options.create) {
+		// Exclusive creation tells a new file from an existing one without a separate check that could race.
+		try {
+			file = await open(absolutePath, flags | constants.O_CREAT | constants.O_EXCL);
+			created = true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+			file = await open(absolutePath, flags);
+		}
+	} else {
+		file = await open(absolutePath, flags);
+	}
 	try {
 		const opened = await file.stat({ bigint: true });
 		assertScratchWriteTarget(absolutePath, scratchDirectory);
@@ -131,7 +146,7 @@ export async function withConfinedFile<T>(
 				`Writes are limited to the session scratch directory ${scratchDirectory}: ${absolutePath} changed while it was opened.`,
 			);
 		}
-		return await use(file);
+		return await use(file, { created });
 	} finally {
 		await file.close();
 	}

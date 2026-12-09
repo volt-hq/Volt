@@ -371,6 +371,33 @@ describe("run_code in a session", () => {
 		expect(getMessageText(blocked)).toContain("exposes no research-capable tools");
 	});
 
+	it("stays active in Plan mode with only scratch-write bindings, while submit_plan still reports research is impossible", async () => {
+		const harness = await setup({ ...CODE_MODE, allowedToolNames: ["run_code", "write"] });
+		const { session } = harness;
+		await session.setAgentMode("plan");
+		expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["run_code", "write"]));
+
+		const draft = await session.updatePlan({
+			title: "Plan with scratch writes only",
+			summary: "Plan the change with no read tool.",
+			steps: [{ text: "Make the change" }],
+		});
+		harness.setResponses([
+			toolResponse("submit_plan", {
+				planId: draft.id,
+				expectedRevision: draft.revision,
+				title: draft.title!,
+				summary: draft.summary!,
+			}),
+			fauxAssistantMessage("cannot submit"),
+		]);
+		await session.prompt("plan it");
+
+		const [blocked] = toolResults(harness, "submit_plan");
+		expect(blocked.isError).toBe(true);
+		expect(getMessageText(blocked)).toContain("exposes no research-capable tools");
+	});
+
 	it("describes the bindings of the tools active when the tool set is staged", async () => {
 		const harness = await setup(CODE_MODE);
 		const offered: string[][] = [];

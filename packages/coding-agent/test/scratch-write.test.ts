@@ -11,6 +11,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { lspResult } from "../src/core/lsp/outcome.ts";
+import type { ToolDiagnosticsProvider, ToolMutationBaseline } from "../src/core/tools/diagnostics-provider.ts";
 import { createEditToolDefinition } from "../src/core/tools/edit.ts";
 import { scratchWriteViolation, type WriteConfinement } from "../src/core/tools/scratch-write.ts";
 import { createWriteToolDefinition } from "../src/core/tools/write.ts";
@@ -98,6 +100,25 @@ describe("scratch write confinement", () => {
 		// A shorter rewrite leaves no trailing bytes of the earlier content.
 		await write({ scratchDirectory: scratch }, note, "x");
 		expect(readFileSync(note, "utf8")).toBe("x");
+	});
+
+	it("reports the file before a confined write as the unconfined write does: absent when new", async () => {
+		const baselines: (ToolMutationBaseline | undefined)[] = [];
+		const diagnosticsProvider: ToolDiagnosticsProvider = {
+			getDiagnostics: async (_absolutePath, _content, before) => {
+				baselines.push(before);
+				return lspResult("empty", "");
+			},
+		};
+		const confined = createWriteToolDefinition(repo, {
+			diagnosticsProvider,
+			writeConfinement: () => ({ scratchDirectory: scratch }),
+		});
+		const note = join(scratch, "note.md");
+		await confined.execute("call", { path: note, content: "first" }, undefined, undefined, undefined as never);
+		await confined.execute("call", { path: note, content: "second" }, undefined, undefined, undefined as never);
+		expect(baselines).toEqual([{ kind: "absent" }, { kind: "file", content: "first" }]);
+		expect(readFileSync(note, "utf8")).toBe("second");
 	});
 
 	it("refuses confined writes outside the scratch directory, or without one", async () => {

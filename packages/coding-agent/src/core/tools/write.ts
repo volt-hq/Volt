@@ -112,13 +112,16 @@ export function createWriteToolDefinition(
 						absolutePath,
 						confinement,
 						{ create: true },
-						async (file): Promise<ToolMutationBaseline | undefined> => {
-							const previous = options?.diagnosticsProvider
-								? (await file.readFile()).toString("utf-8")
-								: undefined;
+						async (file, { created }): Promise<ToolMutationBaseline | undefined> => {
+							let previous: ToolMutationBaseline | undefined;
+							if (options?.diagnosticsProvider) {
+								previous = created
+									? { kind: "absent" }
+									: { kind: "file", content: (await file.readFile()).toString("utf-8") };
+							}
 							throwIfAborted();
 							await replaceFileContents(file, content);
-							return previous === undefined ? undefined : { kind: "file", content: previous };
+							return previous;
 						},
 					);
 					throwIfAborted();
