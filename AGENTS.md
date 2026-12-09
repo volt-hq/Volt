@@ -22,7 +22,12 @@
 - No `any` unless absolutely necessary.
 - Inline single-line helpers that have only one call site.
 - Check node_modules for external API types; don't guess.
-- **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only. Exception: `packages/coding-agent/src/cli.ts` loads the app with one `import()` so `--version` and the compile cache run before the app evaluates.
+- **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only. Exceptions, each a literal specifier with a comment saying why, so esbuild keeps it a lazy initializer in the standalone binary and a chunk in the npm bundle:
+  - `packages/coding-agent/src/cli.ts` loads the app with one `import()` so `--version`, `daemon print-env`, and the compile cache run before the app evaluates.
+  - `packages/coding-agent/src/sea/register-bedrock.ts` loads the Bedrock provider (the AWS SDK) on its first request.
+  - `packages/coding-agent/src/core/extensions/loader.ts` loads jiti (and the Babel it bundles) with the first extension module.
+
+  Adding another exception needs the maintainer's approval.
 - Never remove or downgrade code to mask type errors from outdated dependencies. If the requested work requires a dependency upgrade, report it and ask before changing dependency metadata unless dependency updates are already in scope.
 - Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
 - Always ask before removing functionality or code that appears intentional.
