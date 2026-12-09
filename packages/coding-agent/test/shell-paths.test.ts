@@ -34,6 +34,8 @@ describe("parseShellPathMapping and mapShellPath", () => {
 	it("maps Git Bash mounts, drives, and the root as Git Bash does", () => {
 		const mapping = parseShellPathMapping(GIT_BASH_PROBE);
 		if (!mapping) throw new Error("expected a Git Bash mapping");
+		expect(mapping.kind).toBe("msys");
+		expect(parseShellPathMapping(GIT_BASH_PROBE.replace("MINGW64_NT", "MSYS_NT"))?.kind).toBe("msys");
 		expect(mapShellPath(mapping, "/tmp/probe.txt")).toBe("C:\\Users\\me\\AppData\\Local\\Temp\\probe.txt");
 		expect(mapShellPath(mapping, "/tmp")).toBe("C:\\Users\\me\\AppData\\Local\\Temp");
 		expect(mapShellPath(mapping, "/c/Users/me/probe.txt")).toBe("C:\\Users\\me\\probe.txt");
@@ -51,6 +53,7 @@ describe("parseShellPathMapping and mapShellPath", () => {
 	it("maps Cygwin drives under /cygdrive only", () => {
 		const mapping = parseShellPathMapping(CYGWIN_PROBE);
 		if (!mapping) throw new Error("expected a Cygwin mapping");
+		expect(mapping.kind).toBe("cygwin");
 		expect(mapShellPath(mapping, "/cygdrive/c/Users/me/x")).toBe("C:\\Users\\me\\x");
 		expect(mapShellPath(mapping, "/cygdrive/e/x")).toBe("E:\\x");
 		expect(mapShellPath(mapping, "/usr/bin/bash")).toBe("C:\\cygwin64\\bin\\bash");

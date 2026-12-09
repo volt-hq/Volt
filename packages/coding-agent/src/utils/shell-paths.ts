@@ -10,6 +10,8 @@ interface ShellMount {
 
 /** How an MSYS or Cygwin shell maps POSIX absolute paths to Windows paths. */
 export interface ShellPathMapping {
+	/** MSYS (Git Bash) rewrites POSIX-looking arguments when it starts a Windows program; Cygwin does not. */
+	kind: "msys" | "cygwin";
 	/** Mounts other than `/`, longest POSIX directory first. */
 	mounts: ShellMount[];
 	/** The Windows directory `/` names, when the shell reported one. */
@@ -36,7 +38,8 @@ function toWindowsDirectory(path: string): string {
  */
 export function parseShellPathMapping(output: string): ShellPathMapping | undefined {
 	const lines = output.split(/\r?\n/).map((line) => line.trimEnd());
-	if (!/^(?:MSYS|MINGW|CYGWIN)/i.test(lines[0] ?? "")) return undefined;
+	const system = lines[0] ?? "";
+	if (!/^(?:MSYS|MINGW|CYGWIN)/i.test(system)) return undefined;
 	let root: string | undefined;
 	let cygdrivePrefix = "/cygdrive";
 	const mounts: ShellMount[] = [];
@@ -53,7 +56,7 @@ export function parseShellPathMapping(output: string): ShellPathMapping | undefi
 		if (prefix) cygdrivePrefix = prefix[1] === "/" ? "/" : prefix[1].replace(/\/+$/, "");
 	}
 	mounts.sort((a, b) => b.posix.length - a.posix.length);
-	return { mounts, root, cygdrivePrefix };
+	return { kind: /^CYGWIN/i.test(system) ? "cygwin" : "msys", mounts, root, cygdrivePrefix };
 }
 
 function underDirectory(path: string, directory: string): string | undefined {
