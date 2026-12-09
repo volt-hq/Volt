@@ -24,6 +24,7 @@ import {
 	type TOptional,
 	type TSchema,
 	type TUnion,
+	type TUnsafe,
 	Type,
 } from "typebox";
 import {
@@ -160,15 +161,17 @@ function projectedEntryType<K extends string, P extends TSchema>(
 	return { type, payload, schema };
 }
 
+// Shared by every message-like entry type: `Type.Optional` deep-clones the transcript item schema, so once.
+const OptionalTranscriptItemSchema = Type.Optional(TranscriptItemSchema);
+
 /** A message-like projected entry type: it may carry a transcript view. */
 function projectedViewEntryType<K extends string, P extends TSchema>(
 	type: K,
 	payload: P,
 ): ProjectedEntryType<K, P, TObject<ProjectedViewEnvelope<K, P>>> {
-	const schema = Type.Object(
-		{ ...envelope(type, payload), view: Type.Optional(TranscriptItemSchema) },
-		closed,
-	) as TObject<ProjectedViewEnvelope<K, P>>;
+	const schema = Type.Object({ ...envelope(type, payload), view: OptionalTranscriptItemSchema }, closed) as TObject<
+		ProjectedViewEnvelope<K, P>
+	>;
 	return { type, payload, schema };
 }
 
@@ -203,10 +206,13 @@ export type ProjectedEntry = {
 	[K in ProjectedEntryTypeName]: Static<(typeof PROJECTED_ENTRY_TYPES)[K]["schema"]>;
 }[ProjectedEntryTypeName];
 
-/** Any projected entry. */
-export const ProjectedEntrySchema = Type.Unsafe<ProjectedEntry>(
-	Type.Union(Object.values(PROJECTED_ENTRY_TYPES).map((definition): TSchema => definition.schema)),
-);
+/**
+ * Any projected entry. Typed with `TUnsafe` for its precise static type; not built with `Type.Unsafe`, which
+ * deep-clones the whole union only to add a marker that just type-level `Extends` reads.
+ */
+export const ProjectedEntrySchema = Type.Union(
+	Object.values(PROJECTED_ENTRY_TYPES).map((definition): TSchema => definition.schema),
+) as TSchema as TUnsafe<ProjectedEntry>;
 
 /** Whether entries of a type are conversation nodes (`public`) that move the leaf when appended. */
 export function isPublicProjectedEntryType(type: ProjectedEntryTypeName): boolean {
