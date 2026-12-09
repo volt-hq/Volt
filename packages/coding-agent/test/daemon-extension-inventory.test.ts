@@ -338,6 +338,7 @@ function remoteHost(extensionInventory: InventoryOf | undefined): RemoteIntentHo
 		auditLogger: new IrohRemoteAuditLogger(),
 		stateManager: new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() }),
 		pushTargets: unused,
+		relayAccess: unused,
 		worktrees: unused,
 		agentOptions: unused,
 		sessionContexts: unused,

@@ -391,6 +391,8 @@ type View =
 			access: IrohRemoteAccessPresetName;
 			phase: "starting" | "ticket" | "waiting" | "completed" | "failed";
 			ticket?: string;
+			/** Why the ticket carries no relay access: the phone pairs for direct connections only. */
+			relayAccessUnavailable?: string;
 			message?: string;
 			recoveryBackupPath?: string;
 			showQr?: boolean;
@@ -415,12 +417,14 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 > = {
 	unpaired: {
 		label: "Not set up",
-		guidance: "Pair a phone with an active Volt Pro subscription to enable relay access.",
+		guidance:
+			"Phones connect directly. To reach this computer from anywhere, enable relay access from a phone with Volt Pro.",
 		tone: "muted",
 	},
 	pairing: {
-		label: "Pairing in progress",
-		guidance: "Finish the current pairing, or reset credentials to start again.",
+		label: "Setup in progress",
+		guidance:
+			"A pairing or relay setup is waiting for approval. Pairing another phone meanwhile connects it directly; it can turn on relay access later.",
 		tone: "warning",
 	},
 	active: {
@@ -431,23 +435,25 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 	expired: {
 		label: "Access expired",
 		guidance:
-			"Relay access is paused. Volt retries automatically; check your connection and subscription, or choose Check relay access now.",
+			"Relay connections are paused; phones still connect directly. Volt retries automatically; check your connection and subscription, or choose Check relay access now.",
 		tone: "warning",
 	},
 	subscription_inactive: {
 		label: "Volt Pro inactive for this computer",
 		guidance:
-			"Open Volt on a phone with an active Volt Pro subscription to renew or relink it. Volt reconnects automatically, or choose Check relay access now to check sooner.",
+			"Relay connections are paused; phones still connect directly. Open Volt on a phone with an active Volt Pro subscription to renew or relink it. Volt reconnects automatically, or choose Check relay access now to check sooner.",
 		tone: "warning",
 	},
 	revoked: {
 		label: "Revoked by the credential service",
-		guidance: "Volt stopped retrying. Reset credentials, then pair a phone with an active Volt Pro subscription.",
+		guidance:
+			"Phones still connect directly. Volt stopped retrying. Reset credentials, then pair a phone with an active Volt Pro subscription.",
 		tone: "error",
 	},
 	revocation_pending: {
 		label: "Credential reset pending",
-		guidance: "Retry the reset when online. Pairing is blocked until the old relay credentials are revoked.",
+		guidance:
+			"Retry the reset when online. Phones still pair and connect directly; new pairings include relay access once the old credentials are revoked.",
 		tone: "warning",
 	},
 };
@@ -456,14 +462,9 @@ function relayAccessNeedsRecovery(status: RemoteStatus): boolean {
 	return status.relayCredential?.state === "expired" || status.relayCredential?.state === "subscription_inactive";
 }
 
+/** Relay access never blocks pairing: without it a ticket pairs the phone for direct connections only. */
 function supportsSafePairing(status: RemoteStatus): boolean {
-	return (
-		status.relayCredential?.state !== "subscription_inactive" &&
-		status.relayCredential?.state !== "revoked" &&
-		status.relayCredential?.state !== "revocation_pending" &&
-		status.relayCredential?.state !== "pairing" &&
-		isRemoteTransportPairingAvailable(status.remoteTransport)
-	);
+	return isRemoteTransportPairingAvailable(status.remoteTransport);
 }
 
 const ACCESS_PRESET_DETAILS: Readonly<Record<IrohRemoteAccessPresetName, { label: string; description: string }>> =
@@ -843,7 +844,14 @@ export class RemoteControlCenterComponent implements Component {
 	private onPairingProgress(event: PairingProgress, pairingAttempt: number): void {
 		if (this.disposed || pairingAttempt !== this.pairingAttempt || this.view.kind !== "pairing") return;
 		if (event.phase === "ticket" && event.ticket) {
-			this.view = { ...this.view, phase: "ticket", ticket: event.ticket };
+			this.view = {
+				...this.view,
+				phase: "ticket",
+				ticket: event.ticket,
+				...(event.relayAccessUnavailable === undefined
+					? {}
+					: { relayAccessUnavailable: event.relayAccessUnavailable }),
+			};
 		} else if (event.phase === "waiting") {
 			this.view = { ...this.view, phase: "waiting" };
 		} else if (event.phase === "completed") {
@@ -1375,10 +1383,6 @@ export class RemoteControlCenterComponent implements Component {
 		const remotePolicy = status.remotePolicy;
 		const relayCredential = status.relayCredential;
 		const relayDetails = relayCredential === undefined ? undefined : RELAY_CREDENTIAL_DETAILS[relayCredential.state];
-		const credentialBlocksPairing =
-			relayCredential?.state === "subscription_inactive" ||
-			relayCredential?.state === "revocation_pending" ||
-			relayCredential?.state === "pairing";
 		const currentWorker = status.workers.find((worker) => worker.sessionIds.includes(this.options.currentSessionId));
 		const currentWorkspace =
 			status.workspaces.find((workspace) => workspace.name === this.options.getCurrentWorkspaceName()) ??
@@ -1443,9 +1447,7 @@ export class RemoteControlCenterComponent implements Component {
 				? [{ text: "Pairing is disabled until phone transport is ready.", tone: "warning" as const }]
 				: status.workspaces.length === 0
 					? [{ text: "Pairing needs a registered workspace.", tone: "warning" as const }]
-					: credentialBlocksPairing
-						? []
-						: [{ key: "pair", text: "Pair a phone", tone: "text" as const }]),
+					: [{ key: "pair", text: "Pair a phone", tone: "text" as const }]),
 			...(relayCredential !== undefined && relayCredential.state !== "unpaired"
 				? [
 						{
@@ -1546,6 +1548,13 @@ export class RemoteControlCenterComponent implements Component {
 		];
 		if (this.view.message)
 			rows.push({ text: this.view.message, tone: this.view.phase === "failed" ? "error" : "muted" });
+		if (this.view.relayAccessUnavailable !== undefined && this.view.phase !== "completed") {
+			rows.push({
+				text: `Relay access not included (${this.view.relayAccessUnavailable.replace(/\.$/, "")}). The phone pairs for direct connections and can turn on relay access later.`,
+				tone: "warning",
+				wrap: true,
+			});
+		}
 
 		let qrLines: string[] | undefined;
 		let qrError: string | undefined;

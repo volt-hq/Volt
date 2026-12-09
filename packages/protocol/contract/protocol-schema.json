@@ -270,6 +270,7 @@
 				"mcp.auth_cancel",
 				"mcp.logout",
 				"register_push_target",
+				"request_relay_access",
 				"unregister_workspace",
 				"create_worktree",
 				"remove_worktree",
@@ -1027,6 +1028,9 @@
 				"ticket": {
 					"type": "string"
 				},
+				"relayAccessUnavailable": {
+					"type": "string"
+				},
 				"qrLines": {
 					"type": "array",
 					"items": {
@@ -1586,6 +1590,9 @@
 			"anyOf": [
 				{
 					"$ref": "#/$defs/Frame.intent.register_push_target"
+				},
+				{
+					"$ref": "#/$defs/Frame.intent.request_relay_access"
 				},
 				{
 					"$ref": "#/$defs/Frame.intent.unregister_workspace"
@@ -6048,6 +6055,9 @@
 					"$ref": "#/$defs/Frame.intent.register_push_target"
 				},
 				{
+					"$ref": "#/$defs/Frame.intent.request_relay_access"
+				},
+				{
 					"$ref": "#/$defs/Frame.intent.unregister_workspace"
 				},
 				{
@@ -7269,6 +7279,34 @@
 				},
 				"input": {
 					"$ref": "#/$defs/IntentInput.remove_worktree"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.intent.request_relay_access": {
+			"type": "object",
+			"required": [
+				"type",
+				"intentId"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "request_relay_access"
+				},
+				"intentId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"expectedOrdinal": {
+					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+				},
+				"input": {
+					"$ref": "#/$defs/EmptyInput"
 				}
 			},
 			"additionalProperties": false
@@ -11608,6 +11646,9 @@
 			},
 			"additionalProperties": false
 		},
+		"IntentInput.request_relay_access": {
+			"$ref": "#/$defs/EmptyInput"
+		},
 		"IntentInput.resume_work": {
 			"type": "object",
 			"required": [
@@ -12828,6 +12869,9 @@
 				}
 			},
 			"additionalProperties": false
+		},
+		"IntentOutput.request_relay_access": {
+			"$ref": "#/$defs/RpcRelayAccessClaim"
 		},
 		"IntentOutput.review": {
 			"$ref": "#/$defs/ReviewStarted"
@@ -21877,6 +21921,28 @@
 				},
 				"pushTargetId": {
 					"type": "string"
+				}
+			},
+			"additionalProperties": false
+		},
+		"RpcRelayAccessClaim": {
+			"type": "object",
+			"required": [
+				"claimId",
+				"serviceUrl",
+				"expiresAt"
+			],
+			"properties": {
+				"claimId": {
+					"type": "string",
+					"pattern": "^[A-Za-z0-9_-]{24}$"
+				},
+				"serviceUrl": {
+					"type": "string",
+					"minLength": 1
+				},
+				"expiresAt": {
+					"$ref": "#/$defs/RpcEpochMilliseconds"
 				}
 			},
 			"additionalProperties": false

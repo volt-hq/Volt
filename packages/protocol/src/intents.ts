@@ -55,7 +55,12 @@ import { RpcReviewAcknowledgmentResponseSchema } from "./projections.ts";
 import { RemoteCapabilitiesSchema } from "./remote-access.ts";
 import { IrohRemoteWorkingDirectorySchema, IrohRemoteWorktreeIdSchema } from "./remote-handshake.ts";
 import { RpcResetReviewDiscussionSchema, RpcStartReviewDiscussionsSchema } from "./review-discussions.ts";
-import { RpcKeepAwakeStatusSchema, RpcRegisterPushTargetResponseSchema, RpcWebSearchStatusSchema } from "./session.ts";
+import {
+	RpcKeepAwakeStatusSchema,
+	RpcRegisterPushTargetResponseSchema,
+	RpcRelayAccessClaimSchema,
+	RpcWebSearchStatusSchema,
+} from "./session.ts";
 import { RPC_CONVERSATION_INPUT_MESSAGE_MAX_UTF8_BYTES, RPC_GIT_CONTEXT_REF_MAX_CHARS } from "./wire-limits.ts";
 import { IrohRemoteWorkspaceNameSchema, IrohRemoteWorktreeSummarySchema } from "./workspace.ts";
 
@@ -847,6 +852,13 @@ export const INTENT_SCHEMAS = {
 	// Push targets and the connection's workspace. Workspace-scoped intents act
 	// on the workspace the connection is bound to; none carries a host path.
 	register_push_target: { input: RpcRegisterPushTargetArgsSchema, output: RpcRegisterPushTargetResponseSchema },
+	/**
+	 * Enroll the requesting device in the host's managed relay: the host creates
+	 * a credential claim for that device, which the device approves at the
+	 * credential service. Asking again while that claim is pending answers the
+	 * same claim; asking after enrollment replaces the device's relay access.
+	 */
+	request_relay_access: { input: EmptyInputSchema, output: RpcRelayAccessClaimSchema },
 	/** `workspaceName` confirms the workspace to unregister: the connection's own. */
 	unregister_workspace: {
 		input: Type.Object({ workspaceName: IrohRemoteWorkspaceNameSchema }, closed),

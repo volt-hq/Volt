@@ -165,6 +165,7 @@ function serveWorkspaceStream(options: WorkspaceStreamOptions): WorkspaceStream 
 		auditLogger: new IrohRemoteAuditLogger({ sink: { write: (event) => void auditEvents.push(event) } }),
 		stateManager: new IrohRemoteHostStateManager(),
 		pushTargets: () => unexpected("pushTargets"),
+		relayAccess: () => unexpected("relayAccess"),
 		worktrees: () => backend,
 		agentOptions: () => unexpected("agentOptions"),
 		sessionContexts: () => unexpected("sessionContexts"),

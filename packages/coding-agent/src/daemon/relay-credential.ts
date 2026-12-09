@@ -55,6 +55,11 @@ export interface IrohManagedRelayCredentialClaim {
 	claimSecret: string;
 	/** Present only for the bootstrap claim that will create the host endpoint. */
 	bootstrapRefreshToken?: string;
+	/**
+	 * The paired device this claim enrolls in the relay (`request_relay_access`). Absent for a claim a
+	 * pairing ticket carries, whose device is unknown until it pairs.
+	 */
+	clientNodeId?: string;
 	/** Added only after the broker has acknowledged claim creation. */
 	claimId?: string;
 	expiresAt?: number;
@@ -195,6 +200,7 @@ export function parseIrohManagedRelayCredentialClaim(value: unknown): IrohManage
 			"hostNodeId",
 			"claimSecret",
 			"bootstrapRefreshToken",
+			"clientNodeId",
 			"claimId",
 			"expiresAt",
 		],
@@ -217,6 +223,9 @@ export function parseIrohManagedRelayCredentialClaim(value: unknown): IrohManage
 		hostNodeId: expectNodeId(record.hostNodeId, "claim hostNodeId"),
 		claimSecret: expectPrefixedSecret(record.claimSecret, "claimSecret", "vpc_"),
 		...(bootstrapRefreshToken === undefined ? {} : { bootstrapRefreshToken }),
+		...(record.clientNodeId === undefined
+			? {}
+			: { clientNodeId: expectNodeId(record.clientNodeId, "claim clientNodeId") }),
 		...(claimId === undefined ? {} : { claimId, expiresAt }),
 	};
 }

@@ -34,6 +34,7 @@ import type {
 	RpcListSubagentsResponse,
 	RpcRegisterPushTargetArgs,
 	RpcRegisterPushTargetResponse,
+	RpcRelayAccessClaim,
 	RpcSessionContextSchema,
 	RpcSessionListItemSchema,
 } from "@hansjm10/volt-protocol";
@@ -116,6 +117,12 @@ export interface IntentPushTargetService {
 	register(args: RpcRegisterPushTargetArgs): Promise<RpcRegisterPushTargetResponse>;
 }
 
+/** The host's managed relay enrollment for the requesting device. */
+export interface IntentRelayAccessService {
+	/** Create, or answer the pending, credential claim for the device; throws {@link IntentRejectedError}. */
+	request(): Promise<RpcRelayAccessClaim>;
+}
+
 /** A failed workspace operation, by the stable error the remote wire reports; `details` are for the host's audit log. */
 export class WorkspaceIntentError extends Error {
 	readonly error: string;
@@ -196,6 +203,7 @@ export interface IntentServices {
 	readonly keepAwake?: IntentKeepAwakeService;
 	readonly webSearchKey?: IntentWebSearchKeyService;
 	readonly pushTargets?: IntentPushTargetService;
+	readonly relayAccess?: IntentRelayAccessService;
 	readonly workspace?: IntentWorkspaceServices;
 	/** The theme the host shares, when it shares one. */
 	readonly hostTheme?: () => IntentHostTheme | undefined;

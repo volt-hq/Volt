@@ -231,6 +231,26 @@ export const RpcRegisterPushTargetResponseSchema = Type.Object(
 export type RpcRegisterPushTargetResponse = Static<typeof RpcRegisterPushTargetResponseSchema>;
 
 // ============================================================================
+// Managed relay access
+// ============================================================================
+
+/**
+ * A managed relay credential claim the host created for the requesting
+ * device. The device approves `claimId` at the credential service
+ * `serviceUrl` before `expiresAt`; the host then admits that device's
+ * endpoint to the managed relay.
+ */
+export const RpcRelayAccessClaimSchema = Type.Object(
+	{
+		claimId: Type.String({ pattern: "^[A-Za-z0-9_-]{24}$" }),
+		serviceUrl: Type.String({ minLength: 1 }),
+		expiresAt: RpcEpochMillisecondsSchema,
+	},
+	{ additionalProperties: false },
+);
+export type RpcRelayAccessClaim = Static<typeof RpcRelayAccessClaimSchema>;
+
+// ============================================================================
 // Host status
 // ============================================================================
 

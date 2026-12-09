@@ -69,6 +69,10 @@ export interface IrohRemoteHostEngineOptions {
 	defaultAllowTools?: string;
 	rpcGrant?: IrohRemoteRpcGrant;
 	auditLogger?: IrohRemoteAuditLogger;
+	/**
+	 * Whether a ticket carrying managed relay claim `claimId` may pair `remoteNodeId`. The host decides whether
+	 * the device pairs with relay access or for direct connections only; false refuses the pairing.
+	 */
 	authorizeRelayCredentialPairing?: (claimId: string, remoteNodeId: string) => Promise<boolean>;
 	hostNodeId?: string;
 	/** The computer's display name, sent to clients in handshake host metadata. */
