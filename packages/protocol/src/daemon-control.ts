@@ -600,12 +600,13 @@ const explicitAccess = {
 
 /**
  * The intents a worker serving a relayed phone forwards to the daemon
- * (`worker_forward`), which executes them against its own state: push targets, workspace registration and
- * worktrees, keep-awake, the web search key, and device log uploads (written
+ * (`worker_forward`), which executes them against its own state: push targets, managed relay access, workspace
+ * registration and worktrees, keep-awake, the web search key, and device log uploads (written
  * under the workspace and audited there).
  */
 export const RELAY_INTENT_NAMES = [
 	"register_push_target",
+	"request_relay_access",
 	"unregister_workspace",
 	"create_worktree",
 	"set_keep_awake",

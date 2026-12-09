@@ -1098,8 +1098,8 @@ describe("managed relay credential recovery", () => {
 			{
 				relayState: "subscription_inactive",
 				lifetimeMs: -1,
-				exitCode: 1,
-				line: "relay access: subscription inactive · next check in ",
+				exitCode: 0,
+				line: "relay access: paused (Volt Pro inactive) · next check in ",
 			},
 		] as const)(
 			"daemon and remote status report $relayState relay access with exit code $exitCode",

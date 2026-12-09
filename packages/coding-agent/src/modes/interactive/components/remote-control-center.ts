@@ -415,12 +415,13 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 > = {
 	unpaired: {
 		label: "Not set up",
-		guidance: "Pair a phone with an active Volt Pro subscription to enable relay access.",
+		guidance:
+			"Phones connect directly. To reach this computer from anywhere, enable relay access from a phone with Volt Pro.",
 		tone: "muted",
 	},
 	pairing: {
-		label: "Pairing in progress",
-		guidance: "Finish the current pairing, or reset credentials to start again.",
+		label: "Setup in progress",
+		guidance: "Finish the current pairing or relay setup, or reset credentials to start again.",
 		tone: "warning",
 	},
 	active: {
@@ -431,18 +432,19 @@ const RELAY_CREDENTIAL_DETAILS: Readonly<
 	expired: {
 		label: "Access expired",
 		guidance:
-			"Relay access is paused. Volt retries automatically; check your connection and subscription, or choose Check relay access now.",
+			"Relay connections are paused; phones still connect directly. Volt retries automatically; check your connection and subscription, or choose Check relay access now.",
 		tone: "warning",
 	},
 	subscription_inactive: {
 		label: "Volt Pro inactive for this computer",
 		guidance:
-			"Open Volt on a phone with an active Volt Pro subscription to renew or relink it. Volt reconnects automatically, or choose Check relay access now to check sooner.",
+			"Relay connections are paused; phones still connect directly. Open Volt on a phone with an active Volt Pro subscription to renew or relink it. Volt reconnects automatically, or choose Check relay access now to check sooner.",
 		tone: "warning",
 	},
 	revoked: {
 		label: "Revoked by the credential service",
-		guidance: "Volt stopped retrying. Reset credentials, then pair a phone with an active Volt Pro subscription.",
+		guidance:
+			"Phones still connect directly. Volt stopped retrying. Reset credentials, then pair a phone with an active Volt Pro subscription.",
 		tone: "error",
 	},
 	revocation_pending: {
@@ -458,7 +460,6 @@ function relayAccessNeedsRecovery(status: RemoteStatus): boolean {
 
 function supportsSafePairing(status: RemoteStatus): boolean {
 	return (
-		status.relayCredential?.state !== "subscription_inactive" &&
 		status.relayCredential?.state !== "revoked" &&
 		status.relayCredential?.state !== "revocation_pending" &&
 		status.relayCredential?.state !== "pairing" &&
@@ -1376,9 +1377,7 @@ export class RemoteControlCenterComponent implements Component {
 		const relayCredential = status.relayCredential;
 		const relayDetails = relayCredential === undefined ? undefined : RELAY_CREDENTIAL_DETAILS[relayCredential.state];
 		const credentialBlocksPairing =
-			relayCredential?.state === "subscription_inactive" ||
-			relayCredential?.state === "revocation_pending" ||
-			relayCredential?.state === "pairing";
+			relayCredential?.state === "revocation_pending" || relayCredential?.state === "pairing";
 		const currentWorker = status.workers.find((worker) => worker.sessionIds.includes(this.options.currentSessionId));
 		const currentWorkspace =
 			status.workspaces.find((workspace) => workspace.name === this.options.getCurrentWorkspaceName()) ??

@@ -118,6 +118,7 @@ function fakeHost(agentDir: string, overrides: HostOverrides = {}): FakeHost {
 		}),
 		stateManager: new IrohRemoteHostStateManager(),
 		pushTargets: () => ({ register: unexpected("push targets") }),
+		relayAccess: () => ({ request: unexpected("relay access") }),
 		worktrees: unexpected("worktrees"),
 		agentOptions: unexpected("agent options"),
 		sessionContexts: unexpected("session contexts"),

@@ -616,7 +616,7 @@ Use `/remote` for interactive management, including registering Volt's current d
 
 ```bash
 volt daemon status                        # exits 0 when remote access is ready or the build has no phone transport
-volt remote status                        # exits 0 only when phone transport and relay access are ready
+volt remote status                        # exits 0 only when phone transport is ready and relay access has no fault
 volt remote clients                       # paired client JSON
 volt remote revoke <node-id>              # revoke one client and close its connections
 volt remote workspace add . --name volt

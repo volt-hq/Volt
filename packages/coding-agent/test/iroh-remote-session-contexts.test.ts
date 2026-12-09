@@ -100,6 +100,7 @@ function remoteHost(sessionContexts: IrohRemoteSessionContextsRpcBackend, reques
 		auditLogger: new IrohRemoteAuditLogger(),
 		stateManager: new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() }),
 		pushTargets: unused,
+		relayAccess: unused,
 		worktrees: unused,
 		agentOptions: unused,
 		sessionContexts: () => ({

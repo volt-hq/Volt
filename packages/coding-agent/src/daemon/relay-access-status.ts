@@ -4,27 +4,36 @@ type RelayAccessState = ControlRelayCredentialStatus["state"];
 
 const RELAY_ACCESS_LABELS: Readonly<Record<RelayAccessState, string>> = {
 	unpaired: "not set up",
-	pairing: "pairing in progress",
+	pairing: "setup in progress",
 	active: "active",
 	expired: "expired",
-	subscription_inactive: "subscription inactive",
+	subscription_inactive: "paused (Volt Pro inactive)",
 	revoked: "revoked by the credential service",
 	revocation_pending: "credential reset pending",
 };
 
-/** Guidance for states where phones cannot reach this computer through the managed relay. */
+/**
+ * Guidance for states where phones cannot reach this computer through the managed relay. Relay
+ * access only adds reachability from anywhere: paired phones still connect directly in every state.
+ */
 const RELAY_ACCESS_GUIDANCE: Readonly<Partial<Record<RelayAccessState, string>>> = {
+	unpaired:
+		"Phones connect directly. To reach this computer from anywhere, enable relay access from a phone with Volt Pro.",
 	subscription_inactive:
-		"Open Volt on a phone with an active Volt Pro subscription to renew or relink it; Volt reconnects automatically. To check sooner, use /remote → Check relay access now.",
-	expired: "Volt retries automatically. Check this computer's network connection.",
-	revoked: "Volt stopped retrying. Run `volt remote credential revoke`, then pair a phone again.",
+		"Phones still connect directly. To resume relay connections, open Volt on a phone with an active Volt Pro subscription to renew or relink it; Volt reconnects automatically. To check sooner, use /remote → Check relay access now.",
+	expired: "Phones still connect directly. Volt retries automatically. Check this computer's network connection.",
+	revoked:
+		"Phones still connect directly. Volt stopped retrying. Run `volt remote credential revoke`, then pair a phone again.",
 	revocation_pending: "Retry `volt remote credential revoke` when online, then pair again.",
 };
 
+/** Relay access faults: what Volt cannot recover by itself. An inactive subscription is a billing state. */
+const RELAY_ACCESS_FAULTS: ReadonlySet<RelayAccessState> = new Set(["expired", "revoked", "revocation_pending"]);
+
 /**
  * Phone access is ready when local transport is ready and managed relay access,
- * if configured, is not expired, suspended, revoked, or awaiting a reset. Unpaired and
- * pairing are setup states and do not count as unavailable.
+ * if configured, is not expired, revoked, or awaiting a reset. Unpaired, pairing, and
+ * an inactive Volt Pro subscription leave direct connections working and do not count as unavailable.
  */
 export function isRemoteAccessReady(status: {
 	remoteTransport?: RemoteTransportHealth;
@@ -32,7 +41,7 @@ export function isRemoteAccessReady(status: {
 }): boolean {
 	return (
 		status.remoteTransport?.state === "ready" &&
-		(status.relayCredential === undefined || RELAY_ACCESS_GUIDANCE[status.relayCredential.state] === undefined)
+		(status.relayCredential === undefined || !RELAY_ACCESS_FAULTS.has(status.relayCredential.state))
 	);
 }
 
@@ -47,7 +56,7 @@ export function isPhoneTransportAbsent(status: { remoteTransport?: RemoteTranspo
 	);
 }
 
-/** One-line relay access summary plus recovery guidance for unavailable states. */
+/** One-line relay access summary plus guidance for states without relay access. */
 export function formatRelayAccessStatus(
 	relayCredential: ControlRelayCredentialStatus,
 	now = Date.now(),

@@ -34,7 +34,7 @@ from login, run `volt daemon install-service`.
 ```
 volt daemon start                 Start the background daemon (no-op if already running).
 volt daemon stop                  Graceful shutdown: each worker finishes its turn (60 s cap) and exits.
-volt daemon status [--json]       Status; exit 0 only when phone transport and relay access are ready, or the build has no phone transport.
+volt daemon status [--json]       Status; exit 0 only when phone transport is ready and relay access has no fault, or the build has no phone transport.
 volt daemon restart               Stop then start; persistent state survives.
 volt daemon regenerate-state      Back up invalid state and regenerate it after confirmation.
 volt daemon keep-awake [on|off]   Keep the computer awake while the daemon runs; no argument prints the state.
@@ -44,7 +44,7 @@ volt daemon uninstall-service     Remove the login service.
 volt daemon run --foreground      Run in this process (internal; used by start and the login service).
 
 volt remote pair [--workspace <name>]   Create a pairing ticket, wait for the phone.
-volt remote status [--json]             Same status view; exit 0 only when phone transport and relay access are ready.
+volt remote status [--json]             Same status view; exit 0 only when phone transport is ready and relay access has no fault.
 volt remote clients                     List paired clients.
 volt remote credential revoke           Reset this daemon's managed relay credentials.
 volt remote revoke <node-id>            Revoke a client and close its connections.
@@ -536,15 +536,26 @@ Volt Pro subscriptions, revoked credentials, and pending credential resets
 separately from the local daemon endpoint. An endpoint marked ready does not
 mean relay access is active.
 
+Relay access only adds reachability from anywhere through the Volt-operated
+relay. Paired phones connect directly, for example on the same network, in every
+relay access state, and pairing does not need Volt Pro: a phone that does not
+approve relay access while it pairs is paired for direct connections only. A
+paired phone can turn on relay access later from the app without pairing again;
+the computer then shows **Setup in progress** until the phone approves it. The
+phone needs its own Volt Pro subscription only when this computer has no active
+one. Turning it on again from the same phone replaces that phone's relay
+credential.
+
 If relay access shows **Revoked by the credential service**, the service no
 longer accepts this computer's relay credential (for example, its grant was
-revoked or unused for too long). Volt stops retrying. Choose **Reset credentials
-and pair again…** (or run `volt remote credential revoke`), then pair a phone
-with an active Volt Pro subscription.
+revoked or unused for too long). Volt stops retrying; direct connections keep
+working. Choose **Reset credentials and pair again…** (or run `volt remote
+credential revoke`), then pair a phone with an active Volt Pro subscription.
 
 Use **Pair a phone** for another phone; it does not need its own subscription.
-If Volt Pro is inactive for this computer, open Volt on a phone with an active
-Volt Pro subscription: renewing on a paired phone, or opening a paired phone
+If Volt Pro is inactive for this computer, relay connections pause and phones
+still connect directly. To resume relay connections, open Volt on a phone with an
+active Volt Pro subscription: renewing on a paired phone, or opening a paired phone
 whose Volt Pro belongs to a different App Store account, relinks that
 subscription to this computer. The daemon checks again automatically and
 reconnects existing phones without restarting or pairing again.
@@ -900,8 +911,10 @@ supported.
   wrapper version when discoverable. For managed relays, `relayCredential.state`
   reports relay access and `relayCredential.nextRefreshAt` the next automatic
   check. Both daemon and remote status exit nonzero unless phone transport is
-  `ready` and managed relay access is not `expired`, `subscription_inactive`,
-  `revoked`, or `revocation_pending`, except that `volt daemon status` exits 0 when the build
+  `ready` and managed relay access is not `expired`, `revoked`, or
+  `revocation_pending`. An inactive Volt Pro subscription
+  (`subscription_inactive`) pauses only relay connections, so it does not fail
+  status, nor does relay access that is not set up (`unpaired`). The exception is that `volt daemon status` exits 0 when the build
   has no phone transport (`native_binding_missing`); local daemon
   workspace/client maintenance remains available while it is not ready.
 - The TUI refuses to start because the daemon runs another Volt version → see

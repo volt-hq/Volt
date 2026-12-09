@@ -47,6 +47,7 @@ import {
 	type IntentHostTheme,
 	type IntentKeepAwakeService,
 	type IntentPushTargetService,
+	type IntentRelayAccessService,
 	type IntentServices,
 	type IntentWebSearchKeyService,
 	type IntentWorkspaceServices,
@@ -95,6 +96,8 @@ export interface RemoteIntentHost {
 	/** The theme the daemon shares with devices, when it shares one. */
 	hostTheme?(): IntentHostTheme | undefined;
 	pushTargets(authorization: IrohRemoteClientAuthorizationSuccess): IntentPushTargetService;
+	/** The device's managed relay enrollment. */
+	relayAccess(authorization: IrohRemoteClientAuthorizationSuccess): IntentRelayAccessService;
 	worktrees(authorization: IrohRemoteClientAuthorizationSuccess): IrohRemoteWorktreeRpcBackend;
 	agentOptions(authorization: IrohRemoteClientAuthorizationSuccess): IrohRemoteAgentOptionsRpcBackend;
 	sessionContexts(authorization: IrohRemoteClientAuthorizationSuccess): IrohRemoteSessionContextsRpcBackend;
@@ -601,6 +604,7 @@ export function remoteIntentServices(
 			return {
 				...hostServices,
 				pushTargets: host.pushTargets(authorization),
+				relayAccess: host.relayAccess(authorization),
 				workspace: {
 					name: workspaceName,
 					unregister,
