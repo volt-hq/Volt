@@ -394,4 +394,43 @@ describe("TranscriptRows scrollback", () => {
 		rows.addChild(new Row("tail"), { key: "tail" });
 		expect(frame(rows, 10)).toEqual({ live: ["tail"], committed: ["header", "other log"], replay: true });
 	});
+
+	it("folds rows in fullscreen's list only: a summary in their place and replaced rows under their own keys", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		const call = new Row("call");
+		const reply = new Row("thinking", "reply");
+		rows.addChild(new Row("prompt"), { key: "prompt", prompt: true });
+		rows.addChild(call, { key: "call" });
+		rows.addChild(new Row("notice"), { key: "notice" });
+		rows.addChild(reply, { key: "reply" });
+		rows.setFolds([{ summary: new Row("summary"), hidden: [call], replaced: new Map([[reply, new Row("reply")]]) }]);
+
+		expect(rows.list.render(20).lines).toEqual(["header", "prompt", "summary", "notice", "reply"]);
+		expect(rows.render(20).lines).toEqual(["prompt", "call", "notice", "thinking", "reply"]);
+		expect([...rows.frames(20)].flatMap((shown) => shown.lines)).toContain("call");
+		expect(frame(rows, 20)).toEqual({
+			live: ["thinking", "reply"],
+			committed: ["header", "prompt", "call", "notice"],
+			replay: false,
+		});
+
+		rows.setFolds([]);
+		expect(rows.list.render(20).lines).toEqual(["header", "prompt", "call", "notice", "thinking", "reply"]);
+	});
+
+	it("keeps fullscreen's view on the reply when the rows in view fold", () => {
+		const rows = new TranscriptRows(new Row("header"));
+		const calls = Array.from({ length: 6 }, (_, index) => new Row(`call ${index}`));
+		const reply = new Row("thinking", "reply");
+		rows.addChild(new Row("prompt"), { key: "prompt", prompt: true });
+		for (const [index, call] of calls.entries()) rows.addChild(call, { key: `call-${index}` });
+		rows.addChild(reply, { key: "reply" });
+		for (let index = 0; index < 6; index++) rows.addChild(new Row(`after ${index}`), { key: `after-${index}` });
+		layOut(rows);
+		rows.list.scrollTo(4);
+		expect(view(rows, 2)).toEqual(["call 2", "call 3"]);
+
+		rows.setFolds([{ summary: new Row("summary"), hidden: calls, replaced: new Map([[reply, new Row("reply")]]) }]);
+		expect(view(rows, 2)).toEqual(["reply", "after 0"]);
+	});
 });

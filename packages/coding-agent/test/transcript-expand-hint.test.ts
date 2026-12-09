@@ -93,6 +93,7 @@ function createView(transcript: ProjectedEntry[]) {
 		toolCallWork: () => [],
 		pendingShellRows: new Container(),
 		workNoticeShown: () => {},
+		collapseFinishedTurns: () => false,
 	});
 	const lines = () => container.render(100).lines.map((line) => stripAnsi(line).trimEnd());
 	return { state, view, lines };

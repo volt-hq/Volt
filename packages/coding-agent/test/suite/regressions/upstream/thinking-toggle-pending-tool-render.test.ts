@@ -100,6 +100,7 @@ function createView(transcript: ProjectedEntry[], live: LiveFoldState) {
 		toolCallWork: () => [],
 		pendingShellRows: new Container(),
 		workNoticeShown: () => {},
+		collapseFinishedTurns: () => false,
 	});
 	const text = () => stripAnsi(container.render(120).lines.join("\n"));
 	return { state, view, text };

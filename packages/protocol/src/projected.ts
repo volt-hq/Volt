@@ -105,9 +105,22 @@ export type TranscriptItem = Static<typeof TranscriptItemSchema>;
 // Projected payloads and entries
 // ============================================================================
 
-/** A projected message entry carries the submitting client's identity inside its payload. */
+/** A projected message entry carries the submitting client's identity, and whether it started a run, in its payload. */
 export const ProjectedMessagePayloadSchema = Type.Object(
-	{ message: LogMessageSchema, clientMessageId: Type.Optional(RpcClientMessageIdSchema) },
+	{
+		message: LogMessageSchema,
+		clientMessageId: Type.Optional(RpcClientMessageIdSchema),
+		startsRun: CORE_LOG_ENTRY_TYPES.message.schema.properties.startsRun,
+	},
+	closed,
+);
+
+/** A projected custom message entry carries whether it started a run in its payload. */
+export const ProjectedCustomMessagePayloadSchema = Type.Object(
+	{
+		...CORE_LOG_ENTRY_TYPES.custom_message.payload.properties,
+		startsRun: CORE_LOG_ENTRY_TYPES.custom_message.schema.properties.startsRun,
+	},
 	closed,
 );
 
@@ -190,7 +203,7 @@ export const PROJECTED_ENTRY_TYPES = {
 	compaction: projectedViewEntryType("compaction", core.compaction.payload),
 	branch_summary: projectedViewEntryType("branch_summary", core.branch_summary.payload),
 	custom: projectedEntryType("custom", core.custom.payload),
-	custom_message: projectedViewEntryType("custom_message", core.custom_message.payload),
+	custom_message: projectedViewEntryType("custom_message", ProjectedCustomMessagePayloadSchema),
 	label: projectedEntryType("label", core.label.payload),
 	session_info: projectedEntryType("session_info", core.session_info.payload),
 	leaf: projectedEntryType("leaf", core.leaf.payload),

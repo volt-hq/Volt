@@ -79,6 +79,7 @@ describe("InteractiveMode aborted stream snapshots (#105)", () => {
 			toolCallWork: () => [],
 			pendingShellRows: new Container(),
 			workNoticeShown: () => {},
+			collapseFinishedTurns: () => false,
 		});
 		view.sync([]);
 

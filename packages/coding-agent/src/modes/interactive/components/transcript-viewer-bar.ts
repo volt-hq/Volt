@@ -1,8 +1,8 @@
 /**
  * The bar under the transcript viewer, which `/transcript` opens from regular
  * mode on the alternate screen: what closes it and how to search. It holds
- * the viewer's focus, so the keys that close it and toggle tool output and
- * thinking blocks reach it; scrolling, search, and selection are the
+ * the viewer's focus, so the keys that close it, toggle tool output and
+ * thinking blocks, and expand finished turns reach it; scrolling, search, and selection are the
  * alternate screen's own.
  */
 
@@ -21,6 +21,7 @@ export interface TranscriptViewerActions {
 	close(): void;
 	toggleToolOutput(): void;
 	toggleThinking(): void;
+	toggleTurns(): void;
 }
 
 export class TranscriptViewerBar implements Component, Focusable {
@@ -37,6 +38,7 @@ export class TranscriptViewerBar implements Component, Focusable {
 		if (this.keybindings.matches(data, "tui.select.cancel")) this.actions.close();
 		else if (this.keybindings.matches(data, "app.tools.expand")) this.actions.toggleToolOutput();
 		else if (this.keybindings.matches(data, "app.thinking.toggle")) this.actions.toggleThinking();
+		else if (this.keybindings.matches(data, "app.turns.expand")) this.actions.toggleTurns();
 	}
 
 	invalidate(): void {
@@ -50,6 +52,7 @@ export class TranscriptViewerBar implements Component, Focusable {
 			`${keyText("tui.altScreen.search")} find`,
 			`${keyText("app.tools.expand")} tool output`,
 			`${keyText("app.thinking.toggle")} thinking`,
+			`${keyText("app.turns.expand")} turns`,
 		];
 		return createRenderFrame([truncateToWidth(theme.fg("dim", hints.join(" · ")), Math.max(1, width))]);
 	}

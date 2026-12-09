@@ -282,6 +282,12 @@ export function clientInputDigestMaterial(command: ClientInputCommand, input: Cl
 
 export const MessageEntryPayloadSchema = Type.Object({ message: LogMessageSchema }, closed);
 
+/**
+ * Marks the message that started a run: the first message the run delivered (a prompt, or a custom message that
+ * triggered it). Messages delivered while a run goes on (steering, follow-ups) do not carry it.
+ */
+const startsRun = Type.Optional(Type.Literal(true));
+
 /** Durable idempotency reservation for one input. Host metadata only. */
 export const ClientInputReceiptEntryPayloadSchema = Type.Object(
 	{
@@ -547,6 +553,7 @@ export const CORE_LOG_ENTRY_TYPES = {
 	message: defineLogEntryType("message", "public", MessageEntryPayloadSchema, {
 		/** Stable submitting-client identity of a client-submitted user message. */
 		clientMessageId: Type.Optional(RpcClientMessageIdSchema),
+		startsRun,
 	}),
 	client_input_receipt: defineLogEntryType("client_input_receipt", "host", ClientInputReceiptEntryPayloadSchema),
 	client_input_queued: defineLogEntryType("client_input_queued", "host", ClientInputQueuedEntryPayloadSchema),
@@ -558,7 +565,9 @@ export const CORE_LOG_ENTRY_TYPES = {
 	compaction: defineLogEntryType("compaction", "public", CompactionEntryPayloadSchema),
 	branch_summary: defineLogEntryType("branch_summary", "public", BranchSummaryEntryPayloadSchema),
 	custom: defineLogEntryType("custom", "public", CustomEntryPayloadSchema),
-	custom_message: defineLogEntryType("custom_message", "public", CustomMessageEntryPayloadSchema),
+	custom_message: defineLogEntryType("custom_message", "public", CustomMessageEntryPayloadSchema, {
+		startsRun,
+	}),
 	label: defineLogEntryType("label", "public", LabelEntryPayloadSchema),
 	session_info: defineLogEntryType("session_info", "public", SessionInfoEntryPayloadSchema),
 	leaf: defineLogEntryType("leaf", "host", LeafEntryPayloadSchema),

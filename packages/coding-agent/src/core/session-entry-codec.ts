@@ -468,6 +468,8 @@ function parseSessionEntry(
 				if (entry.message.role !== "user")
 					fail("$.clientMessageId", "only user messages have a client input identity");
 			}
+			if (entry.startsRun !== undefined && entry.startsRun !== true)
+				fail("$.startsRun", "must be true when present");
 			break;
 		case "client_input_receipt": {
 			assertClientMessageIdValue(entry.clientMessageId, "$.clientMessageId");
@@ -537,6 +539,8 @@ function parseSessionEntry(
 			nonEmptyString(entry.customType, "$.customType");
 			validateUserContent(entry.content, "$.content");
 			booleanValue(entry.display, "$.display");
+			if (entry.startsRun !== undefined && entry.startsRun !== true)
+				fail("$.startsRun", "must be true when present");
 			break;
 		case "label":
 			idValue(entry.targetId, "$.targetId");

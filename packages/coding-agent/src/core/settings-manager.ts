@@ -204,6 +204,7 @@ export interface Settings {
 	tuiMode?: TuiMode; // default: "regular"
 	fullscreenExitOutput?: FullscreenExitOutput; // default: "transcript"; no effect in regular mode
 	fullscreenScrollbar?: ScrollViewScrollbar; // default: "auto"; no effect in regular mode
+	collapseFinishedTurns?: boolean; // default: true; fullscreen and /transcript only
 }
 
 /** What settings hold for one extension, by manifest id, under `extensions.<id>`. */
@@ -2142,6 +2143,16 @@ export class SettingsManager {
 	setFullscreenScrollbar(mode: ScrollViewScrollbar): void {
 		this.updateGlobalSettings("fullscreenScrollbar", (settings) => {
 			settings.fullscreenScrollbar = mode;
+		});
+	}
+
+	getCollapseFinishedTurns(): boolean {
+		return this.settings.collapseFinishedTurns ?? true;
+	}
+
+	setCollapseFinishedTurns(collapse: boolean): void {
+		this.updateGlobalSettings("collapseFinishedTurns", (settings) => {
+			settings.collapseFinishedTurns = collapse;
 		});
 	}
 

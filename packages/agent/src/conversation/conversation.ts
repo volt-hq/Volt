@@ -1740,7 +1740,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		let entries: readonly ConversationLogEntry[];
 		try {
 			entries = await this.commit((drafts, state) =>
-				this.addDeliveryDrafts(drafts, state, delivery.messages, meta, prepared),
+				this.addDeliveryDrafts(drafts, state, delivery.messages, meta, prepared, !run.committedDelivery),
 			);
 		} catch (error) {
 			const retained = error instanceof ConversationError && error.code === "commit_rolled_back";
@@ -1796,6 +1796,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		messages: readonly AgentMessage[],
 		meta: DeliveryMeta,
 		entries: readonly EntryBody[],
+		startsRun: boolean,
 	): void {
 		const clientMessageId = meta.clientMessageId;
 		const record = clientMessageId === undefined ? undefined : state.clientInputs.inputs.get(clientMessageId);
@@ -1808,15 +1809,18 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			});
 		}
 		for (const entry of entries) drafts.add(entry);
-		for (const message of messages) {
+		for (const [index, message] of messages.entries()) {
+			// The run's first delivered message is the one that started it.
+			const marker = startsRun && index === 0 ? { startsRun: true as const } : {};
 			if (clientMessageId === undefined || clientMessageIdOf(message) !== clientMessageId) {
-				drafts.add(this.messageEntryBody(message));
+				drafts.add({ ...this.messageEntryBody(message), ...marker });
 				continue;
 			}
 			drafts.add({
 				type: "message",
 				visibility: "public",
 				clientMessageId,
+				...marker,
 				payload: { message: withoutClientMessageId(message) as UserMessage },
 			});
 		}

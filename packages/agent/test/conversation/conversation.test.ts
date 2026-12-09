@@ -6,6 +6,7 @@ import type { ConversationAgentEvent, ConversationEvent } from "../../src/conver
 import { Conversation } from "../../src/conversation/conversation.ts";
 import { fold } from "../../src/conversation/fold.ts";
 import { InMemoryConversationLog } from "../../src/conversation/in-memory-log.ts";
+import { isCoreLogEntry } from "../../src/conversation/log.ts";
 import type { AgentTool } from "../../src/types.ts";
 import { calculateTool } from "../utils/calculate.ts";
 import {
@@ -93,6 +94,45 @@ describe("Conversation turns", () => {
 			event.type === "queue_changed" ? [event.queue.steer.length] : [],
 		);
 		expect(steerLengths.filter((length, index) => length !== steerLengths[index - 1])).toEqual([0, 1, 2, 1, 0]);
+	});
+
+	it("marks the message that started each run, not the messages delivered while it went on", async () => {
+		const { conversation, log, faux } = await openConversation();
+		faux.setResponses([
+			fauxAssistantMessage("first"),
+			fauxAssistantMessage("steered"),
+			fauxAssistantMessage("noticed"),
+		]);
+		let steered = false;
+		conversation.subscribe((event) => {
+			if (event.type === "message_start" && event.message.role === "assistant" && !steered) {
+				steered = true;
+				void conversation.steer({ message: "steer" });
+			}
+		});
+		await promptAndSettle(conversation, "hello");
+		const admission = await conversation.queueMessages("followUp", [
+			{ role: "custom", customType: "notice", content: "triggered", display: true, timestamp: 1 },
+			{ role: "user", content: "host note", timestamp: 2 },
+		]);
+		await admission.completion;
+		await conversation.waitForIdle();
+
+		const marks = (await readLog(log)).flatMap((entry) => {
+			if (!isCoreLogEntry(entry)) return [];
+			if (entry.type === "message") return [{ role: entry.payload.message.role, startsRun: entry.startsRun }];
+			if (entry.type === "custom_message") return [{ role: "custom", startsRun: entry.startsRun }];
+			return [];
+		});
+		expect(marks).toEqual([
+			{ role: "user", startsRun: true },
+			{ role: "assistant", startsRun: undefined },
+			{ role: "user", startsRun: undefined },
+			{ role: "assistant", startsRun: undefined },
+			{ role: "custom", startsRun: true },
+			{ role: "user", startsRun: undefined },
+			{ role: "assistant", startsRun: undefined },
+		]);
 	});
 
 	it("drains follow-ups only after the turn would otherwise stop", async () => {

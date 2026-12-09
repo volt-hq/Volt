@@ -56,6 +56,7 @@ function createConfig(personality: Personality): SettingsConfig {
 		tuiMode: "regular",
 		fullscreenExitOutput: "transcript",
 		fullscreenScrollbar: "auto",
+		collapseFinishedTurns: true,
 		warnings: {},
 	};
 }
@@ -94,6 +95,7 @@ function createCallbacks(onPersonalityChange: (personality: Personality) => void
 		onTuiModeChange: () => {},
 		onFullscreenExitOutputChange: () => {},
 		onFullscreenScrollbarChange: () => {},
+		onCollapseFinishedTurnsChange: () => {},
 		onWarningsChange: () => {},
 		onCancel: () => {},
 	};

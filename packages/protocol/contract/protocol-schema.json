@@ -14883,6 +14883,10 @@
 				},
 				"payload": {
 					"$ref": "#/$defs/LogEntryPayload.custom_message"
+				},
+				"startsRun": {
+					"type": "boolean",
+					"const": true
 				}
 			},
 			"additionalProperties": false
@@ -15161,6 +15165,10 @@
 				},
 				"clientMessageId": {
 					"$ref": "#/$defs/RpcClientMessageId"
+				},
+				"startsRun": {
+					"type": "boolean",
+					"const": true
 				}
 			},
 			"additionalProperties": false
@@ -16724,7 +16732,7 @@
 					"x-volt-expected": "be a canonical ISO-8601 UTC timestamp"
 				},
 				"payload": {
-					"$ref": "#/$defs/LogEntryPayload.custom_message"
+					"$ref": "#/$defs/ProjectedPayload.custom_message"
 				},
 				"view": {
 					"$ref": "#/$defs/TranscriptItem"
@@ -17342,7 +17350,68 @@
 			"$ref": "#/$defs/LogEntryPayload.custom"
 		},
 		"ProjectedPayload.custom_message": {
-			"$ref": "#/$defs/LogEntryPayload.custom_message"
+			"type": "object",
+			"required": [
+				"customType",
+				"content",
+				"display"
+			],
+			"properties": {
+				"customType": {
+					"type": "string",
+					"minLength": 1,
+					"pattern": "^[^\\u0000]+$"
+				},
+				"content": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "array",
+							"items": {
+								"anyOf": [
+									{
+										"$ref": "#/$defs/RpcTextContent"
+									},
+									{
+										"type": "object",
+										"required": [
+											"type",
+											"data",
+											"mimeType"
+										],
+										"properties": {
+											"type": {
+												"type": "string",
+												"const": "image"
+											},
+											"data": {
+												"type": "string"
+											},
+											"mimeType": {
+												"type": "string"
+											}
+										},
+										"additionalProperties": false
+									}
+								]
+							}
+						}
+					]
+				},
+				"details": {
+					"x-volt-opaque": "lossless JSON data owned by the entry's producer"
+				},
+				"display": {
+					"type": "boolean"
+				},
+				"startsRun": {
+					"type": "boolean",
+					"const": true
+				}
+			},
+			"additionalProperties": false
 		},
 		"ProjectedPayload.fast_mode_change": {
 			"$ref": "#/$defs/LogEntryPayload.fast_mode_change"
@@ -17367,6 +17436,10 @@
 				},
 				"clientMessageId": {
 					"$ref": "#/$defs/RpcClientMessageId"
+				},
+				"startsRun": {
+					"type": "boolean",
+					"const": true
 				}
 			},
 			"additionalProperties": false
