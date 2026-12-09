@@ -12,6 +12,7 @@ import {
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
+import { getShellPathMapping } from "../../utils/shell-paths.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { getSystemTempDirectory, VOLT_SYSTEM_TEMP_DIR_ENV } from "../session-scratch.ts";
 import { createBackgroundCleanupReceipt } from "./background-cleanup.ts";
@@ -293,6 +294,14 @@ export interface BashToolOptions {
 
 const BASH_UPDATE_THROTTLE_MS = 100;
 
+const BASH_GUIDELINES = [
+	"Give bash a short description when the command's purpose is not obvious from the command alone (pipelines, multi-line scripts, builds, tests, git operations); the user sees it as the call's title above the command.",
+];
+
+/** For an MSYS shell, which silently rewrites a remote path such as `/tmp/x` into a local Windows path. */
+const MSYS_PATH_CONVERSION_GUIDELINE =
+	"bash is MSYS (Git Bash): it rewrites POSIX-looking arguments (/tmp/x, /) into Windows paths when it starts a Windows program. When a path is meant for another machine or container (ssh, scp, docker, kubectl, wsl), prefix that command with MSYS2_ARG_CONV_EXCL='*'; local paths in it then need Windows form, e.g. \"$(cygpath -w /tmp/x)\".";
+
 export function createBashToolDefinition(
 	cwd: string,
 	options?: BashToolOptions,
@@ -301,14 +310,14 @@ export function createBashToolDefinition(
 	const commandPrefix = options?.commandPrefix;
 	const spawnHook = options?.spawnHook;
 	const scratch = options?.scratch;
+	// Only the local shell's kind is known; probing it runs only on Windows, once per shell path and process.
+	const msysShell = options?.operations === undefined && getShellPathMapping(options?.shellPath)?.kind === "msys";
 	return {
 		name: "bash",
 		label: "bash",
 		description: `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, the full output is saved to a temp file. Do not pipe output through tail, head, or sort just to shorten it: they print nothing until the command exits, so a long command looks silent. A command that produces no output for ${DEFAULT_STALL_TIMEOUT_SECONDS}s is killed as hung, so long-running commands do not need a large timeout to be safe.`,
 		promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
-		promptGuidelines: [
-			"Give bash a short description when the command's purpose is not obvious from the command alone (pipelines, multi-line scripts, builds, tests, git operations); the user sees it as the call's title above the command.",
-		],
+		promptGuidelines: msysShell ? [...BASH_GUIDELINES, MSYS_PATH_CONVERSION_GUIDELINE] : [...BASH_GUIDELINES],
 		parameters: bashSchema,
 		async execute(
 			_toolCallId,
