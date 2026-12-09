@@ -275,13 +275,9 @@ export function createReviewAccountingMessage(record: ReviewRunRecord) {
 	};
 }
 
-/** Initial promotion can retain the full public result before durable storage bounds its evidence. */
-export function createReviewSeedMessage(
-	record: ReviewRunRecord,
-	findingIds?: readonly string[],
-	initialResult?: ParsedReview,
-) {
-	const parsed = initialResult ?? record.result;
+/** The review message a fix conversation opens with: the run's durable result, limited to `findingIds` when given. */
+export function createReviewSeedMessage(record: ReviewRunRecord, findingIds?: readonly string[]) {
+	const parsed = record.result;
 	if (!parsed) throw new Error("Review has no validated result to open.");
 	const ids = findingIds === undefined ? undefined : new Set(findingIds);
 	const known = new Set(parsed.findings.map((finding) => finding.id));

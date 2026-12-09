@@ -22,7 +22,6 @@ import {
 import { createExtensionRuntime } from "./extensions/loader.ts";
 import type { SessionIntentResult, ToolDefinition } from "./extensions/types.ts";
 import type { HostedConversation } from "./host/hosted-conversation.ts";
-import { createReviewPromotion } from "./host/review-handoff.ts";
 import type { NewSessionIntentOptions } from "./host/session-intents.ts";
 import type { CustomMessageInput } from "./messages.ts";
 import type { ModelRegistry } from "./model-registry.ts";
@@ -102,8 +101,8 @@ import {
 	type ReviewObservedCoverage,
 	reviewSnapshotToolGuidelines,
 } from "./review-tools.ts";
-import { createEmptyReviewUsage, type ReviewUsageAttempt, ReviewUsageCollector } from "./review-usage.ts";
-import { type ReviewWorkData, reviewWorkInput } from "./review-work.ts";
+import { type ReviewUsageAttempt, ReviewUsageCollector } from "./review-usage.ts";
+import type { ReviewWorkData } from "./review-work.ts";
 import { createAgentSession } from "./sdk.ts";
 import { SessionManager } from "./session-manager.ts";
 import type { SessionUsageProjection, SessionUsageTotals } from "./session-usage.ts";
@@ -1043,25 +1042,6 @@ export function reviewActionIdForTarget(target: ReviewTarget): string {
 
 export function createReviewWorkflowId(): string {
 	return `review:${randomUUID()}`;
-}
-
-/**
- * What a review of `target` reviews, before its snapshot is resolved: the
- * target's kind only, since a ref or number is not validated yet.
- */
-function provisionalReviewTarget(target: ReviewTarget): string {
-	switch (target.kind) {
-		case "uncommitted":
-			return "uncommitted changes";
-		case "branch":
-			return "branch changes";
-		case "branch_uncommitted":
-			return "branch and uncommitted changes";
-		case "pr":
-			return "pull request";
-		case "commit":
-			return "commit";
-	}
 }
 
 /** What a review of `resolution` reviews, as its work names it. */
@@ -2423,255 +2403,6 @@ export function reviewWorkExecution(result: ExecuteReviewWorkflowResult, target:
 	}
 }
 
-async function promoteCompletedReview(
-	options: ReviewWorkflowOptions,
-	resolution: ResolvedReview,
-	result: Extract<ExecuteReviewWorkflowResult, { status: "completed" }>,
-): Promise<Extract<ReviewWorkflowResult, { status: "completed" }>> {
-	const runRecord = result.record;
-	if (!runRecord) throw new Error("Review completed without a durable run record.");
-	const promotion = createReviewPromotion(runRecord, result.parsed, {
-		fastMode: options.session.fastModeEnabled === true,
-	});
-	const newSessionResult = await options.newSession({ setup: (writer) => promotion.setup(writer) });
-	if (newSessionResult.cancelled) await options.session.sendCustomMessage(promotion.message);
-	return {
-		status: "completed",
-		resolution,
-		findingsCount: result.findingsCount,
-		completionStatus: result.completionStatus,
-		sessionSwitchCancelled: newSessionResult.cancelled,
-	};
-}
-
-type ReviewAdmissionStepResult<T> = { status: "completed"; value: T } | { status: "cancelled" };
-
-async function awaitReviewAdmissionStep<T>(
-	signal: AbortSignal | undefined,
-	operation: () => Promise<T> | T,
-): Promise<ReviewAdmissionStepResult<T>> {
-	if (signal?.aborted) return { status: "cancelled" };
-	if (!signal) return { status: "completed", value: await operation() };
-	const activeSignal = signal;
-	return await new Promise<ReviewAdmissionStepResult<T>>((resolve, reject) => {
-		let settled = false;
-		function settle(callback: () => void): void {
-			if (settled) return;
-			settled = true;
-			activeSignal.removeEventListener("abort", onAbort);
-			callback();
-		}
-		function onAbort(): void {
-			settle(() => resolve({ status: "cancelled" }));
-		}
-		activeSignal.addEventListener("abort", onAbort, { once: true });
-		if (activeSignal.aborted) {
-			onAbort();
-			return;
-		}
-		try {
-			void Promise.resolve(operation()).then(
-				(value) => settle(() => resolve({ status: "completed", value })),
-				(error: unknown) => settle(() => reject(error)),
-			);
-		} catch (error) {
-			settle(() => reject(error));
-		}
-	});
-}
-
-/** How an interactive review's work ended, for the caller waiting on it. */
-type ReviewWorkflowEnd =
-	| { status: "cancelled"; resolution?: ResolvedReview }
-	| { status: "failed"; error: Error }
-	| {
-			status: "completed";
-			resolution: ResolvedReview;
-			result: Extract<ExecuteReviewWorkflowResult, { status: "completed" }>;
-	  };
-
-/**
- * Run a review as the conversation's `review` work and promote its findings
- * to a new session. The work starts before the snapshot is resolved, so
- * every client sees and may cancel the review while it prepares; the
- * caller's hooks signal (the local UI) cancels it too. Preparation,
- * confirmation, and execution run in the work's executor; a completed
- * review is promoted once its work finished.
- */
-export async function runReviewWorkflow(options: ReviewWorkflowOptions): Promise<ReviewWorkflowResult> {
-	assertReviewCanStart(options.session);
-	let hooks: ReviewWorkflowHooks | undefined;
-	let prepared: PreparedReviewWorkflow | undefined;
-	let cancelFromLocalUi: (() => void) | undefined;
-	try {
-		const workId = createReviewWorkflowId();
-		hooks = await options.createHooks?.(workId);
-		if (hooks?.signal?.aborted) return { status: "cancelled" };
-		const admitted = hooks;
-		const startedAt = Date.now();
-		const ended = Promise.withResolvers<ReviewWorkflowEnd>();
-		const execute = async (ctx: WorkContext): Promise<WorkExecution> => {
-			const signal = ctx.signal;
-			ctx.progress({ text: "Preparing review" });
-			let executable: PreparedReviewWorkflow;
-			try {
-				executable = await prepareReviewWorkflow({
-					target: options.target,
-					controls: options.controls,
-					...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
-					workflowId: workId,
-					startedAt,
-					cwd: options.cwd,
-					settingsManager: options.settingsManager,
-					modelRegistry: options.session.modelRegistry,
-					currentModel: options.session.model,
-					sessionManager: options.session.sessionWriter?.sessionManager,
-					requireProjectTrust: options.requireProjectTrust,
-					signal,
-					// Preparation reports its stage as the work's progress, which every client sees.
-					onProgress: (message) => {
-						ctx.progress({ text: message });
-						admitted?.onProgress?.(message);
-					},
-				});
-			} catch (error) {
-				if (error instanceof ReviewPreparationCancelledError || signal.aborted) {
-					ended.resolve({ status: "cancelled" });
-					return { outcome: "cancelled" };
-				}
-				ended.resolve({ status: "failed", error: error instanceof Error ? error : new Error(String(error)) });
-				return { outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE };
-			}
-			prepared = executable;
-			const { resolution, controls, incrementalPlan, model } = executable;
-			const cancelPrepared = async (): Promise<WorkExecution> => {
-				const record = createReviewRunRecord({
-					workflowId: workId,
-					workflowAction: executable.action,
-					startedAt,
-					snapshot: resolution,
-					controls,
-					status: "cancelled",
-					usage: createEmptyReviewUsage(),
-					incrementalPlan,
-				});
-				if (options.session.sessionWriter) await appendReviewRunDurably(options.session.sessionWriter, record);
-				ended.resolve({ status: "cancelled", resolution });
-				return { outcome: "cancelled" };
-			};
-			if (signal.aborted) return await cancelPrepared();
-			if (options.requireConfirmation) {
-				const confirmation = await awaitReviewAdmissionStep(signal, () =>
-					options.confirm?.({
-						title: "Review changes",
-						message: createReviewConfirmationMessage(resolution),
-						resolution,
-						signal,
-					}),
-				);
-				if (confirmation.status === "cancelled" || !confirmation.value) return await cancelPrepared();
-			}
-			if (signal.aborted) return await cancelPrepared();
-			if (executable.modelWarning) options.onReviewModelWarning?.(executable.modelWarning);
-			if (executable.verifierModelWarning) options.onReviewModelWarning?.(executable.verifierModelWarning);
-			try {
-				assertReviewCanStart(options.session);
-				const preparation = await awaitReviewAdmissionStep(signal, () => admitted?.onPrepared?.(resolution, model));
-				if (preparation.status === "cancelled" || signal.aborted) return await cancelPrepared();
-			} catch (error) {
-				if (signal.aborted) return await cancelPrepared();
-				const record = createReviewRunRecord({
-					workflowId: workId,
-					workflowAction: executable.action,
-					startedAt,
-					snapshot: resolution,
-					controls,
-					status: "failed",
-					usage: createEmptyReviewUsage(),
-					errorMessage: resolution.codeHostContext
-						? REMOTE_REVIEW_FAILURE_MESSAGE
-						: error instanceof Error
-							? error.message
-							: String(error),
-					incrementalPlan,
-				});
-				if (options.session.sessionWriter) await appendReviewRunDurably(options.session.sessionWriter, record);
-				ended.resolve({ status: "failed", error: error instanceof Error ? error : new Error(String(error)) });
-				return { outcome: "failed", error: record.errorMessage ?? REMOTE_REVIEW_FAILURE_MESSAGE };
-			}
-			let result: ExecuteReviewWorkflowResult;
-			try {
-				result = await executeReviewWorkflow({
-					prepared: executable,
-					cwd: options.cwd,
-					agentDir: options.agentDir,
-					authStorage: options.authStorage,
-					modelRegistry: options.session.modelRegistry,
-					settingsManager: options.settingsManager,
-					sessionWriter: options.session.sessionWriter,
-					thinkingLevel: options.session.thinkingLevel,
-					fastModeEnabled: options.session.fastModeEnabled,
-					parentResourceLoader: options.session.resourceLoader,
-					tools: options.tools,
-					signal,
-					onProgress: admitted?.onProgress,
-					onSessionEvent: admitted?.onSessionEvent,
-					onUsage: admitted?.onUsage,
-					onDiagnosticRetentionWarning: options.onDiagnosticRetentionWarning,
-					passes: options.session.reviewPasses,
-					work: ctx,
-				});
-			} catch (error) {
-				const message = error instanceof Error ? error.message : String(error);
-				ended.resolve({ status: "failed", error: new Error(`Review failed: ${message}`) });
-				return { outcome: "failed", error: message };
-			}
-			if (result.status === "cancelled") {
-				ended.resolve({ status: "cancelled", resolution });
-			} else if (result.status === "failed") {
-				ended.resolve({ status: "failed", error: new Error(`Review failed: ${result.errorMessage}`) });
-				return { outcome: "failed", error: result.record?.errorMessage ?? REMOTE_REVIEW_FAILURE_MESSAGE };
-			} else {
-				ended.resolve({ status: "completed", resolution, result });
-			}
-			return reviewWorkExecution(result, reviewWorkTarget(resolution));
-		};
-		await options.work.start(
-			"review",
-			reviewWorkInput(reviewActionIdForTarget(options.target), provisionalReviewTarget(options.target)),
-			async (ctx) => {
-				try {
-					return await execute(ctx);
-				} catch (error) {
-					// A failure that escaped the stages above still ends the review for its caller.
-					ended.resolve({ status: "failed", error: error instanceof Error ? error : new Error(String(error)) });
-					throw error;
-				}
-			},
-			{ workId },
-		);
-		const cancel = (): void => {
-			void options.work.cancel(workId).catch(() => undefined);
-		};
-		cancelFromLocalUi = cancel;
-		hooks?.signal?.addEventListener("abort", cancel, { once: true });
-		if (hooks?.signal?.aborted) cancel();
-		const end = await ended.promise;
-		// The review's finish is written before its findings leave this conversation.
-		await options.work.settled(workId);
-		if (end.status === "cancelled") return end;
-		if (end.status === "failed") throw end.error;
-		return await promoteCompletedReview(options, end.resolution, end.result);
-	} finally {
-		if (cancelFromLocalUi) hooks?.signal?.removeEventListener("abort", cancelFromLocalUi);
-		try {
-			hooks?.cleanup?.();
-		} finally {
-			await prepared?.resolution.dispose();
-		}
-	}
-}
-
 export function formatReviewWorkflowSummary(result: {
 	findingsCount?: number;
 	completionStatus?: ParsedReview["completionStatus"];
@@ -2681,9 +2412,4 @@ export function formatReviewWorkflowSummary(result: {
 	if (result.findingsCount === undefined) return "Review complete.";
 	if (result.findingsCount === 0) return "Review complete: no issues found.";
 	return `Review complete: ${result.findingsCount} finding${result.findingsCount === 1 ? "" : "s"}.`;
-}
-
-function assertReviewCanStart(session: Pick<ReviewWorkflowSession, "isBusy" | "isStreaming" | "isCompacting">): void {
-	if ((session.isBusy ?? session.isStreaming) || session.isCompacting)
-		throw new Error("Wait for the current response to finish before starting a review.");
 }
