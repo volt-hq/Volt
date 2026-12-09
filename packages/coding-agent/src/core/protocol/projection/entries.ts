@@ -21,6 +21,7 @@
 import {
 	type ClientInputQueuedEntryPayload,
 	type ClientInputReceiptEntryPayload,
+	type CustomMessageEntryPayload,
 	type FoldEntry,
 	type ProjectedEntry,
 	type TranscriptItem,
@@ -214,7 +215,16 @@ function projectEnvelope(
 			payload = {
 				message: entry.message,
 				...(entry.clientMessageId === undefined ? {} : { clientMessageId: entry.clientMessageId }),
+				...(entry.startsRun ? { startsRun: true } : {}),
 			};
+		} else if (entry.type === "custom_message") {
+			payload = {
+				customType: entry.customType,
+				content: entry.content,
+				display: entry.display,
+				...(entry.details === undefined ? {} : { details: entry.details }),
+				...(entry.startsRun ? { startsRun: true } : {}),
+			} satisfies CustomMessageEntryPayload & { startsRun?: true };
 		} else if (entry.type === "leaf") {
 			payload = { targetId: visibleAncestor(entry.targetId, source, projection) };
 		} else if (projection.fidelity === "transcript" && entry.type === "client_input_receipt") {

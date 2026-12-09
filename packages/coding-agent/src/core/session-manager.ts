@@ -188,6 +188,8 @@ export interface SessionMessageEntry extends SessionEntryBase {
 	message: AgentMessage;
 	/** Client input identity of a client-submitted user message, stored beside the message. */
 	clientMessageId?: string;
+	/** Set on the message that started a run: the first message the run delivered. */
+	startsRun?: true;
 }
 
 export type ClientInputCommand = ProtocolClientInputCommand;
@@ -331,6 +333,8 @@ export interface LeafEntry extends SessionEntryBase, LeafEntryPayload {
  */
 export interface CustomMessageEntry extends SessionEntryBase, CustomMessageEntryPayload {
 	type: "custom_message";
+	/** Set on the custom message that started a run (one sent to trigger a turn). */
+	startsRun?: true;
 }
 
 /**

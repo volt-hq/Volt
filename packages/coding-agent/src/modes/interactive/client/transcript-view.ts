@@ -139,11 +139,12 @@ interface Turn {
 	failedToolCalls: number;
 	thinking: boolean;
 	/**
-	 * How it ended: in a reply with text; stopped (an error, an abort, or no text); cut off by a user message; or not
-	 * yet. An error or abort the run recovered from, by a retry or a compaction, does not end it: the assistant message
-	 * after it, with no user message between, goes on in the same turn.
+	 * How it ended: in a reply with text; stopped (an error, an abort, or no text); with its run after a tool call, as
+	 * a tool that stops the run ends it (the next run's first message says so); cut off by a user message sent while
+	 * its run went on; or not yet. An error or abort the run recovered from, by a retry or a compaction, does not end
+	 * it: the assistant message after it, with no user message between, goes on in the same turn.
 	 */
-	ending: "reply" | "stopped" | "continued" | "open";
+	ending: "reply" | "stopped" | "ended" | "continued" | "open";
 }
 
 function hasThinking(message: AssistantMessage): boolean {
@@ -157,6 +158,11 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 	let previous: ProjectedEntry | undefined;
 	for (const entry of entries) {
 		const message = entry.type === "message" ? entry.payload?.message : undefined;
+		if ((entry.type === "message" || entry.type === "custom_message") && entry.payload?.startsRun) {
+			// Another run starts: the turn of the run before ended, without a reply if it was still open.
+			if (current?.ending === "open") current.ending = "ended";
+			current = undefined;
+		}
 		if (message?.role === "user") {
 			if (current?.ending === "open") current.ending = "continued";
 			current = undefined;
@@ -420,7 +426,8 @@ export class TranscriptView {
 			const turn = turns[index]!;
 			const running = runStart !== undefined && Date.parse(turn.end) >= runStart;
 			const collapse: boolean =
-				!running && (turn.ending === "reply" || (turn.ending === "continued" && collapseNext));
+				!running &&
+				(turn.ending === "reply" || turn.ending === "ended" || (turn.ending === "continued" && collapseNext));
 			collapseNext = collapse;
 			if (collapse && (turn.toolCalls > 0 || turn.thinking)) folding.push(turn);
 		}

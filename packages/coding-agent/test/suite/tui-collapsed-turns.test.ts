@@ -4,7 +4,8 @@
  * the reply show as one summary row between the prompt and the reply. A
  * running, aborted, or failed turn stays expanded, but an error the run
  * retried past stays part of the turn that folds; a user message starts
- * another turn; `app.turns.expand` expands every folded turn; the
+ * another turn, and so does the message that starts another run, after a run
+ * a tool stopped; `app.turns.expand` expands every folded turn; the
  * `collapseFinishedTurns` setting turns folding off. Regular mode shows every
  * row, and `/transcript` folds as fullscreen does.
  */
@@ -18,8 +19,10 @@ import {
 	fauxToolCall,
 	type Usage,
 } from "@hansjm10/volt-ai";
+import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
+import type { ExtensionFactory } from "../../src/core/extensions/types.ts";
 import { createTuiHarness, type TuiHarness, type TuiModeFixture } from "./tui-harness.ts";
 
 type ModeAccess = { renderer: { readonly mode: "regular" | "fullscreen" } };
@@ -97,9 +100,13 @@ async function start(
 		tuiMode?: "regular" | "fullscreen";
 		settings?: Record<string, unknown>;
 		before?: (session: AgentSession) => Promise<void>;
+		extension?: ExtensionFactory;
 	} = {},
 ): Promise<{ harness: TuiHarness; tui: TuiModeFixture; session: AgentSession }> {
-	const harness = await createTuiHarness({ globalSettings: { ...SETTINGS, ...options.settings } });
+	const harness = await createTuiHarness({
+		globalSettings: { ...SETTINGS, ...options.settings },
+		...(options.extension === undefined ? {} : { extension: options.extension }),
+	});
 	harnesses.push(harness);
 	await options.before?.(harness.startup.session);
 	const tui = await harness.startMode({ tuiMode: options.tuiMode ?? "fullscreen", columns: 100, rows: 40 });
@@ -237,6 +244,51 @@ describe("finished turns in fullscreen", () => {
 		expect(shown.indexOf("Worked for")).toBeLessThan(steer);
 		expect(shown.lastIndexOf("Worked for")).toBeGreaterThan(steer);
 		expect(shown.lastIndexOf("Worked for")).toBeLessThan(shown.indexOf("Steered answer."));
+	});
+
+	it("folds a run a tool stopped apart from the run a custom message started after it", async () => {
+		// Like submit_plan, then approving the plan: the tool stops the run, and a custom message starts the next.
+		const { harness, tui, session } = await start({
+			extension: (volt) => {
+				volt.registerTool({
+					name: "submit_work",
+					label: "submit work",
+					description: "Submits the work and stops the run",
+					parameters: Type.Object({}),
+					execute: async () => ({ content: [{ type: "text", text: "submitted" }], disposition: "stop" }),
+				});
+			},
+		});
+		harness.faux.setResponses([
+			fauxAssistantMessage([fauxThinking("planning the work"), fauxToolCall("bash", { command: "echo plan" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxToolCall("submit_work", {})], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("bash", { command: "sleep 2; echo exec" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxText("Executed.")]),
+		]);
+		await session.prompt("plan the work");
+		await session.waitForIdle();
+		await waitForScreen(tui, "plan the work", "$ echo plan");
+
+		const run = session.sendCustomMessage(
+			{ customType: "execute", content: "Execute the approved work.", display: true },
+			{ triggerTurn: true },
+		);
+		// While the next run goes on, the run the tool stopped is folded on its own.
+		const running = await waitForScreen(tui, "2 tool calls", "● $ sleep 2; echo exec");
+		expect(running).not.toContain("$ echo plan");
+		expect(running).not.toContain("planning the work");
+		await run;
+		await session.waitForIdle();
+
+		const shown = await waitForScreen(tui, "2 tool calls", "1 tool call", "Executed.");
+		for (const hidden of ["$ echo plan", "planning the work", "echo exec"]) expect(shown).not.toContain(hidden);
+		const custom = shown.indexOf("Execute the approved work.");
+		expect(custom).toBeGreaterThan(-1);
+		expect(shown.indexOf("2 tool calls")).toBeLessThan(custom);
+		expect(shown.indexOf("1 tool call")).toBeGreaterThan(custom);
+		expect(shown.indexOf("1 tool call")).toBeLessThan(shown.indexOf("Executed."));
 	});
 
 	it("keeps notices and custom messages of a folded turn in view", async () => {

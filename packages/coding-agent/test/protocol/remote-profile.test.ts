@@ -177,6 +177,9 @@ describe("protocol server on the remote profile", () => {
 		const wire = JSON.stringify(device.frames);
 		expect(wire).not.toContain(workspace);
 		expect(wire).not.toMatch(/Signature"/);
+		// The prompt started the run; strict app builds do not know the mark, so it stays local.
+		expect(conversation.session.sessionManager.getEntries().some((entry) => "startsRun" in entry)).toBe(true);
+		expect(wire).not.toContain("startsRun");
 	});
 
 	it("sends the conversation's work directory, its host path as it is, only to a device whose hello asks for it", async () => {
