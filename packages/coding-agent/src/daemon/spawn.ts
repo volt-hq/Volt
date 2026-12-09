@@ -7,7 +7,7 @@ import { type ControlSocketProbe, probeControlSocket } from "./control-server.ts
 import { readDaemonLockOwner } from "./daemon-lock.ts";
 import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./main.ts";
 import { type DaemonPaths, ensureDaemonDirs, getDaemonPaths } from "./paths.ts";
-import { verifyPidfileProcess } from "./process-identity.ts";
+import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
 import { type InvalidVoltdStateFile, inspectVoltdStateFiles } from "./state.ts";
 
 // Source loading alone can take ~30s on metadata-heavy filesystems.
@@ -472,14 +472,18 @@ export async function ensureDaemonRunning(
 	if (probe.state === "unresponsive" || probe.state === "access-denied") {
 		const paths = getDaemonPaths(agentDir);
 		const pidfile = readPidfile(paths.pidfilePath);
-		if (pidfile?.socketPath === probe.socketPath && (await verifyPidfileProcess(pidfile)) === "match") {
-			return {
-				...probe,
-				spawned: false,
-				...(probe.state === "access-denied"
-					? { error: describeDaemonAccessDenied(pidfile.pid, probe.socketPath) }
-					: {}),
-			};
+		if (pidfile?.socketPath === probe.socketPath) {
+			if (probe.state === "unresponsive" && (await verifyPidfileProcess(pidfile)) === "match") {
+				return { ...probe, spawned: false };
+			}
+			// A daemon that refuses this process usually runs elevated or as another user, so its
+			// command line is often unreadable. Accept the same evidence the startup lock treats as held.
+			if (probe.state === "access-denied") {
+				const identity = await verifyVoltdProcessIdentity(pidfile);
+				if (identity === "match" || identity === "unknown") {
+					return { ...probe, spawned: false, error: describeDaemonAccessDenied(pidfile.pid, probe.socketPath) };
+				}
+			}
 		}
 	}
 	if (probe.state === "shutting-down") {

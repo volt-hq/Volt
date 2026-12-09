@@ -7,7 +7,7 @@ import { handleDaemonCommand } from "../../../src/daemon/cli.ts";
 import { probeControlSocket } from "../../../src/daemon/control-server.ts";
 import { VOLTD_EXIT_STARTUP_CONTENDED } from "../../../src/daemon/main.ts";
 import { getDaemonPaths } from "../../../src/daemon/paths.ts";
-import { verifyPidfileProcess } from "../../../src/daemon/process-identity.ts";
+import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "../../../src/daemon/process-identity.ts";
 import { type EnsureDaemonResult, ensureDaemonRunning, spawnDetachedDaemon } from "../../../src/daemon/spawn.ts";
 import { DaemonConnector } from "../../../src/modes/interactive/daemon-connector.ts";
 import { createHarness, type Harness } from "../harness.ts";
@@ -23,8 +23,12 @@ vi.mock("../../../src/daemon/control-server.ts", async (importOriginal) => ({
 }));
 
 vi.mock("../../../src/daemon/process-identity.ts", async (importOriginal) => ({
-	...(await importOriginal<{ verifyPidfileProcess: typeof verifyPidfileProcess }>()),
+	...(await importOriginal<{
+		verifyPidfileProcess: typeof verifyPidfileProcess;
+		verifyVoltdProcessIdentity: typeof verifyVoltdProcessIdentity;
+	}>()),
 	verifyPidfileProcess: vi.fn(),
+	verifyVoltdProcessIdentity: vi.fn(),
 }));
 
 class DaemonChild extends childProcess.ChildProcess {
@@ -75,6 +79,7 @@ beforeEach(async () => {
 				: { kind: "no-listener", cause: "not-found" },
 		);
 	vi.mocked(verifyPidfileProcess).mockReset().mockResolvedValue("match");
+	vi.mocked(verifyVoltdProcessIdentity).mockReset().mockResolvedValue("match");
 	process.exitCode = 0;
 });
 
@@ -97,6 +102,35 @@ describe("#1216 a running daemon that refuses this terminal's connections", () =
 			error: expect.stringContaining(`The Volt daemon (pid ${RUNNING_PID}) is running, but this`),
 		});
 		expect(childProcess.spawn).not.toHaveBeenCalled();
+	});
+
+	it("spawns no second daemon when its command line is unreadable to this process", async () => {
+		publishRunningDaemon();
+		vi.mocked(verifyPidfileProcess).mockResolvedValue("mismatch");
+		vi.mocked(verifyVoltdProcessIdentity).mockResolvedValue("unknown");
+		const spawnDetached = vi.fn(spawnDetachedDaemon);
+		const result = await ensureDaemonRunning(harness.tempDir, { spawnDetachedDaemon: spawnDetached });
+		expect(result).toMatchObject({
+			state: "access-denied",
+			pid: RUNNING_PID,
+			spawned: false,
+			error: expect.stringContaining(`The Volt daemon (pid ${RUNNING_PID}) is running, but this`),
+		});
+		expect(spawnDetached).not.toHaveBeenCalled();
+	});
+
+	it.each(["mismatch", "gone"] as const)("starts a daemon when the pidfile process is %s", async (identity) => {
+		publishRunningDaemon();
+		vi.mocked(verifyVoltdProcessIdentity).mockResolvedValue(identity);
+		const spawnDetached = vi.fn(async () => ({
+			ok: false as const,
+			state: "not-running" as const,
+			socketPath: PUBLISHED_ENDPOINT,
+			error: "spawn attempted",
+		}));
+		const result = await ensureDaemonRunning(harness.tempDir, { spawnDetachedDaemon: spawnDetached });
+		expect(spawnDetached).toHaveBeenCalledOnce();
+		expect(result).toMatchObject({ spawned: true, error: "spawn attempted" });
 	});
 
 	it("stops waiting on a contended start once the lock owner is the published daemon", async () => {
