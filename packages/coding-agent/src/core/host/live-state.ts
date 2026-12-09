@@ -50,12 +50,13 @@ import {
 	LIVE_KEYED_KINDS,
 	LIVE_PATCHABLE_KINDS,
 	LIVE_SINGLETON_KINDS,
+	LIVE_VALUE_SCHEMAS,
 	type LiveCommit,
 	type LiveFoldState,
 	type LiveItem,
 	LivePatchItemSchema,
 	type LiveValue,
-	LiveValueSchema,
+	type LiveValueKind,
 	liveStreamingItems,
 	patchLiveValue,
 	type UiNodeFormField,
@@ -157,13 +158,23 @@ interface AttachedClient {
 
 const IDENTIFIER_MAX_UTF8_BYTES = 256;
 
-let liveValueValidator: Validator | undefined;
+const liveValueValidators = new Map<LiveValueKind, Validator>();
 let livePatchValidator: Validator | undefined;
 let hostResponseValidator: Validator | undefined;
 
+/**
+ * Check `value` against its own kind's schema, compiled on first use: compiling the whole union cost a worker
+ * about 60 ms before its first conversation, almost all of it for kinds that conversation may never publish.
+ */
 function isLiveValue(value: LiveValue): boolean {
-	liveValueValidator ??= Compile(LiveValueSchema);
-	return liveValueValidator.Check(value);
+	const kind = value.kind;
+	if (!Object.hasOwn(LIVE_VALUE_SCHEMAS, kind)) return false;
+	let validator = liveValueValidators.get(kind);
+	if (!validator) {
+		validator = Compile(LIVE_VALUE_SCHEMAS[kind]);
+		liveValueValidators.set(kind, validator);
+	}
+	return validator.Check(value);
 }
 
 function isLivePatch(item: LiveItem): boolean {

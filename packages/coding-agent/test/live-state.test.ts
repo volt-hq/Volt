@@ -82,6 +82,10 @@ describe("LiveState keyed values", () => {
 		expect(() => live.set("ext_status/ci/k", status(3))).toThrow(TypeError);
 		expect(() => live.set("ext_title", { kind: "ext_title", title: "x" } as unknown as LiveValue)).toThrow(TypeError);
 		expect(() =>
+			live.set("work/w1", { kind: "work", workId: "w1", output: { bytes: -1 } } as unknown as LiveValue),
+		).toThrow(TypeError);
+		expect(() => live.set("phase", { kind: "phase", workId: "w1" } as unknown as LiveValue)).toThrow(TypeError);
+		expect(() =>
 			live.set("host_request/x", { kind: "host_request", requestId: "x", request: confirm } as LiveValue),
 		).toThrow(TypeError);
 		expect(() => live.clear("host_request/x")).toThrow(TypeError);
