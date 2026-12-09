@@ -1296,6 +1296,109 @@ describe("durable review state", () => {
 		expect(run.result?.findings[0]?.changeLocation.path).toBe(long);
 	});
 
+	/** A finding at the report schemas' field limits: 4,000-character body, 12 evidence locations. */
+	function schemaMaximalFinding(index: number): ReviewFinding {
+		const marker = (label: string, length: number) => `${`${label}-${index}-`.padEnd(length - 4, "x")}-end`;
+		return finding({
+			id: `long-${index}`,
+			fingerprint: String(index % 10).repeat(64),
+			title: marker("title", 200),
+			body: marker("body", 4_000),
+			trigger: marker("trigger", 1_000),
+			impact: marker("impact", 1_000),
+			evidenceLocations: Array.from({ length: 12 }, (_, line) => ({
+				path: "src/value.ts",
+				side: "head" as const,
+				startLine: line + 1,
+				endLine: line + 1,
+			})),
+			verification: {
+				outcome: "accepted",
+				method: marker("method", 1_000),
+				rationale: marker("rationale", 2_000),
+				confidence: 0.9,
+			},
+		});
+	}
+
+	function recordOf(parsed: ParsedReview): ReviewRunRecord {
+		return createReviewRunRecord({
+			workflowId: "review:long-findings",
+			workflowAction: "review.branch",
+			startedAt: 1,
+			endedAt: 2,
+			snapshot: snapshot("long-findings-blob"),
+			controls: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
+			status: "completed",
+			result: parsed,
+		});
+	}
+
+	it("keeps schema-maximal findings and follow-ups verbatim through restart and into the fix conversation", async () => {
+		const root = join(tmpdir(), `volt-review-long-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(root, { recursive: true });
+		directories.push(root);
+		const manager = await SessionManager.create(root, join(root, "sessions"));
+		const parsed = result([schemaMaximalFinding(0)]);
+		parsed.followUps = [
+			{
+				id: "follow-up-1",
+				fingerprint: "f".repeat(64),
+				title: "t".repeat(200),
+				body: `${"f".repeat(3_996)}-end`,
+				category: "correctness",
+				priority: 2,
+				location: { path: "src/value.ts", side: "head", startLine: 1, endLine: 1 },
+				verification: { method: "m".repeat(1_000), rationale: "r".repeat(2_000), confidence: 0.8 },
+			},
+		];
+		const run = recordOf(parsed);
+		expect(run.result?.findings).toEqual(parsed.findings);
+		expect(run.result?.followUps).toEqual(parsed.followUps);
+		await appendReviewRunDurably(manager.logWriter, run);
+		const ref = manager.getSessionRef()!;
+		await manager.closePersistence();
+		const restored = getReviewRun(await SessionManager.open(ref), run.runId)!;
+		expect(restored.result?.findings).toEqual(parsed.findings);
+		const { content, details } = createReviewSeedMessage(restored);
+		const original = parsed.findings[0]!;
+		for (const text of [
+			original.body,
+			original.trigger,
+			original.impact,
+			original.verification.method,
+			original.verification.rationale,
+		])
+			expect(content).toContain(text);
+		expect(content.match(/^Evidence: /gm)).toHaveLength(12);
+		expect(details.findings).toEqual([original]);
+	});
+
+	it("compacts coverage before findings when a record exceeds its byte bound", () => {
+		const parsed = result([schemaMaximalFinding(0)]);
+		parsed.coverage.commandsRun = Array.from({ length: 500 }, (_, index) => `${index}-${"c".repeat(990)}`);
+		parsed.coverage.uncheckedAreas = Array.from({ length: 500 }, (_, index) => `${index}-${"u".repeat(990)}`);
+		const run = recordOf(parsed);
+		expect(run.result?.findings).toEqual(parsed.findings);
+		expect(run.result?.coverage.commandsRun).toHaveLength(10);
+		expect(run.result?.coverage.residualRisk).toEqual([
+			"Durable coverage details were compacted to the host persistence bound.",
+		]);
+	});
+
+	it("truncates finding text only when findings alone exceed the byte bound, and says so", () => {
+		const findings = Array.from({ length: 50 }, (_, index) => schemaMaximalFinding(index));
+		for (const item of findings) item.body = `${"é".repeat(3_996)}-end`;
+		const run = recordOf(result(findings));
+		expect(run.result?.findings).toHaveLength(50);
+		expect(run.result?.findings[0]?.body.endsWith("…")).toBe(true);
+		expect(run.result?.findings[0]?.evidenceLocations).toEqual([]);
+		expect(run.result?.coverage.residualRisk).toContain(
+			"Durable finding text was compacted to the host persistence bound.",
+		);
+		expect(createReviewSeedMessage(run).content).toContain("Durable finding text was compacted");
+	});
+
 	it("records bounded run snapshots through the host record builder", () => {
 		const built = createReviewRunRecord({
 			workflowId: "review:test",
