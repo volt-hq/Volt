@@ -118,6 +118,8 @@ export type ControlSocketProbe =
 			protocolVersion?: number;
 	  }
 	| { kind: "unresponsive"; error?: string }
+	/** Something listens, but the OS refused this process a connection (EACCES; EPERM for a Windows pipe's DACL). */
+	| { kind: "denied"; error?: string }
 	| { kind: "no-listener"; cause: "not-found" | "refused" | "reset" | "error"; error?: string };
 
 const connectionResources = new WeakMap<ControlConnection, { closed: boolean; releases: Set<() => void> }>();
@@ -488,7 +490,8 @@ export async function startControlServer(options: ControlServerOptions): Promise
 
 /**
  * Probe an existing socket with a status request. The result distinguishes a
- * provably dead/stale path from a live daemon that answered but rejected us;
+ * provably dead/stale path from a live daemon that answered but rejected us,
+ * and from a listener the OS does not let this process reach (denied);
  * callers must only unlink a socket after a no-listener result. With
  * `authToken`, only an endpoint that proves it holds the token reads as
  * healthy or as refusing; any other answer is unresponsive.
@@ -502,8 +505,11 @@ export async function probeControlSocket(
 		let settled = false;
 		let connected = false;
 		let lastError: Error | undefined;
-		const classifyNoListener = (error: Error | undefined): ControlSocketProbe => {
+		const classifyConnectError = (error: Error | undefined): ControlSocketProbe => {
 			const code = error instanceof Error && "code" in error ? (error as NodeJS.ErrnoException).code : undefined;
+			if (code === "EACCES" || code === "EPERM") {
+				return { kind: "denied", ...(error ? { error: error.message } : {}) };
+			}
 			if (code === "ENOENT") {
 				return { kind: "no-listener", cause: "not-found", ...(error ? { error: error.message } : {}) };
 			}
@@ -543,13 +549,13 @@ export async function probeControlSocket(
 		let acked = false;
 		socket.on("error", (error) => {
 			lastError = error instanceof Error ? error : new Error(String(error));
-			settle(connected ? { kind: "unresponsive", error: lastError.message } : classifyNoListener(lastError));
+			settle(connected ? { kind: "unresponsive", error: lastError.message } : classifyConnectError(lastError));
 		});
 		socket.on("close", () => {
 			settle(
 				connected
 					? { kind: "unresponsive", ...(lastError ? { error: lastError.message } : {}) }
-					: classifyNoListener(lastError),
+					: classifyConnectError(lastError),
 			);
 		});
 		socket.on("connect", () => {

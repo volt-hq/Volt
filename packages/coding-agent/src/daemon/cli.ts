@@ -20,6 +20,8 @@ import { installDaemonService, refreshDaemonService, uninstallDaemonService } fr
 import {
 	classifyPublishedDaemonGeneration,
 	DAEMON_SHUTDOWN_TIMEOUT_MS,
+	type DaemonProbeResult,
+	describeDaemonAccessDenied,
 	ensureDaemonRunning,
 	probeDaemon,
 	waitForDaemonExit,
@@ -54,10 +56,11 @@ Commands:
 `);
 }
 
-async function requestStatus(agentDir: string): Promise<StatusResult | undefined> {
+/** The daemon's status, or the probe that found no healthy daemon to ask. */
+async function requestStatus(agentDir: string): Promise<{ status?: StatusResult; probe: DaemonProbeResult }> {
 	const probe = await probeDaemon(agentDir);
 	if (!probe.healthy) {
-		return undefined;
+		return { probe };
 	}
 	const client = createDaemonClient({
 		socketPath: probe.socketPath,
@@ -68,7 +71,7 @@ async function requestStatus(agentDir: string): Promise<StatusResult | undefined
 	});
 	try {
 		const statusProbe = await client.request({ type: "status" });
-		return statusProbe.type === "status_result" ? statusProbe : undefined;
+		return statusProbe.type === "status_result" ? { status: statusProbe, probe } : { probe };
 	} finally {
 		await client.close();
 	}
@@ -341,7 +344,17 @@ function isDaemonStatusHealthy(status: StatusResult): boolean {
 }
 
 async function daemonStatus(agentDir: string, json: boolean): Promise<void> {
-	const status = await requestStatus(agentDir);
+	const { status, probe } = await requestStatus(agentDir);
+	if (!status && probe.state === "access-denied") {
+		const error = describeDaemonAccessDenied(probe.pid, probe.socketPath);
+		if (json) {
+			console.log(JSON.stringify({ running: true, state: probe.state, pid: probe.pid, error }));
+		} else {
+			console.error(error);
+		}
+		process.exitCode = 1;
+		return;
+	}
 	if (!status) {
 		if (json) {
 			console.log(JSON.stringify({ running: false }));
@@ -396,7 +409,7 @@ async function daemonKeepAwake(agentDir: string, args: string[]): Promise<void> 
 		return;
 	}
 	if (mode === undefined || mode === "status") {
-		const status = await requestStatus(agentDir);
+		const { status } = await requestStatus(agentDir);
 		if (!status) {
 			console.error("voltd is not running");
 			process.exitCode = 1;

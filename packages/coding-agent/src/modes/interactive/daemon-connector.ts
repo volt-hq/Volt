@@ -81,7 +81,13 @@ import {
 } from "../../daemon/control-protocol.ts";
 import { getDaemonPaths } from "../../daemon/paths.ts";
 import { isDaemonServiceProcess } from "../../daemon/service-install.ts";
-import { type DaemonProbeResult, ensureDaemonRunning, probeDaemon, waitForDaemonExit } from "../../daemon/spawn.ts";
+import {
+	type DaemonProbeResult,
+	describeDaemonAccessDenied,
+	ensureDaemonRunning,
+	probeDaemon,
+	waitForDaemonExit,
+} from "../../daemon/spawn.ts";
 import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 
 /** How long after the daemon announced its shutdown the TUI waits for a restart before starting the daemon itself (D16). */
@@ -581,6 +587,11 @@ export class DaemonConnector implements ConversationConnector {
 			throw new ConversationUnavailableError(
 				`The Volt daemon${ensured.version === undefined ? "" : ` (${ensured.version})`} speaks another control protocol (${ensured.protocolVersion ?? "unknown"}; this terminal speaks ${PROTOCOL_VERSION}). ` +
 					"Run `volt daemon restart` to restart it from this installation, then start volt again.",
+			);
+		}
+		if (ensured.state === "access-denied") {
+			throw new ConversationUnavailableError(
+				ensured.error ?? describeDaemonAccessDenied(ensured.pid, ensured.socketPath),
 			);
 		}
 		if (ensured.state === "auth-failed") {

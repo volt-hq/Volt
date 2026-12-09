@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,7 +11,7 @@ import { IROH_REMOTE_ALPN, IROH_REMOTE_HELLO_TYPE } from "../src/core/remote/iro
 import { createDaemonClient } from "../src/daemon/control-client.ts";
 import type { ControlEvent } from "../src/daemon/control-protocol.ts";
 import { createDaemonLogger } from "../src/daemon/log.ts";
-import { readPidfile, runVoltDaemon, VOLTD_EXIT_ALREADY_RUNNING } from "../src/daemon/main.ts";
+import { readPidfile, runVoltDaemon, VOLTD_EXIT_ALREADY_RUNNING, VOLTD_EXIT_BIND_FAILED } from "../src/daemon/main.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import { type RelayLifecycleOwner, RelayRegistry } from "../src/daemon/relay-stream.ts";
 import { type DaemonProbeResult, ensureDaemonRunning, probeDaemon } from "../src/daemon/spawn.ts";
@@ -175,6 +175,68 @@ describe("voltd lifecycle", () => {
 			await client.request({ type: "shutdown" });
 			await client.close();
 			await expect(daemon).resolves.toBe(0);
+		},
+		20_000,
+	);
+
+	// A socket file's mode stands in for a live daemon whose endpoint the OS refuses this process (#1216).
+	const deniableIt = process.platform === "win32" || process.getuid?.() === 0 ? it.skip : it;
+	deniableIt(
+		"leaves a live socket it may not connect to in place instead of unlinking it",
+		async () => {
+			const paths = getDaemonPaths(agentDir);
+			mkdirSync(paths.daemonDir, { recursive: true, mode: 0o700 });
+			const liveListener = createServer((socket) => socket.end("still here"));
+			await new Promise<void>((resolve, reject) => {
+				liveListener.once("error", reject);
+				liveListener.listen(paths.socketPath, () => {
+					liveListener.off("error", reject);
+					resolve();
+				});
+			});
+			let daemon: Promise<number> | undefined;
+			let exited = false;
+			try {
+				chmodSync(paths.socketPath, 0o000);
+				// No pidfile, so only the denied probe stands between the bind retry and an unlink.
+				daemon = runVoltDaemon({ agentDir, foreground: false }).finally(() => {
+					exited = true;
+				});
+				// A daemon that took the socket over serves instead of exiting.
+				await expect.poll(() => exited, { timeout: 10_000 }).toBe(true);
+				await expect(daemon).resolves.toBe(VOLTD_EXIT_BIND_FAILED);
+
+				chmodSync(paths.socketPath, 0o600);
+				const reply = await new Promise<string>((resolve, reject) => {
+					const socket = createConnection(paths.socketPath);
+					let received = "";
+					socket.setEncoding("utf8");
+					socket.on("data", (chunk: string) => {
+						received += chunk;
+					});
+					socket.once("end", () => resolve(received));
+					socket.once("error", reject);
+				});
+				expect(reply).toBe("still here");
+				expect(readFileSync(paths.logPath, "utf8")).toContain("not removing it");
+			} finally {
+				if (daemon && !exited) {
+					const status = await probeDaemon(agentDir);
+					if (status.healthy) {
+						const client = createDaemonClient({
+							socketPath: status.socketPath,
+							client: "cli",
+							version: "test",
+							authToken: status.authToken,
+							reconnect: false,
+						});
+						await client.request({ type: "shutdown" }).catch(() => {});
+						await client.close();
+					}
+					await daemon.catch(() => {});
+				}
+				await new Promise<void>((resolve) => liveListener.close(() => resolve()));
+			}
 		},
 		20_000,
 	);
