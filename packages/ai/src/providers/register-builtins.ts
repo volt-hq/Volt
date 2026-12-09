@@ -120,18 +120,18 @@ let openAICompletionsProviderModulePromise:
 let openAIResponsesProviderModulePromise:
 	| Promise<LazyProviderModule<"openai-responses", OpenAIResponsesOptions, SimpleStreamOptions>>
 	| undefined;
-let bedrockProviderModuleOverride:
-	| LazyProviderModule<"bedrock-converse-stream", BedrockOptions, SimpleStreamOptions>
-	| undefined;
+let bedrockProviderModuleLoader: (() => Promise<BedrockProviderModule>) | undefined;
 let bedrockProviderModulePromise:
 	| Promise<LazyProviderModule<"bedrock-converse-stream", BedrockOptions, SimpleStreamOptions>>
 	| undefined;
 
-export function setBedrockProviderModule(module: BedrockProviderModule): void {
-	bedrockProviderModuleOverride = {
-		stream: module.streamBedrock,
-		streamSimple: module.streamSimpleBedrock,
-	};
+/**
+ * Load the Bedrock provider with `load`, on its first request, instead of importing it by path: a standalone
+ * binary has no provider files to import.
+ */
+export function setBedrockProviderLoader(load: () => Promise<BedrockProviderModule>): void {
+	bedrockProviderModuleLoader = load;
+	bedrockProviderModulePromise = undefined;
 }
 
 async function forwardStream(
@@ -328,10 +328,8 @@ function loadOpenAIResponsesProviderModule(): Promise<
 function loadBedrockProviderModule(): Promise<
 	LazyProviderModule<"bedrock-converse-stream", BedrockOptions, SimpleStreamOptions>
 > {
-	if (bedrockProviderModuleOverride) {
-		return Promise.resolve(bedrockProviderModuleOverride);
-	}
-	bedrockProviderModulePromise ||= importNodeOnlyProvider("./amazon-bedrock.ts").then((module) => {
+	const load = bedrockProviderModuleLoader ?? (() => importNodeOnlyProvider("./amazon-bedrock.ts"));
+	bedrockProviderModulePromise ||= load().then((module) => {
 		const provider = module as BedrockProviderModule;
 		return {
 			stream: provider.streamBedrock,

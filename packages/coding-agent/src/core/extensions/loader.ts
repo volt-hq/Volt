@@ -30,7 +30,6 @@ import type { ExtensionSettingsScope } from "@hansjm10/volt-protocol";
 import * as _bundledVoltProtocol from "@hansjm10/volt-protocol";
 import { EXTENSION_INTENT_NAME_PATTERN, REMOTE_CAPABILITIES, type RemoteCapability } from "@hansjm10/volt-protocol";
 import type { KeyId } from "@hansjm10/volt-tui";
-import { createJiti } from "jiti/static";
 // Static imports of packages that extensions may use.
 // These MUST be static so the standalone bundler includes them.
 // The virtualModules option then makes them available to extensions.
@@ -733,6 +732,9 @@ function createExtensionAPI(
 
 /** Evaluate a module: its namespace, whose default export is the factory and whose `manifest` is a single file's manifest. */
 async function importModule(modulePath: string): Promise<unknown> {
+	// A literal import() so jiti and the Babel it bundles load with the first extension module, not with every
+	// process (AGENTS.md lists this file among the inline-import exceptions).
+	const { createJiti } = await import("jiti/static");
 	const jiti = createJiti(moduleUrl || pathToFileURL(process.execPath).href, {
 		moduleCache: false,
 		// Serve Volt packages and typebox from the host's loaded instances. Without this, a source
