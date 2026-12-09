@@ -323,6 +323,40 @@ describe("finished turns in fullscreen", () => {
 		await waitForScreenWithout(tui, "$ echo alpha");
 	});
 
+	it("refolds at once when /settings changes collapseFinishedTurns, clearing an app.turns.expand override", async () => {
+		const { tui } = await start({ before: finishedTurn });
+		await waitForScreen(tui, "Worked for", "The repo is fine.");
+
+		const toggleSetting = async () => {
+			void tui.submit("/settings");
+			await waitForScreen(tui, "type to search");
+			// (A space would change the highlighted setting: the search is typed without one.)
+			tui.terminal.sendInput("Collapsefinished");
+			await waitForScreenWithout(tui, "Collapse changelog");
+			await waitForScreen(tui, "Collapse finished turns");
+			tui.terminal.sendInput("\r");
+			tui.terminal.sendInput(ESC);
+			await waitForScreenWithout(tui, "Collapse finished turns");
+		};
+
+		await toggleSetting();
+		const off = await waitForScreen(tui, "$ echo alpha", "private reasoning", "The repo is fine.");
+		expect(off).not.toContain("Worked for");
+
+		await toggleSetting();
+		await waitForScreen(tui, "Worked for", "The repo is fine.");
+		await waitForScreenWithout(tui, "$ echo alpha");
+
+		// Changing the setting drops the expand override, so turning it back on folds again.
+		tui.terminal.sendInput(EXPAND_TURNS);
+		await waitForScreen(tui, "$ echo alpha", "The repo is fine.");
+		await toggleSetting();
+		await waitForScreen(tui, "$ echo alpha", "The repo is fine.");
+		await toggleSetting();
+		await waitForScreen(tui, "Worked for", "The repo is fine.");
+		await waitForScreenWithout(tui, "$ echo alpha");
+	});
+
 	it("shows every row with collapseFinishedTurns off", async () => {
 		const { tui } = await start({ settings: { collapseFinishedTurns: false }, before: finishedTurn });
 		const shown = await waitForScreen(tui, "$ echo alpha", "private reasoning", "The repo is fine.");
