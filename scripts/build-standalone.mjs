@@ -632,6 +632,10 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 		platform: "node",
 		format: "cjs",
 		target: "node22",
+		// Ignore tsconfig `paths`, as the npm CLI bundle does. The root tsconfig maps workspace packages to their
+		// sources while packages/agent's tsconfig does not, so files resolved one copy or the other by location
+		// and the binary carried and evaluated both. Resolving through node_modules gives one copy: the built one.
+		tsconfigRaw: { compilerOptions: {} },
 		metafile: true,
 		logLevel: "info",
 		legalComments: "none",
