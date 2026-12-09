@@ -295,6 +295,18 @@ async function startFixture(
 	};
 }
 
+/** The `index`th pairing ticket event once it arrives: events may follow the `pair_started` response. */
+async function pairingTicketEvent(
+	events: readonly ControlEvent[],
+	index: number,
+): Promise<Extract<ControlEvent, { type: "pairing_progress" }> & { ticket: string }> {
+	return await vi.waitFor(() => {
+		const found = events.filter((event) => event.type === "pairing_progress" && event.phase === "ticket")[index];
+		if (found?.type !== "pairing_progress" || found.ticket === undefined) throw new Error("pairing ticket missing");
+		return { ...found, ticket: found.ticket };
+	});
+}
+
 async function status(control: DaemonClient): Promise<Extract<ControlResponse, { type: "status_result" }>> {
 	const result = await control.request({ type: "status" });
 	if (result.type !== "status_result") throw new Error("status missing");
@@ -535,11 +547,7 @@ describe("managed relay credential recovery", () => {
 			expect(await fixture.control.request({ type: "pair_request", workspaceName: "repo" })).toMatchObject({
 				type: "pair_started",
 			});
-			const directTicket = fixture.events.find(
-				(event) => event.type === "pairing_progress" && event.phase === "ticket",
-			);
-			if (directTicket?.type !== "pairing_progress" || !directTicket.ticket)
-				throw new Error("direct ticket missing");
+			const directTicket = await pairingTicketEvent(fixture.events, 0);
 			expect(directTicket.relayAccessUnavailable).toContain("reset is pending");
 			expect(decodeIrohRemoteTicketPayload(directTicket.ticket).relayCredentialClaim).toBeUndefined();
 			expect(claimBody).toBeUndefined();
@@ -566,10 +574,7 @@ describe("managed relay credential recovery", () => {
 			expect(claimBody).toMatchObject({ hostNodeId: HOST, hostRefreshTokenHash: expect.any(String) });
 			exchangeGate.resolve();
 			await expect.poll(async () => (await status(fixture.control)).relayCredential?.state).toBe("active");
-			const ticket = fixture.events.findLast(
-				(event) => event.type === "pairing_progress" && event.phase === "ticket",
-			);
-			if (ticket?.type !== "pairing_progress" || !ticket.ticket) throw new Error("pairing ticket missing");
+			const ticket = await pairingTicketEvent(fixture.events, 1);
 			expect(ticket.relayAccessUnavailable).toBeUndefined();
 			expect(decodeIrohRemoteTicketPayload(ticket.ticket).relayCredentialClaim?.claimId).toBe(CLAIM);
 			// The reset left the direct-only ticket valid: it carries no relay authority.
@@ -626,18 +631,13 @@ describe("managed relay credential recovery", () => {
 			expect(await fixture.control.request({ type: "pair_request", workspaceName: "repo" })).toMatchObject({
 				type: "pair_started",
 			});
-			expect(fixture.events.at(-2)).toMatchObject({
-				type: "pairing_progress",
-				phase: "ticket",
-				relayAccessUnavailable: expect.stringContaining("reset is pending"),
-			});
+			expect((await pairingTicketEvent(fixture.events, 0)).relayAccessUnavailable).toContain("reset is pending");
 			available = true;
 			expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
 			expect(await fixture.control.request({ type: "pair_request", workspaceName: "repo" })).toMatchObject({
 				type: "pair_started",
 			});
-			expect(fixture.events.at(-2)).toMatchObject({ type: "pairing_progress", phase: "ticket" });
-			expect(fixture.events.at(-2)).not.toHaveProperty("relayAccessUnavailable");
+			expect(await pairingTicketEvent(fixture.events, 1)).not.toHaveProperty("relayAccessUnavailable");
 			expect(fixture.native.binds).toBe(1);
 		} finally {
 			exchange.resolve(new Response(null, { status: 410 }));
@@ -791,8 +791,7 @@ describe("managed relay credential recovery", () => {
 				jsonResponse({ claimId: CLAIM, expiresAt: new Date(Date.now() + 600_000).toISOString() }, 201),
 			);
 			expect(await pair).toMatchObject({ type: "pair_started" });
-			const ticket = fixture.events.find((event) => event.type === "pairing_progress" && event.phase === "ticket");
-			if (ticket?.type !== "pairing_progress" || !ticket.ticket) throw new Error("pairing ticket missing");
+			const ticket = await pairingTicketEvent(fixture.events, 0);
 			expect(ticket.relayAccessUnavailable).toContain("reset interrupted");
 			expect(decodeIrohRemoteTicketPayload(ticket.ticket).relayCredentialClaim).toBeUndefined();
 			expect(fixture.readState().pendingPairingTickets).toEqual([
@@ -854,12 +853,8 @@ describe("managed relay credential recovery", () => {
 			expect(await fixture.control.request({ type: "pair_request", workspaceName: "repo" })).toMatchObject({
 				type: "pair_started",
 			});
-			expect(fixture.events).toContainEqual(
-				expect.objectContaining({
-					type: "pairing_progress",
-					phase: "ticket",
-					relayAccessUnavailable: expect.stringContaining("volt remote credential revoke"),
-				}),
+			expect((await pairingTicketEvent(fixture.events, 0)).relayAccessUnavailable).toContain(
+				"volt remote credential revoke",
 			);
 			expect(requests).toEqual(["/v1/tokens/refresh"]);
 			const log = readFileSync(getDaemonPaths(fixture.agentDir).logPath, "utf8");
