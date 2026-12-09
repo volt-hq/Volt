@@ -817,7 +817,10 @@ async function build() {
 					output: basename(seaBlobPath),
 					disableExperimentalSEAWarning: true,
 					useSnapshot: false,
-					useCodeCache: false,
+					// Compile the bundle into a V8 code cache at build time. Every Volt process (TUI, daemon,
+					// conversation worker) otherwise parses and compiles the whole bundle on startup. The cache
+					// only loads on the platform that built it, which holds because each target builds natively.
+					useCodeCache: true,
 				},
 				null,
 				2,
@@ -868,7 +871,7 @@ async function build() {
 			},
 			sea: {
 				useSnapshot: false,
-				useCodeCache: false,
+				useCodeCache: true,
 			},
 			bundleMetafile: basename(metafilePath),
 			binaryLicenseManifest: "binary-license-manifest.json",
