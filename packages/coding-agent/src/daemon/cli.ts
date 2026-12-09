@@ -41,7 +41,7 @@ function printDaemonUsage(): void {
 Commands:
   start                 Start the background daemon (no-op if already running).
   stop                  Ask the daemon to shut down gracefully.
-  status [--json]       Show daemon status; exit 0 only when phone transport and relay access are ready,
+  status [--json]       Show daemon status; exit 0 only when phone transport is ready and relay access has no fault,
                         or when this build has no phone transport.
   restart               Stop then start; persistent state survives.
   regenerate-state      Back up invalid state and regenerate it after confirmation.

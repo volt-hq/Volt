@@ -600,12 +600,13 @@ const explicitAccess = {
 
 /**
  * The intents a worker serving a relayed phone forwards to the daemon
- * (`worker_forward`), which executes them against its own state: push targets, workspace registration and
- * worktrees, keep-awake, the web search key, and device log uploads (written
+ * (`worker_forward`), which executes them against its own state: push targets, managed relay access, workspace
+ * registration and worktrees, keep-awake, the web search key, and device log uploads (written
  * under the workspace and audited there).
  */
 export const RELAY_INTENT_NAMES = [
 	"register_push_target",
+	"request_relay_access",
 	"unregister_workspace",
 	"create_worktree",
 	"set_keep_awake",
@@ -1411,6 +1412,11 @@ export const CONTROL_EVENT_SCHEMAS = {
 		requestId: Type.String(),
 		phase: stringEnum(["ticket", "qr", "waiting", "completed", "failed"]),
 		ticket: Type.Optional(Type.String()),
+		/**
+		 * With `ticket`: why it carries no managed relay claim on a host that uses the managed relay. The
+		 * phone pairs for direct connections only and can turn on relay access later.
+		 */
+		relayAccessUnavailable: Type.Optional(Type.String()),
 		qrLines: Type.Optional(Type.Array(Type.String())),
 		clientNodeId: Type.Optional(Type.String()),
 		error: Type.Optional(Type.String()),

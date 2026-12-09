@@ -332,6 +332,33 @@ export const registerPushTargetIntent = defineIntent({
 	accept: (result) => ({ result }),
 });
 
+export const requestRelayAccessIntent = defineIntent({
+	name: "request_relay_access",
+	label: "Request relay access",
+	description: "Enroll this device in the host's managed relay",
+	category: "host",
+	scope: "host",
+	fence: "none",
+	remote: "safe",
+	// Every paired device may enroll itself; the credential service decides who pays.
+	requires: [],
+	whileBusy: "run",
+	available: (view) =>
+		view.services.relayAccess
+			? INTENT_ENABLED
+			: { enabled: false, reason: "Managed relay access is not available over this RPC transport" },
+	run(ctx) {
+		const relayAccess = ctx.services.relayAccess;
+		if (!relayAccess) {
+			return Promise.reject(
+				new IntentRejectedError("unavailable", "Managed relay access is not available over this RPC transport"),
+			);
+		}
+		return relayAccess.request();
+	},
+	accept: (result) => ({ result }),
+});
+
 export const unregisterWorkspaceIntent = defineIntent({
 	name: "unregister_workspace",
 	label: "Unregister workspace",

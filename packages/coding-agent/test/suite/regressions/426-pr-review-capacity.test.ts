@@ -143,6 +143,7 @@ async function managementStream(
 		auditLogger,
 		stateManager: f.state,
 		pushTargets: unexpected,
+		relayAccess: unexpected,
 		worktrees: unexpected,
 		agentOptions: unexpected,
 		sessionContexts: unexpected,

@@ -70,6 +70,7 @@ function remoteHost(agentOptions: IrohRemoteAgentOptionsRpcBackend, requested: s
 		auditLogger: new IrohRemoteAuditLogger(),
 		stateManager: new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() }),
 		pushTargets: unused,
+		relayAccess: unused,
 		worktrees: unused,
 		agentOptions: (granted) => {
 			requested.push(granted.workspace.name);

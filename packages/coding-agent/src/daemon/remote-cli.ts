@@ -264,6 +264,11 @@ async function handlePairCommand(args: string[]): Promise<void> {
 					}
 					console.error("pairing ticket:");
 					console.log(event.ticket);
+					if (event.relayAccessUnavailable !== undefined) {
+						console.error(
+							`relay access not included (${event.relayAccessUnavailable.replace(/\.$/, "")}). The phone pairs for direct connections and can turn on relay access later.`,
+						);
+					}
 					return;
 				}
 				if (event.phase === "waiting") {

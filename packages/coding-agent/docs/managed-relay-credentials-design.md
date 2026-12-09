@@ -312,7 +312,7 @@ for deployment prerequisites and real TestFlight validation.
 
 Authenticated with the daemon-generated claim secret. Returns `202` while pending. After approval it returns the grant and host endpoint identifiers plus a host access JWT. It never returns a refresh secret.
 
-The daemon treats a successful response as the point at which the pre-persisted bootstrap refresh secret becomes active. It durably records the approved app node/endpoint and refuses to consume the Iroh pairing secret from any other node. Later-pairing exchange only reports approval and refreshes the existing host access JWT.
+The daemon treats a successful response as the point at which the pre-persisted bootstrap refresh secret becomes active. It durably records the approved app node/endpoint and refuses to consume the Iroh pairing secret from any other node. The claim is optional for pairing, and a ticket carries one only when the daemon can create it: when claim creation fails (broker unavailable, revoked credential, pending reset, or another pending claim) the ticket is issued without a claim. When a node presents the pairing secret before any approval, the daemon makes one exchange attempt at once; if the broker reports the claim still pending, the node pairs for direct connections only and the daemon discards the claim. Any other answer (rate limited, failed) keeps the claim, because the broker has no cancel route and an approval it already accepted must still be exchanged. A paired node can later ask for its own claim (`request_relay_access`), which the daemon binds to that node: once exchanged, the daemon revokes an app endpoint approved by any other node, or the node's earlier endpoints when it re-enrolls. Later-pairing exchange only reports approval and refreshes the existing host access JWT.
 
 ### Link subscription
 
@@ -389,6 +389,7 @@ Required behavior:
 - Candidate refresh authority is persisted before approval.
 - A candidate is promoted only after the expected host authenticates over Iroh.
 - Access refresh updates the live relay configuration without replacing the endpoint key.
+- An endpoint without a usable credential (none yet, or one that expired) binds its relay transport with an empty relay map, so it never dials the managed relays, which would refuse it on every Iroh redial. Installing a credential adds each relay with `reconnectRelay`, which inserts it into the live map and starts its connection; expiry and revocation remove the relays again.
 - A daemon restart falls back to the relay origins in persisted managed authority when no explicit relay configuration is supplied; an explicit origin mismatch still fails closed.
 - After a previously-online endpoint loses every connected home relay, a safe native home-relay watcher triggers bounded live relay-map recycling with the current credential without replacing the endpoint key. Native releases with the known watcher runtime crash remain gated off.
 - Relay-origin rotation replaces the complete authenticated origin set; retired origins are removed before future refreshes.

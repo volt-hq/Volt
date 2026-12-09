@@ -63,7 +63,7 @@ Each app can revoke itself. The host can revoke one app endpoint or the complete
 4. The app generates and stores its own `vrr_` refresh secret, obtains a limited-use App Check token, obtains an App Store-signed device-bound AppTransaction and its device-signed Volt Pro Transaction, and approves the claim with its endpoint node ID, refresh-secret hash, both signed proofs, and device-verification ID.
 5. The broker verifies Apple's certificate chains, signed times and device digests; verifies a fresh request-bound App Attest assertion and atomically consumes its challenge/counter; queries the App Store Server API for the identity the Volt Pro Transaction names; and creates the grant only for configured Volt Pro products in active or billing-grace state. Approval atomically makes that subscription the new daemon's payer, revoking every refresh key on a daemon that previously held it, then returns only the new app access JWT.
 6. The daemon polls exchange with its claim secret and receives only a host access JWT. Its pre-persisted host refresh secret is now active, and it records the approved app node/endpoint.
-7. The daemon consumes the pairing secret only from that broker-approved app node. Each endpoint presents its own access JWT to the relay, which requires JWT `sub` to equal the Iroh-handshake-proven endpoint ID.
+7. Once a claim is approved, the daemon consumes the pairing secret only from that broker-approved app node. A phone that skips approval pairs for direct connections only and can request a claim for itself later. Each endpoint presents its own access JWT to the relay, which requires JWT `sub` to equal the Iroh-handshake-proven endpoint ID.
 
 ### Later phone pairing
 

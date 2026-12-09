@@ -189,6 +189,7 @@ async function stream(scope: RemoteStreamScope | ConversationScope, options: Str
 		auditLogger,
 		stateManager: new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() }),
 		pushTargets: () => ({ register: unexpected }),
+		relayAccess: () => ({ request: unexpected }),
 		worktrees: () => worktrees,
 		agentOptions: unexpected,
 		sessionContexts: unexpected,
