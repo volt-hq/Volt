@@ -2,7 +2,8 @@
  * Fullscreen folds a finished turn's activity (#1235): once a run ends in a
  * reply, the turn's tool calls, thinking, and the assistant messages before
  * the reply show as one summary row between the prompt and the reply. A
- * running, aborted, or failed turn stays expanded; a user message starts
+ * running, aborted, or failed turn stays expanded, but an error the run
+ * retried past stays part of the turn that folds; a user message starts
  * another turn; `app.turns.expand` expands every folded turn; the
  * `collapseFinishedTurns` setting turns folding off. Regular mode shows every
  * row, and `/transcript` folds as fullscreen does.
@@ -193,6 +194,28 @@ describe("finished turns in fullscreen", () => {
 		});
 		const shown = await waitForScreen(tui, "try it", "$ echo alpha", "Partial answer.");
 		expect(shown).not.toContain("Worked for");
+	});
+
+	it("folds a run that recovered from an error by retrying as one turn", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				await user(session, "try it");
+				await call(session, "call-1", "echo alpha", true);
+				await session.sessionWriter.appendMessage(
+					assistant(session, [{ type: "text", text: "Interrupted answer." }], {
+						stopReason: "error",
+						error: createProviderError("server", "the provider failed"),
+					}),
+				);
+				await call(session, "call-2", "echo beta");
+				await session.sessionWriter.appendMessage(
+					assistant(session, [{ type: "text", text: "Recovered answer." }]),
+				);
+			},
+		});
+		const shown = await waitForScreen(tui, "try it", "2 tool calls", "1 failed", "Recovered answer.");
+		expect(occurrences(shown, "Worked for")).toBe(1);
+		for (const hidden of ["echo alpha", "echo beta", "Interrupted answer."]) expect(shown).not.toContain(hidden);
 	});
 
 	it("starts another turn at a user message sent while the run went on", async () => {

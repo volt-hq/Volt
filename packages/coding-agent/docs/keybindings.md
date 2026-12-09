@@ -292,8 +292,8 @@ As in the example above, `app.model.cycleForward` moves to `alt+m` so `ctrl+p` m
   "tui.editor.cursorRight": ["right", "alt+l"],
   "tui.editor.cursorWordLeft": ["alt+left", "alt+b"],
   "tui.editor.cursorWordRight": ["alt+right", "alt+w"],
-  "app.work.open": "alt+o"
+  "app.work.open": "alt+i"
 }
 ```
 
-`alt+j` opens the work inspector by default, and volt handles that shortcut before the editor sees the key. The example therefore moves `app.work.open` to `alt+o` so `alt+j` moves the cursor down.
+`alt+j` opens the work inspector by default, and volt handles that shortcut before the editor sees the key. The example therefore moves `app.work.open` to `alt+i` so `alt+j` moves the cursor down; `alt+o` stays free for `app.turns.expand`.

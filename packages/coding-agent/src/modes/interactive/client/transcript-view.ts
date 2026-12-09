@@ -140,7 +140,8 @@ interface Turn {
 	thinking: boolean;
 	/**
 	 * How it ended: in a reply with text; stopped (an error, an abort, or no text); cut off by a user message; or not
-	 * yet.
+	 * yet. An error or abort the run recovered from, by a retry or a compaction, does not end it: the assistant message
+	 * after it, with no user message between, goes on in the same turn.
 	 */
 	ending: "reply" | "stopped" | "continued" | "open";
 }
@@ -157,7 +158,7 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 	for (const entry of entries) {
 		const message = entry.type === "message" ? entry.payload?.message : undefined;
 		if (message?.role === "user") {
-			if (current !== undefined) current.ending = "continued";
+			if (current?.ending === "open") current.ending = "continued";
 			current = undefined;
 		} else if (message?.role === "assistant") {
 			if (current === undefined) {
@@ -175,12 +176,13 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			}
 			current.messages.push({ entryId: entry.id, message });
 			current.end = entry.timestamp;
+			current.ending = "open";
 			const calls = message.content.filter((block) => block.type === "toolCall").length;
 			current.toolCalls += calls;
 			if (hasThinking(message)) current.thinking = true;
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				// Stays current: a retry goes on in this turn.
 				current.ending = "stopped";
-				current = undefined;
 			} else if (calls === 0) {
 				const text = message.content.some((block) => block.type === "text" && block.text.trim() !== "");
 				current.ending = text ? "reply" : "stopped";
