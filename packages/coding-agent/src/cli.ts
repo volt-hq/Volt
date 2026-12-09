@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 /**
- * CLI entry point. It loads only what `--version` needs, so that command does
- * not evaluate the app; every other command loads the app from `cli-main.ts`.
- * The dynamic import below is the one exception to the no-inline-imports rule:
- * static imports would evaluate the whole app before this module runs.
+ * CLI entry point. It loads only what `--version` and `daemon print-env` need, so
+ * those commands do not evaluate the app; every other command loads the app from
+ * `cli-main.ts`. The dynamic import below is the one exception to the
+ * no-inline-imports rule: static imports would evaluate the whole app before this
+ * module runs.
  */
 import * as nodeModule from "node:module";
 import { APP_NAME, isStandaloneBinary, VERSION } from "./config.ts";
+import { runDaemonPrintEnv } from "./daemon/print-env.ts";
 
 // Cache compiled code for the modules loaded from here on. A standalone binary is one script, compiled before
 // this runs; Bun has no compile cache.
@@ -19,6 +21,9 @@ process.emitWarning = (() => {}) as typeof process.emitWarning;
 const args = process.argv.slice(2);
 if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) {
 	console.log(VERSION);
+} else if (args.length === 2 && args[0] === "daemon" && args[1] === "print-env") {
+	// voltd's login shell runs this from a standalone binary on every daemon start, before voltd listens.
+	runDaemonPrintEnv();
 } else {
 	void import("./cli-main.ts").then(({ runCli }) => runCli(args));
 }
