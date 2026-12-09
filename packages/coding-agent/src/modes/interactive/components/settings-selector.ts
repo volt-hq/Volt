@@ -111,6 +111,7 @@ export interface SettingsConfig {
 	tuiMode: TuiMode;
 	fullscreenExitOutput: FullscreenExitOutput;
 	fullscreenScrollbar: ScrollViewScrollbar;
+	collapseFinishedTurns: boolean;
 	warnings: WarningSettings;
 }
 
@@ -173,6 +174,7 @@ export interface SettingsCallbacks {
 	onTuiModeChange: (mode: TuiMode) => void;
 	onFullscreenExitOutputChange: (output: FullscreenExitOutput) => void;
 	onFullscreenScrollbarChange: (mode: ScrollViewScrollbar) => void;
+	onCollapseFinishedTurnsChange: (collapse: boolean) => void;
 	onWarningsChange: (warnings: WarningSettings) => void;
 	onCancel: () => void;
 }
@@ -495,6 +497,14 @@ export class SettingsSelectorComponent extends Container {
 				values: ["auto", "always", "hidden"],
 			},
 			{
+				id: "collapse-finished-turns",
+				label: "Collapse finished turns",
+				description:
+					"Fold a finished turn's tool calls and thinking into one summary row in fullscreen mode and /transcript",
+				currentValue: config.collapseFinishedTurns ? "true" : "false",
+				values: ["true", "false"],
+			},
+			{
 				id: "theme",
 				label: "Theme",
 				description: "Color theme for the interface",
@@ -713,6 +723,7 @@ export class SettingsSelectorComponent extends Container {
 			"tui-mode": "Interface",
 			"fullscreen-exit-output": "Interface",
 			"fullscreen-scrollbar": "Interface",
+			"collapse-finished-turns": "Interface",
 			"collapse-changelog": "Interface",
 			"quiet-startup": "Interface",
 			"double-escape-action": "Interface",
@@ -859,6 +870,9 @@ export class SettingsSelectorComponent extends Container {
 						break;
 					case "fullscreen-scrollbar":
 						callbacks.onFullscreenScrollbarChange(newValue as ScrollViewScrollbar);
+						break;
+					case "collapse-finished-turns":
+						callbacks.onCollapseFinishedTurnsChange(newValue === "true");
 						break;
 				}
 			},

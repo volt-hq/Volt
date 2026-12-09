@@ -29,6 +29,7 @@ const RESERVED_ACTIONS: ReadonlySet<string> = new Set([
 	"app.model.select",
 	"app.tools.expand",
 	"app.thinking.toggle",
+	"app.turns.expand",
 	"app.editor.external",
 	"app.message.followUp",
 	"tui.input.submit",

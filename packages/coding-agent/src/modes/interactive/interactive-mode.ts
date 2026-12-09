@@ -674,6 +674,9 @@ export class InteractiveMode {
 	// Thinking block visibility state
 	private hideThinkingBlock = false;
 
+	/** `app.turns.expand` shows finished turns expanded, though fullscreen collapses them. */
+	private finishedTurnsExpanded = false;
+
 	private signalCleanupHandlers: Array<() => void> = [];
 	private scratchDirectories = new Set<string>();
 	private clipboardScratchFiles = new Map<string, string>();
@@ -866,6 +869,7 @@ export class InteractiveMode {
 			toolCallWork: (toolCallId) => this.toolCallWork(toolCallId),
 			pendingShellRows: this.pendingShellRows,
 			workNoticeShown: () => this.updatePendingMessagesDisplay(),
+			collapseFinishedTurns: () => this.settingsManager.getCollapseFinishedTurns() && !this.finishedTurnsExpanded,
 		});
 		this.catalogs = new TuiCatalogs(this.store, () => {
 			this.updateTerminalTitle();
@@ -2222,11 +2226,15 @@ export class InteractiveMode {
 		this.planDetails?.setFullscreenScrollbar(mode);
 	}
 
-	/** Apply the TUI's settings to what shows: the scrollbar, thinking blocks, cursor, editor, and working directory report. */
+	/**
+	 * Apply the TUI's settings to what shows: the scrollbar, thinking blocks, finished turns, cursor, editor, and working
+	 * directory report.
+	 */
 	private applyRuntimeSettings(): void {
 		const settingsManager = this.settingsManager;
 		this.applyFullscreenScrollbarSetting(settingsManager.getFullscreenScrollbar());
 		this.hideThinkingBlock = settingsManager.getHideThinkingBlock();
+		this.transcript.refold();
 		this.ui.setShowHardwareCursor(settingsManager.getShowHardwareCursor());
 		this.ui.setClearOnShrink(settingsManager.getClearOnShrink());
 		const editorPaddingX = settingsManager.getEditorPaddingX();
@@ -3503,6 +3511,10 @@ export class InteractiveMode {
 		});
 		this.defaultEditor.onAction("app.thinking.toggle", () => {
 			this.toggleThinkingBlockVisibility();
+			this.showToggleInViewer();
+		});
+		this.defaultEditor.onAction("app.turns.expand", () => {
+			this.toggleFinishedTurns();
 			this.showToggleInViewer();
 		});
 		this.defaultEditor.onAction("app.editor.external", () => this.runKeyAction(() => this.openExternalEditor()));
@@ -5134,6 +5146,17 @@ export class InteractiveMode {
 		this.showStatus(`Thinking blocks: ${this.hideThinkingBlock ? "hidden" : "visible"}`);
 	}
 
+	/** Expand the finished turns fullscreen collapses, or collapse them again. */
+	private toggleFinishedTurns(): void {
+		if (!this.settingsManager.getCollapseFinishedTurns()) {
+			this.showStatus("Finished turns are not collapsed: turn on Collapse finished turns in /settings");
+			return;
+		}
+		this.finishedTurnsExpanded = !this.finishedTurnsExpanded;
+		this.transcript.refold();
+		this.showStatus(`Finished turns: ${this.finishedTurnsExpanded ? "expanded" : "collapsed"}`);
+	}
+
 	private async openExternalEditor(): Promise<void> {
 		// Determine editor (respect $VISUAL, then $EDITOR)
 		const editorCmd = process.env.VISUAL || process.env.EDITOR;
@@ -5354,6 +5377,7 @@ export class InteractiveMode {
 			close: () => this.closeTranscriptViewer(),
 			toggleToolOutput: () => this.toggleToolOutputExpansion(),
 			toggleThinking: () => this.toggleThinkingBlockVisibility(),
+			toggleTurns: () => this.toggleFinishedTurns(),
 		});
 		const view: ActiveViewDescriptor = {
 			regularComponents: [bar],
@@ -5645,6 +5669,7 @@ export class InteractiveMode {
 					tuiMode: this.ui.mode,
 					fullscreenExitOutput: settingsManager.getFullscreenExitOutput(),
 					fullscreenScrollbar: settingsManager.getFullscreenScrollbar(),
+					collapseFinishedTurns: settingsManager.getCollapseFinishedTurns(),
 					warnings: hostSettings.warnings ?? settingsManager.getWarnings(),
 				},
 				{
@@ -5810,6 +5835,11 @@ export class InteractiveMode {
 					onFullscreenScrollbarChange: (mode) => {
 						settingsManager.setFullscreenScrollbar(mode);
 						this.applyFullscreenScrollbarSetting(mode);
+					},
+					onCollapseFinishedTurnsChange: (collapse) => {
+						settingsManager.setCollapseFinishedTurns(collapse);
+						this.finishedTurnsExpanded = false;
+						this.transcript.refold();
 					},
 					onWarningsChange: (warnings) => {
 						setHostSettings({ warnings });
@@ -7458,6 +7488,7 @@ export class InteractiveMode {
 		const selectModel = this.getAppKeyDisplay("app.model.select");
 		const expandTools = this.getAppKeyDisplay("app.tools.expand");
 		const toggleThinking = this.getAppKeyDisplay("app.thinking.toggle");
+		const expandTurns = this.getAppKeyDisplay("app.turns.expand");
 		const externalEditor = this.getAppKeyDisplay("app.editor.external");
 		const cycleModelBackward = this.getAppKeyDisplay("app.model.cycleBackward");
 		const followUp = this.getAppKeyDisplay("app.message.followUp");
@@ -7529,6 +7560,7 @@ export class InteractiveMode {
 					{ key: selectModel, action: "Open model selector" },
 					{ key: expandTools, action: "Toggle tool output expansion" },
 					{ key: toggleThinking, action: "Toggle thinking block visibility" },
+					{ key: expandTurns, action: "Expand or collapse finished turns (fullscreen, /transcript)" },
 					{ key: externalEditor, action: "Edit message in external editor" },
 					{ key: followUp, action: "Queue follow-up message" },
 					{ key: dequeue, action: "Restore queued messages" },

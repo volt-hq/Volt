@@ -58,6 +58,7 @@ function createView() {
 		toolCallWork: () => [],
 		pendingShellRows: new Container(),
 		workNoticeShown: () => {},
+		collapseFinishedTurns: () => false,
 	});
 	const setBash = (value: BashValue | undefined): void => {
 		const values = new Map<string, LiveValue>();

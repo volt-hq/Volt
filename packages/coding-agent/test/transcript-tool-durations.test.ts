@@ -121,6 +121,7 @@ function createView(transcript: ProjectedEntry[], live: LiveFoldState = emptyLiv
 		toolCallWork: () => [],
 		pendingShellRows: new Container(),
 		workNoticeShown: () => {},
+		collapseFinishedTurns: () => false,
 	});
 	/** The row header of `call`: its state glyph, title, and the duration it shows. */
 	const header = (call: string): string => {

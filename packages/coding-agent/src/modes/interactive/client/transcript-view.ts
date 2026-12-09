@@ -35,6 +35,16 @@
  * part, or a tool call. Drawing the same log afresh adds the rows under the
  * same keys, so fullscreen keeps its scroll position; rows of another log
  * take new keys.
+ *
+ * Fullscreen folds each finished turn's activity while the host collapses
+ * finished turns: a turn is the assistant messages after a user message (or
+ * after the turn before it ended) up to its final reply, with their tool calls.
+ * Once its run settled, a turn that ended in a reply with text folds its tool
+ * calls, thinking, and the assistant messages before the reply into one
+ * summary row, and the reply shows without its thinking. A turn a user message
+ * cut off (a steering or follow-up message) folds as the turn after it does;
+ * a turn that ended in an error or an abort, or never ended, does not fold.
+ * Everything else in the turn, such as notices and summaries, still shows.
  */
 
 import {
@@ -75,9 +85,10 @@ import { PresentedMessageComponent } from "../components/presented-message.ts";
 import { SkillInvocationMessageComponent } from "../components/skill-invocation-message.ts";
 import { isCoalescableAssistantUpdate, StreamingRenderCoalescer } from "../components/streaming-render-coalescer.ts";
 import { ToolCallRow } from "../components/tool-call-row.ts";
+import { TurnSummaryComponent } from "../components/turn-summary.ts";
 import { UserMessageComponent } from "../components/user-message.ts";
 import type { ToolCardWork } from "../ui-node/tool-card.ts";
-import type { TranscriptRowOptions, TranscriptRows } from "./transcript-rows.ts";
+import type { TranscriptFold, TranscriptRowOptions, TranscriptRows } from "./transcript-rows.ts";
 
 type PhaseValue = Extract<LiveValue, { kind: "phase" }>;
 
@@ -111,6 +122,84 @@ export interface TranscriptViewHost {
 	readonly pendingShellRows: Container;
 	/** A work notice entered the transcript: it left the queue. */
 	workNoticeShown(): void;
+	/** Whether fullscreen folds finished turns now. */
+	collapseFinishedTurns(): boolean;
+}
+
+/** The assistant messages of one turn, up to the one that ended it. */
+interface Turn {
+	/** The entry id of its first assistant message. */
+	readonly id: string;
+	/** When what started it entered the log, as the host timed it. */
+	readonly start: string | undefined;
+	/** When its last message entered the log. */
+	end: string;
+	readonly messages: { readonly entryId: string; readonly message: AssistantMessage }[];
+	toolCalls: number;
+	failedToolCalls: number;
+	thinking: boolean;
+	/**
+	 * How it ended: in a reply with text; stopped (an error, an abort, or no text); cut off by a user message; or not
+	 * yet.
+	 */
+	ending: "reply" | "stopped" | "continued" | "open";
+}
+
+function hasThinking(message: AssistantMessage): boolean {
+	return message.content.some((block) => block.type === "thinking" && block.thinking.trim() !== "");
+}
+
+/** The turns among `entries`, in order. */
+function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
+	const turns: Turn[] = [];
+	let current: Turn | undefined;
+	let previous: ProjectedEntry | undefined;
+	for (const entry of entries) {
+		const message = entry.type === "message" ? entry.payload?.message : undefined;
+		if (message?.role === "user") {
+			if (current !== undefined) current.ending = "continued";
+			current = undefined;
+		} else if (message?.role === "assistant") {
+			if (current === undefined) {
+				current = {
+					id: entry.id,
+					start: previous?.timestamp,
+					end: entry.timestamp,
+					messages: [],
+					toolCalls: 0,
+					failedToolCalls: 0,
+					thinking: false,
+					ending: "open",
+				};
+				turns.push(current);
+			}
+			current.messages.push({ entryId: entry.id, message });
+			current.end = entry.timestamp;
+			const calls = message.content.filter((block) => block.type === "toolCall").length;
+			current.toolCalls += calls;
+			if (hasThinking(message)) current.thinking = true;
+			if (message.stopReason === "error" || message.stopReason === "aborted") {
+				current.ending = "stopped";
+				current = undefined;
+			} else if (calls === 0) {
+				const text = message.content.some((block) => block.type === "text" && block.text.trim() !== "");
+				current.ending = text ? "reply" : "stopped";
+				current = undefined;
+			}
+		} else if (message?.role === "toolResult" && current !== undefined) {
+			if (message.isError) current.failedToolCalls++;
+			current.end = entry.timestamp;
+		}
+		previous = entry;
+	}
+	return turns;
+}
+
+/** How long a turn ran as the host's timestamps say; none when they do not. */
+function turnDuration(turn: Turn): number | undefined {
+	if (turn.start === undefined) return undefined;
+	const duration = Date.parse(turn.end) - Date.parse(turn.start);
+	return Number.isFinite(duration) && duration >= 0 ? duration : undefined;
 }
 
 interface Streaming {
@@ -207,6 +296,14 @@ export class TranscriptView {
 	private agentMode: AgentMode = "build";
 	/** Which log the rows' keys name entries of: each other log drawn takes the next. */
 	private log = 0;
+	/** Assistant message rows, by entry id. */
+	private readonly assistants = new Map<string, AssistantMessageComponent>();
+	/** The reply of a folded turn as the fold shows it, without its thinking, by the row it replaces. */
+	private readonly replies = new Map<AssistantMessageComponent, AssistantMessageComponent>();
+	/** The summary rows of folded turns, by turn id. */
+	private readonly summaries = new Map<string, TurnSummaryComponent>();
+	/** What the folds were placed for: the folds change only when it does. */
+	private foldedFor: string | undefined;
 
 	constructor(store: TranscriptSource, container: TranscriptRows, host: TranscriptViewHost) {
 		this.store = store;
@@ -240,6 +337,14 @@ export class TranscriptView {
 		this.rendered = [...transcript];
 		this.showLive([]);
 		this.placeExpandHint();
+		this.placeFolds();
+		this.host.ui.requestRender();
+	}
+
+	/** Whether fullscreen folds finished turns changed: fold them as it says now. */
+	refold(): void {
+		this.foldedFor = undefined;
+		this.placeFolds();
 		this.host.ui.requestRender();
 	}
 
@@ -260,6 +365,7 @@ export class TranscriptView {
 		}
 		this.showLive(items);
 		this.placeExpandHint();
+		this.placeFolds();
 		this.host.ui.requestRender();
 	}
 
@@ -279,6 +385,7 @@ export class TranscriptView {
 		this.rendered = [...next];
 		this.showLive([]);
 		this.placeExpandHint();
+		this.placeFolds();
 		this.host.ui.requestRender();
 	}
 
@@ -287,6 +394,94 @@ export class TranscriptView {
 		let newest: ToolCallRow | undefined;
 		for (const row of this.tools.values()) if (row.expandable) newest = row;
 		for (const row of this.tools.values()) row.setExpandHint(row === newest);
+	}
+
+	/**
+	 * Fold the finished turns in fullscreen's list, when the entries drawn, the run, or whether to fold changed. Turns of
+	 * the run still going stay as they are; the newest summary says how to expand.
+	 */
+	private placeFolds(): void {
+		const enabled = this.host.collapseFinishedTurns();
+		const runStart = this.store.phase?.run?.startedAt;
+		const foldFor = `${enabled}:${runStart}:${this.rendered.length}:${this.rendered.at(-1)?.id}`;
+		if (foldFor === this.foldedFor) return;
+		this.foldedFor = foldFor;
+		if (!enabled) {
+			this.container.setFolds([]);
+			return;
+		}
+		const turns = turnsOf(this.rendered);
+		const folding: Turn[] = [];
+		// A turn a user message cut off folds as the turn after it does: both are of one run.
+		let collapseNext = false;
+		for (let index = turns.length - 1; index >= 0; index--) {
+			const turn = turns[index]!;
+			const running = runStart !== undefined && Date.parse(turn.end) >= runStart;
+			const collapse: boolean =
+				!running && (turn.ending === "reply" || (turn.ending === "continued" && collapseNext));
+			collapseNext = collapse;
+			if (collapse && (turn.toolCalls > 0 || turn.thinking)) folding.push(turn);
+		}
+		const folds: TranscriptFold[] = [];
+		const summaries = new Map<string, TurnSummaryComponent>();
+		for (const [index, turn] of folding.entries()) {
+			const reply = turn.ending === "reply" ? turn.messages.at(-1) : undefined;
+			const hidden: Component[] = [];
+			const replaced = new Map<Component, Component>();
+			for (const { entryId, message } of turn.messages) {
+				const component = this.assistants.get(entryId);
+				if (component !== undefined && entryId !== reply?.entryId) hidden.push(component);
+				else if (component !== undefined && hasThinking(message)) {
+					replaced.set(component, this.replyOf(component, message));
+				}
+				for (const block of message.content) {
+					const row = block.type === "toolCall" ? this.tools.get(block.id) : undefined;
+					if (row !== undefined) hidden.push(row);
+				}
+			}
+			const summary = this.summaryOf(turn, index === 0);
+			summaries.set(turn.id, summary);
+			folds.push({ summary, hidden, replaced });
+		}
+		// Summaries of turns that no longer fold, or say otherwise now, leave.
+		this.summaries.clear();
+		for (const [id, summary] of summaries) this.summaries.set(id, summary);
+		this.container.setFolds(folds.reverse());
+	}
+
+	/** The summary row of a folded turn: the one shown before, unless it says otherwise now. */
+	private summaryOf(turn: Turn, expandHint: boolean): TurnSummaryComponent {
+		const durationMs = turnDuration(turn);
+		const shown = this.summaries.get(turn.id);
+		if (
+			shown !== undefined &&
+			shown.summary.durationMs === durationMs &&
+			shown.summary.toolCalls === turn.toolCalls &&
+			shown.summary.failedToolCalls === turn.failedToolCalls &&
+			shown.summary.expandHint === expandHint
+		) {
+			return shown;
+		}
+		return new TurnSummaryComponent({
+			...(durationMs === undefined ? {} : { durationMs }),
+			toolCalls: turn.toolCalls,
+			failedToolCalls: turn.failedToolCalls,
+			expandHint,
+		});
+	}
+
+	/** A folded turn's reply as the fold shows it: its text, without its thinking. */
+	private replyOf(component: AssistantMessageComponent, message: AssistantMessage): AssistantMessageComponent {
+		let reply = this.replies.get(component);
+		if (reply === undefined) {
+			reply = new AssistantMessageComponent(
+				{ ...message, content: message.content.filter((block) => block.type === "text") },
+				false,
+				this.host.markdownTheme(),
+			);
+			this.replies.set(component, reply);
+		}
+		return reply;
 	}
 
 	/** Re-read the work of the tool calls in `toolCallIds`: it changed. */
@@ -314,6 +509,10 @@ export class TranscriptView {
 		this.messages.clear();
 		this.shownTools.clear();
 		this.entries.clear();
+		this.assistants.clear();
+		this.replies.clear();
+		this.summaries.clear();
+		this.foldedFor = undefined;
 		this.rendered = [];
 		this.agentMode = "build";
 	}
@@ -466,10 +665,15 @@ export class TranscriptView {
 			this.streaming = undefined;
 			streaming.coalescer.finish(shown);
 			this.container.identify(streaming.component, key);
+			this.assistants.set(entryId, streaming.component);
 		} else {
-			this.add(new AssistantMessageComponent(shown, this.host.hideThinkingBlock(), this.host.markdownTheme()), {
-				key,
-			});
+			const component = new AssistantMessageComponent(
+				shown,
+				this.host.hideThinkingBlock(),
+				this.host.markdownTheme(),
+			);
+			this.assistants.set(entryId, component);
+			this.add(component, { key });
 		}
 		for (const block of message.content) {
 			if (block.type !== "toolCall") continue;

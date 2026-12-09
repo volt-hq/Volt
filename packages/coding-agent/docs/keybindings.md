@@ -203,6 +203,7 @@ Plain PageUp/PageDown also scroll the question in regular mode. In fullscreen mo
 | Keybinding id | Default | Description |
 |--------|---------|-------------|
 | `app.tools.expand` | `ctrl+o` | Collapse or expand tool output and review details. In regular mode, once rows are in terminal scrollback, also opens the `/transcript` viewer |
+| `app.turns.expand` | `alt+o` | Expand or collapse every finished turn that fullscreen mode and the `/transcript` viewer fold into a summary row (see `collapseFinishedTurns`). In regular mode, once rows are in terminal scrollback, also opens the `/transcript` viewer |
 | `app.message.followUp` | `alt+enter` | Queue follow-up message |
 | `app.message.dequeue` | `alt+up` | Restore queued messages to editor |
 

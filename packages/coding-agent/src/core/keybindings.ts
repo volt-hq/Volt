@@ -24,6 +24,7 @@ export interface AppKeybindings {
 	"app.model.select": true;
 	"app.tools.expand": true;
 	"app.thinking.toggle": true;
+	"app.turns.expand": true;
 	"app.session.toggleNamedFilter": true;
 	"app.editor.external": true;
 	"app.message.followUp": true;
@@ -108,6 +109,10 @@ export const KEYBINDINGS = {
 	"app.thinking.toggle": {
 		defaultKeys: "ctrl+t",
 		description: "Toggle thinking blocks",
+	},
+	"app.turns.expand": {
+		defaultKeys: "alt+o",
+		description: "Expand or collapse finished turns",
 	},
 	"app.session.toggleNamedFilter": {
 		defaultKeys: "ctrl+n",

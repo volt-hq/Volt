@@ -1,0 +1,276 @@
+/**
+ * Fullscreen folds a finished turn's activity (#1235): once a run ends in a
+ * reply, the turn's tool calls, thinking, and the assistant messages before
+ * the reply show as one summary row between the prompt and the reply. A
+ * running, aborted, or failed turn stays expanded; a user message starts
+ * another turn; `app.turns.expand` expands every folded turn; the
+ * `collapseFinishedTurns` setting turns folding off. Regular mode shows every
+ * row, and `/transcript` folds as fullscreen does.
+ */
+
+import {
+	type AssistantMessage,
+	createProviderError,
+	fauxAssistantMessage,
+	fauxText,
+	fauxThinking,
+	fauxToolCall,
+	type Usage,
+} from "@hansjm10/volt-ai";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSession } from "../../src/core/agent-session.ts";
+import { createTuiHarness, type TuiHarness, type TuiModeFixture } from "./tui-harness.ts";
+
+type ModeAccess = { renderer: { readonly mode: "regular" | "fullscreen" } };
+
+const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
+const ESC = "\x1b";
+const EXPAND_TURNS = "\x1bo";
+
+const USAGE: Usage = {
+	input: 1,
+	output: 1,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 2,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+const harnesses: TuiHarness[] = [];
+
+afterEach(async () => {
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
+	vi.restoreAllMocks();
+});
+
+function assistant(session: AgentSession, content: AssistantMessage["content"], rest: Partial<AssistantMessage> = {}) {
+	const model = session.model;
+	if (!model) throw new Error("The session has no model");
+	return {
+		role: "assistant" as const,
+		content,
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: USAGE,
+		stopReason: "stop" as const,
+		timestamp: Date.now(),
+		...rest,
+	};
+}
+
+async function user(session: AgentSession, text: string): Promise<void> {
+	await session.sessionWriter.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+}
+
+/** A bash call and its result. */
+async function call(session: AgentSession, id: string, command: string, isError = false): Promise<void> {
+	await session.sessionWriter.appendMessage(
+		assistant(session, [{ type: "toolCall", id, name: "bash", arguments: { command } }], { stopReason: "toolUse" }),
+	);
+	await session.sessionWriter.appendMessage({
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "bash",
+		content: [{ type: "text", text: isError ? "failed" : "ok" }],
+		isError,
+		timestamp: Date.now(),
+	});
+}
+
+/** A finished turn: a prompt, two calls, then a reply after thinking. */
+async function finishedTurn(session: AgentSession): Promise<void> {
+	await user(session, "inspect the repo");
+	await call(session, "call-1", "echo alpha");
+	await call(session, "call-2", "echo beta", true);
+	await session.sessionWriter.appendMessage(
+		assistant(session, [
+			{ type: "thinking", thinking: "private reasoning" },
+			{ type: "text", text: "The repo is fine." },
+		]),
+	);
+}
+
+async function start(
+	options: {
+		tuiMode?: "regular" | "fullscreen";
+		settings?: Record<string, unknown>;
+		before?: (session: AgentSession) => Promise<void>;
+	} = {},
+): Promise<{ harness: TuiHarness; tui: TuiModeFixture; session: AgentSession }> {
+	const harness = await createTuiHarness({ globalSettings: { ...SETTINGS, ...options.settings } });
+	harnesses.push(harness);
+	await options.before?.(harness.startup.session);
+	const tui = await harness.startMode({ tuiMode: options.tuiMode ?? "fullscreen", columns: 100, rows: 40 });
+	return { harness, tui, session: harness.startup.session };
+}
+
+async function screen(tui: TuiModeFixture): Promise<string> {
+	tui.ui.requestRender();
+	await tui.terminal.waitForRender();
+	return tui.screen();
+}
+
+async function waitForScreen(tui: TuiModeFixture, ...texts: string[]): Promise<string> {
+	let shown = "";
+	await vi.waitFor(
+		async () => {
+			shown = await screen(tui);
+			for (const text of texts) expect(shown).toContain(text);
+		},
+		{ timeout: 5_000 },
+	);
+	return shown;
+}
+
+async function waitForScreenWithout(tui: TuiModeFixture, ...texts: string[]): Promise<string> {
+	let shown = "";
+	await vi.waitFor(
+		async () => {
+			shown = await screen(tui);
+			for (const text of texts) expect(shown).not.toContain(text);
+		},
+		{ timeout: 5_000 },
+	);
+	return shown;
+}
+
+function occurrences(text: string, part: string): number {
+	return text.split(part).length - 1;
+}
+
+describe("finished turns in fullscreen", () => {
+	it("keeps a running turn expanded and folds it once the run ends in a reply", async () => {
+		const { harness, tui, session } = await start();
+		harness.faux.setResponses([
+			fauxAssistantMessage([fauxThinking("planning the work"), fauxToolCall("bash", { command: "echo one" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxText("Checking more."), fauxToolCall("bash", { command: "sleep 2; echo two" })], {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage([fauxThinking("wrapping up"), fauxText("All done.")]),
+		]);
+
+		const run = session.prompt("do the work");
+		const running = await waitForScreen(tui, "do the work", "$ echo one", "● $ sleep 2; echo two");
+		expect(running).toContain("planning the work");
+		expect(running).not.toContain("Worked for");
+		await run;
+		await session.waitForIdle();
+
+		const shown = await waitForScreen(tui, "Worked for", "2 tool calls", "All done.");
+		for (const hidden of ["echo one", "echo two", "planning the work", "Checking more.", "wrapping up"]) {
+			expect(shown).not.toContain(hidden);
+		}
+		expect(shown).not.toContain("failed");
+		expect(shown.indexOf("do the work")).toBeLessThan(shown.indexOf("Worked for"));
+		expect(shown.indexOf("Worked for")).toBeLessThan(shown.indexOf("All done."));
+	});
+
+	it("shows earlier finished turns folded when the conversation opens, with the failed calls", async () => {
+		const { tui } = await start({ before: finishedTurn });
+		const shown = await waitForScreen(tui, "inspect the repo", "2 tool calls", "1 failed", "The repo is fine.");
+		expect(shown).not.toContain("echo alpha");
+		expect(shown).not.toContain("private reasoning");
+	});
+
+	it.each([
+		{ ending: "aborted", stopReason: "aborted" as const },
+		{ ending: "failed", stopReason: "error" as const },
+	])("keeps a turn that $ending expanded", async ({ stopReason }) => {
+		const { tui } = await start({
+			before: async (session) => {
+				await user(session, "try it");
+				await call(session, "call-1", "echo alpha");
+				await session.sessionWriter.appendMessage(
+					assistant(session, [{ type: "text", text: "Partial answer." }], {
+						stopReason,
+						...(stopReason === "error" ? { error: createProviderError("server", "the provider failed") } : {}),
+					}),
+				);
+			},
+		});
+		const shown = await waitForScreen(tui, "try it", "$ echo alpha", "Partial answer.");
+		expect(shown).not.toContain("Worked for");
+	});
+
+	it("starts another turn at a user message sent while the run went on", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				await user(session, "first ask");
+				await call(session, "call-1", "echo alpha", true);
+				await user(session, "steer this way");
+				await call(session, "call-2", "echo beta");
+				await session.sessionWriter.appendMessage(assistant(session, [{ type: "text", text: "Steered answer." }]));
+			},
+		});
+		const shown = await waitForScreen(tui, "first ask", "steer this way", "Steered answer.");
+		expect(occurrences(shown, "Worked for")).toBe(2);
+		expect(occurrences(shown, "1 failed")).toBe(1);
+		expect(shown).not.toContain("echo alpha");
+		expect(shown).not.toContain("echo beta");
+		const steer = shown.indexOf("steer this way");
+		expect(shown.indexOf("Worked for")).toBeLessThan(steer);
+		expect(shown.lastIndexOf("Worked for")).toBeGreaterThan(steer);
+		expect(shown.lastIndexOf("Worked for")).toBeLessThan(shown.indexOf("Steered answer."));
+	});
+
+	it("keeps notices and custom messages of a folded turn in view", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				await user(session, "inspect the repo");
+				await call(session, "call-1", "echo alpha");
+				await session.sessionWriter.appendCustomMessageEntry("note", "an extension note", true);
+				await session.sessionWriter.appendMessage(assistant(session, [{ type: "text", text: "Done." }]));
+			},
+		});
+		const shown = await waitForScreen(tui, "Worked for", "an extension note", "Done.");
+		expect(shown).not.toContain("echo alpha");
+	});
+
+	it("expands and collapses every folded turn with app.turns.expand", async () => {
+		const { tui } = await start({ before: finishedTurn });
+		await waitForScreen(tui, "Worked for", "The repo is fine.");
+
+		tui.terminal.sendInput(EXPAND_TURNS);
+		const expanded = await waitForScreen(
+			tui,
+			"$ echo alpha",
+			"$ echo beta",
+			"private reasoning",
+			"The repo is fine.",
+		);
+		expect(expanded).not.toContain("Worked for");
+
+		tui.terminal.sendInput(EXPAND_TURNS);
+		await waitForScreen(tui, "Worked for", "The repo is fine.");
+		await waitForScreenWithout(tui, "$ echo alpha");
+	});
+
+	it("shows every row with collapseFinishedTurns off", async () => {
+		const { tui } = await start({ settings: { collapseFinishedTurns: false }, before: finishedTurn });
+		const shown = await waitForScreen(tui, "$ echo alpha", "private reasoning", "The repo is fine.");
+		expect(shown).not.toContain("Worked for");
+	});
+});
+
+describe("finished turns in regular mode", () => {
+	it("shows every row, and /transcript folds them as fullscreen does", async () => {
+		const { tui } = await start({ tuiMode: "regular", before: finishedTurn });
+		const regular = await waitForScreen(tui, "$ echo alpha", "private reasoning", "The repo is fine.");
+		expect(regular).not.toContain("Worked for");
+
+		await tui.submit("/transcript");
+		const viewer = await waitForScreen(tui, "Transcript", "Worked for", "The repo is fine.");
+		expect(viewer).not.toContain("$ echo alpha");
+
+		tui.terminal.sendInput(EXPAND_TURNS);
+		await waitForScreen(tui, "Transcript", "$ echo alpha", "The repo is fine.");
+
+		tui.terminal.sendInput(ESC);
+		await vi.waitFor(() => expect((tui.mode as unknown as ModeAccess).renderer.mode).toBe("regular"));
+		const back = await waitForScreen(tui, "$ echo alpha", "The repo is fine.");
+		expect(back).not.toContain("Worked for ");
+	});
+});

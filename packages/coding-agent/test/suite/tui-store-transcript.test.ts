@@ -136,7 +136,11 @@ describe("the TUI's transcript from its store", () => {
 	it.each(["regular", "fullscreen"] as const)(
 		"streams a call in %s: the live presentation while it runs, then its committed result",
 		async (tuiMode) => {
-			const { harness, tui, session } = await start({ tuiMode });
+			// Fullscreen would fold the finished turn's call (tui-collapsed-turns.test.ts).
+			const { harness, tui, session } = await start({
+				tuiMode,
+				globalSettings: { ...SETTINGS, collapseFinishedTurns: false },
+			});
 			harness.faux.setResponses([
 				fauxAssistantMessage(fauxToolCall("bash", { command: "printf 'first\\n'; sleep 3; printf 'second\\n'" }), {
 					stopReason: "toolUse",

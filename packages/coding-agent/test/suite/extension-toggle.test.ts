@@ -341,6 +341,7 @@ describe("extension runtime toggle", () => {
 			toolCallWork: () => [],
 			pendingShellRows: new Container(),
 			workNoticeShown: () => {},
+			collapseFinishedTurns: () => false,
 		});
 		cleanups.push(async () => view.dispose());
 		view.show();

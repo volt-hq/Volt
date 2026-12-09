@@ -31,6 +31,11 @@
  * Rows render images as the terminal supports them. When that support or the
  * cell size changes, every row renders afresh before it is read again, whether
  * or not the change reached the rows through `invalidate`.
+ *
+ * Folds apply to fullscreen's list only: a fold's rows leave the list, one
+ * summary row shows in their place, and rows it replaces show through another
+ * component under their own key, so the scroll position on one stays on it.
+ * Regular mode's live rows, scrollback, and `frames` show every row as it is.
  */
 
 import {
@@ -76,6 +81,16 @@ export interface TranscriptLiveOptions {
 	 * would land above the viewport, so final rows stay live until they no longer fit.
 	 */
 	readonly commitFinal?: boolean;
+}
+
+/** Rows fullscreen's list shows as one summary row; regular mode shows them all. */
+export interface TranscriptFold {
+	/** Shows in the list before the first of the fold's rows, hidden or replaced. */
+	readonly summary: Component;
+	/** Rows the list leaves out. */
+	readonly hidden: readonly Component[];
+	/** Rows the list shows through another component, keeping their place and key. */
+	readonly replaced?: ReadonlyMap<Component, Component>;
 }
 
 /** What the rows committed to regular mode's scrollback since it last took them. */
@@ -147,7 +162,9 @@ export class TranscriptRows implements Component {
 	/** The list key of the row each row key stands for; kept across `clear` until the list takes rows without it. */
 	private readonly identities = new Map<string, string>();
 	private nextKey = 0;
-	/** Rows were added or removed since the list last took them; the list starts without the header. */
+	/** What fullscreen's list folds. */
+	private folds: readonly TranscriptFold[] = [];
+	/** Rows were added or removed, or folds changed, since the list last took them; the list starts without the header. */
 	private changed = true;
 	/** Image render generation the rows were last invalidated at. */
 	private imageGeneration = getImageRenderGeneration();
@@ -217,7 +234,15 @@ export class TranscriptRows implements Component {
 		this.commitPointStale = true;
 	}
 
+	/** Fold rows in fullscreen's list from now on, in place of the folds before; rows that are not rows are ignored. */
+	setFolds(folds: readonly TranscriptFold[]): void {
+		if (this.folds.length === 0 && folds.length === 0) return;
+		this.folds = folds;
+		this.changed = true;
+	}
+
 	clear(): void {
+		this.folds = [];
 		if (this.rows.length === 0) return;
 		this.rows = [];
 		this.components = [];
@@ -388,6 +413,11 @@ export class TranscriptRows implements Component {
 		this.imageGeneration = getImageRenderGeneration();
 		this.header.invalidate();
 		for (const row of this.rows) row.component.invalidate();
+		// What folds show is not a row: the list's rows hold it.
+		for (const fold of this.folds) {
+			fold.summary.invalidate();
+			for (const shown of fold.replaced?.values() ?? []) shown.invalidate();
+		}
 		this.list.markAllDirty();
 	}
 
@@ -463,8 +493,37 @@ export class TranscriptRows implements Component {
 	private flush(): void {
 		if (!this.changed) return;
 		this.changed = false;
+		const hidden = new Set<Component>();
+		const replaced = new Map<Component, Component>();
+		/** The summary of each fold, by the row it shows before. */
+		const summaries = new Map<Component, Component>();
+		const positions = new Map<Component, number>();
+		for (const [position, row] of this.rows.entries()) positions.set(row.component, position);
+		for (const fold of this.folds) {
+			let first: Component | undefined;
+			const consider = (component: Component): void => {
+				const position = positions.get(component);
+				if (position === undefined) return;
+				if (first === undefined || position < positions.get(first)!) first = component;
+			};
+			for (const component of fold.hidden) {
+				consider(component);
+				hidden.add(component);
+			}
+			for (const [component, shown] of fold.replaced ?? []) {
+				consider(component);
+				replaced.set(component, shown);
+			}
+			if (first !== undefined) summaries.set(first, fold.summary);
+		}
 		const rows: VirtualListRow[] = [{ key: HEADER_KEY, component: this.header, live: true }];
-		for (const row of this.rows) rows.push({ key: row.key, component: row.component, prompt: row.prompt });
+		for (const row of this.rows) {
+			const summary = summaries.get(row.component);
+			if (summary !== undefined) rows.push({ key: `${row.key}:fold`, component: summary });
+			if (hidden.has(row.component)) continue;
+			const component = replaced.get(row.component) ?? row.component;
+			rows.push({ key: row.key, component, prompt: row.prompt });
+		}
 		this.list.setRows(rows);
 		// The list dropped every row it did not take: a key standing for one of them names nothing.
 		for (const [identity, key] of this.identities) if (!this.used.has(key)) this.identities.delete(identity);
