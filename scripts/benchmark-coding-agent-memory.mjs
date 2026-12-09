@@ -847,7 +847,7 @@ async function waitForDaemonReady(context) {
 				if (log.includes("iroh endpoint online") && status.running === true) {
 					assert.deepEqual(status.workspaces, []);
 					assert.deepEqual(status.clients, []);
-					assert.deepEqual(status.leases, []);
+					assert.deepEqual(status.workers, []);
 					assert.equal(status.phoneConnections, 0);
 					return status;
 				}
@@ -901,7 +901,7 @@ async function runDaemonScenario(options, setActiveCleanup) {
 			authenticatedStatus: true,
 			workspaces: status.workspaces.length,
 			clients: status.clients.length,
-			leases: status.leases.length,
+			workers: status.workers.length,
 			phoneConnections: status.phoneConnections,
 		};
 		await context.snapshotServer.release();

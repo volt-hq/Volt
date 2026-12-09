@@ -18,6 +18,8 @@ import {
 const WIDTH = 120;
 const HEIGHT = 36;
 const CHUNK_INTERVAL_MS = 10;
+const TIMING_WARMUP_ROUNDS = 1;
+const TIMING_ROUNDS = 15;
 const HISTORY_LINE_COUNTS = [0, 1_000, 10_000] as const;
 const STREAM_PARTS = [
 	"# Streaming benchmark\n\n",
@@ -171,7 +173,7 @@ async function runEager(historyLines: number, snapshots: AssistantMessage[]) {
 			tui.requestRender();
 			await waitForFrame(tui, previousFrames);
 		}
-		return { metrics: tui.getRenderMetrics(), output: component.render(WIDTH) };
+		return { metrics: tui.getRenderMetrics(), output: component.render(WIDTH).lines };
 	} finally {
 		tui.stop();
 	}
@@ -201,11 +203,32 @@ async function runCoalesced(historyLines: number, snapshots: AssistantMessage[])
 		const previousFrames = tui.getRenderMetrics().frames;
 		coalescer.finish(snapshots[snapshots.length - 1]);
 		await waitForFrame(tui, previousFrames);
-		return { metrics: tui.getRenderMetrics(), output: component.render(WIDTH) };
+		return { metrics: tui.getRenderMetrics(), output: component.render(WIDTH).lines };
 	} finally {
 		coalescer.dispose();
 		tui.stop();
 	}
+}
+
+/** Time synchronous frames (component render, diff, and terminal write) for each streamed snapshot. */
+async function runTimed(historyLines: number, snapshots: AssistantMessage[]) {
+	const samples: number[] = [];
+	for (let round = 0; round < TIMING_WARMUP_ROUNDS + TIMING_ROUNDS; round++) {
+		const { tui, component } = await createHarness(historyLines);
+		try {
+			for (const snapshot of snapshots) {
+				const start = performance.now();
+				component.updateContent(snapshot);
+				tui.renderNow();
+				if (round >= TIMING_WARMUP_ROUNDS) samples.push(performance.now() - start);
+			}
+		} finally {
+			tui.stop();
+		}
+	}
+	samples.sort((left, right) => left - right);
+	const percentile = (p: number) => Number(samples[Math.min(samples.length - 1, Math.floor(samples.length * p))].toFixed(3));
+	return { samples: samples.length, frameMsMedian: percentile(0.5), frameMsP95: percentile(0.95) };
 }
 
 initTheme("dark");
@@ -235,6 +258,7 @@ for (const historyLines of HISTORY_LINE_COUNTS) {
 		eager: eager.metrics,
 		coalesced: coalesced.metrics,
 		generatedLineRatio: Number(generatedLineRatio.toFixed(3)),
+		timing: await runTimed(historyLines, snapshots),
 	});
 }
 
