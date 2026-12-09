@@ -103,7 +103,7 @@ describe("native structured questions", () => {
 		expect(h.session.systemPrompt).toContain("Explore before asking");
 		await h.session.setAgentMode("plan");
 		expect(h.session.getActiveToolNames()).toContain("request_user_input");
-		expect(h.session.getActiveToolNames()).not.toContain("write");
+		expect(h.session.getActiveToolNames()).not.toContain("bash");
 		await h.session.reload();
 		expect(h.session.getActiveToolNames()).toContain("request_user_input");
 		// A client that does not answer them keeps them offered while the TUI stays.
@@ -242,7 +242,7 @@ describe("native structured questions", () => {
 		expect(h.session.agentMode).toBe("plan");
 		expect(h.session.planningState.plan?.id).toBe(ready.id);
 		expect(h.session.planningState.plan?.execution).toBeUndefined();
-		expect(h.session.getActiveToolNames()).not.toContain("write");
+		expect(h.session.getActiveToolNames()).not.toContain("bash");
 	});
 
 	it("continues after explicit skip without turning the highlighted option into an answer", async () => {

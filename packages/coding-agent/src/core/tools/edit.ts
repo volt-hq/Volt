@@ -23,6 +23,7 @@ import {
 import { withFileMutationQueue } from "./file-mutation-queue.ts";
 import { resolveToCwd, type ToolPathShell } from "./path-utils.ts";
 import { presentEdit } from "./presenters.ts";
+import { replaceFileContents, type WriteConfinement, withConfinedFile } from "./scratch-write.ts";
 import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 
 const replaceEditSchema = Type.Object(
@@ -93,6 +94,11 @@ export interface EditToolOptions {
 	diagnosticsDeferral?: ToolDiagnosticsDeferral;
 	/** The bash tool's shell, whose POSIX absolute paths this tool resolves the same way (see `ToolPathShell`). Default: the default shell */
 	shellPath?: string;
+	/**
+	 * Where edits are confined now, checked as each edit runs (see `withConfinedFile`); undefined permits any path.
+	 * Confined edits use the local file system, so it cannot be combined with custom `operations`.
+	 */
+	writeConfinement?: () => WriteConfinement | undefined;
 }
 
 function isEditLikeItem(item: unknown): item is Edit {
@@ -153,6 +159,9 @@ export function createEditToolDefinition(
 	cwd: string,
 	options?: EditToolOptions,
 ): ToolDefinition<typeof editSchema, EditToolDetails | undefined> {
+	if (options?.operations && options.writeConfinement) {
+		throw new Error("Edit confinement requires the local file system operations");
+	}
 	const ops = options?.operations ?? defaultEditOperations;
 	const shell: ToolPathShell = { shellPath: options?.shellPath };
 	return {
@@ -185,32 +194,58 @@ export function createEditToolDefinition(
 
 				throwIfAborted();
 
-				// Check if file exists.
-				try {
-					await ops.access(absolutePath);
-				} catch (error: unknown) {
-					throwIfAborted();
+				const couldNotEdit = (error: unknown): Error => {
 					const errorMessage =
 						error instanceof Error && "code" in error ? `Error code: ${error.code}` : String(error);
-					throw new Error(`Could not edit file: ${path}. ${errorMessage}.`);
+					return new Error(`Could not edit file: ${path}. ${errorMessage}.`);
+				};
+				const applyEdits = async (read: () => Promise<Buffer>, write: (content: string) => Promise<void>) => {
+					// Read the file.
+					const buffer = await read();
+					const rawContent = buffer.toString("utf-8");
+					throwIfAborted();
+
+					// Strip BOM before matching. The model will not include an invisible BOM in oldText.
+					const { bom, text: content } = stripBom(rawContent);
+					const originalEnding = detectLineEnding(content);
+					const normalizedContent = normalizeToLF(content);
+					const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path);
+					throwIfAborted();
+
+					const finalContent = bom + restoreLineEndings(newContent, originalEnding);
+					await write(finalContent);
+					throwIfAborted();
+					return { rawContent, baseContent, newContent, finalContent };
+				};
+
+				const confinement = options?.writeConfinement?.();
+				let outcome: Awaited<ReturnType<typeof applyEdits>>;
+				if (confinement) {
+					// The read and the write go through one handle, so they see the same checked file.
+					outcome = await withConfinedFile(absolutePath, confinement, { create: false }, (file) =>
+						applyEdits(
+							() => file.readFile(),
+							(finalContent) => replaceFileContents(file, finalContent),
+						),
+					).catch((error: unknown) => {
+						throwIfAborted();
+						throw (error as NodeJS.ErrnoException).code === "ENOENT" ? couldNotEdit(error) : error;
+					});
+				} else {
+					// Check if file exists.
+					try {
+						await ops.access(absolutePath);
+					} catch (error: unknown) {
+						throwIfAborted();
+						throw couldNotEdit(error);
+					}
+					throwIfAborted();
+					outcome = await applyEdits(
+						() => ops.readFile(absolutePath),
+						(finalContent) => ops.writeFile(absolutePath, finalContent),
+					);
 				}
-				throwIfAborted();
-
-				// Read the file.
-				const buffer = await ops.readFile(absolutePath);
-				const rawContent = buffer.toString("utf-8");
-				throwIfAborted();
-
-				// Strip BOM before matching. The model will not include an invisible BOM in oldText.
-				const { bom, text: content } = stripBom(rawContent);
-				const originalEnding = detectLineEnding(content);
-				const normalizedContent = normalizeToLF(content);
-				const { baseContent, newContent } = applyEditsToNormalizedContent(normalizedContent, edits, path);
-				throwIfAborted();
-
-				const finalContent = bom + restoreLineEndings(newContent, originalEnding);
-				await ops.writeFile(absolutePath, finalContent);
-				throwIfAborted();
+				const { rawContent, baseContent, newContent, finalContent } = outcome;
 
 				const { diagnostics, lsp, pending } = await collectToolDiagnostics(
 					options?.diagnosticsProvider,

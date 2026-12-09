@@ -372,7 +372,7 @@ describe("Regression #341 host sibling lifecycle", () => {
 	it("projects identity without permission claims and executes intent bash and current-context plans", async () => {
 		const { api, harness, runtimes, root, source } = await fixture();
 		await source.session.setAgentMode("plan");
-		expect(source.session.getActiveToolNames()).not.toContain("write");
+		expect(source.session.getActiveToolNames()).not.toContain("bash");
 		harness.setResponses([fauxAssistantMessage("Analysis only")]);
 		await api.start("review-341", ["f1"], "start");
 		const child = runtimes[1]!;

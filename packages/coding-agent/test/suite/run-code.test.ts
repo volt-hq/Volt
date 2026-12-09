@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentMessage } from "@hansjm10/volt-agent-core";
 import { type Context, fauxAssistantMessage, fauxToolCall, type JsonObject } from "@hansjm10/volt-ai";
@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { CompactionDetails } from "../../src/core/compaction/compaction.ts";
 import type { ExtensionOperationOrigin } from "../../src/core/extensions/index.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../src/core/session-scratch.ts";
 import type { RunCodeDetails } from "../../src/core/tools/run-code.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
 
@@ -279,10 +280,15 @@ describe("run_code in a session", () => {
 		expect(result.summary).toContain("<read-files>\nnotes.txt\n</read-files>");
 	});
 
-	it("binds only read-only tools in Plan mode, where only nested reads count as research", async () => {
+	it("binds only what the research profile authorizes in Plan mode, where only nested reads count as research", async () => {
 		const harness = await setup(CODE_MODE);
 		const { session } = harness;
 		writeFileSync(join(harness.tempDir, "notes.txt"), "evidence");
+		const scratch = join(
+			getScratchSessionsDirectory(harness.scratchRoot),
+			getScratchDirectoryName(session.sessionId),
+			"scratch",
+		);
 		await session.setAgentMode("plan");
 		const draft = await session.updatePlan({
 			title: "Plan from evidence",
@@ -300,9 +306,18 @@ describe("run_code in a session", () => {
 			(context) => {
 				const bindings = offeredBindings(context);
 				expect(bindings[0]).toBe(READ_LINE);
-				expect(bindings.join("\n")).not.toMatch(/tools\.(bash|edit|write)\(/);
+				expect(bindings.join("\n")).not.toMatch(/tools\.bash\(/);
+				// write and edit are bound for the session scratch directory only.
+				expect(bindings.join("\n")).toMatch(/tools\.write\(/);
 				return runCode("await tools.bash({ command: 'echo hi' });");
 			},
+			runCode(
+				[
+					`await tools.write({ path: ${JSON.stringify(join(scratch, "draft.md"))}, content: "draft" });`,
+					"try { await tools.write({ path: 'workspace.txt', content: 'no' }); } catch (error) { return error.kind; }",
+				].join("\n"),
+			),
+			// A scratch write is not research.
 			submit(),
 			runCode("return (await tools.read({ path: 'notes.txt' })).length;"),
 			submit(),
@@ -310,10 +325,14 @@ describe("run_code in a session", () => {
 		]);
 		await session.prompt("plan it");
 
-		const [withoutBash, withRead] = toolResults(harness, "run_code");
+		const [withoutBash, withWrites, withRead] = toolResults(harness, "run_code");
 		expect(withoutBash.isError).toBe(true);
 		expect(getMessageText(withoutBash)).toContain("TypeError");
 		expect((withoutBash.details as RunCodeDetails).calls).toEqual([]);
+		expect(withWrites.isError).toBe(false);
+		expect(getMessageText(withWrites)).toContain("blocked");
+		expect(readFileSync(join(scratch, "draft.md"), "utf8")).toBe("draft");
+		expect(existsSync(join(harness.tempDir, "workspace.txt"))).toBe(false);
 		expect(withRead.isError).toBe(false);
 		expect(getMessageText(withRead)).toContain("Return value: 8");
 
@@ -325,7 +344,7 @@ describe("run_code in a session", () => {
 	});
 
 	it("stays inactive in Plan mode while it would bind nothing, so submit_plan reports research is impossible", async () => {
-		const harness = await setup({ ...CODE_MODE, allowedToolNames: ["run_code", "edit", "bash"] });
+		const harness = await setup({ ...CODE_MODE, allowedToolNames: ["run_code", "bash"] });
 		const { session } = harness;
 		expect(session.getActiveToolNames()).toContain("run_code");
 		await session.setAgentMode("plan");
