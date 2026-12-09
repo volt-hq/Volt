@@ -14,11 +14,15 @@ describe("regression #1209: MSYS path conversion of arguments meant for another 
 		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
-	it("names MSYS2_ARG_CONV_EXCL in the system prompt only for an MSYS shell", async () => {
+	it("gives the session's bash tool the MSYS2_ARG_CONV_EXCL guideline only for an MSYS shell", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		if (msys) expect(harness.session.systemPrompt).toContain("MSYS2_ARG_CONV_EXCL='*'");
-		else expect(harness.session.systemPrompt).not.toContain("MSYS2_ARG_CONV_EXCL");
+		// The harness's custom system prompt leaves tool guidelines out, so read them from the registered tool.
+		const bash = harness.session.getAllTools().find((tool) => tool.name === "bash");
+		const guidelines = (bash?.promptGuidelines ?? []).join("\n");
+		expect(bash).toBeDefined();
+		if (msys) expect(guidelines).toContain("MSYS2_ARG_CONV_EXCL='*'");
+		else expect(guidelines).not.toContain("MSYS2_ARG_CONV_EXCL");
 	});
 
 	it.skipIf(!msys)("MSYS2_ARG_CONV_EXCL='*' passes POSIX paths to a Windows program as written", async () => {
