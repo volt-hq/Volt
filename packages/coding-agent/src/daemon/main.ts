@@ -1163,7 +1163,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					return false;
 				}
 			};
-			if (socketProbe.kind === "live-rejected" || socketProbe.kind === "unresponsive") {
+			// A denied connect proves a listener exists, like a refusal or a silent one.
+			if (
+				socketProbe.kind === "live-rejected" ||
+				socketProbe.kind === "unresponsive" ||
+				socketProbe.kind === "denied"
+			) {
 				if (
 					!canRegenerateWindowsPipe ||
 					(socketProbe.kind === "live-rejected" && socketProbe.reason === "shutting_down")

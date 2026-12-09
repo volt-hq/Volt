@@ -1,3 +1,4 @@
+import { chmodSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { encodeControlLine, PROTOCOL_VERSION } from "../src/daemon/control-protocol.ts";
@@ -50,6 +51,21 @@ describe("control socket probe classification", () => {
 			reason: "shutting_down",
 		});
 	});
+
+	// A Windows pipe takes its DACL from its creator; a socket file's mode is the POSIX equivalent.
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"classifies a listener this process may not connect to as denied, not as no-listener",
+		async () => {
+			const socketPath = tempSocketPath();
+			const server = await startProbeServer(socketPath, () => {});
+			cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+			chmodSync(socketPath, 0o000);
+
+			await expect(probeControlSocket(socketPath, { version: "test", timeoutMs: 500 })).resolves.toMatchObject({
+				kind: "denied",
+			});
+		},
+	);
 
 	it("classifies a missing socket as no-listener", async () => {
 		await expect(probeControlSocket(tempSocketPath(), { version: "test", timeoutMs: 50 })).resolves.toMatchObject({

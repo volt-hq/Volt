@@ -4,6 +4,7 @@ import { isAbsolute, join } from "node:path";
 import { ENV_AGENT_DIR, getAgentDir, getPackageDir, isStandaloneBinary, VERSION } from "../config.ts";
 import { withoutSessionScratchEnv } from "../core/session-scratch.ts";
 import { type ControlSocketProbe, probeControlSocket } from "./control-server.ts";
+import { readDaemonLockOwner } from "./daemon-lock.ts";
 import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./main.ts";
 import { type DaemonPaths, ensureDaemonDirs, getDaemonPaths } from "./paths.ts";
 import { verifyPidfileProcess } from "./process-identity.ts";
@@ -25,6 +26,8 @@ export type DaemonProbeState =
 	| "protocol-mismatch"
 	| "auth-failed"
 	| "unresponsive"
+	// A daemon listens, but the OS does not let this process connect to it.
+	| "access-denied"
 	| "not-running";
 
 export interface DaemonProbeResult {
@@ -38,10 +41,25 @@ export interface DaemonProbeResult {
 	authToken?: string;
 }
 
+/**
+ * Why this process cannot use a daemon whose endpoint the OS refused it. On Windows the
+ * pipe's DACL comes from the process that created it: an elevated daemon's pipe refuses
+ * the same user's non-elevated processes.
+ */
+export function describeDaemonAccessDenied(pid: number | undefined, socketPath: string): string {
+	const daemon = `The Volt daemon${pid === undefined ? "" : ` (pid ${pid})`} is running`;
+	return process.platform === "win32"
+		? `${daemon}, but this terminal is not allowed to connect to it; it was probably started from an Administrator terminal. ` +
+				"Stop it with `volt daemon stop` from an Administrator terminal, then start volt again from this one."
+		: `${daemon}, but this user is not allowed to connect to its control socket (${socketPath}). ` +
+				"Stop it with `volt daemon stop` as the user that started it, then start volt again.";
+}
+
 function daemonProbeFromSocketProbe(
 	socketPath: string,
 	probe: ControlSocketProbe,
 	authToken: string | undefined,
+	publishedPid?: number,
 ): DaemonProbeResult {
 	if (probe.kind === "healthy") {
 		return {
@@ -76,6 +94,15 @@ function daemonProbeFromSocketProbe(
 	if (probe.kind === "unresponsive") {
 		return { healthy: false, state: "unresponsive", socketPath, ...(authToken === undefined ? {} : { authToken }) };
 	}
+	if (probe.kind === "denied") {
+		return {
+			healthy: false,
+			state: "access-denied",
+			...(publishedPid === undefined ? {} : { pid: publishedPid }),
+			socketPath,
+			...(authToken === undefined ? {} : { authToken }),
+		};
+	}
 	return { healthy: false, state: "not-running", socketPath, ...(authToken === undefined ? {} : { authToken }) };
 }
 
@@ -94,7 +121,7 @@ export async function probeDaemon(agentDir: string = getAgentDir(), timeoutMs?: 
 			timeoutMs,
 			authToken: pidfile.token,
 		});
-		const pidfileResult = daemonProbeFromSocketProbe(pidfile.socketPath, pidfileProbe, pidfile.token);
+		const pidfileResult = daemonProbeFromSocketProbe(pidfile.socketPath, pidfileProbe, pidfile.token, pidfile.pid);
 		if (pidfileResult.state !== "not-running") {
 			return pidfileResult;
 		}
@@ -178,7 +205,7 @@ export function resolveDaemonCliInvocation(options: ResolveDaemonCliInvocationOp
 
 export type SpawnDaemonResult =
 	| { ok: true; pid?: number; socketPath: string }
-	| { ok: false; state: "starting" | "not-running"; pid?: number; socketPath: string; error: string };
+	| { ok: false; state: Exclude<DaemonProbeState, "healthy">; pid?: number; socketPath: string; error: string };
 
 /** Who started a daemon: a terminal command, or the login service from `volt daemon install-service`. */
 export type DaemonStarter = "terminal" | "service";
@@ -361,6 +388,26 @@ export async function spawnDetachedDaemon(agentDir: string = getAgentDir()): Pro
 		// Losing the startup lock does not mean startup failed: its owner can still
 		// be loading state before publishing an endpoint. Keep the original deadline.
 		const startupContended = child.exitCode === VOLTD_EXIT_STARTUP_CONTENDED && child.signalCode === null;
+		// Unless the owner is the daemon the pidfile names: it has bound and published its endpoint,
+		// so it is no longer loading, and an answer probed after that publication is final.
+		const pidfile = startupContended ? readPidfile(paths.pidfilePath) : undefined;
+		if (pidfile !== undefined && readDaemonLockOwner(paths.lockDirPath)?.pid === pidfile.pid) {
+			const probe = await probeDaemon(agentDir, SPAWN_HEALTH_PROBE_TIMEOUT_MS);
+			if (probe.healthy) {
+				return { ok: true, pid: probe.pid, socketPath: probe.socketPath };
+			}
+			return {
+				ok: false,
+				state: probe.state === "healthy" ? "unresponsive" : probe.state,
+				pid: pidfile.pid,
+				socketPath: probe.socketPath,
+				error:
+					probe.state === "access-denied"
+						? describeDaemonAccessDenied(pidfile.pid, probe.socketPath)
+						: `voltd (pid ${pidfile.pid}) holds the startup lock and has published its endpoint, but it is ${probe.state}. ` +
+							"Check status and logs before retrying.",
+			};
+		}
 		if (!startupContended && (child.exitCode !== null || child.signalCode !== null)) {
 			const reason = child.signalCode === null ? `exit code ${child.exitCode}` : `signal ${child.signalCode}`;
 			return {
@@ -421,11 +468,18 @@ export async function ensureDaemonRunning(
 	if (probe.state === "protocol-mismatch" || probe.state === "auth-failed") {
 		return { ...probe, spawned: false };
 	}
-	if (probe.state === "unresponsive") {
+	// A published daemon that is alive keeps its endpoint: a second daemon would only lose the startup lock.
+	if (probe.state === "unresponsive" || probe.state === "access-denied") {
 		const paths = getDaemonPaths(agentDir);
 		const pidfile = readPidfile(paths.pidfilePath);
 		if (pidfile?.socketPath === probe.socketPath && (await verifyPidfileProcess(pidfile)) === "match") {
-			return { ...probe, spawned: false };
+			return {
+				...probe,
+				spawned: false,
+				...(probe.state === "access-denied"
+					? { error: describeDaemonAccessDenied(pidfile.pid, probe.socketPath) }
+					: {}),
+			};
 		}
 	}
 	if (probe.state === "shutting-down") {
