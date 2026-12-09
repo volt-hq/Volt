@@ -178,4 +178,20 @@ describe("#1216 a running daemon that refuses this terminal's connections", () =
 		);
 		expect(output).not.toHaveBeenCalledWith("voltd is not running");
 	});
+
+	it("reports the denied daemon as running in `volt daemon status --json`", async () => {
+		publishRunningDaemon();
+		const output = vi.spyOn(console, "log").mockImplementation(() => {});
+		await expect(handleDaemonCommand(["daemon", "status", "--json"], { agentDir: harness.tempDir })).resolves.toBe(
+			true,
+		);
+		expect(process.exitCode).toBe(1);
+		expect(output).toHaveBeenCalledOnce();
+		expect(JSON.parse(String(output.mock.calls[0]?.[0]))).toEqual({
+			running: true,
+			state: "access-denied",
+			pid: RUNNING_PID,
+			error: expect.stringContaining(`The Volt daemon (pid ${RUNNING_PID}) is running, but this`),
+		});
+	});
 });
