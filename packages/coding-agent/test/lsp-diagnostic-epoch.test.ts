@@ -13,7 +13,7 @@ import { withFileMutationQueue } from "../src/core/tools/file-mutation-queue.ts"
 interface Message {
 	id?: number;
 	method: string;
-	params?: { textDocument?: { uri: string } };
+	params?: { textDocument?: { uri: string }; contentChanges?: Array<{ text: string }> };
 }
 
 const roots: string[] = [];
@@ -444,6 +444,120 @@ describe("diagnostics recover after client-wide synchronization", () => {
 		await f.waitForMessage("textDocument/diagnostic", 4);
 		await vi.advanceTimersByTimeAsync(40);
 		expect(await pending).toMatchObject({ outcome: "timeout", reason: "request-deadline", diagnostics: [] });
+		expect(vi.getTimerCount()).toBe(0);
+	});
+});
+
+describe("disk refresh leaves documents held by an in-flight baseline", () => {
+	it.each(["edited", "deleted"])("keeps the collected snapshot when the file on disk is %s", async (operation) => {
+		const f = await fixture();
+		const pending = f.client.getBaselineDiagnostics(f.a, "before edit\n", 1000);
+		await f.waitForMessage("textDocument/didOpen");
+		if (operation === "deleted") rmSync(f.a);
+		expect(await f.client.refreshStaleDocuments(f.b)).toEqual([]);
+		f.publish(f.a);
+		expect(await pending).toMatchObject({
+			outcome: "success",
+			source: "push",
+			freshness: "fresh",
+			diagnostics: [diagnostic],
+		});
+		expect(await f.client.refreshStaleDocuments()).toEqual([f.a]);
+		expect(f.client.isDocumentOpen(f.a)).toBe(operation === "edited");
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("skips a document whose collection starts while the refresh reads it", async () => {
+		const gate = new EventEmitter();
+		const blocked = once(gate, "blocked");
+		const released = once(gate, "release");
+		let gated = false;
+		const f = await fixture(false, 100, async (path) => {
+			if (!gated && path.endsWith("a.foo")) {
+				gated = true;
+				gate.emit("blocked");
+				await released;
+			}
+			return path;
+		});
+		await f.client.openDocument(f.a, "source\n");
+		writeFileSync(f.a, "edited source\n");
+		const refresh = f.client.refreshStaleDocuments(f.b);
+		await blocked;
+		const pending = f.client.getBaselineDiagnostics(f.a, "source\n", 1000);
+		gate.emit("release");
+		expect(await refresh).toEqual([]);
+		f.publish(f.a);
+		expect(await pending).toMatchObject({ outcome: "success", diagnostics: [diagnostic] });
+		// The skipped refresh left the stat evidence stale, so this one re-reads the edit.
+		expect(await f.client.refreshStaleDocuments()).toEqual([f.a]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+});
+
+describe("baseline and current collections never share the server", () => {
+	it("collects a current check only after an in-flight baseline, against the restored document", async () => {
+		const f = await fixture();
+		await f.client.openDocument(f.b, "dependency\n");
+		// The file on disk already holds the edit; the baseline syncs the pre-edit content.
+		writeFileSync(f.a, "edited source\n");
+		const baseline = f.client.getBaselineDiagnostics(f.a, "source\n", 1000);
+		await f.waitForMessage("textDocument/didOpen", 1);
+		const current = f.client.getDiagnostics(f.b, "dependency\n", 1000);
+		// Computed while A holds its pre-edit content: must not complete B's check.
+		f.publish(f.b);
+		f.publish(f.a);
+		expect(await baseline).toMatchObject({ outcome: "success", freshness: "fresh", diagnostics: [diagnostic] });
+		const restore = await f.waitForMessage("textDocument/didChange");
+		expect(restore.params?.contentChanges).toEqual([{ text: "edited source\n" }]);
+		f.publish(f.b, []);
+		expect(await current).toMatchObject({ outcome: "empty", source: "push", freshness: "fresh", diagnostics: [] });
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("starts a baseline only after in-flight current checks return", async () => {
+		const refreshed: string[] = [];
+		const f = await fixture(false, 100, async (path) => {
+			refreshed.push(path);
+			return path;
+		});
+		await f.client.openDocument(f.b, "dependency\n");
+		writeFileSync(f.b, "changed dependency\n");
+		const current = f.client.getDiagnostics(f.b, "changed dependency\n", 1000);
+		await f.waitForMessage("textDocument/didChange");
+		writeFileSync(f.a, "edited source\n");
+		const baseline = f.client.getBaselineDiagnostics(f.a, "source\n", 1000);
+		// Admitted, the baseline would already have refreshed B on its way to syncing A.
+		await setImmediate();
+		expect(refreshed).toEqual([]);
+		f.publish(f.b, [], 2);
+		expect(await current).toMatchObject({ outcome: "empty", source: "push", freshness: "fresh", diagnostics: [] });
+		await f.waitForMessage("textDocument/didOpen", 1);
+		expect(refreshed).toEqual([f.b]);
+		f.publish(f.a);
+		expect(await baseline).toMatchObject({ outcome: "success", freshness: "fresh", diagnostics: [diagnostic] });
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("drops a check cancelled while it waits and leaves the server free for the next baseline", async () => {
+		const f = await fixture();
+		await f.client.openDocument(f.b, "dependency\n");
+		writeFileSync(f.a, "edited source\n");
+		const baseline = f.client.getBaselineDiagnostics(f.a, "source\n", 1000);
+		await f.waitForMessage("textDocument/didOpen", 1);
+		const controller = new AbortController();
+		const cancelled = f.client.getDiagnostics(f.b, "dependency\n", 1000, undefined, controller.signal);
+		controller.abort();
+		await expect(cancelled).rejects.toMatchObject({ outcome: "cancelled" });
+		f.publish(f.a);
+		expect(await baseline).toMatchObject({ outcome: "success", diagnostics: [diagnostic] });
+		// A turn kept by the cancelled current check would never admit this baseline.
+		const next = f.client.getBaselineDiagnostics(f.b, "old dependency\n", 1000);
+		// The refresh restores A first, then the baseline syncs B.
+		const sync = await f.waitForMessage("textDocument/didChange", 1);
+		expect(sync.params?.contentChanges).toEqual([{ text: "old dependency\n" }]);
+		f.publish(f.b, [diagnostic], 2);
+		expect(await next).toMatchObject({ outcome: "success", freshness: "fresh", diagnostics: [diagnostic] });
 		expect(vi.getTimerCount()).toBe(0);
 	});
 });
