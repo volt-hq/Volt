@@ -948,9 +948,10 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 	}
 
 	/**
-	 * Findings for the mutated file's pre-mutation content. A collection waits at
-	 * most half the settle window, pull requests included; a failed or cut-off
-	 * collection leaves the baseline unavailable and the check proceeds without one.
+	 * Findings for the mutated file's pre-mutation content. A collection waits for
+	 * current collections on the server to return, then at most half the settle
+	 * window, pull requests included; a failed or cut-off collection leaves the
+	 * baseline unavailable and the check proceeds without one.
 	 */
 	private async collectBaseline(
 		client: LspClient,
@@ -975,23 +976,8 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 		const budgetMs = Math.round(
 			client.settleWindowMs(this.config.settleMs, this.config.firstSettleMs) * BASELINE_SETTLE_FRACTION,
 		);
-		const deadline = AbortSignal.timeout(budgetMs);
 		const startedAt = performance.now();
-		let result: LspDiagnosticResult;
-		try {
-			result = await client.getDiagnostics(
-				absolutePath,
-				before.content,
-				budgetMs,
-				budgetMs,
-				signal ? AbortSignal.any([signal, deadline]) : deadline,
-			);
-		} catch (error) {
-			// Only the caller's abort cancels the check; the baseline deadline just ends the baseline.
-			if (deadline.aborted && !signal?.aborted && lspErrorResult(error).outcome === "cancelled")
-				return { evidence: evidence("unavailable", performance.now() - startedAt) };
-			throw error;
-		}
+		const result = await client.getBaselineDiagnostics(absolutePath, before.content, budgetMs, signal);
 		const durationMs = performance.now() - startedAt;
 		if (!lspSucceeded(result) || result.epoch !== client.getDiagnosticEpoch())
 			return { evidence: evidence("unavailable", durationMs) };

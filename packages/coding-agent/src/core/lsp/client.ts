@@ -110,6 +110,14 @@ interface PublishWaiter {
 	resolve: () => void;
 }
 
+/** A baseline collection syncs content the file on disk no longer holds; a current one does not. */
+type CollectionKind = "baseline" | "current";
+
+interface CollectionWaiter {
+	kind: CollectionKind;
+	admit: () => void;
+}
+
 interface TrackedDocument {
 	uri: string;
 	absolutePath: string;
@@ -388,8 +396,16 @@ export class LspClient {
 		return providers[method] ? Boolean(this.capabilities[providers[method]]) : undefined;
 	}
 	private documents = new Map<string, TrackedDocument>();
-	/** In-flight diagnostics collections per document key; each owns the content it synced. */
+	/** In-flight baseline collections per document key; each owns the content it synced. */
 	private heldDocuments = new Map<string, number>();
+	/**
+	 * Baseline collections leave documents at content the disk no longer holds,
+	 * so the server never runs them alongside current collections. Collections
+	 * share the server with their own kind; the kinds take turns, oldest waiter first.
+	 */
+	private collectionKind: CollectionKind | undefined;
+	private activeCollections = 0;
+	private collectionWaiters: CollectionWaiter[] = [];
 	private published = new Map<string, PublishedDiagnostics>();
 	private publishSeq = 0;
 	private publishWaiters: PublishWaiter[] = [];
@@ -599,8 +615,8 @@ export class LspClient {
 	 * firstSettleMs (servers like tsserver publish nothing until the project has
 	 * loaded); afterwards settleMs applies.
 	 *
-	 * The collection holds the document until it returns: disk refreshes leave
-	 * the synced content alone even when it differs from disk (a pre-edit baseline).
+	 * Waits for in-flight baseline collections first, so neither the refresh nor
+	 * the server sees a document at its pre-edit content.
 	 */
 	async getDiagnostics(
 		absolutePath: string,
@@ -609,16 +625,98 @@ export class LspClient {
 		firstSettleMs?: number,
 		signal?: AbortSignal,
 	): Promise<LspDiagnosticResult> {
-		const key = normalizeUri(pathToFileURL(absolutePath).toString());
-		// Hold before the first await, so no refresh can interleave with the sync.
-		this.heldDocuments.set(key, (this.heldDocuments.get(key) ?? 0) + 1);
+		const leave = await this.enterCollection("current", signal);
 		try {
 			return await this.collectDiagnostics(absolutePath, content, settleMs, firstSettleMs, signal);
+		} finally {
+			leave();
+		}
+	}
+
+	/**
+	 * Collect diagnostics for content the file on disk no longer holds: a
+	 * pre-edit baseline. Runs only while no current collection does, and holds
+	 * the document until it returns, so disk refreshes leave the synced content
+	 * alone. The budget covers the whole collection, pull requests included, and
+	 * starts once the server admits it; an expired budget returns a timeout.
+	 */
+	async getBaselineDiagnostics(
+		absolutePath: string,
+		content: string,
+		budgetMs: number,
+		signal?: AbortSignal,
+	): Promise<LspDiagnosticResult> {
+		const key = normalizeUri(pathToFileURL(absolutePath).toString());
+		const leave = await this.enterCollection("baseline", signal);
+		this.heldDocuments.set(key, (this.heldDocuments.get(key) ?? 0) + 1);
+		let deadline: AbortSignal | undefined;
+		const expired = (): boolean => deadline?.aborted === true && !signal?.aborted;
+		const timedOut = (): LspDiagnosticResult => ({
+			...lspResult("timeout", "Baseline collection budget expired", { reason: "baseline-deadline" }),
+			diagnostics: [],
+		});
+		try {
+			// Inside the try: whatever throws, the finally releases the hold and the server.
+			deadline = AbortSignal.timeout(budgetMs);
+			const result = await this.collectDiagnostics(
+				absolutePath,
+				content,
+				budgetMs,
+				budgetMs,
+				signal ? AbortSignal.any([signal, deadline]) : deadline,
+			);
+			return result.outcome === "cancelled" && expired() ? timedOut() : result;
+		} catch (error) {
+			// Only the caller's abort cancels; the budget just ends the baseline.
+			if (expired() && lspErrorResult(error).outcome === "cancelled") return timedOut();
+			throw error;
 		} finally {
 			const holds = (this.heldDocuments.get(key) ?? 1) - 1;
 			if (holds > 0) this.heldDocuments.set(key, holds);
 			else this.heldDocuments.delete(key);
+			leave();
 		}
+	}
+
+	/** Wait until the server admits a collection of this kind; the returned function leaves. */
+	private async enterCollection(kind: CollectionKind, signal?: AbortSignal): Promise<() => void> {
+		if (signal?.aborted) throw new LspOperationError("cancelled", "aborted", "Diagnostics collection aborted");
+		// Join a running turn only when nobody waits, so neither kind starves.
+		if (this.collectionWaiters.length === 0 && (this.activeCollections === 0 || this.collectionKind === kind)) {
+			this.collectionKind = kind;
+			this.activeCollections++;
+		} else {
+			await new Promise<void>((resolve, reject) => {
+				const onAbort = (): void => {
+					this.collectionWaiters = this.collectionWaiters.filter((entry) => entry !== waiter);
+					this.admitCollections();
+					reject(new LspOperationError("cancelled", "aborted", "Diagnostics collection aborted"));
+				};
+				const waiter: CollectionWaiter = {
+					kind,
+					admit: () => {
+						signal?.removeEventListener("abort", onAbort);
+						resolve();
+					},
+				};
+				this.collectionWaiters.push(waiter);
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		}
+		return () => {
+			if (--this.activeCollections === 0) this.admitCollections();
+		};
+	}
+
+	/** Admit every waiter of the oldest waiter's kind, once the server is free or runs that kind. */
+	private admitCollections(): void {
+		const kind = this.collectionWaiters[0]?.kind;
+		if (!kind || (this.activeCollections > 0 && this.collectionKind !== kind)) return;
+		const admitted = this.collectionWaiters.filter((waiter) => waiter.kind === kind);
+		this.collectionWaiters = this.collectionWaiters.filter((waiter) => waiter.kind !== kind);
+		this.collectionKind = kind;
+		this.activeCollections += admitted.length;
+		for (const waiter of admitted) waiter.admit();
 	}
 
 	private async collectDiagnostics(
@@ -800,9 +898,9 @@ export class LspClient {
 	 * Re-sync any open document whose on-disk content changed outside the edit
 	 * and write tools (e.g. via bash). Deleted documents are closed. Servers are
 	 * additionally notified via workspace/didChangeWatchedFiles so they can
-	 * invalidate caches. Documents held by an in-flight diagnostics collection
-	 * are skipped; a later refresh picks them up. Returns the absolute paths that
-	 * were refreshed.
+	 * invalidate caches. Documents held by an in-flight baseline collection are
+	 * skipped; the first refresh after it returns picks them up. Returns the
+	 * absolute paths that were refreshed.
 	 */
 	async refreshStaleDocuments(excludePath?: string): Promise<string[]> {
 		if (!this.isAlive) {
@@ -810,7 +908,7 @@ export class LspClient {
 		}
 		const excludeKey = excludePath ? normalizeUri(pathToFileURL(excludePath).toString()) : undefined;
 		const refreshed: Array<{ uri: string; type: number; absolutePath: string }> = [];
-		// Checked again after every await: a collection may start while this refresh reads the file.
+		// Checked again after every await: a baseline may start while this refresh reads the file.
 		const isHeld = (key: string): boolean => this.heldDocuments.has(key);
 		// Invalidate before each sync: its response may arrive while a later disk read awaits.
 		const closeDocument = (key: string, document: TrackedDocument): void => {
