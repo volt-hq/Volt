@@ -471,11 +471,12 @@ function milestoneNode(leaf: NumberedLeaf): UiNode {
  * One or two moved items in reading order, each a row of its own: a finished
  * item, its note, and the outcome it completed, then a started item under
  * the outcome it opens. An item's text fits its row (PLAN_ITEM_TEXT_MAX_CHARS),
- * and its note wraps below the row instead of being cut beside it.
+ * and its note wraps below the row instead of being cut beside it. An outcome
+ * both items finished is called out once, after the second.
  */
 function transitionNodes(changes: readonly NumberedLeaf[]): UiNode[] {
 	const nodes: UiNode[] = [];
-	for (const leaf of changes) {
+	for (const [index, leaf] of changes.entries()) {
 		if (opensOutcome(leaf)) {
 			nodes.push(
 				textNode(`opened:${leaf.outcomeKey}`, [
@@ -489,7 +490,8 @@ function transitionNodes(changes: readonly NumberedLeaf[]): UiNode[] {
 		if (leaf.item.note) {
 			nodes.push(textNode(`note:${leaf.key}`, clip(leaf.item.note, NOTE_LINE_MAX_CHARS), "muted"));
 		}
-		if (completesOutcome(leaf)) nodes.push(milestoneNode(leaf));
+		const last = !changes.slice(index + 1).some((other) => other.outcome === leaf.outcome);
+		if (completesOutcome(leaf) && last) nodes.push(milestoneNode(leaf));
 	}
 	return nodes;
 }

@@ -721,6 +721,36 @@ describe("planning tool presenters", () => {
 		expect(collapsed).toMatch(/^ +● 3\.1 Update README$/m);
 	});
 
+	it("calls out an outcome once, after both rows, when the two moved items both finished it", () => {
+		const plan = createExecutingPlan();
+		const finished: PlanState = {
+			...plan,
+			steps: [
+				plan.steps[0]!,
+				{
+					...plan.steps[1]!,
+					status: "completed",
+					substeps: plan.steps[1]!.substeps!.map((substep) => ({ ...substep, status: "completed" as const })),
+				},
+				plan.steps[2]!,
+			],
+		};
+		// One call may complete the last substep and edit the evidence of an earlier completed one.
+		const args = progressArgs([
+			{ id: "b3", status: "completed" },
+			{ id: "b2", status: "completed", note: EXECUTION_NOTE },
+		]);
+		const presentation = presented("update_plan_progress", done({ mode: "build", plan: finished }, args));
+		expect(plainTitle(presentation)).toBe("plan progress · 2 done · 4/6");
+		expect(presentation.summary?.map((node) => node.key)).toEqual([
+			"change:id:b3",
+			"change:id:b2",
+			"note:id:b2",
+			"milestone:id:b",
+		]);
+		expect(texts(presentation.summary)).toEqual([EXECUTION_NOTE, "Outcome 2 complete · Fetch client"]);
+	});
+
 	it("lists several progress updates, finished work first, and calls out an outcome they complete", () => {
 		const plan = createExecutingPlan();
 		const moved: PlanState = {
