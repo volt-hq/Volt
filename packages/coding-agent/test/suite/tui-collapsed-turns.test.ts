@@ -5,7 +5,8 @@
  * running, aborted, or failed turn stays expanded, but an error the run
  * retried past stays part of the turn that folds; a user message starts
  * another turn, and so does the message that starts another run, after a run
- * a tool stopped; `app.turns.expand` expands every folded turn; the
+ * a tool stopped; a call the transcript hides, such as a rejection the agent
+ * corrects, is not counted or folded; `app.turns.expand` expands every folded turn; the
  * `collapseFinishedTurns` setting turns folding off. Regular mode shows every
  * row, and `/transcript` folds as fullscreen does.
  */
@@ -78,6 +79,22 @@ async function call(session: AgentSession, id: string, command: string, isError 
 		toolName: "bash",
 		content: [{ type: "text", text: isError ? "failed" : "ok" }],
 		isError,
+		timestamp: Date.now(),
+	});
+}
+
+/** A bash call the tool rejected, the `consecutive`th in a row. */
+async function rejectedCall(session: AgentSession, id: string, command: string, consecutive: number): Promise<void> {
+	await session.sessionWriter.appendMessage(
+		assistant(session, [{ type: "toolCall", id, name: "bash", arguments: { command } }], { stopReason: "toolUse" }),
+	);
+	await session.sessionWriter.appendMessage({
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "bash",
+		content: [{ type: "text", text: "rewrite the command" }],
+		details: { rejection: { consecutive } },
+		isError: true,
 		timestamp: Date.now(),
 	});
 }
@@ -223,6 +240,40 @@ describe("finished turns in fullscreen", () => {
 		const shown = await waitForScreen(tui, "try it", "2 tool calls", "1 failed", "Recovered answer.");
 		expect(occurrences(shown, "Worked for")).toBe(1);
 		for (const hidden of ["echo alpha", "echo beta", "Interrupted answer."]) expect(shown).not.toContain(hidden);
+	});
+
+	it("counts only the calls the transcript shows, not rejections the agent corrected", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				await user(session, "try it");
+				await rejectedCall(session, "call-1", "echo first", 1);
+				await rejectedCall(session, "call-2", "echo second", 2);
+				// The third rejection in a row shows, as a failed call.
+				await rejectedCall(session, "call-3", "echo third", 3);
+				await call(session, "call-4", "echo fixed");
+				await session.sessionWriter.appendMessage(assistant(session, [{ type: "text", text: "Fixed answer." }]));
+			},
+		});
+		const shown = await waitForScreen(tui, "try it", "Worked for", "2 tool calls", "1 failed", "Fixed answer.");
+		expect(shown).not.toContain("4 tool calls");
+
+		tui.terminal.sendInput(EXPAND_TURNS);
+		const expanded = await waitForScreen(tui, "$ echo third", "$ echo fixed", "Fixed answer.");
+		expect(expanded).not.toContain("echo first");
+		expect(expanded).not.toContain("echo second");
+	});
+
+	it("does not fold a turn whose only calls the transcript hides", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				await user(session, "try it");
+				await rejectedCall(session, "call-1", "echo rejected", 1);
+				await session.sessionWriter.appendMessage(assistant(session, [{ type: "text", text: "Plain answer." }]));
+			},
+		});
+		const shown = await waitForScreen(tui, "try it", "Plain answer.");
+		expect(shown).not.toContain("Worked for");
+		expect(shown).not.toContain("echo rejected");
 	});
 
 	it("starts another turn at a user message sent while the run went on", async () => {
