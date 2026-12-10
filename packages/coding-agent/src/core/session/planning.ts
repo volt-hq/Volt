@@ -39,6 +39,7 @@ import {
 } from "../planning.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionWriter } from "../session-writer.ts";
+import { ToolRejectionError } from "../tool-rejection.ts";
 import { canonicalizePlanSteps, type PlanStepInput, planStepsSemanticallyEqual } from "../tools/planning.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
@@ -270,7 +271,9 @@ export class SessionPlanning {
 	private assertNoTransitionInFlight(action: string): void {
 		this.host.assertActive();
 		if (this.transitionInFlight) {
-			throw new Error(`${action} is unavailable while a planning transition is in progress; retry once it settles`);
+			throw new ToolRejectionError(
+				`${action} is unavailable while a planning transition is in progress; retry once it settles`,
+			);
 		}
 	}
 
@@ -324,19 +327,19 @@ export class SessionPlanning {
 		steps: PlanStepInput[];
 	}): Promise<PlanState> {
 		if (this.state.mode !== "plan") {
-			throw new Error("update_plan is available only in Plan mode");
+			throw new ToolRejectionError("update_plan is available only in Plan mode");
 		}
 		const previous = this.state.plan;
 		if (previous) {
 			if (previous.phase !== "draft") {
-				throw new Error("Only a draft plan can be updated");
+				throw new ToolRejectionError("Only a draft plan can be updated");
 			}
 			if (input.planId === undefined || input.expectedRevision === undefined) {
-				throw new Error("Updating an existing plan requires planId and expectedRevision");
+				throw new ToolRejectionError("Updating an existing plan requires planId and expectedRevision");
 			}
 			assertPlanRevision(this.state, input.planId, input.expectedRevision);
 		} else if (input.planId !== undefined || input.expectedRevision !== undefined) {
-			throw new Error("A new plan must not provide planId or expectedRevision");
+			throw new ToolRejectionError("A new plan must not provide planId or expectedRevision");
 		}
 		const title = input.title?.trim() || previous?.title;
 		const summary = input.summary?.trim() || previous?.summary;
@@ -349,7 +352,7 @@ export class SessionPlanning {
 			// same hierarchy is the same checklist, so id-less resends cannot churn.
 			planStepsSemanticallyEqual(previous.steps, steps)
 		) {
-			throw new Error("Plan update made no changes; continue research or submit the current draft");
+			throw new ToolRejectionError("Plan update made no changes; continue research or submit the current draft");
 		}
 		const plan: PlanState = {
 			id: previous?.id ?? randomUUID(),
@@ -379,11 +382,11 @@ export class SessionPlanning {
 		updates: Array<{ id: string; status: PlanStepStatus; note?: string }>;
 	}): Promise<PlanState> {
 		if (this.state.mode !== "build" || this.state.plan?.phase !== "active") {
-			throw new Error("update_plan_progress is available only during approved plan execution");
+			throw new ToolRejectionError("update_plan_progress is available only during approved plan execution");
 		}
 		assertPlanRevision(this.state, input.planId, input.expectedRevision);
 		if (input.updates.length === 0) {
-			throw new Error("At least one plan progress update is required");
+			throw new ToolRejectionError("At least one plan progress update is required");
 		}
 		assertSequentialPlanExecution(this.state.plan);
 		const updates = new Map<string, { status: PlanStepStatus; note?: string }>();
@@ -394,13 +397,13 @@ export class SessionPlanning {
 		for (const update of input.updates) {
 			const id = update.id.trim();
 			if (groupIds.has(id)) {
-				throw new Error(`Plan progress cannot update group outcome id: ${id}`);
+				throw new ToolRejectionError(`Plan progress cannot update group outcome id: ${id}`);
 			}
 			if (!id || !executableIds.has(id)) {
-				throw new Error(`Plan progress references an unknown executable leaf id: ${update.id}`);
+				throw new ToolRejectionError(`Plan progress references an unknown executable leaf id: ${update.id}`);
 			}
 			if (updates.has(id)) {
-				throw new Error(`Plan progress duplicates executable leaf id: ${id}`);
+				throw new ToolRejectionError(`Plan progress duplicates executable leaf id: ${id}`);
 			}
 			updates.set(id, {
 				status: update.status,
@@ -438,23 +441,23 @@ export class SessionPlanning {
 			const next = nextLeaves[index]!;
 			if (previous.status === next.status) continue;
 			if (previous.status === "completed") {
-				throw new Error(
+				throw new ToolRejectionError(
 					`Completed plan item ${previous.id} (${previous.text}) cannot be reopened; use request_replan and obtain approval for revised work`,
 				);
 			}
 			if (next.status === "completed" && (previous.status !== "in_progress" || previous.id !== current?.id)) {
-				throw new Error(
+				throw new ToolRejectionError(
 					`Cannot complete plan item ${previous.id} (${previous.text}); current item ${current?.id} (${current?.text}) must have a committed in_progress start before completion`,
 				);
 			}
 			if (next.status === "in_progress" && next.id !== nextCurrent?.id) {
-				throw new Error(
+				throw new ToolRejectionError(
 					`Cannot start plan item ${next.id} (${next.text}); finish current item ${nextCurrent?.id} (${nextCurrent?.text}) first`,
 				);
 			}
 		}
 		if (planStepsSemanticallyEqual(this.state.plan.steps, steps)) {
-			throw new Error("Plan progress update made no changes");
+			throw new ToolRejectionError("Plan progress update made no changes");
 		}
 		const plan: PlanState = {
 			...this.state.plan,
@@ -479,11 +482,11 @@ export class SessionPlanning {
 		reason: string;
 	}): Promise<PlanningState> {
 		if (this.state.mode !== "build" || this.state.plan?.phase !== "active") {
-			throw new Error("request_replan is available only during approved plan execution");
+			throw new ToolRejectionError("request_replan is available only during approved plan execution");
 		}
 		assertPlanRevision(this.state, input.planId, input.expectedRevision);
 		if (!input.reason.trim()) {
-			throw new Error("request_replan requires implementation evidence");
+			throw new ToolRejectionError("request_replan requires implementation evidence");
 		}
 		this.researchGeneration = undefined;
 		return this.commit({
@@ -510,17 +513,17 @@ export class SessionPlanning {
 		summary: string;
 	}): Promise<PlanState> {
 		if (this.state.mode !== "plan") {
-			throw new Error("submit_plan is available only in Plan mode");
+			throw new ToolRejectionError("submit_plan is available only in Plan mode");
 		}
 		assertPlanRevision(this.state, input.planId, input.expectedRevision);
 		if (this.state.plan.phase !== "draft") {
-			throw new Error("Only a draft plan can be submitted");
+			throw new ToolRejectionError("Only a draft plan can be submitted");
 		}
 		if (this.state.plan.steps.length === 0) {
-			throw new Error("A plan must contain at least one checklist step");
+			throw new ToolRejectionError("A plan must contain at least one checklist step");
 		}
 		if (!input.title.trim() || !input.summary.trim()) {
-			throw new Error("A submitted plan requires a non-empty title and summary");
+			throw new ToolRejectionError("A submitted plan requires a non-empty title and summary");
 		}
 		const plan: PlanState = {
 			...this.state.plan,

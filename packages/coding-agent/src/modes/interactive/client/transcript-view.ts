@@ -135,7 +135,9 @@ interface Turn {
 	/** When its last message entered the log. */
 	end: string;
 	readonly messages: { readonly entryId: string; readonly message: AssistantMessage }[];
+	/** The tool calls it shows: a call whose presentation the host hides, such as a rejection the agent corrects, is not one. */
 	toolCalls: number;
+	/** The tool calls it shows that failed. */
 	failedToolCalls: number;
 	thinking: boolean;
 	/**
@@ -195,7 +197,9 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 				current = undefined;
 			}
 		} else if (message?.role === "toolResult" && current !== undefined) {
-			if (message.isError) current.failedToolCalls++;
+			// The call's assistant message, earlier in this turn, counted it.
+			if (entry.type === "message" && toolPresentation(entry.view)?.hidden === true) current.toolCalls--;
+			else if (message.isError) current.failedToolCalls++;
 			current.end = entry.timestamp;
 		}
 		previous = entry;

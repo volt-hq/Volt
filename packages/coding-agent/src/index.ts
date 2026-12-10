@@ -873,6 +873,7 @@ export {
 	type SubagentTurnLimits,
 	type SubagentWorkBinding,
 } from "./core/subagents/index.ts";
+export { type ToolRejectionDetails, ToolRejectionError } from "./core/tool-rejection.ts";
 // Tools
 export {
 	type BashOperations,

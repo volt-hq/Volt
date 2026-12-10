@@ -385,6 +385,40 @@ describe("conversation transcript lines", () => {
 		expect(lines).toContain("✗ read  missing");
 		expect(lines).not.toContain("\x1b");
 	});
+
+	it("leaves out a call the tool rejected for the agent to correct, until it has rejected enough in a row", () => {
+		const rejected = (id: string, consecutive: number) => ({
+			role: "toolResult",
+			toolCallId: id,
+			isError: true,
+			content: [{ type: "text", text: "rewrite the call" }],
+			details: { rejection: { consecutive } },
+		});
+		const lines = conversationLines(
+			[
+				{
+					role: "assistant",
+					content: [
+						{ type: "toolCall", id: "first", name: "bash", arguments: { command: "echo first" } },
+						{ type: "toolCall", id: "second", name: "bash", arguments: { command: "echo second" } },
+						{ type: "toolCall", id: "third", name: "bash", arguments: { command: "echo third" } },
+						{ type: "toolCall", id: "fixed", name: "bash", arguments: { command: "echo fixed" } },
+					],
+				},
+				rejected("first", 1),
+				rejected("second", 2),
+				rejected("third", 3),
+				{ role: "toolResult", toolCallId: "fixed", isError: false, content: [] },
+			],
+			60,
+		)
+			.map(stripAnsi)
+			.join("\n");
+		expect(lines).not.toContain("echo first");
+		expect(lines).not.toContain("echo second");
+		expect(lines).toContain("✗ bash  echo third");
+		expect(lines).toContain("✓ bash  echo fixed");
+	});
 });
 
 describe("work status list", () => {

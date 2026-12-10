@@ -12,6 +12,7 @@ import type {
 	PlanStepStatus,
 	PlanSubstep,
 } from "@hansjm10/volt-protocol";
+import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type {
 	AgentMode,
@@ -254,7 +255,7 @@ export function assertSequentialPlanExecution(plan: PlanState): void {
 	const misplaced = leaves.find((step) => step.status === "in_progress" && step.id !== current?.id);
 	if (misplaced) {
 		const recovery = plan.phase === "active" ? "request_replan" : "Change Plan or send feedback";
-		throw new Error(
+		throw new ToolRejectionError(
 			`Plan execution must be sequential; in_progress item ${misplaced.id} (${misplaced.text}) is not the current item ${current?.id} (${current?.text}). Use ${recovery} and obtain approval before continuing`,
 		);
 	}
@@ -263,11 +264,11 @@ export function assertSequentialPlanExecution(plan: PlanState): void {
 export function assertPlanningStateWithinBounds(state: PlanningState): void {
 	const serialized = JSON.stringify(state);
 	if (Buffer.byteLength(serialized, "utf8") > PLAN_MAX_SERIALIZED_BYTES) {
-		throw new Error(`Planning state exceeds the ${PLAN_MAX_SERIALIZED_BYTES}-byte limit`);
+		throw new ToolRejectionError(`Planning state exceeds the ${PLAN_MAX_SERIALIZED_BYTES}-byte limit`);
 	}
 }
 
-export class StalePlanRevisionError extends Error {
+export class StalePlanRevisionError extends ToolRejectionError {
 	readonly code = "stale_plan_revision";
 
 	constructor() {

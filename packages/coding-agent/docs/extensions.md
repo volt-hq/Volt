@@ -2481,6 +2481,19 @@ volt.registerTool({
 
 **Signaling errors:** Throw from `execute` when a failure has no structured result. The agent catches the error, sets `isError: true`, and reports it to the LLM. When a protocol supplies useful failure content or details, return them with `isError: true`; the flag propagates through tool-result hooks, events, and the model-visible result.
 
+**Rejecting a call the agent can correct:** Throw `ToolRejectionError` (from `@hansjm10/volt-coding-agent`) when `execute` refuses the call as the agent wrote it and nothing happened: an argument out of bounds, a stale revision, steps out of order. Write the message for the agent, saying what to change. The agent receives it as the call's error result (`isError: true`) and tries again, so clients do not show the rejected call: its presentation is hidden in the TUI, on paired devices, and in HTML exports. The result's `details` are `{ rejection: { consecutive } }`, the number of calls in a row the tool has now rejected, and a call is shown again from the third in a row, when the agent is not correcting itself. A call that returns a result starts the count again. Keep ordinary errors for failures the agent cannot fix by rewriting the call (a network error, a file that could not be saved); those always show.
+
+```typescript
+import { ToolRejectionError } from "@hansjm10/volt-coding-agent";
+
+async execute(toolCallId, params) {
+  if (params.title.length > 80) {
+    throw new ToolRejectionError(`title must be at most 80 characters; this one has ${params.title.length}. Shorten it.`);
+  }
+  // ...
+}
+```
+
 **JSON-safe results:** Every final result, `onUpdate` payload, and `tool_result` patch must satisfy the [JSON data boundary](#json-data-boundary). Invalid final results and patches become explicit tool failures. An invalid streaming update aborts the linked execution signal, suppresses later updates, waits for `execute()` to settle, and then reports the validation failure. Calls to `onUpdate` after `execute()` settles are ignored.
 
 **Tool disposition:** Return `disposition: "stop"` from `execute()` to skip the automatic follow-up LLM call when every finalized result in the batch requests it. Return `disposition: "final_response"` to authorize one additional tool-free response; a successful final-response result takes precedence over other batch results. See [examples/extensions/structured-output.ts](../examples/extensions/structured-output.ts) for a minimal stop-disposition example.
