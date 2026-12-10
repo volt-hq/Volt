@@ -31,7 +31,7 @@
 - Never remove or downgrade code to mask type errors from outdated dependencies. If the requested work requires a dependency upgrade, report it and ask before changing dependency metadata unless dependency updates are already in scope.
 - Use only erasable TypeScript syntax (Node strip-only mode) in code checked by the root config (`packages/*/src`, `packages/*/test`, `packages/coding-agent/examples`): no parameter properties, `enum`, `namespace`/`module`, `import =`, `export =`, or other constructs needing JS emit. Use explicit fields with constructor assignments.
 - Always ask before removing functionality or code that appears intentional.
-- Volt has no users yet outside the iOS app. Never preserve backward compatibility or add legacy paths (deprecation shims, fallback wire formats, versioned protocol branches) unless the user explicitly asks. Change APIs and storage formats in place. When a dependent repo (e.g. `volt-hq/volt-app`) must adapt, file an issue there instead of keeping a compat path. Exception: protocol 1 and the other surfaces in [iOS app compatibility](#ios-app-compatibility) must keep working with the recorded iOS app builds. Protocol 1 grows additively (`packages/protocol/README.md`); a change a listed build cannot handle needs a new protocol version, or, for a new behavior, a capability the client declares in `hello`.
+- Volt has no users yet outside the iOS app. Never preserve backward compatibility or add legacy paths (deprecation shims, fallback wire formats, versioned protocol branches) unless the user explicitly asks. Change APIs and storage formats in place. When a dependent repo (e.g. `volt-hq/volt-app`) must adapt, file an issue there instead of keeping a compat path. Exception: once an iOS app build is in App Review or released, protocol 1 and the other surfaces in [iOS app compatibility](#ios-app-compatibility) must keep working with it. Protocol 1 then grows additively (`packages/protocol/README.md`); a change such a build cannot handle needs a new protocol version, or, for a new behavior, a capability the client declares in `hello`. No build is at that stage now (App Review rejected build 15), so these surfaces change in place too, with a follow-up issue in `volt-hq/volt-app`.
 - Never hardcode key checks (e.g. `matchesKey(keyData, "ctrl+x")`). Add a configurable action with its default keys instead. Editor and other reusable TUI component bindings (`tui.*`) go in `TUI_KEYBINDINGS` (`packages/tui/src/keybindings.ts`, declared in the `Keybindings` interface). App-level bindings (`app.*`) go in `KEYBINDINGS` (`packages/coding-agent/src/core/keybindings.ts`, declared in the `AppKeybindings` interface).
 - Never modify `packages/ai/src/models.generated.ts` directly; update `packages/ai/scripts/generate-models.ts` instead, then regenerate. Including the resulting `models.generated.ts` diff is always OK, even if regeneration includes unrelated upstream model metadata changes.
 
@@ -110,13 +110,20 @@ The Volt iOS app ships through App Review, so an app fix takes weeks to reach us
 
 The app currently rejects unknown fields and variants in host frames (volt-hq/volt-app#506), so additive protocol changes break it too (`tolerance: "strict"`).
 
+**No build is in App Review or released.** App Review rejected build 15, the only listed build, and the next submission will be a new build. Until that build is submitted, an app-facing change does not wait for the app and gets no compatibility path (no new protocol version, `hello` capability, or remote-only variant):
+
+- File a follow-up issue in `volt-hq/volt-app` saying what the app must adopt, and link it from the pull request.
+- Remove `breaks-ios-app` and add `ios-compat-checked`, giving the issue as the reason.
+
+`.github/ios-app-baseline.json` still lists build 15, as the contract the app last pinned, so the workflow keeps reporting what the next build must absorb. Leave the file alone until that build is recorded: a pull request that changes it is checked against every difference since build 15.
+
 The `iOS app compatibility` workflow (`scripts/ios-app-compat.mjs`) labels pull requests that change these surfaces `breaks-ios-app` and fails until a compatibility decision covers their current app-facing changes:
 
 - If every listed build keeps working (for example, a server change that still accepts its requests), remove `breaks-ios-app` and add `ios-compat-checked`, in either order or together. Say in the PR why the build is unaffected.
 - Adding `ios-compat-checked` records the decision in a workflow comment: the exact app-facing changes it covers and the baseline it was checked against. A later commit that changes those surfaces, or a new baseline, clears `ios-compat-checked` and restores `breaks-ios-app`; review the new changes and decide again. A label added before the app-facing change existed covers nothing.
 - Add `breaks-ios-app` by hand to any other change a listed build cannot handle, such as phone-visible behavior in `daemon/iroh-service.ts` or `core/remote/iroh/engine.ts` (too broad to watch).
-- A breaking change waits: land support in `volt-hq/volt-app`, ship that build, update the baseline in the same pull request, remove `breaks-ios-app`, then merge.
-- When a new app build is submitted or released, add it to `.github/ios-app-baseline.json` from that build's commit, `strict` until it follows the receiver rules; `Packages/VoltClient/Tests/VoltClientTests/Contract/UPSTREAM.md` gives its contract commit and SHA-256. Remove a build only when the maintainer drops support for it.
+- Once a build is in App Review or released, a breaking change waits: land support in `volt-hq/volt-app`, ship that build, update the baseline in the same pull request, remove `breaks-ios-app`, then merge.
+- When a new app build is submitted or released, add it to `.github/ios-app-baseline.json` from that build's commit, `strict` until it follows the receiver rules; `Packages/VoltClient/Tests/VoltClientTests/Contract/UPSTREAM.md` gives its contract commit and SHA-256. Remove a build only when the maintainer drops support for it. The first build recorded after build 15 replaces it and ends the exception above; delete that paragraph and the matching sentence in [Code Quality](#code-quality) in the same pull request.
 
 ## Issues and PRs
 
