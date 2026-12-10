@@ -44,8 +44,15 @@ const STEP_TEXT_MAX_CHARS = 300;
 const PARENT_TEXT_MAX_CHARS = 40;
 /** Longest execution note a checklist shows. */
 const NOTE_MAX_CHARS = 200;
-/** Longest execution note a single progress update shows on lines of its own. */
+/** Longest execution note a progress update shows on lines of its own. */
 const NOTE_LINE_MAX_CHARS = 1_000;
+/**
+ * Most UTF-8 bytes of the notes a progress update shows on lines of their
+ * own, shared evenly by its moved items: one longest note in any common
+ * script. A card shows its summary both collapsed and expanded, so this
+ * bounds its share of the remote bound however the notes are written.
+ */
+const NOTE_LINES_MAX_BYTES = 3 * 1024;
 /** Longest plan title and summary a submitted plan shows. */
 const PLAN_TITLE_MAX_CHARS = 300;
 const PLAN_SUMMARY_MAX_CHARS = 2_000;
@@ -97,6 +104,21 @@ function count(value: number, singular: string, plural = `${singular}s`): string
 
 function bytesOf(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
+}
+
+/** A note clipped to NOTE_LINE_MAX_CHARS, then to `maxBytes` serialized bytes, cut between characters. */
+function clipNote(note: string, maxBytes: number): string {
+	const text = clip(note, NOTE_LINE_MAX_CHARS);
+	// bytesOf counts the two quotes JSON wraps a string in.
+	if (bytesOf(text) - 2 <= maxBytes) return text;
+	let room = maxBytes - Buffer.byteLength("…", "utf8");
+	let end = 0;
+	for (const char of text) {
+		room -= bytesOf(char) - 2;
+		if (room < 0) break;
+		end += char.length;
+	}
+	return `${text.slice(0, end).trimEnd()}…`;
 }
 
 /** What update_plan changes: its outcomes, and its tasks when outcomes have substeps. */
@@ -471,10 +493,12 @@ function milestoneNode(leaf: NumberedLeaf): UiNode {
  * One or two moved items in reading order, each a row of its own: a finished
  * item, its note, and the outcome it completed, then a started item under
  * the outcome it opens. An item's text fits its row (PLAN_ITEM_TEXT_MAX_CHARS),
- * and its note wraps below the row instead of being cut beside it. An outcome
- * both items finished is called out once, after the second.
+ * and its note wraps below the row instead of being cut beside it; the notes
+ * share NOTE_LINES_MAX_BYTES. An outcome both items finished is called out
+ * once, after the second.
  */
 function transitionNodes(changes: readonly NumberedLeaf[]): UiNode[] {
+	const noteBytes = Math.floor(NOTE_LINES_MAX_BYTES / changes.filter((leaf) => leaf.item.note).length);
 	const nodes: UiNode[] = [];
 	for (const [index, leaf] of changes.entries()) {
 		if (opensOutcome(leaf)) {
@@ -488,7 +512,7 @@ function transitionNodes(changes: readonly NumberedLeaf[]): UiNode[] {
 		const { detail: _note, ...row } = changeStep(leaf);
 		nodes.push({ type: "progress", kind: "steps", key: `change:${leaf.key}`, steps: [row] });
 		if (leaf.item.note) {
-			nodes.push(textNode(`note:${leaf.key}`, clip(leaf.item.note, NOTE_LINE_MAX_CHARS), "muted"));
+			nodes.push(textNode(`note:${leaf.key}`, clipNote(leaf.item.note, noteBytes), "muted"));
 		}
 		const last = !changes.slice(index + 1).some((other) => other.outcome === leaf.outcome);
 		if (completesOutcome(leaf) && last) nodes.push(milestoneNode(leaf));

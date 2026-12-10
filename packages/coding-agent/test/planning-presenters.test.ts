@@ -857,6 +857,56 @@ describe("planning tool presenters", () => {
 		expect(nodeText(local.body)).toMatch(/… \d+ more items/);
 	});
 
+	it("bounds the notes of two moved items by their encoded size, so long non-Latin notes fit the remote bound", () => {
+		const note = "語".repeat(1_000);
+		const plan: PlanState = {
+			id: "plan-wide",
+			revision: 40,
+			phase: "active",
+			execution: EXECUTION,
+			steps: Array.from({ length: 200 }, (_, index) => ({
+				id: `outcome-${index}`,
+				text: `成果 ${index} ${"語".repeat(30)}`,
+				status:
+					index === 0 ? ("completed" as const) : index === 1 ? ("in_progress" as const) : ("pending" as const),
+				substeps: Array.from({ length: 2 }, (_, subindex) => ({
+					id: `substep-${index}-${subindex}`,
+					text: `手順 ${subindex} ${"語".repeat(20)}`,
+					status:
+						index === 0 || (index === 1 && subindex === 0)
+							? ("completed" as const)
+							: index === 1
+								? ("in_progress" as const)
+								: ("pending" as const),
+					...(index === 0 && subindex === 1 ? { note } : {}),
+					...(index === 1 && subindex === 0 ? { note } : {}),
+				})),
+			})),
+		};
+		const args = progressArgs([
+			{ id: "substep-0-1", status: "completed", note },
+			{ id: "substep-1-0", status: "completed", note },
+		]);
+		const input = done({ mode: "build", plan } satisfies PlanningState, args);
+		const remote = presented("update_plan_progress", input, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		expect(serializedBytes(remote)).toBeLessThanOrEqual(PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		expect(remote.summary?.map((node) => node.key)).toEqual([
+			"change:id:substep-0-1",
+			"note:id:substep-0-1",
+			"milestone:id:outcome-0",
+			"change:id:substep-1-0",
+			"note:id:substep-1-0",
+		]);
+		// Each note is cut, at a character, to its share of the budget.
+		const notes = texts(remote.summary).filter((text) => text.startsWith("語"));
+		expect(notes).toHaveLength(2);
+		for (const shown of notes) {
+			expect(shown).toMatch(/^語+…$/);
+			expect(shown.length).toBeLessThan(note.length);
+		}
+		expect(texts(remote.body)).toContain("Checklist · 3/400 complete");
+	});
+
 	it("titles a new draft with its size and lists its title and outcomes", () => {
 		const plan: PlanState = { ...createDraftPlan(), revision: 1 };
 		const presentation = presented("update_plan", done({ mode: "plan", plan }, { steps: [] }));
