@@ -104,6 +104,12 @@ describe("Plan TUI components", () => {
 		// The item execution is on, numbered as the cards number it.
 		expect(plain(rendered)).toMatch(/^ {2}(\[>\]|●) 5 Plan step 5$/m);
 		for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
+
+		// The strip keeps to an item's text; its detail is the plan pane's to show.
+		const detailed = { ...active, steps: active.steps.map((step) => ({ ...step, detail: "STRIP_DETAIL" })) };
+		const strip = new PlanStatusComponent({ mode: "build", plan: detailed }).render(80).lines;
+		expect(strip).toHaveLength(2);
+		expect(plain(strip)).not.toContain("STRIP_DETAIL");
 	});
 
 	it("names a ready plan and its size on one row at every width, leaving its keys to the composer", () => {

@@ -272,7 +272,44 @@ describe("PlanInspectorComponent", () => {
 		expect(actions).toEqual(["change"]);
 	});
 
-	it("keeps an item's detail whole: beside its text where it fits, else below it", () => {
+	it("shows an unfinished item's detail under its text and leaves a finished item's out", () => {
+		const state = planning("active", 1);
+		state.plan!.steps = [
+			{ id: "done", text: "Parse config", detail: "FINISHED_DETAIL", status: "completed", note: "Verified" },
+			{
+				id: "group",
+				text: "Fetch client",
+				detail: "Retries are bounded and observable.",
+				status: "in_progress",
+				substeps: [
+					{
+						id: "leaf",
+						text: "Retry transient errors",
+						detail:
+							"Retry idempotent requests on 502, 503, and 504 with capped backoff;\n the fetch tests cover each status.",
+						status: "in_progress",
+					},
+				],
+			},
+		];
+		const lines = createInspector(state).render(60).lines;
+		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
+		const output = lines.map(stripAnsi).join("\n");
+		expect(output).not.toContain("FINISHED_DETAIL");
+		expect(output).toMatch(/^ (\[x\]|✓) 1 Parse config\n {5,}(->|↳) Verified$/m);
+		// Each detail starts under its item's text and wraps there.
+		expect(output).toMatch(
+			/^( +)(\[>\]|●) 2 (Fetch client) {2}0\/1 task\n {5,}Retries are bounded and observable\.$/m,
+		);
+		const leaf = /^( +(?:\[>\]|●) 2\.1 )Retry transient errors\n( +)Retry idempotent requests .*\n( +)\S/m.exec(
+			output,
+		);
+		expect(leaf?.[2]).toHaveLength(leaf?.[1]?.length ?? -1);
+		expect(leaf?.[3]).toBe(leaf?.[2]);
+		expect(output.replace(/\s+/g, " ")).toContain("capped backoff; the fetch tests cover each status.");
+	});
+
+	it("keeps an outcome's task count whole: beside its text where it fits, else below it", () => {
 		const state = planning("ready", 1);
 		state.plan!.steps = [
 			{

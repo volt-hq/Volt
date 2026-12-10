@@ -21749,6 +21749,10 @@
 							"type": "string",
 							"minLength": 1
 						},
+						"detail": {
+							"type": "string",
+							"minLength": 1
+						},
 						"status": {
 							"$ref": "#/$defs/RpcPlanStepStatus"
 						},
@@ -21776,6 +21780,10 @@
 							"type": "string",
 							"minLength": 1
 						},
+						"detail": {
+							"type": "string",
+							"minLength": 1
+						},
 						"status": {
 							"$ref": "#/$defs/RpcPlanStepStatus"
 						},
@@ -21794,6 +21802,10 @@
 										"minLength": 1
 									},
 									"text": {
+										"type": "string",
+										"minLength": 1
+									},
+									"detail": {
 										"type": "string",
 										"minLength": 1
 									},

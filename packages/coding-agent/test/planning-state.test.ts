@@ -18,7 +18,9 @@ import type { McpClientConnection } from "../src/core/mcp/types.ts";
 import {
 	createPlanExecutionPrompt,
 	formatPlanCheckpoint,
+	PLAN_ITEM_TEXT_MAX_CHARS,
 	PLAN_MAX_SERIALIZED_BYTES,
+	type PlanState,
 	parsePlanningState,
 	StalePlanRevisionError,
 } from "../src/core/planning.ts";
@@ -26,6 +28,7 @@ import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
+import { canonicalizePlanSteps } from "../src/core/tools/planning.ts";
 import { createAgentSessionTestControl } from "./agent-session-test-control.ts";
 
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -1213,6 +1216,133 @@ describe("native planning state", () => {
 		await session.waitForClosed();
 	});
 
+	it("names each item on one short line and carries its detail through approval and progress", async () => {
+		const { session } = await createPlanningSession();
+		const outcomeDetail = "Every run record names the worktree it reviewed.";
+		const leafDetail = "Only when worktreePath resolves inside the repository root; run-record tests cover it.";
+		const draft = await session.updatePlan({
+			title: "Fix review findings in the reviewed worktree",
+			summary: "Record the reviewed worktree and open the fix conversation there.",
+			steps: [
+				{
+					text: "  Run records carry\n the reviewed worktree ",
+					detail: `  ${outcomeDetail} `,
+					substeps: [
+						{ text: "Keep the field in parseRun", detail: leafDetail },
+						{ text: "Refuse mismatched follow-ups" },
+					],
+				},
+				{ text: "x".repeat(PLAN_ITEM_TEXT_MAX_CHARS), detail: "   " },
+			],
+		});
+		const [group, last] = draft.steps as [PlanState["steps"][number], PlanState["steps"][number]];
+		// The text is one line; an empty detail is no detail.
+		expect(group).toMatchObject({ text: "Run records carry the reviewed worktree", detail: outcomeDetail });
+		expect(group.substeps![0]).toMatchObject({ text: "Keep the field in parseRun", detail: leafDetail });
+		expect(group.substeps![1]).not.toHaveProperty("detail");
+		expect(last).not.toHaveProperty("detail");
+
+		// Text a checklist line cannot hold is refused, saying where the rest belongs, and commits nothing.
+		for (const steps of [
+			[{ text: "x".repeat(PLAN_ITEM_TEXT_MAX_CHARS + 1) }],
+			[{ text: "Outcome", substeps: [{ text: "y".repeat(PLAN_ITEM_TEXT_MAX_CHARS + 1) }] }],
+		]) {
+			await expect(
+				session.updatePlan({ planId: draft.id, expectedRevision: draft.revision, steps }),
+			).rejects.toThrow(
+				`at most ${PLAN_ITEM_TEXT_MAX_CHARS} characters; this one has ${PLAN_ITEM_TEXT_MAX_CHARS + 1}`,
+			);
+		}
+		await expect(
+			session.updatePlan({ planId: draft.id, expectedRevision: draft.revision, steps: [{ text: "z".repeat(80) }] }),
+		).rejects.toThrow("move the specifics to its detail");
+		expect(session.planningState.plan).toMatchObject({ revision: draft.revision });
+
+		// A detail alone is a change to the draft.
+		const revised = await session.updatePlan({
+			planId: draft.id,
+			expectedRevision: draft.revision,
+			steps: [
+				{
+					id: group.id,
+					text: group.text,
+					detail: group.detail,
+					substeps: [
+						{ id: group.substeps![0]!.id, text: "Keep the field in parseRun", detail: leafDetail },
+						{
+							id: group.substeps![1]!.id,
+							text: "Refuse mismatched follow-ups",
+							detail: "In assertFollowsReviewOf.",
+						},
+					],
+				},
+				{ id: last.id, text: "Verify the handoff" },
+			],
+		});
+		expect(revised.revision).toBe(draft.revision + 1);
+		expect(revised.steps[0]!.substeps![1]).toMatchObject({
+			id: group.substeps![1]!.id,
+			detail: "In assertFollowsReviewOf.",
+		});
+
+		// The model's checkpoint gives each detail under its item.
+		const checkpoint = formatPlanCheckpoint({ mode: "plan", plan: revised });
+		expect(checkpoint).toContain(
+			`1. [ ] Run records carry the reviewed worktree (id: ${group.id})\n   Detail: ${outcomeDetail}\n`,
+		);
+		expect(checkpoint).toContain(
+			`   1.1. [ ] Keep the field in parseRun (id: ${group.substeps![0]!.id})\n      Detail: ${leafDetail}\n`,
+		);
+		expect(checkpoint).toMatch(/\n2\. \[ \] Verify the handoff \(id: [^)]+\)$/);
+
+		const ready = await session.submitPlan({
+			planId: revised.id,
+			expectedRevision: revised.revision,
+			title: revised.title!,
+			summary: revised.summary!,
+		});
+		const activated = await session.activatePlan(ready.id, ready.revision, {
+			id: "detail-execution",
+			approvedRevision: ready.revision,
+			strategy: "retain_context",
+			sourceSessionId: session.sessionId,
+			targetSessionId: session.sessionId,
+		});
+		const active = activated.planning.plan!;
+		const started = await session.updatePlanProgress({
+			planId: active.id,
+			expectedRevision: active.revision,
+			updates: [{ id: group.substeps![0]!.id, status: "in_progress", note: "Started" }],
+		});
+		expect(started.steps[0]).toMatchObject({ status: "in_progress", detail: outcomeDetail });
+		expect(started.steps[0]!.substeps![0]).toMatchObject({
+			status: "in_progress",
+			detail: leafDetail,
+			note: "Started",
+		});
+		session.dispose();
+		await session.waitForClosed();
+	});
+
+	it("keeps a retained item's progress only while its text and detail are unchanged", () => {
+		const previous: PlanState = {
+			id: "plan",
+			revision: 3,
+			phase: "draft",
+			steps: [
+				{ id: "a", text: "Parse config", detail: "Reject unknown keys.", status: "completed", note: "Verified" },
+			],
+		};
+		expect(
+			canonicalizePlanSteps([{ id: "a", text: "Parse config", detail: "Reject unknown keys." }], previous),
+		).toEqual(previous.steps);
+		for (const detail of ["Warn on unknown keys.", undefined]) {
+			expect(canonicalizePlanSteps([{ id: "a", text: "Parse config", detail }], previous)).toEqual([
+				{ id: "a", text: "Parse config", ...(detail ? { detail } : {}), status: "pending" },
+			]);
+		}
+	});
+
 	it("rejects id-less duplicate drafts and non-ready handoffs", async () => {
 		const { session } = await createPlanningSession();
 		const draft = await session.updatePlan({
@@ -1428,6 +1558,27 @@ describe("native planning state", () => {
 				},
 			}),
 		).toThrow("unsupported field: substeps");
+	});
+
+	it("reads an item's detail on outcomes and substeps and rejects an empty one", () => {
+		const plan = (leafDetail: string) => ({
+			id: "plan",
+			revision: 1,
+			phase: "draft",
+			steps: [
+				{
+					id: "group",
+					text: "Grouped outcome",
+					detail: "What the outcome delivers.",
+					status: "pending",
+					substeps: [{ id: "leaf", text: "Executable leaf", detail: leafDetail, status: "pending" }],
+				},
+			],
+		});
+		const parsed = parsePlanningState({ mode: "plan", plan: plan("How the leaf is verified.") });
+		expect(parsed.plan?.steps[0]).toMatchObject({ detail: "What the outcome delivers." });
+		expect(parsed.plan?.steps[0]?.substeps?.[0]).toMatchObject({ detail: "How the leaf is verified." });
+		expect(() => parsePlanningState({ mode: "plan", plan: plan("  ") })).toThrow("detail must be a non-empty string");
 	});
 
 	it("accepts long checklists and rejects oversized semantic state", () => {

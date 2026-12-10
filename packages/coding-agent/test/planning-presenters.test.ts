@@ -826,6 +826,40 @@ describe("planning tool presenters", () => {
 		});
 	});
 
+	it("hands update_plan's item details to the plan, trimmed, and an empty one as none", async () => {
+		const planning: PlanningState = { mode: "plan", plan: createPlan() };
+		const updatePlan = vi.fn<PlanningToolController["updatePlan"]>(async () => planning.plan!);
+		const definition = createPlanningToolDefinitions({ ...createController(planning), updatePlan })[0];
+		await definition.execute(
+			"plan-tool-detail",
+			{
+				steps: [
+					{
+						text: " Fetch client ",
+						detail: " Retries are bounded. ",
+						substeps: [{ text: "Add retry", detail: "   " }, { text: "Surface retry count" }],
+					},
+				],
+			},
+			undefined,
+			undefined,
+			{} as never,
+		);
+		expect(updatePlan).toHaveBeenCalledExactlyOnceWith({
+			steps: [
+				{
+					id: undefined,
+					text: "Fetch client",
+					detail: "Retries are bounded.",
+					substeps: [
+						{ id: undefined, text: "Add retry", detail: undefined },
+						{ id: undefined, text: "Surface retry count", detail: undefined },
+					],
+				},
+			],
+		});
+	});
+
 	it("is the presenter the planning tool definitions carry", () => {
 		const planning: PlanningState = { mode: "plan", plan: createPlan() };
 		const definitions = createPlanningToolDefinitions(createController(planning));

@@ -8,7 +8,10 @@ export type PlanExecutionStrategy = "retain_context" | "new_session";
 
 export interface PlanItem {
 	id: string;
+	/** The item's short one-line name, as a checklist or status line shows it. */
 	text: string;
+	/** What the item must change and how it is verified, where its text does not say it all. */
+	detail?: string;
 	status: PlanStepStatus;
 	note?: string;
 }
@@ -52,6 +55,7 @@ export const RpcPlanSubstepSchema = Type.Object(
 	{
 		id: Type.String({ minLength: 1 }),
 		text: Type.String({ minLength: 1 }),
+		detail: Type.Optional(Type.String({ minLength: 1 })),
 		status: RpcPlanStepStatusSchema,
 		note: Type.Optional(Type.String({ minLength: 1 })),
 	},
@@ -64,6 +68,7 @@ export const RpcPlanStepSchema = Type.Union([
 		{
 			id: Type.String({ minLength: 1 }),
 			text: Type.String({ minLength: 1 }),
+			detail: Type.Optional(Type.String({ minLength: 1 })),
 			status: RpcPlanStepStatusSchema,
 			substeps: Type.Array(RpcPlanSubstepSchema, { minItems: 1 }),
 		},
