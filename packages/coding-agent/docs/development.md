@@ -10,6 +10,8 @@ npm install
 npm run build
 ```
 
+A Git worktree or other fresh checkout that only needs to pass `npm run check` and run tests does not need the full build: `npm run setup` installs dependencies with `npm ci --ignore-scripts`, builds the two packages the type check reads through their `dist` (`packages/ai`, `packages/protocol`), and installs the Git hooks. Run it again after pulling; it reinstalls only when `package-lock.json` changed.
+
 Run from source:
 
 ```bash
