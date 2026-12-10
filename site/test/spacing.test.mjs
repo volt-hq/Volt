@@ -30,6 +30,7 @@ for (const path of [
   "blog/why-i-forked-pi-to-build-volt/index.html",
   "privacy/index.html",
   "terms/index.html",
+  "support/index.html",
 ]) {
   test(`${path} attribution preserves spaces around links`, () => {
     assert.equal(
