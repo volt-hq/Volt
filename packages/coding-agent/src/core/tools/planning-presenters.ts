@@ -442,22 +442,103 @@ function progressChanges(args: Args, plan: PlanState): NumberedLeaf[] {
 	);
 }
 
+/** A moved item as a row of its own: its number and text, which name it without its outcome's. */
+function changeStep(leaf: NumberedLeaf): Step {
+	return stepOf(leaf.key, numbered(leaf.number, leaf.item.text), leaf.item);
+}
+
+/** The outcome `leaf` finished: it is a completed substep and every other substep of its outcome is complete. */
+function completesOutcome(leaf: NumberedLeaf): boolean {
+	return leaf.item !== leaf.outcome && leaf.item.status === "completed" && leaf.outcome.status === "completed";
+}
+
+/** Whether `leaf` is the first substep of its outcome to move: it started and the others are pending. */
+function opensOutcome(leaf: NumberedLeaf): boolean {
+	return (
+		leaf.item.status === "in_progress" &&
+		leaf.outcome.substeps?.every((item) => item === leaf.item || item.status === "pending") === true
+	);
+}
+
+function milestoneNode(leaf: NumberedLeaf): UiNode {
+	return textNode(`milestone:${leaf.outcomeKey}`, [
+		{ text: `Outcome ${leaf.outcomeNumber} complete`, bold: true, token: "success" },
+		{ text: ` · ${oneLine(leaf.outcome.text)}`, token: "muted" },
+	]);
+}
+
 /**
- * update_plan_progress: what moved, and the plan's progress after it. One
- * moved item is named in the title, with its note below; several are listed.
- * An outcome its last substep completed is called out, and so is the plan's
- * completion.
+ * One or two moved items in reading order, each a row of its own: a finished
+ * item, its note, and the outcome it completed, then a started item under
+ * the outcome it opens. An item's text fits its row (PLAN_ITEM_TEXT_MAX_CHARS),
+ * and its note wraps below the row instead of being cut beside it.
+ */
+function transitionNodes(changes: readonly NumberedLeaf[]): UiNode[] {
+	const nodes: UiNode[] = [];
+	for (const leaf of changes) {
+		if (opensOutcome(leaf)) {
+			nodes.push(
+				textNode(`opened:${leaf.outcomeKey}`, [
+					{ text: `Outcome ${leaf.outcomeNumber}`, bold: true },
+					{ text: ` · ${oneLine(leaf.outcome.text)}`, token: "muted" },
+				]),
+			);
+		}
+		const { detail: _note, ...row } = changeStep(leaf);
+		nodes.push({ type: "progress", kind: "steps", key: `change:${leaf.key}`, steps: [row] });
+		if (leaf.item.note) {
+			nodes.push(textNode(`note:${leaf.key}`, clip(leaf.item.note, NOTE_LINE_MAX_CHARS), "muted"));
+		}
+		if (completesOutcome(leaf)) nodes.push(milestoneNode(leaf));
+	}
+	return nodes;
+}
+
+/** More moved items than a transition has, as one bounded list, then the outcomes they completed. */
+function batchNodes(changes: readonly NumberedLeaf[]): UiNode[] {
+	const finished = changes.filter(
+		(leaf, index) => completesOutcome(leaf) && changes.findIndex((other) => other.outcome === leaf.outcome) === index,
+	);
+	const nodes = [
+		...listNodes("changes", changes.map(changeStep), "update"),
+		...finished.slice(0, LIST_MAX_ITEMS).map(milestoneNode),
+	];
+	if (finished.length > LIST_MAX_ITEMS) {
+		nodes.push(
+			textNode("milestone-more", `… ${count(finished.length - LIST_MAX_ITEMS, "more outcome")} complete`, "muted"),
+		);
+	}
+	return nodes;
+}
+
+/**
+ * update_plan_progress: what moved, and the plan's progress after it. The
+ * title gives the numbers: the item that moved, or the one finished and the
+ * one started after it, then the plan's count. Below, each moved item is a
+ * row with its note; an outcome its last substep completed is called out,
+ * and so are the outcome a started item opens and the plan's completion.
  */
 function presentProgress(args: Args, plan: PlanState): DonePresentation {
 	const changes = progressChanges(args, plan);
 	const { completed, total } = progressOf(plan);
 	const title: StyledSpans = [{ text: TOOL_LABELS.update_plan_progress, bold: true }, SEPARATOR];
-	const [only] = changes;
-	if (only && changes.length === 1) {
+	const [first, second] = changes;
+	if (first && changes.length === 1) {
 		title.push(
-			{ text: STATUS_VERBS[only.item.status], token: STATUS_TOKENS[only.item.status] },
-			{ text: ` ${only.number}`, token: "muted" },
-			{ text: ` ${oneLine(only.item.text)}` },
+			{ text: STATUS_VERBS[first.item.status], token: STATUS_TOKENS[first.item.status] },
+			{ text: ` ${first.number}` },
+		);
+	} else if (
+		first &&
+		second &&
+		changes.length === 2 &&
+		first.item.status === "completed" &&
+		second.item.status === "in_progress"
+	) {
+		title.push(
+			{ text: first.number, token: STATUS_TOKENS.completed },
+			{ text: " → ", token: "muted" },
+			{ text: second.number, token: STATUS_TOKENS.in_progress },
 		);
 	} else if (changes.length > 1) {
 		for (const status of STATUS_ORDER) {
@@ -476,32 +557,7 @@ function presentProgress(args: Args, plan: PlanState): DonePresentation {
 			: { text: `${completed}/${total}`, token: "muted" },
 	);
 
-	const summary: UiNode[] =
-		only && changes.length === 1
-			? only.item.note
-				? [textNode("note", clip(only.item.note, NOTE_LINE_MAX_CHARS), "muted")]
-				: []
-			: listNodes("changes", changes.map(leafStep), "update");
-	const finished = changes.filter(
-		(leaf, index) =>
-			leaf.item !== leaf.outcome &&
-			leaf.item.status === "completed" &&
-			leaf.outcome.status === "completed" &&
-			changes.findIndex((other) => other.outcome === leaf.outcome) === index,
-	);
-	for (const leaf of finished.slice(0, LIST_MAX_ITEMS)) {
-		summary.push(
-			textNode(`milestone:${leaf.outcomeKey}`, [
-				{ text: `Outcome ${leaf.outcomeNumber} complete`, bold: true, token: "success" },
-				{ text: ` · ${oneLine(leaf.outcome.text)}`, token: "muted" },
-			]),
-		);
-	}
-	if (finished.length > LIST_MAX_ITEMS) {
-		summary.push(
-			textNode("milestone-more", `… ${count(finished.length - LIST_MAX_ITEMS, "more outcome")} complete`, "muted"),
-		);
-	}
+	const summary = changes.length <= 2 ? transitionNodes(changes) : batchNodes(changes);
 	const touched = new Set(changes.map((leaf) => leaf.outcome.id));
 	return {
 		title,
