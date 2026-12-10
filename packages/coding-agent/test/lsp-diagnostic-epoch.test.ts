@@ -447,3 +447,51 @@ describe("diagnostics recover after client-wide synchronization", () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 });
+
+describe("disk refresh leaves documents held by an in-flight collection", () => {
+	it.each(["edited", "deleted"])("keeps the collected snapshot when the file on disk is %s", async (operation) => {
+		const f = await fixture();
+		// Like a pre-edit baseline: the collection syncs content the file on disk no longer holds.
+		const pending = f.client.getDiagnostics(f.a, "before edit\n", 1000);
+		await f.waitForMessage("textDocument/didOpen");
+		if (operation === "deleted") rmSync(f.a);
+		expect(await f.client.refreshStaleDocuments(f.b)).toEqual([]);
+		f.publish(f.a);
+		expect(await pending).toMatchObject({
+			outcome: "success",
+			source: "push",
+			freshness: "fresh",
+			diagnostics: [diagnostic],
+		});
+		expect(await f.client.refreshStaleDocuments()).toEqual([f.a]);
+		expect(f.client.isDocumentOpen(f.a)).toBe(operation === "edited");
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("skips a document whose collection starts while the refresh reads it", async () => {
+		const gate = new EventEmitter();
+		const blocked = once(gate, "blocked");
+		const released = once(gate, "release");
+		let gated = false;
+		const f = await fixture(false, 100, async (path) => {
+			if (!gated && path.endsWith("a.foo")) {
+				gated = true;
+				gate.emit("blocked");
+				await released;
+			}
+			return path;
+		});
+		await f.client.openDocument(f.a, "source\n");
+		writeFileSync(f.a, "edited source\n");
+		const refresh = f.client.refreshStaleDocuments(f.b);
+		await blocked;
+		const pending = f.client.getDiagnostics(f.a, "source\n", 1000);
+		gate.emit("release");
+		expect(await refresh).toEqual([]);
+		f.publish(f.a);
+		expect(await pending).toMatchObject({ outcome: "success", source: "push", diagnostics: [diagnostic] });
+		// The skipped refresh left the stat evidence stale, so this one re-reads the edit.
+		expect(await f.client.refreshStaleDocuments()).toEqual([f.a]);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+});
