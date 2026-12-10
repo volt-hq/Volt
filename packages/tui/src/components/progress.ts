@@ -5,6 +5,7 @@ import {
 	type StyledText,
 	styledTextWidth,
 	truncateStyledText,
+	wrapStyledText,
 } from "../styled-text.ts";
 import type { Component } from "../tui.ts";
 import { truncateToWidth, visibleWidth } from "../utils.ts";
@@ -67,13 +68,18 @@ export type ProgressStepStatus = "pending" | "active" | "done" | "failed" | "ski
 export interface ProgressStep {
 	label: StyledText;
 	status: ProgressStepStatus;
+	/** Muted text after the label on the step's line, cut to what fits. */
 	detail?: StyledText;
+	/** Muted text under the step, wrapped and aligned with the label. */
+	description?: StyledText;
 }
 
 export interface StepProgressProps {
 	steps: readonly ProgressStep[];
 	/** Optional heading, shown with the completed step count. */
 	title?: StyledText;
+	/** Muted text under the heading, wrapped. */
+	description?: StyledText;
 }
 
 const STEP_ICONS: Record<ProgressStepStatus, { icon: string; token: SemanticToken }> = {
@@ -83,6 +89,9 @@ const STEP_ICONS: Record<ProgressStepStatus, { icon: string; token: SemanticToke
 	failed: { icon: "✗", token: "error" },
 	skipped: { icon: "–", token: "muted" },
 };
+
+/** Columns a step's icon and the space after it take: where its label starts. */
+const STEP_LABEL_COLUMN = 2;
 
 /** Ordered list of steps with a status icon each. */
 export class StepProgress implements Component {
@@ -101,18 +110,22 @@ export class StepProgress implements Component {
 	invalidate(): void {}
 
 	render(width: number): RenderFrame {
-		const { steps, title } = this.props;
+		const { steps, title, description } = this.props;
 		const lines: string[] = [];
+		const indent = " ".repeat(Math.min(STEP_LABEL_COLUMN, Math.max(0, width - 1)));
 		if (title !== undefined) {
 			const done = steps.filter((step) => step.status === "done").length;
 			const count = ` (${done}/${steps.length})`;
 			const heading = truncateStyledText(title, Math.max(1, width - count.length), this.theme);
 			lines.push(truncateToWidth(this.theme.bold(heading) + this.theme.muted(count), width, ""));
 		}
+		if (description !== undefined) {
+			for (const line of wrapStyledText(description, width, this.theme, "muted")) lines.push(line);
+		}
 		for (const step of steps) {
 			const { icon, token } = STEP_ICONS[step.status];
 			const prefix = `${this.theme[token](icon)} `;
-			const available = Math.max(1, width - 2);
+			const available = Math.max(1, width - STEP_LABEL_COLUMN);
 			const labelToken = step.status === "pending" || step.status === "skipped" ? "muted" : "text";
 			const label = truncateStyledText(step.label, available, this.theme, labelToken);
 			const detailWidth = available - visibleWidth(label) - 2;
@@ -121,6 +134,11 @@ export class StepProgress implements Component {
 					? `  ${truncateStyledText(step.detail, detailWidth, this.theme, "muted")}`
 					: "";
 			lines.push(truncateToWidth(prefix + label + detail, width, ""));
+			if (step.description !== undefined) {
+				for (const line of wrapStyledText(step.description, width - indent.length, this.theme, "muted")) {
+					lines.push(`${indent}${line}`);
+				}
+			}
 		}
 		return createRenderFrame(lines);
 	}

@@ -6,10 +6,16 @@ import {
 } from "@hansjm10/volt-protocol";
 import { type TUI, visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PLAN_ITEM_TEXT_MAX_CHARS, type PlanningState, type PlanPhase, type PlanState } from "../src/core/planning.ts";
+import {
+	createPlanExecutionMessage,
+	PLAN_ITEM_TEXT_MAX_CHARS,
+	type PlanningState,
+	type PlanPhase,
+	type PlanState,
+} from "../src/core/planning.ts";
 import { initTheme } from "../src/core/theme/runtime.ts";
 import { createPlanningToolDefinitions, type PlanningToolController } from "../src/core/tools/planning.ts";
-import { type PlanningToolName, presentPlanning } from "../src/core/tools/planning-presenters.ts";
+import { type PlanningToolName, presentPlanExecution, presentPlanning } from "../src/core/tools/planning-presenters.ts";
 import { BUILTIN_PRESENTERS } from "../src/core/tools/presenters.ts";
 import {
 	HOST_UI_POLICY,
@@ -408,6 +414,117 @@ describe("planning tool presenters", () => {
 			],
 		});
 		expect(texts(presentation.body)).toContain("Checklist · 2/4 complete");
+	});
+
+	it("shows each unfinished item's detail under it in an expanded checklist, and none collapsed", () => {
+		const leafDetail =
+			"Retry idempotent requests on 502, 503, and 504 with capped backoff; the fetch tests cover each.";
+		const plan: PlanState = {
+			id: "plan-detailed",
+			revision: 3,
+			phase: "ready",
+			title: "Retry transient fetch errors",
+			summary: "Retry idempotent requests on transient failures.",
+			steps: [
+				{ id: "a", text: "Parse config", detail: "FINISHED_DETAIL", status: "completed", note: "verified" },
+				{
+					id: "b",
+					text: "Fetch client",
+					detail: "Retries are bounded\n and observable.",
+					status: "in_progress",
+					substeps: [
+						{ id: "b1", text: "Add retry", detail: "FINISHED_LEAF_DETAIL", status: "completed" },
+						{ id: "b2", text: "Retry transient errors", detail: leafDetail, status: "pending" },
+						{ id: "b3", text: "Surface retry count", status: "pending" },
+					],
+				},
+				{ id: "c", text: "Docs", detail: "Document the retry flag.", status: "pending" },
+			],
+		};
+		const input = done({ mode: "plan", plan } satisfies PlanningState, { title: plan.title, summary: plan.summary });
+		const presentation = presented("submit_plan", input);
+		expect((presentation.body ?? []).filter((node) => node.type === "progress")).toEqual([
+			{
+				type: "progress",
+				kind: "steps",
+				key: "steps:id:a",
+				steps: [{ key: "id:a", label: "1 Parse config", status: "done", detail: "verified" }],
+			},
+			{
+				type: "progress",
+				kind: "steps",
+				key: "outcome:id:b",
+				title: "2 Fetch client",
+				description: "Retries are bounded and observable.",
+				steps: [
+					{ key: "id:b1", label: "2.1 Add retry", status: "done" },
+					{ key: "id:b2", label: "2.2 Retry transient errors", status: "pending", description: leafDetail },
+					{ key: "id:b3", label: "2.3 Surface retry count", status: "pending" },
+				],
+			},
+			{
+				type: "progress",
+				kind: "steps",
+				key: "steps:id:c",
+				steps: [{ key: "id:c", label: "3 Docs", status: "pending", description: "Document the retry flag." }],
+			},
+		]);
+		expect(nodeText(presentation.summary)).not.toContain("description");
+
+		// Expanded in the TUI, a detail wraps under its item's text; collapsed, the card has none.
+		const card = row("submit_plan", input);
+		expect(rendered(card, 60)).not.toContain("capped backoff");
+		card.setExpanded(true);
+		const expanded = rendered(card, 60);
+		expect(expanded).toMatch(
+			/^( +)○ 2\.2 Retry transient errors\n\1 {2}Retry idempotent requests on 502, 503, and 504 with\n\1 {2}capped backoff; the fetch tests cover each\.$/m,
+		);
+		expect(expanded).toMatch(/^( +)2 Fetch client \(1\/3\)\n\1Retries are bounded and observable\.$/m);
+		expect(expanded).not.toMatch(/FINISHED_DETAIL|FINISHED_LEAF_DETAIL/);
+
+		// The approved plan's card and a progress update's checklist show them the same way.
+		const active: PlanState = { ...plan, phase: "active", execution: EXECUTION };
+		// As the log holds the host's message: JSON data.
+		const execution = presentPlanExecution(
+			JSON.parse(JSON.stringify({ role: "custom", ...createPlanExecutionMessage(active), timestamp: 0 })),
+		);
+		expect(nodeText(execution.body)).toContain(leafDetail);
+		expect(nodeText(execution.summary)).not.toContain("description");
+		const progress = presented(
+			"update_plan_progress",
+			done({ mode: "build", plan: active }, progressArgs([{ id: "b2", status: "pending" }])),
+		);
+		expect(progress.body?.find((node) => node.key === "steps:id:c")).toMatchObject({
+			steps: [{ label: "3 Docs", description: "Document the retry flag." }],
+		});
+		expect(nodeText(progress.summary)).not.toContain("description");
+	});
+
+	it("leaves item details out of a checklist they would cut short, and says so", () => {
+		const plan: PlanState = {
+			id: "plan-long-details",
+			revision: 1,
+			phase: "ready",
+			title: "Many detailed steps",
+			summary: "Each step carries a long detail.",
+			steps: Array.from({ length: 60 }, (_, index) => ({
+				id: `step-${index}`,
+				text: `Step ${index}`,
+				detail: `DETAIL_${index} ${"d".repeat(300)}`,
+				status: "pending" as const,
+			})),
+		};
+		const input = done({ mode: "plan", plan } satisfies PlanningState, { title: plan.title, summary: plan.summary });
+		const presentation = presented("submit_plan", input);
+		const listed = (presentation.body ?? []).flatMap((node) =>
+			node.type === "progress" && node.kind === "steps" ? node.steps : [],
+		);
+		// Every item is still named; the details would have left most of them out.
+		expect(listed).toHaveLength(60);
+		expect(nodeText(presentation.body)).not.toContain("DETAIL_");
+		expect(texts(presentation.body)).toContain("Item details left out to fit; the plan view shows them");
+		expect(presentation.body?.some((node) => node.key === "more")).toBe(false);
+		expect(serializedBytes(presentation)).toBeLessThanOrEqual(PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
 	});
 
 	it("shows a submitted plan's status and synopsis collapsed and its title and summary as Markdown expanded", () => {

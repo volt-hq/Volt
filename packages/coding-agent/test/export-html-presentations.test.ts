@@ -36,7 +36,12 @@ describe("presentations in the HTML export", () => {
 				actions: [{ id: "a", label: XSS, intent: { type: "prompt" } }],
 			},
 			{ type: "actions", actions: [{ id: "a", label: XSS, intent: { type: "prompt" } }] },
-			{ type: "progress", kind: "steps", steps: [{ label: XSS, status: "done", detail: XSS }] },
+			{
+				type: "progress",
+				kind: "steps",
+				description: XSS,
+				steps: [{ label: XSS, status: "done", detail: XSS, description: XSS }],
+			},
 			{ type: "form", title: XSS, fields: [{ kind: "string", id: "f", label: XSS }], submit: { type: "prompt" } },
 			{ type: "image", mimeType: "image/png", data: "AAAA", alt: XSS },
 		];

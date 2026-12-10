@@ -59,7 +59,7 @@ There are 14 node types. Every node has `type` and an optional `key`; fields mar
 | `table` | `columns` (1 or more `{ header (styled), align?: "left" \| "right" }`), `rows` (`{ key?, cells (styled[]) }`), `emptyText?` (styled) | A table; `emptyText` when it has no rows. |
 | `keyValue` | `items` (`{ key?, label (styled), value (styled) }`) | Labelled values, one per line. |
 | `progress` | `kind: "determinate"`, `value` (≥ 0), `max?` (> 0, default 1), `label?` (styled), `token?` | A progress bar. |
-| `progress` | `kind: "steps"`, `title?` (styled), `steps` (`{ key?, label (styled), status, detail? (styled), startedAt?, endedAt? }`) | A list of steps. `status` is `pending`, `active`, `done`, `failed`, or `skipped`; `startedAt` and `endedAt` (epoch milliseconds) let clients show how long a step ran, or runs so far. |
+| `progress` | `kind: "steps"`, `title?` (styled), `description?` (styled), `steps` (`{ key?, label (styled), status, detail? (styled), description? (styled), startedAt?, endedAt? }`) | A list of steps. `status` is `pending`, `active`, `done`, `failed`, or `skipped`; `startedAt` and `endedAt` (epoch milliseconds) let clients show how long a step ran, or runs so far. A step's `detail` belongs to its line and may be cut to fit; a `description`, of the list or of a step, is wrapped under the title or the step. |
 | `form` | `title?` (styled), `fields` (1 or more), `submit` (intent), `submitLabel?`, `cancel?` (intent), `cancelLabel?` | A form; see [Forms](#forms). |
 | `actions` | `actions` (1 or more) | A row of buttons; see [Actions](#actions). |
 | `card` | `title` (styled), `token?`, `badges?` (`{ label, token? }`), `sections?` (`{ key?, title? (styled), children (nodes) }`), `actions?` | A titled card whose sections hold child nodes. |

@@ -44,6 +44,8 @@ const STEP_TEXT_MAX_CHARS = 300;
 const PARENT_TEXT_MAX_CHARS = 40;
 /** Longest execution note a checklist shows. */
 const NOTE_MAX_CHARS = 200;
+/** Longest item detail a checklist shows under its item. */
+const DETAIL_MAX_CHARS = 600;
 /** Longest execution note a progress update shows on lines of its own. */
 const NOTE_LINE_MAX_CHARS = 1_000;
 /**
@@ -300,14 +302,36 @@ function listNodes(key: string, steps: readonly Step[], noun: string): UiNode[] 
 	return nodes;
 }
 
+/** An unfinished item's detail, as the text a checklist shows under it; a finished item keeps to its note. */
+function descriptionOf(item: PlanItem): string | undefined {
+	return item.detail && item.status !== "completed" ? oneLine(item.detail, DETAIL_MAX_CHARS) : undefined;
+}
+
 /**
  * The plan's checklist: its progress, or its size before any progress, then
  * its numbered outcomes as progress steps, consecutive outcomes without
  * substeps together and each outcome with substeps that `open` admits as a
  * group titled with its text. An outcome it does not open is one step with
- * its task count. Leaves past `budget` serialized bytes are counted instead.
+ * its task count. Each unfinished item has its detail under it. Leaves past
+ * `budget` serialized bytes are counted instead; a checklist the details
+ * would cut short leaves them out and says so, so it still names every item
+ * it can.
  */
 function checklistNodes(plan: PlanState, budget: number, open: (outcome: PlanStep) => boolean = () => true): UiNode[] {
+	const detailed = buildChecklist(plan, budget, open, true);
+	if (detailed.omitted === 0 || detailed.described === 0) return detailed.nodes;
+	return [
+		...buildChecklist(plan, budget, open, false).nodes,
+		textNode("details-omitted", "Item details left out to fit; the plan view shows them", "muted"),
+	];
+}
+
+function buildChecklist(
+	plan: PlanState,
+	budget: number,
+	open: (outcome: PlanStep) => boolean,
+	describe: boolean,
+): { nodes: UiNode[]; omitted: number; described: number } {
 	const leaves = getPlanLeafSteps(plan);
 	const { completed, total } = progressOf(plan);
 	const started = leaves.some((leaf) => leaf.status !== "pending");
@@ -319,9 +343,16 @@ function checklistNodes(plan: PlanState, budget: number, open: (outcome: PlanSte
 	];
 	if (plan.steps.length === 0) {
 		nodes.push(textNode("empty", "No steps yet", "muted"));
-		return nodes;
+		return { nodes, omitted: 0, described: 0 };
 	}
 	let shown = 0;
+	let described = 0;
+	const descriptionFor = (item: PlanItem): { description?: string } => {
+		const description = describe ? descriptionOf(item) : undefined;
+		if (description === undefined) return {};
+		described += 1;
+		return { description };
+	};
 	let run: { key: string; steps: Step[] } | undefined;
 	const flush = (): void => {
 		if (run && run.steps.length > 0) nodes.push({ type: "progress", kind: "steps", key: run.key, steps: run.steps });
@@ -337,7 +368,7 @@ function checklistNodes(plan: PlanState, budget: number, open: (outcome: PlanSte
 	};
 	for (const [index, outcome] of plan.steps.entries()) {
 		if (outcome.substeps === undefined || !open(outcome)) {
-			const presented = outcomeStep(outcome, index);
+			const presented = { ...outcomeStep(outcome, index), ...descriptionFor(outcome) };
 			if (!fits(presented, outcome.substeps?.length ?? 1)) break;
 			run ??= { key: `steps:${itemKey(outcome.id, index)}`, steps: [] };
 			run.steps.push(presented);
@@ -345,27 +376,32 @@ function checklistNodes(plan: PlanState, budget: number, open: (outcome: PlanSte
 		}
 		flush();
 		const number = `${index + 1}`;
-		const title = numbered(number, outcome.text);
-		budget -= Buffer.byteLength(title, "utf8");
+		const heading = { title: numbered(number, outcome.text), ...descriptionFor(outcome) };
+		budget -= bytesOf(heading);
 		const steps: Step[] = [];
 		for (const [subindex, substep] of outcome.substeps.entries()) {
-			const presented = stepOf(
-				itemKey(substep.id, subindex),
-				numbered(`${number}.${subindex + 1}`, substep.text),
-				substep,
-			);
+			const presented = {
+				...stepOf(itemKey(substep.id, subindex), numbered(`${number}.${subindex + 1}`, substep.text), substep),
+				...descriptionFor(substep),
+			};
 			if (!fits(presented, 1)) break;
 			steps.push(presented);
 		}
 		if (steps.length > 0) {
-			nodes.push({ type: "progress", kind: "steps", key: `outcome:${itemKey(outcome.id, index)}`, title, steps });
+			nodes.push({
+				type: "progress",
+				kind: "steps",
+				key: `outcome:${itemKey(outcome.id, index)}`,
+				...heading,
+				steps,
+			});
 		}
 		if (steps.length < outcome.substeps.length) break;
 	}
 	flush();
 	const omitted = total - shown;
 	if (omitted > 0) nodes.push(textNode("more", `… ${count(omitted, "more item")}`, "muted"));
-	return nodes;
+	return { nodes, omitted, described };
 }
 
 /** A plan's title and summary, as Markdown. */

@@ -162,6 +162,40 @@ describe("normalizeUiNode", () => {
 			],
 		});
 
+		// A step list's description and each step's are styled text too.
+		expect(
+			normalizeUiNode(
+				{
+					type: "progress",
+					kind: "steps",
+					title: "Release",
+					description: "\x1b[2mAll regions",
+					steps: [
+						{
+							label: "Build",
+							status: "active",
+							detail: "\x1b[33m2 of 5",
+							description: "\x1b[31mSlow\x1b[0m today",
+						},
+					],
+				},
+				HOST,
+			),
+		).toEqual({
+			type: "progress",
+			kind: "steps",
+			title: "Release",
+			description: [{ text: "All regions", token: "muted" }],
+			steps: [
+				{
+					label: "Build",
+					status: "active",
+					detail: [{ text: "2 of 5", token: "warning" }],
+					description: [{ text: "Slow", token: "error" }, { text: " today" }],
+				},
+			],
+		});
+
 		const form = normalizeUiNode(
 			{
 				type: "form",

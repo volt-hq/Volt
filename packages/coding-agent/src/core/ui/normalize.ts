@@ -257,9 +257,11 @@ function convertNode(value: unknown, depth: number): void {
 		case "progress":
 			convertField(value, "label", styled);
 			convertField(value, "title", styled);
+			convertField(value, "description", styled);
 			eachObject(value.steps, (step) => {
 				convertField(step, "label", styled);
 				convertField(step, "detail", styled);
+				convertField(step, "description", styled);
 			});
 			return;
 		case "form":

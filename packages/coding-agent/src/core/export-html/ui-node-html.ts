@@ -95,13 +95,13 @@ export function uiNodeHtml(node: UiNode): string {
 				const label = node.label === undefined ? "" : `${styledTextHtml(node.label)} `;
 				return `<div class="ui-progress${tokenClass(node.token)}">${label}${percent}%</div>`;
 			}
-			return `<div class="ui-steps">${node.title === undefined ? "" : `<div class="ui-text">${styledTextHtml(node.title)}</div>`}${node.steps
+			return `<div class="ui-steps">${node.title === undefined ? "" : `<div class="ui-text">${styledTextHtml(node.title)}</div>`}${node.description === undefined ? "" : `<div class="ui-text ui-token-muted">${styledTextHtml(node.description)}</div>`}${node.steps
 				.map((step) => {
 					const duration =
 						step.startedAt !== undefined && step.endedAt !== undefined && step.endedAt >= step.startedAt
 							? ` <span class="ui-token-muted">${escapeHtml(formatDuration(step.endedAt - step.startedAt))}</span>`
 							: "";
-					return `<div class="ui-step ui-step-${escapeHtml(step.status)}">[${escapeHtml(step.status)}] ${styledTextHtml(step.label)}${step.detail === undefined ? "" : ` <span class="ui-token-muted">${styledTextHtml(step.detail)}</span>`}${duration}</div>`;
+					return `<div class="ui-step ui-step-${escapeHtml(step.status)}">[${escapeHtml(step.status)}] ${styledTextHtml(step.label)}${step.detail === undefined ? "" : ` <span class="ui-token-muted">${styledTextHtml(step.detail)}</span>`}${duration}${step.description === undefined ? "" : `<div class="ui-token-muted">${styledTextHtml(step.description)}</div>`}</div>`;
 				})
 				.join("")}</div>`;
 		case "form":
