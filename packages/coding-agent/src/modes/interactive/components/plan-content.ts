@@ -116,19 +116,33 @@ export function getPlanProgress(plan: PlanState): PlanProgress {
 	return { completed, total, percent: total === 0 ? 0 : Math.round((completed / total) * 100) };
 }
 
-/** The leaf execution is on: the first in progress, else the first pending. */
-export function getCurrentPlanItem(plan: PlanState): NumberedPlanItem | undefined {
-	for (const status of ["in_progress", "pending"] as const) {
-		for (const [index, step] of plan.steps.entries()) {
-			if (!step.substeps) {
-				if (step.status === status) return { item: step, number: `${index + 1}` };
-				continue;
-			}
-			const subindex = step.substeps.findIndex((item) => item.status === status);
-			if (subindex !== -1) return { item: step.substeps[subindex]!, number: `${index + 1}.${subindex + 1}` };
-		}
-	}
-	return undefined;
+/** A checklist leaf with its number and, for a substep, the position of the outcome holding it in the plan. */
+export interface NumberedPlanLeaf extends NumberedPlanItem {
+	readonly outcomeIndex?: number;
+}
+
+/** Where execution is in a plan's checklist: the leaf it is on, and the leaves before and after it. */
+export interface PlanExecutionPosition {
+	readonly previous: NumberedPlanLeaf | undefined;
+	readonly current: NumberedPlanLeaf;
+	readonly next: NumberedPlanLeaf | undefined;
+}
+
+/** The leaf execution is on (the first in progress, else the first pending) and its neighbors in checklist order. */
+export function getPlanExecutionPosition(plan: PlanState): PlanExecutionPosition | undefined {
+	const leaves = plan.steps.flatMap((step, index): NumberedPlanLeaf[] =>
+		step.substeps
+			? step.substeps.map((item, subindex) => ({
+					item,
+					number: `${index + 1}.${subindex + 1}`,
+					outcomeIndex: index,
+				}))
+			: [{ item: step, number: `${index + 1}` }],
+	);
+	let at = leaves.findIndex((leaf) => leaf.item.status === "in_progress");
+	if (at === -1) at = leaves.findIndex((leaf) => leaf.item.status === "pending");
+	const current = leaves[at];
+	return current && { previous: leaves[at - 1], current, next: leaves[at + 1] };
 }
 
 /**
@@ -269,17 +283,21 @@ export function appendPlanItemLines(
 	return textColumn;
 }
 
-/** A plan's outcomes as single item lines, with the cards' task counts. */
+/**
+ * A plan's outcomes as single item lines, with the cards' task counts. `steps`
+ * are consecutive outcomes of the plan, the first at position `start` (0 by default).
+ */
 export function appendPlanOutcomeLines(
 	lines: string[],
 	steps: readonly PlanStep[],
 	width: number,
-	options: { indent: number; numberWidth: number },
+	options: { indent: number; numberWidth: number; start?: number },
 ): void {
 	for (const [index, step] of steps.entries()) {
 		const aside = outcomeTaskCount(step);
-		appendPlanItemLines(lines, { item: step, number: `${index + 1}` }, width, {
-			...options,
+		appendPlanItemLines(lines, { item: step, number: `${(options.start ?? 0) + index + 1}` }, width, {
+			indent: options.indent,
+			numberWidth: options.numberWidth,
 			singleLine: true,
 			...(aside === undefined ? {} : { aside }),
 		});
