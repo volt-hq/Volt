@@ -25,6 +25,7 @@ import {
 	wrapTextWithAnsi,
 } from "@hansjm10/volt-tui";
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
+import { isCorrectableRejection } from "../../../core/tool-rejection.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { createUiNodeView } from "../ui-node/registry.ts";
@@ -234,15 +235,20 @@ function toolSummary(args: unknown): string {
 	return "";
 }
 
-/** A conversation's messages as transcript lines: user and assistant text, tool calls with their outcome. */
+/**
+ * A conversation's messages as transcript lines: user and assistant text, tool calls with their outcome. A call the
+ * tool rejected for the agent to correct is left out, as the transcript leaves it out (`isCorrectableRejection`).
+ */
 export function conversationLines(messages: readonly unknown[], width: number): string[] {
 	const lines: string[] = [];
 	const failed = new Set<string>();
 	const settled = new Set<string>();
+	const corrected = new Set<string>();
 	for (const message of messages) {
 		if (isRecord(message) && message.role === "toolResult" && typeof message.toolCallId === "string") {
 			settled.add(message.toolCallId);
-			if (message.isError === true) failed.add(message.toolCallId);
+			if (message.isError === true && isCorrectableRejection(message.details)) corrected.add(message.toolCallId);
+			else if (message.isError === true) failed.add(message.toolCallId);
 		}
 	}
 	for (const message of messages) {
@@ -263,7 +269,12 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 				lines.push("");
 				const markdown = new Markdown(workDisplayText(block.text), 0, 0, getMarkdownTheme());
 				for (const line of markdown.render(width).lines) lines.push(line);
-			} else if (block.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string") {
+			} else if (
+				block.type === "toolCall" &&
+				typeof block.id === "string" &&
+				typeof block.name === "string" &&
+				!corrected.has(block.id)
+			) {
 				const glyph = failed.has(block.id)
 					? theme.fg("error", "✗")
 					: settled.has(block.id)
