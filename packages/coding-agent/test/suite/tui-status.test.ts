@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { PlanningState } from "@hansjm10/volt-protocol";
@@ -588,6 +588,85 @@ describe("the TUI's program status (OSC 7501)", () => {
 });
 
 /** The OSC 9;4 progress state the terminal shows. */
+/** The window title (OSC 0) the terminal holds. */
+async function waitForTitle(tui: TuiModeFixture, expected: string): Promise<void> {
+	await vi.waitFor(
+		async () => {
+			await tui.terminal.flush();
+			expect(tui.terminal.titles.at(-1)).toBe(expected);
+		},
+		{ timeout: 10_000 },
+	);
+}
+
+describe("the TUI's terminal title", () => {
+	it("marks a run working under the conversation's name, then a failed run, writing each title once", async () => {
+		const { harness, tui, session } = await start({ globalSettings: { retry: { enabled: false } } });
+		const directory = basename(harness.startup.cwd);
+		await waitForTitle(tui, `○ ${directory}`);
+
+		await tui.store.client.intent("set_session_name", { name: "Fix auth flow" });
+		await waitForTitle(tui, `○ Fix auth flow · ${directory}`);
+
+		const reply = held("finished the work ".repeat(50));
+		harness.faux.setResponses([reply.step]);
+		const run = session.prompt("work for a while");
+		await reply.started;
+		await waitForTitle(tui, `● Fix auth flow · ${directory}`);
+		reply.release();
+		await run;
+		await waitForTitle(tui, `○ Fix auth flow · ${directory}`);
+
+		harness.faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "overloaded", retryable: false, message: "overloaded_error" },
+			}),
+		]);
+		await session.prompt("fail now");
+		await waitForTitle(tui, `✗ Fix auth flow · ${directory}`);
+
+		// Each store change recomputes the title; only a changed one reaches the terminal.
+		const titles = tui.terminal.titles;
+		expect(titles.filter((title, index) => index > 0 && title === titles[index - 1])).toEqual([]);
+	});
+
+	it("says what a running review reviews, and what an approval waits on", async () => {
+		const { harness, tui, session } = await start();
+		const directory = basename(harness.startup.cwd);
+		await waitForTitle(tui, `○ ${directory}`);
+
+		const release = Promise.withResolvers<void>();
+		const record = await session.work.start("review", reviewWorkInput("review.pr", "PR #482"), async () => {
+			await release.promise;
+			return { outcome: "completed", deliver: false };
+		});
+		await waitForTitle(tui, `● Reviewing PR #482 · ${directory}`);
+		release.resolve();
+		await session.work.settled(record.workId);
+		await waitForTitle(tui, `○ ${directory}`);
+
+		const approval = session.hostActions.run({ action: "test.action", title: "Approve the action?" }, async () => ({
+			outcome: "completed",
+		}));
+		await waitForScreen(tui, "Approve the action?");
+		await waitForTitle(tui, `? Needs approval · ${directory}`);
+		tui.terminal.sendInput(ENTER);
+		await approval;
+		await waitForTitle(tui, `○ ${directory}`);
+	});
+
+	it("keeps terminal controls in a conversation's name out of the title sequence", async () => {
+		const { harness, tui } = await start();
+		const directory = basename(harness.startup.cwd);
+		await waitForTitle(tui, `○ ${directory}`);
+
+		await tui.store.client.intent("set_session_name", { name: "Fix\x07\x1b]0;injected\x07 auth\nflow" });
+		await waitForTitle(tui, `○ Fix auth flow · ${directory}`);
+		expect(tui.terminal.titles.filter((title) => title.includes("injected"))).toEqual([]);
+	});
+});
+
 async function waitForTerminalProgress(tui: TuiModeFixture, expected: TerminalProgress | undefined): Promise<void> {
 	await vi.waitFor(async () => expect(await tui.terminal.terminalProgress()).toBe(expected), { timeout: 10_000 });
 }
@@ -858,12 +937,12 @@ describe("the TUI's working directory (OSC 7)", () => {
 			await move({ action: "enter", path: worktree });
 			await vi.waitFor(() => expect(reportedPaths(tui).at(-1)).toBe(worktree), { timeout: 10_000 });
 			await waitForScreen(tui, "~/repo-feature (worktree of ~/repo)");
-			expect(titles.at(-1)).toMatch(/ - repo-feature$/);
+			expect(titles.at(-1)).toMatch(/ repo-feature$/);
 
 			await move({ action: "exit" });
 			await vi.waitFor(() => expect(reportedPaths(tui).at(-1)).toBe(home), { timeout: 10_000 });
 			await waitForScreenWithout(tui, "worktree of");
-			expect(titles.at(-1)).toMatch(/ - repo$/);
+			expect(titles.at(-1)).toMatch(/ repo$/);
 		} finally {
 			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 		}
