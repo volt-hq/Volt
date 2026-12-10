@@ -18287,6 +18287,9 @@
 				"keepAwake": {
 					"$ref": "#/$defs/RpcKeepAwakeStatus"
 				},
+				"pushDelivery": {
+					"$ref": "#/$defs/RpcPushDeliveryState"
+				},
 				"theme": {
 					"type": "object",
 					"required": [
@@ -21937,6 +21940,14 @@
 				"stream_limit",
 				"aborted",
 				"unknown"
+			]
+		},
+		"RpcPushDeliveryState": {
+			"type": "string",
+			"enum": [
+				"active",
+				"subscription_inactive",
+				"unavailable"
 			]
 		},
 		"RpcPushPlatform": {

@@ -345,6 +345,7 @@ import {
 	RpcKeepAwakeStatusSchema,
 	RpcListSubagentsResponseSchema,
 	RpcPromptCacheStatusSchema,
+	RpcPushDeliveryStateSchema,
 	RpcRegisterPushTargetResponseSchema,
 	RpcRelayAccessClaimSchema,
 	RpcSessionChangeContextSchema,
@@ -556,6 +557,7 @@ const SHARED_SCHEMAS: Record<string, TSchema> = {
 	RpcRelayAccessClaim: RpcRelayAccessClaimSchema,
 	RpcKeepAwakeStatus: RpcKeepAwakeStatusSchema,
 	RpcWebSearchStatus: RpcWebSearchStatusSchema,
+	RpcPushDeliveryState: RpcPushDeliveryStateSchema,
 	RpcBashResult: RpcBashResultSchema,
 	RpcCompactionResult: RpcCompactionResultSchema,
 

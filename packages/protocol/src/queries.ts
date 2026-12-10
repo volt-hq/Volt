@@ -61,6 +61,7 @@ import {
 	RpcCatalogModelSchema,
 	RpcKeepAwakeStatusSchema,
 	RpcListSubagentsResponseSchema,
+	RpcPushDeliveryStateSchema,
 	RpcSessionContextSchema,
 	RpcSessionListItemSchema,
 	RpcWebSearchStatusSchema,
@@ -319,12 +320,16 @@ export const QUERY_SCHEMAS = {
 		params: Type.Object({ id: ExtensionIdSchema }, closed),
 		result: Type.Object({ commands: Type.Array(ExtensionRemoteCommandSchema) }, closed),
 	},
-	/** The host's keep-awake state and, when the host shares it, its theme colors; refetched on `changed{host}`. */
+	/**
+	 * The host's keep-awake state, when the host shares it its theme colors, and when it uses the managed push
+	 * relay whether agent alerts reach phones through it; refetched on `changed{host}`.
+	 */
 	host_status: {
 		params: EmptyInputSchema,
 		result: Type.Object(
 			{
 				keepAwake: RpcKeepAwakeStatusSchema,
+				pushDelivery: Type.Optional(RpcPushDeliveryStateSchema),
 				theme: Type.Optional(
 					Type.Object(
 						{

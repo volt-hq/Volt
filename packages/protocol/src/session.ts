@@ -275,3 +275,12 @@ export type RpcKeepAwakeStatus = Static<typeof RpcKeepAwakeStatusSchema>;
  */
 export const RpcWebSearchStatusSchema = Type.Object({ configured: Type.Boolean() }, { additionalProperties: false });
 export type RpcWebSearchStatus = Static<typeof RpcWebSearchStatusSchema>;
+
+/**
+ * Whether the host's agent alerts reach phones through the managed push relay,
+ * which accepts only the host's managed relay token: `active` while the host
+ * holds an unexpired token, `subscription_inactive` while the credential broker
+ * reports the host's subscription inactive, and `unavailable` otherwise.
+ */
+export const RpcPushDeliveryStateSchema = stringEnum(["active", "subscription_inactive", "unavailable"]);
+export type RpcPushDeliveryState = Static<typeof RpcPushDeliveryStateSchema>;

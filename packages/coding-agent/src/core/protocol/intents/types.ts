@@ -32,6 +32,7 @@ import type {
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
 	RpcListSubagentsResponse,
+	RpcPushDeliveryState,
 	RpcRegisterPushTargetArgs,
 	RpcRegisterPushTargetResponse,
 	RpcRelayAccessClaim,
@@ -207,6 +208,8 @@ export interface IntentServices {
 	readonly workspace?: IntentWorkspaceServices;
 	/** The theme the host shares, when it shares one. */
 	readonly hostTheme?: () => IntentHostTheme | undefined;
+	/** Whether the host's agent alerts reach phones through the managed push relay, when it uses that relay. */
+	readonly pushDelivery?: () => RpcPushDeliveryState | undefined;
 	/** The model patterns the host started with (`--models`): a profile switch scopes models by them, not by settings. */
 	readonly modelScopePatterns?: readonly string[];
 }
