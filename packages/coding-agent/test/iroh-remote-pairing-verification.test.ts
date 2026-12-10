@@ -58,6 +58,20 @@ describe("Iroh pairing verification details", () => {
 		).toThrow("only valid in production relay mode");
 	});
 
+	it("admits the local development relay as the only plain-HTTP, loopback origin", () => {
+		expect(
+			getIrohRemotePairingVerificationDetails(pairingTicket({ relayUrls: ["http://127.0.0.1:3340/"] })).relayOrigins,
+		).toEqual(["http://127.0.0.1:3340"]);
+		for (const relayUrl of ["http://127.0.0.1:3341", "http://localhost:3340", "http://relay.example:3340"]) {
+			expect(() => getIrohRemotePairingVerificationDetails(pairingTicket({ relayUrls: [relayUrl] }))).toThrow(
+				"must be an HTTPS origin",
+			);
+		}
+		expect(() =>
+			getIrohRemotePairingVerificationDetails(pairingTicket({ relayUrls: ["https://127.0.0.1:3340"] })),
+		).toThrow("must not target a local or private host");
+	});
+
 	it("requires an exact 32-byte endpoint identity", () => {
 		expect(() => formatIrohRemoteHostFingerprint(Uint8Array.of(1, 2, 3))).toThrow("exactly 32 bytes");
 	});

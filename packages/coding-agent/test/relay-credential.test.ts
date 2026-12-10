@@ -185,6 +185,16 @@ describe("managed relay credential parsing", () => {
 			}),
 		).toThrow(/HTTPS origin or the local canary/);
 	});
+
+	it("scopes a credential to the local development relay and to no other plain-HTTP relay", () => {
+		const local = credential({ serviceUrl: "http://127.0.0.1:8085", relayUrls: ["http://127.0.0.1:3340"] });
+		expect(parseIrohManagedRelayCredential(local)).toEqual(local);
+		for (const relayUrl of ["http://127.0.0.1:3341", "http://relay.example"]) {
+			expect(() => parseIrohManagedRelayCredential(credential({ relayUrls: [relayUrl] }))).toThrow(
+				/HTTPS origin or the local development relay/,
+			);
+		}
+	});
 });
 
 describe("managed relay credential enrollment", () => {

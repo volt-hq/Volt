@@ -41,6 +41,8 @@ import type { IrohManagedRelayCredential } from "../src/daemon/relay-credential.
 import {
 	VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL,
 	VOLT_CANARY_RELAY_URLS,
+	VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
+	VOLT_LOCAL_RELAY_URLS,
 	VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
 	VOLT_PRODUCTION_RELAY_URLS,
 } from "../src/daemon/relay-deployments.ts";
@@ -703,6 +705,30 @@ describe("relay config resolution", () => {
 				"https://credentials.volt-cli.dev:8443",
 			),
 		).toThrowError("explicit managed relay credential service URL conflicts with the production relay deployment");
+	});
+
+	it("binds the local development relay to the credential service on this machine", () => {
+		expect(resolveIrohRelayCredentialServiceUrl("production", VOLT_LOCAL_RELAY_URLS)).toBe(
+			VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
+		);
+		expect(resolveIrohRelayCredentialServiceUrl("production", ["http://127.0.0.1:3341"])).toBeUndefined();
+		expect(() =>
+			resolveIrohRelayCredentialServiceUrl(
+				"production",
+				VOLT_LOCAL_RELAY_URLS,
+				VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL,
+			),
+		).toThrowError(
+			"explicit managed relay credential service URL conflicts with the local development relay deployment",
+		);
+		// A built-in relay set never takes the local credential service.
+		expect(() =>
+			resolveIrohRelayCredentialServiceUrl(
+				"production",
+				VOLT_CANARY_RELAY_URLS,
+				VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
+			),
+		).toThrowError("explicit managed relay credential service URL conflicts with the canary relay deployment");
 	});
 
 	it("does not assign a managed broker to self-managed or disabled relay sets", () => {
