@@ -6,7 +6,8 @@
  * - a `◆ PLAN · PHASE` badge: the plan's mark in the theme's `planMode`
  *   color, its phase in the color the cards give it;
  * - checklist items as a status glyph, their checklist number, and their
- *   text, with details muted two spaces after the text and notes below;
+ *   text, with an outcome's task count muted two spaces after it, then the
+ *   item's detail and its note below;
  * - the cards' `Checklist · …` heading;
  * - progress as the TUI's block bar.
  *
@@ -203,7 +204,7 @@ export function planItemGlyph(status: PlanStepStatus): string {
 }
 
 /** An outcome's task count as the cards give it: done of all. */
-function outcomeDetail(step: PlanStep): string | undefined {
+function outcomeTaskCount(step: PlanStep): string | undefined {
 	if (step.substeps === undefined) return undefined;
 	const done = step.substeps.filter((substep) => substep.status === "completed").length;
 	return `${done}/${step.substeps.length} ${step.substeps.length === 1 ? "task" : "tasks"}`;
@@ -215,15 +216,16 @@ export interface PlanItemLineOptions {
 	/** The width the number pads to, so the texts of sibling items align. */
 	readonly numberWidth?: number;
 	/** Muted text two spaces after the item's text. */
-	readonly detail?: string;
-	/** One truncated line without the note, for bounded summaries; else wrapped, with the note below. */
+	readonly aside?: string;
+	/** One truncated line without the detail and note, for bounded summaries; else wrapped, with both below. */
 	readonly singleLine?: boolean;
 }
 
 /**
  * One checklist item: its glyph, its number, and its text, which finished
- * items mute, then `detail`. Wrapped lines align with the text, and the note
- * follows on its own lines. Returns the column the text starts at.
+ * items mute, then `aside`. Wrapped lines align with the text. An unfinished
+ * item's detail follows on its own lines, then the note. Returns the column
+ * the text starts at.
  */
 export function appendPlanItemLines(
 	lines: string[],
@@ -238,20 +240,23 @@ export function appendPlanItemLines(
 	const textColumn = visibleWidth(prefix);
 	const text = theme.fg(item.status === "completed" ? "muted" : "text", item.text.replace(/\s+/g, " "));
 	if (options.singleLine) {
-		const detail = options.detail === undefined ? "" : theme.fg("muted", `  ${options.detail}`);
-		// The text gives way so its detail stays beside it.
-		const room = Math.max(1, width - textColumn - visibleWidth(detail));
-		lines.push(truncateToWidth(`${prefix}${truncateToWidth(text, room, "…")}${detail}`, width, ""));
+		const aside = options.aside === undefined ? "" : theme.fg("muted", `  ${options.aside}`);
+		// The text gives way so its aside stays beside it.
+		const room = Math.max(1, width - textColumn - visibleWidth(aside));
+		lines.push(truncateToWidth(`${prefix}${truncateToWidth(text, room, "…")}${aside}`, width, ""));
 		return textColumn;
 	}
-	// The detail stays whole, as a styled suffix the wrap keeps together.
+	// The aside stays whole, as a styled suffix the wrap keeps together.
 	appendWrappedPlanLine(
 		lines,
 		prefix,
 		text,
 		width,
-		options.detail === undefined ? "" : `  ${theme.fg("muted", options.detail)}`,
+		options.aside === undefined ? "" : `  ${theme.fg("muted", options.aside)}`,
 	);
+	if (item.detail && item.status !== "completed") {
+		appendWrappedPlanLine(lines, " ".repeat(textColumn), theme.fg("muted", item.detail.replace(/\s+/g, " ")), width);
+	}
 	if (item.note) {
 		const arrow = usesAsciiPlanMarkers() ? "->" : "↳";
 		appendWrappedPlanLine(
@@ -272,11 +277,11 @@ export function appendPlanOutcomeLines(
 	options: { indent: number; numberWidth: number },
 ): void {
 	for (const [index, step] of steps.entries()) {
-		const detail = outcomeDetail(step);
+		const aside = outcomeTaskCount(step);
 		appendPlanItemLines(lines, { item: step, number: `${index + 1}` }, width, {
 			...options,
 			singleLine: true,
-			...(detail === undefined ? {} : { detail }),
+			...(aside === undefined ? {} : { aside }),
 		});
 	}
 }
@@ -329,10 +334,10 @@ export function renderPlanBody(plan: PlanState, width: number): string[] {
 	const numberWidth = `${plan.steps.length}`.length;
 	for (const [index, step] of plan.steps.entries()) {
 		const number = `${index + 1}`;
-		const detail = outcomeDetail(step);
+		const aside = outcomeTaskCount(step);
 		const textColumn = appendPlanItemLines(lines, { item: step, number }, width, {
 			numberWidth,
-			...(detail === undefined ? {} : { detail }),
+			...(aside === undefined ? {} : { aside }),
 		});
 		const open =
 			step.substeps !== undefined && (plan.phase === "draft" || plan.phase === "ready" || current === step);

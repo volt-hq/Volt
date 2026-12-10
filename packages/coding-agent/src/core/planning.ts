@@ -28,6 +28,8 @@ export type {
 
 export const DEFAULT_PLANNING_STATE: PlanningState = Object.freeze({ mode: "build", plan: null });
 export const PLAN_MAX_SERIALIZED_BYTES = 128 * 1024;
+/** Longest text update_plan accepts for an outcome or substep, in characters: one checklist line. */
+export const PLAN_ITEM_TEXT_MAX_CHARS = 64;
 export const RESERVED_PLAN_COMMAND_NAMES: ReadonlySet<string> = new Set(["plan", "build"]);
 export const PLAN_CHECKPOINT_CUSTOM_TYPE = "volt-plan-checkpoint";
 export const PLAN_EXECUTION_CUSTOM_TYPE = "volt-plan-execution";
@@ -77,6 +79,9 @@ function parsePlanItem(value: Record<string, unknown>, field: string): PlanItem 
 	return {
 		id: requireString(value.id, `${field}.id`, { nonempty: true }),
 		text: requireString(value.text, `${field}.text`, { nonempty: true }).trim(),
+		...(value.detail === undefined
+			? {}
+			: { detail: requireString(value.detail, `${field}.detail`, { nonempty: true }).trim() }),
 		status: status as PlanStepStatus,
 		...(value.note === undefined
 			? {}
@@ -89,7 +94,7 @@ function parsePlanSubstep(value: unknown, stepIndex: number, substepIndex: numbe
 	if (!isRecord(value)) {
 		throw new Error(`${field} must be an object`);
 	}
-	assertExactKeys(value, new Set(["id", "text", "status", "note"]), field);
+	assertExactKeys(value, new Set(["id", "text", "detail", "status", "note"]), field);
 	return parsePlanItem(value, field);
 }
 
@@ -104,7 +109,7 @@ function parsePlanStep(value: unknown, index: number): PlanStep {
 	if (!isRecord(value)) {
 		throw new Error(`${field} must be an object`);
 	}
-	assertExactKeys(value, new Set(["id", "text", "status", "note", "substeps"]), field);
+	assertExactKeys(value, new Set(["id", "text", "detail", "status", "note", "substeps"]), field);
 	const item = parsePlanItem(value, field);
 	if (value.substeps === undefined) return item;
 	if (!Array.isArray(value.substeps) || value.substeps.length === 0) {
@@ -118,7 +123,13 @@ function parsePlanStep(value: unknown, index: number): PlanStep {
 	if (item.status !== derivedStatus) {
 		throw new Error(`${field}.status must match its derived substep status`);
 	}
-	return { id: item.id, text: item.text, status: derivedStatus, substeps };
+	return {
+		id: item.id,
+		text: item.text,
+		...(item.detail === undefined ? {} : { detail: item.detail }),
+		status: derivedStatus,
+		substeps,
+	};
 }
 
 function parsePlanExecution(value: unknown): PlanExecution {
@@ -290,7 +301,8 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrit
 			"Research before finalizing, not before drafting. Begin with one targeted read-only orientation pass through the relevant code, configuration, tests, documentation, or history.",
 			"After request_replan, continue automatically with fresh read-only research, revise the draft, and call submit_plan without waiting for a user continuation message. Explain the reason and proposed changes in the canonical summary. Implementation stays paused until the user explicitly approves the submitted revision.",
 			"After that orientation, create an initial working draft with update_plan; do not wait until research is complete. Keep the draft compact and self-contained, but prioritize decisions over research chronology: name the objective or review target, current behavior that motivates the work, chosen direction, consequential constraints or assumptions, unresolved decisions, and verification intent. Omit facts that do not affect implementation. Replace context-dependent references such as `the review`, `the issues above`, or `as discussed` with the named subject and relevant details.",
-			"Write the checklist as coherent, independently verifiable outcomes. Use the fewest items that preserve clear scope and execution detail, and add optional substeps when an outcome contains multiple executable actions. Large tasks may contain as many outcomes and substeps as required; never compress unrelated work to meet an arbitrary count. Keep the hierarchy to outcomes and one level of substeps. Mention files or symbols only when they help disambiguate or locate non-obvious work.",
+			"Write the checklist as coherent, independently verifiable outcomes. Use the fewest items that preserve clear scope and execution detail, and add optional substeps when an outcome contains multiple executable actions. Large tasks may contain as many outcomes and substeps as required; never compress unrelated work to meet an arbitrary count. Keep the hierarchy to outcomes and one level of substeps.",
+			`Give every outcome and substep a text that names it on one checklist line of at most ${PLAN_ITEM_TEXT_MAX_CHARS} characters, and put the rest in its detail: what must change, where, and how completion is verified. Omit the detail when the text says it all. Mention files or symbols only when they help disambiguate or locate non-obvious work.`,
 			"Order outcomes and substeps for sequential execution: only the earliest unfinished executable leaf may start, and its in_progress start must commit before it can complete. Revisiting completed work requires a revised plan and fresh approval.",
 			"Continue investigating and revise the draft whenever evidence materially changes the context, scope, approach, ordering, or verification. Do not update it mechanically after every read.",
 			"Resolve discoverable repository facts with tools before asking the user. Ask only about intent, preferences, or tradeoffs that the workspace cannot answer.",
@@ -301,7 +313,7 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrit
 	if (phase === "active") {
 		return [
 			"[VOLT APPROVED PLAN — TRUSTED HOST POLICY]",
-			"Execute the exact approved checklist. Its title, summary, outcome and substep text, ordering, hierarchy, and scope are immutable during execution.",
+			"Execute the exact approved checklist. Its title, summary, outcome and substep text and detail, ordering, hierarchy, and scope are immutable during execution.",
 			"Approval authorizes all remaining checklist items. After verifying and completing the current item, continue to the next without asking for per-item confirmation. Make routine implementation choices and debug or fix failures required by the current unfinished outcome within its approved scope; these do not by themselves require replanning.",
 			"Use update_plan_progress only to change status or attach concise execution evidence to executable leaf ids. Group status is derived from its substeps.",
 			"Execute leaves in approved order, one at a time. Only the earliest unfinished leaf may start, and completing it requires an in_progress state committed in a previous call. Skipping items, parallel active leaves, and completing multiple leaves together are rejected.",
@@ -318,15 +330,19 @@ export function formatPlanCheckpoint(state: PlanningState): string {
 	if (!state.plan) return "";
 	const marker = (status: PlanStepStatus): string =>
 		status === "completed" ? "[x]" : status === "in_progress" ? "[>]" : "[ ]";
+	/** An item's line, then its detail on a line of its own under it. */
+	const itemLines = (item: PlanItem, number: string, indent: string): string[] => [
+		`${indent}${number}. ${marker(item.status)} ${item.text}${item.note ? ` — ${item.note}` : ""} (id: ${item.id})`,
+		...(item.detail ? [`${indent}   Detail: ${item.detail.replace(/\s+/g, " ")}`] : []),
+	];
 	const steps =
 		state.plan.steps.length === 0
 			? "(No checklist steps yet.)"
 			: state.plan.steps
 					.flatMap((step, index) => [
-						`${index + 1}. ${marker(step.status)} ${step.text}${step.note ? ` — ${step.note}` : ""} (id: ${step.id})`,
-						...(step.substeps ?? []).map(
-							(substep, substepIndex) =>
-								`   ${index + 1}.${substepIndex + 1}. ${marker(substep.status)} ${substep.text}${substep.note ? ` — ${substep.note}` : ""} (id: ${substep.id})`,
+						...itemLines(step, `${index + 1}`, ""),
+						...(step.substeps ?? []).flatMap((substep, substepIndex) =>
+							itemLines(substep, `${index + 1}.${substepIndex + 1}`, "   "),
 						),
 					])
 					.join("\n");

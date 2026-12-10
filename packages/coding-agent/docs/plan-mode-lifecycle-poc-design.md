@@ -29,7 +29,7 @@ Planning exposes operations authorized by a host-owned research capability profi
 - workspace and network reads
 - vetted process inspection through the structured `inspect` tool
 - explicitly trusted MCP discovery and reads
-- `update_plan`, which creates or completely replaces a working draft as research changes the current understanding; outcomes may contain one level of executable substeps, with no product-level item-count target
+- `update_plan`, which creates or completely replaces a working draft as research changes the current understanding; outcomes may contain one level of executable substeps, with no product-level item-count target; each outcome and substep has a one-line `text` of at most 64 characters, which the tool enforces so no checklist has to cut it, and an optional `detail` holding what must change and how it is verified
 - `submit_plan`, which moves a researched draft to `ready`
 
 Unrestricted Bash, workspace/network writes, delegation, extension/custom operations, and unresolved mixed-tool actions are not granted. Before a Plan-to-Build transition commits, Volt awaits unrestricted eager/keep-alive MCP startup, rebuilds direct MCP definitions from fresh tool metadata, and resynchronizes requested Build tools under the session's allow/exclude policy. MCP tools, resources, and prompts carry independent freshness timestamps, so a restricted resource-only refresh cannot promote stale tool metadata. Concurrent partial refresh commits merge against the latest cached categories. Build is not exposed while restoration is still running.
@@ -40,7 +40,7 @@ Approved execution exposes:
 - `update_plan_progress`, which can change only status and notes for existing executable leaf IDs; group status is derived from its substeps
 - `request_replan`, which pauses implementation, removes execution metadata, returns the plan to `draft`, and continues the current run with read-only Plan tools
 
-Approved title, summary, outcome/substep IDs, text, order, hierarchy, and cardinality are therefore structurally inaccessible to the execution progress tool. Completing every executable leaf moves the plan to `completed` and removes both execution-only plan tools from the active tool set.
+Approved title, summary, outcome/substep IDs, text, detail, order, hierarchy, and cardinality are therefore structurally inaccessible to the execution progress tool. Completing every executable leaf moves the plan to `completed` and removes both execution-only plan tools from the active tool set.
 
 A successful `request_replan` uses ordinary tool continuation, not a new host-scheduled turn. The committed draft immediately refreshes the tools and trusted policy to read-only Plan mode and clears research evidence. The agent gathers fresh research, revises with `update_plan`, explains the reason and proposed changes in the canonical summary, and calls `submit_plan` without waiting for a user continuation message. `submit_plan` still stops the planning run at `ready`, where the existing chooser offers explicit approval actions. Neither the replan nor its submission approves implementation. Cancelling prevents continuation; there is no idle-restart loop. Direct SDK `requestReplan` remains a state transition without launching a run, and manual Change Plan still waits for user feedback.
 

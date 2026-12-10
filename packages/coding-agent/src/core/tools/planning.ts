@@ -3,6 +3,7 @@ import { Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
 import {
 	derivePlanStepStatus,
+	PLAN_ITEM_TEXT_MAX_CHARS,
 	type PlanningState,
 	type PlanState,
 	type PlanStep,
@@ -11,12 +12,20 @@ import {
 } from "../planning.ts";
 import { presentPlanning } from "./planning-presenters.ts";
 
+const planItemDetailSchema = Type.Optional(
+	Type.String({
+		description:
+			"What the item must change, where, and how completion is verified, for the executor; omit it when the text says it all",
+	}),
+);
+
 const planSubstepInputSchema = Type.Object(
 	{
 		id: Type.Optional(Type.String({ description: "Existing canonical substep id; omit for a new substep" })),
 		text: Type.String({
-			description: "Executable action within its parent outcome; keep it independently verifiable",
+			description: `One-line name of an executable, independently verifiable action within its parent outcome, at most ${PLAN_ITEM_TEXT_MAX_CHARS} characters; specifics go in detail`,
 		}),
+		detail: planItemDetailSchema,
 	},
 	{ additionalProperties: false },
 );
@@ -25,9 +34,9 @@ const planStepInputSchema = Type.Object(
 	{
 		id: Type.Optional(Type.String({ description: "Existing canonical outcome id; omit for a new outcome" })),
 		text: Type.String({
-			description:
-				"Self-contained, independently verifiable outcome grouped by behavior or subsystem; name files or symbols only when they disambiguate the work; refine it as research changes",
+			description: `One-line name of a self-contained, independently verifiable outcome grouped by behavior or subsystem, at most ${PLAN_ITEM_TEXT_MAX_CHARS} characters; specifics go in detail; refine it as research changes`,
 		}),
+		detail: planItemDetailSchema,
 		substeps: Type.Optional(
 			Type.Array(planSubstepInputSchema, {
 				minItems: 1,
@@ -105,11 +114,10 @@ export const NATIVE_PLAN_TOOL_NAMES = new Set(["update_plan", "submit_plan", "up
 export interface PlanSubstepInput {
 	id?: string;
 	text: string;
+	detail?: string;
 }
 
-export interface PlanStepInput {
-	id?: string;
-	text: string;
+export interface PlanStepInput extends PlanSubstepInput {
 	substeps?: PlanSubstepInput[];
 }
 
@@ -158,7 +166,7 @@ export function createPlanningToolDefinitions(
 			name: "update_plan",
 			label: "update plan",
 			description:
-				"Create or replace the current working draft after an initial orientation. The title, summary, and checklist form a handoff artifact that may be executed in a fresh session without the planning transcript. Keep them compact and decision-focused, explicitly name referenced reviews and findings only when they affect implementation, and revise them whenever material evidence changes the context, scope, approach, ordering, or verification. Use the fewest independently verifiable outcomes that preserve clear scope, add one level of executable substeps where useful, and allow large tasks as many items as required. Order outcomes and substeps for sequential execution. Preserve canonical ids only for unchanged outcomes and substeps. Approved execution scope cannot be changed with this tool.",
+				"Create or replace the current working draft after an initial orientation. The title, summary, and checklist form a handoff artifact that may be executed in a fresh session without the planning transcript. Keep them compact and decision-focused, explicitly name referenced reviews and findings only when they affect implementation, and revise them whenever material evidence changes the context, scope, approach, ordering, or verification. Use the fewest independently verifiable outcomes that preserve clear scope, add one level of executable substeps where useful, and allow large tasks as many items as required. Name each outcome and substep in a short one-line text and put what it must change and how it is verified in its detail. Order outcomes and substeps for sequential execution. Preserve canonical ids only for unchanged outcomes and substeps. Approved execution scope cannot be changed with this tool.",
 			promptSnippet: "Create or refine the self-contained working plan as research changes understanding",
 			parameters: updatePlanSchema,
 			present: presentPlanning("update_plan"),
@@ -168,11 +176,13 @@ export function createPlanningToolDefinitions(
 					steps: input.steps.map((step) => ({
 						id: step.id?.trim() || undefined,
 						text: step.text.trim(),
+						detail: step.detail?.trim() || undefined,
 						...(step.substeps
 							? {
 									substeps: step.substeps.map((substep) => ({
 										id: substep.id?.trim() || undefined,
 										text: substep.text.trim(),
+										detail: substep.detail?.trim() || undefined,
 									})),
 								}
 							: {}),
@@ -214,7 +224,7 @@ export function createPlanningToolDefinitions(
 			name: "update_plan_progress",
 			label: "update plan progress",
 			description:
-				"Update only status and execution evidence for existing approved executable leaf ids. Mark work in_progress when starting it and completed once its required outcome and verification are supported by evidence, before moving to unrelated work; do not wait until the end. Only the earliest unfinished leaf may start, and its in_progress start must commit in a previous call before completion. Batch status transitions only to complete the current leaf and start the next, in either argument order; never skip items, activate parallel leaves, or complete multiple leaves together. Same-status evidence edits/clearing are allowed on any leaf, and returning the current active leaf to pending pauses it. Completed work requires request_replan and reapproval to revisit. Group outcome status is derived from its substeps. The approved title, summary, outcome and substep text, order, hierarchy, and scope are immutable.",
+				"Update only status and execution evidence for existing approved executable leaf ids. Mark work in_progress when starting it and completed once its required outcome and verification are supported by evidence, before moving to unrelated work; do not wait until the end. Only the earliest unfinished leaf may start, and its in_progress start must commit in a previous call before completion. Batch status transitions only to complete the current leaf and start the next, in either argument order; never skip items, activate parallel leaves, or complete multiple leaves together. Same-status evidence edits/clearing are allowed on any leaf, and returning the current active leaf to pending pauses it. Completed work requires request_replan and reapproval to revisit. Group outcome status is derived from its substeps. The approved title, summary, outcome and substep text and detail, order, hierarchy, and scope are immutable.",
 			promptSnippet: "Keep approved plan progress current as work starts and verified outcomes finish",
 			parameters: updatePlanProgressSchema,
 			present: presentPlanning("update_plan_progress"),
@@ -262,6 +272,24 @@ export function createPlanningToolDefinitions(
 	];
 }
 
+/**
+ * An item's text and detail as the plan holds them: the text on one line of
+ * at most PLAN_ITEM_TEXT_MAX_CHARS characters, so a checklist never has to
+ * cut it, and the detail trimmed, or absent when empty.
+ */
+function canonicalItemText(input: PlanSubstepInput, kind: "steps" | "substeps"): { text: string; detail?: string } {
+	const text = input.text.trim().replace(/\s+/g, " ");
+	if (!text) throw new Error(`Plan ${kind} must have non-empty text`);
+	const length = [...text].length;
+	if (length > PLAN_ITEM_TEXT_MAX_CHARS) {
+		throw new Error(
+			`Plan item text must be one line of at most ${PLAN_ITEM_TEXT_MAX_CHARS} characters; this one has ${length}: "${text}". Shorten it to a name for the item and move the specifics to its detail`,
+		);
+	}
+	const detail = input.detail?.trim();
+	return { text, ...(detail ? { detail } : {}) };
+}
+
 function canonicalizePlanSubsteps(
 	substeps: PlanSubstepInput[],
 	previous: readonly PlanSubstep[] | undefined,
@@ -270,16 +298,15 @@ function canonicalizePlanSubsteps(
 	if (substeps.length === 0) throw new Error("Plan substeps must be non-empty when provided");
 	const previousSubsteps = new Map(previous?.map((substep) => [substep.id, substep]) ?? []);
 	return substeps.map((substep) => {
-		const text = substep.text.trim();
-		if (!text) throw new Error("Plan substeps must have non-empty text");
+		const content = canonicalItemText(substep, "substeps");
 		const requestedId = substep.id?.trim();
 		const retained = requestedId && !used.has(requestedId) ? previousSubsteps.get(requestedId) : undefined;
 		const id = retained?.id ?? randomUUID();
-		const preserveProgress = retained?.text === text;
+		const preserveProgress = retained?.text === content.text && retained.detail === content.detail;
 		used.add(id);
 		return {
 			id,
-			text,
+			...content,
 			status: preserveProgress ? retained.status : "pending",
 			...(preserveProgress && retained.note ? { note: retained.note } : {}),
 		};
@@ -290,20 +317,20 @@ export function canonicalizePlanSteps(steps: PlanStepInput[], previous?: PlanSta
 	const previousSteps = new Map(previous?.steps.map((step) => [step.id, step]) ?? []);
 	const used = new Set<string>();
 	return steps.map((step) => {
-		const text = step.text.trim();
-		if (!text) throw new Error("Plan steps must have non-empty text");
+		const content = canonicalItemText(step, "steps");
 		const requestedId = step.id?.trim();
 		const retained = requestedId && !used.has(requestedId) ? previousSteps.get(requestedId) : undefined;
 		const id = retained?.id ?? randomUUID();
 		used.add(id);
 		if (step.substeps) {
 			const substeps = canonicalizePlanSubsteps(step.substeps, retained?.substeps, used);
-			return { id, text, status: derivePlanStepStatus(substeps), substeps };
+			return { id, ...content, status: derivePlanStepStatus(substeps), substeps };
 		}
-		const preserveProgress = retained?.substeps === undefined && retained?.text === text;
+		const preserveProgress =
+			retained?.substeps === undefined && retained?.text === content.text && retained.detail === content.detail;
 		return {
 			id,
-			text,
+			...content,
 			status: preserveProgress ? retained.status : "pending",
 			...(preserveProgress && retained.note ? { note: retained.note } : {}),
 		};
@@ -311,7 +338,14 @@ export function canonicalizePlanSteps(steps: PlanStepInput[], previous?: PlanSta
 }
 
 function planItemsSemanticallyEqual(left: PlanStep | PlanSubstep, right: PlanStep | PlanSubstep): boolean {
-	if (left.text !== right.text || left.status !== right.status || left.note !== right.note) return false;
+	if (
+		left.text !== right.text ||
+		left.detail !== right.detail ||
+		left.status !== right.status ||
+		left.note !== right.note
+	) {
+		return false;
+	}
 	const leftSubsteps = "substeps" in left ? left.substeps : undefined;
 	const rightSubsteps = "substeps" in right ? right.substeps : undefined;
 	if (leftSubsteps === undefined || rightSubsteps === undefined) return leftSubsteps === rightSubsteps;

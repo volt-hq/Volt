@@ -414,6 +414,7 @@ export class SessionPlanning {
 			return {
 				id: step.id,
 				text: step.text,
+				...(step.detail ? { detail: step.detail } : {}),
 				status: update.status,
 				...(note ? { note } : {}),
 			};
@@ -421,7 +422,13 @@ export class SessionPlanning {
 		const steps: PlanState["steps"] = this.state.plan.steps.map((step) => {
 			if (!step.substeps) return applyUpdate(step);
 			const substeps = step.substeps.map(applyUpdate);
-			return { id: step.id, text: step.text, status: derivePlanStepStatus(substeps), substeps };
+			return {
+				id: step.id,
+				text: step.text,
+				...(step.detail ? { detail: step.detail } : {}),
+				status: derivePlanStepStatus(substeps),
+				substeps,
+			};
 		});
 		const previousLeaves = getPlanLeafSteps(this.state.plan);
 		const current = previousLeaves.find((step) => step.status !== "completed");

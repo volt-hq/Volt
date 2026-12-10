@@ -165,6 +165,26 @@ describe("shared schemas", () => {
 				},
 			}),
 		).toBe(false);
+		// An outcome and a substep may each carry a detail, which is never empty.
+		const detailed = (detail: string) => ({
+			...planning,
+			plan: {
+				...planning.plan,
+				steps: [
+					{
+						...planning.plan.steps[0],
+						detail: "What the outcome delivers",
+						substeps: [
+							{ id: "substep-1", text: "Persist", detail, status: "completed" },
+							{ id: "substep-2", text: "Render", status: "in_progress" },
+						],
+					},
+					{ id: "step-2", text: "Verify", detail: "How it is verified", status: "pending" },
+				],
+			},
+		});
+		expect(validator.Errors(detailed("Where and how"))).toEqual([]);
+		expect(validator.Check(detailed(""))).toBe(false);
 		expect(validator.Check({ ...planning, unexpected: true })).toBe(false);
 	});
 
