@@ -115,12 +115,12 @@ export async function executeBashWithOperations(
 			tempFileStream.write(text);
 		}
 
-		// Keep rolling buffer
+		// Keep rolling buffer, measured in UTF-8 bytes like the limit it is held to
 		outputChunks.push(text);
-		outputBytes += text.length;
+		outputBytes += Buffer.byteLength(text, "utf-8");
 		while (outputBytes > maxOutputBytes && outputChunks.length > 1) {
 			const removed = outputChunks.shift()!;
-			outputBytes -= removed.length;
+			outputBytes -= Buffer.byteLength(removed, "utf-8");
 		}
 
 		// Stream to callback

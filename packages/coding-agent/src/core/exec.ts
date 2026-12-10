@@ -77,12 +77,16 @@ export async function execCommand(
 			}, options.timeout);
 		}
 
-		proc.stdout?.on("data", (data) => {
-			stdout += data.toString();
+		// Decode as a stream: a multibyte character can arrive split across two chunks.
+		proc.stdout?.setEncoding("utf8");
+		proc.stderr?.setEncoding("utf8");
+
+		proc.stdout?.on("data", (data: string) => {
+			stdout += data;
 		});
 
-		proc.stderr?.on("data", (data) => {
-			stderr += data.toString();
+		proc.stderr?.on("data", (data: string) => {
+			stderr += data;
 		});
 
 		// Wait for process termination without hanging on inherited stdio handles
