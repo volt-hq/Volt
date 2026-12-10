@@ -14,12 +14,18 @@ import {
 	type PlanState,
 } from "../src/core/planning.ts";
 import { initTheme } from "../src/core/theme/runtime.ts";
-import { createPlanningToolDefinitions, type PlanningToolController } from "../src/core/tools/planning.ts";
+import {
+	canonicalizePlanSteps,
+	createPlanningToolDefinitions,
+	type PlanningToolController,
+} from "../src/core/tools/planning.ts";
 import { type PlanningToolName, presentPlanExecution, presentPlanning } from "../src/core/tools/planning-presenters.ts";
 import { BUILTIN_PRESENTERS } from "../src/core/tools/presenters.ts";
+import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import {
 	HOST_UI_POLICY,
 	presentToolCall,
+	resultText,
 	serializedBytes,
 	type ToolPresenter,
 	type ToolPresentInput,
@@ -319,6 +325,45 @@ describe("planning tool presenters", () => {
 				expect(plainTitle(presentation)).toMatch(/^(update plan|plan progress|submit plan|request replan)/);
 			}
 		}
+	});
+
+	it("hides a planning call the plan rejected until the agent has had two tries to correct it", async () => {
+		const planning: PlanningState = { mode: "plan", plan: createPlan() };
+		const definition = createPlanningToolDefinitions({
+			...createController(planning),
+			// As the session does before it commits anything.
+			updatePlan: async (input) => ({
+				...planning.plan!,
+				steps: canonicalizePlanSteps(input.steps, planning.plan!),
+			}),
+		})[0];
+		const tool = wrapToolDefinition(definition);
+		const args = { steps: [{ text: `Remote, daemon, protocol: ${"#108, ".repeat(8)}#466` }] };
+		const call = async (): Promise<ToolPresentInput> => {
+			const result = await tool.execute("call", args);
+			return {
+				args,
+				argsComplete: true,
+				state: "done",
+				result: { ...result, isError: result.isError === true, partial: false },
+				cwd: process.cwd(),
+			};
+		};
+		for (const consecutive of [1, 2]) {
+			const input = await call();
+			// The agent still reads why, as the call's error.
+			expect(input.result).toMatchObject({ isError: true, details: { rejection: { consecutive } } });
+			expect(resultText(input.result)).toContain(`at most ${PLAN_ITEM_TEXT_MAX_CHARS} characters`);
+			expect(presented("update_plan", input).hidden).toBe(true);
+			const card = row("update_plan", input);
+			expect(card.render(80).lines).toEqual([]);
+		}
+		// A third rejection in a row shows, with what the plan refused.
+		const third = await call();
+		const shown = presented("update_plan", third);
+		expect(shown.hidden).toBeUndefined();
+		expect(nodeText(shown.summary)).toContain("move the specifics to its detail");
+		expect(rendered(row("update_plan", third), 80)).toContain("update plan");
 	});
 
 	it("shows planning errors readably, never as fallback JSON", () => {

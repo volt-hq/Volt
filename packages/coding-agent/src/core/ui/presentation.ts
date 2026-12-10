@@ -31,6 +31,7 @@ import {
 	type WorkProgress,
 } from "@hansjm10/volt-protocol";
 import { Compile, type Validator } from "typebox/compile";
+import { isCorrectableRejection } from "../tool-rejection.ts";
 import { ansiToStyledLines, stripTerminalControls, type UiStyledLine } from "./ansi-tokens.ts";
 import {
 	isAllowedUiIntent,
@@ -607,6 +608,9 @@ function lineText(line: UiStyledLine): string {
  * the presenter's policy and fitted to `maxBytes`, or the generic one when
  * there is no presenter or it fails. `genericArgs` are the arguments the
  * generic presentation shows, when a profile shows fewer than the call holds.
+ * A call the tool rejected for the agent to correct is hidden, whatever its
+ * presenter returns, until the tool has rejected enough in a row to show
+ * (`isCorrectableRejection`).
  */
 export function presentToolCall(
 	presenter: ResolvedToolPresenter | undefined,
@@ -614,6 +618,19 @@ export function presentToolCall(
 	input: ToolPresentInput,
 	maxBytes: number,
 	genericArgs: Record<string, unknown> = input.args,
+): ToolPresentation {
+	const presentation = presentCall(presenter, toolName, input, maxBytes, genericArgs);
+	const corrected =
+		input.state === "done" && input.result?.isError === true && isCorrectableRejection(input.result.details);
+	return corrected ? { ...presentation, hidden: true } : presentation;
+}
+
+function presentCall(
+	presenter: ResolvedToolPresenter | undefined,
+	toolName: string,
+	input: ToolPresentInput,
+	maxBytes: number,
+	genericArgs: Record<string, unknown>,
 ): ToolPresentation {
 	if (presenter !== undefined) {
 		try {

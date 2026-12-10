@@ -10,6 +10,7 @@ import {
 	type PlanStepStatus,
 	type PlanSubstep,
 } from "../planning.ts";
+import { ToolRejectionError } from "../tool-rejection.ts";
 import { presentPlanning } from "./planning-presenters.ts";
 
 const planItemDetailSchema = Type.Optional(
@@ -279,10 +280,10 @@ export function createPlanningToolDefinitions(
  */
 function canonicalItemText(input: PlanSubstepInput, kind: "steps" | "substeps"): { text: string; detail?: string } {
 	const text = input.text.trim().replace(/\s+/g, " ");
-	if (!text) throw new Error(`Plan ${kind} must have non-empty text`);
+	if (!text) throw new ToolRejectionError(`Plan ${kind} must have non-empty text`);
 	const length = [...text].length;
 	if (length > PLAN_ITEM_TEXT_MAX_CHARS) {
-		throw new Error(
+		throw new ToolRejectionError(
 			`Plan item text must be one line of at most ${PLAN_ITEM_TEXT_MAX_CHARS} characters; this one has ${length}: "${text}". Shorten it to a name for the item and move the specifics to its detail`,
 		);
 	}
@@ -295,7 +296,7 @@ function canonicalizePlanSubsteps(
 	previous: readonly PlanSubstep[] | undefined,
 	used: Set<string>,
 ): PlanSubstep[] {
-	if (substeps.length === 0) throw new Error("Plan substeps must be non-empty when provided");
+	if (substeps.length === 0) throw new ToolRejectionError("Plan substeps must be non-empty when provided");
 	const previousSubsteps = new Map(previous?.map((substep) => [substep.id, substep]) ?? []);
 	return substeps.map((substep) => {
 		const content = canonicalItemText(substep, "substeps");
