@@ -738,6 +738,7 @@ describe("remote intent services over protocol frames", () => {
 			keepAwake: keepAwakeService,
 			webSearchKey,
 			hostTheme: () => ({ themeName: "dark", tokens: { accent: "#123456" } }),
+			pushDelivery: () => "subscription_inactive",
 		});
 		const phone = await conversationStream(setup, host);
 
@@ -754,6 +755,7 @@ describe("remote intent services over protocol frames", () => {
 			data: {
 				keepAwake: { enabled: true, state: "active" },
 				theme: { themeName: "dark", tokens: { accent: "#123456" } },
+				pushDelivery: "subscription_inactive",
 			},
 		});
 
@@ -780,6 +782,18 @@ describe("remote intent services over protocol frames", () => {
 		const wire = JSON.stringify(phone.frames);
 		expect(wire).not.toContain("brave-key-123");
 		expect(wire).not.toContain("systemd-inhibit");
+	});
+
+	it("omits push delivery from host status where the daemon does not use the managed push relay", async () => {
+		const setup = await hostedConversation();
+		const keepAwake: IntentKeepAwakeService = {
+			status: () => ({ enabled: false, state: "disabled" }),
+			setEnabled: () => ({ enabled: false, state: "disabled" }),
+		};
+		const phone = await conversationStream(setup, fakeHost(setup.agentDir, { keepAwake }));
+		const status = (await phone.query("host_status")) as Frame<"result">;
+		expect(status).toMatchObject({ type: "result", data: { keepAwake: { enabled: false, state: "disabled" } } });
+		expect(status.data).not.toHaveProperty("pushDelivery");
 	});
 
 	it("reports keep-awake and the web search key unsupported where the daemon has no such service", async () => {

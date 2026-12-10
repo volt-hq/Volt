@@ -137,12 +137,13 @@ import {
 	runLifecycleFencedPhysicalOperation,
 } from "./iroh-stream-lifecycle.ts";
 import type { VoltdRuntimeServices, VoltdServiceExtension } from "./main.ts";
+import { createRelayCredentialStatus, ManagedRelayCredentialState } from "./managed-relay-credential-state.ts";
 import {
 	PrReviewCheckoutError,
 	PrReviewCheckoutManager,
 	type PrReviewPreparationAuthority,
 } from "./pr-review-checkout.ts";
-import { createDaemonPushRelayClient } from "./push-relay-client.ts";
+import { createDaemonPushRelayClient, usesManagedPushRelay } from "./push-relay-client.ts";
 import {
 	activateIrohManagedRelayCredential,
 	createIrohManagedRelayCredentialClaim,
@@ -433,35 +434,6 @@ function parseRelayUrlsEnv(value: string | undefined): string[] | undefined {
 		.map((url) => url.trim())
 		.filter((url) => url.length > 0);
 	return urls.length > 0 ? urls : undefined;
-}
-
-function createRelayCredentialStatus(
-	credential: IrohManagedRelayCredential | undefined,
-	claim: IrohManagedRelayCredentialClaim | undefined,
-	revocationPending = false,
-	subscriptionInactive = false,
-	nextRefreshAt?: number,
-	revoked = false,
-): ControlRelayCredentialStatus {
-	const expiresAt = credential?.accessTokenExpiresAt;
-	const state = revocationPending
-		? "revocation_pending"
-		: revoked
-			? "revoked"
-			: subscriptionInactive
-				? "subscription_inactive"
-				: expiresAt !== undefined && expiresAt <= Date.now()
-					? "expired"
-					: claim !== undefined && (claim.expiresAt === undefined || claim.expiresAt > Date.now())
-						? "pairing"
-						: credential !== undefined
-							? "active"
-							: "unpaired";
-	return {
-		state,
-		...(expiresAt === undefined ? {} : { expiresAt }),
-		...(nextRefreshAt === undefined ? {} : { nextRefreshAt }),
-	};
 }
 
 function initialRelayCredentialStatus(
@@ -934,7 +906,10 @@ class IrohDaemonService {
 	private readonly relayWatchApiSafe: boolean;
 	private readonly relayReconnectApiSafe: boolean;
 	private relayAuthToken: string | undefined;
-	private managedRelayCredential: IrohManagedRelayCredential | undefined;
+	/** The managed relay host credential and the broker's verdicts on it. */
+	private readonly relayCredentialState: ManagedRelayCredentialState;
+	/** Whether push notifications go to the managed push relay, which accepts only the managed credential. */
+	private readonly managedPushRelay: boolean;
 	private managedRelayCredentialClaim: IrohManagedRelayCredentialClaim | undefined;
 	private managedRelayAppEndpoints: IrohManagedRelayAppEndpoint[];
 	private managedRelayCredentialRevocation: IrohManagedRelayCredential | undefined;
@@ -960,9 +935,6 @@ class IrohDaemonService {
 	private relayRecoveryUnsupportedLogged = false;
 	private relayCredentialEpoch = 0;
 	private relayCredentialIsRevoking = false;
-	private relayCredentialSubscriptionInactive = false;
-	/** The broker rejected the refresh secret; refresh stays stopped until reset or a new credential. */
-	private relayCredentialRevoked = false;
 	private readonly relayConfigWarning: string | undefined;
 	private readonly profile: string | undefined;
 	private readonly wrapperVersion: string | undefined;
@@ -1042,21 +1014,31 @@ class IrohDaemonService {
 		const persistedRevocation = services.state.state.settings.relayCredentialRevocation;
 		this.managedRelayCredentialRevocation =
 			persistedRevocation === undefined ? undefined : parseIrohManagedRelayCredential(persistedRevocation);
-		const managedRelayCredential = config.relayCredential ?? services.state.state.settings.relayCredential;
-		this.managedRelayCredential =
-			this.managedRelayCredentialRevocation !== undefined || managedRelayCredential === undefined
+		const configuredRelayCredential = config.relayCredential ?? services.state.state.settings.relayCredential;
+		const managedRelayCredential =
+			this.managedRelayCredentialRevocation !== undefined || configuredRelayCredential === undefined
 				? undefined
-				: parseIrohManagedRelayCredential(managedRelayCredential);
+				: parseIrohManagedRelayCredential(configuredRelayCredential);
 		this.managedRelayCredentialClaim =
 			services.state.state.settings.relayCredentialClaim === undefined
 				? undefined
 				: parseIrohManagedRelayCredentialClaim(services.state.state.settings.relayCredentialClaim);
 		const persistedRelayUrls =
-			this.managedRelayCredential?.relayUrls ??
+			managedRelayCredential?.relayUrls ??
 			this.managedRelayCredentialRevocation?.relayUrls ??
 			this.managedRelayCredentialClaim?.relayUrls;
 		const relayConfig = resolveIrohRelayConfig(config, process.env, persistedRelayUrls);
 		this.relayMode = relayConfig.relayMode;
+		const managedPushRelay = usesManagedPushRelay(config);
+		this.managedPushRelay = managedPushRelay;
+		this.relayCredentialState = new ManagedRelayCredentialState({
+			credential: managedRelayCredential,
+			live: this.relayMode === "production",
+			// Devices read the state only from the managed push relay's daemon (`host_status.pushDelivery`).
+			onPushDeliveryChanged: () => {
+				if (managedPushRelay) this.hostStatusChanged();
+			},
+		});
 		this.relayUrls = relayConfig.relayUrls;
 		this.relayConfigWarning = relayConfig.warning;
 		this.profile = config.profile;
@@ -1082,7 +1064,7 @@ class IrohDaemonService {
 		);
 		if (builtInRelayCredentialServiceUrl !== undefined) {
 			for (const [authority, state] of [
-				["credential", this.managedRelayCredential],
+				["credential", managedRelayCredential],
 				["revocation", this.managedRelayCredentialRevocation],
 				["claim", this.managedRelayCredentialClaim],
 			] as const) {
@@ -1095,12 +1077,12 @@ class IrohDaemonService {
 		}
 		this.relayCredentialServiceUrl =
 			builtInRelayCredentialServiceUrl ??
-			this.managedRelayCredential?.serviceUrl ??
+			managedRelayCredential?.serviceUrl ??
 			this.managedRelayCredentialRevocation?.serviceUrl ??
 			this.managedRelayCredentialClaim?.serviceUrl;
 		const configuredRelayOrigins = this.relayUrls.map((url) => new URL(url).origin).sort();
-		if (this.managedRelayCredential !== undefined) {
-			const credentialRelayOrigins = [...this.managedRelayCredential.relayUrls].sort();
+		if (managedRelayCredential !== undefined) {
+			const credentialRelayOrigins = [...managedRelayCredential.relayUrls].sort();
 			if (!sameStringSet(configuredRelayOrigins, credentialRelayOrigins)) {
 				throw new Error("managed relay credential is scoped to a different relay origin set");
 			}
@@ -1120,19 +1102,19 @@ class IrohDaemonService {
 				throw new Error("managed relay credential claim is scoped to a different deployment");
 			}
 		}
-		if (this.managedRelayCredential !== undefined && explicitRelayAuthToken !== undefined) {
+		if (managedRelayCredential !== undefined && explicitRelayAuthToken !== undefined) {
 			throw new Error("static and managed Iroh relay credentials cannot be configured together");
 		}
 		this.relayAuthToken =
 			this.managedRelayCredentialRevocation !== undefined
 				? undefined
-				: (this.managedRelayCredential?.accessToken ??
+				: (managedRelayCredential?.accessToken ??
 					explicitRelayAuthToken ??
 					services.state.state.settings.relayAuthToken);
-		if (this.managedRelayCredential !== undefined) {
+		if (managedRelayCredential !== undefined) {
 			services.state.updateSettings({
 				relayAuthToken: undefined,
-				relayCredential: this.managedRelayCredential,
+				relayCredential: managedRelayCredential,
 			});
 		} else if (
 			this.relayAuthToken !== undefined &&
@@ -1144,7 +1126,7 @@ class IrohDaemonService {
 		this.log = services.logger.child("iroh");
 		this.stateManager = services.stateManager;
 		this.trustStore = new ProjectTrustStore(services.agentDir);
-		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.activeManagedRelayCredential?.accessToken);
+		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.relayCredentialState.active?.accessToken);
 		this.workers = services.workers;
 		// A worker that exited ends its relays (D19), after what it wrote: their clients reconnect with resume.
 		this.workers.onWorkerExited((workerId) => {
@@ -1572,6 +1554,7 @@ class IrohDaemonService {
 				},
 			},
 			webSearchKey: this.services.webSearchKey,
+			...(this.managedPushRelay ? { pushDelivery: () => this.relayCredentialState.pushDelivery } : {}),
 			hostTheme: () =>
 				this.isThemeTokenPushEnabled()
 					? {
@@ -1724,17 +1707,8 @@ class IrohDaemonService {
 		return task;
 	}
 
-	/**
-	 * The managed credential as live authority. Outside production relay mode a credential kept from an
-	 * earlier managed-relay pairing is dormant: it authorizes no push delivery and is neither refreshed nor
-	 * expired. It stays loaded so a reset or a phone's unpairing can still revoke it at the broker.
-	 */
-	private get activeManagedRelayCredential(): IrohManagedRelayCredential | undefined {
-		return this.relayMode === "production" ? this.managedRelayCredential : undefined;
-	}
-
 	private currentRelayAuthToken(): string | undefined {
-		const credential = this.managedRelayCredential;
+		const credential = this.relayCredentialState.credential;
 		if (
 			credential !== undefined &&
 			(this.relayAuthToken !== credential.accessToken || credential.accessTokenExpiresAt <= Date.now())
@@ -1801,13 +1775,13 @@ class IrohDaemonService {
 			throw new Error(RELAY_CREDENTIAL_RESET_PENDING_MESSAGE);
 		}
 		// Claims for an existing grant authenticate with its credential, which the broker rejects.
-		if (this.relayCredentialRevoked) {
+		if (this.relayCredentialState.revoked) {
 			throw new Error(RELAY_CREDENTIAL_REVOKED_MESSAGE);
 		}
 		if (
 			this.relayMode !== "production" ||
 			this.relayCredentialServiceUrl === undefined ||
-			(this.managedRelayCredential === undefined && this.relayAuthToken !== undefined)
+			(this.relayCredentialState.credential === undefined && this.relayAuthToken !== undefined)
 		) {
 			return undefined;
 		}
@@ -1838,7 +1812,7 @@ class IrohDaemonService {
 			relayUrls: this.relayUrls.map((url) => new URL(url).origin),
 			hostNodeId: this.hostNodeId,
 			claimSecret: `vpc_${randomBytes(32).toString("base64url")}`,
-			...(this.managedRelayCredential === undefined
+			...(this.relayCredentialState.credential === undefined
 				? { bootstrapRefreshToken: `vrr_${randomBytes(32).toString("base64url")}` }
 				: {}),
 			...(clientNodeId === undefined ? {} : { clientNodeId }),
@@ -1849,7 +1823,7 @@ class IrohDaemonService {
 
 		let created: IrohManagedRelayCredentialClaim;
 		try {
-			created = await createIrohManagedRelayCredentialClaim(candidate, this.managedRelayCredential);
+			created = await createIrohManagedRelayCredentialClaim(candidate, this.relayCredentialState.credential);
 		} catch (error) {
 			if (this.managedRelayCredentialClaim === candidate) {
 				this.managedRelayCredentialClaim = undefined;
@@ -1958,7 +1932,7 @@ class IrohDaemonService {
 		if (this.relayMode !== "production" || this.relayCredentialServiceUrl === undefined) {
 			throw unavailable("This computer does not use the managed relay.");
 		}
-		if (this.managedRelayCredential === undefined && this.relayAuthToken !== undefined) {
+		if (this.relayCredentialState.credential === undefined && this.relayAuthToken !== undefined) {
 			throw unavailable("This computer uses its own relay token instead of managed relay access.");
 		}
 		let claim: IrohManagedRelayCredentialClaim | undefined;
@@ -2084,7 +2058,11 @@ class IrohDaemonService {
 				}
 				this.clearManagedRelayCredentialRefreshTimer();
 				await this.relayCredentialRefreshTask?.catch(() => {});
-				const credential = activateIrohManagedRelayCredential(claim, result.exchange, this.managedRelayCredential);
+				const credential = activateIrohManagedRelayCredential(
+					claim,
+					result.exchange,
+					this.relayCredentialState.credential,
+				);
 				const approvedAppEndpoint = parseIrohManagedRelayAppEndpoint({
 					schemaVersion: 1,
 					claimId: claim.claimId,
@@ -2200,7 +2178,7 @@ class IrohDaemonService {
 			if (credential.accessTokenExpiresAt <= Date.now()) {
 				throw new Error("managed relay credential expired during installation");
 			}
-			this.managedRelayCredential = credential;
+			this.relayCredentialState.setCredential(credential);
 			this.managedRelayAppEndpoints = nextAppEndpoints;
 			this.relayAuthToken = credential.accessToken;
 			this.scheduleManagedRelayCredentialExpiryFence();
@@ -2244,8 +2222,7 @@ class IrohDaemonService {
 					}
 				}
 			}
-			this.relayCredentialSubscriptionInactive = false;
-			this.relayCredentialRevoked = false;
+			this.relayCredentialState.clearVerdicts();
 			this.relayCredentialRefreshFailureCount = 0;
 			installed = true;
 		});
@@ -2253,7 +2230,7 @@ class IrohDaemonService {
 	}
 
 	private async refreshManagedRelayCredential(expectedEpoch = this.relayCredentialEpoch): Promise<boolean> {
-		const credential = this.managedRelayCredential;
+		const credential = this.relayCredentialState.credential;
 		if (
 			credential === undefined ||
 			!this.admission.isOpen ||
@@ -2281,7 +2258,7 @@ class IrohDaemonService {
 	}
 
 	private async completeManagedRelayAppEndpointRevocation(endpoint: IrohManagedRelayAppEndpoint): Promise<void> {
-		const credential = this.managedRelayCredential;
+		const credential = this.relayCredentialState.credential;
 		if (credential === undefined) return;
 		await revokeIrohManagedRelayAppEndpoint(credential, endpoint.endpointId);
 		const next = this.managedRelayAppEndpoints.filter((candidate) => candidate.endpointId !== endpoint.endpointId);
@@ -2291,7 +2268,7 @@ class IrohDaemonService {
 	}
 
 	private async resumeManagedRelayAppEndpointRevocations(): Promise<void> {
-		if (this.managedRelayCredential === undefined) return;
+		if (this.relayCredentialState.credential === undefined) return;
 		for (const endpoint of [...this.managedRelayAppEndpoints]) {
 			if (!endpoint.revocationPending) continue;
 			try {
@@ -2308,7 +2285,7 @@ class IrohDaemonService {
 		if (this.relayCredentialIsRevoking) {
 			throw new Error("Relay credential reset is already in progress. Wait for it to finish.");
 		}
-		let credential = this.managedRelayCredentialRevocation ?? this.managedRelayCredential;
+		let credential = this.managedRelayCredentialRevocation ?? this.relayCredentialState.credential;
 		if (credential === undefined && this.managedRelayCredentialClaim === undefined) {
 			throw new Error("no managed Iroh relay credential is configured");
 		}
@@ -2332,7 +2309,7 @@ class IrohDaemonService {
 					this.services.state.state.settings.relayCredentialRevocation ??
 					this.services.state.state.settings.relayCredential ??
 					credential;
-				this.managedRelayCredential = undefined;
+				this.relayCredentialState.setCredential(undefined);
 				this.managedRelayCredentialRevocation = credential;
 				this.relayAuthToken = undefined;
 				this.managedRelayCredentialClaim = undefined;
@@ -2380,8 +2357,7 @@ class IrohDaemonService {
 			await this.services.state.flush();
 			this.managedRelayCredentialRevocation = undefined;
 			this.managedRelayAppEndpoints = [];
-			this.relayCredentialSubscriptionInactive = false;
-			this.relayCredentialRevoked = false;
+			this.relayCredentialState.clearVerdicts();
 			this.relayCredentialRefreshFailureCount = 0;
 		} catch (error) {
 			throw new Error(
@@ -2399,7 +2375,7 @@ class IrohDaemonService {
 			clearTimeout(this.relayCredentialExpiryTimer);
 			this.relayCredentialExpiryTimer = undefined;
 		}
-		const credential = this.activeManagedRelayCredential;
+		const credential = this.relayCredentialState.active;
 		if (credential === undefined || !this.admission.isOpen || this.relayCredentialIsRevoking) return;
 		const expectedEpoch = this.relayCredentialEpoch;
 		const expire = () => {
@@ -2408,7 +2384,7 @@ class IrohDaemonService {
 				!this.admission.isOpen ||
 				this.relayCredentialIsRevoking ||
 				expectedEpoch !== this.relayCredentialEpoch ||
-				this.managedRelayCredential !== credential
+				this.relayCredentialState.credential !== credential
 			) {
 				return;
 			}
@@ -2430,7 +2406,7 @@ class IrohDaemonService {
 					!this.admission.isOpen ||
 					this.relayCredentialIsRevoking ||
 					expectedEpoch !== this.relayCredentialEpoch ||
-					this.managedRelayCredential !== credential
+					this.relayCredentialState.credential !== credential
 				) {
 					return;
 				}
@@ -2444,7 +2420,7 @@ class IrohDaemonService {
 						!this.admission.isOpen ||
 						this.relayCredentialIsRevoking ||
 						expectedEpoch !== this.relayCredentialEpoch ||
-						this.managedRelayCredential !== credential
+						this.relayCredentialState.credential !== credential
 					) {
 						return;
 					}
@@ -2473,12 +2449,12 @@ class IrohDaemonService {
 
 	private scheduleManagedRelayCredentialRefresh(delayOverride?: number): void {
 		this.clearManagedRelayCredentialRefreshTimer();
-		const credential = this.activeManagedRelayCredential;
+		const credential = this.relayCredentialState.active;
 		if (
 			credential === undefined ||
 			!this.admission.isOpen ||
 			this.relayCredentialIsRevoking ||
-			this.relayCredentialRevoked
+			this.relayCredentialState.revoked
 		) {
 			return;
 		}
@@ -2514,21 +2490,20 @@ class IrohDaemonService {
 				if (isFenced()) return { status: "superseded" };
 				if (error instanceof IrohRelayCredentialRevokedError) {
 					// Retrying a rejected refresh secret cannot succeed: stop instead of polling the broker.
-					if (!this.relayCredentialRevoked) {
+					if (!this.relayCredentialState.revoked) {
 						this.log("warn", "managed Iroh relay credential was revoked; relay refresh stopped", {
 							error: error.message,
 						});
 					}
-					this.relayCredentialRevoked = true;
-					this.relayCredentialSubscriptionInactive = false;
+					this.relayCredentialState.markRevoked();
 					this.relayCredentialRefreshFailureCount = 0;
 					return { status: "revoked" };
 				}
 				const subscriptionInactive = error instanceof IrohRelayCredentialSubscriptionInactiveError;
 				const message = error instanceof Error ? error.message : String(error);
 				// The broker paces suspended hosts with short retries; log the suspension once.
-				const repeatedSuspension = subscriptionInactive && this.relayCredentialSubscriptionInactive;
-				if (subscriptionInactive) this.relayCredentialSubscriptionInactive = true;
+				const repeatedSuspension = subscriptionInactive && this.relayCredentialState.subscriptionInactive;
+				if (subscriptionInactive) this.relayCredentialState.markSubscriptionInactive();
 				this.relayCredentialRefreshFailureCount = subscriptionInactive
 					? 0
 					: Math.min(this.relayCredentialRefreshFailureCount + 1, 6);
@@ -2568,7 +2543,7 @@ class IrohDaemonService {
 				`Managed relay access is not in use in ${this.relayMode} relay mode. Restart the daemon in production relay mode to use it.`,
 			);
 		}
-		if (this.relayCredentialServiceUrl === undefined || this.managedRelayCredential === undefined) {
+		if (this.relayCredentialServiceUrl === undefined || this.relayCredentialState.credential === undefined) {
 			return unavailable(
 				"No managed relay credential is configured. Enable relay access from a phone with Volt Pro.",
 			);
@@ -2576,15 +2551,10 @@ class IrohDaemonService {
 		if (!this.admission.isOpen || this.endpoint === undefined) {
 			return unavailable("Phone transport is not running. Run `volt daemon status`.");
 		}
-		if (this.relayCredentialRevoked) {
+		if (this.relayCredentialState.revoked) {
 			return unavailable(RELAY_CREDENTIAL_REVOKED_MESSAGE);
 		}
-		const { state } = createRelayCredentialStatus(
-			this.managedRelayCredential,
-			this.managedRelayCredentialClaim,
-			false,
-			this.relayCredentialSubscriptionInactive,
-		);
+		const { state } = this.relayCredentialState.status(this.managedRelayCredentialClaim, false);
 		if (state !== "expired" && state !== "subscription_inactive") {
 			return unavailable(
 				state === "pairing"
@@ -2651,7 +2621,7 @@ class IrohDaemonService {
 					});
 				}
 			}
-			if (this.managedRelayCredential !== undefined) {
+			if (this.relayCredentialState.credential !== undefined) {
 				await this.services.state.flush();
 				await this.resumeManagedRelayAppEndpointRevocations();
 			}
@@ -2662,8 +2632,8 @@ class IrohDaemonService {
 			// Without the binding the daemon serves its control plane and workers, and no phone.
 			if (iroh === undefined) return;
 			if (
-				this.activeManagedRelayCredential !== undefined &&
-				this.activeManagedRelayCredential.accessTokenExpiresAt <= Date.now()
+				this.relayCredentialState.active !== undefined &&
+				this.relayCredentialState.active.accessTokenExpiresAt <= Date.now()
 			) {
 				// Never pass an expired JWT to Iroh. Publish the identity-bound endpoint
 				// without relay auth and let the fenced background refresh install a
@@ -2675,7 +2645,7 @@ class IrohDaemonService {
 			const isManagedRelayEndpoint =
 				this.relayMode === "production" &&
 				this.relayCredentialServiceUrl !== undefined &&
-				(this.managedRelayCredential !== undefined || this.relayAuthToken === undefined);
+				(this.relayCredentialState.credential !== undefined || this.relayAuthToken === undefined);
 			if (this.relayMode === "development") {
 				this.log(
 					"warn",
@@ -2747,8 +2717,8 @@ class IrohDaemonService {
 				throw new Error("managed relay credential changed during endpoint startup");
 			}
 			if (
-				this.managedRelayCredential !== undefined &&
-				endpoint.id().toString() !== this.managedRelayCredential.endpointNodeId
+				this.relayCredentialState.credential !== undefined &&
+				endpoint.id().toString() !== this.relayCredentialState.credential.endpointNodeId
 			) {
 				throw new Error("managed relay credential does not match the persistent Iroh endpoint identity");
 			}
@@ -4857,7 +4827,7 @@ class IrohDaemonService {
 							},
 						}),
 				...(this.relayMode === "production" &&
-				this.managedRelayCredential === undefined &&
+				this.relayCredentialState.credential === undefined &&
 				this.relayAuthToken !== undefined
 					? { relayAuthToken: this.relayAuthToken }
 					: {}),
@@ -5747,16 +5717,13 @@ class IrohDaemonService {
 			remoteTransport: { ...this.remoteTransport },
 			...(this.relayMode !== "production" ||
 			this.relayCredentialServiceUrl === undefined ||
-			(this.managedRelayCredential === undefined && this.relayAuthToken !== undefined)
+			(this.relayCredentialState.credential === undefined && this.relayAuthToken !== undefined)
 				? {}
 				: {
-						relayCredential: createRelayCredentialStatus(
-							this.managedRelayCredential,
+						relayCredential: this.relayCredentialState.status(
 							this.managedRelayCredentialClaim,
 							this.relayCredentialIsRevoking || this.managedRelayCredentialRevocation !== undefined,
-							this.relayCredentialSubscriptionInactive,
 							this.relayCredentialNextRefreshAt,
-							this.relayCredentialRevoked,
 						),
 					}),
 		};
@@ -5781,6 +5748,7 @@ class IrohDaemonService {
 			clearTimeout(this.relayCredentialExpiryTimer);
 			this.relayCredentialExpiryTimer = undefined;
 		}
+		this.relayCredentialState.dispose();
 		await this.relayCredentialRefreshTask?.catch(() => {});
 		// A claim exchange waiting out a pending retry sees the closed admission now and ends.
 		this.relayCredentialExchangeWake?.();

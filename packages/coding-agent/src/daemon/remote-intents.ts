@@ -29,6 +29,7 @@ import type {
 	PullRequestListResponse,
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
+	RpcPushDeliveryState,
 	RpcSessionChangeContextSchema,
 	RpcSessionListItemSchema,
 } from "@hansjm10/volt-protocol";
@@ -95,6 +96,8 @@ export interface RemoteIntentHost {
 	readonly webSearchKey?: IntentWebSearchKeyService;
 	/** The theme the daemon shares with devices, when it shares one. */
 	hostTheme?(): IntentHostTheme | undefined;
+	/** Whether the daemon's agent alerts reach phones through the managed push relay, when it uses that relay. */
+	pushDelivery?(): RpcPushDeliveryState | undefined;
 	pushTargets(authorization: IrohRemoteClientAuthorizationSuccess): IntentPushTargetService;
 	/** The device's managed relay enrollment. */
 	relayAccess(authorization: IrohRemoteClientAuthorizationSuccess): IntentRelayAccessService;
@@ -598,6 +601,7 @@ export function remoteIntentServices(
 		...(host.keepAwake === undefined ? {} : { keepAwake: host.keepAwake }),
 		...(host.webSearchKey === undefined ? {} : { webSearchKey: host.webSearchKey }),
 		...(host.hostTheme === undefined ? {} : { hostTheme: () => host.hostTheme?.() }),
+		...(host.pushDelivery === undefined ? {} : { pushDelivery: () => host.pushDelivery?.() }),
 	};
 	switch (scope.kind) {
 		case "relay":

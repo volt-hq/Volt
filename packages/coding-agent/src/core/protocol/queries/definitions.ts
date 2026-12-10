@@ -294,8 +294,10 @@ export const hostStatusQuery = defineQuery({
 		const keepAwake = ctx.services.keepAwake;
 		if (!keepAwake) throw new QueryRejectedError("unavailable", "unsupported_remote_command");
 		const theme = ctx.services.hostTheme?.();
+		const pushDelivery = ctx.services.pushDelivery?.();
 		return {
 			keepAwake: keepAwake.status(),
+			...(pushDelivery === undefined ? {} : { pushDelivery }),
 			...(theme === undefined ? {} : { theme: { themeName: theme.themeName, tokens: { ...theme.tokens } } }),
 		};
 	},

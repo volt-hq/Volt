@@ -3,7 +3,7 @@ import {
 	DEFAULT_IROH_REMOTE_PUSH_RELAY_URL,
 	type IrohRemotePushRelayHttpClient,
 } from "../src/core/remote/iroh/push.ts";
-import { createDaemonPushRelayClient } from "../src/daemon/push-relay-client.ts";
+import { createDaemonPushRelayClient, usesManagedPushRelay } from "../src/daemon/push-relay-client.ts";
 
 const notification = {
 	pushTargetId: "target-1",
@@ -121,5 +121,18 @@ describe("daemon push relay credential destination", () => {
 				`${DEFAULT_IROH_REMOTE_PUSH_RELAY_URL}/v1/push-targets/revoke`,
 			]).flat(),
 		);
+	});
+
+	it("reports the managed push relay exactly where managed credentials are sent", () => {
+		expect(usesManagedPushRelay({}, {})).toBe(true);
+		expect(usesManagedPushRelay({ pushRelayUrl: `${DEFAULT_IROH_REMOTE_PUSH_RELAY_URL}/` }, {})).toBe(true);
+		expect(usesManagedPushRelay({}, { VOLT_PUSH_RELAY_URL: "https://custom.example.test/root" })).toBe(false);
+		expect(
+			usesManagedPushRelay(
+				{ pushRelayUrl: "https://custom.example.test/root" },
+				{ VOLT_PUSH_RELAY_URL: DEFAULT_IROH_REMOTE_PUSH_RELAY_URL },
+			),
+		).toBe(false);
+		expect(usesManagedPushRelay({ pushRelayUrl: "not a url" }, {})).toBe(false);
 	});
 });

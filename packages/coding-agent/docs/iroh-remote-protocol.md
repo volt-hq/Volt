@@ -288,7 +288,7 @@ A device is asked the host requests it accepts in `hello.accepts.hostRequests` a
 
 ### Catalog changes
 
-`changed{catalog}` asks the client to refetch: `models` (logins or API keys changed on disk), `sessions` (the conversation's name changed, or an intent moved the client), `intents` and `extensions` (the conversation's extensions reloaded, or one was enabled, disabled, or changed state), `settings` (a settings intent, or extension settings saved), `mcp` (MCP servers changed), and `host` (the host's keep-awake state, web search key, or shared theme changed: refetch `host_status` and `web_search_status`).
+`changed{catalog}` asks the client to refetch: `models` (logins or API keys changed on disk), `sessions` (the conversation's name changed, or an intent moved the client), `intents` and `extensions` (the conversation's extensions reloaded, or one was enabled, disabled, or changed state), `settings` (a settings intent, or extension settings saved), `mcp` (MCP servers changed), and `host` (the host's keep-awake state, push delivery state, web search key, or shared theme changed: refetch `host_status` and `web_search_status`).
 
 ## Workspace streams
 
@@ -368,7 +368,7 @@ Review targets come only from the host's bounded workflow target record: `PR #N`
 
 `hostNodeId` is required on every notification and must be the same canonical 64-hex Iroh identity used by the stream handshake; clients reject a notification whose host identity differs from the saved pairing. `workspaceName` is the sole notification workspace key, contains a registered workspace name only, and never carries a host-local path. `planId` and `workId` (with `workKind`) are mutually exclusive stable navigation identifiers and appear only on their matching kind. While its worker keeps a conversation open, completed reviews are reconciled per paired client: a completion that lands while detached stays pending, a push that fails is retried when the device reconnects, and the daemon pushes a stable `eventId` at most once per client while it runs.
 
-The host's keep-awake state and, when the host shares it (`settings.themeTokenPush` or `VOLT_HOST_THEME_TOKENS=1`), its resolved theme colors (hex values only) are the `host_status` query's `keepAwake` and `theme`; `changed{host}` announces a change.
+The host's keep-awake state and, when the host shares it (`settings.themeTokenPush` or `VOLT_HOST_THEME_TOKENS=1`), its resolved theme colors (hex values only) are the `host_status` query's `keepAwake` and `theme`. A daemon that sends to the managed push relay also reports there whether agent alerts reach phones (`pushDelivery`): `active` while it holds an unexpired managed relay token, the only credential the push relay accepts; `subscription_inactive` while the credential broker reports its Volt Pro subscription inactive; `unavailable` otherwise. A daemon configured with a custom push relay omits it. `changed{host}` announces a change to any of them.
 
 ## Prepared pull-request reviews
 
