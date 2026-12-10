@@ -40,8 +40,6 @@ const TOOL_LABELS: Readonly<Record<PlanningToolName, string>> = {
 
 /** Longest step or substep text a checklist shows. */
 const STEP_TEXT_MAX_CHARS = 300;
-/** Longest outcome text a substep's label shows before the substep's own text. */
-const PARENT_TEXT_MAX_CHARS = 40;
 /** Longest execution note a checklist shows. */
 const NOTE_MAX_CHARS = 200;
 /** Longest item detail a checklist shows under its item. */
@@ -277,15 +275,6 @@ function numberedLeaves(plan: PlanState): Map<string, NumberedLeaf> {
 	return leaves;
 }
 
-/** A leaf as a step of a flat list: a substep after its outcome's text. */
-function leafStep(leaf: Pick<NumberedLeaf, "item" | "outcome" | "number" | "key">): Step {
-	const text =
-		leaf.item === leaf.outcome
-			? leaf.item.text
-			: `${oneLine(leaf.outcome.text, PARENT_TEXT_MAX_CHARS)} › ${leaf.item.text}`;
-	return stepOf(leaf.key, numbered(leaf.number, text), leaf.item);
-}
-
 /** Steps as one list of at most LIST_MAX_ITEMS within LIST_MAX_BYTES, then how many more there are. */
 function listNodes(key: string, steps: readonly Step[], noun: string): UiNode[] {
 	const shown: Step[] = [];
@@ -421,7 +410,9 @@ function argId(value: unknown): string | undefined {
 /**
  * The items a draft update added: those whose argument names no id or one the
  * committed plan did not keep. The plan keeps the arguments' order, so they
- * pair by position; without that pairing nothing is counted as added.
+ * pair by position; without that pairing nothing is counted as added. A new
+ * substep is a row of its number and text, which name it without its
+ * outcome's.
  */
 function addedSteps(args: Args, plan: PlanState): Step[] {
 	if (!Array.isArray(args.steps) || args.steps.length !== plan.steps.length) return [];
@@ -441,7 +432,7 @@ function addedSteps(args: Args, plan: PlanState): Step[] {
 		for (const [subindex, item] of outcome.substeps.entries()) {
 			if (argId(subInputs[subindex]) === item.id) continue;
 			const number = `${index + 1}.${subindex + 1}`;
-			added.push(leafStep({ item, outcome, number, key: itemKey(item.id, number) }));
+			added.push(stepOf(itemKey(item.id, number), numbered(number, item.text), item));
 		}
 	}
 	return added;
