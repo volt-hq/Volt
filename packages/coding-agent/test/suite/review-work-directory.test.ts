@@ -1,6 +1,7 @@
 /**
  * A review the conversation starts after the `worktree` tool moved it into a worktree reviews that worktree, keeps
- * it locked until the review ends, and the conversation that opens its findings starts in the same worktree.
+ * it locked until the review ends, builds on no review of another checkout, and the conversations that open its
+ * findings (a fix, a finding discussion) start in the same worktree.
  */
 
 import { execFileSync } from "node:child_process";
@@ -12,14 +13,17 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient } from "../../src/client/protocol-client.ts";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
 import type { ReviewTarget } from "../../src/core/review.ts";
+import { HostReviewDiscussionService, type ReviewDiscussionService } from "../../src/core/review-discussions.ts";
 import type { ReviewEngineContext } from "../../src/core/review-engine.ts";
 import { type ReviewPipeline, type ReviewStartSession, startConversationReview } from "../../src/core/review-start.ts";
-import { getReviewRun } from "../../src/core/review-state.ts";
+import { getReviewRun, type HydratedReviewRunRecord } from "../../src/core/review-state.ts";
+import { SessionManager } from "../../src/core/session-manager.ts";
 import { tryAcquireWorktreeLock } from "../../src/daemon/worktree-lock.ts";
 import { createHostHarness, type HostHarness } from "./host-harness.ts";
 
 const LOOK = "ext:test-extension/look";
 const SLOW = "ext:test-extension/slow";
+const FIND = "ext:test-extension/find";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -88,6 +92,45 @@ async function submitNothing(ctx: ReviewEngineContext): Promise<void> {
 	});
 }
 
+/** Report one verified finding on the first changed line. */
+async function submitOne(ctx: ReviewEngineContext): Promise<void> {
+	const files = ctx.changedFiles();
+	ctx.pass().diff(
+		files.flatMap((file) => file.hunks.map((hunk) => hunk.id)),
+		64 * 1024,
+	);
+	await ctx.submit({
+		candidates: {
+			summary: "One defect.",
+			limitations: [],
+			candidates: [
+				{
+					candidateId: "c1",
+					title: "Value changed",
+					body: "The constant changed from 1 to 2.",
+					trigger: "Read the constant.",
+					impact: "Callers see 2.",
+					category: "correctness",
+					rootCauseKey: "value-changed",
+					priority: 1,
+					confidence: 0.9,
+					changeLocation: { path: files[0]!.path, side: "head", startLine: 1, endLine: 1 },
+					evidenceLocations: [],
+				},
+			],
+		},
+		verification: {
+			summary: "Verified.",
+			assessment: "complete",
+			decisions: [
+				{ candidateId: "c1", outcome: "accept", method: "Read it.", rationale: "It is 2.", confidence: 0.9 },
+			],
+			priorFindingDecisions: [],
+			limitations: [],
+		},
+	});
+}
+
 async function setup(): Promise<Fixture> {
 	const runs: ReviewEngineContext[] = [];
 	const slow = Promise.withResolvers<void>();
@@ -115,6 +158,15 @@ async function setup(): Promise<Fixture> {
 					await submitNothing(ctx);
 				},
 			});
+			volt.registerReviewEngine("find", {
+				label: "Find",
+				description: "Finds one defect.",
+				targets: ["uncommitted"],
+				async run(ctx) {
+					runs.push(ctx);
+					await submitOne(ctx);
+				},
+			});
 		},
 	});
 	cleanups.push(() => harness.cleanup());
@@ -140,6 +192,73 @@ async function moveWithTool(fixture: Fixture, args: { action: "enter" | "exit"; 
 }
 
 const real = (path: string): string => realpathSync(path);
+
+/** The faux responses of a built-in review that inspects `path`'s diff and completes with nothing found. */
+function nothingFound(path: string) {
+	return [
+		fauxAssistantMessage(
+			fauxToolCall("report_review_candidates", { summary: "No candidates.", candidates: [], limitations: [] }),
+			{ stopReason: "toolUse" },
+		),
+		fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" }),
+		fauxAssistantMessage(fauxToolCall("review_diff", { path }), { stopReason: "toolUse" }),
+		fauxAssistantMessage(
+			fauxToolCall("report_review_verification", {
+				summary: "Complete.",
+				assessment: "complete",
+				decisions: [],
+				priorFindingDecisions: [],
+				limitations: [],
+			}),
+			{ stopReason: "toolUse" },
+		),
+	];
+}
+
+/** Start a review through `client` and wait until its run completes. */
+async function completedReview(
+	client: Awaited<ReturnType<typeof createLoopbackClient>>,
+	source: HostedConversation,
+	input: { target: "uncommitted"; engine?: string },
+): Promise<HydratedReviewRunRecord> {
+	const started = await client.intent("review", input);
+	const workId = (started as { result: { workId: string } }).result.workId;
+	await vi.waitFor(() => expect(getReviewRun(source.session.sessionManager, workId)?.status).toBe("completed"));
+	await vi.waitFor(() => expect(source.session.work.get(workId)?.outcome).toBe("completed"));
+	return getReviewRun(source.session.sessionManager, workId)!;
+}
+
+/** The review discussions of `source`, with the host a daemon gives them: children open beside it, in its host. */
+function discussionsOf(harness: HostHarness, source: HostedConversation): ReviewDiscussionService {
+	const service = new HostReviewDiscussionService({
+		findRuntime: (ref) =>
+			harness.host.list().find((conversation) => {
+				const current = conversation.session.sessionRef;
+				return (
+					current?.storeId === ref.storeId &&
+					current.sessionId === ref.sessionId &&
+					current.sessionGeneration === ref.sessionGeneration
+				);
+			}),
+		assertCurrent: () => {},
+		createSibling: async (parent, ref) => {
+			const opened = await harness.host.open({
+				kind: "adopt",
+				sessionManager: await SessionManager.open(ref),
+				cwd: parent.cwd,
+			});
+			if (opened.cancelled) throw new Error("A review discussion open cannot be cancelled");
+			return opened.conversation;
+		},
+	});
+	return service.forRuntime(source);
+}
+
+function conversationOf(harness: HostHarness, sessionId: string): HostedConversation {
+	const conversation = harness.host.list().find((candidate) => candidate.session.sessionRef?.sessionId === sessionId);
+	if (!conversation) throw new Error(`No hosted conversation for session ${sessionId}`);
+	return conversation;
+}
 
 describe("a review started in a worktree", () => {
 	it("reviews the worktree, and the conversation opening its findings starts there", async () => {
@@ -214,6 +333,63 @@ describe("a review started in a worktree", () => {
 		expect(getReviewRun(source.session.sessionManager, workId)?.target.files.map((file) => file.path)).toEqual([
 			"src/feature.ts",
 		]);
+	});
+
+	it("on the built-in pipeline records the worktree, and builds on no review of the home checkout", async () => {
+		const fixture = await setup();
+		const { harness, source, worktree } = fixture;
+		const client = await createLoopbackClient(harness.host, source);
+		cleanups.push(() => client.stop());
+
+		harness.faux.setResponses(nothingFound("src/home.ts"));
+		const home = await completedReview(client, source, { target: "uncommitted" });
+		expect(home.workDirectory).toBeUndefined();
+		expect(home.result?.completionStatus).toBe("complete");
+
+		await moveWithTool(fixture, { action: "enter", path: worktree });
+		harness.faux.setResponses(nothingFound("src/feature.ts"));
+		const inWorktree = await completedReview(client, source, { target: "uncommitted" });
+		expect(inWorktree.target.files.map((file) => file.path)).toEqual(["src/feature.ts"]);
+		expect(inWorktree.workDirectory).toMatchObject({ managed: false });
+		expect(real(inWorktree.workDirectory!.worktreeRoot!)).toBe(real(worktree));
+		// The home run reviewed the same kind of target at the same base tree, in another checkout.
+		expect(inWorktree.target.identity.baseTree).toBe(home.target.identity.baseTree);
+		expect(inWorktree.parentRunId).toBeUndefined();
+		expect(inWorktree.incrementalFallbackReason).toBe("No compatible prior completed review exists.");
+
+		await client.intent("review_open_session", { runId: inWorktree.runId });
+		await vi.waitFor(() => expect(client.conversation).not.toBe(source.id));
+		const fix = harness.host.list().find((conversation) => conversation.id === client.conversation);
+		expect(real(fix!.session.workDirectory)).toBe(real(worktree));
+	});
+
+	it("starts every discussion of its findings in the worktree it reviewed", async () => {
+		const fixture = await setup();
+		const { harness, source, worktree } = fixture;
+		await moveWithTool(fixture, { action: "enter", path: worktree });
+		const client = await createLoopbackClient(harness.host, source, { anchor: false });
+		cleanups.push(() => client.stop());
+		const run = await completedReview(client, source, { target: "uncommitted", engine: FIND });
+		const finding = run.result!.findings[0]!;
+		expect(finding.changeLocation.path).toBe("src/feature.ts");
+		// The conversation leaves the worktree; its discussions still start where the review was.
+		await moveWithTool(fixture, { action: "exit" });
+		expect(real(source.session.workDirectory)).toBe(real(source.cwd));
+
+		const discussions = discussionsOf(harness, source);
+		harness.faux.setResponses([fauxAssistantMessage("Discussed.")]);
+		const started = await discussions.start(run.runId, [finding.id], "start");
+		expect(started.results).toMatchObject([{ outcome: "created" }]);
+		const first = started.results[0]!.discussion!;
+		const child = conversationOf(harness, first.sessionId);
+		expect(real(child.session.workDirectory)).toBe(real(worktree));
+		expect(real(child.cwd)).toBe(real(source.cwd));
+		await child.session.waitForIdle();
+
+		const reset = await discussions.reset(first.discussionId, first.sessionId, "reset");
+		expect(reset.status).toBe("reset");
+		expect(reset.discussion.sessionId).not.toBe(first.sessionId);
+		expect(real(conversationOf(harness, reset.discussion.sessionId).session.workDirectory)).toBe(real(worktree));
 	});
 });
 

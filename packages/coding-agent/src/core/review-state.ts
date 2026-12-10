@@ -978,11 +978,16 @@ function pathInControlScope(path: string, controls: ReviewRunControls): boolean 
 	);
 }
 
-/** What an incremental plan builds on: the prior run to continue (the newest run of `engine` unless `parentRunId` names one). */
+/**
+ * What an incremental plan builds on: the prior run to continue, the newest run of `engine` in the checkout of
+ * `workDirectory` unless `parentRunId` names one.
+ */
 interface IncrementalReviewOptions {
 	parentRunId?: string;
 	/** The engine reviewing now: another engine's runs are never a prior run. The built-in pipeline by default. */
 	engine?: string;
+	/** The worktree the review is started in; undefined at home. A run of another checkout is never a prior run. */
+	workDirectory?: WorkDirectoryEntryData;
 }
 
 export async function planCanonicalIncrementalReview(
@@ -993,9 +998,15 @@ export async function planCanonicalIncrementalReview(
 ): Promise<ReviewIncrementalPlan> {
 	if (controls.scopeMode === "full" || !sessionManager) return fullReviewPlan(snapshot);
 	const engine = options.engine ?? STANDARD_REVIEW_ENGINE;
-	const previousRun = options.parentRunId
-		? await getCanonicalReviewRun(sessionManager, options.parentRunId)
-		: (await listCanonicalReviewRuns(sessionManager, { limit: 1, engine })).runs[0];
+	// Among every retained run of the engine, newest first. Engine and checkout are fixed when a run is recorded, so its
+	// local copy decides, and only the run chosen is read from its canonical source.
+	const previousRunId =
+		options.parentRunId ??
+		listReviewRuns(sessionManager, { limit: MAX_HYDRATED_REVIEW_RUNS, engine }).runs.find((run) =>
+			reviewedSameCheckout(run, options.workDirectory),
+		)?.runId;
+	const previousRun =
+		previousRunId === undefined ? undefined : await getCanonicalReviewRun(sessionManager, previousRunId);
 	return planReviewFromPreviousRun(previousRun, snapshot, controls, { ...options, engine });
 }
 
@@ -1023,10 +1034,11 @@ function planReviewFromPreviousRun(
 	) {
 		return fullReviewPlan(snapshot, "The prior review did not complete with a verified changed-file inventory.");
 	}
-	if (
-		previousRun.target.identity.kind !== snapshot.identity.kind ||
-		previousRun.target.identity.baseTree !== snapshot.identity.baseTree
-	) {
+	const mismatch = reviewTargetMismatch(previousRun, snapshot, options.workDirectory);
+	if (mismatch === "worktree") {
+		return fullReviewPlan(snapshot, "The prior review reviewed another worktree.");
+	}
+	if (mismatch === "target" || previousRun.target.identity.baseTree !== snapshot.identity.baseTree) {
 		return fullReviewPlan(snapshot, "The prior review target or base tree is incompatible.");
 	}
 	const previousContextFingerprint = previousRun.target.context?.fingerprint;
@@ -1135,14 +1147,33 @@ export function decidesPreviousFindings(
 }
 
 /**
- * Throws unless `previousRun` reviewed the target `snapshot` reviews: the same kind, the same pull request, and the
- * same worktree (`workDirectory`, the one this review is started in; undefined at home).
+ * Whether `run` reviewed the checkout a review started in `workDirectory` (undefined at home) reviews: the same
+ * worktree, or the conversation's home checkout when neither is in one. Each checkout's runs form a lineage of their
+ * own, which a review in another checkout never continues.
  */
-export function assertFollowsReviewOf(
+function reviewedSameCheckout(
+	run: Pick<ReviewRunRecord, "workDirectory">,
+	workDirectory: WorkDirectoryEntryData | undefined,
+): boolean {
+	const previousRoot = run.workDirectory?.worktreeRoot;
+	const currentRoot = workDirectory?.worktreeRoot;
+	return previousRoot === undefined || currentRoot === undefined
+		? previousRoot === currentRoot
+		: canonicalizePath(resolvePath(previousRoot)) === canonicalizePath(resolvePath(currentRoot));
+}
+
+/**
+ * What `previousRun` reviewed that a review of `snapshot`, started in `workDirectory` (undefined at home), does not:
+ * another kind of target or another pull request (`target`), or another checkout (`worktree`, see
+ * {@link reviewedSameCheckout}); undefined when it reviewed the same target. The one rule for the earlier runs a
+ * review builds on: an incremental review plans only from a run of its own target, and a follow-up decides only the
+ * findings of one.
+ */
+function reviewTargetMismatch(
 	previousRun: ReviewRunRecord,
 	snapshot: ReviewSnapshot,
-	workDirectory?: WorkDirectoryEntryData,
-): void {
+	workDirectory: WorkDirectoryEntryData | undefined,
+): "target" | "worktree" | undefined {
 	const previous = previousRun.target.identity;
 	const current = snapshot.identity;
 	if (
@@ -1150,16 +1181,25 @@ export function assertFollowsReviewOf(
 		(current.kind === "pr" &&
 			(previous.pullRequest?.providerId !== current.pullRequest?.providerId ||
 				previous.pullRequest?.url !== current.pullRequest?.url))
-	) {
+	)
+		return "target";
+	return reviewedSameCheckout(previousRun, workDirectory) ? undefined : "worktree";
+}
+
+/**
+ * Throws unless `previousRun` reviewed the target `snapshot` reviews, in the checkout of `workDirectory` (the worktree
+ * this review is started in; undefined at home): see {@link reviewTargetMismatch}.
+ */
+export function assertFollowsReviewOf(
+	previousRun: ReviewRunRecord,
+	snapshot: ReviewSnapshot,
+	workDirectory?: WorkDirectoryEntryData,
+): void {
+	const mismatch = reviewTargetMismatch(previousRun, snapshot, workDirectory);
+	if (mismatch === "target") {
 		throw new Error(`Review ${previousRun.runId} reviewed another target; a review follows one of its own target.`);
 	}
-	const previousRoot = previousRun.workDirectory?.worktreeRoot;
-	const currentRoot = workDirectory?.worktreeRoot;
-	const sameRoot =
-		previousRoot === undefined || currentRoot === undefined
-			? previousRoot === currentRoot
-			: canonicalizePath(resolvePath(previousRoot)) === canonicalizePath(resolvePath(currentRoot));
-	if (!sameRoot) {
+	if (mismatch === "worktree") {
 		throw new Error(
 			`Review ${previousRun.runId} reviewed another worktree; a review follows one of the worktree it is started in.`,
 		);

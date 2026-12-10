@@ -1222,12 +1222,10 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 			startedAt: options.startedAt ?? Date.now(),
 			incrementalPlan: previousRun
 				? followUpReviewPlan(previousRun, resolution, dismissedEarlier)
-				: await planCanonicalIncrementalReview(
-						options.sessionManager,
-						resolution,
-						controls,
-						options.parentRunId ? { parentRunId: options.parentRunId } : {},
-					),
+				: await planCanonicalIncrementalReview(options.sessionManager, resolution, controls, {
+						...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
+						...(options.workDirectory === undefined ? {} : { workDirectory: options.workDirectory }),
+					}),
 			...(reviewModel.warning ? { modelWarning: reviewModel.warning } : {}),
 			...(verifier.warning ? { verifierModelWarning: verifier.warning } : {}),
 			...(options.followUps ? { followUps: true } : {}),

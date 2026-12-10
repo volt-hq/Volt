@@ -701,6 +701,83 @@ describe("durable review state", () => {
 		});
 	});
 
+	it("builds an incremental review only on a run of the checkout it is started in", async () => {
+		const manager = SessionManager.inMemory("/tmp/review-state");
+		const controls = {
+			scope: [],
+			effort: "standard" as const,
+			includeOptional: false,
+			scopeMode: "incremental" as const,
+		};
+		const feature = { path: "/tmp/feature/src", worktreeRoot: "/tmp/feature", managed: false };
+		await appendReviewRun(manager.logWriter, record("run-home", 1));
+		// The newest run reviewed a worktree; both runs have the same target and base tree.
+		await appendReviewRun(manager.logWriter, { ...record("run-feature", 2), workDirectory: feature });
+
+		// At home, the newest run of the home checkout continues.
+		expect(await planCanonicalIncrementalReview(manager, snapshot("blob-run-home"), controls)).toMatchObject({
+			mode: "incremental",
+			previousRun: { runId: "run-home" },
+		});
+		// In the worktree, from any directory of it, its own run does.
+		expect(
+			await planCanonicalIncrementalReview(manager, snapshot("blob-run-feature"), controls, {
+				workDirectory: { ...feature, path: "/tmp/feature" },
+			}),
+		).toMatchObject({ mode: "incremental", previousRun: { runId: "run-feature" } });
+		// A checkout with no run of its own reviews in full.
+		const other = { path: "/tmp/other", worktreeRoot: "/tmp/other", managed: false };
+		const first = await planCanonicalIncrementalReview(manager, snapshot("blob-run-feature"), controls, {
+			workDirectory: other,
+		});
+		expect(first).toMatchObject({ mode: "full", fallbackReason: "No compatible prior completed review exists." });
+		expect(first.previousRun).toBeUndefined();
+		// A run of another checkout is no prior run, even when named.
+		for (const [parentRunId, workDirectory] of [
+			["run-home", feature],
+			["run-feature", undefined],
+			["run-feature", other],
+		] as const) {
+			const plan = await planCanonicalIncrementalReview(manager, snapshot(`blob-${parentRunId}`), controls, {
+				parentRunId,
+				...(workDirectory === undefined ? {} : { workDirectory }),
+			});
+			expect(plan).toMatchObject({ mode: "full", fallbackReason: "The prior review reviewed another worktree." });
+			expect(plan.previousRun).toBeUndefined();
+		}
+	});
+
+	it("builds an incremental review of a pull request only on a run of that pull request", async () => {
+		const manager = SessionManager.inMemory("/tmp/review-state");
+		const controls = {
+			scope: [],
+			effort: "standard" as const,
+			includeOptional: false,
+			scopeMode: "incremental" as const,
+		};
+		const reviewed = prSnapshot("blob-pr", "1".repeat(64), "context");
+		await appendReviewRun(
+			manager.logWriter,
+			createReviewRunRecord({
+				workflowId: "review:pr-7",
+				workflowAction: "review.pr",
+				startedAt: 1,
+				snapshot: reviewed,
+				controls,
+				status: "completed",
+				result: result(),
+			}),
+		);
+		expect(await planCanonicalIncrementalReview(manager, reviewed, controls)).toMatchObject({ mode: "incremental" });
+		// Another pull request with the same base tree and code-host context.
+		const another = prSnapshot("blob-pr", "1".repeat(64), "context");
+		another.identity.pullRequest = { ...another.identity.pullRequest!, number: 8, url: "https://example.test/pr/8" };
+		expect(await planCanonicalIncrementalReview(manager, another, controls)).toMatchObject({
+			mode: "full",
+			fallbackReason: "The prior review target or base tree is incompatible.",
+		});
+	});
+
 	describe("a review that follows an earlier run", () => {
 		const decision = (findingId: string, outcome: "open" | "fixed" | "uncertain", candidateId?: string) => ({
 			findingId,

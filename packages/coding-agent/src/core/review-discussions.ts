@@ -37,6 +37,7 @@ import { decodeStoredSessionEntry } from "./session-entry-codec.ts";
 import { SessionManager, type SessionReference, type ThinkingLevelChangeEntry } from "./session-manager.ts";
 import { acquireSharedSQLiteSessionStore, type SQLiteSessionStoreClient } from "./session-store/client.ts";
 import { admitReviewRecord, type ReviewRecord, type SessionWriter } from "./session-writer.ts";
+import { parseWorkDirectoryEntryData, WORK_DIRECTORY_ENTRY_TYPE } from "./work-directory.ts";
 
 type DiscussionConfiguration = IntentInput<"review_start_discussions">["discussionConfiguration"];
 
@@ -101,8 +102,14 @@ export async function seedReviewDiscussionSession(manager: SessionManager): Prom
 		fastMode?: boolean;
 		finding?: unknown;
 		target?: unknown;
+		workDirectory?: unknown;
 	};
 	const writer = manager.logWriter;
+	// The discussion works where the review was: the worktree it reviewed, which the conversation moves into as it opens.
+	const workDirectory = parseWorkDirectoryEntryData(snapshot.workDirectory);
+	if (workDirectory?.worktreeRoot !== undefined) {
+		await writer.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, workDirectory);
+	}
 	if (snapshot.model) await writer.appendModelChange(snapshot.model.provider, snapshot.model.id);
 	await writer.appendThinkingLevelChange(snapshot.thinkingLevel ?? "off");
 	await writer.appendFastModeChange(snapshot.fastMode === true);
@@ -577,6 +584,8 @@ export class HostReviewDiscussionService {
 										model: chosenModel,
 										thinkingLevel,
 										fastMode: runtime.session.fastModeEnabled,
+										// Every child of the discussion, a reset one too, starts in the worktree the run reviewed.
+										...(record.workDirectory === undefined ? {} : { workDirectory: record.workDirectory }),
 									}),
 								) as JsonValue;
 								const discussionId = randomUUID();
