@@ -209,6 +209,7 @@ import {
 	MAX_PROMPT_IMAGE_ATTACHMENTS,
 	mayAttachImages,
 } from "./prompt-image-attachments.ts";
+import { terminalTitle } from "./terminal-title.ts";
 import { createClientIntentSink } from "./ui-node/intents.ts";
 import { PanelFocus, UiPanels } from "./ui-node/panels.ts";
 import { TUI_SEMANTIC_THEME } from "./ui-node/semantic-theme.ts";
@@ -594,6 +595,8 @@ export class InteractiveMode {
 	private shownFold: ClientState | undefined;
 	/** The title an extension set; the TUI's own shows without one. */
 	private extensionTitle: string | undefined;
+	/** The title the TUI wrote last, its own or an extension's. */
+	private writtenTitle: string | undefined;
 	private workStatus: WorkStatus;
 	private planStatusContainer: Container;
 	private planDetailsContainer: Container;
@@ -710,6 +713,8 @@ export class InteractiveMode {
 	private heldProgramStatus: ProgramStatus | undefined;
 	/** The status the TUI reports now, handed to each renderer it starts. */
 	private reportedProgramStatus: ProgramStatus | undefined;
+	/** The status computed last, reported or not: the terminal title marks it. */
+	private titleStatus: ProgramStatus | undefined;
 	/** The progress state the TUI shows now, handed to each renderer it starts. */
 	private reportedTerminalProgress: TerminalProgress | undefined;
 	/** What the TUI reports as it stops: nothing (a clear) when it quits, an error when it fails. */
@@ -1378,20 +1383,39 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * Update terminal title with session name and the directory the
-	 * conversation works in, unless an extension set one; without the directory
-	 * yet, once it is known.
+	 * Update the terminal title (terminal-title.ts) from the status, what the
+	 * shown conversation does or its name, and the directory it works in,
+	 * unless an extension set one; without the directory yet, once it is known.
 	 */
 	private updateTerminalTitle(): void {
 		const cwd = shownWorkDirectory(this.store, this.catalogs)?.path;
 		if (this.extensionTitle !== undefined || cwd === undefined) return;
-		const cwdBasename = path.basename(cwd);
-		const sessionName = this.store.state.name;
-		if (sessionName) {
-			this.ui.terminal.setTitle(`${APP_TITLE} - ${sessionName} - ${cwdBasename}`);
-		} else {
-			this.ui.terminal.setTitle(`${APP_TITLE} - ${cwdBasename}`);
+		const showing = this.store.conversation !== undefined;
+		const work = this.store.state.work;
+		const held: ClientWorkItem[] = [];
+		if (showing) {
+			// Work an executor holds, as `workRunning` counts it.
+			for (const value of this.store.live.values.values()) {
+				const item = value.kind === "work" ? work.get(value.workId) : undefined;
+				if (item !== undefined) held.push(item);
+			}
 		}
+		this.writeTerminalTitle(
+			terminalTitle({
+				status: this.titleStatus,
+				compacting: showing && this.store.phase?.compaction !== undefined,
+				work: held,
+				name: this.store.state.name ?? undefined,
+				directory: path.basename(cwd),
+			}),
+		);
+	}
+
+	/** Write `title` unless it shows already: the status follows every store change, and terminals redraw tabs on each write. */
+	private writeTerminalTitle(title: string): void {
+		if (title === this.writtenTitle) return;
+		this.writtenTitle = title;
+		this.ui.terminal.setTitle(title);
 	}
 
 	/**
@@ -2856,7 +2880,7 @@ export class InteractiveMode {
 			setTitle: (title) => {
 				this.extensionTitle = title;
 				if (title === undefined) this.updateTerminalTitle();
-				else this.ui.terminal.setTitle(title);
+				else this.writeTerminalTitle(title);
 			},
 			notify: (level, message, source, detail) => this.showNotice(level, message, source, detail),
 			setEditorText: (text) => this.editor.setText(text),
@@ -4023,7 +4047,7 @@ export class InteractiveMode {
 	 * idle. While none shows (the client moves or reconnects), the last status
 	 * stands. It goes out as OSC 7501 when
 	 * `terminal.programStatus` is on, and as its OSC 9;4 progress state when
-	 * `terminal.showTerminalProgress` is on.
+	 * `terminal.showTerminalProgress` is on; the terminal title marks it either way.
 	 */
 	private syncProgramStatus(): void {
 		if (this.programStatusFinal) return;
@@ -4057,6 +4081,8 @@ export class InteractiveMode {
 			? terminalProgressOf(status)
 			: undefined;
 		this.ui.setTerminalProgress(this.reportedTerminalProgress);
+		this.titleStatus = status;
+		this.updateTerminalTitle();
 	}
 
 	/**
