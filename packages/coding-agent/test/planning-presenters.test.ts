@@ -1078,10 +1078,26 @@ describe("planning tool presenters", () => {
 				key: "added",
 				steps: [
 					{ key: "id:fresh", label: "2 Handle rate limits", status: "pending" },
-					{ key: "id:c3", label: "3.2 Docs › Document the flag", status: "pending" },
+					// A new substep is named by its number and text, without its outcome's.
+					{ key: "id:c3", label: "3.2 Document the flag", status: "pending" },
 				],
 			},
 		]);
+
+		// So a row holds the longest text an item may have at 80 columns.
+		const longest = "Document the flag ".padEnd(PLAN_ITEM_TEXT_MAX_CHARS, "x");
+		const grouped = plan.steps[2]!;
+		const long: PlanState = {
+			...plan,
+			steps: [
+				plan.steps[0]!,
+				plan.steps[1]!,
+				{ ...grouped, substeps: [grouped.substeps![0]!, { id: "c3", text: longest, status: "pending" }] },
+			],
+		};
+		const collapsed = rendered(row("update_plan", done({ mode: "plan", plan: long }, args)), 80);
+		expect(collapsed).toContain(`○ 3.2 ${longest}`);
+		expect(collapsed).not.toContain("…");
 	});
 
 	it("still serializes the canonical planning state for the model", async () => {
