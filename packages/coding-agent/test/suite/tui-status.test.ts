@@ -587,7 +587,6 @@ describe("the TUI's program status (OSC 7501)", () => {
 	});
 });
 
-/** The OSC 9;4 progress state the terminal shows. */
 /** The window title (OSC 0) the terminal holds. */
 async function waitForTitle(tui: TuiModeFixture, expected: string): Promise<void> {
 	await vi.waitFor(
@@ -667,6 +666,7 @@ describe("the TUI's terminal title", () => {
 	});
 });
 
+/** The OSC 9;4 progress state the terminal shows. */
 async function waitForTerminalProgress(tui: TuiModeFixture, expected: TerminalProgress | undefined): Promise<void> {
 	await vi.waitFor(async () => expect(await tui.terminal.terminalProgress()).toBe(expected), { timeout: 10_000 });
 }
