@@ -17,8 +17,9 @@ import {
 	appendPlanItemLines,
 	appendPlanOutcomeLines,
 	fitPlanSides,
-	getCurrentPlanItem,
+	getPlanExecutionPosition,
 	insetPlanLines,
+	type NumberedPlanLeaf,
 	planSizeText,
 	renderPlanBadge,
 	renderPlanBody,
@@ -35,14 +36,21 @@ function draftOutcomeRows(rows: number): number {
 /** Columns the status strip indents its rows under its badge. */
 const STRIP_INDENT = 2;
 
+/** The shortest terminal whose strip shows the items before and after the one execution is on. */
+const STRIP_NEIGHBORS_MIN_ROWS = 24;
+/** The shortest terminal whose strip also names the outcome execution is in. */
+const STRIP_OUTCOME_MIN_ROWS = 32;
+
 /**
  * Bounded branch-local plan summary kept directly above the editor where the
  * plan pane does not fit: the plan's badge, title, and size or progress, then
- * one row of what matters in its phase. A working draft lists its outcomes as
- * they evolve, as many as the terminal's height allows; execution shows the
- * item it is on. Plan mode itself shows in the composer's border and label,
- * so the strip appears once there is a plan, and a ready plan leaves its
- * next-step keys to the composer's label.
+ * what matters in its phase. A working draft lists its outcomes as they
+ * evolve, as many as the terminal's height allows. Execution shows where it
+ * is in the checklist, one row an item: the item it is on, between the one
+ * finished before it and the one that follows, under the outcome it is in; a
+ * short terminal keeps to the item it is on. Plan mode itself shows in the
+ * composer's border and label, so the strip appears once there is a plan,
+ * and a ready plan leaves its next-step keys to the composer's label.
  */
 export class PlanStatusComponent implements Component {
 	private planning: PlanningState;
@@ -94,8 +102,32 @@ export class PlanStatusComponent implements Component {
 				break;
 			}
 			case "active": {
-				const current = getCurrentPlanItem(plan);
-				if (current) appendPlanItemLines(lines, current, width, { indent: STRIP_INDENT, singleLine: true });
+				const position = getPlanExecutionPosition(plan);
+				if (!position) break;
+				const rows = this.getTerminalRows();
+				const [previous, next] =
+					rows >= STRIP_NEIGHBORS_MIN_ROWS ? [position.previous, position.next] : [undefined, undefined];
+				const outcome = rows >= STRIP_OUTCOME_MIN_ROWS ? position.current.outcomeIndex : undefined;
+				// The substeps of the outcome execution is in sit under its row; an item of another outcome does not.
+				const under = (leaf: NumberedPlanLeaf): boolean => outcome !== undefined && leaf.outcomeIndex === outcome;
+				const row = (leaf: NumberedPlanLeaf): void => {
+					appendPlanItemLines(lines, leaf, width, {
+						indent: STRIP_INDENT + (under(leaf) ? 2 : 0),
+						singleLine: true,
+					});
+				};
+				if (previous && !under(previous)) row(previous);
+				const step = outcome === undefined ? undefined : plan.steps[outcome];
+				if (step && outcome !== undefined) {
+					appendPlanOutcomeLines(lines, [step], width, {
+						indent: STRIP_INDENT,
+						numberWidth: `${outcome + 1}`.length,
+						start: outcome,
+					});
+				}
+				if (previous && under(previous)) row(previous);
+				row(position.current);
+				if (next) row(next);
 				break;
 			}
 			case "completed":

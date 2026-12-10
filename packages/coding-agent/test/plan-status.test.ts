@@ -99,17 +99,101 @@ describe("Plan TUI components", () => {
 
 		const active = { ...readyPlan(), phase: "active" as const };
 		const rendered = new PlanStatusComponent({ mode: "build", plan: active }).render(80).lines;
-		expect(rendered).toHaveLength(2);
 		expect(plain(rendered)).toMatch(/PLAN · EXECUTING {2}Native Plan Mode +\S+ 4\/12\n/);
-		// The item execution is on, numbered as the cards number it.
-		expect(plain(rendered)).toMatch(/^ {2}(\[>\]|●) 5 Plan step 5$/m);
+		// The item execution is on, numbered as the cards number it, between the one before it and the one after.
+		expect(plain(rendered.slice(1))).toMatch(
+			/^ {2}(\[x\]|✓) 4 Plan step 4\n {2}(\[>\]|●) 5 Plan step 5\n {2}(\[ \]|○) 6 Plan step 6$/,
+		);
 		for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
 
 		// The strip keeps to an item's text; its detail is the plan pane's to show.
 		const detailed = { ...active, steps: active.steps.map((step) => ({ ...step, detail: "STRIP_DETAIL" })) };
 		const strip = new PlanStatusComponent({ mode: "build", plan: detailed }).render(80).lines;
-		expect(strip).toHaveLength(2);
+		expect(strip).toHaveLength(4);
 		expect(plain(strip)).not.toContain("STRIP_DETAIL");
+	});
+
+	it("shows where execution is in a grouped plan, as much of it as the terminal's height allows", () => {
+		initTheme("dark");
+		const item = (id: string, status: "completed" | "in_progress" | "pending") => ({
+			id,
+			text: `Task ${id}`,
+			status,
+		});
+		const plan: PlanState = {
+			...readyPlan(0),
+			phase: "active",
+			steps: [
+				{
+					id: "a",
+					text: "First outcome",
+					status: "completed",
+					substeps: [item("a1", "completed"), item("a2", "completed")],
+				},
+				{
+					id: "b",
+					text: "Second outcome",
+					status: "in_progress",
+					substeps: [item("b1", "in_progress"), item("b2", "pending")],
+				},
+				{ id: "c", text: "Flat outcome", status: "pending" },
+			],
+		};
+		let rows = 40;
+		const status = new PlanStatusComponent({ mode: "build", plan }, { getTerminalRows: () => rows });
+		const body = (): string[] => plain(status.render(80).lines.slice(1)).split("\n");
+		const [done, on, todo] = ["(?:\\[x\\]|✓)", "(?:\\[>\\]|●)", "(?:\\[ \\]|○)"];
+		const matches = (lines: string[], patterns: string[]): void => {
+			expect(lines).toHaveLength(patterns.length);
+			for (const [index, pattern] of patterns.entries()) expect(lines[index]).toMatch(new RegExp(`^${pattern}$`));
+		};
+
+		// Entering an outcome: the item finished before it, then the outcome with its substeps under it.
+		matches(body(), [
+			`  ${done} 1\\.2 Task a2`,
+			`  ${on} 2 Second outcome {2}0/2 tasks`,
+			`    ${on} 2\\.1 Task b1`,
+			`    ${todo} 2\\.2 Task b2`,
+		]);
+		// A terminal of 24 rows leaves the outcome out; a shorter one keeps to the item execution is on.
+		rows = 24;
+		matches(body(), [`  ${done} 1\\.2 Task a2`, `  ${on} 2\\.1 Task b1`, `  ${todo} 2\\.2 Task b2`]);
+		rows = 23;
+		matches(body(), [`  ${on} 2\\.1 Task b1`]);
+
+		// Within an outcome, the finished substep sits under it too; the item after it may be another outcome's.
+		rows = 40;
+		const second = plan.steps[1]!;
+		status.setPlanning({
+			mode: "build",
+			plan: {
+				...plan,
+				steps: [
+					plan.steps[0]!,
+					{ ...second, substeps: [item("b1", "completed"), item("b2", "in_progress")] },
+					plan.steps[2]!,
+				],
+			},
+		});
+		matches(body(), [
+			`  ${on} 2 Second outcome {2}1/2 tasks`,
+			`    ${done} 2\\.1 Task b1`,
+			`    ${on} 2\\.2 Task b2`,
+			`  ${todo} 3 Flat outcome`,
+		]);
+		// The last item has nothing after it, and an outcome without substeps has no row of its own.
+		status.setPlanning({
+			mode: "build",
+			plan: {
+				...plan,
+				steps: [
+					plan.steps[0]!,
+					{ ...second, status: "completed", substeps: [item("b1", "completed"), item("b2", "completed")] },
+					{ ...plan.steps[2]!, status: "in_progress" },
+				],
+			},
+		});
+		matches(body(), [`  ${done} 2\\.2 Task b2`, `  ${on} 3 Flat outcome`]);
 	});
 
 	it("names a ready plan and its size on one row at every width, leaving its keys to the composer", () => {
