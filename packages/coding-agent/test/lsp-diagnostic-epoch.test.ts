@@ -539,7 +539,7 @@ describe("baseline and current collections never share the server", () => {
 		expect(vi.getTimerCount()).toBe(0);
 	});
 
-	it("drops a check cancelled while it waits, without delaying later checks", async () => {
+	it("drops a check cancelled while it waits and leaves the server free for the next baseline", async () => {
 		const f = await fixture();
 		await f.client.openDocument(f.b, "dependency\n");
 		writeFileSync(f.a, "edited source\n");
@@ -551,10 +551,13 @@ describe("baseline and current collections never share the server", () => {
 		await expect(cancelled).rejects.toMatchObject({ outcome: "cancelled" });
 		f.publish(f.a);
 		expect(await baseline).toMatchObject({ outcome: "success", diagnostics: [diagnostic] });
-		const current = f.client.getDiagnostics(f.b, "dependency\n", 1000);
-		await f.waitForMessage("textDocument/didChange");
-		f.publish(f.b, []);
-		expect(await current).toMatchObject({ outcome: "empty", freshness: "fresh" });
+		// A turn kept by the cancelled current check would never admit this baseline.
+		const next = f.client.getBaselineDiagnostics(f.b, "old dependency\n", 1000);
+		// The refresh restores A first, then the baseline syncs B.
+		const sync = await f.waitForMessage("textDocument/didChange", 1);
+		expect(sync.params?.contentChanges).toEqual([{ text: "old dependency\n" }]);
+		f.publish(f.b, [diagnostic], 2);
+		expect(await next).toMatchObject({ outcome: "success", freshness: "fresh", diagnostics: [diagnostic] });
 		expect(vi.getTimerCount()).toBe(0);
 	});
 });

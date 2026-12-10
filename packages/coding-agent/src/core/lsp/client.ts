@@ -12,6 +12,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawnProcess, spawnProcessSync } from "../../utils/child-process.ts";
+import { CollectionGate } from "./collection-gate.ts";
 import type { LspLaunchSource } from "./command-resolver.ts";
 import { languageIdForExtension } from "./config.ts";
 import { isManagedLspObservation } from "./managed-observation.ts";
@@ -108,14 +109,6 @@ interface PublishWaiter {
 	uri: string;
 	sinceSeq: number;
 	resolve: () => void;
-}
-
-/** A baseline collection syncs content the file on disk no longer holds; a current one does not. */
-type CollectionKind = "baseline" | "current";
-
-interface CollectionWaiter {
-	kind: CollectionKind;
-	admit: () => void;
 }
 
 interface TrackedDocument {
@@ -398,14 +391,8 @@ export class LspClient {
 	private documents = new Map<string, TrackedDocument>();
 	/** In-flight baseline collections per document key; each owns the content it synced. */
 	private heldDocuments = new Map<string, number>();
-	/**
-	 * Baseline collections leave documents at content the disk no longer holds,
-	 * so the server never runs them alongside current collections. Collections
-	 * share the server with their own kind; the kinds take turns, oldest waiter first.
-	 */
-	private collectionKind: CollectionKind | undefined;
-	private activeCollections = 0;
-	private collectionWaiters: CollectionWaiter[] = [];
+	/** Keeps baseline and current collections from sharing the server. */
+	private readonly collections = new CollectionGate();
 	private published = new Map<string, PublishedDiagnostics>();
 	private publishSeq = 0;
 	private publishWaiters: PublishWaiter[] = [];
@@ -625,7 +612,7 @@ export class LspClient {
 		firstSettleMs?: number,
 		signal?: AbortSignal,
 	): Promise<LspDiagnosticResult> {
-		const leave = await this.enterCollection("current", signal);
+		const leave = await this.collections.enter("current", signal);
 		try {
 			return await this.collectDiagnostics(absolutePath, content, settleMs, firstSettleMs, signal);
 		} finally {
@@ -647,7 +634,7 @@ export class LspClient {
 		signal?: AbortSignal,
 	): Promise<LspDiagnosticResult> {
 		const key = normalizeUri(pathToFileURL(absolutePath).toString());
-		const leave = await this.enterCollection("baseline", signal);
+		const leave = await this.collections.enter("baseline", signal);
 		this.heldDocuments.set(key, (this.heldDocuments.get(key) ?? 0) + 1);
 		let deadline: AbortSignal | undefined;
 		const expired = (): boolean => deadline?.aborted === true && !signal?.aborted;
@@ -676,47 +663,6 @@ export class LspClient {
 			else this.heldDocuments.delete(key);
 			leave();
 		}
-	}
-
-	/** Wait until the server admits a collection of this kind; the returned function leaves. */
-	private async enterCollection(kind: CollectionKind, signal?: AbortSignal): Promise<() => void> {
-		if (signal?.aborted) throw new LspOperationError("cancelled", "aborted", "Diagnostics collection aborted");
-		// Join a running turn only when nobody waits, so neither kind starves.
-		if (this.collectionWaiters.length === 0 && (this.activeCollections === 0 || this.collectionKind === kind)) {
-			this.collectionKind = kind;
-			this.activeCollections++;
-		} else {
-			await new Promise<void>((resolve, reject) => {
-				const onAbort = (): void => {
-					this.collectionWaiters = this.collectionWaiters.filter((entry) => entry !== waiter);
-					this.admitCollections();
-					reject(new LspOperationError("cancelled", "aborted", "Diagnostics collection aborted"));
-				};
-				const waiter: CollectionWaiter = {
-					kind,
-					admit: () => {
-						signal?.removeEventListener("abort", onAbort);
-						resolve();
-					},
-				};
-				this.collectionWaiters.push(waiter);
-				signal?.addEventListener("abort", onAbort, { once: true });
-			});
-		}
-		return () => {
-			if (--this.activeCollections === 0) this.admitCollections();
-		};
-	}
-
-	/** Admit every waiter of the oldest waiter's kind, once the server is free or runs that kind. */
-	private admitCollections(): void {
-		const kind = this.collectionWaiters[0]?.kind;
-		if (!kind || (this.activeCollections > 0 && this.collectionKind !== kind)) return;
-		const admitted = this.collectionWaiters.filter((waiter) => waiter.kind === kind);
-		this.collectionWaiters = this.collectionWaiters.filter((waiter) => waiter.kind !== kind);
-		this.collectionKind = kind;
-		this.activeCollections += admitted.length;
-		for (const waiter of admitted) waiter.admit();
 	}
 
 	private async collectDiagnostics(
