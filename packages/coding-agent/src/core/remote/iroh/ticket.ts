@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { isIP } from "node:net";
+import { VOLT_LOCAL_RELAY_URLS } from "../../../daemon/relay-deployments.ts";
 import {
 	IROH_REMOTE_ALPN,
 	IROH_REMOTE_TICKET_PREFIX,
@@ -116,8 +117,10 @@ function normalizeHttpsRelayOrigin(value: string): string {
 	} catch {
 		throw new Error("ticket relay URL must be a valid HTTPS origin");
 	}
+	// The development relay on this machine is the one plain-HTTP, loopback origin a ticket may name.
+	const isLocalDevelopmentRelay = VOLT_LOCAL_RELAY_URLS.includes(url.origin);
 	if (
-		url.protocol !== "https:" ||
+		(url.protocol !== "https:" && !isLocalDevelopmentRelay) ||
 		url.username.length > 0 ||
 		url.password.length > 0 ||
 		url.search.length > 0 ||
@@ -126,6 +129,7 @@ function normalizeHttpsRelayOrigin(value: string): string {
 	) {
 		throw new Error("ticket relay URL must be an HTTPS origin without credentials, path, query, or fragment");
 	}
+	if (isLocalDevelopmentRelay) return url.origin;
 
 	const bracketed = url.hostname.startsWith("[") && url.hostname.endsWith("]");
 	const rawHostname = bracketed ? url.hostname.slice(1, -1) : url.hostname;

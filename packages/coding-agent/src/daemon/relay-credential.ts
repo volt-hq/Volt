@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { VOLT_LOCAL_RELAY_URLS } from "./relay-deployments.ts";
 
 const RELAY_CREDENTIAL_SCHEMA_VERSION = 2;
 const RELAY_CREDENTIAL_CLAIM_SCHEMA_VERSION = 1;
@@ -565,14 +566,14 @@ function normalizeRelayUrls(value: unknown): string[] {
 			throw new Error("managed relay credential relayUrl is invalid");
 		}
 		if (
-			url.protocol !== "https:" ||
+			(url.protocol !== "https:" && !VOLT_LOCAL_RELAY_URLS.includes(url.origin)) ||
 			url.username !== "" ||
 			url.password !== "" ||
 			url.search !== "" ||
 			url.hash !== "" ||
 			(url.pathname !== "" && url.pathname !== "/")
 		) {
-			throw new Error("managed relay credential relayUrl must be an HTTPS origin");
+			throw new Error("managed relay credential relayUrl must be an HTTPS origin or the local development relay");
 		}
 		return url.origin;
 	});

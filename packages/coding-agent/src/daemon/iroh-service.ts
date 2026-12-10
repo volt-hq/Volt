@@ -167,6 +167,8 @@ import {
 import {
 	VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL,
 	VOLT_CANARY_RELAY_URLS,
+	VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
+	VOLT_LOCAL_RELAY_URLS,
 	VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
 	VOLT_PRODUCTION_RELAY_URLS,
 } from "./relay-deployments.ts";
@@ -393,21 +395,29 @@ export function resolveIrohRelayCredentialServiceUrl(
 ): string | undefined {
 	if (relayMode !== "production") return undefined;
 	const normalized = relayUrls.map((value) => new URL(value).origin).sort();
-	const isProductionDeployment = sameStringSet(normalized, [...VOLT_PRODUCTION_RELAY_URLS].sort());
-	const isCanaryDeployment = sameStringSet(normalized, [...VOLT_CANARY_RELAY_URLS].sort());
-	if (!isProductionDeployment && !isCanaryDeployment) return undefined;
-	const deploymentServiceUrl = isProductionDeployment
-		? VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL
-		: VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL;
-	if (explicitServiceUrl !== undefined) {
-		const normalizedServiceUrl = normalizeIrohCredentialServiceUrl(explicitServiceUrl);
-		if (normalizedServiceUrl !== deploymentServiceUrl) {
-			throw new Error(
-				`explicit managed relay credential service URL conflicts with the ${isProductionDeployment ? "production" : "canary"} relay deployment`,
-			);
-		}
+	const deployment = [
+		{
+			name: "production",
+			relayUrls: VOLT_PRODUCTION_RELAY_URLS,
+			serviceUrl: VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
+		},
+		{ name: "canary", relayUrls: VOLT_CANARY_RELAY_URLS, serviceUrl: VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL },
+		{
+			name: "local development",
+			relayUrls: VOLT_LOCAL_RELAY_URLS,
+			serviceUrl: VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
+		},
+	].find((candidate) => sameStringSet(normalized, [...candidate.relayUrls].sort()));
+	if (deployment === undefined) return undefined;
+	if (
+		explicitServiceUrl !== undefined &&
+		normalizeIrohCredentialServiceUrl(explicitServiceUrl) !== deployment.serviceUrl
+	) {
+		throw new Error(
+			`explicit managed relay credential service URL conflicts with the ${deployment.name} relay deployment`,
+		);
 	}
-	return deploymentServiceUrl;
+	return deployment.serviceUrl;
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
