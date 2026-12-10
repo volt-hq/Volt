@@ -59,7 +59,9 @@ function repository(home: string): string {
 	git(home, "add", ".");
 	git(home, "commit", "-q", "-m", "initial");
 	const parent = mkdtempSync(join(tmpdir(), "volt-review-worktree-"));
-	cleanups.push(() => rmSync(parent, { recursive: true, force: true }));
+	// Remove the worktree last, after the harness closed the conversations working in it: Windows cannot remove a
+	// directory a conversation still holds open.
+	cleanups.unshift(() => rmSync(parent, { recursive: true, force: true }));
 	const worktree = join(parent, "feature");
 	git(home, "worktree", "add", "-q", "-b", "feature", worktree);
 	writeFileSync(join(home, "src", "home.ts"), "export const home = 2;\n");
