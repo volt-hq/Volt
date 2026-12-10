@@ -271,6 +271,30 @@ describe("durable review state", () => {
 		expect(listReviewRuns(manager).runs.map((run) => run.runId)).toEqual(["run-2"]);
 	});
 
+	it("keeps the worktree a run was reviewed in, and drops a malformed one without dropping the run", async () => {
+		const manager = SessionManager.inMemory("/tmp/review-state");
+		const workDirectory = { path: "/tmp/feature", worktreeRoot: "/tmp/feature", managed: false };
+		await appendReviewRun(manager.logWriter, { ...record("run-1", 1), workDirectory });
+		for (const [runId, malformed] of [
+			["run-2", { path: "/tmp/feature", managed: "no" }],
+			// Home is never recorded: a run reviewed there has no work directory.
+			["run-3", { path: "/tmp/review-state", managed: false }],
+			["run-4", "/tmp/feature"],
+		] as const) {
+			await manager.logWriter.appendCustomEntry(REVIEW_RUN_CUSTOM_ENTRY_TYPE, {
+				...record(runId, 2),
+				workDirectory: malformed,
+			} as never);
+		}
+
+		expect(getReviewRun(manager, "run-1")?.workDirectory).toEqual(workDirectory);
+		for (const runId of ["run-2", "run-3", "run-4"]) {
+			const run = getReviewRun(manager, runId);
+			expect(run?.runId).toBe(runId);
+			expect(run).not.toHaveProperty("workDirectory");
+		}
+	});
+
 	it("captures bounded effective review state without copying model context", async () => {
 		const source = SessionManager.inMemory("/tmp/review-handoff-source");
 		await source.logWriter.appendMessage({ role: "user", content: "SOURCE_ONLY_DISCUSSION", timestamp: 1 });
@@ -677,6 +701,83 @@ describe("durable review state", () => {
 		});
 	});
 
+	it("builds an incremental review only on a run of the checkout it is started in", async () => {
+		const manager = SessionManager.inMemory("/tmp/review-state");
+		const controls = {
+			scope: [],
+			effort: "standard" as const,
+			includeOptional: false,
+			scopeMode: "incremental" as const,
+		};
+		const feature = { path: "/tmp/feature/src", worktreeRoot: "/tmp/feature", managed: false };
+		await appendReviewRun(manager.logWriter, record("run-home", 1));
+		// The newest run reviewed a worktree; both runs have the same target and base tree.
+		await appendReviewRun(manager.logWriter, { ...record("run-feature", 2), workDirectory: feature });
+
+		// At home, the newest run of the home checkout continues.
+		expect(await planCanonicalIncrementalReview(manager, snapshot("blob-run-home"), controls)).toMatchObject({
+			mode: "incremental",
+			previousRun: { runId: "run-home" },
+		});
+		// In the worktree, from any directory of it, its own run does.
+		expect(
+			await planCanonicalIncrementalReview(manager, snapshot("blob-run-feature"), controls, {
+				workDirectory: { ...feature, path: "/tmp/feature" },
+			}),
+		).toMatchObject({ mode: "incremental", previousRun: { runId: "run-feature" } });
+		// A checkout with no run of its own reviews in full.
+		const other = { path: "/tmp/other", worktreeRoot: "/tmp/other", managed: false };
+		const first = await planCanonicalIncrementalReview(manager, snapshot("blob-run-feature"), controls, {
+			workDirectory: other,
+		});
+		expect(first).toMatchObject({ mode: "full", fallbackReason: "No compatible prior completed review exists." });
+		expect(first.previousRun).toBeUndefined();
+		// A run of another checkout is no prior run, even when named.
+		for (const [parentRunId, workDirectory] of [
+			["run-home", feature],
+			["run-feature", undefined],
+			["run-feature", other],
+		] as const) {
+			const plan = await planCanonicalIncrementalReview(manager, snapshot(`blob-${parentRunId}`), controls, {
+				parentRunId,
+				...(workDirectory === undefined ? {} : { workDirectory }),
+			});
+			expect(plan).toMatchObject({ mode: "full", fallbackReason: "The prior review reviewed another worktree." });
+			expect(plan.previousRun).toBeUndefined();
+		}
+	});
+
+	it("builds an incremental review of a pull request only on a run of that pull request", async () => {
+		const manager = SessionManager.inMemory("/tmp/review-state");
+		const controls = {
+			scope: [],
+			effort: "standard" as const,
+			includeOptional: false,
+			scopeMode: "incremental" as const,
+		};
+		const reviewed = prSnapshot("blob-pr", "1".repeat(64), "context");
+		await appendReviewRun(
+			manager.logWriter,
+			createReviewRunRecord({
+				workflowId: "review:pr-7",
+				workflowAction: "review.pr",
+				startedAt: 1,
+				snapshot: reviewed,
+				controls,
+				status: "completed",
+				result: result(),
+			}),
+		);
+		expect(await planCanonicalIncrementalReview(manager, reviewed, controls)).toMatchObject({ mode: "incremental" });
+		// Another pull request with the same base tree and code-host context.
+		const another = prSnapshot("blob-pr", "1".repeat(64), "context");
+		another.identity.pullRequest = { ...another.identity.pullRequest!, number: 8, url: "https://example.test/pr/8" };
+		expect(await planCanonicalIncrementalReview(manager, another, controls)).toMatchObject({
+			mode: "full",
+			fallbackReason: "The prior review target or base tree is incompatible.",
+		});
+	});
+
 	describe("a review that follows an earlier run", () => {
 		const decision = (findingId: string, outcome: "open" | "fixed" | "uncertain", candidateId?: string) => ({
 			findingId,
@@ -753,6 +854,26 @@ describe("durable review state", () => {
 			expect(() => assertFollowsReviewOf(record("run-1", 1), prSnapshot("blob-2", "f".repeat(64), "x"))).toThrow(
 				"Review run-1 reviewed another target",
 			);
+		});
+
+		it("follows only a review of the worktree it is started in", () => {
+			const feature = { path: "/tmp/feature/src", worktreeRoot: "/tmp/feature", managed: false };
+			const inFeature = { ...record("run-1", 1), workDirectory: feature };
+			expect(() => assertFollowsReviewOf(inFeature, snapshot("blob-2"), feature)).not.toThrow();
+			// Another directory of the same worktree is the same worktree.
+			expect(() =>
+				assertFollowsReviewOf(inFeature, snapshot("blob-2"), { ...feature, path: "/tmp/feature" }),
+			).not.toThrow();
+			const another = { path: "/tmp/other", worktreeRoot: "/tmp/other", managed: false };
+			for (const [previous, current] of [
+				[inFeature, another],
+				[inFeature, undefined],
+				[record("run-1", 1), feature],
+			] as const) {
+				expect(() => assertFollowsReviewOf(previous, snapshot("blob-2"), current)).toThrow(
+					"Review run-1 reviewed another worktree",
+				);
+			}
 		});
 
 		it("keeps the id of a finding still open, carries one no candidate reports or no decision settles, and returns the fixed ones", () => {

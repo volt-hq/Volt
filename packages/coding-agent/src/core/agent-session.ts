@@ -1181,6 +1181,15 @@ export class AgentSession {
 	}
 
 	/**
+	 * Keep the worktree the conversation works in now locked, as its commands and background jobs do, also after the
+	 * conversation leaves it. Throws when the worktree is being removed. Returns the release, which is idempotent; at
+	 * home there is nothing to hold.
+	 */
+	holdWorkDirectory(): () => void {
+		return this._workDirectory.hold(this._workDirectory.state?.worktreeRoot);
+	}
+
+	/**
 	 * Move the conversation's work into `target`, or home for undefined: record
 	 * the move on its branch, then retarget its runtime there.
 	 */

@@ -857,7 +857,11 @@ What moves to the worktree, within the same turn:
   live value, with the managed worktree's id), so the app names the worktree the
   conversation works in;
 - the language servers' project root;
-- the default directory of subagents the conversation starts.
+- the default directory of subagents the conversation starts;
+- what `/review` reviews (uncommitted changes, a branch, or a commit; a pull
+  request review stays with the starting directory, where its checkout is
+  bound), on every review engine, and the conversation that opens the
+  review's findings, which starts in the same worktree.
 
 What stays with the directory the conversation started in: project trust,
 settings and permissions, extensions, skills, prompt templates, MCP servers,
@@ -869,7 +873,7 @@ worktree with the starting directory's project too.
 While the conversation works in a worktree, Volt holds a shared lock on it, so
 `worktree remove` and automatic reclamation wait. Background `bash` jobs and
 `!` commands started there keep holding it after the conversation leaves,
-until they finish. An `edit` or `write` that
+until they finish, and so does a review started there. An `edit` or `write` that
 lands in the starting checkout instead of the worktree says so in its result.
 
 The daemon records which conversation created each managed worktree.

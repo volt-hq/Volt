@@ -48,6 +48,7 @@ import type { SessionManager } from "./session-manager.ts";
 import type { SessionWriter } from "./session-writer.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import type { WorkContext, WorkExecution, WorkRegistry } from "./work/registry.ts";
+import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 export interface StartEngineReviewOptions {
 	engine: ReviewEngineDeclaration;
@@ -61,6 +62,10 @@ export interface StartEngineReviewOptions {
 	/** A paired remote device started it: the project must be trusted, and a failure is not described to clients. */
 	remote: boolean;
 	cwd: string;
+	/** The worktree the conversation works in, which `cwd` is in; the run record names it. Undefined at home. */
+	workDirectory?: WorkDirectoryEntryData;
+	/** Called once the review's work ends, after its run record is written; not when the review does not start. */
+	onEnd?: () => void;
 	work: WorkRegistry;
 	/** The conversation's models, which the engine's own sessions use. */
 	modelRegistry: ModelRegistry;
@@ -137,7 +142,7 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 	let followUp: ReviewIncrementalPlan | undefined;
 	try {
 		if (previousRun) {
-			assertFollowsReviewOf(previousRun, resolution);
+			assertFollowsReviewOf(previousRun, resolution, options.workDirectory);
 			followUp = followUpReviewPlan(previousRun, resolution, dismissedEarlier);
 		}
 	} catch (error) {
@@ -256,6 +261,7 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 				...(parsed && (status === "completed" || status === "incomplete") ? { result: parsed } : {}),
 				...(errorMessage === undefined ? {} : { errorMessage }),
 				...(followUp === undefined ? {} : { incrementalPlan: followUp }),
+				...(options.workDirectory === undefined ? {} : { workDirectory: options.workDirectory }),
 			});
 			await appendReviewRunDurably(options.sessionWriter, record);
 			// A complete review closes what it found fixed; an incomplete one may not have settled the rest.
@@ -281,7 +287,11 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 				},
 			};
 		} finally {
-			await resolution.dispose();
+			try {
+				await resolution.dispose();
+			} finally {
+				options.onEnd?.();
+			}
 		}
 	};
 

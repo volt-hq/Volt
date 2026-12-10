@@ -110,6 +110,7 @@ import type { SessionWriter } from "./session-writer.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { createLocalBashOperations } from "./tools/bash.ts";
 import type { WorkContext, WorkExecution, WorkRegistry } from "./work/registry.ts";
+import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 export { createReviewSeedMessage } from "./review-presentation.ts";
 export type { ParsedReview, ReviewCoverage, ReviewFinding, ReviewTarget };
@@ -893,6 +894,8 @@ export interface PrepareReviewWorkflowOptions {
 	workflowId?: string;
 	startedAt?: number;
 	cwd: string;
+	/** The worktree the conversation works in, which `cwd` is in; its run records name it. Undefined at home. */
+	workDirectory?: WorkDirectoryEntryData;
 	settingsManager: SettingsManager;
 	modelRegistry: ModelRegistry;
 	currentModel?: Model<Api>;
@@ -917,6 +920,8 @@ export interface PreparedReviewWorkflow {
 	incrementalPlan: ReviewIncrementalPlan;
 	/** Whether the review collects follow-ups. */
 	followUps?: boolean;
+	/** The worktree the review was started in, which its run records name. */
+	workDirectory?: WorkDirectoryEntryData;
 }
 
 export interface ExecuteReviewWorkflowOptions {
@@ -1198,7 +1203,7 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 		onProgress: options.onProgress,
 	});
 	try {
-		if (previousRun) assertFollowsReviewOf(previousRun, resolution);
+		if (previousRun) assertFollowsReviewOf(previousRun, resolution, options.workDirectory);
 		const reviewModel = resolveReviewModel(options);
 		if (!reviewModel.model) throw new Error("No model available for review. Use /model to select one.");
 		const verifier = resolveVerifierModel({
@@ -1217,15 +1222,14 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 			startedAt: options.startedAt ?? Date.now(),
 			incrementalPlan: previousRun
 				? followUpReviewPlan(previousRun, resolution, dismissedEarlier)
-				: await planCanonicalIncrementalReview(
-						options.sessionManager,
-						resolution,
-						controls,
-						options.parentRunId ? { parentRunId: options.parentRunId } : {},
-					),
+				: await planCanonicalIncrementalReview(options.sessionManager, resolution, controls, {
+						...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
+						...(options.workDirectory === undefined ? {} : { workDirectory: options.workDirectory }),
+					}),
 			...(reviewModel.warning ? { modelWarning: reviewModel.warning } : {}),
 			...(verifier.warning ? { verifierModelWarning: verifier.warning } : {}),
 			...(options.followUps ? { followUps: true } : {}),
+			...(options.workDirectory === undefined ? {} : { workDirectory: { ...options.workDirectory } }),
 		};
 	} catch (error) {
 		await resolution.dispose();
@@ -2323,6 +2327,7 @@ export async function executeReviewWorkflow(
 			status: "cancelled",
 			usage,
 			incrementalPlan: prepared.incrementalPlan,
+			...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
 		});
 		if (options.sessionWriter) await appendReviewRunDurably(options.sessionWriter, record);
 		return { status: "cancelled", record };
@@ -2345,6 +2350,7 @@ export async function executeReviewWorkflow(
 			usage,
 			errorMessage: persistedErrorMessage,
 			incrementalPlan: prepared.incrementalPlan,
+			...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
 		});
 		if (options.sessionWriter) await appendReviewRunDurably(options.sessionWriter, record);
 		return { status: "failed", errorMessage, record };
@@ -2360,6 +2366,7 @@ export async function executeReviewWorkflow(
 		usage,
 		result: result.parsed,
 		incrementalPlan: prepared.incrementalPlan,
+		...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
 	});
 	if (options.sessionWriter) {
 		await appendReviewRunDurably(options.sessionWriter, record);
