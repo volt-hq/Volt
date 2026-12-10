@@ -6,7 +6,7 @@ import {
 } from "@hansjm10/volt-protocol";
 import { type TUI, visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { PlanningState, PlanPhase, PlanState } from "../src/core/planning.ts";
+import { PLAN_ITEM_TEXT_MAX_CHARS, type PlanningState, type PlanPhase, type PlanState } from "../src/core/planning.ts";
 import { initTheme } from "../src/core/theme/runtime.ts";
 import { createPlanningToolDefinitions, type PlanningToolController } from "../src/core/tools/planning.ts";
 import { type PlanningToolName, presentPlanning } from "../src/core/tools/planning-presenters.ts";
@@ -538,7 +538,7 @@ describe("planning tool presenters", () => {
 		expect(texts(remote.body)).toContain("Checklist · 200 steps");
 	});
 
-	it("names a single progress update in its title and shows its note, never the phase or revision", () => {
+	it("numbers a single progress update in its title and shows its row and note, never the phase or revision", () => {
 		const planning: PlanningState = { mode: "build", plan: createExecutingPlan() };
 		const args = progressArgs([{ id: " b2 ", status: "completed", note: EXECUTION_NOTE }]);
 		const presentation = presented("update_plan_progress", done(planning, args));
@@ -546,15 +546,23 @@ describe("planning tool presenters", () => {
 			{ text: "plan progress", bold: true },
 			{ text: " · ", token: "muted" },
 			{ text: "done", token: "success" },
-			{ text: " 2.2", token: "muted" },
-			{ text: " Retry transient errors" },
+			{ text: " 2.2" },
 			{ text: " · ", token: "muted" },
 			{ text: "3/6", token: "muted" },
 		]);
-		expect(presentation.summary).toEqual([{ type: "text", key: "note", text: EXECUTION_NOTE, token: "muted" }]);
-		// Expanded: the note, then the checklist with only the outcome the update touched open.
+		const summary = [
+			{
+				type: "progress",
+				kind: "steps",
+				key: "change:id:b2",
+				steps: [{ key: "id:b2", label: "2.2 Retry transient errors", status: "done" }],
+			},
+			{ type: "text", key: "note:id:b2", text: EXECUTION_NOTE, token: "muted" },
+		];
+		expect(presentation.summary).toEqual(summary);
+		// Expanded: the row and its note, then the checklist with only the outcome the update touched open.
 		expect(presentation.body).toEqual([
-			{ type: "text", key: "note", text: EXECUTION_NOTE, token: "muted" },
+			...summary,
 			{
 				type: "text",
 				key: "checklist",
@@ -595,19 +603,27 @@ describe("planning tool presenters", () => {
 
 		const component = row("update_plan_progress", done(planning, args));
 		const collapsed = rendered(component, 80);
-		expect(collapsed).toContain("✓ plan progress · done 2.2 Retry transient errors · 3/6");
+		expect(collapsed).toContain("✓ plan progress · done 2.2 · 3/6");
+		expect(collapsed).toMatch(/^ +✓ 2\.2 Retry transient errors$/m);
 		expect(collapsed).toContain("backoff capped at 8s");
 		expect(collapsed).not.toMatch(/EXECUTING|revision|Checklist/);
 	});
 
-	it("keeps a routine progress update without a note to its title", () => {
+	it("keeps a routine progress update without a note to its title and one row", () => {
 		const planning: PlanningState = { mode: "build", plan: createExecutingPlan() };
 		const presentation = presented(
 			"update_plan_progress",
 			done(planning, progressArgs([{ id: "b3", status: "in_progress" }])),
 		);
-		expect(plainTitle(presentation)).toBe("plan progress · started 2.3 Surface retry count · 3/6");
-		expect(presentation.summary).toBeUndefined();
+		expect(plainTitle(presentation)).toBe("plan progress · started 2.3 · 3/6");
+		expect(presentation.summary).toEqual([
+			{
+				type: "progress",
+				kind: "steps",
+				key: "change:id:b3",
+				steps: [{ key: "id:b3", label: "2.3 Surface retry count", status: "active" }],
+			},
+		]);
 		expect(texts(presentation.body)).toContain("Checklist · 3/6 complete");
 	});
 
@@ -631,7 +647,108 @@ describe("planning tool presenters", () => {
 			done({ mode: "build", plan: paused }, progressArgs([{ id: "b3", status: "pending" }])),
 		);
 		expect(presentation.title).toContainEqual({ text: "paused", token: "warning" });
-		expect(plainTitle(presentation)).toBe("plan progress · paused 2.3 Surface retry count · 3/6");
+		expect(plainTitle(presentation)).toBe("plan progress · paused 2.3 · 3/6");
+	});
+
+	it("titles an item finished as the next starts with both numbers and gives each a row that fits", () => {
+		const plan = createExecutingPlan();
+		// Within an outcome: the finished item and its note, then the started one.
+		const within = presented(
+			"update_plan_progress",
+			done(
+				{ mode: "build", plan },
+				progressArgs([
+					{ id: "b3", status: "in_progress" },
+					{ id: "b2", status: "completed", note: EXECUTION_NOTE },
+				]),
+			),
+		);
+		expect(within.title).toEqual([
+			{ text: "plan progress", bold: true },
+			{ text: " · ", token: "muted" },
+			{ text: "2.2", token: "success" },
+			{ text: " → ", token: "muted" },
+			{ text: "2.3", token: "accent" },
+			{ text: " · ", token: "muted" },
+			{ text: "3/6", token: "muted" },
+		]);
+		expect(within.summary?.map((node) => node.key)).toEqual(["change:id:b2", "note:id:b2", "change:id:b3"]);
+
+		// Into the next outcome: the outcome the finished item completed, then the one the started item opens.
+		const longest = "Surface retry count ".padEnd(PLAN_ITEM_TEXT_MAX_CHARS, "x");
+		const moved: PlanState = {
+			...plan,
+			steps: [
+				plan.steps[0]!,
+				{
+					...plan.steps[1]!,
+					status: "completed",
+					substeps: plan.steps[1]!.substeps!.map((substep) => ({
+						...substep,
+						status: "completed" as const,
+						...(substep.id === "b3" ? { text: longest, note: "Count shown in the fetch summary" } : {}),
+					})),
+				},
+				{
+					...plan.steps[2]!,
+					status: "in_progress",
+					substeps: [{ ...plan.steps[2]!.substeps![0]!, status: "in_progress" }, plan.steps[2]!.substeps![1]!],
+				},
+			],
+		};
+		const args = progressArgs([
+			{ id: "b3", status: "completed", note: "Count shown in the fetch summary" },
+			{ id: "c1", status: "in_progress" },
+		]);
+		const across = presented("update_plan_progress", done({ mode: "build", plan: moved }, args));
+		expect(plainTitle(across)).toBe("plan progress · 2.3 → 3.1 · 4/6");
+		expect(across.summary?.map((node) => node.key)).toEqual([
+			"change:id:b3",
+			"note:id:b3",
+			"milestone:id:b",
+			"opened:id:c",
+			"change:id:c1",
+		]);
+		expect(texts(across.summary)).toEqual([
+			"Count shown in the fetch summary",
+			"Outcome 2 complete · Fetch client",
+			"Outcome 3 · Docs",
+		]);
+		// At 80 columns nothing is cut: an item's text is at most one row long.
+		const collapsed = rendered(row("update_plan_progress", done({ mode: "build", plan: moved }, args)), 80);
+		expect(collapsed).not.toContain("…");
+		expect(collapsed).toContain(`✓ 2.3 ${longest}`);
+		expect(collapsed).toMatch(/^ +● 3\.1 Update README$/m);
+	});
+
+	it("calls out an outcome once, after both rows, when the two moved items both finished it", () => {
+		const plan = createExecutingPlan();
+		const finished: PlanState = {
+			...plan,
+			steps: [
+				plan.steps[0]!,
+				{
+					...plan.steps[1]!,
+					status: "completed",
+					substeps: plan.steps[1]!.substeps!.map((substep) => ({ ...substep, status: "completed" as const })),
+				},
+				plan.steps[2]!,
+			],
+		};
+		// One call may complete the last substep and edit the evidence of an earlier completed one.
+		const args = progressArgs([
+			{ id: "b3", status: "completed" },
+			{ id: "b2", status: "completed", note: EXECUTION_NOTE },
+		]);
+		const presentation = presented("update_plan_progress", done({ mode: "build", plan: finished }, args));
+		expect(plainTitle(presentation)).toBe("plan progress · 2 done · 4/6");
+		expect(presentation.summary?.map((node) => node.key)).toEqual([
+			"change:id:b3",
+			"change:id:b2",
+			"note:id:b2",
+			"milestone:id:b",
+		]);
+		expect(texts(presentation.summary)).toEqual([EXECUTION_NOTE, "Outcome 2 complete · Fetch client"]);
 	});
 
 	it("lists several progress updates, finished work first, and calls out an outcome they complete", () => {
@@ -665,14 +782,9 @@ describe("planning tool presenters", () => {
 				kind: "steps",
 				key: "changes",
 				steps: [
-					{
-						key: "id:b2",
-						label: "2.2 Fetch client › Retry transient errors",
-						status: "done",
-						detail: EXECUTION_NOTE,
-					},
-					{ key: "id:b3", label: "2.3 Fetch client › Surface retry count", status: "done" },
-					{ key: "id:c1", label: "3.1 Docs › Update README", status: "active" },
+					{ key: "id:b2", label: "2.2 Retry transient errors", status: "done", detail: EXECUTION_NOTE },
+					{ key: "id:b3", label: "2.3 Surface retry count", status: "done" },
+					{ key: "id:c1", label: "3.1 Update README", status: "active" },
 				],
 			},
 			{
@@ -707,7 +819,7 @@ describe("planning tool presenters", () => {
 			done({ mode: "build", plan: complete }, progressArgs([{ id: "c2", status: "completed" }])),
 		);
 		expect(presentation.title).toContainEqual({ text: "COMPLETE 6/6", bold: true, token: "success" });
-		expect(plainTitle(presentation)).toBe("plan progress · done 3.2 Add changelog · COMPLETE 6/6");
+		expect(plainTitle(presentation)).toBe("plan progress · done 3.2 · COMPLETE 6/6");
 		expect(texts(presentation.summary)).toEqual(["Outcome 3 complete · Docs"]);
 	});
 
@@ -743,6 +855,56 @@ describe("planning tool presenters", () => {
 		expect(texts(local.summary).some((text) => /^… \d+ more updates$/.test(text))).toBe(true);
 		expect(texts(local.summary)).toContain("… 192 more outcomes complete");
 		expect(nodeText(local.body)).toMatch(/… \d+ more items/);
+	});
+
+	it("bounds the notes of two moved items by their encoded size, so long non-Latin notes fit the remote bound", () => {
+		const note = "語".repeat(1_000);
+		const plan: PlanState = {
+			id: "plan-wide",
+			revision: 40,
+			phase: "active",
+			execution: EXECUTION,
+			steps: Array.from({ length: 200 }, (_, index) => ({
+				id: `outcome-${index}`,
+				text: `成果 ${index} ${"語".repeat(30)}`,
+				status:
+					index === 0 ? ("completed" as const) : index === 1 ? ("in_progress" as const) : ("pending" as const),
+				substeps: Array.from({ length: 2 }, (_, subindex) => ({
+					id: `substep-${index}-${subindex}`,
+					text: `手順 ${subindex} ${"語".repeat(20)}`,
+					status:
+						index === 0 || (index === 1 && subindex === 0)
+							? ("completed" as const)
+							: index === 1
+								? ("in_progress" as const)
+								: ("pending" as const),
+					...(index === 0 && subindex === 1 ? { note } : {}),
+					...(index === 1 && subindex === 0 ? { note } : {}),
+				})),
+			})),
+		};
+		const args = progressArgs([
+			{ id: "substep-0-1", status: "completed", note },
+			{ id: "substep-1-0", status: "completed", note },
+		]);
+		const input = done({ mode: "build", plan } satisfies PlanningState, args);
+		const remote = presented("update_plan_progress", input, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		expect(serializedBytes(remote)).toBeLessThanOrEqual(PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		expect(remote.summary?.map((node) => node.key)).toEqual([
+			"change:id:substep-0-1",
+			"note:id:substep-0-1",
+			"milestone:id:outcome-0",
+			"change:id:substep-1-0",
+			"note:id:substep-1-0",
+		]);
+		// Each note is cut, at a character, to its share of the budget.
+		const notes = texts(remote.summary).filter((text) => text.startsWith("語"));
+		expect(notes).toHaveLength(2);
+		for (const shown of notes) {
+			expect(shown).toMatch(/^語+…$/);
+			expect(shown.length).toBeLessThan(note.length);
+		}
+		expect(texts(remote.body)).toContain("Checklist · 3/400 complete");
 	});
 
 	it("titles a new draft with its size and lists its title and outcomes", () => {
