@@ -1,8 +1,9 @@
 /**
  * A durable review run handed to a new conversation: a review fix of all or
  * some findings (`review_open_session` and opening finished `review` work).
- * The new conversation's log is written before it opens: its copy of the run,
- * the review message, and the run's acknowledgement. A fix of every finding also
+ * The new conversation's log is written before it opens: the worktree the
+ * review reviewed, if any, its copy of the run, the review message, and the
+ * run's acknowledgement. A fix of every finding also
  * acknowledges the run in the source, through the source conversation while
  * it is still open, once the new one opened and before the client leaves the
  * source. The source's log is never reopened by a second writer.
@@ -18,6 +19,7 @@ import {
 } from "../review-state.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionWriter } from "../session-writer.ts";
+import { WORK_DIRECTORY_ENTRY_TYPE } from "../work-directory.ts";
 import type { ConversationHost } from "./conversation-host.ts";
 import type { HostedConversation } from "./hosted-conversation.ts";
 import { openNewSession } from "./session-intents.ts";
@@ -44,6 +46,10 @@ export function createReviewFixHandoff(
 	let acknowledgedAt: number | undefined;
 	return {
 		async setup(writer) {
+			// The fix works where the review was: the worktree it reviewed, which the conversation moves into as it opens.
+			if (record.workDirectory !== undefined) {
+				await writer.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, { ...record.workDirectory });
+			}
 			await appendReviewRun(writer, record);
 			await writer.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
 			acknowledgedAt = (await acknowledgeReviewRun(writer, record.runId, record.acknowledgedAt ?? Date.now()))

@@ -271,6 +271,30 @@ describe("durable review state", () => {
 		expect(listReviewRuns(manager).runs.map((run) => run.runId)).toEqual(["run-2"]);
 	});
 
+	it("keeps the worktree a run was reviewed in, and drops a malformed one without dropping the run", async () => {
+		const manager = SessionManager.inMemory("/tmp/review-state");
+		const workDirectory = { path: "/tmp/feature", worktreeRoot: "/tmp/feature", managed: false };
+		await appendReviewRun(manager.logWriter, { ...record("run-1", 1), workDirectory });
+		for (const [runId, malformed] of [
+			["run-2", { path: "/tmp/feature", managed: "no" }],
+			// Home is never recorded: a run reviewed there has no work directory.
+			["run-3", { path: "/tmp/review-state", managed: false }],
+			["run-4", "/tmp/feature"],
+		] as const) {
+			await manager.logWriter.appendCustomEntry(REVIEW_RUN_CUSTOM_ENTRY_TYPE, {
+				...record(runId, 2),
+				workDirectory: malformed,
+			} as never);
+		}
+
+		expect(getReviewRun(manager, "run-1")?.workDirectory).toEqual(workDirectory);
+		for (const runId of ["run-2", "run-3", "run-4"]) {
+			const run = getReviewRun(manager, runId);
+			expect(run?.runId).toBe(runId);
+			expect(run).not.toHaveProperty("workDirectory");
+		}
+	});
+
 	it("captures bounded effective review state without copying model context", async () => {
 		const source = SessionManager.inMemory("/tmp/review-handoff-source");
 		await source.logWriter.appendMessage({ role: "user", content: "SOURCE_ONLY_DISCUSSION", timestamp: 1 });
@@ -753,6 +777,26 @@ describe("durable review state", () => {
 			expect(() => assertFollowsReviewOf(record("run-1", 1), prSnapshot("blob-2", "f".repeat(64), "x"))).toThrow(
 				"Review run-1 reviewed another target",
 			);
+		});
+
+		it("follows only a review of the worktree it is started in", () => {
+			const feature = { path: "/tmp/feature/src", worktreeRoot: "/tmp/feature", managed: false };
+			const inFeature = { ...record("run-1", 1), workDirectory: feature };
+			expect(() => assertFollowsReviewOf(inFeature, snapshot("blob-2"), feature)).not.toThrow();
+			// Another directory of the same worktree is the same worktree.
+			expect(() =>
+				assertFollowsReviewOf(inFeature, snapshot("blob-2"), { ...feature, path: "/tmp/feature" }),
+			).not.toThrow();
+			const another = { path: "/tmp/other", worktreeRoot: "/tmp/other", managed: false };
+			for (const [previous, current] of [
+				[inFeature, another],
+				[inFeature, undefined],
+				[record("run-1", 1), feature],
+			] as const) {
+				expect(() => assertFollowsReviewOf(previous, snapshot("blob-2"), current)).toThrow(
+					"Review run-1 reviewed another worktree",
+				);
+			}
 		});
 
 		it("keeps the id of a finding still open, carries one no candidate reports or no decision settles, and returns the fixed ones", () => {

@@ -19,6 +19,7 @@ import {
 } from "./review.ts";
 import { startEngineReview } from "./review-engine-run.ts";
 import { reviewWorkInput } from "./review-work.ts";
+import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 /** What of the conversation's session a review start uses. */
 export type ReviewStartSession = Pick<
@@ -34,6 +35,9 @@ export type ReviewStartSession = Pick<
 	| "thinkingLevel"
 	| "fastModeEnabled"
 	| "resourceLoader"
+	| "workDirectory"
+	| "workDirectoryState"
+	| "holdWorkDirectory"
 >;
 
 /**
@@ -83,8 +87,46 @@ export interface StartedConversationReview {
 	readonly message?: string;
 }
 
-/** Start a review of `target` as `session`'s `review` work; resolves once the work is started. */
+/** Where a review runs: the directory it reviews from, and the worktree it holds there until it ends. */
+interface ReviewPlace {
+	readonly cwd: string;
+	/** The worktree the conversation worked in when the review started; undefined at home. */
+	readonly workDirectory?: WorkDirectoryEntryData;
+	/** Release the review's hold on that worktree; idempotent. */
+	readonly release: () => void;
+}
+
+/**
+ * Start a review of `target` as `session`'s `review` work; resolves once the work is started. The review reviews
+ * the directory the conversation works in, the worktree it entered with the `worktree` tool if any, and keeps that
+ * worktree locked until it ends, also when the conversation leaves it meanwhile. A pull request review runs where the
+ * conversation started, which its pull request checkout is bound to.
+ */
 export async function startConversationReview(
+	session: ReviewStartSession,
+	environment: ReviewStartEnvironment,
+	pipeline: ReviewPipeline,
+	target: ReviewTarget,
+	options: ConversationReviewOptions,
+): Promise<StartedConversationReview> {
+	const inWorkDirectory = target.kind !== "pr";
+	const state = inWorkDirectory ? session.workDirectoryState : undefined;
+	const place: ReviewPlace = {
+		cwd: inWorkDirectory ? session.workDirectory : environment.cwd,
+		...(state === undefined ? {} : { workDirectory: { ...state } }),
+		release: inWorkDirectory ? session.holdWorkDirectory() : () => {},
+	};
+	try {
+		return await startReviewAt(place, session, environment, pipeline, target, options);
+	} catch (error) {
+		place.release();
+		throw error;
+	}
+}
+
+/** Start the review at `place`, whose hold the review's work releases as it ends. */
+async function startReviewAt(
+	place: ReviewPlace,
 	session: ReviewStartSession,
 	environment: ReviewStartEnvironment,
 	pipeline: ReviewPipeline,
@@ -106,7 +148,9 @@ export async function startConversationReview(
 			controls: options.controls,
 			...(options.engineParams === undefined ? {} : { params: options.engineParams }),
 			remote: options.remote,
-			cwd: environment.cwd,
+			cwd: place.cwd,
+			...(place.workDirectory === undefined ? {} : { workDirectory: place.workDirectory }),
+			onEnd: place.release,
 			agentDir: environment.agentDir,
 			work: session.work,
 			modelRegistry: session.modelRegistry,
@@ -133,7 +177,8 @@ export async function startConversationReview(
 		...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
 		...(options.previousRunId ? { previousRunId: options.previousRunId } : {}),
 		...(options.followUps ? { followUps: true } : {}),
-		cwd: environment.cwd,
+		cwd: place.cwd,
+		...(place.workDirectory === undefined ? {} : { workDirectory: place.workDirectory }),
 		settingsManager: session.settingsManager,
 		modelRegistry: session.modelRegistry,
 		currentModel: session.model,
@@ -160,7 +205,7 @@ export async function startConversationReview(
 				try {
 					const result = await pipeline.execute({
 						prepared,
-						cwd: environment.cwd,
+						cwd: place.cwd,
 						agentDir: environment.agentDir,
 						authStorage: modelRegistry.authStorage,
 						modelRegistry,
@@ -183,6 +228,8 @@ export async function startConversationReview(
 				} catch (error) {
 					if (options.remote) return { outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE };
 					throw error;
+				} finally {
+					place.release();
 				}
 			},
 			{

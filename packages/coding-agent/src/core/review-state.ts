@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { EXTENSION_WORK_KIND_PATTERN, type ReviewUsageAccounting } from "@hansjm10/volt-protocol";
 import { minimatch } from "minimatch";
+import { canonicalizePath, resolvePath } from "../utils/paths.ts";
 import type { ReviewRunControls } from "./review.ts";
 import { ReviewSourceUnavailableError, resolveCanonicalReviewSource } from "./review-links.ts";
 import { normalizeReviewPath } from "./review-path.ts";
@@ -23,6 +24,7 @@ import type {
 import { parseReviewUsage } from "./review-usage.ts";
 import { type CustomEntry, type SessionEntry, SessionManager } from "./session-manager.ts";
 import type { SessionWriter } from "./session-writer.ts";
+import { parseWorkDirectoryEntryData, type WorkDirectoryEntryData } from "./work-directory.ts";
 
 export const REVIEW_RUN_CUSTOM_ENTRY_TYPE = "volt.review.run";
 export const REVIEW_ACKNOWLEDGMENT_CUSTOM_ENTRY_TYPE = "volt.review.acknowledgment";
@@ -139,6 +141,11 @@ export interface ReviewRunRecord {
 	errorMessage?: string;
 	parentRunId?: string;
 	incrementalFallbackReason?: string;
+	/**
+	 * The worktree the conversation worked in when it started the review, which the review reviewed and a fix of its
+	 * findings works in; absent at home and for a pull request. Host-only: it holds host paths, and clients never see it.
+	 */
+	workDirectory?: WorkDirectoryEntryData;
 }
 
 export interface HydratedReviewRunRecord extends ReviewRunRecord {
@@ -437,6 +444,10 @@ function parseRun(value: unknown): ReviewRunRecord | undefined {
 	delete record.usage;
 	const usage = parseReviewUsage(value.usage);
 	if (usage) record.usage = usage;
+	// Only a worktree is recorded; anything else is dropped, and the run stays.
+	delete record.workDirectory;
+	const workDirectory = parseWorkDirectoryEntryData(value.workDirectory);
+	if (workDirectory?.worktreeRoot !== undefined) record.workDirectory = workDirectory;
 	return record;
 }
 
@@ -871,6 +882,8 @@ export function createReviewRunRecord(options: {
 	result?: ParsedReview;
 	errorMessage?: string;
 	incrementalPlan?: ReviewIncrementalPlan;
+	/** The worktree the review was started in (see {@link ReviewRunRecord.workDirectory}). */
+	workDirectory?: WorkDirectoryEntryData;
 }): ReviewRunRecord {
 	assertReviewControlsPersistLosslessly(options.controls);
 	if (options.usage && !parseReviewUsage(options.usage)) throw new Error("Invalid review accounting");
@@ -906,6 +919,7 @@ export function createReviewRunRecord(options: {
 		...(options.incrementalPlan?.fallbackReason
 			? { incrementalFallbackReason: truncateUtf8(options.incrementalPlan.fallbackReason, 4_000) }
 			: {}),
+		...(options.workDirectory === undefined ? {} : { workDirectory: { ...options.workDirectory } }),
 	});
 	let record = createRecord("none");
 	if (serializedBytes(record) > MAX_REVIEW_STATE_RECORD_BYTES) record = createRecord("coverage");
@@ -1120,8 +1134,15 @@ export function decidesPreviousFindings(
 	return plan?.mode === "full" && plan.previousRun !== undefined;
 }
 
-/** Throws unless `previousRun` reviewed the target `snapshot` reviews: the same kind, and the same pull request. */
-export function assertFollowsReviewOf(previousRun: ReviewRunRecord, snapshot: ReviewSnapshot): void {
+/**
+ * Throws unless `previousRun` reviewed the target `snapshot` reviews: the same kind, the same pull request, and the
+ * same worktree (`workDirectory`, the one this review is started in; undefined at home).
+ */
+export function assertFollowsReviewOf(
+	previousRun: ReviewRunRecord,
+	snapshot: ReviewSnapshot,
+	workDirectory?: WorkDirectoryEntryData,
+): void {
 	const previous = previousRun.target.identity;
 	const current = snapshot.identity;
 	if (
@@ -1131,6 +1152,17 @@ export function assertFollowsReviewOf(previousRun: ReviewRunRecord, snapshot: Re
 				previous.pullRequest?.url !== current.pullRequest?.url))
 	) {
 		throw new Error(`Review ${previousRun.runId} reviewed another target; a review follows one of its own target.`);
+	}
+	const previousRoot = previousRun.workDirectory?.worktreeRoot;
+	const currentRoot = workDirectory?.worktreeRoot;
+	const sameRoot =
+		previousRoot === undefined || currentRoot === undefined
+			? previousRoot === currentRoot
+			: canonicalizePath(resolvePath(previousRoot)) === canonicalizePath(resolvePath(currentRoot));
+	if (!sameRoot) {
+		throw new Error(
+			`Review ${previousRun.runId} reviewed another worktree; a review follows one of the worktree it is started in.`,
+		);
 	}
 }
 
