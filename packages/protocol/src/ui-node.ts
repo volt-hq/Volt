@@ -217,7 +217,11 @@ export const UiKeyValueNodeSchema = Type.Object(
 	closed,
 );
 
-/** Determinate progress (`value` of `max`, default 1) or a list of steps, each optionally timed. */
+/**
+ * Determinate progress (`value` of `max`, default 1) or a list of steps, each optionally timed.
+ * A step's `detail` belongs to its line, so a client may cut it; a `description`, of the list or
+ * of a step, is text of its own under the title or the step, which a client wraps.
+ */
 export const UiProgressNodeSchema = Type.Union([
 	Type.Object(
 		{
@@ -237,6 +241,7 @@ export const UiProgressNodeSchema = Type.Union([
 			key,
 			kind: Type.Literal("steps"),
 			title: Type.Optional(UiNodeStyledTextSchema),
+			description: Type.Optional(UiNodeStyledTextSchema),
 			steps: Type.Array(
 				Type.Object(
 					{
@@ -244,6 +249,7 @@ export const UiProgressNodeSchema = Type.Union([
 						label: UiNodeStyledTextSchema,
 						status: stringEnum(["pending", "active", "done", "failed", "skipped"]),
 						detail: Type.Optional(UiNodeStyledTextSchema),
+						description: Type.Optional(UiNodeStyledTextSchema),
 						/** When the step started and ended, in epoch milliseconds: clients show its duration. */
 						startedAt: Type.Optional(epochMs),
 						endedAt: Type.Optional(epochMs),

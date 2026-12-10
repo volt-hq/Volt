@@ -27,6 +27,7 @@ const EVERY_NODE: UiNode[] = [
 		type: "progress",
 		kind: "steps",
 		title: "Review",
+		description: "Two passes over the diff",
 		steps: [
 			{
 				key: "discover",
@@ -35,7 +36,14 @@ const EVERY_NODE: UiNode[] = [
 				startedAt: 1_760_000_000_000,
 				endedAt: 1_760_000_004_000,
 			},
-			{ key: "verify", label: "Verify", status: "active", detail: "2 of 5", startedAt: 1_760_000_004_000 },
+			{
+				key: "verify",
+				label: "Verify",
+				status: "active",
+				detail: "2 of 5",
+				description: [{ text: "Checks each finding against the code", token: "muted" }],
+				startedAt: 1_760_000_004_000,
+			},
 		],
 	},
 	{

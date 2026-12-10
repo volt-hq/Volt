@@ -48,6 +48,36 @@ describe("StepProgress", () => {
 		for (const line of narrow) assert.ok(visibleWidth(line) <= 12, line);
 	});
 
+	it("wraps the list's description under its title and a step's under its label", () => {
+		const progress = new StepProgress(PLAIN_SEMANTIC_THEME, {
+			title: "Release",
+			description: "Ship the build to every region.",
+			steps: [
+				{ label: "Fetch", status: "done", detail: "1.2s" },
+				{ label: "Build", status: "active", description: "Compile all twelve packages in dependency order." },
+				{ label: "Test", status: "pending" },
+			],
+		});
+		assert.deepStrictEqual(progress.render(24).lines, [
+			"Release (1/3)",
+			"Ship the build to every",
+			"region.",
+			"✓ Fetch  1.2s",
+			"● Build",
+			"  Compile all twelve",
+			"  packages in dependency",
+			"  order.",
+			"○ Test",
+		]);
+		for (const width of [24, 9, 2, 1]) {
+			for (const line of progress.render(width).lines) assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+		}
+		const tagged = new StepProgress(tagTheme, {
+			steps: [{ label: "Build", status: "active", description: "Compile" }],
+		});
+		assert.strictEqual(showTags(tagged.render(24).lines[1]!), "  <muted>Compile</muted>");
+	});
+
 	it("resolves step status tokens", () => {
 		const progress = new StepProgress(tagTheme, { steps });
 		const lines = progress.render(40).lines.map(showTags);

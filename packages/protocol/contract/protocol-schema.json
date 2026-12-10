@@ -25851,6 +25851,9 @@
 						"title": {
 							"$ref": "#/$defs/UiNodeStyledText"
 						},
+						"description": {
+							"$ref": "#/$defs/UiNodeStyledText"
+						},
 						"steps": {
 							"type": "array",
 							"items": {
@@ -25879,6 +25882,9 @@
 										]
 									},
 									"detail": {
+										"$ref": "#/$defs/UiNodeStyledText"
+									},
+									"description": {
 										"$ref": "#/$defs/UiNodeStyledText"
 									},
 									"startedAt": {
