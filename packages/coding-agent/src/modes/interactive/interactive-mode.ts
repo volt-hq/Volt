@@ -192,6 +192,7 @@ import { VoltAnnouncementComponent } from "./components/volt-announcement.ts";
 import type { ConversationPresenter, SelectorFactory } from "./conversation-presenter.ts";
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
+import { editInExternalEditor, externalEditorCommand } from "./external-editor.ts";
 import { TUI_HOST_REQUESTS, TuiLiveView } from "./live-view.ts";
 import { PackageCommands } from "./package-commands.ts";
 import { programResumeOf, resumeCommandArgs } from "./program-resume.ts";
@@ -5184,66 +5185,20 @@ export class InteractiveMode {
 	}
 
 	private async openExternalEditor(): Promise<void> {
-		// Determine editor (respect $VISUAL, then $EDITOR)
-		const editorCmd = process.env.VISUAL || process.env.EDITOR;
-		if (!editorCmd) {
+		const editorCommand = externalEditorCommand();
+		if (!editorCommand) {
 			this.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
 			return;
 		}
 
 		const currentText = this.editor.getExpandedText?.() ?? this.editor.getText();
-		let scratchDirectory: string;
-		try {
-			scratchDirectory = this.createScratchDirectory("volt-editor-");
-		} catch (error) {
-			this.showError(
-				`Failed to create private editor file: ${error instanceof Error ? error.message : String(error)}`,
-			);
-			return;
-		}
-		const tmpFile = path.join(scratchDirectory, "draft.volt.md");
-		let tuiStopped = false;
-
-		try {
-			// Write current content to temp file
-			writePrivateNewFileSync(tmpFile, currentText);
-
-			// Stop TUI to release terminal without printing a fullscreen transcript.
-			this.ui.stop({ preserveScreen: this.ui.mode === "fullscreen" });
-			tuiStopped = true;
-
-			// Split by space to support editor arguments (e.g., "code --wait")
-			const [editor, ...editorArgs] = editorCmd.split(" ");
-
-			process.stdout.write(`Launching external editor: ${editorCmd}\nPi will resume when the editor exits.\n`);
-
-			// Do not use spawnSync here. On Windows, synchronous child_process calls can keep
-			// Node/libuv's console input read active after ui.stop() pauses stdin, racing
-			// vim/nvim for the console input buffer until Ctrl+C cancels the pending read.
-			const status = await new Promise<number | null>((resolve) => {
-				const child = spawn(editor, [...editorArgs, tmpFile], {
-					stdio: "inherit",
-					shell: process.platform === "win32",
-				});
-				child.on("error", () => resolve(null));
-				child.on("close", (code) => resolve(code));
-			});
-
-			// On successful exit (status 0), replace editor content
-			if (status === 0) {
-				const newContent = fs.readFileSync(tmpFile, "utf-8").replace(/\n$/, "");
-				this.editor.setText(newContent);
-			}
-			// On non-zero exit, keep original text (no action needed)
-		} finally {
-			this.removeScratchDirectory(scratchDirectory);
-
-			if (tuiStopped) {
-				// Restart TUI and force a full render because external editors use the alternate screen.
-				this.ui.start();
-				this.ui.requestRender(true);
-			}
-		}
+		// The draft directory is tracked so shutdown removes it if the editor is still open.
+		const edited = await editInExternalEditor(this.ui, editorCommand, currentText, {
+			create: () => this.createScratchDirectory("volt-editor-"),
+			remove: (directoryPath) => this.removeScratchDirectory(directoryPath),
+		});
+		// When the editor did not exit cleanly, the original text stays.
+		if (edited !== undefined) this.editor.setText(edited);
 	}
 
 	// =========================================================================

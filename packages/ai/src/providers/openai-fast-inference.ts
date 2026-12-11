@@ -21,8 +21,10 @@ const OPENAI_PRIORITY_RATES: Readonly<Partial<Record<string, PriorityTokenRates>
 	"gpt-6-astra": { input: 20, cacheRead: 2, cacheWrite: 25, output: 100 },
 	"gpt-5.6": { input: 10, cacheRead: 1, cacheWrite: 12.5, output: 60 },
 	"gpt-5.6-sol": { input: 10, cacheRead: 1, cacheWrite: 12.5, output: 60 },
-	"gpt-5.6-terra": { input: 5, cacheRead: 0.5, cacheWrite: 6.25, output: 30 },
-	"gpt-5.6-luna": { input: 2, cacheRead: 0.2, cacheWrite: 2.5, output: 12 },
+	// Terra and Luna follow the 2026-07-30 price cut: twice their Standard rates.
+	// https://openai.com/api-fast-mode/ (verified 2026-12-10)
+	"gpt-5.6-terra": { input: 4, cacheRead: 0.4, cacheWrite: 5, output: 24 },
+	"gpt-5.6-luna": { input: 0.4, cacheRead: 0.04, cacheWrite: 0.5, output: 2.4 },
 	"gpt-5.5": { input: 12.5, cacheRead: 1.25, cacheWrite: 0, output: 75 },
 	"gpt-5.4": { input: 5, cacheRead: 0.5, cacheWrite: 0, output: 30 },
 	"gpt-5.4-mini": { input: 1.5, cacheRead: 0.15, cacheWrite: 0, output: 9 },

@@ -3,10 +3,6 @@
  * Supports Ctrl+G for external editor.
  */
 
-import { spawn } from "node:child_process";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
 import {
 	Container,
 	Editor,
@@ -19,6 +15,7 @@ import {
 } from "@hansjm10/volt-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { getEditorTheme, theme } from "../../../core/theme/runtime.ts";
+import { editInExternalEditor, externalEditorCommand } from "../external-editor.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
@@ -76,7 +73,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		this.addChild(new Spacer(1));
 
 		// Add hint
-		const hasExternalEditor = !!(process.env.VISUAL || process.env.EDITOR);
+		const hasExternalEditor = externalEditorCommand() !== undefined;
 		const hint =
 			keyHint("tui.select.confirm", "submit") +
 			"  " +
@@ -102,7 +99,8 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 
 		// External editor (app keybinding)
 		if (this.keybindings.matches(keyData, "app.editor.external")) {
-			this.openExternalEditor();
+			// The dialog has nowhere to report a failed launch; the draft stays as it is.
+			void this.openExternalEditor().catch(() => {});
 			return;
 		}
 
@@ -111,44 +109,12 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 	}
 
 	private async openExternalEditor(): Promise<void> {
-		const editorCmd = process.env.VISUAL || process.env.EDITOR;
-		if (!editorCmd) {
+		const editorCommand = externalEditorCommand();
+		if (!editorCommand) {
 			return;
 		}
 
-		const currentText = this.editor.getText();
-		const tempDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "volt-extension-editor-"));
-		fs.chmodSync(tempDirectory, 0o700);
-		const tmpFile = path.join(tempDirectory, "draft.md");
-
-		try {
-			fs.writeFileSync(tmpFile, currentText, { encoding: "utf-8", flag: "wx", mode: 0o600 });
-			this.tui.stop();
-
-			const [editor, ...editorArgs] = editorCmd.split(" ");
-			process.stdout.write(`Launching external editor: ${editorCmd}\nVolt will resume when the editor exits.\n`);
-
-			// Do not use spawnSync here. On Windows, synchronous child_process calls can keep
-			// Node/libuv's console input read active after tui.stop() pauses stdin, racing
-			// vim/nvim for the console input buffer until Ctrl+C cancels the pending read.
-			const status = await new Promise<number | null>((resolve) => {
-				const child = spawn(editor, [...editorArgs, tmpFile], {
-					stdio: "inherit",
-					shell: process.platform === "win32",
-				});
-				child.on("error", () => resolve(null));
-				child.on("close", (code) => resolve(code));
-			});
-
-			if (status === 0) {
-				const newContent = fs.readFileSync(tmpFile, "utf-8").replace(/\n$/, "");
-				this.editor.setText(newContent);
-			}
-		} finally {
-			fs.rmSync(tempDirectory, { recursive: true, force: true });
-			this.tui.start();
-			// Force full re-render since external editor uses alternate screen
-			this.tui.requestRender(true);
-		}
+		const edited = await editInExternalEditor(this.tui, editorCommand, this.editor.getText());
+		if (edited !== undefined) this.editor.setText(edited);
 	}
 }

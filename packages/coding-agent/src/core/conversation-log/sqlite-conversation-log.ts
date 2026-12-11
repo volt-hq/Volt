@@ -72,9 +72,9 @@ import { toLogEntry, toSessionEntry } from "./entry-codec.ts";
 
 type CommittedResult = ConversationLogAppendResult & { readonly status: "committed" };
 
+/** What a commit made through this log needs to answer a retry; its entries are in the store. */
 interface CommitRecord {
 	readonly expectedOrdinal: number;
-	readonly entries: readonly ConversationLogEntryDraft[];
 	readonly result: CommittedResult;
 }
 
@@ -350,7 +350,10 @@ export class SqliteConversationLog implements ConversationLog {
 		this.assertOpen();
 		const previous = this.commits.get(batch.commitId);
 		if (previous) {
-			if (previous.expectedOrdinal === batch.expectedOrdinal && sameJson(previous.entries, batch.entries)) {
+			if (
+				previous.expectedOrdinal === batch.expectedOrdinal &&
+				(await this.committedEntriesAre(batch.commitId, previous.result, batch.entries))
+			) {
 				return previous.result;
 			}
 			return rolledBack(`Commit ${JSON.stringify(batch.commitId)} was already used for a different batch`);
@@ -374,9 +377,42 @@ export class SqliteConversationLog implements ConversationLog {
 		if (result.status === "committed") {
 			this.state = prepared.state;
 			this.committedOrdinal = result.last;
-			this.commits.set(batch.commitId, { expectedOrdinal: batch.expectedOrdinal, entries: batch.entries, result });
+			this.commits.set(batch.commitId, { expectedOrdinal: batch.expectedOrdinal, result });
 		}
 		return result;
+	}
+
+	/**
+	 * Whether the entries a commit made durable are `entries`. The log keeps no
+	 * copy of what it appended, so a retried commit is compared with the store.
+	 */
+	private async committedEntriesAre(
+		commitId: string,
+		result: CommittedResult,
+		entries: readonly ConversationLogEntryDraft[],
+	): Promise<boolean> {
+		if (entries.length !== result.last - result.first + 1) return false;
+		let compared = 0;
+		while (compared < entries.length) {
+			let page: ConversationLogPage;
+			try {
+				page = await this.read(
+					result.first - 1 + compared,
+					Math.min(entries.length - compared, CONVERSATION_LOG_READ_LIMIT_MAX),
+				);
+			} catch (error) {
+				if (error instanceof ConversationLogLostError) throw error;
+				throw this.lose("storage", `The entries of commit ${JSON.stringify(commitId)} could not be read`, error);
+			}
+			if (page.entries.length === 0) {
+				throw this.lose("storage", `The entries of commit ${JSON.stringify(commitId)} are missing`);
+			}
+			for (const committed of page.entries) {
+				if (!sameJson({ ...committed, ordinal: undefined }, entries[compared])) return false;
+				compared += 1;
+			}
+		}
+		return true;
 	}
 
 	/** Validate the batch and compute its transaction: the entries plus the projections they derive. */

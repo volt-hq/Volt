@@ -93,12 +93,12 @@ const GPT_5_6_MODELS = [
 	{
 		id: "gpt-5.6-terra",
 		name: "GPT-5.6 Terra",
-		cost: { input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 3.125 },
+		cost: { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 2.5 },
 	},
 	{
 		id: "gpt-5.6-luna",
 		name: "GPT-5.6 Luna",
-		cost: { input: 1, output: 6, cacheRead: 0.1, cacheWrite: 1.25 },
+		cost: { input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25 },
 	},
 ] as const;
 const GPT_5_6_MODEL_IDS = new Set<string>(["gpt-5.6", ...GPT_5_6_MODELS.map((model) => model.id)]);
