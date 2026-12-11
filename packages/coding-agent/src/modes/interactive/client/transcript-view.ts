@@ -44,6 +44,7 @@
  * summary row, and the reply shows without its thinking. A turn a user message
  * cut off (a steering or follow-up message) folds as the turn after it does;
  * a turn that ended in an error or an abort, or never ended, does not fold.
+ * Late LSP diagnostics fold with the call they report on, even across turns.
  * Everything else in the turn, such as notices and summaries, still shows.
  */
 
@@ -74,7 +75,9 @@ import {
 } from "../../../core/messages.ts";
 import type { AgentMode } from "../../../core/planning.ts";
 import { parseSkillBlock } from "../../../core/skill-block.ts";
+import { isRecord } from "../../../core/tools/present-utils.ts";
 import type { TruncationResult } from "../../../core/tools/truncate.ts";
+import { LSP_DIAGNOSTICS_CUSTOM_TYPE } from "../../../core/ui/message-presenters.ts";
 import { readCompactionOutcome } from "../compaction-outcome.ts";
 import { AgentModeDividerComponent } from "../components/agent-mode-divider.ts";
 import { AssistantMessageComponent } from "../components/assistant-message.ts";
@@ -295,6 +298,8 @@ export class TranscriptView {
 	private readonly committed = new Set<string>();
 	/** Custom message rows, by entry id. */
 	private readonly messages = new Map<string, PresentedMessageComponent>();
+	/** Late diagnostic rows belong to the originating tool call, not the run that received them. */
+	private readonly diagnosticsByCall = new Map<string, PresentedMessageComponent[]>();
 	/** The running calls as their rows show them: a call the live lane did not change draws nothing new. */
 	private readonly shownTools = new Map<string, LiveStreamingTool>();
 	private streaming: Streaming | undefined;
@@ -448,8 +453,11 @@ export class TranscriptView {
 					replaced.set(component, this.replyOf(component, message));
 				}
 				for (const block of message.content) {
-					const row = block.type === "toolCall" ? this.tools.get(block.id) : undefined;
-					if (row !== undefined) hidden.push(row);
+					if (block.type !== "toolCall") continue;
+					const row = this.tools.get(block.id);
+					if (row === undefined) continue;
+					hidden.push(row);
+					for (const diagnostic of this.diagnosticsByCall.get(block.id) ?? []) hidden.push(diagnostic);
 				}
 			}
 			const summary = this.summaryOf(turn, index === 0);
@@ -520,6 +528,7 @@ export class TranscriptView {
 		this.tools.clear();
 		this.committed.clear();
 		this.messages.clear();
+		this.diagnosticsByCall.clear();
 		this.shownTools.clear();
 		this.entries.clear();
 		this.assistants.clear();
@@ -820,6 +829,16 @@ export class TranscriptView {
 			this.host.markdownTheme(),
 		);
 		this.messages.set(entry.id, component);
+		const { details } = message;
+		if (
+			message.customType === LSP_DIAGNOSTICS_CUSTOM_TYPE &&
+			isRecord(details) &&
+			typeof details.toolCallId === "string"
+		) {
+			const rows = this.diagnosticsByCall.get(details.toolCallId);
+			if (rows) rows.push(component);
+			else this.diagnosticsByCall.set(details.toolCallId, [component]);
+		}
 		this.addExpandable(component, { key: this.entryKey(entry.id, "message") });
 		if (message.customType === WORK_NOTICE_CUSTOM_TYPE) this.host.workNoticeShown();
 	}

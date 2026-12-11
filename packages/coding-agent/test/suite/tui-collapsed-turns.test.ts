@@ -342,16 +342,49 @@ describe("finished turns in fullscreen", () => {
 		expect(shown.indexOf("1 tool call")).toBeLessThan(shown.indexOf("Executed."));
 	});
 
+	it("folds late diagnostics with the originating call even when they start a later run", async () => {
+		const { harness, tui, session } = await start();
+		const details = { toolCallId: "write-1", path: "a.ts", trigger: "write", operationId: "check-1" };
+		harness.faux.setResponses([
+			fauxAssistantMessage(
+				[fauxToolCall("write", { path: "a.ts", content: "const n = 1;" }, { id: details.toolCallId })],
+				{
+					stopReason: "toolUse",
+				},
+			),
+			fauxAssistantMessage([fauxText("File written.")]),
+			fauxAssistantMessage([fauxText("Checked the report.")]),
+		]);
+		await session.prompt("write the file");
+		await session.waitForIdle();
+		await waitForScreen(tui, "1 tool call", "File written.");
+
+		await session.sendCustomMessage(
+			{ customType: "lsp_diagnostics", content: "Late finding in a.ts", display: true, details },
+			{ triggerTurn: true },
+		);
+		const folded = await waitForScreen(tui, "1 tool call", "Checked the report.");
+		expect(folded).not.toContain("lsp_diagnostics");
+		expect(folded).not.toContain("Late finding in a.ts");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		await waitForScreen(tui, "File written.", "Late finding in a.ts", "Checked the report.");
+	});
+
 	it("keeps notices and custom messages of a folded turn in view", async () => {
 		const { tui } = await start({
 			before: async (session) => {
 				await user(session, "inspect the repo");
 				await call(session, "call-1", "echo alpha");
-				await session.sessionWriter.appendCustomMessageEntry("note", "an extension note", true);
+				await session.sessionWriter.appendCustomMessageEntry("note", "an extension note", true, {
+					toolCallId: "call-1",
+				});
+				await session.sessionWriter.appendCustomMessageEntry("lsp_diagnostics", "Unmatched finding", true, {
+					toolCallId: "missing-call",
+				});
 				await session.sessionWriter.appendMessage(assistant(session, [{ type: "text", text: "Done." }]));
 			},
 		});
-		const shown = await waitForScreen(tui, "Worked for", "an extension note", "Done.");
+		const shown = await waitForScreen(tui, "Worked for", "an extension note", "Unmatched finding", "Done.");
 		expect(shown).not.toContain("echo alpha");
 	});
 
