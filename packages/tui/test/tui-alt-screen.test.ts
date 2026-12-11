@@ -2256,6 +2256,33 @@ describe("fullscreen row shifts", () => {
 		}
 	});
 
+	it("shifts partially reusable rows only when UTF-8 savings exceed command bytes", async () => {
+		// Reusing the first row costs an extra repaint of the exposed final x.
+		// The row controls cancel out, leaving 1, 19 or 20 bytes saved before the 19-byte shift.
+		const commands = "\x1b[1;4r\x1b[1;1H\x1b[2S\x1b[r";
+		for (const [reused, shift] of [
+			["é", false],
+			["é".repeat(10), false],
+			[`${"é".repeat(10)}z`, true],
+		] as const) {
+			const terminal = new RecordingTerminal(40, 4);
+			const tui = new TuiAltScreen(terminal);
+			const lines = ["a", "x", reused, "x", "b", "x"];
+			tui.setLayoutRoot(new ScrollView(new ListRow(lines), { primary: true, scrollbar: "hidden" }));
+			startWithTerm(tui, "xterm");
+			try {
+				tui.renderNow();
+				tui.scrollBy(2);
+				const output = paint(tui, terminal);
+				if (shift) assert.ok(output.includes(commands));
+				else assert.doesNotMatch(output, margins);
+				assert.deepStrictEqual(await terminal.flushAndGetViewport(), lines.slice(2));
+			} finally {
+				tui.stop({ preserveScreen: true });
+			}
+		}
+	});
+
 	it("skips shifts for multiplexers, unknown terminals, unchanged rows and visible graphics", () => {
 		const cases: [string, NodeJS.ProcessEnv, string[], string][] = [
 			["unknown", {}, numberedLines, ""],

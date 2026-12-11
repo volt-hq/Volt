@@ -63,6 +63,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	flushTuiProfiles,
 	fuzzyFilter,
 	HStack,
 	isKeyRelease,
@@ -71,6 +72,7 @@ import {
 	Loader,
 	Markdown,
 	ProcessTerminal,
+	prepareTuiHandoff,
 	renderStyledText,
 	Spacer,
 	sanitizeText,
@@ -210,6 +212,7 @@ import {
 	MAX_PROMPT_IMAGE_ATTACHMENTS,
 	mayAttachImages,
 } from "./prompt-image-attachments.ts";
+import { pauseForHandoff } from "./terminal-handoff.ts";
 import { terminalTitle } from "./terminal-title.ts";
 import { createClientIntentSink } from "./ui-node/intents.ts";
 import { PanelFocus, UiPanels } from "./ui-node/panels.ts";
@@ -1429,7 +1432,7 @@ export class InteractiveMode {
 		} catch (error) {
 			const cleanupErrors: unknown[] = [];
 			try {
-				this.stop();
+				await this.finish();
 			} catch (cleanupError) {
 				cleanupErrors.push(cleanupError);
 			}
@@ -2590,7 +2593,7 @@ export class InteractiveMode {
 		stopThemeWatcher();
 		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
 		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
-		this.stop();
+		await this.finish();
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
 		process.stderr.write(`${prefix}: ${message}\n`);
@@ -3520,7 +3523,7 @@ export class InteractiveMode {
 		// Register app action handlers
 		this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
 		this.defaultEditor.onCtrlD = () => this.handleCtrlD();
-		this.defaultEditor.onAction("app.suspend", () => this.handleCtrlZ());
+		this.defaultEditor.onAction("app.suspend", () => this.runKeyAction(() => this.handleCtrlZ()));
 		this.defaultEditor.onAction("app.thinking.cycle", () => this.runKeyAction(() => this.cycleThinkingLevel()));
 		this.defaultEditor.onAction("app.mode.toggle", () => this.runKeyAction(() => this.toggleAgentMode()));
 		this.defaultEditor.onAction("app.model.cycleForward", () => this.runKeyAction(() => this.cycleModel("forward")));
@@ -4524,7 +4527,7 @@ export class InteractiveMode {
 			await rememberActiveProfile();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
-			await this.flushStdout();
+			await Promise.all([this.flushStdout(), flushTuiProfiles()]);
 			process.exit(0);
 		}
 
@@ -4552,7 +4555,7 @@ export class InteractiveMode {
 			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}
 
-		await this.flushStdout();
+		await Promise.all([this.flushStdout(), flushTuiProfiles()]);
 		process.exit(0);
 	}
 
@@ -4669,11 +4672,13 @@ export class InteractiveMode {
 		this.signalCleanupHandlers = [];
 	}
 
-	private handleCtrlZ(): void {
+	private async handleCtrlZ(): Promise<void> {
 		if (process.platform === "win32") {
 			this.showStatus("Suspend to background is not supported on Windows");
 			return;
 		}
+
+		if (this.isShuttingDown || !(await pauseForHandoff(this.ui)) || this.isShuttingDown) return;
 
 		// Keep the event loop alive while suspended. Without this, stopping the TUI
 		// can leave Node with no ref'ed handles, causing the process to exit on fg
@@ -4686,22 +4691,21 @@ export class InteractiveMode {
 		process.on("SIGINT", ignoreSigint);
 
 		// Set up handler to restore TUI when resumed
-		process.once("SIGCONT", () => {
+		const resume = () => {
 			clearInterval(suspendKeepAlive);
 			process.removeListener("SIGINT", ignoreSigint);
 			this.ui.start();
 			this.ui.requestRender(true);
-		});
+		};
+		process.once("SIGCONT", resume);
 
 		try {
-			// Stop the TUI (restore terminal to normal mode without printing a fullscreen transcript).
-			this.ui.stop({ preserveScreen: this.ui.mode === "fullscreen" });
-
 			// Send SIGTSTP to process group (pid=0 means all processes in group)
 			process.kill(0, "SIGTSTP");
 		} catch (error) {
 			clearInterval(suspendKeepAlive);
 			process.removeListener("SIGINT", ignoreSigint);
+			process.removeListener("SIGCONT", resume);
 			throw error;
 		}
 	}
@@ -8265,6 +8269,16 @@ export class InteractiveMode {
 			await this.sessions.compact(customInstructions);
 		} catch {
 			// The compaction's end reports how it failed.
+		}
+	}
+
+	/** Controlled exits outside shutdown(), which already drains Kitty key releases. */
+	async finish(): Promise<void> {
+		try {
+			if (this.isInitialized) await prepareTuiHandoff(this.ui.terminal);
+		} finally {
+			this.stop();
+			await flushTuiProfiles();
 		}
 	}
 

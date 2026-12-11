@@ -77,9 +77,12 @@ export class Loader extends Text {
 		if (this.frames.length <= 1) {
 			return;
 		}
-		let lastTick = this.ui && tuiProfiles.has(this.ui.terminal) ? performance.now() : undefined;
+		let profile = this.ui ? tuiProfiles.get(this.ui.terminal) : undefined;
+		let lastTick = profile ? performance.now() : undefined;
 		this.intervalId = setInterval(() => {
-			if (this.ui) lastTick = tuiProfiles.get(this.ui.terminal)?.loaderTick(lastTick, this.intervalMs);
+			const current = this.ui ? tuiProfiles.get(this.ui.terminal) : undefined;
+			lastTick = current?.loaderTick(current === profile ? lastTick : undefined, this.intervalMs);
+			profile = current;
 			this.currentFrame = (this.currentFrame + 1) % this.frames.length;
 			this.updateDisplay();
 		}, this.intervalMs);

@@ -2,7 +2,9 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TuiStopOptions } from "@hansjm10/volt-tui";
+import * as tui from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
 import { type ExternalEditorScratch, editInExternalEditor } from "../../../src/modes/interactive/external-editor.ts";
 
 type UiCall = { stop: TuiStopOptions | undefined } | "start" | { requestRender: boolean | undefined };
@@ -12,6 +14,7 @@ function recordingUi(mode: "regular" | "fullscreen") {
 	return {
 		calls,
 		ui: {
+			terminal: new VirtualTerminal(),
 			mode,
 			stop: (options?: TuiStopOptions) => {
 				calls.push({ stop: options });
@@ -69,7 +72,14 @@ describe("issue #1267 external editor launch", () => {
 		const { ui, calls } = recordingUi("regular");
 		const command = editorCommand('writeFileSync(file, readFileSync(file, "utf8") + " edited\\n");');
 
-		expect(await editInExternalEditor(ui, command, "draft", scratch)).toBe("draft edited");
+		const pending = Promise.withResolvers<void>();
+		const prepare = vi.spyOn(tui, "prepareTuiHandoff").mockReturnValue(pending.promise);
+		const result = editInExternalEditor(ui, command, "draft", scratch);
+		expect(prepare).toHaveBeenCalledExactlyOnceWith(ui.terminal);
+		expect(calls).toEqual([]);
+		expect(announced).toBe("");
+		pending.resolve();
+		expect(await result).toBe("draft edited");
 
 		expect(announced).toContain("Volt will resume when the editor exits.");
 		expect(announced).not.toContain("Pi ");

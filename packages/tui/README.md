@@ -910,17 +910,34 @@ To diagnose lag after startup, run from the repository root:
 VOLT_TUI_PROFILE=1 ./volt-test.sh --tui-mode fullscreen
 ```
 
-Scroll for a few seconds before and during the slow workload. Compare those windows in `~/.volt/agent/tui-profile-<pid>.jsonl` (or the configured agent/log directory). Each renderer appends a summary about once a second and when it stops. Profiling is off by default and records no input, prompts, or terminal contents. Leave `VOLT_TUI_WRITE_LOG` off while profiling: its synchronous file writes affect the measurements.
+Scroll for a few seconds before and during the slow workload. Compare those windows in `~/.volt/agent/tui-profile-<pid>.jsonl` (or the configured agent/log directory). Volt creates the directory if needed. Each renderer queues a summary about once a second and when it stops. Writes to the same file stay in order across renderer switches. If a write is still pending, the next periodic window grows rather than queuing more writes. Profiling is off by default and records no input, prompts, or terminal contents. Leave `VOLT_TUI_WRITE_LOG` off while profiling: its synchronous file writes affect the measurements.
 
 Each line has a UTC end time (`at`), `mode`, elapsed `windowMs`, CPU time for the TUI process only (`cpuMs`), and the renderer's cumulative `getRenderMetrics()` counters (`totals`). Timings are per window, in milliseconds, with `count` and, when nonempty, `p50`, `p95`, and `max`:
 
-- `loopLateMs`: event-loop sampling delay beyond the 10 ms sampling interval. `loaderLateMs`: how late animated loader ticks ran relative to their configured interval (80 ms for **Working**).
+- `loopLateMs`: event-loop sampling delay beyond the 10 ms sampling interval. `loaderLateMs`: how late animated loader ticks ran relative to their configured interval (80 ms for **Working**). A loader that survives a restart or mode switch starts a new baseline on its first tick, excluding time spent suspended.
 - `frameMs`: time in the renderer, including synchronous `writeMs` calls for frame output. Neither measures when the terminal actually paints pixels.
-- `terminalRttMs`: round trip from sending a terminal status query (`CSI 5 n`) to processing its reply. This includes transport (such as SSH), terminal processing and local event-loop delay, not screen presentation. A multiplexer such as tmux may answer locally, excluding the SSH hop. For an SSH measurement, run Volt directly in the SSH session outside a remote multiplexer.
+- `terminalRttMs`: round trip from sending a terminal status query (`CSI 5 n`) to processing its reply. If you switch renderers while a query is outstanding, the window that receives the reply records the full trip from the original send. This includes transport (such as SSH), terminal processing and local event-loop delay, not screen presentation. A multiplexer such as tmux may answer locally, excluding the SSH hop. For an SSH measurement, run Volt directly in the SSH session outside a remote multiplexer.
 - `terminalRttPendingMs`: age of an outstanding query, present only while waiting. Volt sends at most four queries per second and waits for a reply before sending another. A growing pending age with no samples can mean the terminal does not answer, not that latency is zero.
-- `scrollToFrameMs` and `inputToFrameMs`: from handling a fullscreen scroll or focused-component input to the end of the next frame. Coalesced events count once, from the oldest event of each kind. These exclude time before Volt receives input. Regular mode's native scrollback is outside Volt.
+- `scrollToFrameMs` and `inputToFrameMs`: from handling a fullscreen scroll (including a scrollbar drag that moves the viewport) or focused-component input to the end of the next frame. Coalesced events count once, from the oldest event of each kind. These exclude time before Volt receives input. Regular mode's native scrollback is outside Volt.
 
 If the spinner stalls but frames stay fast, check `loopLateMs.max` and `cpuMs` for the same window. If frames are slow, compare `writeMs` with `frameMs` before attributing the cost to layout.
+
+#### Handing off the terminal
+
+Before launching an editor, suspending, or returning to the shell, wait for any pending status reply **while stdin is still attached**. If you already call `await tui.terminal.drainInput()` to drain keyboard releases on exit, `ProcessTerminal` handles the status reply there too. Do not drain just to switch renderers on the same terminal.
+
+```typescript
+import { flushTuiProfiles, prepareTuiHandoff } from "@hansjm10/volt-tui";
+
+await prepareTuiHandoff(tui.terminal);
+tui.stop({ preserveScreen: tui.mode === "fullscreen" });
+// The terminal is restored now. Before calling process.exit():
+await flushTuiProfiles();
+```
+
+`prepareTuiHandoff` stops new queries. With `ProcessTerminal` it waits only if a query is pending, for at most one second. A later reply can still reach the next program. After a timeout, Volt sends no further probes on that input stream until it receives and discards the stale reply. Other metrics continue normally.
+
+`stop()` stays synchronous. `flushTuiProfiles()` waits for already queued writes, not future windows. Disk errors don't prevent terminal restoration. An emergency exit may lose queued samples.
 
 ### Debug logging
 

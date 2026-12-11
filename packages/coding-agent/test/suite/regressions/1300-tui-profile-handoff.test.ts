@@ -1,0 +1,102 @@
+import fs from "node:fs/promises";
+import { join } from "node:path";
+import * as tui from "@hansjm10/volt-tui";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
+import { selectSession } from "../../../src/cli/session-picker.ts";
+import { initTheme, stopThemeWatcher } from "../../../src/core/theme/runtime.ts";
+import { createHarness } from "../harness.ts";
+import { createTuiHarness } from "../tui-harness.ts";
+
+const terminals = vi.hoisted(() => [] as VirtualTerminal[]);
+vi.mock("@hansjm10/volt-tui", async (original) => {
+	function ProcessTerminal() {
+		const terminal = new VirtualTerminal();
+		terminals.push(terminal);
+		return terminal;
+	}
+	return { ...(await original<typeof tui>()), ProcessTerminal };
+});
+
+afterEach(() => {
+	terminals.length = 0;
+	vi.restoreAllMocks();
+	vi.unstubAllEnvs();
+});
+
+describe("#1300 profile handoff", () => {
+	it("finishes the picker only once and waits for the profile before returning", async () => {
+		const harness = await createHarness();
+		vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.tempDir);
+		initTheme("dark");
+		const reply = Promise.withResolvers<void>();
+		const write = Promise.withResolvers<void>();
+		const prepare = vi.spyOn(tui, "prepareTuiHandoff").mockReturnValue(reply.promise);
+		const flush = vi.spyOn(tui, "flushTuiProfiles").mockReturnValue(write.promise);
+		try {
+			const result = selectSession(
+				async () => [],
+				async () => [],
+				undefined,
+			);
+			const terminal = terminals[0]!;
+			const stop = vi.spyOn(terminal, "stop");
+			let returned = false;
+			void result.then(() => {
+				returned = true;
+			});
+			terminal.sendInput("\x1b");
+			terminal.sendInput("\x1b");
+			await vi.waitFor(() => expect(prepare).toHaveBeenCalledExactlyOnceWith(terminal));
+			expect(stop).not.toHaveBeenCalled();
+			reply.resolve();
+			await vi.waitFor(() => expect(flush).toHaveBeenCalledOnce());
+			expect(stop).toHaveBeenCalledOnce();
+			expect(returned).toBe(false);
+			write.resolve();
+			await expect(result).resolves.toBeNull();
+		} finally {
+			reply.resolve();
+			write.resolve();
+			stopThemeWatcher();
+			await harness.cleanup();
+		}
+	});
+
+	it("restores stdin before waiting for disk and flushes before process.exit on /quit", async () => {
+		const harness = await createTuiHarness();
+		vi.stubEnv("VOLT_TUI_PROFILE", "1");
+		const release = Promise.withResolvers<void>();
+		try {
+			const mode = await harness.startMode();
+			const stop = vi.spyOn(mode.terminal, "stop");
+			const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+				throw new Error("exit intercepted");
+			});
+			const file = join(harness.tempDir, `tui-profile-${process.pid}.jsonl`);
+			const append = fs.appendFile;
+			const entered = vi.fn();
+			vi.spyOn(fs, "appendFile").mockImplementation(async (...args) => {
+				if (args[0] === file) {
+					entered();
+					await release.promise;
+				}
+				await append(...args);
+			});
+			const quit = mode.submit("/quit");
+			await vi.waitFor(() => {
+				expect(stop).toHaveBeenCalledOnce();
+				expect(entered).toHaveBeenCalled();
+			});
+			expect(exit).not.toHaveBeenCalled();
+			release.resolve();
+			await quit;
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+			expect(await fs.readFile(file, "utf8")).toContain('"mode":"regular"');
+		} finally {
+			release.resolve();
+			await tui.flushTuiProfiles();
+			await harness.cleanup();
+		}
+	});
+});

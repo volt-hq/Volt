@@ -1150,6 +1150,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				);
 				const scrollTop =
 					maxThumbOffset === 0 ? 0 : Math.round((thumbOffset / maxThumbOffset) * geometry.maxScrollTop);
+				if (scrollTop !== this.scrollbarDrag.scroller.scrollTop) tuiProfiles.get(this.terminal)?.scroll();
 				this.scrollbarDrag.scroller.scrollTo(scrollTop);
 			}
 			return true;

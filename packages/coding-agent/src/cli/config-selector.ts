@@ -13,6 +13,7 @@ import { initTheme, stopThemeWatcher } from "../core/theme/runtime.ts";
 import { ConfigSelectorComponent } from "../modes/interactive/components/config-selector.ts";
 import { ExtensionSettingsComponent, extensionDetail } from "../modes/interactive/components/extension-settings.ts";
 import { isLocalPath } from "../utils/paths.ts";
+import { finishCliTui } from "./finish-tui.ts";
 
 export interface ConfigSelectorOptions {
 	resolvedPaths: ResolvedPaths;
@@ -59,28 +60,15 @@ export async function selectConfig(options: ConfigSelectorOptions): Promise<void
 	const permissionStore = new ExtensionPermissionStore(options.agentDir);
 	const { settingsManager } = options;
 
-	return new Promise((resolve) => {
-		const ui = new TuiMainScreen(new ProcessTerminal());
-		let resolved = false;
-
+	const ui = new TuiMainScreen(new ProcessTerminal());
+	const result = await new Promise<"close" | "exit">((resolve) => {
 		const selector: ConfigSelectorComponent = new ConfigSelectorComponent(
 			options.resolvedPaths,
 			settingsManager,
 			options.cwd,
 			options.agentDir,
-			() => {
-				if (!resolved) {
-					resolved = true;
-					ui.stop();
-					stopThemeWatcher();
-					resolve();
-				}
-			},
-			() => {
-				ui.stop();
-				stopThemeWatcher();
-				process.exit(0);
-			},
+			() => resolve("close"),
+			() => resolve("exit"),
 			() => ui.requestRender(),
 			ui.terminal.rows,
 			{
@@ -116,4 +104,7 @@ export async function selectConfig(options: ConfigSelectorOptions): Promise<void
 		ui.setFocus(selector.getResourceList());
 		ui.start();
 	});
+	await finishCliTui(ui);
+	stopThemeWatcher();
+	if (result === "exit") process.exit(0);
 }

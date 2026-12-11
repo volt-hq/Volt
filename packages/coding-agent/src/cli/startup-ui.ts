@@ -18,6 +18,7 @@ import {
 	FirstTimeSetupComponent,
 	type FirstTimeSetupResult,
 } from "../modes/interactive/components/first-time-setup.ts";
+import { finishCliTui } from "./finish-tui.ts";
 
 const OFFICIAL_PACKAGE_NAME = "@hansjm10/volt-coding-agent";
 const OFFICIAL_APP_NAME = "volt";
@@ -168,7 +169,7 @@ export class StartupTerminal implements HostPromptDialogs {
 				signal?.removeEventListener("abort", close);
 				this.closeShown = undefined;
 				component.dispose();
-				this.stopped = clearStartupTui(ui).then(() => ui.stop());
+				this.stopped = clearStartupTui(ui).then(() => finishCliTui(ui));
 				resolve(outcome);
 			};
 			const close = (): void => settle({ kind: "dismissed" });
@@ -246,7 +247,7 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 				await settingsManager.flush();
 			}
 			await clearStartupTui(ui);
-			ui.stop();
+			await finishCliTui(ui);
 			resolve();
 		};
 

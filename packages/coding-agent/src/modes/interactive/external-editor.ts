@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { TUI } from "@hansjm10/volt-tui";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
+import { pauseForHandoff } from "./terminal-handoff.ts";
 
 /** Where the draft file lives while the editor runs. */
 export interface ExternalEditorScratch {
@@ -36,7 +37,7 @@ export function externalEditorCommand(): string | undefined {
  * created; the TUI is then left running.
  */
 export async function editInExternalEditor(
-	ui: Pick<TUI, "mode" | "stop" | "start" | "requestRender">,
+	ui: Pick<TUI, "terminal" | "mode" | "stop" | "start" | "requestRender">,
 	editorCommand: string,
 	text: string,
 	scratch: ExternalEditorScratch = temporaryScratch,
@@ -57,8 +58,8 @@ export async function editInExternalEditor(
 		}
 
 		// Release the terminal without printing a fullscreen transcript.
-		ui.stop({ preserveScreen: ui.mode === "fullscreen" });
-		stopped = true;
+		stopped = await pauseForHandoff(ui);
+		if (!stopped) return undefined;
 
 		// Split by space to support editor arguments (e.g., "code --wait").
 		const [editor, ...editorArgs] = editorCommand.split(" ");

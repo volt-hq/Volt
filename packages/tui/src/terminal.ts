@@ -1,11 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { setKittyProtocolActive } from "./keys.ts";
 import { loadNativeAddon } from "./native-loader.ts";
 import { isNativeModifierPressed } from "./native-modifiers.ts";
 import { StdinBuffer } from "./stdin-buffer.ts";
-import { tuiProfiles } from "./tui-profile.ts";
 
 const moduleUrl: string | undefined = import.meta.url;
 
@@ -240,6 +240,96 @@ export interface Terminal {
 	onDeviceAttributes?: (attributes: readonly number[]) => void;
 }
 
+// Device Status Reports have no request ID. A renderer can stop and start
+// between a query and its reply, even with a new wrapper around the same stdin.
+const probes = new WeakMap<object, TerminalProbe>();
+
+/** Stop probing and let an in-flight reply arrive before giving another program stdin. */
+export function prepareTuiHandoff(terminal: Terminal): Promise<void> {
+	const probe = probes.get(terminal instanceof ProcessTerminal ? process.stdin : terminal);
+	return probe?.prepareHandoff(terminal) ?? Promise.resolve();
+}
+
+export class TerminalProbe {
+	private timer: NodeJS.Timeout | undefined;
+	private sentAt: number | "expired" | undefined;
+	private handoff: Promise<void> | undefined;
+	private fragment = "";
+	private onReply: ((ms: number) => void) | undefined;
+
+	static for(terminal: Terminal): TerminalProbe {
+		const key = terminal instanceof ProcessTerminal ? process.stdin : terminal;
+		let probe = probes.get(key);
+		if (!probe) {
+			probe = new TerminalProbe();
+			probes.set(key, probe);
+		}
+		return probe;
+	}
+
+	start(terminal: Terminal, onReply: (ms: number) => void): void {
+		this.pause();
+		this.onReply = onReply;
+		this.timer = setInterval(() => {
+			if (this.sentAt !== undefined) return;
+			this.sentAt = performance.now();
+			terminal.write("\x1b[5n");
+		}, 250).unref();
+	}
+
+	pause(): void {
+		clearInterval(this.timer);
+		this.timer = undefined;
+	}
+
+	detach(): void {
+		this.pause();
+		this.onReply = undefined;
+	}
+
+	prepareHandoff(terminal: Terminal): Promise<void> {
+		this.pause();
+		if (this.handoff) return this.handoff;
+		if (this.pendingMs === undefined) return Promise.resolve();
+		this.handoff = terminal.drainInput(1000, 0).finally(() => {
+			this.expirePending();
+			this.handoff = undefined;
+		});
+		return this.handoff;
+	}
+
+	expirePending(): void {
+		// A reply may still arrive after resume. Don't time it or send another
+		// indistinguishable query until it arrives.
+		if (this.sentAt !== undefined) this.sentAt = "expired";
+	}
+
+	get pendingMs(): number | undefined {
+		return typeof this.sentAt === "number" ? Math.round(performance.now() - this.sentAt) : undefined;
+	}
+
+	// StdinBuffer can time out before the final byte. Retain only a possible
+	// response, never a lone Escape or arbitrary input from the previous UI.
+	holdPrefix(data: string): boolean {
+		if (this.sentAt === undefined || !/^\x1b\[[03]?$/.test(data)) return false;
+		this.fragment = data;
+		return true;
+	}
+
+	takePrefix(): string {
+		const prefix = this.fragment;
+		this.fragment = "";
+		return prefix;
+	}
+
+	consume(data: string): boolean {
+		if (data !== "\x1b[0n" && data !== "\x1b[3n") return false;
+		if (typeof this.sentAt === "number") this.onReply?.(performance.now() - this.sentAt);
+		this.sentAt = undefined;
+		return true;
+	}
+}
+
 /**
  * Real terminal using process.stdin/stdout
  */
@@ -346,8 +436,7 @@ export class ProcessTerminal implements Terminal {
 	private setupStdinBuffer(): void {
 		this.stdinBuffer = new StdinBuffer({ escapeTimeout: resolveEscapeTimeoutMs() });
 
-		// Forward individual sequences to the input handler
-		this.stdinBuffer.on("data", (sequence) => {
+		const dispatch = (sequence: string) => {
 			const negotiationSequence = this.readKeyboardProtocolNegotiationSequence(sequence);
 			if (negotiationSequence === "pending") {
 				this.scheduleKeyboardProtocolNegotiationBufferFlush();
@@ -358,10 +447,26 @@ export class ProcessTerminal implements Terminal {
 			}
 
 			this.forwardInputSequence(sequence);
+		};
+
+		this.stdinBuffer.on("data", (sequence) => {
+			const probe = probes.get(process.stdin);
+			if (probe) {
+				const prefix = probe.takePrefix();
+				if (prefix) {
+					const joined = prefix + sequence;
+					if (probe.consume(joined) || probe.holdPrefix(joined)) return;
+					dispatch(prefix);
+				}
+				if (probe.consume(sequence) || probe.holdPrefix(sequence)) return;
+			}
+			dispatch(sequence);
 		});
 
 		// Re-wrap paste content with bracketed paste markers for existing editor handling
 		this.stdinBuffer.on("paste", (content) => {
+			const prefix = probes.get(process.stdin)?.takePrefix();
+			if (prefix) this.forwardInputSequence(prefix);
 			if (this.inputHandler) {
 				this.inputHandler(`\x1b[200~${content}\x1b[201~`);
 			}
@@ -547,7 +652,16 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	async drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
+	private draining: Promise<void> | undefined;
+
+	drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
+		this.draining ??= this.drain(maxMs, idleMs).finally(() => {
+			this.draining = undefined;
+		});
+		return this.draining;
+	}
+
+	private async drain(maxMs: number, idleMs: number): Promise<void> {
 		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
 		this.clearKeyboardProtocolNegotiationBuffer();
 		if (shouldDisableKittyProtocol) {
@@ -561,30 +675,31 @@ export class ProcessTerminal implements Terminal {
 		this.disableModifyOtherKeys();
 
 		// Don't send another status query while returning the terminal to the shell.
-		const profile = tuiProfiles.get(this);
-		profile?.stopProbing();
+		const probe = probes.get(process.stdin);
+		probe?.pause();
 		const previousHandler = this.inputHandler;
-		this.inputHandler = profile ? (data) => profile.consumeStatus(data) : undefined;
+		this.inputHandler = undefined;
 
-		let lastDataTime = Date.now();
+		const done = Promise.withResolvers<void>();
+		const deadline = setTimeout(done.resolve, maxMs);
+		let idle: NodeJS.Timeout | undefined;
+		// This listener runs after StdinBuffer has consumed any reply. A pending
+		// probe needs the full handoff budget, regardless of when it was sent.
 		const onData = () => {
-			lastDataTime = Date.now();
+			if (probe?.pendingMs !== undefined) return;
+			clearTimeout(idle);
+			if (idleMs === 0) done.resolve();
+			else idle = setTimeout(done.resolve, idleMs);
 		};
-
 		process.stdin.on("data", onData);
-		const endTime = Date.now() + maxMs;
-
 		try {
-			while (true) {
-				const now = Date.now();
-				const timeLeft = endTime - now;
-				if (timeLeft <= 0) break;
-				const pendingMs = profile?.pendingRttMs;
-				if (now - lastDataTime >= idleMs && (pendingMs === undefined || pendingMs >= maxMs)) break;
-				await new Promise((resolve) => setTimeout(resolve, Math.min(idleMs, timeLeft)));
-			}
+			onData();
+			await done.promise;
 		} finally {
+			clearTimeout(deadline);
+			clearTimeout(idle);
 			process.stdin.removeListener("data", onData);
+			probe?.expirePending();
 			this.inputHandler = previousHandler;
 		}
 	}
@@ -621,6 +736,7 @@ export class ProcessTerminal implements Terminal {
 
 		// Clean up StdinBuffer
 		if (this.stdinBuffer) {
+			probes.get(process.stdin)?.holdPrefix(this.stdinBuffer.getBuffer());
 			this.stdinBuffer.destroy();
 			this.stdinBuffer = undefined;
 		}

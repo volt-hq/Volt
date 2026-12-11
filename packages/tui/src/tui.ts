@@ -15,7 +15,7 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import type { Terminal } from "./terminal.ts";
+import { type Terminal, TerminalProbe } from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -424,6 +424,7 @@ export abstract class TuiBase extends Container implements TUI {
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
 	private terminalStarted = false;
+	private probe: TerminalProbe | undefined;
 	private programStatus: ProgramStatus | undefined;
 	/** The OSC 7501 report last written, the clear included; none before the first. */
 	private programStatusWritten: string | undefined;
@@ -901,7 +902,10 @@ export abstract class TuiBase extends Container implements TUI {
 		this.queryCellSize();
 		const { VOLT_TUI_PROFILE } = process.env;
 		if (VOLT_TUI_PROFILE === "1" && !tuiProfiles.has(this.terminal)) {
-			tuiProfiles.set(this.terminal, new TuiProfile(this, this.logDirectory));
+			this.probe = TerminalProbe.for(this.terminal);
+			const profile = new TuiProfile(this, this.logDirectory, this.probe);
+			tuiProfiles.set(this.terminal, profile);
+			this.probe.start(this.terminal, (ms) => profile.roundTrip(ms));
 		}
 		this.requestRender();
 	}
@@ -1049,6 +1053,8 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.stopped) return;
 		this.stopped = true;
 		this.terminalStarted = false;
+		this.probe?.detach();
+		this.probe = undefined;
 		tuiProfiles.get(this.terminal)?.stop();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
@@ -1188,7 +1194,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private handleTerminalInput(data: string): void {
-		if (tuiProfiles.get(this.terminal)?.consumeStatus(data)) return;
+		if (this.probe?.consume(data)) return;
 		if (this.consumeOsc11BackgroundResponse(data)) {
 			return;
 		}
