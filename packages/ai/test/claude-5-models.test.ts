@@ -101,7 +101,7 @@ describe("Claude Opus 5 and Claude Sonnet 5", () => {
 });
 
 describe("GitHub Copilot Claude 5 routing", () => {
-	it.each(["claude-opus-5.5", "claude-sonnet-5", "claude-fable-5"] as const)(
+	it.each(["claude-opus-5.5", "claude-sonnet-5", "claude-fable-5.1"] as const)(
 		"routes %s through Anthropic Messages",
 		(modelId) => {
 			const model = getModel("github-copilot", modelId);
