@@ -1,6 +1,6 @@
 import type { AssistantMessage } from "@hansjm10/volt-ai";
 import { describe, expect, test } from "vitest";
-import { initTheme, theme } from "../src/core/theme/runtime.ts";
+import { getMarkdownTheme, initTheme, theme } from "../src/core/theme/runtime.ts";
 import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
@@ -139,5 +139,78 @@ describe("AssistantMessageComponent", () => {
 		expect(rendered.includes(OSC133_ZONE_START)).toBe(false);
 		expect(rendered.includes(OSC133_ZONE_END)).toBe(false);
 		expect(rendered.includes(OSC133_ZONE_FINAL)).toBe(false);
+	});
+
+	/** A markdown theme that counts the code blocks it is asked to highlight. */
+	function countingMarkdownTheme() {
+		let highlighted = 0;
+		return {
+			theme: {
+				...getMarkdownTheme(),
+				highlightCode: (code: string) => {
+					highlighted += 1;
+					return code.split("\n");
+				},
+			},
+			highlighted: () => highlighted,
+		};
+	}
+
+	// Issue #1269: every streaming update rebuilt the message and rendered all of it again.
+	test("renders only what changed when a streaming message grows", () => {
+		initTheme("dark");
+		const counting = countingMarkdownTheme();
+		const thinking = { type: "thinking" as const, thinking: "Considering the options." };
+		// The code block is already followed by text: a block's spacing depends on what follows it,
+		// so it renders once more when its first follower arrives.
+		let text = "Here is the code:\n\n```ts\nconst value = 1;\n```\n\nIt";
+		const component = new AssistantMessageComponent(undefined, false, counting.theme);
+		component.updateContent(createAssistantMessage([thinking, { type: "text", text }]));
+		component.render(60);
+		expect(counting.highlighted()).toBe(1);
+
+		for (const delta of [" adds ", "nothing yet.\n\n", "A second paragraph follows."]) {
+			text += delta;
+			component.updateContent(createAssistantMessage([thinking, { type: "text", text }]));
+			component.render(60);
+		}
+		// The finished code block is not highlighted again for the three later updates.
+		expect(counting.highlighted()).toBe(1);
+
+		const fresh = new AssistantMessageComponent(
+			createAssistantMessage([thinking, { type: "text", text }]),
+			false,
+			countingMarkdownTheme().theme,
+		);
+		expect(component.render(60).lines).toEqual(fresh.render(60).lines);
+	});
+
+	test("renders a block again after a theme change invalidates the message", () => {
+		initTheme("dark");
+		const counting = countingMarkdownTheme();
+		const message = createAssistantMessage([{ type: "text", text: "```ts\nconst value = 1;\n```" }]);
+		const component = new AssistantMessageComponent(message, false, counting.theme);
+		component.render(60);
+		component.invalidate();
+		component.render(60);
+		expect(counting.highlighted()).toBe(2);
+	});
+
+	test("shows a block's new text when its content index is reused", () => {
+		initTheme("dark");
+		const component = new AssistantMessageComponent();
+		component.updateContent(
+			createAssistantMessage([
+				{ type: "thinking", thinking: "first thought" },
+				{ type: "text", text: "first answer" },
+			]),
+		);
+		component.render(60);
+		// A different message arrives with the kinds swapped and one block fewer.
+		component.updateContent(createAssistantMessage([{ type: "text", text: "replacement answer" }]));
+		const rendered = stripAnsi(component.render(60).lines.join("\n"));
+		expect(rendered).toContain("replacement answer");
+		expect(rendered).not.toContain("first thought");
+		expect(rendered).not.toContain("first answer");
 	});
 });

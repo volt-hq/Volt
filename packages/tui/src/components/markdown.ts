@@ -83,6 +83,21 @@ interface InlineStyleContext {
 	stylePrefix: string;
 }
 
+/** The finished lines of one top-level block, for the block type that followed it. */
+interface RenderedBlock {
+	readonly type: string;
+	readonly nextType: string | undefined;
+	readonly lines: readonly string[];
+}
+
+function findRenderedBlock(
+	blocks: Map<string, RenderedBlock[]> | undefined,
+	token: Token,
+	nextType: string | undefined,
+): RenderedBlock | undefined {
+	return blocks?.get(token.raw)?.find((block) => block.type === token.type && block.nextType === nextType);
+}
+
 export class Markdown implements Component {
 	private text: string;
 	private paddingX: number; // Left/right padding
@@ -96,6 +111,13 @@ export class Markdown implements Component {
 	private cachedText: string | undefined;
 	private cachedWidth: number | undefined;
 	private cachedLines: string[] | undefined;
+	/**
+	 * The blocks of the last render by their source text. A streamed message grows at its end, so
+	 * the next render reuses every block whose source, following block type, and context are unchanged.
+	 */
+	private renderedBlocks: Map<string, RenderedBlock[]> | undefined;
+	/** What `renderedBlocks` was rendered for: the width, hyperlink support, and the link definitions. */
+	private renderedBlocksContext: string | undefined;
 
 	constructor(
 		text: string,
@@ -115,13 +137,19 @@ export class Markdown implements Component {
 
 	setText(text: string): void {
 		this.text = text;
-		this.invalidate();
+		// Only the assembled output is stale; blocks whose source did not change keep their lines.
+		this.cachedText = undefined;
+		this.cachedWidth = undefined;
+		this.cachedLines = undefined;
 	}
 
+	/** Forget everything rendered: the theme or the default style may render differently now. */
 	invalidate(): void {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.renderedBlocks = undefined;
+		this.renderedBlocksContext = undefined;
 	}
 
 	render(width: number): RenderFrame {
@@ -149,22 +177,61 @@ export class Markdown implements Component {
 		// Parse markdown to HTML-like tokens
 		const tokens = markdownParser.lexer(normalizedText);
 
-		// Convert tokens to styled terminal output
-		const renderedLines: string[] = [];
+		// A block renders the same while the width and the document's link definitions are the same:
+		// a reference link in an earlier paragraph resolves through a definition that may arrive later.
+		const context = `${width}\u0000${getCapabilities().hyperlinks ? 1 : 0}\u0000${JSON.stringify(tokens.links)}`;
+		const previousBlocks = this.renderedBlocksContext === context ? this.renderedBlocks : undefined;
+		const blocks = new Map<string, RenderedBlock[]>();
+		const bgFn = this.defaultTextStyle?.bgColor;
+		const contentLines: string[] = [];
 
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
 			if (!token) continue;
-			const nextToken = tokens[i + 1];
-			const tokenLines = this.renderToken(token, contentWidth, nextToken?.type);
-			for (const tokenLine of tokenLines) {
-				renderedLines.push(tokenLine);
+			const nextType = tokens[i + 1]?.type;
+			let block = findRenderedBlock(blocks, token, nextType);
+			if (!block) {
+				block = findRenderedBlock(previousBlocks, token, nextType) ?? {
+					type: token.type,
+					nextType,
+					lines: this.renderBlock(token, contentWidth, width, nextType),
+				};
+				const sameSource = blocks.get(token.raw);
+				if (sameSource) sameSource.push(block);
+				else blocks.set(token.raw, [block]);
+			}
+			for (const line of block.lines) {
+				contentLines.push(line);
 			}
 		}
+		// Only the blocks of this render are kept, so the cache never outgrows the output.
+		this.renderedBlocks = blocks;
+		this.renderedBlocksContext = context;
 
+		// Add top/bottom padding (empty lines)
+		const emptyLine = " ".repeat(width);
+		const emptyLines: string[] = [];
+		for (let i = 0; i < this.paddingY; i++) {
+			const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
+			emptyLines.push(line);
+		}
+
+		// Combine top padding, content, and bottom padding
+		const result = emptyLines.concat(contentLines, emptyLines);
+
+		// Update cache
+		this.cachedText = this.text;
+		this.cachedWidth = width;
+		this.cachedLines = result;
+
+		return createRenderFrame(result.length > 0 ? result : [""]);
+	}
+
+	/** One top-level block as finished output lines: styled, wrapped, and padded to `width`. */
+	private renderBlock(token: Token, contentWidth: number, width: number, nextTokenType?: string): string[] {
 		// Wrap lines (NO padding, NO background yet)
 		const wrappedLines: string[] = [];
-		for (const line of renderedLines) {
+		for (const line of this.renderToken(token, contentWidth, nextTokenType)) {
 			if (isImageLine(line)) {
 				wrappedLines.push(line);
 			} else {
@@ -197,24 +264,7 @@ export class Markdown implements Component {
 				contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
 			}
 		}
-
-		// Add top/bottom padding (empty lines)
-		const emptyLine = " ".repeat(width);
-		const emptyLines: string[] = [];
-		for (let i = 0; i < this.paddingY; i++) {
-			const line = bgFn ? applyBackgroundToLine(emptyLine, width, bgFn) : emptyLine;
-			emptyLines.push(line);
-		}
-
-		// Combine top padding, content, and bottom padding
-		const result = emptyLines.concat(contentLines, emptyLines);
-
-		// Update cache
-		this.cachedText = this.text;
-		this.cachedWidth = width;
-		this.cachedLines = result;
-
-		return createRenderFrame(result.length > 0 ? result : [""]);
+		return contentLines;
 	}
 
 	/**
