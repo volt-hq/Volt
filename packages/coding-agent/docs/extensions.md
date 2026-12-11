@@ -2113,6 +2113,8 @@ const result = await volt.exec("git", ["status"], { signal, timeout: 5000 });
 // result.stdout, result.stderr, result.code, result.killed
 ```
 
+Each of `stdout` and `stderr` keeps at most `maxOutputBytes` bytes (default 10 MiB). Output past the limit is discarded while the command keeps running, and the result then has `stdoutTruncated: true` or `stderrTruncated: true`. Pass a larger `maxOutputBytes` for a command known to print more.
+
 ### volt.getActiveTools() / volt.getAllTools() / volt.setActiveTools(names)
 
 Manage active tools. This works for both built-in tools and dynamically registered tools. `volt.getActiveTools()` returns the active tool names as `string[]`; `volt.getAllTools()` returns metadata for all configured tools.
