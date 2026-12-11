@@ -56,6 +56,7 @@ import {
 	type JsonValue,
 	type TextContent,
 	type ToolCall,
+	type ToolResultMessage,
 } from "@hansjm10/volt-ai";
 import {
 	type LiveFoldState,
@@ -165,27 +166,36 @@ function diagnosticKey(toolCallId: unknown, trigger: unknown, path: unknown): st
 	return JSON.stringify([toolCallId, trigger, path]);
 }
 
-/** The latest matching call so far. Reusing an ID does not supersede checks of other files. */
+/** The latest successful mutation per ID, trigger and path. A failed retry leaves the earlier check in place. */
 class DiagnosticOrigins {
 	private readonly owners = new Map<string, Turn>();
-	private readonly scripts = new Map<string, Turn>();
+	private batch: readonly ToolCall[] = [];
+	private next = 0;
 
-	record(turn: Turn, call: ToolCall): void {
+	setBatch(calls: readonly ToolCall[]): void {
+		this.batch = calls;
+		this.next = 0;
+	}
+
+	recordResult(turn: Turn, result: ToolResultMessage): void {
+		// Even parallel calls commit results in declaration order. Siblings can share an ID.
+		const call = this.batch[this.next];
+		if (!call || call.id !== result.toolCallId || call.name !== result.toolName) return;
+		this.next++;
 		if (call.name === "run_code") {
-			this.scripts.set(call.id, turn);
+			this.recordScript(turn, call.id, result.details);
 			return;
 		}
-		this.scripts.delete(call.id);
+		if (result.isError) return;
 		const key = diagnosticKey(call.id, call.name, call.arguments.path);
 		if (key !== undefined) this.owners.set(key, turn);
 	}
 
-	/** Only the outer call has a row. Its result records the calls that actually ran, even if the script failed. */
-	recordScript(parentId: string, details: unknown): void {
-		const turn = this.scripts.get(parentId);
-		if (turn === undefined || !isRecord(details) || !Array.isArray(details.calls)) return;
+	/** Only the outer call has a row. Its completed mutations still count if the script later failed. */
+	private recordScript(turn: Turn, parentId: string, details: unknown): void {
+		if (!isRecord(details) || !Array.isArray(details.calls)) return;
 		for (const call of details.calls) {
-			if (!isRecord(call)) continue;
+			if (!isRecord(call) || call.status !== "completed") continue;
 			if (typeof call.seq !== "number" || !Number.isSafeInteger(call.seq) || call.seq <= 0) continue;
 			const key = diagnosticKey(`${parentId}:cm:${call.seq}`, call.tool, call.path);
 			if (key !== undefined) this.owners.set(key, turn);
@@ -211,10 +221,12 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			// Another run starts: the turn of the run before ended, without a reply if it was still open.
 			if (current?.ending === "open") current.ending = "ended";
 			current = undefined;
+			origins.setBatch([]);
 		}
 		if (message?.role === "user") {
 			if (current?.ending === "open") current.ending = "continued";
 			current = undefined;
+			origins.setBatch([]);
 		} else if (message?.role === "assistant") {
 			if (current === undefined) {
 				current = {
@@ -233,24 +245,21 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			current.messages.push({ entryId: entry.id, message });
 			current.end = entry.timestamp;
 			current.ending = "open";
-			let calls = 0;
-			for (const block of message.content) {
-				if (block.type !== "toolCall") continue;
-				origins.record(current, block);
-				calls++;
-			}
-			current.toolCalls += calls;
+			const calls = message.content.filter((block) => block.type === "toolCall");
+			current.toolCalls += calls.length;
 			if (hasThinking(message)) current.thinking = true;
-			if (message.stopReason === "error" || message.stopReason === "aborted") {
+			const stopped = message.stopReason === "error" || message.stopReason === "aborted";
+			origins.setBatch(stopped ? [] : calls);
+			if (stopped) {
 				// Stays current: a retry goes on in this turn.
 				current.ending = "stopped";
-			} else if (calls === 0) {
+			} else if (calls.length === 0) {
 				const text = message.content.some((block) => block.type === "text" && block.text.trim() !== "");
 				current.ending = text ? "reply" : "stopped";
 				current = undefined;
 			}
 		} else if (message?.role === "toolResult" && current !== undefined) {
-			if (message.toolName === "run_code") origins.recordScript(message.toolCallId, message.details);
+			origins.recordResult(current, message);
 			// The call's assistant message, earlier in this turn, counted it.
 			if (entry.type === "message" && toolPresentation(entry.view)?.hidden === true) current.toolCalls--;
 			else if (message.isError) current.failedToolCalls++;

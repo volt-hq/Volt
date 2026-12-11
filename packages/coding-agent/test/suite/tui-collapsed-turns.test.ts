@@ -70,15 +70,24 @@ async function user(session: AgentSession, text: string): Promise<void> {
 	await session.sessionWriter.appendMessage({ role: "user", content: text, timestamp: Date.now() });
 }
 
-async function recordCall(session: AgentSession, tool: ToolCall, details?: JsonValue): Promise<void> {
+async function recordCall(session: AgentSession, tool: ToolCall, details?: JsonValue, isError = false): Promise<void> {
 	await session.sessionWriter.appendMessage(assistant(session, [tool], { stopReason: "toolUse" }));
+	await recordResult(session, tool, details, isError);
+}
+
+async function recordResult(
+	session: AgentSession,
+	tool: ToolCall,
+	details?: JsonValue,
+	isError = false,
+): Promise<void> {
 	await session.sessionWriter.appendMessage({
 		role: "toolResult",
 		toolCallId: tool.id,
 		toolName: tool.name,
-		content: [{ type: "text", text: "ok" }],
+		content: [{ type: "text", text: isError ? "failed" : "ok" }],
 		...(details === undefined ? {} : { details }),
-		isError: false,
+		isError,
 		timestamp: Date.now(),
 	});
 }
@@ -453,6 +462,42 @@ describe("finished turns in fullscreen", () => {
 		expect(expanded.indexOf("Finding in b.ts")).toBeLessThan(expanded.indexOf("Finding in a.ts"));
 	});
 
+	it.each(["edit", "run_code"])("keeps the first finding folded after a failed mutation via %s", async (tool) => {
+		const id = "reused";
+		const path = "a.ts";
+		const { tui } = await start({
+			before: async (session) => {
+				const writer = session.sessionWriter;
+				async function mutate(status: "completed" | "failed"): Promise<void> {
+					if (tool === "edit") {
+						const edit = fauxToolCall("edit", { path, edits: [{ oldText: "x", newText: "y" }] }, { id });
+						await recordCall(session, edit, undefined, status === "failed");
+					} else {
+						await recordCall(session, fauxToolCall("run_code", { code: "// write a.ts" }, { id }), {
+							status: "completed",
+							calls: [{ seq: 1, tool: "write", path, status }],
+						});
+					}
+				}
+				await user(session, "change the file");
+				await mutate("completed");
+				await writer.appendMessage(assistant(session, [{ type: "text", text: "File changed." }]));
+				await user(session, "retry the change");
+				await mutate("failed");
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "First finding", true, {
+					toolCallId: tool === "edit" ? id : `${id}:cm:1`,
+					trigger: tool === "edit" ? "edit" : "write",
+					path,
+				});
+			},
+		});
+		const folded = await waitForScreen(tui, "1 tool call", "File changed.", "retry the change");
+		expect(folded).not.toContain("First finding");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		const expanded = await waitForScreen(tui, "retry the change", "First finding");
+		expect(expanded.indexOf("retry the change")).toBeLessThan(expanded.indexOf("First finding"));
+	});
+
 	it("folds a late finding when an unrelated tool reuses the write ID", async () => {
 		const details = { toolCallId: "reused", path: "a.ts", trigger: "write" };
 		const { tui } = await start({
@@ -559,6 +604,43 @@ describe("finished turns in fullscreen", () => {
 		expect(shown.indexOf("write again")).toBeLessThan(shown.indexOf("1 tool call"));
 		expect(shown.indexOf("1 tool call")).toBeLessThan(shown.indexOf("Wrote again."));
 		expect(shown).not.toContain("New finding");
+	});
+
+	it.each([
+		{ scenario: "a sibling reuses the script ID", sibling: true, isError: false },
+		{ scenario: "the script fails", sibling: false, isError: true },
+	])("folds a completed nested write when $scenario", async ({ sibling, isError }) => {
+		const { tui } = await start({
+			before: async (session) => {
+				const writer = session.sessionWriter;
+				await user(session, "write the file");
+				const script = fauxToolCall("run_code", { code: "// write a.ts" }, { id: "script" });
+				const bash = fauxToolCall("bash", { command: "echo next" }, { id: script.id });
+				const calls = sibling ? [script, bash] : [script];
+				await writer.appendMessage(assistant(session, calls, { stopReason: "toolUse" }));
+				await recordResult(
+					session,
+					script,
+					{
+						status: isError ? "failed" : "completed",
+						calls: [{ seq: 1, tool: "write", path: "a.ts", status: "completed" }],
+					},
+					isError,
+				);
+				if (sibling) await recordResult(session, bash);
+				await writer.appendMessage(assistant(session, [{ type: "text", text: "File written." }]));
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Write finding", true, {
+					toolCallId: "script:cm:1",
+					trigger: "write",
+					path: "a.ts",
+				});
+			},
+		});
+		const folded = await waitForScreen(tui, sibling ? "2 tool calls" : "1 failed", "File written.");
+		expect(folded).not.toContain("Write finding");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		const expanded = await waitForScreen(tui, "File written.", "Write finding");
+		expect(expanded.indexOf("File written.")).toBeLessThan(expanded.indexOf("Write finding"));
 	});
 
 	it("folds nested edit and write reports with run_code but not lookalike IDs", async () => {
