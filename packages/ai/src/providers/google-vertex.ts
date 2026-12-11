@@ -1,66 +1,33 @@
 import {
-	type GenerateContentConfig,
 	type GenerateContentParameters,
 	type GenerateContentResponse,
 	GoogleGenAI,
 	type HttpOptions,
 	ResourceScope,
-	type ThinkingConfig,
-	ThinkingLevel,
 } from "@google/genai";
-import { clampThinkingLevel } from "../models.ts";
 import { createProviderStream } from "../stream/runner.ts";
-import type {
-	Context,
-	Model,
-	ProviderEnv,
-	SimpleStreamOptions,
-	StreamFunction,
-	StreamOptions,
-	ThinkingBudgets,
-	ThinkingLevel as VoltThinkingLevel,
-} from "../types.ts";
+import type { Context, Model, ProviderEnv, SimpleStreamOptions, StreamFunction } from "../types.ts";
 import type { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { getProviderEnvValue } from "../utils/provider-env.ts";
-import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
-import type { GoogleThinkingLevel } from "./google-shared.ts";
 import {
-	convertMessages,
-	convertTools,
+	buildGoogleParams,
+	type GoogleRequestOptions,
 	type GoogleStreamStop,
 	type GoogleUsageReport,
-	getGemini4ThinkingLevel,
-	isGemini4Model,
+	getGoogleSimpleThinking,
 	mapGoogleStopReason,
 	mapGoogleUsage,
-	mapToolChoice,
 	parseGoogleStream,
 } from "./google-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
-export interface GoogleVertexOptions extends StreamOptions {
-	toolChoice?: "auto" | "none" | "any";
-	thinking?: {
-		enabled: boolean;
-		budgetTokens?: number; // -1 for dynamic, 0 to disable
-		level?: GoogleThinkingLevel;
-	};
+export interface GoogleVertexOptions extends GoogleRequestOptions {
 	project?: string;
 	location?: string;
 }
 
 const API_VERSION = "v1";
 const GCP_VERTEX_CREDENTIALS_MARKER = "gcp-vertex-credentials";
-
-const THINKING_LEVEL_MAP: Record<GoogleThinkingLevel, ThinkingLevel> = {
-	THINKING_LEVEL_UNSPECIFIED: ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
-	MINIMAL: ThinkingLevel.MINIMAL,
-	LOW: ThinkingLevel.LOW,
-	MEDIUM: ThinkingLevel.MEDIUM,
-	HIGH: ThinkingLevel.HIGH,
-	// @google/genai 1.52 predates Gemini 4's XHIGH; the SDK forwards thinkingConfig to the API unchanged.
-	XHIGH: "XHIGH" as string as ThinkingLevel,
-};
 
 export const streamGoogleVertex: StreamFunction<"google-vertex", GoogleVertexOptions> = createProviderStream<
 	"google-vertex",
@@ -76,7 +43,8 @@ export const streamGoogleVertex: StreamFunction<"google-vertex", GoogleVertexOpt
 		const client = apiKey
 			? createClientWithApiKey(model, apiKey, options.headers)
 			: createClient(model, resolveProject(options), resolveLocation(options), options.headers, options.env);
-		const payload = buildParams(model, context, options);
+		// Vertex documents prefixMismatchBehavior; the Gemini Developer API does not.
+		const payload = buildGoogleParams(model, context, options, { prefixMismatchBehavior: "DROP" });
 		return {
 			payload,
 			send: async (params) => ({ body: await client.models.generateContentStream(params) }),
@@ -93,40 +61,9 @@ export const streamSimpleGoogleVertex: StreamFunction<"google-vertex", SimpleStr
 	options?: SimpleStreamOptions,
 ): AssistantMessageEventStream => {
 	const base = buildBaseOptions(model, options, undefined);
-	if (!options?.reasoning) {
-		return streamGoogleVertex(model, context, {
-			...base,
-			thinking: { enabled: false },
-		} satisfies GoogleVertexOptions);
-	}
-
-	const clampedReasoning = clampThinkingLevel(model, options.reasoning);
-	if (isGemini4Model(model.id)) {
-		return streamGoogleVertex(model, context, {
-			...base,
-			thinking: { enabled: true, level: getGemini4ThinkingLevel(model.id, clampedReasoning) },
-		} satisfies GoogleVertexOptions);
-	}
-
-	const effort = (clampedReasoning === "off" ? "high" : clampedReasoning) as ClampedThinkingLevel;
-	const geminiModel = model as unknown as Model<"google-generative-ai">;
-
-	if (isGemini3ProModel(geminiModel) || isGemini3FlashModel(geminiModel)) {
-		return streamGoogleVertex(model, context, {
-			...base,
-			thinking: {
-				enabled: true,
-				level: getGemini3ThinkingLevel(effort, geminiModel),
-			},
-		} satisfies GoogleVertexOptions);
-	}
-
 	return streamGoogleVertex(model, context, {
 		...base,
-		thinking: {
-			enabled: true,
-			budgetTokens: getGoogleBudget(geminiModel, effort, options.thinkingBudgets),
-		},
+		thinking: getGoogleSimpleThinking(model, options),
 	} satisfies GoogleVertexOptions);
 };
 
@@ -235,159 +172,4 @@ function resolveLocation(options?: GoogleVertexOptions): string {
 		throw new Error("Vertex AI requires a location. Set GOOGLE_CLOUD_LOCATION or pass location in options.");
 	}
 	return location;
-}
-
-function buildParams(
-	model: Model<"google-vertex">,
-	context: Context,
-	options: GoogleVertexOptions = {},
-): GenerateContentParameters {
-	const contents = convertMessages(model, context);
-
-	const generationConfig: GenerateContentConfig = {};
-	if (options.temperature !== undefined) {
-		generationConfig.temperature = options.temperature;
-	}
-	if (options.maxTokens !== undefined) {
-		generationConfig.maxOutputTokens = options.maxTokens;
-	}
-
-	const config: GenerateContentConfig = {
-		...(Object.keys(generationConfig).length > 0 && generationConfig),
-		...(context.systemPrompt && { systemInstruction: sanitizeSurrogates(context.systemPrompt) }),
-		...(context.tools && context.tools.length > 0 && { tools: convertTools(context.tools) }),
-	};
-
-	if (context.tools && context.tools.length > 0 && options.toolChoice) {
-		config.toolConfig = {
-			functionCallingConfig: {
-				mode: mapToolChoice(options.toolChoice),
-			},
-		};
-	} else {
-		config.toolConfig = undefined;
-	}
-
-	if (options.thinking?.enabled && model.reasoning) {
-		const thinkingConfig: ThinkingConfig = { includeThoughts: true };
-		if (options.thinking.level !== undefined) {
-			thinkingConfig.thinkingLevel = THINKING_LEVEL_MAP[options.thinking.level];
-		} else if (options.thinking.budgetTokens !== undefined) {
-			thinkingConfig.thinkingBudget = options.thinking.budgetTokens;
-		}
-		config.thinkingConfig = thinkingConfig;
-	} else if (model.reasoning && options.thinking && !options.thinking.enabled) {
-		config.thinkingConfig = getDisabledThinkingConfig(model);
-	}
-	if (isGemini4Model(model.id)) {
-		// Gemini 4 rejects same-model prompt-prefix edits with HTTP 400 unless told to drop the mismatched
-		// thought context, and Volt compacts and edits history. @google/genai 1.52 predates the field.
-		// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-hydrogen (2026-11-17)
-		const thinkingConfig: ThinkingConfig & { prefixMismatchBehavior: "DROP" } = {
-			...config.thinkingConfig,
-			prefixMismatchBehavior: "DROP",
-		};
-		config.thinkingConfig = thinkingConfig;
-	}
-
-	if (options.signal) {
-		if (options.signal.aborted) {
-			throw new Error("Request aborted");
-		}
-		config.abortSignal = options.signal;
-	}
-
-	const params: GenerateContentParameters = {
-		model: model.id,
-		contents,
-		config,
-	};
-
-	return params;
-}
-
-type ClampedThinkingLevel = Exclude<VoltThinkingLevel, "xhigh" | "max">;
-
-function isGemini3ProModel(model: Model<"google-generative-ai">): boolean {
-	return /gemini-3(?:\.\d+)?-pro/.test(model.id.toLowerCase());
-}
-
-function isGemini3FlashModel(model: Model<"google-generative-ai">): boolean {
-	const id = model.id.toLowerCase();
-	return /gemini-3(?:\.\d+)?-flash/.test(id) || id === "gemini-flash-latest" || id === "gemini-flash-lite-latest";
-}
-
-function getDisabledThinkingConfig(model: Model<"google-vertex">): ThinkingConfig {
-	// Google docs: Gemini 3.1 Pro cannot disable thinking, and Gemini 3 Flash / Flash-Lite
-	// do not support full thinking-off either. For Gemini 3 models, use the lowest supported
-	// thinkingLevel without includeThoughts so hidden thinking remains invisible to volt.
-	// Gemini 4 cannot disable thinking either and rejects MINIMAL.
-	const geminiModel = model as unknown as Model<"google-generative-ai">;
-	if (isGemini3ProModel(geminiModel) || isGemini4Model(model.id)) {
-		return { thinkingLevel: ThinkingLevel.LOW };
-	}
-	if (isGemini3FlashModel(geminiModel)) {
-		return { thinkingLevel: ThinkingLevel.MINIMAL };
-	}
-
-	// Gemini 2.x supports disabling via thinkingBudget = 0.
-	return { thinkingBudget: 0 };
-}
-
-function getGemini3ThinkingLevel(
-	effort: ClampedThinkingLevel,
-	model: Model<"google-generative-ai">,
-): GoogleThinkingLevel {
-	if (isGemini3ProModel(model)) {
-		switch (effort) {
-			case "minimal":
-			case "low":
-				return "LOW";
-			case "medium":
-			case "high":
-				return "HIGH";
-		}
-	}
-	switch (effort) {
-		case "minimal":
-			return "MINIMAL";
-		case "low":
-			return "LOW";
-		case "medium":
-			return "MEDIUM";
-		case "high":
-			return "HIGH";
-	}
-}
-
-function getGoogleBudget(
-	model: Model<"google-generative-ai">,
-	effort: ClampedThinkingLevel,
-	customBudgets?: ThinkingBudgets,
-): number {
-	if (customBudgets?.[effort] !== undefined) {
-		return customBudgets[effort]!;
-	}
-
-	if (model.id.includes("2.5-pro")) {
-		const budgets: Record<ClampedThinkingLevel, number> = {
-			minimal: 128,
-			low: 2048,
-			medium: 8192,
-			high: 32768,
-		};
-		return budgets[effort];
-	}
-
-	if (model.id.includes("2.5-flash")) {
-		const budgets: Record<ClampedThinkingLevel, number> = {
-			minimal: 128,
-			low: 2048,
-			medium: 8192,
-			high: 24576,
-		};
-		return budgets[effort];
-	}
-
-	return -1;
 }

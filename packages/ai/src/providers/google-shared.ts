@@ -6,11 +6,15 @@ import {
 	type Content,
 	FinishReason,
 	FunctionCallingConfigMode,
+	type GenerateContentConfig,
+	type GenerateContentParameters,
 	type GenerateContentResponse,
 	type GenerateContentResponseUsageMetadata,
 	type Part,
+	type ThinkingConfig,
+	ThinkingLevel,
 } from "@google/genai";
-import { calculateCost } from "../models.ts";
+import { calculateCost, clampThinkingLevel } from "../models.ts";
 import { createProviderError } from "../stream/provider-errors.ts";
 import type { ProviderStreamSink, StopReasonMapping } from "../stream/runner.ts";
 import type {
@@ -19,11 +23,15 @@ import type {
 	Model,
 	ModelThinkingLevel,
 	ProviderErrorKind,
+	SimpleStreamOptions,
 	StopReason,
+	StreamOptions,
 	TextContent,
+	ThinkingBudgets,
 	Tool,
 	ToolCall,
 	Usage,
+	ThinkingLevel as VoltThinkingLevel,
 } from "../types.ts";
 import type { JsonObject } from "../utils/json-value.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
@@ -36,6 +44,29 @@ type GoogleApiType = "google-generative-ai" | "google-vertex";
  * Mirrors Google's ThinkingLevel enum values. XHIGH (Gemini 4 Hydrogen) postdates the pinned SDK enum.
  */
 export type GoogleThinkingLevel = "THINKING_LEVEL_UNSPECIFIED" | "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
+
+const THINKING_LEVEL_MAP: Record<GoogleThinkingLevel, ThinkingLevel> = {
+	THINKING_LEVEL_UNSPECIFIED: ThinkingLevel.THINKING_LEVEL_UNSPECIFIED,
+	MINIMAL: ThinkingLevel.MINIMAL,
+	LOW: ThinkingLevel.LOW,
+	MEDIUM: ThinkingLevel.MEDIUM,
+	HIGH: ThinkingLevel.HIGH,
+	// @google/genai 1.52 predates Gemini 4's XHIGH; the SDK forwards thinkingConfig to the API unchanged.
+	XHIGH: "XHIGH" as string as ThinkingLevel,
+};
+
+/** How a request asks a Google model to think. */
+export interface GoogleThinkingOptions {
+	enabled: boolean;
+	budgetTokens?: number; // -1 for dynamic, 0 to disable
+	level?: GoogleThinkingLevel;
+}
+
+/** The request options the Google Generative AI and Vertex providers share. */
+export interface GoogleRequestOptions extends StreamOptions {
+	toolChoice?: "auto" | "none" | "any";
+	thinking?: GoogleThinkingOptions;
+}
 
 /**
  * Determines whether a streamed Gemini `Part` should be treated as "thinking".
@@ -126,6 +157,206 @@ export function getGemini4ThinkingLevel(modelId: string, level: ModelThinkingLev
 		case "max":
 			return supportsGeminiXhighThinking(modelId) ? "XHIGH" : "HIGH";
 	}
+}
+
+/** The levels below `xhigh` that the pre-Gemini-4 budgets and thinking levels are defined for. */
+type ClampedThinkingLevel = Exclude<VoltThinkingLevel, "xhigh" | "max">;
+
+function isGemma4Model(modelId: string): boolean {
+	return /gemma-?4/.test(modelId.toLowerCase());
+}
+
+function isGemini3ProModel(modelId: string): boolean {
+	return /gemini-3(?:\.\d+)?-pro/.test(modelId.toLowerCase());
+}
+
+function isGemini3FlashModel(modelId: string): boolean {
+	const id = modelId.toLowerCase();
+	return /gemini-3(?:\.\d+)?-flash/.test(id) || id === "gemini-flash-latest" || id === "gemini-flash-lite-latest";
+}
+
+function getDisabledThinkingConfig(modelId: string): ThinkingConfig {
+	// Google docs: Gemini 3.1 Pro cannot disable thinking, and Gemini 3 Flash / Flash-Lite
+	// do not support full thinking-off either. For Gemini 3 models, use the lowest supported
+	// thinkingLevel without includeThoughts so hidden thinking remains invisible to volt.
+	// Gemini 4 cannot disable thinking either and rejects MINIMAL.
+	if (isGemini3ProModel(modelId) || isGemini4Model(modelId)) {
+		return { thinkingLevel: ThinkingLevel.LOW };
+	}
+	if (isGemini3FlashModel(modelId) || isGemma4Model(modelId)) {
+		return { thinkingLevel: ThinkingLevel.MINIMAL };
+	}
+
+	// Gemini 2.x supports disabling via thinkingBudget = 0.
+	return { thinkingBudget: 0 };
+}
+
+function getThinkingLevel(effort: ClampedThinkingLevel, modelId: string): GoogleThinkingLevel {
+	if (isGemini3ProModel(modelId)) {
+		switch (effort) {
+			case "minimal":
+			case "low":
+				return "LOW";
+			case "medium":
+			case "high":
+				return "HIGH";
+		}
+	}
+	if (isGemma4Model(modelId)) {
+		switch (effort) {
+			case "minimal":
+			case "low":
+				return "MINIMAL";
+			case "medium":
+			case "high":
+				return "HIGH";
+		}
+	}
+	switch (effort) {
+		case "minimal":
+			return "MINIMAL";
+		case "low":
+			return "LOW";
+		case "medium":
+			return "MEDIUM";
+		case "high":
+			return "HIGH";
+	}
+}
+
+function getGoogleBudget(modelId: string, effort: ClampedThinkingLevel, customBudgets?: ThinkingBudgets): number {
+	if (customBudgets?.[effort] !== undefined) {
+		return customBudgets[effort]!;
+	}
+
+	if (modelId.includes("2.5-pro")) {
+		const budgets: Record<ClampedThinkingLevel, number> = {
+			minimal: 128,
+			low: 2048,
+			medium: 8192,
+			high: 32768,
+		};
+		return budgets[effort];
+	}
+
+	if (modelId.includes("2.5-flash-lite")) {
+		const budgets: Record<ClampedThinkingLevel, number> = {
+			minimal: 512,
+			low: 2048,
+			medium: 8192,
+			high: 24576,
+		};
+		return budgets[effort];
+	}
+
+	if (modelId.includes("2.5-flash")) {
+		const budgets: Record<ClampedThinkingLevel, number> = {
+			minimal: 128,
+			low: 2048,
+			medium: 8192,
+			high: 24576,
+		};
+		return budgets[effort];
+	}
+
+	return -1;
+}
+
+/**
+ * The thinking options for a unified reasoning level: a thinking level for Gemini 3, Gemini 4,
+ * and Gemma 4, and a token budget for Gemini 2.x. How a model thinks does not depend on which
+ * Google API serves it, so both providers use this.
+ */
+export function getGoogleSimpleThinking<T extends GoogleApiType>(
+	model: Model<T>,
+	options: SimpleStreamOptions | undefined,
+): GoogleThinkingOptions {
+	if (!options?.reasoning) return { enabled: false };
+
+	const clampedReasoning = clampThinkingLevel(model, options.reasoning);
+	if (isGemini4Model(model.id)) {
+		return { enabled: true, level: getGemini4ThinkingLevel(model.id, clampedReasoning) };
+	}
+
+	const effort = (clampedReasoning === "off" ? "high" : clampedReasoning) as ClampedThinkingLevel;
+	if (isGemini3ProModel(model.id) || isGemini3FlashModel(model.id) || isGemma4Model(model.id)) {
+		return { enabled: true, level: getThinkingLevel(effort, model.id) };
+	}
+	return { enabled: true, budgetTokens: getGoogleBudget(model.id, effort, options.thinkingBudgets) };
+}
+
+/** What differs between the Google APIs when building a request. */
+export interface GoogleApiRequestBehavior {
+	/**
+	 * Sent for Gemini 4 so the API drops thought context that no longer matches an edited prompt
+	 * prefix instead of rejecting the request. Only Vertex documents the field.
+	 */
+	prefixMismatchBehavior?: "DROP";
+}
+
+/** Build the generateContent request both Google providers send. */
+export function buildGoogleParams<T extends GoogleApiType>(
+	model: Model<T>,
+	context: Context,
+	options: GoogleRequestOptions = {},
+	api: GoogleApiRequestBehavior = {},
+): GenerateContentParameters {
+	const contents = convertMessages(model, context);
+
+	const generationConfig: GenerateContentConfig = {};
+	if (options.temperature !== undefined) {
+		generationConfig.temperature = options.temperature;
+	}
+	if (options.maxTokens !== undefined) {
+		generationConfig.maxOutputTokens = options.maxTokens;
+	}
+
+	const config: GenerateContentConfig = {
+		...(Object.keys(generationConfig).length > 0 && generationConfig),
+		...(context.systemPrompt && { systemInstruction: sanitizeSurrogates(context.systemPrompt) }),
+		...(context.tools && context.tools.length > 0 && { tools: convertTools(context.tools) }),
+	};
+
+	if (context.tools && context.tools.length > 0 && options.toolChoice) {
+		config.toolConfig = {
+			functionCallingConfig: {
+				mode: mapToolChoice(options.toolChoice),
+			},
+		};
+	} else {
+		config.toolConfig = undefined;
+	}
+
+	if (options.thinking?.enabled && model.reasoning) {
+		const thinkingConfig: ThinkingConfig = { includeThoughts: true };
+		if (options.thinking.level !== undefined) {
+			thinkingConfig.thinkingLevel = THINKING_LEVEL_MAP[options.thinking.level];
+		} else if (options.thinking.budgetTokens !== undefined) {
+			thinkingConfig.thinkingBudget = options.thinking.budgetTokens;
+		}
+		config.thinkingConfig = thinkingConfig;
+	} else if (model.reasoning && options.thinking && !options.thinking.enabled) {
+		config.thinkingConfig = getDisabledThinkingConfig(model.id);
+	}
+	if (api.prefixMismatchBehavior && isGemini4Model(model.id)) {
+		// Gemini 4 rejects same-model prompt-prefix edits with HTTP 400 unless told to drop the mismatched
+		// thought context, and Volt compacts and edits history. @google/genai 1.52 predates the field.
+		// https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/guides/gemini-4-hydrogen (2026-11-17)
+		const thinkingConfig: ThinkingConfig & { prefixMismatchBehavior: "DROP" } = {
+			...config.thinkingConfig,
+			prefixMismatchBehavior: api.prefixMismatchBehavior,
+		};
+		config.thinkingConfig = thinkingConfig;
+	}
+
+	if (options.signal) {
+		if (options.signal.aborted) {
+			throw new Error("Request aborted");
+		}
+		config.abortSignal = options.signal;
+	}
+
+	return { model: model.id, contents, config };
 }
 
 function supportsMultimodalFunctionResponse(modelId: string): boolean {
