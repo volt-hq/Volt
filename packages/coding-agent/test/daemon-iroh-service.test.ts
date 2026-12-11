@@ -1729,6 +1729,7 @@ describe.skipIf(!nativeAvailable)("voltd managed relay credential startup", () =
 			expect(result.remoteTransport).toMatchObject({
 				state: "unavailable",
 				reasonCode: "endpoint_start_failed",
+				relayConnection: "unknown",
 			});
 			expect(result.startupLog).toContain(
 				"managed relay credential revocation is scoped to a different relay origin set",

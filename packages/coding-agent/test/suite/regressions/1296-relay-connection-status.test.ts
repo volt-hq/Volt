@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import type { IrohHomeRelayWatchCallback } from "../../../src/daemon/iroh-native.ts";
-import { IrohRelayRecoveryMonitor } from "../../../src/daemon/iroh-relay-recovery.ts";
+import { IROH_RELAY_RECOVERY_DELAY_MS, IrohRelayRecoveryMonitor } from "../../../src/daemon/iroh-relay-recovery.ts";
 
 it("reports only observed registration, including an empty first observation", async () => {
 	let observe: IrohHomeRelayWatchCallback | undefined;
@@ -13,11 +13,14 @@ it("reports only observed registration, including an empty first observation", a
 		recover,
 		log() {},
 	});
-	monitor.start();
+	vi.useFakeTimers();
 	try {
+		monitor.start();
 		expect(monitor.connectionState).toBe("unknown");
 		observe?.(null, []);
 		expect(monitor.connectionState).toBe("disconnected");
+		await vi.advanceTimersByTimeAsync(IROH_RELAY_RECOVERY_DELAY_MS);
+		expect(recover).not.toHaveBeenCalled();
 		observe?.(null, ["https://relay.example"]);
 		expect(monitor.connectionState).toBe("connected");
 		observe?.(null, []);
@@ -27,6 +30,7 @@ it("reports only observed registration, including an empty first observation", a
 		expect(recover).not.toHaveBeenCalled();
 	} finally {
 		await monitor.stop();
+		vi.useRealTimers();
 	}
 	observe?.(null, ["https://relay.example"]);
 	expect(monitor.connectionState).toBe("unknown");
