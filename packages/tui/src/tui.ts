@@ -31,6 +31,7 @@ import {
 	setCellDimensions,
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
+import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 import { type WorkingDirectoryContext, workingDirectorySequence } from "./working-directory.ts";
 
@@ -518,7 +519,10 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		this.renderWriteCount++;
 		this.renderByteCount += Buffer.byteLength(data);
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
 		this.terminal.write(data);
+		profile?.wrote(start);
 	}
 
 	getShowHardwareCursor(): boolean {
@@ -895,6 +899,10 @@ export abstract class TuiBase extends Container implements TUI {
 		// Stopping cleared the progress state; show it again.
 		if (this.terminalProgress !== undefined) this.showTerminalProgress();
 		this.queryCellSize();
+		const { VOLT_TUI_PROFILE } = process.env;
+		if (VOLT_TUI_PROFILE === "1" && !tuiProfiles.has(this.terminal)) {
+			tuiProfiles.set(this.terminal, new TuiProfile(this, this.logDirectory));
+		}
 		this.requestRender();
 	}
 
@@ -1041,6 +1049,7 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.stopped) return;
 		this.stopped = true;
 		this.terminalStarted = false;
+		tuiProfiles.get(this.terminal)?.stop();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
 		this.cancelRenderTimer();
@@ -1125,6 +1134,7 @@ export abstract class TuiBase extends Container implements TUI {
 		this.lastRenderAt = performance.now();
 		this.renderFrameCount++;
 		this.doRender();
+		tuiProfiles.get(this.terminal)?.rendered(this.lastRenderAt);
 		if (this.renderRequested) this.scheduleRequestedRender();
 	}
 
@@ -1178,6 +1188,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private handleTerminalInput(data: string): void {
+		if (tuiProfiles.get(this.terminal)?.consumeStatus(data)) return;
 		if (this.consumeOsc11BackgroundResponse(data)) {
 			return;
 		}
@@ -1242,6 +1253,7 @@ export abstract class TuiBase extends Container implements TUI {
 			if (isKeyRelease(data) && !this.focusedComponent.wantsKeyRelease) {
 				return;
 			}
+			tuiProfiles.get(this.terminal)?.input();
 			this.focusedComponent.handleInput(data);
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.

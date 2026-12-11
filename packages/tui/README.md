@@ -902,6 +902,26 @@ npm run check
 npx tsx test/chat-simple.ts
 ```
 
+### Runtime profiling
+
+To diagnose lag after startup, run from the repository root:
+
+```bash
+VOLT_TUI_PROFILE=1 ./volt-test.sh --tui-mode fullscreen
+```
+
+Scroll for a few seconds before and during the slow workload. Compare those windows in `~/.volt/agent/tui-profile-<pid>.jsonl` (or the configured agent/log directory). Each renderer appends a summary about once a second and when it stops. Profiling is off by default and records no input, prompts, or terminal contents. Leave `VOLT_TUI_WRITE_LOG` off while profiling: its synchronous file writes affect the measurements.
+
+Each line has a UTC end time (`at`), `mode`, elapsed `windowMs`, CPU time for the TUI process only (`cpuMs`), and the renderer's cumulative `getRenderMetrics()` counters (`totals`). Timings are per window, in milliseconds, with `count` and, when nonempty, `p50`, `p95`, and `max`:
+
+- `loopLateMs`: event-loop sampling delay beyond the 10 ms sampling interval. `loaderLateMs`: how late animated loader ticks ran relative to their configured interval (80 ms for **Working**).
+- `frameMs`: time in the renderer, including synchronous `writeMs` calls for frame output. Neither measures when the terminal actually paints pixels.
+- `terminalRttMs`: round trip from sending a terminal status query (`CSI 5 n`) to processing its reply. This includes transport (such as SSH), terminal processing and local event-loop delay, not screen presentation. A multiplexer such as tmux may answer locally, excluding the SSH hop. For an SSH measurement, run Volt directly in the SSH session outside a remote multiplexer.
+- `terminalRttPendingMs`: age of an outstanding query, present only while waiting. Volt sends at most four queries per second and waits for a reply before sending another. A growing pending age with no samples can mean the terminal does not answer, not that latency is zero.
+- `scrollToFrameMs` and `inputToFrameMs`: from handling a fullscreen scroll or focused-component input to the end of the next frame. Coalesced events count once, from the oldest event of each kind. These exclude time before Volt receives input. Regular mode's native scrollback is outside Volt.
+
+If the spinner stalls but frames stay fast, check `loopLateMs.max` and `cpuMs` for the same window. If frames are slow, compare `writeMs` with `frameMs` before attributing the cost to layout.
+
 ### Debug logging
 
 Set `VOLT_TUI_WRITE_LOG` to capture the raw ANSI stream written to stdout.

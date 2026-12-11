@@ -1,5 +1,7 @@
+import { performance } from "node:perf_hooks";
 import { concatRenderFrames, createRenderFrame, type RenderFrame } from "../render-frame.ts";
 import type { TUI } from "../tui.ts";
+import { tuiProfiles } from "../tui-profile.ts";
 import { Text } from "./text.ts";
 
 export interface LoaderIndicatorOptions {
@@ -75,7 +77,9 @@ export class Loader extends Text {
 		if (this.frames.length <= 1) {
 			return;
 		}
+		let lastTick = this.ui && tuiProfiles.has(this.ui.terminal) ? performance.now() : undefined;
 		this.intervalId = setInterval(() => {
+			if (this.ui) lastTick = tuiProfiles.get(this.ui.terminal)?.loaderTick(lastTick, this.intervalMs);
 			this.currentFrame = (this.currentFrame + 1) % this.frames.length;
 			this.updateDisplay();
 		}, this.intervalMs);

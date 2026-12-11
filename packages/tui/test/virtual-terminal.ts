@@ -275,6 +275,17 @@ export class VirtualTerminal implements Terminal {
 		return lines;
 	}
 
+	getCellStyle(x: number, y: number) {
+		const buffer = this.xterm.buffer.active;
+		const cell = buffer.getLine(buffer.viewportY + y)?.getCell(x);
+		if (!cell) throw new RangeError(`No cell at ${x},${y}`);
+		return {
+			foreground: cell.isFgDefault() ? undefined : cell.getFgColor(),
+			background: cell.isBgDefault() ? undefined : cell.getBgColor(),
+			bold: Boolean(cell.isBold()),
+		};
+	}
+
 	/**
 	 * Get the entire scroll buffer
 	 */

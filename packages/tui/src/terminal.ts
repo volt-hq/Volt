@@ -5,6 +5,7 @@ import { setKittyProtocolActive } from "./keys.ts";
 import { loadNativeAddon } from "./native-loader.ts";
 import { isNativeModifierPressed } from "./native-modifiers.ts";
 import { StdinBuffer } from "./stdin-buffer.ts";
+import { tuiProfiles } from "./tui-profile.ts";
 
 const moduleUrl: string | undefined = import.meta.url;
 
@@ -559,8 +560,11 @@ export class ProcessTerminal implements Terminal {
 		}
 		this.disableModifyOtherKeys();
 
+		// Don't send another status query while returning the terminal to the shell.
+		const profile = tuiProfiles.get(this);
+		profile?.stopProbing();
 		const previousHandler = this.inputHandler;
-		this.inputHandler = undefined;
+		this.inputHandler = profile ? (data) => profile.consumeStatus(data) : undefined;
 
 		let lastDataTime = Date.now();
 		const onData = () => {
@@ -575,7 +579,8 @@ export class ProcessTerminal implements Terminal {
 				const now = Date.now();
 				const timeLeft = endTime - now;
 				if (timeLeft <= 0) break;
-				if (now - lastDataTime >= idleMs) break;
+				const pendingMs = profile?.pendingRttMs;
+				if (now - lastDataTime >= idleMs && (pendingMs === undefined || pendingMs >= maxMs)) break;
 				await new Promise((resolve) => setTimeout(resolve, Math.min(idleMs, timeLeft)));
 			}
 		} finally {
