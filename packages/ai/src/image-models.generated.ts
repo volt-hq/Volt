@@ -500,21 +500,6 @@ export const IMAGE_MODELS = {
 				cacheWrite: 0,
 			},
 		} satisfies ImagesModel<"openrouter-images">,
-		"openai/gpt-5-image": {
-			id: "openai/gpt-5-image",
-			name: "OpenAI: GPT-5 Image",
-			api: "openrouter-images",
-			provider: "openrouter",
-			baseUrl: "https://openrouter.ai/api/v1",
-			input: ["image", "text"],
-			output: ["image", "text"],
-			cost: {
-				input: 10,
-				output: 10,
-				cacheRead: 1.25,
-				cacheWrite: 0,
-			},
-		} satisfies ImagesModel<"openrouter-images">,
 		"openai/gpt-5.4-image-2": {
 			id: "openai/gpt-5.4-image-2",
 			name: "OpenAI: GPT-5.4 Image 2",

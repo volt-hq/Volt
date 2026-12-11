@@ -127,11 +127,16 @@ const GPT_6_1_SOL_MODEL = {
 	name: "GPT-6.1 Sol",
 	cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
 } as const;
-// Verified 2026-11-17 against https://developers.openai.com/api/docs/models/gpt-6.2-astra and
-// https://developers.openai.com/api/docs/models/gpt-6.2-sol: both reject the none reasoning effort,
-// and models.dev lists low through max. models.dev supplies their OpenAI catalog entries. Codex default
-// contexts are from https://developers.openai.com/codex/models.
-const GPT_6_2_MODELS = [
+// models.dev supplies the direct OpenAI entries. These models accept low through max, not none or minimal.
+// Codex default contexts: https://developers.openai.com/codex/models
+const GPT_6_LOW_TO_MAX_MODELS = [
+	{
+		// https://developers.openai.com/api/docs/models/gpt-6.3-astra (verified 2026-12-11)
+		id: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
+		codexContextWindow: 272000,
+	},
 	{
 		id: "gpt-6.2-astra",
 		name: "GPT-6.2 Astra",
@@ -145,7 +150,7 @@ const GPT_6_2_MODELS = [
 		codexContextWindow: 500000,
 	},
 ] as const;
-const GPT_6_2_MODEL_IDS = new Set<string>(GPT_6_2_MODELS.map((model) => model.id));
+const GPT_6_LOW_TO_MAX_IDS = new Set<string>(GPT_6_LOW_TO_MAX_MODELS.map((model) => model.id));
 // Verified 2026-11-17 against https://developers.openai.com/api/docs/models/gpt-6.1-terra: none through max,
 // without minimal. The Codex catalog lists low through max with a 500k default context:
 // https://github.com/openai/codex/blob/126a0ee92ed2c5e73cd8a8f7e37563e8527552d7/codex-rs/models-manager/models.json
@@ -160,7 +165,7 @@ const OPENAI_30_MINUTE_PROMPT_CACHE_MODEL_IDS = new Set<string>([
 	...GPT_6_SOL_LUNA_MODEL_IDS,
 	GPT_6_1_SOL_MODEL.id,
 	GPT_6_1_TERRA_MODEL.id,
-	...GPT_6_2_MODEL_IDS,
+	...GPT_6_LOW_TO_MAX_IDS,
 	GPT_6_ASTRA_ID,
 ]);
 const DAYBREAK_MODEL_IDS = new Set(["gpt-daybreak-blue-latest", "gpt-daybreak-red-latest"]);
@@ -696,8 +701,9 @@ function applyThinkingLevelMetadata(model: Model<any>): void {
 		mergeThinkingLevelMap(model, { off: null, minimal: null, xhigh: "xhigh", max: "max" });
 	}
 	if (
-		GPT_6_2_MODEL_IDS.has(model.id) ||
-		(model.provider === "openrouter" && /^openai\/gpt-6\.2-(?:astra|sol)(?:-pro)?(?::batch)?$/.test(model.id))
+		GPT_6_LOW_TO_MAX_IDS.has(model.id) ||
+		(model.provider === "openrouter" && model.id.startsWith("openai/") &&
+			GPT_6_LOW_TO_MAX_IDS.has(model.id.slice("openai/".length).replace(/(?:-pro)?(?::batch)?$/, "")))
 	) {
 		mergeThinkingLevelMap(model, { off: null, minimal: null, xhigh: "xhigh", max: "max" });
 	}
@@ -2421,7 +2427,7 @@ async function generateModels() {
 			maxTokens: CODEX_MAX_TOKENS,
 		});
 	}
-	for (const model of [...GPT_6_2_MODELS, GPT_6_1_TERRA_MODEL]) {
+	for (const model of [...GPT_6_LOW_TO_MAX_MODELS, GPT_6_1_TERRA_MODEL]) {
 		codexModels.push({
 			id: model.id,
 			name: model.name,

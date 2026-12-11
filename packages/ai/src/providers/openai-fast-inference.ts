@@ -12,6 +12,7 @@ interface PriorityTokenRates {
 }
 
 const OPENAI_PRIORITY_RATES: Readonly<Partial<Record<string, PriorityTokenRates>>> = {
+	"gpt-6.3-astra": { input: 16, cacheRead: 0.8, cacheWrite: 20, output: 80 },
 	"gpt-6.2-astra": { input: 16, cacheRead: 0.8, cacheWrite: 20, output: 80 },
 	"gpt-6.2-sol": { input: 4, cacheRead: 0.2, cacheWrite: 5, output: 20 },
 	"gpt-6.1-sol": { input: 4, cacheRead: 0.2, cacheWrite: 5, output: 20 },
@@ -42,8 +43,9 @@ const OPENAI_PRIORITY_RATES: Readonly<Partial<Record<string, PriorityTokenRates>
 	"o4-mini": { input: 2, cacheRead: 0.5, cacheWrite: 0, output: 8 },
 };
 
-// https://developers.openai.com/codex/speed (verified 2026-11-17)
+// https://developers.openai.com/codex/speed
 const OPENAI_CODEX_FAST_MODELS = new Set([
+	"gpt-6.3-astra",
 	"gpt-6.2-astra",
 	"gpt-6.2-sol",
 	"gpt-6.1-sol",
