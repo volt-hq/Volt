@@ -4,22 +4,31 @@ import { getOpenAIPriorityCost, supportsFastInference } from "../src/providers/o
 import type { Api, Model, SimpleStreamOptions, Usage } from "../src/types.ts";
 import { streamSimple } from "./test-client.ts";
 
+// https://developers.openai.com/api/docs/models/gpt-6.3-astra
 // https://developers.openai.com/api/docs/models/gpt-6.2-astra
 // https://developers.openai.com/api/docs/models/gpt-6.2-sol
 // https://developers.openai.com/api/docs/guides/prompt-caching
 // https://developers.openai.com/codex/models
 // https://developers.openai.com/codex/speed
-// Verified 2026-11-17. These tests never send provider requests.
+// These tests never send provider requests.
 const models = {
+	"gpt-6.3-astra": {
+		name: "GPT-6.3 Astra",
+		cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
+		codexContextWindow: 272_000,
+		openRouterVariant: "openai/gpt-6.3-astra:batch",
+	},
 	"gpt-6.2-astra": {
 		name: "GPT-6.2 Astra",
 		cost: { input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10 },
 		codexContextWindow: 272_000,
+		openRouterVariant: "openai/gpt-6.2-astra-pro",
 	},
 	"gpt-6.2-sol": {
 		name: "GPT-6.2 Sol",
 		cost: { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
 		codexContextWindow: 500_000,
+		openRouterVariant: "openai/gpt-6.2-sol-pro",
 	},
 } as const;
 const ids = Object.keys(models) as (keyof typeof models)[];
@@ -52,7 +61,7 @@ async function captureReasoning(
 }
 
 describe.each(ids)("%s", (id) => {
-	const { name, cost, codexContextWindow } = models[id];
+	const { name, cost, codexContextWindow, openRouterVariant } = models[id];
 
 	it.each(["openai", "azure-openai-responses"] as const)("exposes API capabilities through %s", (provider) => {
 		const model = getModel(provider, id);
@@ -89,7 +98,7 @@ describe.each(ids)("%s", (id) => {
 	});
 
 	it("does not advertise rejected reasoning levels through OpenRouter", () => {
-		for (const routeId of [`openai/${id}`, `openai/${id}-pro`] as const) {
+		for (const routeId of [`openai/${id}`, openRouterVariant] as const) {
 			expect(getSupportedThinkingLevels(getModel("openrouter", routeId)), routeId).toEqual(supportedLevels);
 		}
 	});
