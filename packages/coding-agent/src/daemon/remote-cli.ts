@@ -332,6 +332,8 @@ async function handleStatusCommand(args: string[]): Promise<void> {
 			console.error(`relay access: ${relayAccess.summary}`);
 			if (relayAccess.guidance) console.error(`  ${relayAccess.guidance}`);
 		}
+		if (response.remoteTransport.relayConnection)
+			console.error(`relay connection: ${response.remoteTransport.relayConnection}`);
 		console.error(`workspaces: ${response.workspaces.length}`);
 		for (const workspace of response.workspaces) {
 			console.error(`  ${workspace.name} -> ${workspace.path}${workspace.localOnly ? " (local only)" : ""}`);

@@ -381,6 +381,8 @@ async function daemonStatus(agentDir: string, json: boolean): Promise<void> {
 		console.error(`relay access: ${relayAccess.summary}`);
 		if (relayAccess.guidance) console.error(`  ${relayAccess.guidance}`);
 	}
+	if (status.remoteTransport.relayConnection)
+		console.error(`relay connection: ${status.remoteTransport.relayConnection}`);
 	console.error(`phone connections: ${status.phoneConnections}`);
 	console.error(`workspaces: ${status.workspaces.length}`);
 	for (const workspace of status.workspaces) {

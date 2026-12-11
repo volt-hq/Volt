@@ -200,6 +200,8 @@ export const REMOTE_TRANSPORT_REASON_CODES = [
 export const RemoteTransportHealthSchema = Type.Object(
 	{
 		state: stringEnum(["starting", "ready", "degraded", "unavailable"]),
+		/** Last observed home-relay registration, independent of credential and direct transport readiness. */
+		relayConnection: Type.Optional(stringEnum(["unknown", "connected", "disconnected"])),
 		/** Exact @hansjm10/volt-iroh wrapper version, when its manifest is readable. */
 		wrapperVersion: Type.Optional(Type.String()),
 		/** Present whenever state is degraded or unavailable. */
