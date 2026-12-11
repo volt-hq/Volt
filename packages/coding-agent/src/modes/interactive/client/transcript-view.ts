@@ -159,46 +159,43 @@ function hasThinking(message: AssistantMessage): boolean {
 	return message.content.some((block) => block.type === "thinking" && block.thinking.trim() !== "");
 }
 
-interface DiagnosticCall {
-	readonly id: string;
-	readonly turn: Turn;
-	readonly tool: string;
-	readonly path: unknown;
-	readonly parent?: DiagnosticCall;
+function diagnosticKey(toolCallId: unknown, trigger: unknown, path: unknown): string | undefined {
+	if (trigger !== "edit" && trigger !== "write") return undefined;
+	if (typeof toolCallId !== "string" || typeof path !== "string" || !path) return undefined;
+	return JSON.stringify([toolCallId, trigger, path]);
 }
 
-/** Calls seen so far in transcript order. A reused ID replaces only the candidate for subsequent reports. */
+/** The latest matching call so far. Reusing an ID does not supersede checks of other files. */
 class DiagnosticOrigins {
-	private readonly calls = new Map<string, DiagnosticCall>();
+	private readonly owners = new Map<string, Turn>();
+	private readonly scripts = new Map<string, Turn>();
 
 	record(turn: Turn, call: ToolCall): void {
-		if (call.name !== "edit" && call.name !== "write" && call.name !== "run_code") {
-			this.calls.delete(call.id);
+		if (call.name === "run_code") {
+			this.scripts.set(call.id, turn);
 			return;
 		}
-		this.calls.set(call.id, { id: call.id, turn, tool: call.name, path: call.arguments.path });
+		this.scripts.delete(call.id);
+		const key = diagnosticKey(call.id, call.name, call.arguments.path);
+		if (key !== undefined) this.owners.set(key, turn);
 	}
 
 	/** Only the outer call has a row. Its result records the calls that actually ran, even if the script failed. */
 	recordScript(parentId: string, details: unknown): void {
-		const parent = this.calls.get(parentId);
-		if (parent?.tool !== "run_code" || !isRecord(details) || !Array.isArray(details.calls)) return;
+		const turn = this.scripts.get(parentId);
+		if (turn === undefined || !isRecord(details) || !Array.isArray(details.calls)) return;
 		for (const call of details.calls) {
-			if (!isRecord(call) || (call.tool !== "edit" && call.tool !== "write")) continue;
+			if (!isRecord(call)) continue;
 			if (typeof call.seq !== "number" || !Number.isSafeInteger(call.seq) || call.seq <= 0) continue;
-			const id = `${parentId}:cm:${call.seq}`;
-			this.calls.set(id, { id, turn: parent.turn, tool: call.tool, path: call.path, parent });
+			const key = diagnosticKey(`${parentId}:cm:${call.seq}`, call.tool, call.path);
+			if (key !== undefined) this.owners.set(key, turn);
 		}
 	}
 
 	owner(details: unknown): Turn | undefined {
-		if (!isRecord(details) || typeof details.toolCallId !== "string") return undefined;
-		if (typeof details.path !== "string" || !details.path) return undefined;
-		if (details.trigger !== "edit" && details.trigger !== "write") return undefined;
-		const call = this.calls.get(details.toolCallId);
-		if (call?.tool !== details.trigger || call.path !== details.path) return undefined;
-		if (call.parent && this.calls.get(call.parent.id) !== call.parent) return undefined;
-		return call.turn;
+		if (!isRecord(details)) return undefined;
+		const key = diagnosticKey(details.toolCallId, details.trigger, details.path);
+		return key === undefined ? undefined : this.owners.get(key);
 	}
 }
 

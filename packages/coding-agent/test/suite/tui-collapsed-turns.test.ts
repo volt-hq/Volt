@@ -416,6 +416,87 @@ describe("finished turns in fullscreen", () => {
 		expect(expanded.indexOf("$ echo later")).toBeLessThan(expanded.indexOf("Late finding"));
 	});
 
+	it.each(["write", "run_code"])("folds only the first file's finding when %s reuses an ID", async (tool) => {
+		const id = "reused";
+		const toolCallId = tool === "write" ? id : `${id}:cm:1`;
+		const { tui } = await start({
+			before: async (session) => {
+				const writer = session.sessionWriter;
+				async function writeFile(path: string): Promise<void> {
+					if (tool === "write") {
+						await recordCall(session, fauxToolCall("write", { path, content: "new" }, { id }));
+					} else {
+						await recordCall(session, fauxToolCall("run_code", { code: `// write ${path}` }, { id }), {
+							status: "completed",
+							calls: [{ seq: 1, tool: "write", path, status: "completed" }],
+						});
+					}
+				}
+				await user(session, "write the first file");
+				await writeFile("a.ts");
+				await writer.appendMessage(assistant(session, [{ type: "text", text: "First file written." }]));
+				await user(session, "write the second file");
+				await writeFile("b.ts");
+				for (const path of ["b.ts", "a.ts"]) {
+					await writer.appendCustomMessageEntry("lsp_diagnostics", `Finding in ${path}`, true, {
+						toolCallId,
+						trigger: "write",
+						path,
+					});
+				}
+			},
+		});
+		const folded = await waitForScreen(tui, "1 tool call", "First file written.", "Finding in b.ts");
+		expect(folded).not.toContain("Finding in a.ts");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		const expanded = await waitForScreen(tui, "Finding in b.ts", "Finding in a.ts");
+		expect(expanded.indexOf("Finding in b.ts")).toBeLessThan(expanded.indexOf("Finding in a.ts"));
+	});
+
+	it("folds a late finding when an unrelated tool reuses the write ID", async () => {
+		const details = { toolCallId: "reused", path: "a.ts", trigger: "write" };
+		const { tui } = await start({
+			before: async (session) => {
+				const writer = session.sessionWriter;
+				await user(session, "write the file");
+				await recordCall(
+					session,
+					fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId }),
+				);
+				await writer.appendMessage(assistant(session, [{ type: "text", text: "File written." }]));
+				await user(session, "check the repo");
+				await call(session, details.toolCallId, "echo later");
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, details);
+			},
+		});
+		const folded = await waitForScreen(tui, "1 tool call", "File written.", "check the repo");
+		expect(folded).not.toContain("Late finding");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		await waitForScreen(tui, "Late finding");
+	});
+
+	it("uses the latest matching write only for findings after the ID is reused", async () => {
+		const details = { toolCallId: "reused", path: "a.ts", trigger: "write" };
+		const { tui } = await start({
+			before: async (session) => {
+				const writer = session.sessionWriter;
+				const write = fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId });
+				await user(session, "write the file");
+				await recordCall(session, write);
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "First finding", true, details);
+				await writer.appendMessage(assistant(session, [], { stopReason: "aborted" }));
+				await user(session, "write again");
+				await recordCall(session, write);
+				await writer.appendMessage(assistant(session, [{ type: "text", text: "Wrote again." }]));
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Second finding", true, details);
+			},
+		});
+		const folded = await waitForScreen(tui, "First finding", "1 tool call", "Wrote again.");
+		expect(folded).not.toContain("Second finding");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		await waitForScreen(tui, "First finding", "Second finding");
+	});
+
 	it("keeps a late diagnostic from an aborted turn visible when a later turn folds", async () => {
 		const details = { toolCallId: "write-1", path: "aborted.ts", trigger: "write" };
 		const { tui } = await start({
@@ -522,7 +603,7 @@ describe("finished turns in fullscreen", () => {
 		expect(expanded.indexOf("Edit finding")).toBeLessThan(expanded.indexOf("Missing sequence"));
 	});
 
-	it("keeps an extension note visible when its details match a folded diagnostic", async () => {
+	it("keeps extension notes and diagnostics with a mismatched ID, path or trigger visible", async () => {
 		const details = { toolCallId: "write-1", path: "folded.ts", trigger: "write" };
 		const { tui } = await start({
 			before: async (session) => {
@@ -538,10 +619,26 @@ describe("finished turns in fullscreen", () => {
 					...details,
 					toolCallId: "missing-call",
 				});
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Different path", true, {
+					...details,
+					path: "other.ts",
+				});
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Different trigger", true, {
+					...details,
+					trigger: "edit",
+				});
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "Done." }]));
 			},
 		});
-		const shown = await waitForScreen(tui, "Worked for", "an extension note", "Unmatched finding", "Done.");
+		const shown = await waitForScreen(
+			tui,
+			"Worked for",
+			"an extension note",
+			"Unmatched finding",
+			"Different path",
+			"Different trigger",
+			"Done.",
+		);
 		expect(shown).not.toContain(details.path);
 		expect(shown).not.toContain("Write finding");
 	});
