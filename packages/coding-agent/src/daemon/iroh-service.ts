@@ -929,6 +929,8 @@ class IrohDaemonService {
 	/** Epoch ms when relayCredentialRefreshTimer fires; set exactly while that timer is pending. */
 	private relayCredentialNextRefreshAt: number | undefined;
 	private relayCredentialRefreshFailureCount = 0;
+	/** The relay has not confirmed the stored token; a retry offers it again instead of requesting another. */
+	private relayCredentialReconnectUnconfirmed = false;
 	private relayCredentialLastRefreshAttemptAt: number | undefined;
 	private relayCredentialExpiryTimer: ReturnType<typeof setTimeout> | undefined;
 	private relayCredentialRefreshTask: Promise<ManagedRelayRefreshOutcome> | undefined;
@@ -2217,7 +2219,13 @@ class IrohDaemonService {
 					) {
 						return;
 					}
-					await monitor.confirmReconnect(() => reconnectRelay({ url, authToken: credential.accessToken }));
+					try {
+						await monitor.confirmReconnect(() => reconnectRelay({ url, authToken: credential.accessToken }));
+					} catch (error) {
+						// The token is stored and good; only the relay has not taken it.
+						this.relayCredentialReconnectUnconfirmed = true;
+						throw error;
+					}
 				}
 			}
 			if (exchangedClaim !== undefined) {
@@ -2245,6 +2253,7 @@ class IrohDaemonService {
 			}
 			this.relayCredentialState.clearVerdicts();
 			this.relayCredentialRefreshFailureCount = 0;
+			this.relayCredentialReconnectUnconfirmed = false;
 			installed = true;
 		});
 		return installed;
@@ -2260,7 +2269,12 @@ class IrohDaemonService {
 		) {
 			return false;
 		}
-		const refreshed = await refreshIrohManagedRelayCredential(credential);
+		// A token the relay has not confirmed is offered to it again until it is due. An unreachable relay is
+		// no reason to ask the broker for another.
+		const refreshed =
+			this.relayCredentialReconnectUnconfirmed && managedRelayCredentialRefreshAt(credential) > Date.now()
+				? credential
+				: await refreshIrohManagedRelayCredential(credential);
 		return this.installManagedRelayCredential(refreshed, expectedEpoch);
 	}
 
@@ -2380,6 +2394,7 @@ class IrohDaemonService {
 			this.managedRelayAppEndpoints = [];
 			this.relayCredentialState.clearVerdicts();
 			this.relayCredentialRefreshFailureCount = 0;
+			this.relayCredentialReconnectUnconfirmed = false;
 		} catch (error) {
 			throw new Error(
 				`Relay credential reset failed. Retry the reset: ${error instanceof Error ? error.message : String(error)}`,
