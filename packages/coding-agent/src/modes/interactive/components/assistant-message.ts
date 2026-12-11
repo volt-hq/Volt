@@ -47,6 +47,11 @@ export class AssistantMessageComponent extends Container {
 	private lastMessage?: DeepReadonly<AssistantMessage>;
 	private contentDirty = false;
 	private hasToolCalls = false;
+	/**
+	 * The Markdown view of each text and thinking block, by content index. A streaming message is
+	 * rebuilt on every update; keeping the views lets each one reuse what it already rendered.
+	 */
+	private readonly blockViews = new Map<string, { text: string; markdown: Markdown }>();
 
 	constructor(
 		message?: DeepReadonly<AssistantMessage>,
@@ -101,7 +106,26 @@ export class AssistantMessageComponent extends Container {
 		this.contentDirty = false;
 		this.contentContainer.clear();
 		const message = this.lastMessage;
-		if (!message) return;
+		if (!message) {
+			this.blockViews.clear();
+			return;
+		}
+
+		const shown = new Set<string>();
+		const blockView = (key: string, text: string, create: () => Markdown): Markdown => {
+			shown.add(key);
+			const existing = this.blockViews.get(key);
+			if (!existing) {
+				const markdown = create();
+				this.blockViews.set(key, { text, markdown });
+				return markdown;
+			}
+			if (existing.text !== text) {
+				existing.text = text;
+				existing.markdown.setText(text);
+			}
+			return existing.markdown;
+		};
 
 		const hasVisibleContent = message.content.some(
 			(c) => (c.type === "text" && c.text.trim()) || (c.type === "thinking" && c.thinking.trim()),
@@ -117,7 +141,10 @@ export class AssistantMessageComponent extends Container {
 			if (content.type === "text" && content.text.trim()) {
 				// Assistant text messages with no background - trim the text
 				// Set paddingY=0 to avoid extra spacing before tool executions
-				this.contentContainer.addChild(new Markdown(content.text.trim(), 1, 0, this.markdownTheme));
+				const text = content.text.trim();
+				this.contentContainer.addChild(
+					blockView(`text:${i}`, text, () => new Markdown(text, 1, 0, this.markdownTheme)),
+				);
 			} else if (content.type === "thinking" && content.thinking.trim()) {
 				// Add spacing only when another visible assistant content block follows.
 				// This avoids a superfluous blank line before separately-rendered tool execution blocks.
@@ -135,17 +162,27 @@ export class AssistantMessageComponent extends Container {
 					}
 				} else {
 					this.contentContainer.addChild(new Text(thinkingLabel, 1, 0));
+					const thinking = content.thinking.trim();
 					this.contentContainer.addChild(
-						new Markdown(content.thinking.trim(), 1, 0, this.thinkingMarkdownTheme, {
-							color: (text: string) => theme.fg("thinkingText", text),
-							italic: true,
-						}),
+						blockView(
+							`thinking:${i}`,
+							thinking,
+							() =>
+								new Markdown(thinking, 1, 0, this.thinkingMarkdownTheme, {
+									color: (text: string) => theme.fg("thinkingText", text),
+									italic: true,
+								}),
+						),
 					);
 					if (hasVisibleContentAfter) {
 						this.contentContainer.addChild(new Spacer(1));
 					}
 				}
 			}
+		}
+
+		for (const key of this.blockViews.keys()) {
+			if (!shown.has(key)) this.blockViews.delete(key);
 		}
 
 		// Check if aborted - show after partial content
