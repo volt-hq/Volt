@@ -459,9 +459,13 @@ describe("regression #1220: direct pairing without managed relay approval, and r
 		const phone = await conversation(PHONE);
 
 		expect(await phone.intent("request_relay_access", {})).toMatchObject({ result: { claimId: ENROLLMENT_CLAIM } });
-		await vi.waitFor(() =>
-			expect(settings().relayCredentialAppEndpoints).toEqual([expect.objectContaining({ nodeId: PHONE })]),
-		);
+		// The enrollment is finished when its claim is retired, which status reports as "active". The endpoint
+		// reaches settings earlier, before the relay reconnects, and a request made in between answers the
+		// same claim again.
+		await vi.waitFor(async () => expect((await harness.status()).relayCredential?.state).toBe("active"), {
+			timeout: 15_000,
+		});
+		expect(settings().relayCredentialAppEndpoints).toEqual([expect.objectContaining({ nodeId: PHONE })]);
 		expect(await phone.intent("request_relay_access", {})).toMatchObject({
 			result: { claimId: SECOND_ENROLLMENT_CLAIM },
 		});
