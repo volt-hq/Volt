@@ -1141,15 +1141,8 @@ describe("managed relay credential recovery", () => {
 				const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
 				const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 				vi.stubEnv(ENV_AGENT_DIR, fixture.agentDir);
-				try {
-					await expect.poll(async () => (await status(fixture.control)).relayCredential?.state).toBe(relayState);
-					await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
-					if (relayState === "active") {
-						fixture.native.observeHomeRelays([...VOLT_PRODUCTION_RELAY_URLS]);
-						expect((await status(fixture.control)).remoteTransport.relayConnection).toBe("connected");
-						fixture.native.observeHomeRelays([]);
-					}
-					const relayConnection = relayState === "active" ? "disconnected" : "unknown";
+				async function expectStatusCommands(relayConnection: "connected" | "disconnected" | "unknown") {
+					logSpy.mockClear();
 					process.exitCode = undefined;
 					await main(["daemon", "status", "--json"]);
 					expect(JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]))).toMatchObject({
@@ -1168,6 +1161,17 @@ describe("managed relay credential recovery", () => {
 						expect(text).toContain(`relay connection: ${relayConnection}`);
 						expect(process.exitCode ?? 0).toBe(exitCode);
 					}
+				}
+				try {
+					await expect.poll(async () => (await status(fixture.control)).relayCredential?.state).toBe(relayState);
+					await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+					if (relayState === "active") {
+						fixture.native.observeHomeRelays([...VOLT_PRODUCTION_RELAY_URLS]);
+						expect((await status(fixture.control)).remoteTransport.relayConnection).toBe("connected");
+						await expectStatusCommands("connected");
+						fixture.native.observeHomeRelays([]);
+					}
+					await expectStatusCommands(relayState === "active" ? "disconnected" : "unknown");
 				} finally {
 					process.exitCode = originalExitCode;
 					await fixture.close();

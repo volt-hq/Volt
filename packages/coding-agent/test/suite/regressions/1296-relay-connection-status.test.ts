@@ -27,6 +27,7 @@ it("reports only observed registration, including an empty first observation", a
 		expect(monitor.connectionState).toBe("disconnected");
 		observe?.(null, ["https://relay.example"]);
 		expect(monitor.connectionState).toBe("connected");
+		await vi.advanceTimersByTimeAsync(IROH_RELAY_RECOVERY_DELAY_MS);
 		expect(recover).not.toHaveBeenCalled();
 	} finally {
 		await monitor.stop();
