@@ -32,6 +32,61 @@ describe("issue #1268 extension exec output decoding", () => {
 	});
 });
 
+describe("issue #1268 extension exec output cap", () => {
+	/** A script that writes `count` lines of `line` to `stream`. */
+	function repeatScript(stream: "stdout" | "stderr", line: string, count: number): string {
+		return `process.${stream}.write(${JSON.stringify(`${line}\n`)}.repeat(${count}));`;
+	}
+
+	it("keeps the start of stdout up to the limit and reports the truncation", async () => {
+		const result = await execCommand(
+			process.execPath,
+			["-e", repeatScript("stdout", "0123456789", 5000)],
+			process.cwd(),
+			{
+				maxOutputBytes: 1100,
+			},
+		);
+
+		expect(result.code).toBe(0);
+		expect(result.stdoutTruncated).toBe(true);
+		expect(result.stdout).toBe("0123456789\n".repeat(100));
+		expect(result.stderr).toBe("");
+		expect(result.stderrTruncated).toBeUndefined();
+	});
+
+	it("applies the limit to stderr separately", async () => {
+		const script = `${repeatScript("stdout", "out", 2)}${repeatScript("stderr", "error line", 5000)}`;
+		const result = await execCommand(process.execPath, ["-e", script], process.cwd(), { maxOutputBytes: 110 });
+
+		expect(result.stdout).toBe("out\nout\n");
+		expect(result.stdoutTruncated).toBeUndefined();
+		expect(result.stderr).toBe("error line\n".repeat(10));
+		expect(result.stderrTruncated).toBe(true);
+	});
+
+	it("does not end truncated output inside a multibyte character", async () => {
+		// Each "€" is three bytes, so a 10-byte limit falls inside the fourth one.
+		const result = await execCommand(
+			process.execPath,
+			["-e", repeatScript("stdout", "€€€€€€€€", 50)],
+			process.cwd(),
+			{
+				maxOutputBytes: 10,
+			},
+		);
+
+		expect(result.stdout).toBe("€€€");
+		expect(result.stdoutTruncated).toBe(true);
+	});
+
+	it("returns output under the limit unchanged and unmarked", async () => {
+		const result = await execCommand(process.execPath, ["-e", repeatScript("stdout", "line", 3)], process.cwd());
+
+		expect(result).toEqual({ stdout: "line\nline\nline\n", stderr: "", code: 0, killed: false });
+	});
+});
+
 describe("issue #1268 user shell output bound", () => {
 	it("returns the complete byte-bounded tail of multibyte output and keeps all of it on disk", async () => {
 		// Three-byte characters: each line is far larger in bytes than in characters.
