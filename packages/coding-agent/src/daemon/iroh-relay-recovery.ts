@@ -35,8 +35,7 @@ export class IrohRelayRecoveryMonitor {
 	private recoveryTimer: ReturnType<typeof setTimeout> | undefined;
 	private recoveryTask: Promise<void> | undefined;
 	private connectedGeneration = 0;
-	private hasConnected = false;
-	private relayOffline = false;
+	private registration: "unknown" | "connected" | "disconnected" = "unknown";
 	private stopped = false;
 
 	constructor(options: IrohRelayRecoveryMonitorOptions) {
@@ -44,6 +43,10 @@ export class IrohRelayRecoveryMonitor {
 		this.recoveryDelayMs = options.recoveryDelayMs ?? IROH_RELAY_RECOVERY_DELAY_MS;
 		this.retryDelayMs = options.retryDelayMs ?? IROH_RELAY_RECOVERY_RETRY_MS;
 		this.confirmationTimeoutMs = options.confirmationTimeoutMs ?? IROH_RELAY_RECOVERY_CONFIRMATION_TIMEOUT_MS;
+	}
+
+	get connectionState() {
+		return this.stopped ? "unknown" : this.registration;
 	}
 
 	start(): void {
@@ -110,10 +113,10 @@ export class IrohRelayRecoveryMonitor {
 
 	private observeHomeRelays(relayUrls: string[]): void {
 		if (this.stopped) return;
-		if (relayUrls.length > 0) {
-			const recovered = this.relayOffline;
-			this.hasConnected = true;
-			this.relayOffline = false;
+		const previous = this.registration;
+		this.registration = relayUrls.length > 0 ? "connected" : "disconnected";
+		if (this.registration === "connected") {
+			const recovered = previous === "disconnected" && this.connectedGeneration > 0;
 			this.connectedGeneration++;
 			for (const waiter of this.connectedWaiters) {
 				if (this.connectedGeneration > waiter.generation) waiter.resolve();
@@ -125,8 +128,8 @@ export class IrohRelayRecoveryMonitor {
 			if (recovered) this.options.log("info", "Iroh relay registration recovered");
 			return;
 		}
-		if (!this.hasConnected || this.relayOffline) return;
-		this.relayOffline = true;
+		// An initial empty observation is informative, but is not a lost registration.
+		if (previous !== "connected") return;
 		this.options.log("warn", "Iroh relay registration lost; scheduling recovery", {
 			delayMs: this.recoveryDelayMs,
 		});
@@ -134,11 +137,11 @@ export class IrohRelayRecoveryMonitor {
 	}
 
 	private scheduleRecovery(delayMs: number): void {
-		if (this.stopped || !this.relayOffline || this.recoveryTask !== undefined) return;
+		if (this.stopped || this.registration !== "disconnected" || this.recoveryTask !== undefined) return;
 		if (this.recoveryTimer !== undefined) clearTimeout(this.recoveryTimer);
 		this.recoveryTimer = setTimeout(() => {
 			this.recoveryTimer = undefined;
-			if (this.stopped || !this.relayOffline) return;
+			if (this.stopped || this.registration !== "disconnected") return;
 			let shouldRetry = false;
 			const task = this.confirmReconnect(this.options.recover)
 				.catch((error: unknown) => {
@@ -149,7 +152,7 @@ export class IrohRelayRecoveryMonitor {
 				})
 				.finally(() => {
 					if (this.recoveryTask === task) this.recoveryTask = undefined;
-					if (shouldRetry && !this.stopped && this.relayOffline) {
+					if (shouldRetry && !this.stopped && this.registration === "disconnected") {
 						this.scheduleRecovery(this.retryDelayMs);
 					}
 				});

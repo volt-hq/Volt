@@ -889,7 +889,15 @@ export function createIrohDaemonService(
 					});
 					return true;
 				},
-				statusExtras: () => ({ remoteTransport, relayCredential: initialRelayCredentialStatus(config, services) }),
+				statusExtras: () => ({
+					remoteTransport: {
+						...remoteTransport,
+						...(resolveIrohRelayConfig(config).relayMode === "production"
+							? { relayConnection: "unknown" as const }
+							: {}),
+					},
+					relayCredential: initialRelayCredentialStatus(config, services),
+				}),
 			};
 		}
 		service.start();
@@ -5755,7 +5763,12 @@ class IrohDaemonService {
 		return {
 			phoneConnections: this.clientConnections.size,
 			relayCount: this.relays.activeCount(),
-			remoteTransport: { ...this.remoteTransport },
+			remoteTransport: {
+				...this.remoteTransport,
+				...(this.relayMode === "production"
+					? { relayConnection: this.relayRecoveryMonitor?.connectionState ?? "unknown" }
+					: {}),
+			},
 			...(this.relayMode !== "production" ||
 			this.relayCredentialServiceUrl === undefined ||
 			(this.relayCredentialState.credential === undefined && this.relayAuthToken !== undefined)

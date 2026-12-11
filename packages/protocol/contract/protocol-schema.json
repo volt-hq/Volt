@@ -1886,6 +1886,14 @@
 						"unavailable"
 					]
 				},
+				"relayConnection": {
+					"type": "string",
+					"enum": [
+						"unknown",
+						"connected",
+						"disconnected"
+					]
+				},
 				"wrapperVersion": {
 					"type": "string"
 				},

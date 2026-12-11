@@ -159,6 +159,9 @@ function fakeIroh() {
 	};
 	return {
 		module,
+		observeHomeRelays(urls: string[]) {
+			watcher?.(null, urls);
+		},
 		reconnects,
 		removals,
 		boundTokens,
@@ -1141,20 +1144,30 @@ describe("managed relay credential recovery", () => {
 				try {
 					await expect.poll(async () => (await status(fixture.control)).relayCredential?.state).toBe(relayState);
 					await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+					if (relayState === "active") {
+						fixture.native.observeHomeRelays([...VOLT_PRODUCTION_RELAY_URLS]);
+						expect((await status(fixture.control)).remoteTransport.relayConnection).toBe("connected");
+						fixture.native.observeHomeRelays([]);
+					}
+					const relayConnection = relayState === "active" ? "disconnected" : "unknown";
 					process.exitCode = undefined;
 					await main(["daemon", "status", "--json"]);
 					expect(JSON.parse(String(logSpy.mock.calls.at(-1)?.[0]))).toMatchObject({
 						running: true,
-						remoteTransport: { state: "ready" },
+						remoteTransport: { state: "ready", relayConnection },
 						relayCredential: { state: relayState },
 					});
 					expect(process.exitCode ?? 0).toBe(exitCode);
-					process.exitCode = undefined;
-					await main(["remote", "status"]);
-					const text = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
-					expect(text).toContain("remote transport: ready");
-					expect(text).toContain(line);
-					expect(process.exitCode ?? 0).toBe(exitCode);
+					for (const command of ["daemon", "remote"]) {
+						errorSpy.mockClear();
+						process.exitCode = undefined;
+						await main([command, "status"]);
+						const text = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
+						expect(text).toContain("remote transport: ready");
+						expect(text).toContain(line);
+						expect(text).toContain(`relay connection: ${relayConnection}`);
+						expect(process.exitCode ?? 0).toBe(exitCode);
+					}
 				} finally {
 					process.exitCode = originalExitCode;
 					await fixture.close();
