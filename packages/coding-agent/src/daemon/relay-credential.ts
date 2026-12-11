@@ -269,7 +269,11 @@ export async function createIrohManagedRelayCredentialClaim(
 		jsonBody: body,
 	});
 	if (response.status !== 201 || !isJSONContentType(response.headers.get("content-type"))) {
-		await cancelResponseBody(response);
+		// A later claim authenticates with the grant's refresh secret, so the broker rejects it as a refresh.
+		const readBody =
+			authorization !== undefined &&
+			(await throwIfRefreshSecretRejected(response, "relay credential claim error response"));
+		if (!readBody) await cancelResponseBody(response);
 		throw new Error(`relay credential claim creation failed with status ${response.status}`);
 	}
 	const decoded = expectExactRecord(
@@ -400,22 +404,7 @@ export async function refreshIrohManagedRelayCredential(
 		}
 		throw new IrohRelayCredentialSubscriptionInactiveError(retryAfterSeconds * 1000);
 	}
-	// Only the broker's exact codes are terminal; any other 401 or 410 stays retryable.
-	if (
-		(response.status === 401 || response.status === 410) &&
-		isJSONContentType(response.headers.get("content-type"))
-	) {
-		const body = expectExactRecord(
-			JSON.parse(await readBoundedResponse(response)),
-			["error"],
-			"relay credential refresh error response",
-		);
-		if (
-			(response.status === 401 && body.error === "refresh_token_invalid") ||
-			(response.status === 410 && body.error === "refresh_token_expired")
-		) {
-			throw new IrohRelayCredentialRevokedError();
-		}
+	if (await throwIfRefreshSecretRejected(response, "relay credential refresh error response")) {
 		throw new Error(`relay credential refresh failed with status ${response.status}`);
 	}
 	if (response.status !== 200 || !isJSONContentType(response.headers.get("content-type"))) {
@@ -605,6 +594,27 @@ async function requestCredentialService(
 		redirect: "error",
 		signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
 	});
+}
+
+/**
+ * Throws when the broker rejected the refresh secret for good. Only its exact codes are terminal; any other
+ * 401 or 410 stays retryable. Returns whether it read the response body.
+ */
+async function throwIfRefreshSecretRejected(response: Response, label: string): Promise<boolean> {
+	if (
+		(response.status !== 401 && response.status !== 410) ||
+		!isJSONContentType(response.headers.get("content-type"))
+	) {
+		return false;
+	}
+	const body = expectExactRecord(JSON.parse(await readBoundedResponse(response)), ["error"], label);
+	if (
+		(response.status === 401 && body.error === "refresh_token_invalid") ||
+		(response.status === 410 && body.error === "refresh_token_expired")
+	) {
+		throw new IrohRelayCredentialRevokedError();
+	}
+	return true;
 }
 
 async function readBoundedResponse(response: Response): Promise<string> {
