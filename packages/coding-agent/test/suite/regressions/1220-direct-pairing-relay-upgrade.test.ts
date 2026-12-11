@@ -663,3 +663,43 @@ describe.runIf(nativeIrohAvailable || process.env.VOLT_TEST_REQUIRE_NATIVE_IROH 
 		}, 30_000);
 	},
 );
+
+describe("regression #1292: a relay claim the broker refuses as revoked", () => {
+	it("marks relay access revoked at once and tells the phone what to do at the computer", async () => {
+		let pairing = false;
+		const broker = mockBroker({
+			claims: [PAIRING_CLAIM, jsonResponse({ error: "refresh_token_invalid" }, 401)],
+			exchange: () => (pairing ? approved(PHONE) : pending()),
+		});
+		const { harness, pairingTicket, pair, conversation } = await start();
+		const { payload } = await pairingTicket();
+		await vi.waitFor(() => expect(broker.exchanges.get(PAIRING_CLAIM)).toBe(1));
+		pairing = true;
+		expect(await pair(PHONE, payload)).toMatchObject({ success: true, clientNodeId: PHONE });
+		await vi.waitFor(async () => expect((await harness.status()).relayCredential?.state).toBe("active"), {
+			timeout: 15_000,
+		});
+
+		// The broker has revoked the computer's grant. Its token has not expired, so no refresh has said so yet.
+		const phone = await conversation(PHONE);
+		const rejected = {
+			type: "rejected",
+			reason: {
+				code: "unavailable",
+				message:
+					"This computer's relay access was reset. On your computer, enter /remote and pair this phone again.",
+			},
+		};
+		expect(await phone.intent("request_relay_access", {})).toMatchObject(rejected);
+		expect((await harness.status()).relayCredential?.state).toBe("revoked");
+
+		// The broker is not asked again: the credential can neither create a claim nor refresh.
+		expect(await phone.intent("request_relay_access", {})).toMatchObject(rejected);
+		const direct = await pairingTicket();
+		expect(direct.payload.relayCredentialClaim).toBeUndefined();
+		expect(direct.relayAccessUnavailable).toBe(
+			"The credential service revoked this computer's relay access. Run `volt remote credential revoke`, then pair a phone again.",
+		);
+		expect(broker.created).toBe(2);
+	}, 30_000);
+});

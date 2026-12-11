@@ -339,6 +339,45 @@ describe("managed relay credential lifecycle", () => {
 		}
 	});
 
+	// Regression: #1292. A later claim authenticates with the same refresh secret as a refresh.
+	it("treats the broker's rejected-secret codes on a later claim as a revoked credential", async () => {
+		responseMode = "refresh-error";
+		const json = "application/json";
+		const laterClaim = () =>
+			createIrohManagedRelayCredentialClaim(claim({ bootstrapRefreshToken: undefined }), credential());
+		for (const [status, error] of [
+			[401, "refresh_token_invalid"],
+			[410, "refresh_token_expired"],
+		] as const) {
+			refreshError = { status, contentType: json, body: JSON.stringify({ error }) };
+			await expect(laterClaim()).rejects.toBeInstanceOf(IrohRelayCredentialRevokedError);
+		}
+		// Anything else stays an ordinary failure that names its status.
+		for (const retryable of [
+			{ status: 401, contentType: json, body: JSON.stringify({ error: "host_refresh_token_required" }) },
+			{ status: 401, contentType: "text/html", body: "<html>proxy</html>" },
+			{ status: 429, contentType: json, body: JSON.stringify({ error: "claim_capacity_reached" }) },
+		]) {
+			refreshError = retryable;
+			const rejection = await laterClaim().then(
+				() => undefined,
+				(error: unknown) => error,
+			);
+			expect(rejection).not.toBeInstanceOf(IrohRelayCredentialRevokedError);
+			expect(rejection).toMatchObject({
+				message: `relay credential claim creation failed with status ${retryable.status}`,
+			});
+		}
+		// A bootstrap claim carries no refresh secret for the broker to reject.
+		refreshError = { status: 401, contentType: json, body: JSON.stringify({ error: "refresh_token_invalid" }) };
+		const bootstrap = await createIrohManagedRelayCredentialClaim(claim()).then(
+			() => undefined,
+			(error: unknown) => error,
+		);
+		expect(bootstrap).not.toBeInstanceOf(IrohRelayCredentialRevokedError);
+		expect(bootstrap).toMatchObject({ message: "relay credential claim creation failed with status 401" });
+	});
+
 	it("rejects an oversized chunked refresh response", async () => {
 		responseMode = "oversized";
 		await expect(refreshIrohManagedRelayCredential(credential())).rejects.toThrow(/too large/);

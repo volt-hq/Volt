@@ -243,6 +243,17 @@ class ManagedRelayClaimPendingError extends Error {
 }
 const RELAY_CREDENTIAL_REVOKED_MESSAGE =
 	"The credential service revoked this computer's relay access. Run `volt remote credential revoke`, then pair a phone again.";
+/** The same state for a phone that asks for relay access: what to do is at the computer. */
+const RELAY_CREDENTIAL_REVOKED_PHONE_MESSAGE =
+	"This computer's relay access was reset. On your computer, enter /remote and pair this phone again.";
+
+/** The broker no longer accepts this computer's relay credential; only a credential reset recovers. */
+class ManagedRelayCredentialRevokedError extends Error {
+	constructor() {
+		super(RELAY_CREDENTIAL_REVOKED_MESSAGE);
+		this.name = "ManagedRelayCredentialRevokedError";
+	}
+}
 /** Pinned direct-port bind attempts; covers a predecessor daemon still releasing the socket. */
 const DIRECT_PORT_BIND_ATTEMPTS = 3;
 const DIRECT_PORT_RETRY_DELAY_MS = 250;
@@ -1778,7 +1789,7 @@ class IrohDaemonService {
 		}
 		// Claims for an existing grant authenticate with its credential, which the broker rejects.
 		if (this.relayCredentialState.revoked) {
-			throw new Error(RELAY_CREDENTIAL_REVOKED_MESSAGE);
+			throw new ManagedRelayCredentialRevokedError();
 		}
 		if (
 			this.relayMode !== "production" ||
@@ -1831,6 +1842,15 @@ class IrohDaemonService {
 				this.managedRelayCredentialClaim = undefined;
 				this.services.state.updateSettings({ relayCredentialClaim: undefined });
 				await this.services.state.flush();
+			}
+			// The broker refused the credential itself, which a refresh would only learn when the token expires.
+			if (
+				error instanceof IrohRelayCredentialRevokedError &&
+				expectedEpoch === this.relayCredentialEpoch &&
+				!this.relayCredentialIsRevoking
+			) {
+				this.markManagedRelayCredentialRevoked(error);
+				throw new ManagedRelayCredentialRevokedError();
 			}
 			throw error;
 		}
@@ -1941,9 +1961,10 @@ class IrohDaemonService {
 		try {
 			claim = await this.createManagedRelayCredentialClaim(clientNodeId);
 		} catch (error) {
-			throw error instanceof ManagedRelayClaimPendingError
-				? new IntentRejectedError("busy", error.message)
-				: unavailable(error instanceof Error ? error.message : String(error));
+			if (error instanceof ManagedRelayClaimPendingError) throw new IntentRejectedError("busy", error.message);
+			if (error instanceof ManagedRelayCredentialRevokedError)
+				throw unavailable(RELAY_CREDENTIAL_REVOKED_PHONE_MESSAGE);
+			throw unavailable(error instanceof Error ? error.message : String(error));
 		}
 		if (claim?.claimId === undefined || claim.expiresAt === undefined) {
 			throw unavailable("This computer does not use the managed relay.");
@@ -2456,6 +2477,18 @@ class IrohDaemonService {
 		this.relayCredentialExpiryTimer.unref?.();
 	}
 
+	/** Retrying a rejected refresh secret cannot succeed: stop refreshing instead of polling the broker. */
+	private markManagedRelayCredentialRevoked(error: IrohRelayCredentialRevokedError): void {
+		if (!this.relayCredentialState.revoked) {
+			this.log("warn", "managed Iroh relay credential was revoked; relay refresh stopped", {
+				error: error.message,
+			});
+		}
+		this.relayCredentialState.markRevoked();
+		this.relayCredentialRefreshFailureCount = 0;
+		this.clearManagedRelayCredentialRefreshTimer();
+	}
+
 	private clearManagedRelayCredentialRefreshTimer(): void {
 		clearTimeout(this.relayCredentialRefreshTimer);
 		this.relayCredentialRefreshTimer = undefined;
@@ -2504,14 +2537,7 @@ class IrohDaemonService {
 			.catch((error: unknown): ManagedRelayRefreshOutcome => {
 				if (isFenced()) return { status: "superseded" };
 				if (error instanceof IrohRelayCredentialRevokedError) {
-					// Retrying a rejected refresh secret cannot succeed: stop instead of polling the broker.
-					if (!this.relayCredentialState.revoked) {
-						this.log("warn", "managed Iroh relay credential was revoked; relay refresh stopped", {
-							error: error.message,
-						});
-					}
-					this.relayCredentialState.markRevoked();
-					this.relayCredentialRefreshFailureCount = 0;
+					this.markManagedRelayCredentialRevoked(error);
 					return { status: "revoked" };
 				}
 				const subscriptionInactive = error instanceof IrohRelayCredentialSubscriptionInactiveError;
