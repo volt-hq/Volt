@@ -92,6 +92,7 @@ export function createWriteToolDefinition(
 			signal?: AbortSignal,
 			_onUpdate?,
 			_ctx?,
+			origin?,
 		) {
 			const absolutePath = resolveToCwd(path, cwd, shell);
 			const dir = dirname(absolutePath);
@@ -148,7 +149,7 @@ export function createWriteToolDefinition(
 					options?.diagnosticsProvider,
 					absolutePath,
 					content,
-					{ trigger: "write", before, signal, toolCallId, path, deferral: options?.diagnosticsDeferral },
+					{ trigger: "write", before, signal, toolCallId, origin, path, deferral: options?.diagnosticsDeferral },
 				);
 
 				return {

@@ -179,7 +179,7 @@ export function createEditToolDefinition(
 		],
 		parameters: editSchema,
 		prepareArguments: prepareEditArguments,
-		async execute(toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, _ctx?) {
+		async execute(toolCallId, input: EditToolInput, signal?: AbortSignal, _onUpdate?, _ctx?, origin?) {
 			const { path, edits } = validateEditInput(input);
 			const absolutePath = resolveToCwd(path, cwd, shell);
 
@@ -256,6 +256,7 @@ export function createEditToolDefinition(
 						before: { kind: "file", content: rawContent },
 						signal,
 						toolCallId,
+						origin,
 						path,
 						deferral: options?.diagnosticsDeferral,
 					},

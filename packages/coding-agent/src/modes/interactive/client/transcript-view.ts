@@ -55,8 +55,6 @@ import {
 	type ImageContent,
 	type JsonValue,
 	type TextContent,
-	type ToolCall,
-	type ToolResultMessage,
 } from "@hansjm10/volt-ai";
 import {
 	type LiveFoldState,
@@ -160,59 +158,28 @@ function hasThinking(message: AssistantMessage): boolean {
 	return message.content.some((block) => block.type === "thinking" && block.thinking.trim() !== "");
 }
 
-function diagnosticKey(toolCallId: unknown, trigger: unknown, path: unknown): string | undefined {
-	if (trigger !== "edit" && trigger !== "write") return undefined;
-	if (typeof toolCallId !== "string" || typeof path !== "string" || !path) return undefined;
-	return JSON.stringify([toolCallId, trigger, path]);
-}
-
-/** The latest successful mutation per ID, trigger and path. A failed retry leaves the earlier check in place. */
-class DiagnosticOrigins {
-	private readonly owners = new Map<string, Turn>();
-	private batch: readonly ToolCall[] = [];
-	private next = 0;
-
-	setBatch(calls: readonly ToolCall[]): void {
-		this.batch = calls;
-		this.next = 0;
+/** Only fold a report when its committed outer call is still present in this transcript. */
+function diagnosticOwner(
+	details: unknown,
+	calls: ReadonlyMap<string, { turn: Turn; count: number }>,
+): Turn | undefined {
+	if (!isRecord(details) || !isRecord(details.origin)) return undefined;
+	const { assistantEntryId, toolCallIndex } = details.origin;
+	if (
+		typeof assistantEntryId !== "string" ||
+		typeof toolCallIndex !== "number" ||
+		!Number.isSafeInteger(toolCallIndex)
+	) {
+		return undefined;
 	}
-
-	recordResult(turn: Turn, result: ToolResultMessage): void {
-		// Even parallel calls commit results in declaration order. Siblings can share an ID.
-		const call = this.batch[this.next];
-		if (!call || call.id !== result.toolCallId || call.name !== result.toolName) return;
-		this.next++;
-		if (call.name === "run_code") {
-			this.recordScript(turn, call.id, result.details);
-			return;
-		}
-		if (result.isError) return;
-		const key = diagnosticKey(call.id, call.name, call.arguments.path);
-		if (key !== undefined) this.owners.set(key, turn);
-	}
-
-	/** Only the outer call has a row. Its completed mutations still count if the script later failed. */
-	private recordScript(turn: Turn, parentId: string, details: unknown): void {
-		if (!isRecord(details) || !Array.isArray(details.calls)) return;
-		for (const call of details.calls) {
-			if (!isRecord(call) || call.status !== "completed") continue;
-			if (typeof call.seq !== "number" || !Number.isSafeInteger(call.seq) || call.seq <= 0) continue;
-			const key = diagnosticKey(`${parentId}:cm:${call.seq}`, call.tool, call.path);
-			if (key !== undefined) this.owners.set(key, turn);
-		}
-	}
-
-	owner(details: unknown): Turn | undefined {
-		if (!isRecord(details)) return undefined;
-		const key = diagnosticKey(details.toolCallId, details.trigger, details.path);
-		return key === undefined ? undefined : this.owners.get(key);
-	}
+	const owner = calls.get(assistantEntryId);
+	return owner && toolCallIndex >= 0 && toolCallIndex < owner.count ? owner.turn : undefined;
 }
 
 /** The turns among `entries`, in order. */
 function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 	const turns: Turn[] = [];
-	const origins = new DiagnosticOrigins();
+	const callsByEntry = new Map<string, { turn: Turn; count: number }>();
 	let current: Turn | undefined;
 	let previous: ProjectedEntry | undefined;
 	for (const entry of entries) {
@@ -221,12 +188,10 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			// Another run starts: the turn of the run before ended, without a reply if it was still open.
 			if (current?.ending === "open") current.ending = "ended";
 			current = undefined;
-			origins.setBatch([]);
 		}
 		if (message?.role === "user") {
 			if (current?.ending === "open") current.ending = "continued";
 			current = undefined;
-			origins.setBatch([]);
 		} else if (message?.role === "assistant") {
 			if (current === undefined) {
 				current = {
@@ -249,7 +214,7 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			current.toolCalls += calls.length;
 			if (hasThinking(message)) current.thinking = true;
 			const stopped = message.stopReason === "error" || message.stopReason === "aborted";
-			origins.setBatch(stopped ? [] : calls);
+			if (!stopped && calls.length > 0) callsByEntry.set(entry.id, { turn: current, count: calls.length });
 			if (stopped) {
 				// Stays current: a retry goes on in this turn.
 				current.ending = "stopped";
@@ -259,7 +224,6 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 				current = undefined;
 			}
 		} else if (message?.role === "toolResult" && current !== undefined) {
-			origins.recordResult(current, message);
 			// The call's assistant message, earlier in this turn, counted it.
 			if (entry.type === "message" && toolPresentation(entry.view)?.hidden === true) current.toolCalls--;
 			else if (message.isError) current.failedToolCalls++;
@@ -268,7 +232,7 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			const custom =
 				entry.type === "custom_message" ? entry.payload : message?.role === "custom" ? message : undefined;
 			if (custom?.display && custom.customType === LSP_DIAGNOSTICS_CUSTOM_TYPE) {
-				origins.owner(custom.details)?.diagnostics.push(entry.id);
+				diagnosticOwner(custom.details, callsByEntry)?.diagnostics.push(entry.id);
 			}
 		}
 		previous = entry;

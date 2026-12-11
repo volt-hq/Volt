@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { AgentTool, AgentToolResult } from "@hansjm10/volt-agent-core";
+import type { AgentTool, AgentToolResult, ToolCallOrigin } from "@hansjm10/volt-agent-core";
 import {
 	type ImageContent,
 	type JsonObject,
@@ -124,6 +124,8 @@ export interface CodeModeCallHandlerOptions {
 	bindings: readonly CodeModeBindingSpec[];
 	/** The ID of the code-mode tool call running the script. */
 	parentToolCallId: string;
+	/** Nested mutations belong to the script's outer transcript entry. */
+	parentOrigin?: ToolCallOrigin;
 	/** Schedules the script's calls; one per script. */
 	scheduler?: CodeModeCallScheduler;
 }
@@ -286,7 +288,9 @@ export function createCodeModeCallHandler(
 		}
 
 		// The server limit applies only to MCP targets.
-		const executed = await schedule(0, () => run(registered.tool, toolCallId, input, call.signal));
+		const executed = await schedule(0, () =>
+			run(registered.tool, toolCallId, input, call.signal, options.parentOrigin),
+		);
 		const reviewed = await host.toolResult(
 			{
 				toolName,
@@ -357,9 +361,10 @@ async function run(
 	toolCallId: string,
 	input: JsonObject,
 	signal: AbortSignal,
+	origin: ToolCallOrigin | undefined,
 ): Promise<AgentToolResult<unknown>> {
 	try {
-		return await withoutBackgroundJobs(() => tool.execute(toolCallId, input, signal));
+		return await withoutBackgroundJobs(() => tool.execute(toolCallId, input, signal, undefined, origin));
 	} catch (error) {
 		return { content: [{ type: "text", text: errorMessage(error) }], isError: true };
 	}

@@ -555,7 +555,7 @@ export function createRunCodeToolDefinition(
 		// Sibling calls never run during a script, where a sibling MCP call would bypass the per-server limit.
 		executionMode: "sequential",
 		present: presentRunCode,
-		async execute(toolCallId, params, signal, onUpdate) {
+		async execute(toolCallId, params, signal, onUpdate, _ctx, origin) {
 			const startedAt = performance.now();
 			const prepared = prepareScript(params.code);
 			// Fixed when the script starts (section 5.9).
@@ -571,6 +571,7 @@ export function createRunCodeToolDefinition(
 					host: options.dispatchHost(),
 					bindings,
 					parentToolCallId: toolCallId,
+					parentOrigin: origin,
 				});
 				const progress = onUpdate && new RunCodeProgressReporter(onUpdate, prepared.language);
 				try {

@@ -11,6 +11,7 @@
  * row, and `/transcript` folds as fullscreen does.
  */
 
+import type { ToolCallOrigin } from "@hansjm10/volt-agent-core";
 import {
 	type AssistantMessage,
 	createProviderError,
@@ -70,9 +71,17 @@ async function user(session: AgentSession, text: string): Promise<void> {
 	await session.sessionWriter.appendMessage({ role: "user", content: text, timestamp: Date.now() });
 }
 
-async function recordCall(session: AgentSession, tool: ToolCall, details?: JsonValue, isError = false): Promise<void> {
-	await session.sessionWriter.appendMessage(assistant(session, [tool], { stopReason: "toolUse" }));
+async function recordCall(
+	session: AgentSession,
+	tool: ToolCall,
+	details?: JsonValue,
+	isError = false,
+): Promise<ToolCallOrigin> {
+	const assistantEntryId = await session.sessionWriter.appendMessage(
+		assistant(session, [tool], { stopReason: "toolUse" }),
+	);
 	await recordResult(session, tool, details, isError);
+	return { assistantEntryId, toolCallIndex: 0 };
 }
 
 async function recordResult(
@@ -382,9 +391,19 @@ describe("finished turns in fullscreen", () => {
 		await session.prompt("write the file");
 		await session.waitForIdle();
 		await waitForScreen(tui, "1 tool call", "File written.");
+		const owner = session.sessionManager
+			.getEntries()
+			.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		if (!owner) throw new Error("Missing assistant entry");
+		const origin = { assistantEntryId: owner.id, toolCallIndex: 0 };
 
 		await session.sendCustomMessage(
-			{ customType: "lsp_diagnostics", content: "Late finding in a.ts", display: true, details },
+			{
+				customType: "lsp_diagnostics",
+				content: "Late finding in a.ts",
+				display: true,
+				details: { ...details, origin },
+			},
 			{ triggerTurn: true },
 		);
 		const folded = await waitForScreen(tui, "1 tool call", "Checked the report.");
@@ -403,7 +422,7 @@ describe("finished turns in fullscreen", () => {
 			before: async (session) => {
 				const writer = session.sessionWriter;
 				await user(session, "write the file");
-				await recordCall(
+				const origin = await recordCall(
 					session,
 					fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId }),
 				);
@@ -411,7 +430,7 @@ describe("finished turns in fullscreen", () => {
 
 				await user(session, "check the repo");
 				await call(session, "bash-1", "echo later");
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, details);
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, { ...details, origin });
 			},
 		});
 		const folded = await waitForScreen(tui, "Worked for", "File written.", "check the repo", "$ echo later");
@@ -431,24 +450,28 @@ describe("finished turns in fullscreen", () => {
 		const { tui } = await start({
 			before: async (session) => {
 				const writer = session.sessionWriter;
-				async function writeFile(path: string): Promise<void> {
+				async function writeFile(path: string) {
 					if (tool === "write") {
-						await recordCall(session, fauxToolCall("write", { path, content: "new" }, { id }));
+						return recordCall(session, fauxToolCall("write", { path, content: "new" }, { id }));
 					} else {
-						await recordCall(session, fauxToolCall("run_code", { code: `// write ${path}` }, { id }), {
+						return recordCall(session, fauxToolCall("run_code", { code: `// write ${path}` }, { id }), {
 							status: "completed",
 							calls: [{ seq: 1, tool: "write", path, status: "completed" }],
 						});
 					}
 				}
 				await user(session, "write the first file");
-				await writeFile("a.ts");
+				const first = await writeFile("a.ts");
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "First file written." }]));
 				await user(session, "write the second file");
-				await writeFile("b.ts");
-				for (const path of ["b.ts", "a.ts"]) {
+				const second = await writeFile("b.ts");
+				for (const [path, origin] of [
+					["b.ts", second],
+					["a.ts", first],
+				] as const) {
 					await writer.appendCustomMessageEntry("lsp_diagnostics", `Finding in ${path}`, true, {
 						toolCallId,
+						origin,
 						trigger: "write",
 						path,
 					});
@@ -468,23 +491,24 @@ describe("finished turns in fullscreen", () => {
 		const { tui } = await start({
 			before: async (session) => {
 				const writer = session.sessionWriter;
-				async function mutate(status: "completed" | "failed"): Promise<void> {
+				async function mutate(status: "completed" | "failed") {
 					if (tool === "edit") {
 						const edit = fauxToolCall("edit", { path, edits: [{ oldText: "x", newText: "y" }] }, { id });
-						await recordCall(session, edit, undefined, status === "failed");
+						return recordCall(session, edit, undefined, status === "failed");
 					} else {
-						await recordCall(session, fauxToolCall("run_code", { code: "// write a.ts" }, { id }), {
+						return recordCall(session, fauxToolCall("run_code", { code: "// write a.ts" }, { id }), {
 							status: "completed",
 							calls: [{ seq: 1, tool: "write", path, status }],
 						});
 					}
 				}
 				await user(session, "change the file");
-				await mutate("completed");
+				const origin = await mutate("completed");
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "File changed." }]));
 				await user(session, "retry the change");
 				await mutate("failed");
 				await writer.appendCustomMessageEntry("lsp_diagnostics", "First finding", true, {
+					origin,
 					toolCallId: tool === "edit" ? id : `${id}:cm:1`,
 					trigger: tool === "edit" ? "edit" : "write",
 					path,
@@ -504,14 +528,14 @@ describe("finished turns in fullscreen", () => {
 			before: async (session) => {
 				const writer = session.sessionWriter;
 				await user(session, "write the file");
-				await recordCall(
+				const origin = await recordCall(
 					session,
 					fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId }),
 				);
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "File written." }]));
 				await user(session, "check the repo");
 				await call(session, details.toolCallId, "echo later");
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, details);
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, { ...details, origin });
 			},
 		});
 		const folded = await waitForScreen(tui, "1 tool call", "File written.", "check the repo");
@@ -520,20 +544,26 @@ describe("finished turns in fullscreen", () => {
 		await waitForScreen(tui, "Late finding");
 	});
 
-	it("uses the latest matching write only for findings after the ID is reused", async () => {
+	it("distinguishes reports from identical writes even after their ID is reused", async () => {
 		const details = { toolCallId: "reused", path: "a.ts", trigger: "write" };
 		const { tui } = await start({
 			before: async (session) => {
 				const writer = session.sessionWriter;
 				const write = fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId });
 				await user(session, "write the file");
-				await recordCall(session, write);
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "First finding", true, details);
+				const first = await recordCall(session, write);
 				await writer.appendMessage(assistant(session, [], { stopReason: "aborted" }));
 				await user(session, "write again");
-				await recordCall(session, write);
+				const second = await recordCall(session, write);
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "Wrote again." }]));
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Second finding", true, details);
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Second finding", true, {
+					...details,
+					origin: second,
+				});
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "First finding", true, {
+					...details,
+					origin: first,
+				});
 			},
 		});
 		const folded = await waitForScreen(tui, "First finding", "1 tool call", "Wrote again.");
@@ -548,7 +578,7 @@ describe("finished turns in fullscreen", () => {
 			before: async (session) => {
 				const writer = session.sessionWriter;
 				await user(session, "write the file");
-				await recordCall(
+				const origin = await recordCall(
 					session,
 					fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId }),
 				);
@@ -558,7 +588,7 @@ describe("finished turns in fullscreen", () => {
 
 				await user(session, "check the repo");
 				await call(session, "bash-1", "echo later");
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, details);
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, { ...details, origin });
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "Checked." }]));
 			},
 		});
@@ -585,15 +615,17 @@ describe("finished turns in fullscreen", () => {
 				await writer.appendCustomMessageEntry("lsp_diagnostics", "Earlier finding", true, {
 					...details,
 					operationId: "first",
+					origin: { assistantEntryId: "compacted-away", toolCallIndex: 0 },
 				});
 				await user(session, "write again");
-				await recordCall(
+				const origin = await recordCall(
 					session,
 					fauxToolCall("write", { path: "a.ts", content: "new" }, { id: details.toolCallId }),
 				);
 				await writer.appendCustomMessageEntry("lsp_diagnostics", "New finding", true, {
 					...details,
 					operationId: "second",
+					origin,
 				});
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "Wrote again." }]));
 			},
@@ -604,6 +636,41 @@ describe("finished turns in fullscreen", () => {
 		expect(shown.indexOf("write again")).toBeLessThan(shown.indexOf("1 tool call"));
 		expect(shown.indexOf("1 tool call")).toBeLessThan(shown.indexOf("Wrote again."));
 		expect(shown).not.toContain("New finding");
+	});
+
+	it("folds both same-ID sibling writes after an earlier result is renamed and a write is marked failed", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				const writer = session.sessionWriter;
+				await user(session, "write two files");
+				const bash = fauxToolCall("bash", { command: "echo ready" });
+				const first = fauxToolCall("write", { path: "a.ts", content: "a" }, { id: "shared" });
+				const second = fauxToolCall("write", { path: "b.ts", content: "b" }, { id: "shared" });
+				const assistantEntryId = await writer.appendMessage(
+					assistant(session, [bash, first, second], { stopReason: "toolUse" }),
+				);
+				await recordResult(session, { ...bash, name: "renamed" });
+				await recordResult(session, first);
+				await recordResult(session, second, { lsp: { outcome: "pending" } }, true);
+				await writer.appendMessage(assistant(session, [fauxText("Wrote both.")]));
+				for (const [toolCallIndex, path] of [
+					[2, "b.ts"],
+					[1, "a.ts"],
+				] as const) {
+					await writer.appendCustomMessageEntry("lsp_diagnostics", `Finding in ${path}`, true, {
+						toolCallId: "shared",
+						trigger: "write",
+						path,
+						origin: { assistantEntryId, toolCallIndex },
+					});
+				}
+			},
+		});
+		const folded = await waitForScreen(tui, "3 tool calls", "1 failed", "Wrote both.");
+		expect(folded).not.toContain("Finding in");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		const expanded = await waitForScreen(tui, "Finding in a.ts", "Finding in b.ts");
+		expect(expanded.indexOf("Finding in b.ts")).toBeLessThan(expanded.indexOf("Finding in a.ts"));
 	});
 
 	it.each([
@@ -617,7 +684,7 @@ describe("finished turns in fullscreen", () => {
 				const script = fauxToolCall("run_code", { code: "// write a.ts" }, { id: "script" });
 				const bash = fauxToolCall("bash", { command: "echo next" }, { id: script.id });
 				const calls = sibling ? [script, bash] : [script];
-				await writer.appendMessage(assistant(session, calls, { stopReason: "toolUse" }));
+				const assistantEntryId = await writer.appendMessage(assistant(session, calls, { stopReason: "toolUse" }));
 				await recordResult(
 					session,
 					script,
@@ -631,6 +698,7 @@ describe("finished turns in fullscreen", () => {
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "File written." }]));
 				await writer.appendCustomMessageEntry("lsp_diagnostics", "Write finding", true, {
 					toolCallId: "script:cm:1",
+					origin: { assistantEntryId, toolCallIndex: 0 },
 					trigger: "write",
 					path: "a.ts",
 				});
@@ -648,7 +716,7 @@ describe("finished turns in fullscreen", () => {
 			before: async (session) => {
 				await user(session, "update the files");
 				const script = fauxToolCall("run_code", { code: "// update the files" }, { id: "script" });
-				await recordCall(session, script, {
+				const origin = await recordCall(session, script, {
 					status: "completed",
 					calls: [
 						{ seq: 1, tool: "edit", path: "a.ts", status: "completed" },
@@ -668,7 +736,13 @@ describe("finished turns in fullscreen", () => {
 						customType: "lsp_diagnostics",
 						content,
 						display: true,
-						details: { toolCallId: `script:cm:${seq}`, trigger, path, operationId: `check-${seq}` },
+						details: {
+							toolCallId: `script:cm:${seq}`,
+							trigger,
+							path,
+							...(seq === 1 || seq === 3 ? { origin } : {}),
+							operationId: `check-${seq}`,
+						},
 						timestamp: Date.now(),
 					});
 				}
@@ -685,29 +759,26 @@ describe("finished turns in fullscreen", () => {
 		expect(expanded.indexOf("Edit finding")).toBeLessThan(expanded.indexOf("Missing sequence"));
 	});
 
-	it("keeps extension notes and diagnostics with a mismatched ID, path or trigger visible", async () => {
+	it("keeps extension notes and diagnostics with absent or invalid origins visible", async () => {
 		const details = { toolCallId: "write-1", path: "folded.ts", trigger: "write" };
 		const { tui } = await start({
 			before: async (session) => {
 				const writer = session.sessionWriter;
 				await user(session, "write the file");
-				await recordCall(
+				const origin = await recordCall(
 					session,
 					fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId }),
 				);
-				await writer.appendCustomMessageEntry("note", "an extension note", true, details);
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Write finding", true, details);
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Unmatched finding", true, {
+				await writer.appendCustomMessageEntry("note", "an extension note", true, { ...details, origin });
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Write finding", true, { ...details, origin });
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "No origin", true, details);
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Missing sibling", true, {
 					...details,
-					toolCallId: "missing-call",
+					origin: { ...origin, toolCallIndex: 1 },
 				});
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Different path", true, {
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Invalid index", true, {
 					...details,
-					path: "other.ts",
-				});
-				await writer.appendCustomMessageEntry("lsp_diagnostics", "Different trigger", true, {
-					...details,
-					trigger: "edit",
+					origin: { ...origin, toolCallIndex: -1 },
 				});
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "Done." }]));
 			},
@@ -716,9 +787,9 @@ describe("finished turns in fullscreen", () => {
 			tui,
 			"Worked for",
 			"an extension note",
-			"Unmatched finding",
-			"Different path",
-			"Different trigger",
+			"No origin",
+			"Missing sibling",
+			"Invalid index",
 			"Done.",
 		);
 		expect(shown).not.toContain(details.path);

@@ -1,4 +1,5 @@
 import { extname } from "node:path";
+import type { ToolCallOrigin } from "@hansjm10/volt-agent-core";
 import { languageIdForExtension } from "../lsp/config.ts";
 import {
 	type LspOperationMetadata,
@@ -43,6 +44,7 @@ export interface ToolDiagnosticsReport {
 /** A check that outlived the inline wait; `report` settles once it completes. */
 export interface DeferredToolDiagnostics {
 	readonly toolCallId: string;
+	readonly origin?: ToolCallOrigin;
 	readonly absolutePath: string;
 	/** The path as the tool call named it. */
 	readonly path: string;
@@ -77,6 +79,7 @@ export interface CollectToolDiagnosticsOptions {
 	before?: ToolMutationBaseline;
 	signal?: AbortSignal;
 	toolCallId: string;
+	origin?: ToolCallOrigin;
 	/** The path as the tool call named it. */
 	path: string;
 	deferral?: ToolDiagnosticsDeferral;
@@ -150,6 +153,7 @@ export async function collectToolDiagnostics(
 	);
 	deferral.defer({
 		toolCallId: options.toolCallId,
+		origin: options.origin,
 		absolutePath,
 		path: options.path,
 		trigger,
