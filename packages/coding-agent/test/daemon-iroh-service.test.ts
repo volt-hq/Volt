@@ -2365,6 +2365,101 @@ describe.skipIf(!nativeAvailable)("voltd managed relay credential startup", () =
 		}
 	}, 30_000);
 
+	// Regression: #1294. A relay that did not confirm rejected the whole refresh, and every retry asked the broker again.
+	it("offers an unconfirmed token to the relay again instead of requesting another", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "voltd-iroh-managed-refresh-relay-outage-"));
+		await provisionManagedRelayCredentialState(agentDir, 31_000);
+		const refreshedAccessToken = "refreshed.payload.signature";
+		let refreshRequests = 0;
+		const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+			const url = input instanceof Request ? input.url : String(input);
+			if (url !== `${VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL}/v1/tokens/refresh`) {
+				throw new Error(`unexpected managed relay credential request: ${url}`);
+			}
+			refreshRequests += 1;
+			return new Response(
+				JSON.stringify({
+					accessToken: refreshedAccessToken,
+					accessTokenExpiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
+					tokenType: "Bearer",
+				}),
+				{ status: 200, headers: { "Content-Type": "application/json" } },
+			);
+		});
+		// The relay takes a reconnect and stays silent while it is down: no connected update follows.
+		let relayIsUp = false;
+		let confirmedReconnects = 0;
+		const offeredTokens: Array<string | undefined> = [];
+		let daemonStopped = false;
+		let control: DaemonClient | undefined;
+		const daemon = runVoltDaemon({ agentDir, foreground: false }, [
+			createIrohDaemonService(
+				{},
+				{
+					relayRecoveryConfirmationTimeoutMs: 100,
+					decorateEndpoint: (endpoint) => {
+						let watcher: IrohHomeRelayWatchCallback | undefined;
+						return {
+							id: () => endpoint.id(),
+							addr: () => endpoint.addr(),
+							online: () => Promise.resolve(),
+							insertRelay: (config) => endpoint.insertRelay?.(config) ?? Promise.resolve(),
+							reconnectRelay: async (config) => {
+								offeredTokens.push(config.authToken);
+								if (!relayIsUp) return;
+								confirmedReconnects += 1;
+								watcher?.(null, [config.url]);
+							},
+							removeRelay: async (url) => (await endpoint.removeRelay?.(url)) ?? false,
+							watchHomeRelay: (callback) => {
+								watcher = callback;
+								return {
+									async stop() {
+										watcher = undefined;
+									},
+								};
+							},
+							acceptNext: () => endpoint.acceptNext(),
+							secretKey: () => endpoint.secretKey(),
+							close: () => endpoint.close(),
+						};
+					},
+				},
+			),
+		]);
+
+		try {
+			const status = await waitForHealthyDaemon(agentDir);
+			control = createDaemonClient({
+				socketPath: status.socketPath,
+				client: "cli",
+				version: "test",
+				authToken: status.authToken,
+				reconnect: false,
+			});
+			await expectIrohEndpointReady(control);
+			// The stored token comes due a second after start. The relay is down for three attempts.
+			await expect.poll(() => offeredTokens.length, { timeout: 15_000 }).toBeGreaterThanOrEqual(3);
+			expect(refreshRequests).toBe(1);
+			expect(new Set(offeredTokens)).toEqual(new Set([refreshedAccessToken]));
+
+			relayIsUp = true;
+			await expect.poll(() => confirmedReconnects, { timeout: 20_000 }).toBe(1);
+			expect(refreshRequests).toBe(1);
+			expect((await control.request({ type: "shutdown" })).type).toBe("ok");
+			await daemon;
+			daemonStopped = true;
+		} finally {
+			if (!daemonStopped) {
+				await control?.request({ type: "shutdown" }).catch(() => {});
+				await daemon;
+			}
+			await control?.close();
+			fetchSpy.mockRestore();
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	}, 60_000);
+
 	it("starts degraded with an expired JWT and installs a refreshed credential after broker recovery", async () => {
 		const agentDir = mkdtempSync(join(tmpdir(), "voltd-iroh-managed-startup-expired-"));
 		const originalCredential = await provisionManagedRelayCredentialState(agentDir, -60_000);
