@@ -18,6 +18,8 @@ import {
 	fauxText,
 	fauxThinking,
 	fauxToolCall,
+	type JsonValue,
+	type ToolCall,
 	type Usage,
 } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
@@ -66,6 +68,19 @@ function assistant(session: AgentSession, content: AssistantMessage["content"], 
 
 async function user(session: AgentSession, text: string): Promise<void> {
 	await session.sessionWriter.appendMessage({ role: "user", content: text, timestamp: Date.now() });
+}
+
+async function recordCall(session: AgentSession, tool: ToolCall, details?: JsonValue): Promise<void> {
+	await session.sessionWriter.appendMessage(assistant(session, [tool], { stopReason: "toolUse" }));
+	await session.sessionWriter.appendMessage({
+		role: "toolResult",
+		toolCallId: tool.id,
+		toolName: tool.name,
+		content: [{ type: "text", text: "ok" }],
+		...(details === undefined ? {} : { details }),
+		isError: false,
+		timestamp: Date.now(),
+	});
 }
 
 /** A bash call and its result. */
@@ -367,7 +382,82 @@ describe("finished turns in fullscreen", () => {
 		expect(folded).not.toContain("lsp_diagnostics");
 		expect(folded).not.toContain("Late finding in a.ts");
 		tui.terminal.sendInput(EXPAND_TURNS);
-		await waitForScreen(tui, "File written.", "Late finding in a.ts", "Checked the report.");
+		const expanded = await waitForScreen(tui, "File written.", "Late finding in a.ts", "Checked the report.");
+		const finding = expanded.indexOf("Late finding in a.ts");
+		expect(expanded.indexOf("File written.")).toBeLessThan(finding);
+		expect(finding).toBeLessThan(expanded.indexOf("Checked the report."));
+	});
+
+	it("keeps a diagnostic without its origin visible before a later write reuses the ID", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				// Compaction kept the report but not the write it came from.
+				const writer = session.sessionWriter;
+				const details = { toolCallId: "reused", trigger: "write", path: "a.ts" };
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Earlier finding", true, {
+					...details,
+					operationId: "first",
+				});
+				await user(session, "write again");
+				await recordCall(
+					session,
+					fauxToolCall("write", { path: "a.ts", content: "new" }, { id: details.toolCallId }),
+				);
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "New finding", true, {
+					...details,
+					operationId: "second",
+				});
+				await writer.appendMessage(assistant(session, [{ type: "text", text: "Wrote again." }]));
+			},
+		});
+		const shown = await waitForScreen(tui, "write again", "1 tool call", "Wrote again.");
+		expect(shown).toContain("Earlier finding");
+		expect(shown.indexOf("Earlier finding")).toBeLessThan(shown.indexOf("write again"));
+		expect(shown.indexOf("write again")).toBeLessThan(shown.indexOf("1 tool call"));
+		expect(shown.indexOf("1 tool call")).toBeLessThan(shown.indexOf("Wrote again."));
+		expect(shown).not.toContain("New finding");
+	});
+
+	it("folds nested edit and write reports with run_code but not lookalike IDs", async () => {
+		const { tui } = await start({
+			before: async (session) => {
+				await user(session, "update the files");
+				const script = fauxToolCall("run_code", { code: "// update the files" }, { id: "script" });
+				await recordCall(session, script, {
+					status: "completed",
+					calls: [
+						{ seq: 1, tool: "edit", path: "a.ts", status: "completed" },
+						{ seq: 2, tool: "read", path: "b.ts", status: "completed" },
+						{ seq: 3, tool: "write", path: "c.ts", status: "completed" },
+					],
+				});
+				// The reports arrive in a different order from the script's calls.
+				for (const [seq, trigger, path, content] of [
+					[3, "write", "c.ts", "Write finding"],
+					[2, "write", "b.ts", "Read lookalike"],
+					[1, "edit", "a.ts", "Edit finding"],
+					[4, "edit", "a.ts", "Missing sequence"],
+				] as const) {
+					await session.sessionWriter.appendMessage({
+						role: "custom",
+						customType: "lsp_diagnostics",
+						content,
+						display: true,
+						details: { toolCallId: `script:cm:${seq}`, trigger, path, operationId: `check-${seq}` },
+						timestamp: Date.now(),
+					});
+				}
+				await session.sessionWriter.appendMessage(assistant(session, [{ type: "text", text: "Updated." }]));
+			},
+		});
+		const folded = await waitForScreen(tui, "1 tool call", "Read lookalike", "Missing sequence", "Updated.");
+		expect(folded).not.toContain("Write finding");
+		expect(folded).not.toContain("Edit finding");
+		tui.terminal.sendInput(EXPAND_TURNS);
+		const expanded = await waitForScreen(tui, "Write finding", "Read lookalike", "Edit finding", "Missing sequence");
+		expect(expanded.indexOf("Write finding")).toBeLessThan(expanded.indexOf("Read lookalike"));
+		expect(expanded.indexOf("Read lookalike")).toBeLessThan(expanded.indexOf("Edit finding"));
+		expect(expanded.indexOf("Edit finding")).toBeLessThan(expanded.indexOf("Missing sequence"));
 	});
 
 	it("keeps notices and custom messages of a folded turn in view", async () => {

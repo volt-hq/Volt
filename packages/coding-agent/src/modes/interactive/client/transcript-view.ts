@@ -55,6 +55,7 @@ import {
 	type ImageContent,
 	type JsonValue,
 	type TextContent,
+	type ToolCall,
 } from "@hansjm10/volt-ai";
 import {
 	type LiveFoldState,
@@ -138,6 +139,8 @@ interface Turn {
 	/** When its last message entered the log. */
 	end: string;
 	readonly messages: { readonly entryId: string; readonly message: AssistantMessage }[];
+	/** Entry IDs of later reports owned by calls in this turn, even across runs. */
+	readonly diagnostics: string[];
 	/** The tool calls it shows: a call whose presentation the host hides, such as a rejection the agent corrects, is not one. */
 	toolCalls: number;
 	/** The tool calls it shows that failed. */
@@ -156,9 +159,53 @@ function hasThinking(message: AssistantMessage): boolean {
 	return message.content.some((block) => block.type === "thinking" && block.thinking.trim() !== "");
 }
 
+interface DiagnosticCall {
+	readonly id: string;
+	readonly turn: Turn;
+	readonly tool: string;
+	readonly path: unknown;
+	readonly parent?: DiagnosticCall;
+}
+
+/** Calls seen so far in transcript order. A reused ID replaces only the candidate for subsequent reports. */
+class DiagnosticOrigins {
+	private readonly calls = new Map<string, DiagnosticCall>();
+
+	record(turn: Turn, call: ToolCall): void {
+		if (call.name !== "edit" && call.name !== "write" && call.name !== "run_code") {
+			this.calls.delete(call.id);
+			return;
+		}
+		this.calls.set(call.id, { id: call.id, turn, tool: call.name, path: call.arguments.path });
+	}
+
+	/** Only the outer call has a row. Its result records the calls that actually ran, even if the script failed. */
+	recordScript(parentId: string, details: unknown): void {
+		const parent = this.calls.get(parentId);
+		if (parent?.tool !== "run_code" || !isRecord(details) || !Array.isArray(details.calls)) return;
+		for (const call of details.calls) {
+			if (!isRecord(call) || (call.tool !== "edit" && call.tool !== "write")) continue;
+			if (typeof call.seq !== "number" || !Number.isSafeInteger(call.seq) || call.seq <= 0) continue;
+			const id = `${parentId}:cm:${call.seq}`;
+			this.calls.set(id, { id, turn: parent.turn, tool: call.tool, path: call.path, parent });
+		}
+	}
+
+	owner(details: unknown): Turn | undefined {
+		if (!isRecord(details) || typeof details.toolCallId !== "string") return undefined;
+		if (typeof details.path !== "string" || !details.path) return undefined;
+		if (details.trigger !== "edit" && details.trigger !== "write") return undefined;
+		const call = this.calls.get(details.toolCallId);
+		if (call?.tool !== details.trigger || call.path !== details.path) return undefined;
+		if (call.parent && this.calls.get(call.parent.id) !== call.parent) return undefined;
+		return call.turn;
+	}
+}
+
 /** The turns among `entries`, in order. */
 function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 	const turns: Turn[] = [];
+	const origins = new DiagnosticOrigins();
 	let current: Turn | undefined;
 	let previous: ProjectedEntry | undefined;
 	for (const entry of entries) {
@@ -178,6 +225,7 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 					start: previous?.timestamp,
 					end: entry.timestamp,
 					messages: [],
+					diagnostics: [],
 					toolCalls: 0,
 					failedToolCalls: 0,
 					thinking: false,
@@ -188,7 +236,12 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			current.messages.push({ entryId: entry.id, message });
 			current.end = entry.timestamp;
 			current.ending = "open";
-			const calls = message.content.filter((block) => block.type === "toolCall").length;
+			let calls = 0;
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				origins.record(current, block);
+				calls++;
+			}
 			current.toolCalls += calls;
 			if (hasThinking(message)) current.thinking = true;
 			if (message.stopReason === "error" || message.stopReason === "aborted") {
@@ -200,10 +253,17 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 				current = undefined;
 			}
 		} else if (message?.role === "toolResult" && current !== undefined) {
+			if (message.toolName === "run_code") origins.recordScript(message.toolCallId, message.details);
 			// The call's assistant message, earlier in this turn, counted it.
 			if (entry.type === "message" && toolPresentation(entry.view)?.hidden === true) current.toolCalls--;
 			else if (message.isError) current.failedToolCalls++;
 			current.end = entry.timestamp;
+		} else {
+			const custom =
+				entry.type === "custom_message" ? entry.payload : message?.role === "custom" ? message : undefined;
+			if (custom?.display && custom.customType === LSP_DIAGNOSTICS_CUSTOM_TYPE) {
+				origins.owner(custom.details)?.diagnostics.push(entry.id);
+			}
 		}
 		previous = entry;
 	}
@@ -298,8 +358,6 @@ export class TranscriptView {
 	private readonly committed = new Set<string>();
 	/** Custom message rows, by entry id. */
 	private readonly messages = new Map<string, PresentedMessageComponent>();
-	/** Late diagnostic rows belong to the originating tool call, not the run that received them. */
-	private readonly diagnosticsByCall = new Map<string, PresentedMessageComponent[]>();
 	/** The running calls as their rows show them: a call the live lane did not change draws nothing new. */
 	private readonly shownTools = new Map<string, LiveStreamingTool>();
 	private streaming: Streaming | undefined;
@@ -453,12 +511,13 @@ export class TranscriptView {
 					replaced.set(component, this.replyOf(component, message));
 				}
 				for (const block of message.content) {
-					if (block.type !== "toolCall") continue;
-					const row = this.tools.get(block.id);
-					if (row === undefined) continue;
-					hidden.push(row);
-					for (const diagnostic of this.diagnosticsByCall.get(block.id) ?? []) hidden.push(diagnostic);
+					const row = block.type === "toolCall" ? this.tools.get(block.id) : undefined;
+					if (row !== undefined) hidden.push(row);
 				}
+			}
+			for (const entryId of turn.diagnostics) {
+				const diagnostic = this.messages.get(entryId);
+				if (diagnostic !== undefined) hidden.push(diagnostic);
 			}
 			const summary = this.summaryOf(turn, index === 0);
 			summaries.set(turn.id, summary);
@@ -528,7 +587,6 @@ export class TranscriptView {
 		this.tools.clear();
 		this.committed.clear();
 		this.messages.clear();
-		this.diagnosticsByCall.clear();
 		this.shownTools.clear();
 		this.entries.clear();
 		this.assistants.clear();
@@ -829,16 +887,6 @@ export class TranscriptView {
 			this.host.markdownTheme(),
 		);
 		this.messages.set(entry.id, component);
-		const { details } = message;
-		if (
-			message.customType === LSP_DIAGNOSTICS_CUSTOM_TYPE &&
-			isRecord(details) &&
-			typeof details.toolCallId === "string"
-		) {
-			const rows = this.diagnosticsByCall.get(details.toolCallId);
-			if (rows) rows.push(component);
-			else this.diagnosticsByCall.set(details.toolCallId, [component]);
-		}
 		this.addExpandable(component, { key: this.entryKey(entry.id, "message") });
 		if (message.customType === WORK_NOTICE_CUSTOM_TYPE) this.host.workNoticeShown();
 	}
