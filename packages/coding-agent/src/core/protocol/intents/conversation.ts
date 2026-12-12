@@ -419,13 +419,13 @@ export const setThinkingLevelIntent = defineIntent({
 export const setFastModeIntent = defineIntent({
 	name: "set_fast_mode",
 	label: "Fast mode",
-	description: "Request premium low-latency inference capacity for the current session.",
+	description: "Use priority processing starting with the next model request. This may cost more.",
 	category: "model",
 	scope: "conversation",
 	fence: "branch",
 	remote: "safe",
 	requires: control,
-	whileBusy: "reject",
+	whileBusy: "run",
 	presentation: { kind: "toggle", group: "Model", priority: 100 },
 	slash: { name: "fast", example: "/fast [on|off]" },
 	state: fastModeState,
@@ -434,6 +434,19 @@ export const setFastModeIntent = defineIntent({
 		const { session } = targetOf(ctx);
 		const wasEnabled = session.fastModeEnabled === true;
 		await session.setFastModeEnabled(input.enabled);
+		// Only /fast remembers a default. RPC and paired devices control this branch alone.
+		if (ctx.profile.name === "local" && ctx.inputSource === "interactive") {
+			ctx.assertCurrent?.();
+			try {
+				session.settingsManager.setDefaultFastMode(input.enabled);
+				await session.settingsManager.flush();
+			} catch (error) {
+				const reason = error instanceof Error ? error.message : String(error);
+				throw new Error(
+					`Fast mode is ${input.enabled ? "on" : "off"} here, but could not save the default: ${reason}`,
+				);
+			}
+		}
 		return { requested: input.enabled, wasEnabled, enabled: session.fastModeEnabled === true };
 	},
 });

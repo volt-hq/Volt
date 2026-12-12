@@ -27,6 +27,7 @@ export function intentStateOf(session: AgentSession | undefined): IntentState {
 	return {
 		isReviewDiscussion: session.isReviewDiscussion,
 		isBusy: session.isBusy,
+		operation: session.operation,
 		isStreaming: session.isStreaming,
 		isCompacting: session.isCompacting,
 		model: session.model,
@@ -85,10 +86,8 @@ export function compactionThresholdState(view: IntentView): IntentStateValue {
 
 export function fastModeAvailability(view: IntentView, input?: { enabled: boolean }): IntentAvailability {
 	const { state } = view;
-	if (state.isStreaming) {
-		return { enabled: false, reason: "Fast mode is not available while the agent is streaming" };
-	}
-	if (isIntentStateBusy(state)) {
+	// Turns read the policy at each request boundary. Keep structural operations exclusive.
+	if (state.isBusy && state.operation !== "turn" && !state.isStreaming) {
 		return { enabled: false, reason: "Fast mode is not available while an agent operation is running" };
 	}
 	if (state.isCompacting) {
@@ -195,13 +194,10 @@ export function liveIntentAvailability(session: AgentSession): IntentAvailabilit
 	];
 }
 
-/** How a fast mode change reads to the user: what changed, and that priority processing may cost more. */
+/** The interactive /fast command also saves the choice for new sessions. */
 export function describeFastModeChange(outcome: { requested: boolean; wasEnabled: boolean; enabled: boolean }): string {
-	const changed = outcome.wasEnabled !== outcome.enabled;
-	if (outcome.requested) {
-		return changed
-			? "Fast mode enabled. Priority processing may cost more."
-			: "Fast mode already enabled. Priority processing may cost more.";
-	}
-	return changed ? "Fast mode disabled" : "Fast mode already disabled";
+	const already = outcome.wasEnabled === outcome.enabled ? "already " : "";
+	const status = outcome.enabled ? "enabled" : "disabled";
+	const warning = outcome.requested ? " Priority processing may cost more." : "";
+	return `Fast mode ${already}${status}.${warning} Saved for new sessions.`;
 }

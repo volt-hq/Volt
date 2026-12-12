@@ -40,7 +40,7 @@ Type `/` in the editor to open command completion. Extensions can register custo
 |---------|-------------|
 | `/login`, `/logout` | Manage OAuth or API-key credentials |
 | `/model` | Switch models |
-| `/fast [on\|off]` | Toggle or explicitly set Fast mode for the current session |
+| `/fast [on\|off]` | Toggle Fast mode or set it on or off, and remember the choice for new sessions |
 | `/profile` | Show, switch, or create the active settings profile |
 | `/scoped-models` | Enable/disable models for Ctrl+P cycling |
 | `/settings` | Thinking level, theme, message delivery, transport |
@@ -71,7 +71,9 @@ Type `/` in the editor to open command completion. Extensions can register custo
 
 `/usage` fetches quota status on demand for stored Anthropic Claude and OpenAI ChatGPT/Codex subscription logins. API keys are not queried. The active eligible provider is shown first, provider failures are reported independently, and results are cached briefly without background polling. Headless and paired Iroh clients can request the same normalized data with `get_subscription_usage`; remote access requires `host.manage.v1` and excludes credentials, account identity, and raw provider payloads.
 
-Fast mode requests premium low-latency inference capacity on supported OpenAI and OpenAI Codex models. Enabling it may cost more. It is session-scoped and independent of the thinking level; the footer shows `fast` while it is active. Review workflows inherit the current Fast setting for review inference and carry it into the fresh findings session.
+Fast mode requests priority processing on supported OpenAI and OpenAI Codex models and may cost more. You can use `/fast` while the agent runs. It takes effect on the next model request, even within the same turn, without interrupting the current response or changing the thinking level. The footer shows `fast` while it is on.
+
+Volt saves your choice in global settings or the active global profile. New sessions on supported models use that default. Resuming a session or switching branches restores that branch’s own setting. Review workflows inherit the current Fast setting for review inference and carry it into the fresh findings session.
 
 ## Message Queue
 

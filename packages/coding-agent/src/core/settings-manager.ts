@@ -148,6 +148,7 @@ export interface Settings {
 	defaultModel?: string;
 	personality?: Personality; // default: "default"
 	defaultThinkingLevel?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	defaultFastMode?: boolean; // New sessions on supported models; global settings and global profiles only
 	transport?: TransportSetting; // default: "auto"
 	steeringMode?: "all" | "one-at-a-time";
 	followUpMode?: "all" | "one-at-a-time";
@@ -1432,6 +1433,20 @@ export class SettingsManager {
 	setDefaultThinkingLevel(level: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"): void {
 		this.updateGlobalSettings("defaultThinkingLevel", (settings) => {
 			settings.defaultThinkingLevel = level;
+		});
+	}
+
+	/** A project cannot opt the user into premium processing. */
+	getDefaultFastMode(): boolean {
+		return this.globalEffectiveSettings.defaultFastMode === true;
+	}
+
+	setDefaultFastMode(enabled: boolean): void {
+		if (this.globalSettingsLoadError) {
+			throw new Error("Host global settings could not be loaded; repair them and reload");
+		}
+		this.updateGlobalSettings("defaultFastMode", (settings) => {
+			settings.defaultFastMode = enabled;
 		});
 	}
 

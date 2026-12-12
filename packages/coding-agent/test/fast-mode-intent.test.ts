@@ -8,6 +8,8 @@ import {
 	LOCAL_INTENT_PROFILE,
 } from "../src/core/protocol/intents/index.ts";
 import { describeFastModeChange } from "../src/core/protocol/intents/state.ts";
+import { createIrohRemoteRpcGrant } from "../src/core/remote/iroh/access-grant.ts";
+import { SettingsManager } from "../src/core/settings-manager.ts";
 
 const UNSUPPORTED = { code: "unavailable", message: "Fast mode is not supported for the current provider and model" };
 
@@ -42,6 +44,7 @@ function fastModeSession(options: { model: Model<Api>; enabled: boolean }) {
 		},
 		setFastModeEnabled,
 		sessionManager: { getOrdinal: () => 0 },
+		settingsManager: SettingsManager.inMemory(),
 	};
 	const context: IntentContext = {
 		target: { session, conversation: {}, host: {}, client: {} } as unknown as IntentContext["target"],
@@ -56,7 +59,7 @@ function fastModeSession(options: { model: Model<Api>; enabled: boolean }) {
 		});
 	const invoke = async (enabled: boolean) =>
 		(await intentRegistry.invoke(context, "set_fast_mode", { enabled })).outcome;
-	return { session, setFastModeEnabled, descriptor, invoke };
+	return { session, setFastModeEnabled, descriptor, invoke, context };
 }
 
 describe("Fast mode intent", () => {
@@ -69,6 +72,28 @@ describe("Fast mode intent", () => {
 		expect(descriptor().state).toEqual({ type: "boolean", value: false, label: "Fast mode disabled" });
 		expect(setFastModeEnabled.mock.calls).toEqual([[true], [false]]);
 		expect(session.thinkingLevel).toBe("high");
+	});
+
+	it("keeps local RPC and remote Fast changes out of the host defaults", async () => {
+		const { session, invoke, context } = fastModeSession({ model: model(), enabled: false });
+		await invoke(true);
+		expect(session.settingsManager.getGlobalSettings()).not.toHaveProperty("defaultFastMode");
+		await intentRegistry.invoke(
+			{ ...context, profile: { name: "remote", grant: createIrohRemoteRpcGrant(["conversation.control.v1"]) } },
+			"set_fast_mode",
+			{ enabled: false },
+		);
+		expect(session.fastModeEnabled).toBe(false);
+		expect(session.settingsManager.getGlobalSettings()).not.toHaveProperty("defaultFastMode");
+	});
+
+	it("does not save the interactive default if the session change fails", async () => {
+		const { session, setFastModeEnabled, context } = fastModeSession({ model: model(), enabled: false });
+		setFastModeEnabled.mockRejectedValueOnce(new Error("commit failed"));
+		await expect(
+			intentRegistry.invoke({ ...context, inputSource: "interactive" }, "set_fast_mode", { enabled: true }),
+		).rejects.toThrow("commit failed");
+		expect(session.settingsManager.getGlobalSettings()).not.toHaveProperty("defaultFastMode");
 	});
 
 	it("keeps an enabled Fast toggle available after switching to an unsupported model", async () => {
@@ -84,7 +109,9 @@ describe("Fast mode intent", () => {
 		expect(descriptor()).not.toHaveProperty("reason");
 		const unchanged = await invoke(true);
 		expect(unchanged).toEqual({ requested: true, wasEnabled: true, enabled: true });
-		expect(describeFastModeChange(unchanged)).toBe("Fast mode already enabled. Priority processing may cost more.");
+		expect(describeFastModeChange(unchanged)).toContain(
+			"Fast mode already enabled. Priority processing may cost more.",
+		);
 		await expect(invoke(false)).resolves.toEqual({ requested: false, wasEnabled: true, enabled: false });
 		expect(descriptor().state).toEqual({ type: "boolean", value: false, label: "Fast mode disabled" });
 		expect(setFastModeEnabled.mock.calls).toEqual([[true], [false]]);

@@ -94,6 +94,7 @@ The `"simplified-technical"` personality keeps source code, identifiers, command
 | `defaultProvider` | string | - | Default provider (e.g., `"anthropic"`, `"openai"`) |
 | `defaultModel` | string | - | Default model ID |
 | `defaultThinkingLevel` | string | - | `"off"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"` |
+| `defaultFastMode` | boolean | `false` | Start new sessions with priority processing on supported models. May cost more. `/fast` saves this in global settings or the active global profile. Project settings cannot enable it. |
 | `reviewModel` | string | - | Discovery model for `/review`; falls back to the session model. The `/review` launcher's Review model field sets it |
 | `reviewVerifierModel` | string | - | Independent verifier model for `/review`; falls back to `reviewModel`. The `/review` launcher's Verifier model field sets it |
 | `reviewTools` | string[] | `[]` | Optional auxiliary review tools, for every review engine; immutable snapshot tools are always enabled |

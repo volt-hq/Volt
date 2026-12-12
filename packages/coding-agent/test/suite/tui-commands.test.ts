@@ -15,6 +15,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
 	type AssistantMessage,
+	createFauxProvider,
 	fauxAssistantMessage,
 	fauxToolCall,
 	type OAuthCredentials,
@@ -82,25 +83,30 @@ function settingsFile(harness: TuiHarness): Record<string, unknown> {
 
 const MODEL_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 
-/** A Fast-mode capable model provider: no request ever reaches it. */
-const fastProvider: ExtensionFactory = (volt: ExtensionAPI) => {
-	volt.registerProvider("openai-codex", {
-		baseUrl: "https://chatgpt.com/backend-api",
-		apiKey: "codex-key",
-		api: "openai-codex-responses",
-		models: [
-			{
-				id: "gpt-5.6-sol",
-				name: "GPT-5.6 Sol",
-				reasoning: true,
-				input: ["text"],
-				cost: MODEL_COST,
-				contextWindow: 128_000,
-				maxTokens: 16_384,
-			},
-		],
-	});
-};
+/** A Fast-capable model whose requests go only to the faux provider. */
+function fastProvider() {
+	const faux = createFauxProvider({ provider: "openai-codex", api: "openai-codex-responses" });
+	const extension: ExtensionFactory = (volt: ExtensionAPI) => {
+		volt.registerProvider("openai-codex", {
+			baseUrl: "https://chatgpt.com/backend-api",
+			apiKey: "codex-key",
+			api: faux.api,
+			streamSimple: faux.streamSimple,
+			models: [
+				{
+					id: "gpt-5.6-sol",
+					name: "GPT-5.6 Sol",
+					reasoning: true,
+					input: ["text"],
+					cost: MODEL_COST,
+					contextWindow: 128_000,
+					maxTokens: 16_384,
+				},
+			],
+		});
+	};
+	return { extension, faux };
+}
 
 /**
  * Stop the reviews that run the way the job list does (cancel the work), and close the list a started review
@@ -166,28 +172,64 @@ describe("TUI model, mode, and settings commands", () => {
 	it.each(["regular", "fullscreen"] as const)(
 		"switches Fast mode through the host and shows its reasons (%s)",
 		async (tuiMode) => {
-			const { tui } = await start({ tuiMode, extension: fastProvider });
+			const { harness, tui } = await start({ tuiMode, extension: fastProvider().extension });
 
 			await tui.submit("/fast toggle");
 			await waitForScreen(tui, "Usage: /fast [on|off]");
 			// The faux model has no Fast mode: the host says so.
 			await tui.submit("/fast on");
 			await waitForScreen(tui, "Fast mode is not supported for the current provider and model");
+			expect(settingsFile(harness)).not.toHaveProperty("defaultFastMode");
 			await tui.submit("/fast off");
 			await waitForScreen(tui, "Fast mode already disabled");
 
 			await tui.submit("/model openai-codex/gpt-5.6-sol");
 			await waitForScreen(tui, "Model: gpt-5.6-sol");
 			await tui.submit("/fast");
-			await waitForScreen(tui, "Fast mode enabled. Priority processing may cost more.");
+			await waitForScreen(tui, "Fast mode enabled. Priority processing may cost more. Saved for new sessions.");
+			expect(settingsFile(harness).defaultFastMode).toBe(true);
 			await vi.waitFor(() => expect(tui.store.state.fastMode).toBe(true));
 			await tui.submit("/fast on");
 			await waitForScreen(tui, "Fast mode already enabled. Priority processing may cost more.");
 			await tui.submit("/fast");
 			await waitForScreen(tui, "Fast mode disabled");
+			expect(settingsFile(harness).defaultFastMode).toBe(false);
 			await vi.waitFor(() => expect(tui.store.state.fastMode).toBe(false));
 		},
 	);
+
+	it("applies /fast to the next tool-loop request without interrupting the current one", async () => {
+		const { extension, faux } = fastProvider();
+		const stream = vi.spyOn(faux, "streamSimple");
+		const { harness, tui } = await start({
+			extension,
+			globalSettings: { defaultProfile: "work", profiles: { work: {} } },
+		});
+		await tui.submit("/model openai-codex/gpt-5.6-sol");
+		await waitForScreen(tui, "Model: gpt-5.6-sol");
+		const release = Promise.withResolvers<void>();
+		faux.setResponses([
+			async () => {
+				await release.promise;
+				return fauxAssistantMessage(fauxToolCall("read", { path: "settings.json" }), { stopReason: "toolUse" });
+			},
+			fauxAssistantMessage("Finished reading"),
+		]);
+		await tui.submit("Read the settings");
+		try {
+			await vi.waitFor(() => expect(faux.state.callCount).toBe(1));
+			await tui.submit("/fast on");
+			await vi.waitFor(() => expect(tui.store.state.fastMode).toBe(true));
+			expect(tui.store.phase?.operation).toBe("turn");
+			expect(settingsFile(harness)).toMatchObject({ profiles: { work: { defaultFastMode: true } } });
+			expect(settingsFile(harness)).not.toHaveProperty("defaultFastMode");
+		} finally {
+			release.resolve();
+		}
+		await waitForScreen(tui, "Finished reading");
+		const requests = stream.mock.calls.filter(([, context]) => context.tools !== undefined);
+		expect(requests.map(([, , options]) => options?.inferenceSpeed)).toEqual(["standard", "fast"]);
+	});
 
 	it("switches Build and Plan mode through the host, showing a refusal's reason", async () => {
 		const { harness, tui } = await start();
@@ -219,7 +261,7 @@ describe("TUI model, mode, and settings commands", () => {
 
 	it("selects a model by reference or in the selector, keeping it as the default", async () => {
 		const { harness, tui } = await start({
-			extension: fastProvider,
+			extension: fastProvider().extension,
 			models: [
 				{ id: "faux-1", reasoning: false },
 				{ id: "faux-2", reasoning: true },

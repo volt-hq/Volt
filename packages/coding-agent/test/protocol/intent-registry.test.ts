@@ -244,16 +244,17 @@ describe("intent admission", () => {
 		expect(intentRegistry.prepareFrame(source, "open_work", { workId: "review:run" })).toHaveProperty("run");
 	});
 
-	it("applies the intent's availability to the invocation's input", () => {
-		const ctx: IntentContext = {
-			target: fakeTarget({ isStreaming: true } as Partial<AgentSession>),
-			services: {},
-			profile: LOCAL_INTENT_PROFILE,
-		};
-		expect(rejection(() => intentRegistry.prepareFrame(ctx, "set_fast_mode", { enabled: true }))).toMatchObject({
-			code: "unavailable",
-			message: "Fast mode is not available while the agent is streaming",
-		});
+	it("allows Fast changes during a turn but not during structural operations", () => {
+		const prepare = (state: Partial<AgentSession>) =>
+			intentRegistry.prepareFrame(
+				{ target: fakeTarget(state), services: {}, profile: LOCAL_INTENT_PROFILE },
+				"set_fast_mode",
+				{ enabled: false },
+			);
+		expect(prepare({ isBusy: true, operation: "turn" })).toHaveProperty("run");
+		expect(prepare({ isBusy: true, isStreaming: true })).toHaveProperty("run");
+		expect(rejection(() => prepare({ isBusy: true, operation: "navigation" })).code).toBe("unavailable");
+		expect(rejection(() => prepare({ isStreaming: true, isCompacting: true })).code).toBe("unavailable");
 	});
 });
 
@@ -354,7 +355,7 @@ describe("intent descriptors", () => {
 			fence: "branch",
 			remote: "safe",
 			requires: ["conversation.control.v1"],
-			whileBusy: "reject",
+			whileBusy: "run",
 			slash: { name: "fast", example: "/fast [on|off]" },
 			source: "builtin",
 			input: { type: "object" },

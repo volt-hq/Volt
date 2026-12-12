@@ -80,7 +80,7 @@ export async function createIrohRemoteAgentOptions(
 		defaultConfig: {
 			model: { provider: selected.provider, modelId: selected.id },
 			thinkingLevel,
-			fastModeEnabled: false,
+			fastModeEnabled: selected.supportsFastMode && services.settingsManager.getDefaultFastMode(),
 			agentMode: "build",
 		},
 	};
