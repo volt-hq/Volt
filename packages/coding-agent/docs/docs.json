@@ -5,59 +5,73 @@
       "items": [
         {
           "title": "Overview",
-          "path": "index.md"
+          "path": "index.md",
+          "description": "Start a coding session in your terminal, continue it on your iPhone, and find guides to configuring Volt, extending it, or embedding it in your own tools."
         },
         {
           "title": "Quickstart",
-          "path": "quickstart.md"
+          "path": "quickstart.md",
+          "description": "Install the Volt CLI with npm, connect a model provider, and try your first coding task. Learn where to put project instructions for future sessions."
         },
         {
           "title": "Using Volt",
-          "path": "usage.md"
+          "path": "usage.md",
+          "description": "Look up Volt slash commands, queue a follow-up while the agent works, run background jobs, and switch between planning and editing in the terminal."
         },
         {
           "title": "Providers",
-          "path": "providers.md"
+          "path": "providers.md",
+          "description": "Compare subscription and API key options for Volt, check how Claude and Codex usage is billed, and find which credentials each provider uses."
         },
         {
           "title": "Security",
-          "path": "security.md"
+          "path": "security.md",
+          "description": "Understand what Volt can read and run on your computer, how project trust works, and what to check before enabling extensions or MCP servers."
         },
         {
           "title": "Containerization",
-          "path": "containerization.md"
+          "path": "containerization.md",
+          "description": "Choose between running Volt in a container and isolating its tools. Compare OpenShell, Gondolin, and Docker setups for controlling file and network access."
         },
         {
           "title": "Settings",
-          "path": "settings.md"
+          "path": "settings.md",
+          "description": "Find Volt settings by name, see which process reads each option, and override global defaults for a project or a named profile."
         },
         {
           "title": "Background Daemon",
-          "path": "daemon.md"
+          "path": "daemon.md",
+          "description": "Manage the Volt daemon that hosts live coding sessions. Register a workspace, pair or revoke a phone, and troubleshoot remote connections."
         },
         {
           "title": "Native MCP Support",
-          "path": "mcp.md"
+          "path": "mcp.md",
+          "description": "Connect MCP servers to Volt, configure how they start, and use the MCP gateway to discover and call tools without loading every schema into context."
         },
         {
           "title": "Code Mode",
-          "path": "code-mode.md"
+          "path": "code-mode.md",
+          "description": "Enable Code Mode in Volt and use JavaScript or TypeScript to batch tool calls, filter large results, and return just the data the model needs."
         },
         {
           "title": "LSP Diagnostics & Navigation",
-          "path": "lsp.md"
+          "path": "lsp.md",
+          "description": "Configure language servers for Volt, jump to definitions, find references, and interpret diagnostics after the agent edits a file."
         },
         {
           "title": "Keybindings",
-          "path": "keybindings.md"
+          "path": "keybindings.md",
+          "description": "Look up keyboard shortcuts for the Volt terminal UI and customize editing, navigation, and session controls in keybindings.json."
         },
         {
           "title": "Sessions",
-          "path": "sessions.md"
+          "path": "sessions.md",
+          "description": "Resume a Volt conversation, give it a name, or branch from an earlier message with /tree. Learn where sessions are stored and how to delete them."
         },
         {
           "title": "Compaction",
-          "path": "compaction.md"
+          "path": "compaction.md",
+          "description": "See when Volt summarizes a long coding session, which messages stay in context, and how branch summaries differ from automatic compaction."
         }
       ]
     },
@@ -66,31 +80,38 @@
       "items": [
         {
           "title": "Extensions",
-          "path": "extensions.md"
+          "path": "extensions.md",
+          "description": "Write a TypeScript extension for Volt. Register a custom tool or command, handle session events, and add prompts or panels to the terminal UI."
         },
         {
           "title": "Skills",
-          "path": "skills.md"
+          "path": "skills.md",
+          "description": "Package a repeatable coding workflow in a SKILL.md file and learn how Volt finds, loads, and runs skills for a project or across projects."
         },
         {
           "title": "Prompt Templates",
-          "path": "prompt-templates.md"
+          "path": "prompt-templates.md",
+          "description": "Turn a Markdown prompt into a reusable slash command in Volt. Pass arguments, choose where to save the template, and check how it loads."
         },
         {
           "title": "Themes",
-          "path": "themes.md"
+          "path": "themes.md",
+          "description": "Change the colors of the Volt terminal UI, choose a built-in theme, or create a custom JSON theme using the color token reference."
         },
         {
           "title": "Volt Packages",
-          "path": "packages.md"
+          "path": "packages.md",
+          "description": "Install, update, or remove Volt packages and learn how to distribute extensions, skills, themes, and prompt templates together."
         },
         {
           "title": "Custom Models",
-          "path": "models.md"
+          "path": "models.md",
+          "description": "Connect Volt to Ollama, LM Studio, vLLM, or an API proxy using models.json. Add local models and override settings for built-in providers."
         },
         {
           "title": "Custom Providers",
-          "path": "custom-provider.md"
+          "path": "custom-provider.md",
+          "description": "Register a model provider in a Volt extension when models.json is not enough. Implement custom authentication, request handling, or streaming."
         }
       ]
     },
@@ -99,15 +120,18 @@
       "items": [
         {
           "title": "Session Format",
-          "path": "session-format.md"
+          "path": "session-format.md",
+          "description": "Read the Volt conversation log format, including message entries, model changes, queued input, and the links between branches of a session."
         },
         {
           "title": "Iroh Remote Protocol",
-          "path": "iroh-remote-protocol.md"
+          "path": "iroh-remote-protocol.md",
+          "description": "Follow a Volt remote connection from the Iroh ticket and stream handshake through session selection, reconnects, and client capabilities."
         },
         {
           "title": "UI Nodes",
-          "path": "ui-nodes.md"
+          "path": "ui-nodes.md",
+          "description": "Build Volt panels, dialogs, and forms as JSON trees. Look up UI node types and see how clients render them and send actions back."
         }
       ]
     },
@@ -116,15 +140,18 @@
       "items": [
         {
           "title": "SDK",
-          "path": "sdk.md"
+          "path": "sdk.md",
+          "description": "Embed the Volt coding agent in a TypeScript application. Create a session, choose models and tools, send prompts, and handle streamed events."
         },
         {
           "title": "RPC Mode",
-          "path": "rpc.md"
+          "path": "rpc.md",
+          "description": "Control a headless Volt process over stdin and stdout. Use the RPC protocol to connect an editor or custom client, send commands, and follow events."
         },
         {
           "title": "JSON Event Stream Mode",
-          "path": "json.md"
+          "path": "json.md",
+          "description": "Run Volt in JSON mode and read one event per line from stdout. See how to process conversation output in a script without an interactive client."
         }
       ]
     },
@@ -133,23 +160,28 @@
       "items": [
         {
           "title": "Windows",
-          "path": "windows.md"
+          "path": "windows.md",
+          "description": "Set up Git Bash or a custom Bash executable for Volt on Windows and learn how file tools interpret Windows and POSIX paths."
         },
         {
           "title": "Termux on Android",
-          "path": "termux.md"
+          "path": "termux.md",
+          "description": "Run the Volt CLI directly on Android with Termux. Install the prerequisites, enable clipboard access, and open links from your terminal."
         },
         {
           "title": "tmux",
-          "path": "tmux.md"
+          "path": "tmux.md",
+          "description": "Fix Shift+Enter and Ctrl+Enter in Volt inside tmux. Configure extended keys so the terminal can distinguish modified keys from a plain Enter."
         },
         {
           "title": "Terminal Setup",
-          "path": "terminal-setup.md"
+          "path": "terminal-setup.md",
+          "description": "Configure your terminal to send keyboard shortcuts to Volt. Find setup instructions for Kitty, iTerm2, Ghostty, WezTerm, Alacritty, and more."
         },
         {
           "title": "Shell Aliases",
-          "path": "shell-aliases.md"
+          "path": "shell-aliases.md",
+          "description": "Make your Bash aliases available to shell commands in Volt with shellCommandPrefix, and learn why a non-interactive shell skips them by default."
         }
       ]
     }

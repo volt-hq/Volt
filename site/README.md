@@ -34,7 +34,7 @@ The spacing regression checks run against the production HTML, where whitespace
 compression can remove separators around inline links and code. After a build,
 rerun them with `node --test test/spacing.test.mjs` from this directory.
 
-Docs edits go in `packages/coding-agent/docs/`; re-run `npm run sync-docs` (or restart dev) to pick them up. New pages must be added to `docs.json` to appear in the sidebar.
+Docs edits go in `packages/coding-agent/docs/`; re-run `npm run sync-docs` (or restart dev) to pick them up. Add each new page to `docs.json` with a `title`, `path`, and unique `description`. Starlight uses the description for search snippets and link previews.
 
 Blog posts go in `src/content/blog/` and require `title`, `description`, and `publishedAt` frontmatter. `author` defaults to Jordan Hans, `tags` defaults to an empty list, and `draft` defaults to `false`. Add the `diary` tag to show the shared footer note about writing the entry yourself and using AI for editing. Set optional `image` to a public-root path for a 1200×630 hero/social card and provide `imageAlt`; the post page, blog index, Open Graph, Twitter, and structured data all use it. Start posts with `draft: true`, review them through the local development server (`npm run dev`), then remove the flag to publish.
 

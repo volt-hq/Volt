@@ -1,8 +1,8 @@
 // Syncs packages/coding-agent/docs into the Starlight content collection.
 //
 // - Copies exactly the .md files listed in docs.json navigation to
-//   src/content/docs/docs/<name>.md, adding Starlight frontmatter (title from
-//   docs.json, else the first H1). Docs not in the navigation are
+//   src/content/docs/docs/<name>.md, adding Starlight titles and descriptions
+//   from docs.json. Docs not in the navigation are
 //   development-facing and never become site routes; links to them resolve to
 //   the GitHub repo.
 // - Rewrites relative .md links to /docs/<slug>/ routes; links that escape
@@ -29,23 +29,24 @@ const GITHUB_BLOB = "https://github.com/volt-hq/Volt/blob/main";
 
 const manifest = JSON.parse(readFileSync(join(docsSource, "docs.json"), "utf8"));
 
-const titleByPath = new Map();
-for (const section of manifest.navigation) {
-  for (const item of section.items) {
-    titleByPath.set(item.path, item.title);
-  }
-}
-
+const docs = manifest.navigation.flatMap((section) => section.items);
 const availableDocs = new Set(readdirSync(docsSource));
-const mdFiles = [...new Set(manifest.navigation.flatMap((section) => section.items.map((item) => item.path)))];
-for (const file of mdFiles) {
+const descriptions = new Set();
+for (const { path: file, description } of docs) {
+  if (typeof description !== "string" || !description.trim()) {
+    throw new Error(`docs.json needs a description for ${file}`);
+  }
+  if (descriptions.has(description.trim())) {
+    throw new Error(`docs.json repeats another page's description for ${file}`);
+  }
+  descriptions.add(description.trim());
   if (!availableDocs.has(file)) {
     throw new Error(`docs.json navigation lists a missing doc: ${file}`);
   }
 }
 // index.md collapses to the folder route (/docs/), everything else is /docs/<name>.
 const slugFor = (file) => (basename(file, ".md") === "index" ? "docs" : `docs/${basename(file, ".md")}`);
-const knownSlugs = new Set(mdFiles.map((f) => basename(f, ".md")));
+const knownSlugs = new Set(docs.map((item) => basename(item.path, ".md")));
 
 rmSync(contentOut, { recursive: true, force: true });
 mkdirSync(contentOut, { recursive: true });
@@ -71,10 +72,9 @@ function rewriteLink(target, sourceFile) {
 
 const sidebarEntries = new Map();
 
-for (const file of mdFiles) {
-  const raw = readFileSync(join(docsSource, file), "utf8");
-  let body = raw;
-  let title = titleByPath.get(file);
+for (const { path: file, title: navTitle, description } of docs) {
+  let body = readFileSync(join(docsSource, file), "utf8");
+  let title = navTitle;
 
   const h1 = body.match(/^#\s+(.+?)\s*$/m);
   if (h1) {
@@ -88,7 +88,7 @@ for (const file of mdFiles) {
   body = body.replace(/\]\(([^)\s]+)\)/g, (m, target) => `](${rewriteLink(target, file)})`);
   body = body.replace(/(\]\(|src=")(?:\.\/)?images\//g, "$1/docs-images/");
 
-  const frontmatter = `---\ntitle: ${escapeYaml(title)}\n---\n\n`;
+  const frontmatter = `---\ntitle: ${escapeYaml(title)}\ndescription: ${escapeYaml(description.trim())}\n---\n\n`;
   writeFileSync(join(contentOut, file), frontmatter + body);
   sidebarEntries.set(file, { label: title, slug: slugFor(file) });
 }
@@ -108,4 +108,4 @@ for (const r of manifest.redirects ?? []) {
 writeFileSync(join(generatedOut, "sidebar.json"), JSON.stringify(sidebar, null, 2));
 writeFileSync(join(generatedOut, "redirects.json"), JSON.stringify(redirects, null, 2));
 
-console.log(`Synced ${mdFiles.length} docs pages, ${sidebar.length} sidebar sections.`);
+console.log(`Synced ${docs.length} docs pages, ${sidebar.length} sidebar sections.`);
