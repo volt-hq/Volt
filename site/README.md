@@ -50,6 +50,11 @@ The site deploys as an assets-only Worker (`wrangler.jsonc`, no server code). On
 3. Set the production branch to `main`. Optionally restrict builds to the `site/` and `packages/coding-agent/docs/` paths (Settings → Builds → Build watch paths) so unrelated commits don't redeploy.
 4. Custom domain: after the first deploy, add `volt-cli.dev` under the Worker's Settings → Domains & Routes (the domain must be on Cloudflare DNS or delegated there).
 
+5. With both hostnames proxied, add a **Single Redirect** under the zone’s **Rules → Redirect Rules**. The assets-only Worker’s [`_redirects` file](https://developers.cloudflare.com/workers/static-assets/redirects/) cannot match hostnames. Use a **301** with **Preserve query string** enabled:
+   - Match: `(http.host eq "www.volt-cli.dev") or (http.host eq "volt-cli.dev" and not ssl)`
+   - Dynamic destination: `concat("https://volt-cli.dev", http.request.uri.path)`
+   - Verify `curl -I 'https://www.volt-cli.dev/docs/quickstart/?ref=test'` redirects to `https://volt-cli.dev/docs/quickstart/?ref=test` and the HTTPS destination returns 200.
+
 Every push to `main` that touches the site or docs then deploys automatically. The checked-in Worker configuration disables `workers_dev` and `preview_urls`, so do not expect public PR preview URLs. Review changes locally with `npm run dev` (including draft blog posts), or use `npm run preview` to inspect an existing production build. Manual deploys also work locally with `npm run deploy` (needs `wrangler login`); neither deployment nor enabling public previews is part of the local review process.
 
 ## Beta launch checklist

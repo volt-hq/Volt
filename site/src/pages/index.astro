@@ -1,6 +1,7 @@
 ---
 import { getCollection } from "astro:content";
 import VoltCast from "../components/VoltCast.astro";
+import { defaultCard, site, socialImageMeta } from "../social.mjs";
 import "../styles/site.css";
 
 const installUnix = "curl -fsSL https://volt-cli.dev/install.sh | sh";
@@ -8,6 +9,20 @@ const installWindows = "irm https://volt-cli.dev/install.ps1 | iex";
 const title = "Volt — a coding agent from terminal to phone";
 const description =
   "Volt is an open-source coding agent that runs on your computer. Start a conversation in the terminal and pick it up from your iPhone.";
+const canonicalUrl = new URL("/", Astro.site ?? site).href;
+const structuredData = JSON.stringify({
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  name: "Volt",
+  url: canonicalUrl,
+  description,
+  image: defaultCard.url,
+  applicationCategory: "DeveloperApplication",
+  operatingSystem: ["macOS", "Linux", "Windows"],
+  installUrl: new URL("/docs/quickstart/", canonicalUrl).href,
+  sameAs: "https://github.com/volt-hq/Volt",
+  license: "https://github.com/volt-hq/Volt/blob/main/LICENSE",
+}).replaceAll("<", "\\u003c");
 const posts = (await getCollection("blog", ({ data }) => !data.draft)).sort(
   (left, right) => right.data.publishedAt.valueOf() - left.data.publishedAt.valueOf(),
 );
@@ -22,10 +37,16 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
     <meta name="theme-color" content="#f7f5f0" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    <link rel="canonical" href={canonicalUrl} />
+    <meta property="og:site_name" content="Volt" />
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:type" content="website" />
-    <meta property="og:url" content="https://volt-cli.dev/" />
+    <meta property="og:url" content={canonicalUrl} />
+    {socialImageMeta().map((attrs) => <meta {...attrs} />)}
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <script type="application/ld+json" set:html={structuredData} is:inline></script>
     <link rel="icon" href="/volt-icon.png" type="image/png" />
     <link rel="alternate" type="application/rss+xml" title="Volt Blog" href="/rss.xml" />
   </head>
