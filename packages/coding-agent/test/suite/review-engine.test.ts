@@ -23,6 +23,7 @@ import type { ReviewCandidateReport, ReviewVerificationReport } from "../../src/
 import * as reviewSnapshots from "../../src/core/review-snapshot.ts";
 import { listReviewRuns, recordReviewFindingOutcome } from "../../src/core/review-state.ts";
 import type { SettingsManager } from "../../src/core/settings-manager.ts";
+import { gitFixture } from "../utilities/git-fixture.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
 const SWARM = "ext:swarm-review/swarm";
@@ -33,8 +34,7 @@ function git(cwd: string, ...args: string[]): string {
 	return result.stdout.trim();
 }
 
-/** A repository whose working tree changes `src/value.ts` (line 2) and adds an unsupported binary file. */
-function initializeRepository(cwd: string): void {
+const initializeBaseRepository = gitFixture((cwd) => {
 	mkdirSync(join(cwd, "src"), { recursive: true });
 	git(cwd, "init", "--initial-branch=main");
 	git(cwd, "config", "user.email", "review@example.com");
@@ -45,6 +45,11 @@ function initializeRepository(cwd: string): void {
 	);
 	git(cwd, "add", ".");
 	git(cwd, "commit", "-m", "initial");
+});
+
+/** A repository whose working tree changes `src/value.ts` (line 2) and adds an unsupported binary file. */
+function initializeRepository(cwd: string): void {
+	initializeBaseRepository(cwd);
 	writeFileSync(
 		join(cwd, "src", "value.ts"),
 		"export function divide(amount: number, divisor: number) {\n\tif (divisor === 0) return amount;\n\treturn amount / divisor;\n}\n",
