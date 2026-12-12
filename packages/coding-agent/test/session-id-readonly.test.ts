@@ -18,8 +18,8 @@ beforeEach(() => managerOwner.start());
 
 afterEach(() => managerOwner.drain());
 
-async function hasSessionWithId(agentDir: string, sessionId: string): Promise<boolean> {
-	const sessionDir = getDefaultSessionDir(agentDir);
+async function hasSessionWithId(result: { agentDir: string }, sessionId: string): Promise<boolean> {
+	const sessionDir = getDefaultSessionDir(result.agentDir);
 	return (await SessionManager.findForResume(sessionDir, sessionId)) !== undefined;
 }
 
@@ -72,14 +72,14 @@ describe("--session-id read-only commands", { timeout: TEST_TIMEOUT_MS }, () => 
 		const result = await runCli(["--session-id", "read-only-help", "--help"]);
 
 		expect(result.code).toBe(0);
-		expect(await hasSessionWithId(result.agentDir, "read-only-help")).toBe(false);
+		expect(await hasSessionWithId(result, "read-only-help")).toBe(false);
 	});
 
 	it("does not reserve a session for --list-models", async () => {
 		const result = await runCli(["--session-id", "read-only-models", "--list-models"]);
 
 		expect(result.code).toBe(0);
-		expect(await hasSessionWithId(result.agentDir, "read-only-models")).toBe(false);
+		expect(await hasSessionWithId(result, "read-only-models")).toBe(false);
 	});
 
 	it("rejects an empty session name before reserving a session", async () => {
@@ -87,7 +87,7 @@ describe("--session-id read-only commands", { timeout: TEST_TIMEOUT_MS }, () => 
 
 		expect(result.code).toBe(1);
 		expect(result.stderr).toContain("--name requires a non-empty value");
-		expect(await hasSessionWithId(result.agentDir, "empty-name")).toBe(false);
+		expect(await hasSessionWithId(result, "empty-name")).toBe(false);
 	});
 
 	it("rejects an existing fork target session id", async () => {

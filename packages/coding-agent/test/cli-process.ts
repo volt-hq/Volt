@@ -29,20 +29,24 @@ export function testBundlePath(entry: "cli.js" | "lsp-cli-preload.js"): string {
 }
 
 /** Run the CLI built once by Vitest global setup, with a fresh process and isolated state by default. */
-export async function runCli(args: string[], { dirs = createCliDirs(), offline = true, timeoutMs = 50_000 } = {}) {
+export async function runCli(
+	args: string[],
+	{ dirs = createCliDirs(), offline = true, timeoutMs = 50_000, captureStdout = false } = {},
+) {
 	const child = spawn(process.execPath, [testBundlePath("cli.js"), ...args], {
 		cwd: dirs.projectDir,
 		env: { ...process.env, [ENV_AGENT_DIR]: dirs.agentDir, ...(offline ? { VOLT_OFFLINE: "1" } : {}) },
-		stdio: ["ignore", "pipe", "pipe"],
+		// Session tests discard even large outputs like --list-models. Only pipe what a caller reads.
+		stdio: ["ignore", captureStdout ? "pipe" : "ignore", "pipe"],
 		timeout: timeoutMs,
 		killSignal: "SIGKILL",
 	});
 	let stdout = "";
 	let stderr = "";
-	child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+	child.stdout?.setEncoding("utf8").on("data", (chunk: string) => {
 		stdout += chunk;
 	});
-	child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+	child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
 		stderr += chunk;
 	});
 	const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {

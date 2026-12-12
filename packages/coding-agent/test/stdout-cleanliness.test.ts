@@ -32,7 +32,7 @@ function runWithFakeNpm(args: string[]) {
 		"utf-8",
 	);
 
-	return runCli(args, { dirs, offline: false, timeoutMs: 30_000 });
+	return runCli(args, { dirs, offline: false, timeoutMs: 30_000, captureStdout: true });
 }
 
 describe("stdout cleanliness in non-interactive modes", () => {
