@@ -40,6 +40,7 @@ import {
 } from "../../../src/daemon/worktree-manager.ts";
 import * as checkoutCleanliness from "../../../src/utils/pr-review-clean-checkout.ts";
 import * as gitPaths from "../../../src/utils/pr-review-git-paths.ts";
+import { gitFixture } from "../../utilities/git-fixture.ts";
 import { createHarness } from "../harness.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
 
@@ -175,11 +176,8 @@ async function fixture(nested = false, fileBacked = true, workspaceName = "proje
 	};
 }
 
-async function submoduleFixture(nested = false) {
-	const f = await fixture();
-	isolateGitHome(f.root);
-	const leaf = join(f.root, "leaf");
-	mkdirSync(leaf);
+// Only the detached leaf is relocatable. Clone, register and prepare submodules in each fixture.
+const initializeLeaf = gitFixture((leaf) => {
 	git(leaf, "init");
 	git(leaf, "config", "user.name", "Test");
 	git(leaf, "config", "user.email", "test@example.test");
@@ -192,6 +190,14 @@ async function submoduleFixture(nested = false) {
 	git(leaf, "commit", "--allow-empty", "-m", "submodule next");
 	const nextHead = git(leaf, "rev-parse", "HEAD");
 	git(leaf, "checkout", "--detach", leafHead);
+	return nextHead;
+});
+
+async function submoduleFixture(nested = false) {
+	const f = await fixture();
+	isolateGitHome(f.root);
+	const leaf = join(f.root, "leaf");
+	const nextHead = initializeLeaf(leaf);
 	let remote = leaf;
 	if (nested) {
 		remote = join(f.root, "middle");

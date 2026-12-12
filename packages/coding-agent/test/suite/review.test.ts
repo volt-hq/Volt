@@ -45,6 +45,7 @@ import {
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createSessionManagerTestOwner } from "../session-manager-owner.ts";
 import { createTestBodyOwner } from "../test-body-owner.ts";
+import { gitFixture } from "../utilities/git-fixture.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
 vi.mock("node:child_process", async (importOriginal) => ({ ...(await importOriginal()) }));
@@ -136,23 +137,30 @@ function presentationReport(presentationId: string): ReviewPresentationReport {
 	};
 }
 
+function initializeSnapshotRepository(cwd: string, agentsPolicy = "BASE AGENT POLICY\n"): void {
+	mkdirSync(join(cwd, "src"), { recursive: true });
+	git(cwd, "init", "--initial-branch=main");
+	git(cwd, "config", "user.email", "review@example.com");
+	git(cwd, "config", "user.name", "Review Test");
+	writeFileSync(join(cwd, "AGENTS.md"), agentsPolicy);
+	writeFileSync(join(cwd, "REVIEW.md"), "BASE REVIEW POLICY\n");
+	writeFileSync(
+		join(cwd, "src", "value.ts"),
+		"export function divide(amount: number, divisor: number) {\n\treturn amount / divisor;\n}\n",
+	);
+	git(cwd, "add", ".");
+	git(cwd, "commit", "-m", "initial");
+}
+
+const initializeDefaultSnapshotRepository = gitFixture(initializeSnapshotRepository);
+
 async function createSnapshotRepository(
 	harness: Harness,
 	options: { agentsPolicy?: string; maxBlobBytes?: number; signal?: AbortSignal } = {},
 ): Promise<ReviewSnapshot> {
 	options.signal?.throwIfAborted();
-	mkdirSync(join(harness.tempDir, "src"), { recursive: true });
-	git(harness.tempDir, "init", "--initial-branch=main");
-	git(harness.tempDir, "config", "user.email", "review@example.com");
-	git(harness.tempDir, "config", "user.name", "Review Test");
-	writeFileSync(join(harness.tempDir, "AGENTS.md"), options.agentsPolicy ?? "BASE AGENT POLICY\n");
-	writeFileSync(join(harness.tempDir, "REVIEW.md"), "BASE REVIEW POLICY\n");
-	writeFileSync(
-		join(harness.tempDir, "src", "value.ts"),
-		"export function divide(amount: number, divisor: number) {\n\treturn amount / divisor;\n}\n",
-	);
-	git(harness.tempDir, "add", ".");
-	git(harness.tempDir, "commit", "-m", "initial");
+	if (options.agentsPolicy === undefined) initializeDefaultSnapshotRepository(harness.tempDir);
+	else initializeSnapshotRepository(harness.tempDir, options.agentsPolicy);
 	writeFileSync(join(harness.tempDir, "REVIEW.md"), "CANDIDATE REVIEW POLICY MUST NOT LOAD\n");
 	writeFileSync(
 		join(harness.tempDir, "src", "value.ts"),

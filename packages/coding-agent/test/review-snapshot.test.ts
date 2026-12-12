@@ -279,17 +279,29 @@ describe("review snapshots", () => {
 		return directory;
 	}
 
-	function createStaleBranchFixture(remoteName: string): {
-		repository: string;
-		remote: string;
-		staleBase: string;
-		authoritativeBase: string;
-		headCommit: string;
-	} {
-		const repository = createRepository();
-		const remote = join(tmpdir(), `volt-review-branch-remote-${Date.now()}-${Math.random().toString(36).slice(2)}`);
-		mkdirSync(remote, { recursive: true });
+	let staleOrigin: ReturnType<typeof initializeStaleBranch> | undefined;
+	function createStaleBranchFixture(remoteName: string) {
+		const repository = mkdtempSync(join(tmpdir(), "volt-review-snapshot-test-"));
+		tempDirectories.push(repository);
+		const remote = mkdtempSync(join(tmpdir(), "volt-review-branch-remote-"));
 		tempDirectories.push(remote);
+		if (remoteName !== "origin") return initializeStaleBranch(repository, remote, remoteName);
+
+		staleOrigin ??= initializeStaleBranch(
+			join(repositorySeedRoot, "stale"),
+			join(repositorySeedRoot, "origin"),
+			remoteName,
+		);
+		// Both sides are mutable: tests move the remote, push new refs and rewrite URLs.
+		cpSync(staleOrigin.repository, repository, { recursive: true, force: false, errorOnExist: true });
+		cpSync(staleOrigin.remote, remote, { recursive: true, force: false, errorOnExist: true });
+		git(repository, "remote", "set-url", remoteName, remote);
+		return { ...staleOrigin, repository, remote };
+	}
+
+	function initializeStaleBranch(repository: string, remote: string, remoteName: string) {
+		cpSync(join(repositorySeedRoot, "committed"), repository, { recursive: true, force: false, errorOnExist: true });
+		mkdirSync(remote, { recursive: true });
 		git(remote, "init", "--bare", "--initial-branch=main");
 		git(repository, "remote", "add", remoteName, remote);
 		git(repository, "push", "-u", remoteName, "main");
