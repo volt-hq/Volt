@@ -83,4 +83,4 @@ We will update this page when our practices change and provide additional notice
 **Jordan Hans**\
 [jordan.hans@volt-cli.dev](mailto:jordan.hans@volt-cli.dev)
 
-See also our [Terms of Use](/terms).
+See also our [Terms of Use](/terms/).
