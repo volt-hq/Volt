@@ -556,6 +556,18 @@ describe("durable review intents over protocol frames", () => {
 		expect(seeds).toContain("finding-2");
 		expect(seeds).not.toContain("finding-1");
 		expect(seeds).not.toContain("PRIVATE_LINKED_ISSUE_AND_REVIEW_TEXT");
+		// Verification is a conditional instruction to the fixer, not part of the displayed report or source.
+		expect(seeds).not.toContain("one fresh general subagent");
+		expect(JSON.stringify(convertToLlm(source.session.messages))).not.toContain("one fresh general subagent");
+		const context = JSON.stringify(convertToLlm(target.session.messages));
+		expect(context).toContain("finding-2");
+		expect(context).not.toContain("finding-1");
+		expect(context).toContain("Only when the user asks you to implement a fix");
+		expect(context).toContain("a working case a naive fix could break");
+		expect(context).toContain("one fresh general subagent");
+		expect(context).toContain("write and run temporary regression tests");
+		expect(context).toContain("at most one correction pass");
+		expect(context).toContain("run permitted local checks and disclose the gap");
 		expect(
 			target.session.sessionManager
 				.getBranch()
@@ -575,6 +587,8 @@ describe("durable review intents over protocol frames", () => {
 		const fixAll = JSON.stringify(seedsOf(conversation(all.conversation)));
 		expect(fixAll).toContain("finding-1");
 		expect(fixAll).toContain("finding-2");
+		const allContext = JSON.stringify(convertToLlm(conversation(all.conversation).session.messages));
+		expect(allContext.match(/one fresh general subagent/g)).toHaveLength(1);
 		expect(runOf(conversation(all.conversation))?.acknowledgedAt).toBe(openedAcknowledgedAt);
 	});
 
@@ -588,6 +602,7 @@ describe("durable review intents over protocol frames", () => {
 		expect(seed?.details.summary).toContain("Selected findings: 0 of 1 retained entries");
 		expect(seed?.details.summary).toContain("1 active P0-P2 finding is outside this selection");
 		expect(seed?.content).toContain("No findings were selected for this session");
+		expect(JSON.stringify(convertToLlm(target.session.messages))).not.toContain("one fresh general subagent");
 		expect(seed?.content).not.toContain("no verified issues worth flagging");
 		expect(runOf(target)?.result?.findings).toHaveLength(1);
 	});

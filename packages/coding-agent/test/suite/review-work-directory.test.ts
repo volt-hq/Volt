@@ -379,7 +379,13 @@ describe("a review started in a worktree", () => {
 		expect(real(source.session.workDirectory)).toBe(real(source.cwd));
 
 		const discussions = discussionsOf(harness, source);
-		harness.faux.setResponses([fauxAssistantMessage("Discussed.")]);
+		let kickoff = "";
+		harness.faux.setResponses([
+			(context) => {
+				kickoff = JSON.stringify(context.messages);
+				return fauxAssistantMessage("Discussed.");
+			},
+		]);
 		const started = await discussions.start(run.runId, [finding.id], "start");
 		expect(started.results).toMatchObject([{ outcome: "created" }]);
 		const first = started.results[0]!.discussion!;
@@ -387,6 +393,10 @@ describe("a review started in a worktree", () => {
 		expect(real(child.session.workDirectory)).toBe(real(worktree));
 		expect(real(child.cwd)).toBe(real(source.cwd));
 		await child.session.waitForIdle();
+		expect(kickoff).toContain("This kickoff requests analysis only, not implementation");
+		expect(kickoff).toContain("Only when the user asks you to implement a fix");
+		expect(kickoff).toContain("one fresh general subagent");
+		expect(kickoff).toContain("at most one correction pass");
 
 		const reset = await discussions.reset(first.discussionId, first.sessionId, "reset");
 		expect(reset.status).toBe("reset");
