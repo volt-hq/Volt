@@ -96,8 +96,8 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
           <p class="label">The terminal</p>
           <h2 id="product-title">What a session looks like</h2>
           <p>
-            Here Volt is fixing a failing test in a small sample project. It reads the code, runs
-            the tests, edits the function, and reruns the tests until they pass.
+            Here a sample project turns “Café” into “caf” instead of “cafe” in a URL. Volt runs
+            the failing test, edits the function, and runs the tests again.
           </p>
           <p>
             Plan mode, subagents, session branching, and compaction are built in, and you can change
@@ -109,11 +109,11 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
           <img
             class="shot"
             src="/docs-images/interactive-mode.png"
-            width="1964"
-            height="2536"
+            width="1960"
+            height="1688"
             loading="lazy"
             decoding="async"
-            alt="Volt terminal session in a sample project. Below the startup header, the user asks Volt to make a failing slugify test pass. Volt reads src/slugify.js, runs npm test and sees the failure, edits the file with an inline diff, reruns npm test successfully, and summarizes the fix. The editor and footer show the project path, git branch, session name, model, and context usage."
+            alt="Volt runs node check.js, fixes how slug.js handles accented letters, and reruns the tests. All three pass."
           />
           <figcaption class="margin-notes">
             <ol>
@@ -131,13 +131,13 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
               </li>
               <li>
                 <p>
-                  The footer has the working directory, branch, session name, model, how much context
-                  you've used, and what the session has cost so far. Learn how to{" "}
+                  The footer shows the project, branch, session name, model, and how much context
+                  you've used. Learn how to{" "}
                   <a href="/docs/manage-context/">manage context in long sessions</a>.
                 </p>
               </li>
             </ol>
-            <p class="shot-meta">Screenshot from Volt 0.2.1.</p>
+            <p class="shot-meta">Volt 0.9.2 with a scripted demo provider.</p>
           </figcaption>
         </figure>
       </section>
