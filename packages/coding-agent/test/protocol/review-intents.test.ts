@@ -170,9 +170,10 @@ describe("durable review lifecycle intents", () => {
 			const opened = await intentRegistry.invoke(ctx, "review_open_session", { runId: "review:test" });
 			expect(opened.conversation).toBe(replacementManager.getSessionId());
 			const seedMessages = replacementManager.getBranch().filter((entry) => entry.type === "custom_message");
-			expect(seedMessages).toHaveLength(1);
-			const seedMessage = seedMessages[0] as { details?: { findings?: Array<{ id: string }> } };
-			expect(seedMessage.details?.findings?.map((finding) => finding.id)).toEqual(["finding-1", "finding-2"]);
+			expect(seedMessages).toMatchObject([
+				{ customType: "review", display: true, details: { findings: [{ id: "finding-1" }, { id: "finding-2" }] } },
+				{ customType: "review-fix-context", display: false },
+			]);
 			const sourceAcknowledgedAt = getReviewRun(manager, "review:test")?.acknowledgedAt;
 			expect(sourceAcknowledgedAt).toEqual(expect.any(Number));
 			if (testCase.acknowledgedAt !== undefined) expect(sourceAcknowledgedAt).toBe(testCase.acknowledgedAt);

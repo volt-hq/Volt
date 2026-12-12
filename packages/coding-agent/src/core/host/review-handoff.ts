@@ -10,7 +10,7 @@
  */
 
 import type { SessionIntentResult } from "../extensions/types.ts";
-import { createReviewSeedMessage } from "../review-presentation.ts";
+import { createReviewSeedMessage, REVIEW_FIX_GUIDANCE } from "../review-presentation.ts";
 import {
 	acknowledgeReviewRun,
 	appendReviewRun,
@@ -52,6 +52,10 @@ export function createReviewFixHandoff(
 			}
 			await appendReviewRun(writer, record);
 			await writer.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+			// Keep the implementation workflow out of the displayed report, including its expanded view.
+			if (message.details.findings.length > 0) {
+				await writer.appendCustomMessageEntry("review-fix-context", REVIEW_FIX_GUIDANCE, false);
+			}
 			acknowledgedAt = (await acknowledgeReviewRun(writer, record.runId, record.acknowledgedAt ?? Date.now()))
 				.acknowledgedAt;
 		},
