@@ -45,6 +45,24 @@ function lateDiagnostics(messages: readonly AgentMessage[]): string[] {
 		.map((message) => getMessageText(message));
 }
 
+async function readPersistedDiagnostics(sessionManager: SessionManager) {
+	const ref = sessionManager.getSessionRef();
+	if (!ref) throw new Error("Expected a persisted session");
+	await sessionManager.closePersistence();
+	const reopened = await SessionManager.open(ref);
+	try {
+		const entries = reopened.getEntries();
+		const owner = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		if (!owner) throw new Error("Missing assistant entry");
+		const reports = entries.flatMap((entry) =>
+			entry.type === "custom_message" && entry.customType === "lsp_diagnostics" ? [entry.details] : [],
+		);
+		return { owner, reports };
+	} finally {
+		await reopened.closePersistence();
+	}
+}
+
 function editResults(harness: Harness) {
 	return harness.session.messages.flatMap((message) =>
 		message.role === "toolResult" && message.toolName === "edit" ? [message] : [],
@@ -225,29 +243,54 @@ describe("deferred LSP diagnostics (#1192)", () => {
 				]);
 			}
 
-			const ref = harness.sessionManager.getSessionRef();
-			if (!ref) throw new Error("Expected a persisted session");
-			await harness.sessionManager.closePersistence();
-			const reopened = await SessionManager.open(ref);
-			try {
-				const entries = reopened.getEntries();
-				const owner = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant");
-				if (!owner) throw new Error("Missing assistant entry");
-				const reports = entries.flatMap((entry) =>
-					entry.type === "custom_message" && entry.customType === "lsp_diagnostics" ? [entry.details] : [],
+			const { owner, reports } = await readPersistedDiagnostics(harness.sessionManager);
+			expect(reports).toHaveLength(paths.length);
+			for (const [index, path] of paths.entries()) {
+				const toolCallIndex = script ? 1 : index;
+				expect(reports).toContainEqual(
+					expect.objectContaining({ path, origin: { assistantEntryId: owner.id, toolCallIndex } }),
 				);
-				expect(reports).toHaveLength(paths.length);
-				for (const [index, path] of paths.entries()) {
-					const toolCallIndex = script ? 1 : index;
-					expect(reports).toContainEqual(
-						expect.objectContaining({ path, origin: { assistantEntryId: owner.id, toolCallIndex } }),
-					);
-				}
-			} finally {
-				await reopened.closePersistence();
 			}
 		},
 	);
+
+	it("persists the second write's declared index when a tool_call hook blocks the first", async () => {
+		harness = await createHarness({
+			log: "sqlite",
+			settings: { lsp: lspSettings(500) },
+			extensionFactories: [
+				(volt) => {
+					volt.on("tool_call", (event) => {
+						if (event.toolName === "write" && event.input.path === "a.foo") {
+							return { block: true, reason: "Blocked a.foo" };
+						}
+					});
+				},
+			],
+		});
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("write", { path: "a.foo", content: "ERROR" }),
+					fauxToolCall("write", { path: "b.foo", content: "ERROR" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+			fauxAssistantMessage("noted"),
+		]);
+		await harness.session.prompt("write the files");
+		const [blocked, written] = harness.session.messages.filter((message) => message.role === "toolResult");
+		expect(getMessageText(blocked)).toContain("Blocked a.foo");
+		expect(written).toMatchObject({ isError: false, details: { lsp: { outcome: "pending" } } });
+
+		await vi.waitFor(() => expect(lateDiagnostics(harness?.session.messages ?? [])).toHaveLength(1), {
+			timeout: 15_000,
+		});
+		await harness.session.waitForIdle();
+		const { owner, reports } = await readPersistedDiagnostics(harness.sessionManager);
+		expect(reports).toMatchObject([{ path: "b.foo", origin: { assistantEntryId: owner.id, toolCallIndex: 1 } }]);
+	});
 
 	it("withdraws an undelivered late report when the next edit of the file starts, and reports its findings again", async () => {
 		harness = await createHarness({ settings: { lsp: lspSettings(300) } });
