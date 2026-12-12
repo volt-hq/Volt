@@ -26,9 +26,10 @@ const jiti = createJiti(import.meta.url, {
 const fixture = await jiti.import(fileURLToPath(new URL("./fixtures/lsp-cli-scenario.ts", import.meta.url)));
 
 if (process.argv[2] === "--child") {
-	fixture.prepareLspCliChild(process.argv[3], process.argv[4]);
+	const cliPath = fileURLToPath(new URL("packages/coding-agent/src/cli.ts", repoRoot));
+	fixture.prepareLspCliChild(process.argv[3], process.argv[4], cliPath);
 	// Import the production entry point, not main() with injected tools/services.
-	await jiti.import(fileURLToPath(new URL("packages/coding-agent/src/cli.ts", repoRoot)));
+	await jiti.import(cliPath);
 } else {
 	const args = process.argv.slice(2);
 	if (args.length !== 2 || args[0] !== "--scenario" || !fixture.LSP_CLI_SCENARIOS.includes(args[1])) {
@@ -40,7 +41,8 @@ if (process.argv[2] === "--child") {
 		process.once("SIGINT", cancel);
 		process.once("SIGTERM", cancel);
 		try {
-			const report = await fixture.runLspCliScenario(args[1], controller.signal);
+			const entryArgs = [fileURLToPath(import.meta.url), "--child"];
+			const report = await fixture.runLspCliScenario(args[1], entryArgs, controller.signal);
 			fixture.assertLspCliScenario(report);
 			console.log(JSON.stringify({
 				scenario: report.scenario,

@@ -1,35 +1,14 @@
-import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { ENV_AGENT_DIR } from "../src/config.ts";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { createCliDirs, runCli } from "./cli-process.ts";
 
-const cliPath = resolve(__dirname, "source-cli-runner.mjs");
+function runWithFakeNpm(args: string[]) {
+	const dirs = createCliDirs();
+	const projectConfigDir = join(dirs.projectDir, ".volt");
+	mkdirSync(projectConfigDir);
 
-const tempDirs: string[] = [];
-
-afterEach(() => {
-	for (const dir of tempDirs.splice(0)) {
-		rmSync(dir, { recursive: true, force: true });
-	}
-});
-
-function createTempDir(): string {
-	const dir = mkdtempSync(join(tmpdir(), "volt-stdout-clean-"));
-	tempDirs.push(dir);
-	return dir;
-}
-
-async function runCli(args: string[]): Promise<{ stdout: string; stderr: string; code: number | null }> {
-	const tempRoot = createTempDir();
-	const agentDir = join(tempRoot, "agent");
-	const projectDir = join(tempRoot, "project");
-	const projectConfigDir = join(projectDir, ".volt");
-	mkdirSync(agentDir, { recursive: true });
-	mkdirSync(projectConfigDir, { recursive: true });
-
-	const fakeNpmPath = join(tempRoot, "fake-npm.mjs");
+	const fakeNpmPath = join(dirs.root, "fake-npm.mjs");
 	writeFileSync(
 		fakeNpmPath,
 		[
@@ -53,35 +32,12 @@ async function runCli(args: string[]): Promise<{ stdout: string; stderr: string;
 		"utf-8",
 	);
 
-	return await new Promise((resolvePromise, reject) => {
-		const child = spawn(process.execPath, [cliPath, ...args], {
-			cwd: projectDir,
-			env: {
-				...process.env,
-				[ENV_AGENT_DIR]: agentDir,
-				TSX_TSCONFIG_PATH: resolve(__dirname, "../../../tsconfig.json"),
-			},
-			stdio: ["ignore", "pipe", "pipe"],
-		});
-
-		let stdout = "";
-		let stderr = "";
-		child.stdout.on("data", (chunk) => {
-			stdout += chunk.toString();
-		});
-		child.stderr.on("data", (chunk) => {
-			stderr += chunk.toString();
-		});
-		child.on("error", reject);
-		child.on("close", (code) => {
-			resolvePromise({ stdout, stderr, code });
-		});
-	});
+	return runCli(args, { dirs, offline: false, timeoutMs: 30_000, captureStdout: true });
 }
 
 describe("stdout cleanliness in non-interactive modes", () => {
 	it("prints --version to stdout when stdout is redirected", async () => {
-		const result = await runCli(["--version"]);
+		const result = await runWithFakeNpm(["--version"]);
 
 		expect(result.code).toBe(0);
 		expect(result.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
@@ -89,14 +45,14 @@ describe("stdout cleanliness in non-interactive modes", () => {
 	});
 
 	it("prints --version with other flags through the full startup", async () => {
-		const result = await runCli(["--offline", "--version"]);
+		const result = await runWithFakeNpm(["--offline", "--version"]);
 
 		expect(result.code).toBe(0);
 		expect(result.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);
 	});
 
 	it("prints plain --help to stdout when stdout is redirected", async () => {
-		const result = await runCli(["--help"]);
+		const result = await runWithFakeNpm(["--help"]);
 
 		expect(result.code).toBe(0);
 		expect(result.stdout).toContain("Usage:");
@@ -104,7 +60,7 @@ describe("stdout cleanliness in non-interactive modes", () => {
 	});
 
 	it("keeps stdout empty for --mode json --help while routing trusted startup chatter to stderr", async () => {
-		const result = await runCli(["--mode", "json", "--help", "--approve"]);
+		const result = await runWithFakeNpm(["--mode", "json", "--help", "--approve"]);
 
 		expect(result.code).toBe(0);
 		expect(result.stdout).toBe("");
@@ -114,7 +70,7 @@ describe("stdout cleanliness in non-interactive modes", () => {
 	});
 
 	it("keeps stdout empty for -p --help while routing trusted startup chatter to stderr", async () => {
-		const result = await runCli(["-p", "--help", "--approve"]);
+		const result = await runWithFakeNpm(["-p", "--help", "--approve"]);
 
 		expect(result.code).toBe(0);
 		expect(result.stdout).toBe("");
@@ -124,7 +80,7 @@ describe("stdout cleanliness in non-interactive modes", () => {
 	});
 
 	it("ignores untrusted project package installs for help", async () => {
-		const result = await runCli(["-p", "--help"]);
+		const result = await runWithFakeNpm(["-p", "--help"]);
 
 		expect(result.code).toBe(0);
 		expect(result.stdout).toBe("");

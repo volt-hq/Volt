@@ -16,6 +16,7 @@ import { runVoltDaemon } from "../../../src/daemon/main.ts";
 import { getDaemonPaths } from "../../../src/daemon/paths.ts";
 import { probeDaemon, spawnDetachedDaemon, waitForDaemonExit } from "../../../src/daemon/spawn.ts";
 import { createEmptyVoltdState } from "../../../src/daemon/state.ts";
+import { useBundledDaemonCli } from "../../utilities/bundled-daemon-cli.ts";
 
 const native = loadIrohModule();
 const runNative = native.iroh !== undefined || process.env.VOLT_TEST_REQUIRE_NATIVE_IROH === "1";
@@ -199,6 +200,8 @@ async function discoveryHandshake(
 }
 
 describe.runIf(runNative)("#487 relay-disabled pairings survive a daemon process restart", () => {
+	beforeAll(useBundledDaemonCli);
+
 	it("reconnects a paired phone with its original ticket after the daemon restarts", async () => {
 		vi.stubEnv("VOLT_IROH_RELAY_MODE", "disabled");
 		vi.stubEnv("VOLT_DAEMON_INHERIT_ENV", "1");

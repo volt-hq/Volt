@@ -1,9 +1,7 @@
-import { execFile } from "node:child_process";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { build } from "esbuild";
 import type { TestProject } from "vitest/node";
 
@@ -30,32 +28,36 @@ function requireTestAgentDir(project: TestProject): string {
 	return agentDir;
 }
 
-function requireSessionStoreWorkerBundle(project: TestProject, agentDir: string): string {
-	const configured = project.config.env.VOLT_TEST_SESSION_STORE_WORKER;
-	// Named after the validated agent directory, so teardown removes only this run's bundle.
-	const expected = `${agentDir}-session-store-worker.mjs`;
+function requireTestPackageDir(project: TestProject, agentDir: string): string {
+	const configured = project.config.env.VOLT_TEST_PACKAGE_DIR;
+	// Derive the cleanup target independently of the environment path.
+	const expected = resolve(fileURLToPath(new URL("../.vitest/", import.meta.url)), basename(agentDir));
 	if (!configured || resolve(configured) !== expected) {
-		throw new Error(`Coding-agent tests require VOLT_TEST_SESSION_STORE_WORKER=${expected}`);
+		throw new Error(`Coding-agent tests require VOLT_TEST_PACKAGE_DIR=${expected}`);
 	}
 	return expected;
 }
 
-/**
- * Bundles the session-store worker as the shipped CLI does (scripts/build-coding-agent-npm-cli.mjs).
- * Started from source, every store worker loads the unbundled graph, about half a second per start;
- * test/session-store-worker-redirect.mjs loads this bundle instead. Watch mode keeps the bundle it
- * started with; restart it after editing the store worker.
- */
-async function bundleSessionStoreWorker(outfile: string): Promise<void> {
+// Share one build across CLI subprocesses and source-mode store workers (session-store-worker-redirect.mjs).
+// Use the workspace source aliases, not dist: CI test shards don't build the packages first.
+async function bundleTestCli(outdir: string): Promise<void> {
 	await build({
-		entryPoints: [fileURLToPath(new URL("../src/core/session-store/worker.ts", import.meta.url))],
-		outfile,
+		entryPoints: {
+			cli: fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+			// Splitting shares the CLI's ModelRegistry with the faux provider installed by this preload.
+			"lsp-cli-preload": fileURLToPath(new URL("./fixtures/lsp-cli-preload.ts", import.meta.url)),
+			"session-store-worker": fileURLToPath(new URL("../src/core/session-store/worker.ts", import.meta.url)),
+		},
+		outdir,
 		bundle: true,
+		splitting: true,
 		platform: "node",
 		format: "esm",
 		target: "node22",
-		// Workspace packages resolve to their sources, as they do for the source worker.
 		conditions: ["volt-source"],
+		// As in the npm bundle, let Node resolve the platform-native Iroh binding.
+		external: ["@hansjm10/volt-iroh"],
+		define: { __VOLT_BUNDLED_CLI__: "true", __VOLT_STANDALONE__: "false" },
 		logLevel: "warning",
 		banner: {
 			js: 'import { createRequire as __voltCreateRequire } from "node:module"; const require = __voltCreateRequire(import.meta.url);',
@@ -65,42 +67,22 @@ async function bundleSessionStoreWorker(outfile: string): Promise<void> {
 
 export default async function setup(project: TestProject): Promise<() => Promise<void>> {
 	const agentDir = requireTestAgentDir(project);
-	const sessionStoreWorkerBundle = requireSessionStoreWorkerBundle(project, agentDir);
+	const packageDir = requireTestPackageDir(project, agentDir);
+	const bundleDir = resolve(packageDir, "dist");
 	await mkdir(agentDir, { mode: 0o700 });
-	await chmod(agentDir, 0o700);
-
+	const ownedDirs = [agentDir];
 	const cleanup = async () => {
-		await rm(sessionStoreWorkerBundle, { force: true });
-		await rm(agentDir, {
-			recursive: true,
-			force: true,
-			...(process.platform === "win32" ? { maxRetries: 10, retryDelay: 50 } : {}),
-		});
+		const options = { recursive: true, force: true, maxRetries: 10, retryDelay: 50 };
+		await Promise.all(ownedDirs.map((dir) => rm(dir, options)));
 	};
 
 	try {
-		await bundleSessionStoreWorker(sessionStoreWorkerBundle);
-		// Compile the shared Jiti source cache before parallel workers contend for
-		// CPU. CLI behavior tests keep their existing per-process deadlines.
-		// A lone `--version` returns before the app loads, so a second flag takes the full startup path.
-		const warmupDir = resolve(agentDir, "source-cli-warmup");
-		await mkdir(warmupDir, { mode: 0o700 });
-		await promisify(execFile)(
-			process.execPath,
-			[fileURLToPath(new URL("./source-cli-runner.mjs", import.meta.url)), "--offline", "--version"],
-			{
-				cwd: warmupDir,
-				env: {
-					...process.env,
-					VOLT_CODING_AGENT_DIR: warmupDir,
-					VOLT_CODING_AGENT_SESSION_DIR: "",
-					VOLT_OFFLINE: "1",
-				},
-				timeout: 50_000,
-				killSignal: "SIGKILL",
-			},
-		);
-		await rm(warmupDir, { recursive: true, force: true });
+		await chmod(agentDir, 0o700);
+		await mkdir(dirname(packageDir), { recursive: true });
+		await mkdir(packageDir, { mode: 0o700 });
+		ownedDirs.push(packageDir);
+		await bundleTestCli(bundleDir);
+		project.onTestsRerun(() => bundleTestCli(bundleDir));
 	} catch (error) {
 		await cleanup();
 		throw error;
