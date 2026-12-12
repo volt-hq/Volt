@@ -1,3 +1,4 @@
+import * as childProcess from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,28 +7,30 @@ import * as tui from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
 import { type ExternalEditorScratch, editInExternalEditor } from "../../../src/modes/interactive/external-editor.ts";
+import { TerminalLifecycle } from "../../../src/modes/interactive/terminal-handoff.ts";
 import { createTuiHarness } from "../tui-harness.ts";
+
+// Expose a configurable spawn binding without replacing the real editor in the integration tests.
+vi.mock("node:child_process", async (original) => ({ ...(await original<typeof childProcess>()) }));
 
 type UiCall = { stop: TuiStopOptions | undefined } | "start" | { requestRender: boolean | undefined };
 
 function recordingUi(mode: "regular" | "fullscreen") {
 	const calls: UiCall[] = [];
-	return {
-		calls,
-		ui: {
-			terminal: new VirtualTerminal(),
-			mode,
-			stop: (options?: TuiStopOptions) => {
-				calls.push({ stop: options });
-			},
-			start: () => {
-				calls.push("start");
-			},
-			requestRender: (force?: boolean) => {
-				calls.push({ requestRender: force });
-			},
+	const ui = {
+		terminal: new VirtualTerminal(),
+		mode,
+		stop: (options?: TuiStopOptions) => {
+			calls.push({ stop: options });
+		},
+		start: () => {
+			calls.push("start");
+		},
+		requestRender: (force?: boolean) => {
+			calls.push({ requestRender: force });
 		},
 	};
+	return { calls, ui, lifecycle: new TerminalLifecycle(() => ui) };
 }
 
 describe("issue #1267 external editor launch", () => {
@@ -71,12 +74,12 @@ describe("issue #1267 external editor launch", () => {
 	}
 
 	it("returns the edited draft and names Volt while the editor runs", async () => {
-		const { ui, calls } = recordingUi("regular");
+		const { ui, calls, lifecycle } = recordingUi("regular");
 		const command = editorCommand('writeFileSync(file, readFileSync(file, "utf8") + " edited\\n");');
 
 		const pending = Promise.withResolvers<void>();
 		const prepare = vi.spyOn(tui, "prepareTuiHandoff").mockReturnValue(pending.promise);
-		const result = editInExternalEditor(ui, command, "draft", scratch);
+		const result = editInExternalEditor(lifecycle, command, "draft", scratch);
 		expect(prepare).toHaveBeenCalledExactlyOnceWith(ui.terminal);
 		expect(calls).toEqual([]);
 		expect(announced).toBe("");
@@ -88,6 +91,39 @@ describe("issue #1267 external editor launch", () => {
 		expect(calls).toEqual([{ stop: { preserveScreen: false } }, "start", { requestRender: true }]);
 		expect(scratchDirectories).toHaveLength(1);
 		expect(existsSync(scratchDirectories[0] ?? "")).toBe(false);
+	});
+
+	it("cancels a pending launch before shutdown removes the draft", async () => {
+		const { lifecycle, calls } = recordingUi("regular");
+		const pending = Promise.withResolvers<void>();
+		vi.spyOn(tui, "prepareTuiHandoff").mockReturnValue(pending.promise);
+		const spawn = vi.spyOn(childProcess, "spawn");
+		const result = editInExternalEditor(lifecycle, editorCommand(""), "draft", scratch);
+		expect(scratchDirectories).toHaveLength(1);
+		lifecycle.beginShutdown();
+		scratch.remove(scratchDirectories[0]!);
+		pending.resolve();
+		await expect(result).resolves.toBeUndefined();
+		expect(calls).toEqual([]);
+		expect(announced).toBe("");
+		expect(spawn).not.toHaveBeenCalled();
+	});
+
+	it("does not read a removed draft or restart after a late successful child exit", async () => {
+		const { lifecycle, calls } = recordingUi("fullscreen");
+		const child = new childProcess.ChildProcess();
+		const launched = Promise.withResolvers<void>();
+		vi.spyOn(childProcess, "spawn").mockImplementation(() => {
+			launched.resolve();
+			return child;
+		});
+		const result = editInExternalEditor(lifecycle, editorCommand(""), "draft", scratch);
+		await launched.promise;
+		lifecycle.beginShutdown();
+		scratch.remove(scratchDirectories[0]!);
+		child.emit("close", 0);
+		await expect(result).resolves.toBeUndefined();
+		expect(calls).toEqual([{ stop: { preserveScreen: true } }]);
 	});
 
 	it("does not submit the draft or launch twice after the editor shortcut", async () => {
@@ -115,25 +151,25 @@ describe("issue #1267 external editor launch", () => {
 	});
 
 	it("keeps the screen when it stops a fullscreen TUI", async () => {
-		const { ui, calls } = recordingUi("fullscreen");
+		const { calls, lifecycle } = recordingUi("fullscreen");
 
-		await editInExternalEditor(ui, editorCommand(""), "draft", scratch);
+		await editInExternalEditor(lifecycle, editorCommand(""), "draft", scratch);
 
 		expect(calls[0]).toEqual({ stop: { preserveScreen: true } });
 	});
 
 	it("returns nothing and restarts the TUI when the editor exits with an error", async () => {
-		const { ui, calls } = recordingUi("regular");
+		const { calls, lifecycle } = recordingUi("regular");
 		const command = editorCommand('writeFileSync(file, "discarded");\nprocess.exit(3);');
 
-		expect(await editInExternalEditor(ui, command, "draft", scratch)).toBeUndefined();
+		expect(await editInExternalEditor(lifecycle, command, "draft", scratch)).toBeUndefined();
 
 		expect(calls).toEqual([{ stop: { preserveScreen: false } }, "start", { requestRender: true }]);
 		expect(existsSync(scratchDirectories[0] ?? "")).toBe(false);
 	});
 
 	it("leaves the TUI running when the draft file cannot be created", async () => {
-		const { ui, calls } = recordingUi("regular");
+		const { calls, lifecycle } = recordingUi("regular");
 		const failing: ExternalEditorScratch = {
 			create: () => {
 				throw new Error("no space left");
@@ -141,7 +177,7 @@ describe("issue #1267 external editor launch", () => {
 			remove: () => {},
 		};
 
-		await expect(editInExternalEditor(ui, editorCommand(""), "draft", failing)).rejects.toThrow(
+		await expect(editInExternalEditor(lifecycle, editorCommand(""), "draft", failing)).rejects.toThrow(
 			"Failed to create private editor file: no space left",
 		);
 

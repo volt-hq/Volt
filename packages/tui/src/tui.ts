@@ -15,7 +15,8 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import { type Terminal, TerminalProbe } from "./terminal.ts";
+import { isStatusReply } from "./stdin-buffer.ts";
+import { ProcessTerminal, type Terminal, TerminalProbe } from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -424,6 +425,7 @@ export abstract class TuiBase extends Container implements TUI {
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
 	private terminalStarted = false;
+	private shutdownSuspension: RenderSuspensionLease | undefined;
 	private probe: TerminalProbe | undefined;
 	private programStatus: ProgramStatus | undefined;
 	/** The OSC 7501 report last written, the clear included; none before the first. */
@@ -875,6 +877,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	start(): void {
+		if (this.shutdownSuspension) return;
 		this.stopped = false;
 		// Cached image lines can depend on terminal-side preparation cleared by stop().
 		this.invalidate();
@@ -929,7 +932,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	setTerminalColorSchemeNotifications(enabled: boolean): void {
-		if (this.terminalColorSchemeNotificationsEnabled === enabled) {
+		if (this.shutdownSuspension || this.terminalColorSchemeNotificationsEnabled === enabled) {
 			return;
 		}
 		this.terminalColorSchemeNotificationsEnabled = enabled;
@@ -955,7 +958,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Report the command when it changed since the last report, or when `restate`; a clear only after a report. */
 	private writeProgramResume(restate: boolean): void {
-		if (!this.terminalStarted) return;
+		if (!this.terminalStarted || this.shutdownSuspension) return;
 		const resume = this.programResume;
 		const written = this.programResumeWritten;
 		const ownership = { pid: process.pid, time: Math.floor(Date.now() / 1000) };
@@ -985,7 +988,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Report the directory when it differs from the last report; without one, the process's own in place of a report. */
 	private writeWorkingDirectory(): void {
-		if (!this.terminalStarted) return;
+		if (!this.terminalStarted || this.shutdownSuspension) return;
 		const cwd = this.workingDirectory;
 		if (cwd === this.workingDirectoryWritten) return;
 		if (cwd === undefined) {
@@ -1005,7 +1008,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	setProgramStatus(status: ProgramStatus | undefined): void {
 		this.programStatus = status;
-		this.writeProgramStatus(false);
+		if (!this.shutdownSuspension) this.writeProgramStatus(false);
 	}
 
 	/** Write the status when it changed since the last report, or when `restate`; a clear only after a status was sent. */
@@ -1026,7 +1029,9 @@ export abstract class TuiBase extends Container implements TUI {
 
 	setTerminalProgress(progress: TerminalProgress | undefined): void {
 		this.terminalProgress = progress;
-		if (this.terminalStarted && progress !== this.terminalProgressShown) this.showTerminalProgress();
+		if (this.terminalStarted && !this.shutdownSuspension && progress !== this.terminalProgressShown) {
+			this.showTerminalProgress();
+		}
 	}
 
 	/** Write the state to show (a clear when there is none) and keep it alive while there is one. */
@@ -1049,9 +1054,24 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminalProgressKeepalive = undefined;
 	}
 
+	/** Silence background activity before signal cleanup, without touching the tty. */
+	quiesceForShutdown(): void {
+		if (this.stopped || this.shutdownSuspension) return;
+		this.shutdownSuspension = this.suspendRendering();
+		this.probe?.pause();
+		this.stopTerminalProgressKeepalive();
+		if (this.terminal instanceof ProcessTerminal) this.terminal.quiesceForShutdown();
+	}
+
 	stop(options: TuiStopOptions = {}): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		if (this.shutdownSuspension) {
+			this.shutdownSuspension.release();
+			this.shutdownSuspension = undefined;
+			// Shutdown may have changed the final program status while writes were paused.
+			this.writeProgramStatus(false);
+		}
 		this.terminalStarted = false;
 		this.probe?.detach();
 		this.probe = undefined;
@@ -1194,7 +1214,12 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private handleTerminalInput(data: string): void {
-		if (this.probe?.consume(data)) return;
+		// Custom terminals deliver complete sequences without ProcessTerminal's parser.
+		if (this.probe && isStatusReply(data)) {
+			this.probe.replied();
+			return;
+		}
+		if (this.shutdownSuspension) return;
 		if (this.consumeOsc11BackgroundResponse(data)) {
 			return;
 		}
@@ -1583,6 +1608,7 @@ export abstract class TuiBase extends Container implements TUI {
 	 * @returns Promise containing the parsed RGB color, or undefined if it times out or fails to parse.
 	 */
 	queryTerminalBackgroundColor({ timeoutMs }: { timeoutMs: number }): Promise<RgbColor | undefined> {
+		if (this.shutdownSuspension) return Promise.resolve(undefined);
 		return new Promise((resolve) => {
 			const query: PendingOsc11BackgroundQuery = {
 				settled: false,
@@ -1610,6 +1636,7 @@ export abstract class TuiBase extends Container implements TUI {
 	 * `CSI ? 997 ; 1 n` for dark or `CSI ? 997 ; 2 n` for light.
 	 */
 	queryTerminalColorScheme({ timeoutMs }: { timeoutMs: number }): Promise<TerminalColorScheme | undefined> {
+		if (this.shutdownSuspension) return Promise.resolve(undefined);
 		return new Promise((resolve) => {
 			let settled = false;
 			let timer: NodeJS.Timeout | undefined;

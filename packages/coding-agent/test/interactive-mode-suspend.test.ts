@@ -3,7 +3,10 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { InteractiveMode } from "../src/modes/interactive/interactive-mode.ts";
 
+import { TerminalLifecycle } from "../src/modes/interactive/terminal-handoff.ts";
+
 type FakeUi = {
+	mode: "regular";
 	terminal: VirtualTerminal;
 	start: () => void;
 	stop: () => void;
@@ -11,7 +14,7 @@ type FakeUi = {
 };
 
 type HandleCtrlZThis = {
-	ui: FakeUi;
+	terminalLifecycle: TerminalLifecycle;
 };
 
 type ProcessSignalHandler = () => void;
@@ -46,13 +49,17 @@ describe("InteractiveMode.handleCtrlZ", () => {
 
 	test("shows a status message and skips suspend on Windows", async () => {
 		const ui: FakeUi = {
+			mode: "regular",
 			terminal: new VirtualTerminal(),
 			start: vi.fn(),
 			stop: vi.fn(),
 			requestRender: vi.fn(),
 		};
 		const showStatus = vi.fn();
-		const context: HandleCtrlZThis & { showStatus: (message: string) => void } = { ui, showStatus };
+		const context: HandleCtrlZThis & { showStatus: (message: string) => void } = {
+			terminalLifecycle: new TerminalLifecycle(() => ui),
+			showStatus,
+		};
 		const restorePlatform = replaceProcessPlatform("win32");
 		const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
 		const processOnSpy = vi.spyOn(process, "on");
@@ -73,14 +80,15 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		expect(processKillSpy).not.toHaveBeenCalled();
 	});
 
-	test("keeps the process alive while suspended and restores the TUI on SIGCONT", async () => {
+	test.each([false, true])("restores on SIGCONT unless shutdown revoked suspend (shutdown=%s)", async (shutdown) => {
 		const ui: FakeUi = {
+			mode: "regular",
 			terminal: new VirtualTerminal(),
 			start: vi.fn(),
 			stop: vi.fn(),
 			requestRender: vi.fn(),
 		};
-		const context: HandleCtrlZThis = { ui };
+		const context: HandleCtrlZThis = { terminalLifecycle: new TerminalLifecycle(() => ui) };
 		const keepAliveHandle = setTimeout(() => undefined, 0);
 		clearTimeout(keepAliveHandle);
 
@@ -129,22 +137,29 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		expect(sigintHandler).toBeDefined();
 		expect(sigcontHandler).toBeDefined();
 
+		if (shutdown) {
+			context.terminalLifecycle.beginShutdown();
+			expect(removeListenerSpy).toHaveBeenCalledWith("SIGCONT", sigcontHandler);
+			expect(clearIntervalSpy).toHaveBeenCalledWith(keepAliveHandle);
+		}
 		sigcontHandler?.();
 
 		expect(clearIntervalSpy).toHaveBeenCalledWith(keepAliveHandle);
 		expect(removeListenerSpy).toHaveBeenCalledWith("SIGINT", sigintHandler);
-		expect(ui.start).toHaveBeenCalledTimes(1);
-		expect(ui.requestRender).toHaveBeenCalledWith(true);
+		expect(ui.start).toHaveBeenCalledTimes(shutdown ? 0 : 1);
+		if (shutdown) expect(ui.requestRender).not.toHaveBeenCalled();
+		else expect(ui.requestRender).toHaveBeenCalledWith(true);
 	});
 
 	test("cleans up the temporary handlers and restores the TUI if suspension fails", async () => {
 		const ui: FakeUi = {
+			mode: "regular",
 			terminal: new VirtualTerminal(),
 			start: vi.fn(),
 			stop: vi.fn(),
 			requestRender: vi.fn(),
 		};
-		const context: HandleCtrlZThis = { ui };
+		const context: HandleCtrlZThis = { terminalLifecycle: new TerminalLifecycle(() => ui) };
 		const keepAliveHandle = setTimeout(() => undefined, 0);
 		clearTimeout(keepAliveHandle);
 		const suspendError = new Error("suspend failed");

@@ -929,7 +929,10 @@ Start the handoff **inside the callback that accepts the shortcut or selection**
 
 - **Editor, suspension or selector close:** `await prepareTuiHandoff(tui.terminal)` stops new probes and waits only for a pending status reply. With no pending reply, there is no idle delay.
 - **Returning to the shell:** use `await tui.terminal.drainInput()` instead. It also waits for 50 ms of quiet so late key releases don't reach the shell.
-- **Switching renderers on the same stdin:** don't drain. Stop the old renderer and start the new one synchronously. An outstanding status query and its partial reply survive the switch.
+- **Switching renderers on the same stdin:** don't drain. Stop the old renderer and start the new one synchronously. An outstanding status query and its partial reply survive the switch, even with a new `ProcessTerminal`. If the next bytes don't complete the reply, only input received by the new renderer is replayed.
+- **Signal shutdown:** call `quiesceForShutdown()` on `TuiMainScreen` or `TuiAltScreen` before awaiting cleanup that must finish even if the terminal has disconnected. This pauses rendering, progress refreshes, profiling probes and user input without writing to the terminal. `ProcessTerminal` still reads status replies. After cleanup, drain input and call `stop()` to restore terminal modes. Volt cancels pending editor launches and prevents editor exit or `SIGCONT` from restarting the UI during shutdown.
+
+With a status query outstanding, a chunk ending in two Escape bytes could be a single key or a user Escape followed by the start of a reply. `ProcessTerminal` waits for the suffix within the Escape timeout. A matching reply leaves one user Escape; a mismatch or timeout preserves the original pair. A lone Escape keeps its normal `VOLT_TUI_ESC_TIMEOUT` during active input. During a drain, it can instead start a reply until the drain deadline. Bracketed paste contents are never parsed as replies.
 
 ```typescript
 import { flushTuiProfiles, prepareTuiHandoff } from "@hansjm10/volt-tui";

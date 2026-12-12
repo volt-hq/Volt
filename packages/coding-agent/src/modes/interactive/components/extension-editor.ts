@@ -15,7 +15,7 @@ import {
 } from "@hansjm10/volt-tui";
 import type { KeybindingsManager } from "../../../core/keybindings.ts";
 import { getEditorTheme, theme } from "../../../core/theme/runtime.ts";
-import { editInExternalEditor, externalEditorCommand } from "../external-editor.ts";
+import { externalEditorCommand } from "../external-editor.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
@@ -23,7 +23,7 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 	private editor: Editor;
 	private onSubmitCallback: (value: string) => void;
 	private onCancelCallback: () => void;
-	private tui: TUI;
+	private readonly openExternalEditor: (editor: Editor) => Promise<void>;
 	private keybindings: KeybindingsManager;
 
 	private _focused = false;
@@ -42,11 +42,12 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		prefill: string | undefined,
 		onSubmit: (value: string) => void,
 		onCancel: () => void,
+		openExternalEditor: (editor: Editor) => Promise<void>,
 		options?: EditorOptions,
 	) {
 		super();
 
-		this.tui = tui;
+		this.openExternalEditor = openExternalEditor;
 		this.keybindings = keybindings;
 		this.onSubmitCallback = onSubmit;
 		this.onCancelCallback = onCancel;
@@ -100,21 +101,11 @@ export class ExtensionEditorComponent extends Container implements Focusable {
 		// External editor (app keybinding)
 		if (this.keybindings.matches(keyData, "app.editor.external")) {
 			// The dialog has nowhere to report a failed launch; the draft stays as it is.
-			void this.openExternalEditor().catch(() => {});
+			void this.openExternalEditor(this.editor).catch(() => {});
 			return;
 		}
 
 		// Forward to editor
 		this.editor.handleInput(keyData);
-	}
-
-	private async openExternalEditor(): Promise<void> {
-		const editorCommand = externalEditorCommand();
-		if (!editorCommand) {
-			return;
-		}
-
-		const edited = await editInExternalEditor(this.tui, editorCommand, this.editor.getText());
-		if (edited !== undefined) this.editor.setText(edited);
 	}
 }

@@ -97,6 +97,50 @@ describe("TUI responsiveness profile", () => {
 		}
 	});
 
+	it("silences signal cleanup without writing or losing the pending status reply", async (t) => {
+		const { directory, file } = setup(t);
+		const { send, writes, queries, stdin } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+		const terminal = new ProcessTerminal();
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const seen: string[] = [];
+		ui.addInputListener((key) => {
+			seen.push(key);
+		});
+		ui.start();
+		try {
+			ui.setTerminalProgress("indeterminate");
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 1);
+			ui.requestRender(true);
+			const before = writes.length;
+			ui.quiesceForShutdown();
+			ui.quiesceForShutdown();
+			ui.setTerminalProgress("paused");
+			ui.renderNow(true);
+			send("x\x1b[?62;4c\x1b[200~paste\x1b[201~\x1b");
+			t.mock.timers.tick(150);
+			send("[0n");
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			t.mock.timers.tick(2500);
+			assert.deepEqual(writes.slice(before), []);
+			assert.deepEqual(seen, []);
+			assert.equal(stdin.listenerCount("data"), 1);
+			const drain = terminal.drainInput();
+			ui.quiesceForShutdown();
+			assert.equal(terminal.drainInput(), drain);
+			t.mock.timers.tick(50);
+			await drain;
+		} finally {
+			ui.stop();
+		}
+		assert.equal(writes.filter((write) => write === "\x1b[<u").length, 1);
+		assert.equal(stdin.listenerCount("data"), 0);
+		await flushTuiProfiles();
+		const windows = readFileSync(file, "utf8").trim().split("\n");
+		assert.equal(JSON.parse(windows[0]!).terminalRttMs.count, 1);
+	});
+
 	it("resets exit idle time on data and settles an interrupted drain before restart", async (t) => {
 		const { send, stdin } = processStreams(t);
 		t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -263,6 +307,87 @@ describe("TUI responsiveness profile", () => {
 		if (process.platform !== "win32") assert.equal((await fs.stat(file)).mode & 0o077, 0);
 	});
 
+	for (const reply of ["\x1b[0n", "\x1b[3n"]) {
+		it(`separates Escape from every chunking of ${JSON.stringify(reply)}`, async (t) => {
+			const { directory, file } = setup(t);
+			const { send, queries } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+			const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+			const input = new Input();
+			ui.addChild(input);
+			ui.setFocus(input);
+			const seen: string[] = [];
+			ui.addInputListener((key) => {
+				seen.push(key);
+			});
+			let replies = 0;
+			ui.start();
+			try {
+				t.mock.timers.tick(250);
+				for (const key of ["", "\x1b"]) {
+					const bytes = key + reply;
+					// One bit per gap: set means a chunk ends here.
+					for (let mask = 0; mask < 1 << (bytes.length - 1); mask++) {
+						let start = 0;
+						for (let end = 1; end < bytes.length; end++) {
+							if (mask & (1 << (end - 1))) {
+								send(bytes.slice(start, end));
+								start = end;
+							}
+						}
+						send(bytes.slice(start));
+						assert.deepEqual(seen.splice(0), [...key], `split mask ${mask}`);
+						assert.equal(input.getValue(), "");
+						replies++;
+						t.mock.timers.tick(250);
+						assert.equal(queries(), replies + 1);
+					}
+				}
+			} finally {
+				ui.stop();
+			}
+			await flushTuiProfiles();
+			const windows = readFileSync(file, "utf8").trim().split("\n");
+			const samples = windows.reduce((sum, line) => sum + JSON.parse(line).terminalRttMs.count, 0);
+			assert.equal(samples, replies);
+		});
+
+		it(`drains ${JSON.stringify(reply)} split past the Escape timeout`, async (t) => {
+			const { directory } = setup(t);
+			const flag = "VOLT_TUI_ESC_TIMEOUT";
+			const previous = process.env[flag];
+			process.env[flag] = "10";
+			t.after(() => {
+				if (previous === undefined) delete process.env[flag];
+				else process.env[flag] = previous;
+			});
+			const { send, queries } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+			const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+			ui.start();
+			try {
+				t.mock.timers.tick(250);
+				let done = false;
+				void prepareTuiHandoff(ui.terminal).then(() => {
+					done = true;
+				});
+				send(reply[0]!);
+				t.mock.timers.tick(11);
+				await Promise.resolve();
+				assert.equal(done, false);
+				send(reply.slice(1));
+				await Promise.resolve();
+				assert.equal(done, true);
+				ui.stop();
+				ui.start();
+				t.mock.timers.tick(250);
+				assert.equal(queries(), 2);
+			} finally {
+				ui.stop();
+			}
+		});
+	}
+
 	it("keeps split status replies out of focused input across timeouts and stdin replacement", (t) => {
 		const { directory } = setup(t);
 		const { send, queries } = processStreams(t);
@@ -351,6 +476,34 @@ describe("TUI responsiveness profile", () => {
 		});
 	}
 
+	it("carries only the possible reply in a trailing Escape pair through renderer replacement", (t) => {
+		const { directory } = setup(t);
+		const { send, queries } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const first = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		first.start();
+		t.mock.timers.tick(250);
+		send("\x1b\x1b");
+		first.stop();
+		const second = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		const seen: string[] = [];
+		second.addInputListener((key) => {
+			seen.push(key);
+		});
+		second.start();
+		send("[3n");
+		t.mock.timers.tick(250);
+		send("\x1b[0");
+		t.mock.timers.tick(51);
+		second.stop();
+		second.start();
+		send("nx");
+		t.mock.timers.tick(250);
+		second.stop();
+		assert.deepEqual(seen, ["x"]);
+		assert.equal(queries(), 3);
+	});
+
 	it("replays only the new renderer's keys when a carried reply prefix mismatches", (t) => {
 		const { directory } = setup(t);
 		const { send } = processStreams(t);
@@ -416,7 +569,9 @@ describe("TUI responsiveness profile", () => {
 		terminal.sendInput("\x1b[<64;2;2M");
 		now += 40;
 		terminal.sendInput("\x1b[<64;2;2M");
-		terminal.sendInput("private-input");
+		terminal.sendInput("private-input-first");
+		now += 20;
+		terminal.sendInput("private-input-last");
 		tui.renderNow();
 		tui.stop({ preserveScreen: true });
 		await flushTuiProfiles();
@@ -429,9 +584,10 @@ describe("TUI responsiveness profile", () => {
 		assert.equal(sample.writeMs.count, 2);
 		assert.ok(Math.abs(sample.writeMs.max - 3) < 0.1);
 		assert.equal(sample.scrollToFrameMs.count, 1);
-		assert.ok(sample.scrollToFrameMs.max >= 48);
+		assert.ok(sample.scrollToFrameMs.max >= 68);
 		assert.equal(sample.inputToFrameMs.count, 1);
-		assert.ok(sample.inputToFrameMs.max >= 8);
+		// Include the 20 ms between focused inputs, then 5 ms rendering and 3 ms writing.
+		assert.ok(Math.abs(sample.inputToFrameMs.max - 28) < 0.1);
 		assert.ok(sample.inputToFrameMs.max < sample.scrollToFrameMs.max);
 	});
 

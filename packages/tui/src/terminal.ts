@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { setKittyProtocolActive } from "./keys.ts";
 import { loadNativeAddon } from "./native-loader.ts";
 import { isNativeModifierPressed } from "./native-modifiers.ts";
-import { StdinBuffer } from "./stdin-buffer.ts";
+import { isStatusReply, StdinBuffer } from "./stdin-buffer.ts";
 
 const moduleUrl: string | undefined = import.meta.url;
 
@@ -253,8 +253,6 @@ export function prepareTuiHandoff(terminal: Terminal): Promise<void> {
 export class TerminalProbe {
 	private timer: NodeJS.Timeout | undefined;
 	private sentAt: number | "expired" | undefined;
-	private fragment = "";
-	private carriedLength = 0;
 	private onReply: ((ms: number) => void) | undefined;
 
 	static for(terminal: Terminal): TerminalProbe {
@@ -293,57 +291,23 @@ export class TerminalProbe {
 		if (this.sentAt !== undefined) this.sentAt = "expired";
 	}
 
+	get awaitingReply(): boolean {
+		return this.sentAt !== undefined;
+	}
+
 	get pendingMs(): number | undefined {
 		return typeof this.sentAt === "number" ? Math.round(performance.now() - this.sentAt) : undefined;
 	}
 
-	// Only at a renderer boundary can an unexpired lone Escape be part of a
-	// reply. During normal input, StdinBuffer owns the Escape key timeout.
-	carryPrefix(buffered: string): void {
-		if (this.sentAt === undefined) return;
-		if (buffered) this.fragment = /^\x1b(?:\[[03]?)?$/.test(buffered) ? buffered : "";
-		this.carriedLength = this.fragment.length;
-	}
-
-	route(sequence: string, dispatch: (data: string) => void): void {
-		if (this.fragment) {
-			if (this.match(this.fragment + sequence)) return;
-			this.flushPrefix(dispatch);
-		}
-		if (!this.match(sequence)) dispatch(sequence);
-	}
-
-	private match(data: string): boolean {
-		if (this.consume(data)) return true;
-		if (this.sentAt === undefined || !/^\x1b\[[03]?$/.test(data)) return false;
-		this.fragment = data;
-		return true;
-	}
-
-	flushPrefix(dispatch: (data: string) => void): void {
-		const fragment = this.fragment;
-		const carriedLength = this.carriedLength;
-		this.fragment = "";
-		this.carriedLength = 0;
-		// A mismatch belongs to the user. Never replay bytes from the old UI;
-		// the new UI's part arrived as individual printable characters.
-		if (carriedLength) {
-			for (const key of fragment.slice(carriedLength)) dispatch(key);
-		} else if (fragment) dispatch(fragment);
-	}
-
-	consume(data: string): boolean {
-		if (data !== "\x1b[0n" && data !== "\x1b[3n") return false;
-		this.fragment = "";
-		this.carriedLength = 0;
+	replied(): void {
 		if (typeof this.sentAt === "number") this.onReply?.(performance.now() - this.sentAt);
 		this.sentAt = undefined;
-		return true;
 	}
 }
 
 type InputState =
 	| { kind: "stopped" }
+	| { kind: "quiet" }
 	| { kind: "active"; onInput: (data: string) => void }
 	| { kind: "draining"; promise: Promise<void>; onData: () => void; finish: () => void };
 
@@ -450,7 +414,14 @@ export class ProcessTerminal implements Terminal {
 	 * to handle the case where the response arrives split across multiple events.
 	 */
 	private setupStdinBuffer(): void {
-		this.stdinBuffer = new StdinBuffer({ escapeTimeout: resolveEscapeTimeoutMs() });
+		this.stdinBuffer = new StdinBuffer({
+			escapeTimeout: resolveEscapeTimeoutMs(),
+			statusStream: process.stdin,
+			pendingStatus: () => {
+				if (!probes.get(process.stdin)?.awaitingReply) return undefined;
+				return this.input.kind === "active" ? "active" : "draining";
+			},
+		});
 
 		const dispatch = (sequence: string) => {
 			// Draining keeps the status parser attached, not the keyboard negotiator.
@@ -469,13 +440,12 @@ export class ProcessTerminal implements Terminal {
 
 		this.stdinBuffer.on("data", (sequence) => {
 			const probe = probes.get(process.stdin);
-			if (probe) probe.route(sequence, dispatch);
+			if (probe && isStatusReply(sequence)) probe.replied();
 			else dispatch(sequence);
 		});
 
 		// Re-wrap paste content with bracketed paste markers for existing editor handling
 		this.stdinBuffer.on("paste", (content) => {
-			probes.get(process.stdin)?.flushPrefix((data) => this.forwardInputSequence(data));
 			if (this.input.kind === "active") {
 				this.input.onInput(`\x1b[200~${content}\x1b[201~`);
 			}
@@ -675,6 +645,13 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
+	/** Keep parsing replies without dispatching keys or writing keyboard-mode changes. */
+	quiesceForShutdown(): void {
+		if (this.input.kind !== "active") return;
+		this.input = { kind: "quiet" };
+		this.clearKeyboardProtocolNegotiationBuffer();
+	}
+
 	drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
 		if (this.input.kind === "stopped") return Promise.resolve();
 		if (this.input.kind === "draining") return this.input.promise;
@@ -731,7 +708,6 @@ export class ProcessTerminal implements Terminal {
 
 		// Clean up StdinBuffer
 		if (this.stdinBuffer) {
-			probes.get(process.stdin)?.carryPrefix(this.stdinBuffer.getBuffer());
 			this.stdinBuffer.destroy();
 			this.stdinBuffer = undefined;
 		}
@@ -814,7 +790,7 @@ export class ProcessTerminal implements Terminal {
 		// next start() would push Volt's title as the one to restore. Record the
 		// title and let start() apply it.
 		this.title = title;
-		if (this.input.kind === "stopped") return;
+		if (this.input.kind === "stopped" || this.input.kind === "quiet") return;
 		// OSC 0;title BEL - set terminal window title
 		process.stdout.write(`\x1b]0;${title}\x07`);
 	}
