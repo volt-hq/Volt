@@ -1,4 +1,4 @@
-import type { AgentTool, Conversation } from "@hansjm10/volt-agent-core";
+import type { AgentTool, Conversation, ToolCallOrigin } from "@hansjm10/volt-agent-core";
 import { LSP_DEFERRED_CHECK_ENTRY_TYPE, type LspOperationMetadata } from "../lsp/outcome.ts";
 import type { CustomMessage } from "../messages.ts";
 import type { SessionWriter } from "../session-writer.ts";
@@ -36,6 +36,7 @@ interface QueuedReport {
 /** Details of an `lsp_diagnostics` message. */
 export type LspDiagnosticsMessageDetails = {
 	toolCallId: string;
+	origin?: ToolCallOrigin;
 	path: string;
 	trigger: "edit" | "write";
 	operationId: string;
@@ -165,6 +166,7 @@ export class SessionDeferredLspDiagnostics implements ToolDiagnosticsDeferral {
 		}
 		const details: LspDiagnosticsMessageDetails = {
 			toolCallId: check.toolCallId,
+			...(check.origin === undefined ? {} : { origin: check.origin }),
 			path: check.path,
 			trigger: check.trigger,
 			operationId: lsp.operationId,

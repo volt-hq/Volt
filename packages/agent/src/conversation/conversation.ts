@@ -1436,6 +1436,11 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 						transformContext: async (messages: AgentMessage[], signal?: AbortSignal) =>
 							await transformContext(cloneAgentMessages(messages), signal),
 					}),
+			toolCallOrigin: (toolCallIndex) => {
+				const assistantEntryId = run.lastAssistantEntryId;
+				// A script and its nested tools share this reference, including extension tools.
+				return assistantEntryId === undefined ? undefined : Object.freeze({ assistantEntryId, toolCallIndex });
+			},
 			...(policy.beforeToolCall === undefined ? {} : { beforeToolCall: policy.beforeToolCall }),
 			...(policy.afterToolCall === undefined ? {} : { afterToolCall: policy.afterToolCall }),
 			nextAction: async (context) => {

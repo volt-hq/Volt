@@ -44,6 +44,7 @@
  * summary row, and the reply shows without its thinking. A turn a user message
  * cut off (a steering or follow-up message) folds as the turn after it does;
  * a turn that ended in an error or an abort, or never ended, does not fold.
+ * Late LSP diagnostics fold with the call they report on, even across turns.
  * Everything else in the turn, such as notices and summaries, still shows.
  */
 
@@ -74,7 +75,9 @@ import {
 } from "../../../core/messages.ts";
 import type { AgentMode } from "../../../core/planning.ts";
 import { parseSkillBlock } from "../../../core/skill-block.ts";
+import { isRecord } from "../../../core/tools/present-utils.ts";
 import type { TruncationResult } from "../../../core/tools/truncate.ts";
+import { LSP_DIAGNOSTICS_CUSTOM_TYPE } from "../../../core/ui/message-presenters.ts";
 import { readCompactionOutcome } from "../compaction-outcome.ts";
 import { AgentModeDividerComponent } from "../components/agent-mode-divider.ts";
 import { AssistantMessageComponent } from "../components/assistant-message.ts";
@@ -135,6 +138,8 @@ interface Turn {
 	/** When its last message entered the log. */
 	end: string;
 	readonly messages: { readonly entryId: string; readonly message: AssistantMessage }[];
+	/** Entry IDs of later reports owned by calls in this turn, even across runs. */
+	readonly diagnostics: string[];
 	/** The tool calls it shows: a call whose presentation the host hides, such as a rejection the agent corrects, is not one. */
 	toolCalls: number;
 	/** The tool calls it shows that failed. */
@@ -153,9 +158,28 @@ function hasThinking(message: AssistantMessage): boolean {
 	return message.content.some((block) => block.type === "thinking" && block.thinking.trim() !== "");
 }
 
+/** Only fold a report when its committed outer call is still present in this transcript. */
+function diagnosticOwner(
+	details: unknown,
+	calls: ReadonlyMap<string, { turn: Turn; count: number }>,
+): Turn | undefined {
+	if (!isRecord(details) || !isRecord(details.origin)) return undefined;
+	const { assistantEntryId, toolCallIndex } = details.origin;
+	if (
+		typeof assistantEntryId !== "string" ||
+		typeof toolCallIndex !== "number" ||
+		!Number.isSafeInteger(toolCallIndex)
+	) {
+		return undefined;
+	}
+	const owner = calls.get(assistantEntryId);
+	return owner && toolCallIndex >= 0 && toolCallIndex < owner.count ? owner.turn : undefined;
+}
+
 /** The turns among `entries`, in order. */
 function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 	const turns: Turn[] = [];
+	const callsByEntry = new Map<string, { turn: Turn; count: number }>();
 	let current: Turn | undefined;
 	let previous: ProjectedEntry | undefined;
 	for (const entry of entries) {
@@ -175,6 +199,7 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 					start: previous?.timestamp,
 					end: entry.timestamp,
 					messages: [],
+					diagnostics: [],
 					toolCalls: 0,
 					failedToolCalls: 0,
 					thinking: false,
@@ -185,13 +210,15 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			current.messages.push({ entryId: entry.id, message });
 			current.end = entry.timestamp;
 			current.ending = "open";
-			const calls = message.content.filter((block) => block.type === "toolCall").length;
-			current.toolCalls += calls;
+			const calls = message.content.filter((block) => block.type === "toolCall");
+			current.toolCalls += calls.length;
 			if (hasThinking(message)) current.thinking = true;
-			if (message.stopReason === "error" || message.stopReason === "aborted") {
+			const stopped = message.stopReason === "error" || message.stopReason === "aborted";
+			if (!stopped && calls.length > 0) callsByEntry.set(entry.id, { turn: current, count: calls.length });
+			if (stopped) {
 				// Stays current: a retry goes on in this turn.
 				current.ending = "stopped";
-			} else if (calls === 0) {
+			} else if (calls.length === 0) {
 				const text = message.content.some((block) => block.type === "text" && block.text.trim() !== "");
 				current.ending = text ? "reply" : "stopped";
 				current = undefined;
@@ -201,6 +228,12 @@ function turnsOf(entries: readonly ProjectedEntry[]): Turn[] {
 			if (entry.type === "message" && toolPresentation(entry.view)?.hidden === true) current.toolCalls--;
 			else if (message.isError) current.failedToolCalls++;
 			current.end = entry.timestamp;
+		} else {
+			const custom =
+				entry.type === "custom_message" ? entry.payload : message?.role === "custom" ? message : undefined;
+			if (custom?.display && custom.customType === LSP_DIAGNOSTICS_CUSTOM_TYPE) {
+				diagnosticOwner(custom.details, callsByEntry)?.diagnostics.push(entry.id);
+			}
 		}
 		previous = entry;
 	}
@@ -451,6 +484,10 @@ export class TranscriptView {
 					const row = block.type === "toolCall" ? this.tools.get(block.id) : undefined;
 					if (row !== undefined) hidden.push(row);
 				}
+			}
+			for (const entryId of turn.diagnostics) {
+				const diagnostic = this.messages.get(entryId);
+				if (diagnostic !== undefined) hidden.push(diagnostic);
 			}
 			const summary = this.summaryOf(turn, index === 0);
 			summaries.set(turn.id, summary);

@@ -418,8 +418,8 @@ export function warnOnHomeCheckoutWrites<T extends ToolDefinition<any, any>>(
 	const execute = definition.execute.bind(definition);
 	return {
 		...definition,
-		async execute(toolCallId, params, signal, onUpdate, ctx) {
-			const result = await execute(toolCallId, params, signal, onUpdate, ctx);
+		async execute(toolCallId, params, ...rest) {
+			const result = await execute(toolCallId, params, ...rest);
 			const path = isRecord(params) && typeof params.path === "string" ? params.path : undefined;
 			if (path === undefined) return result;
 			const absolute = resolveToCwd(path, workDirectory, { shellPath: options.shellPath });

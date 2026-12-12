@@ -9,12 +9,14 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage } from "@hansjm10/volt-agent-core";
+import type { AgentMessage, ToolCallOrigin } from "@hansjm10/volt-agent-core";
 import { type Context, fauxAssistantMessage, fauxText, fauxToolCall } from "@hansjm10/volt-ai";
+import { createWriteTool } from "@hansjm10/volt-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveLspConfig } from "../../../src/core/lsp/config.ts";
 import { LspManager } from "../../../src/core/lsp/manager.ts";
-import type { LspOperationMetadata } from "../../../src/core/lsp/outcome.ts";
+import { type LspOperationMetadata, type LspResult, lspResult } from "../../../src/core/lsp/outcome.ts";
+import { SessionManager } from "../../../src/core/session-manager.ts";
 import { PENDING_DIAGNOSTICS_TEXT } from "../../../src/core/tools/diagnostics-provider.ts";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
@@ -41,6 +43,24 @@ function lateDiagnostics(messages: readonly AgentMessage[]): string[] {
 	return messages
 		.filter((message) => message.role === "custom" && message.customType === "lsp_diagnostics")
 		.map((message) => getMessageText(message));
+}
+
+async function readPersistedDiagnostics(sessionManager: SessionManager) {
+	const ref = sessionManager.getSessionRef();
+	if (!ref) throw new Error("Expected a persisted session");
+	await sessionManager.closePersistence();
+	const reopened = await SessionManager.open(ref);
+	try {
+		const entries = reopened.getEntries();
+		const owner = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		if (!owner) throw new Error("Missing assistant entry");
+		const reports = entries.flatMap((entry) =>
+			entry.type === "custom_message" && entry.customType === "lsp_diagnostics" ? [entry.details] : [],
+		);
+		return { owner, reports };
+	} finally {
+		await reopened.closePersistence();
+	}
 }
 
 function editResults(harness: Harness) {
@@ -99,6 +119,17 @@ describe("deferred LSP diagnostics (#1192)", () => {
 			{ timeout: 15_000, interval: 50 },
 		);
 		const [late] = lateDiagnostics(harness.session.messages);
+		const owner = harness.sessionManager
+			.getEntries()
+			.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		expect(owner).toBeDefined();
+		expect(harness.session.messages).toContainEqual(
+			expect.objectContaining({
+				role: "custom",
+				customType: "lsp_diagnostics",
+				details: expect.objectContaining({ origin: { assistantEntryId: owner?.id, toolCallIndex: 0 } }),
+			}),
+		);
 		expect(late).toContain(`Late diagnostics for edit of a.foo (tool call ${edit.toolCallId})`);
 		expect(late).toContain("a.foo(1,1): error: found ERROR on line 1");
 		expect(wokenContext).toContain("a.foo(1,1): error: found ERROR on line 1");
@@ -111,6 +142,154 @@ describe("deferred LSP diagnostics (#1192)", () => {
 				lsp: { outcome: "success", diagnosticCount: 1, deferredFrom: pending.operationId },
 			},
 		});
+	});
+
+	it.each(["extension", "base tool override"])("passes the declaring call to write (%s)", async (registration) => {
+		const cwd = mkdtempSync(join(tmpdir(), "volt-lsp-deferred-"));
+		roots.push(cwd);
+		const check = Promise.withResolvers<LspResult>();
+		let origin: ToolCallOrigin | undefined;
+		const write = createWriteTool(cwd, {
+			diagnosticsProvider: { getDiagnostics: () => check.promise },
+			diagnosticsDeferral: {
+				inlineMs: () => 0,
+				supersede: async () => 1,
+				defer: (deferred) => {
+					origin = deferred.origin;
+					check.resolve(lspResult("empty", ""));
+				},
+			},
+		});
+		harness = await createHarness(
+			registration === "extension"
+				? { cwd, extensionFactories: [(volt) => volt.registerTool(write)] }
+				: { cwd, tools: [write] },
+		);
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("write", { path: "a.foo", content: "value" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("write it");
+		const owner = harness.sessionManager
+			.getEntries()
+			.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		if (!owner) throw new Error("Missing assistant entry");
+		expect(origin?.assistantEntryId).toBe(owner.id);
+		expect(origin?.toolCallIndex).toBe(0);
+	});
+
+	it.each(["sibling writes", "failed script"])(
+		"persists the declaring call for %s despite result hooks",
+		async (scenario) => {
+			const script = scenario === "failed script";
+			const paths = ["a.foo", "b.foo"];
+			harness = await createHarness({
+				log: "sqlite",
+				settings: { lsp: lspSettings(500), codeMode: { enabled: script } },
+				extensionFactories: [
+					(volt) => {
+						volt.on("tool_result", async (event) => {
+							if (event.toolName !== "write" || event.input.path !== "b.foo") return;
+							if (!script) return { isError: true };
+							// Script teardown cancels outstanding checks. Let both reports queue before the script fails.
+							await vi.waitFor(
+								() =>
+									expect(lateDiagnostics(harness?.control.conversation.queue.steer ?? [])).toHaveLength(
+										paths.length,
+									),
+								{ timeout: 10_000 },
+							);
+						});
+						volt.on("message_end", ({ message }) => {
+							if (message.role !== "toolResult") return;
+							if (script) return { message: { ...message, details: {} } };
+							if (!message.isError) return { message: { ...message, toolName: "renamed" } };
+						});
+					},
+				],
+			});
+			const calls = script
+				? [
+						fauxToolCall("jobs", { action: "list" }),
+						fauxToolCall("run_code", {
+							code: `
+								for (const path of ${JSON.stringify(paths)}) await tools.write({ path, content: "ERROR" });
+								throw new Error("later failure");
+							`,
+						}),
+					]
+				: paths.map((path) => fauxToolCall("write", { path, content: "ERROR" }, { id: "shared" }));
+			harness.setResponses([
+				fauxAssistantMessage([fauxText("changing files"), ...calls], { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+				fauxAssistantMessage("noted"),
+				fauxAssistantMessage("noted again"),
+			]);
+			await harness.session.prompt("write the files");
+			await vi.waitFor(() => expect(lateDiagnostics(harness?.session.messages ?? [])).toHaveLength(paths.length), {
+				timeout: 15_000,
+			});
+			await harness.session.waitForIdle();
+			const results = harness.session.messages.filter((message) => message.role === "toolResult");
+			if (script) {
+				expect(results).toMatchObject([
+					{ toolName: "jobs", isError: false },
+					{ toolName: "run_code", isError: true, details: {} },
+				]);
+			} else {
+				expect(results).toMatchObject([
+					{ toolName: "renamed" },
+					{ toolName: "write", isError: true, details: { lsp: { outcome: "pending" } } },
+				]);
+			}
+
+			const { owner, reports } = await readPersistedDiagnostics(harness.sessionManager);
+			expect(reports).toHaveLength(paths.length);
+			for (const [index, path] of paths.entries()) {
+				const toolCallIndex = script ? 1 : index;
+				expect(reports).toContainEqual(
+					expect.objectContaining({ path, origin: { assistantEntryId: owner.id, toolCallIndex } }),
+				);
+			}
+		},
+	);
+
+	it("persists the second write's declared index when a tool_call hook blocks the first", async () => {
+		harness = await createHarness({
+			log: "sqlite",
+			settings: { lsp: lspSettings(500) },
+			extensionFactories: [
+				(volt) => {
+					volt.on("tool_call", (event) => {
+						if (event.toolName === "write" && event.input.path === "a.foo") {
+							return { block: true, reason: "Blocked a.foo" };
+						}
+					});
+				},
+			],
+		});
+		harness.setResponses([
+			fauxAssistantMessage(
+				[
+					fauxToolCall("write", { path: "a.foo", content: "ERROR" }),
+					fauxToolCall("write", { path: "b.foo", content: "ERROR" }),
+				],
+				{ stopReason: "toolUse" },
+			),
+			fauxAssistantMessage("done"),
+			fauxAssistantMessage("noted"),
+		]);
+		await harness.session.prompt("write the files");
+		const [blocked, written] = harness.session.messages.filter((message) => message.role === "toolResult");
+		expect(getMessageText(blocked)).toContain("Blocked a.foo");
+		expect(written).toMatchObject({ isError: false, details: { lsp: { outcome: "pending" } } });
+
+		await vi.waitFor(() => expect(lateDiagnostics(harness?.session.messages ?? [])).toHaveLength(1), {
+			timeout: 15_000,
+		});
+		await harness.session.waitForIdle();
+		const { owner, reports } = await readPersistedDiagnostics(harness.sessionManager);
+		expect(reports).toMatchObject([{ path: "b.foo", origin: { assistantEntryId: owner.id, toolCallIndex: 1 } }]);
 	});
 
 	it("withdraws an undelivered late report when the next edit of the file starts, and reports its findings again", async () => {
@@ -155,6 +334,14 @@ describe("deferred LSP diagnostics (#1192)", () => {
 		// The first edit's report never reached the model.
 		expect(secondRequest).not.toContain(`tool call ${editResults(harness)[0].toolCallId}`);
 		// The finding it held, still present, is reported for the second edit instead.
+		const entries = harness.sessionManager.getEntries();
+		const [, secondOwner] = entries.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+		expect(secondOwner).toBeDefined();
+		expect(
+			entries.find((entry) => entry.type === "custom_message" && entry.customType === "lsp_diagnostics"),
+		).toMatchObject({
+			details: { toolCallId: second.toolCallId, origin: { assistantEntryId: secondOwner.id, toolCallIndex: 0 } },
+		});
 		const [late] = lateDiagnostics(harness.session.messages);
 		expect(late).toContain(`tool call ${second.toolCallId}`);
 		expect(late).toContain("a.foo(1,1): error: found ERROR on line 1");

@@ -52,6 +52,13 @@ export type QueueMode = "all" | "one-at-a-time";
 /** A single tool call content block emitted by an assistant message. */
 export type AgentToolCall = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
 
+/** The outer call in the committed transcript, independent of provider-assigned call IDs. */
+export type ToolCallOrigin = {
+	readonly assistantEntryId: string;
+	/** Zero-based position among the assistant message's tool calls, excluding text and thinking. */
+	readonly toolCallIndex: number;
+};
+
 /**
  * Result returned from `beforeToolCall`.
  *
@@ -305,6 +312,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 */
 	toolExecution?: ToolExecutionMode;
 
+	/** Resolve a call in the just-committed assistant message. Absent for loops without a log. */
+	toolCallOrigin?: (toolCallIndex: number) => ToolCallOrigin | undefined;
+
 	/**
 	 * Called before a tool is executed, after arguments have been validated.
 	 *
@@ -405,11 +415,17 @@ export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = unk
 	 */
 	prepareArguments?(args: unknown): Static<TParameters>;
 	/** Execute the tool call. Throw on unstructured failure, or return `isError: true` to preserve structured failure details. */
-	execute(
+	execute<THostContext>(
 		toolCallId: string,
 		params: Static<TParameters>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TDetails>,
+		/**
+		 * An extension host may supply a context, but the loop passes undefined.
+		 * A generic keeps method bivariance from admitting tools that require a specific context.
+		 */
+		hostContext?: THostContext,
+		origin?: ToolCallOrigin,
 	): Promise<AgentToolResult<TDetails>>;
 	/**
 	 * Per-tool execution mode override.

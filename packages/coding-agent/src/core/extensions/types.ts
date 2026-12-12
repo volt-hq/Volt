@@ -13,6 +13,7 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
+	ToolCallOrigin,
 	ToolExecutionMode,
 } from "@hansjm10/volt-agent-core";
 import type {
@@ -879,6 +880,8 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 		signal: AbortSignal | undefined,
 		onUpdate: AgentToolUpdateCallback<TDetails> | undefined,
 		ctx: ExtensionContext,
+		/** The committed outer call, also for a tool invoked by run_code. */
+		origin?: ToolCallOrigin,
 	): Promise<AgentToolResult<TDetails>>;
 
 	/**

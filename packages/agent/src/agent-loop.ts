@@ -29,6 +29,7 @@ import type {
 	AgentToolResult,
 	StreamFn,
 	ToolBatchDisposition,
+	ToolCallOrigin,
 } from "./types.ts";
 
 type PassiveAgentEventSink = (event: AgentEvent) => void;
@@ -629,7 +630,7 @@ async function executeToolCallsSequential(
 	const finalizedCalls: FinalizedToolCallOutcome[] = [];
 	const messages: ToolResultMessage[] = [];
 
-	for (const toolCall of toolCalls) {
+	for (const [toolCallIndex, toolCall] of toolCalls.entries()) {
 		const startedAt = Date.now();
 		await emit({
 			type: "tool_execution_start",
@@ -638,7 +639,14 @@ async function executeToolCallsSequential(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation = await prepareToolCall(
+			currentContext,
+			assistantMessage,
+			toolCall,
+			toolCallIndex,
+			config,
+			signal,
+		);
 		let finalized: FinalizedToolCallOutcome;
 		if (preparation.kind === "immediate") {
 			finalized = {
@@ -685,7 +693,7 @@ async function executeToolCallsParallel(
 ): Promise<ExecutedToolCallBatch> {
 	const finalizedCalls: EndedToolCallEntry[] = [];
 
-	for (const toolCall of toolCalls) {
+	for (const [toolCallIndex, toolCall] of toolCalls.entries()) {
 		const startedAt = Date.now();
 		await emit({
 			type: "tool_execution_start",
@@ -694,7 +702,14 @@ async function executeToolCallsParallel(
 			args: toolCall.arguments,
 		});
 
-		const preparation = await prepareToolCall(currentContext, assistantMessage, toolCall, config, signal);
+		const preparation = await prepareToolCall(
+			currentContext,
+			assistantMessage,
+			toolCall,
+			toolCallIndex,
+			config,
+			signal,
+		);
 		if (preparation.kind === "immediate") {
 			const finalized = {
 				toolCall,
@@ -743,6 +758,7 @@ async function executeToolCallsParallel(
 type PreparedToolCall = {
 	kind: "prepared";
 	toolCall: AgentToolCall;
+	origin: ToolCallOrigin | undefined;
 	tool: AgentTool<any, any>;
 	args: JsonObject;
 };
@@ -797,6 +813,7 @@ async function prepareToolCall(
 	currentContext: AgentContext,
 	assistantMessage: AssistantMessage,
 	toolCall: AgentToolCall,
+	toolCallIndex: number,
 	config: AgentLoopConfig,
 	signal: AbortSignal | undefined,
 ): Promise<PreparedToolCall | ImmediateToolCallOutcome> {
@@ -847,6 +864,7 @@ async function prepareToolCall(
 		return {
 			kind: "prepared",
 			toolCall,
+			origin: config.toolCallOrigin?.(toolCallIndex),
 			tool,
 			args: validatedArgs,
 		};
@@ -887,6 +905,8 @@ async function executePreparedToolCall(
 					).then(() => {}),
 				);
 			},
+			undefined,
+			prepared.origin,
 		);
 		acceptingUpdates = false;
 		await Promise.all(updateEvents);
