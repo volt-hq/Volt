@@ -121,7 +121,8 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	async drainInput(_maxMs?: number, _idleMs?: number): Promise<void> {
-		// No-op for virtual terminal - no stdin to drain
+		// No physical stdin to drain, but the outgoing UI still loses input immediately.
+		this.inputHandler = undefined;
 	}
 
 	stop(): void {

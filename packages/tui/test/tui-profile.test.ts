@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -18,6 +17,7 @@ import {
 	TuiMainScreen,
 } from "../src/index.ts";
 import { StdinBuffer } from "../src/stdin-buffer.ts";
+import { processStreams } from "./process-streams.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 function setup(t: TestContext, enabled = true) {
@@ -38,30 +38,100 @@ function setup(t: TestContext, enabled = true) {
 	};
 }
 
-// Exercise the real stdin buffer without changing the test runner's terminal.
-function processStreams(t: TestContext) {
-	const stdin = Object.assign(new EventEmitter(), { setEncoding() {}, resume() {}, pause() {} });
-	let queries = 0;
-	const stdout = Object.assign(new EventEmitter(), {
-		columns: 40,
-		rows: 6,
-		write(chunk: string) {
-			if (chunk === "\x1b[5n") queries++;
-			return true;
-		},
-	});
-	for (const [name, value] of Object.entries({ stdin, stdout })) {
-		const original = Object.getOwnPropertyDescriptor(process, name)!;
-		Object.defineProperty(process, name, { value, configurable: true });
-		t.after(() => {
-			Object.defineProperty(process, name, original);
+describe("TUI responsiveness profile", () => {
+	for (const enabled of [false, true]) {
+		it(`cuts off input in the shortcut's chunk with profiling ${enabled ? "on" : "off"}`, async (t) => {
+			const { directory } = setup(t, enabled);
+			const { send, queries } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+			const terminal = new ProcessTerminal();
+			const ui = new TuiMainScreen(terminal, false, directory);
+			const seen: string[] = [];
+			let drain: Promise<void> | undefined;
+			ui.addInputListener((data) => {
+				seen.push(data);
+				if (data === "\x07") drain = prepareTuiHandoff(terminal);
+			});
+			ui.start();
+			try {
+				send("\x07\r\x1b[200~paste\x1b[201~\x1b[<64;2;2M");
+				assert.deepEqual(seen, ["\x07"]);
+				assert.ok(drain);
+				assert.equal(prepareTuiHandoff(terminal), drain);
+				await drain; // No pending query, no clock advancement.
+				t.mock.timers.tick(250);
+				assert.equal(queries(), 0);
+				send("x");
+				assert.deepEqual(seen, ["\x07"]);
+				ui.stop();
+				ui.start();
+				send("y");
+				assert.deepEqual(seen, ["\x07", "y"]);
+			} finally {
+				ui.stop();
+			}
 		});
 	}
-	t.mock.method(process, "kill", () => true);
-	return { stdin, queries: () => queries, send: (chunk: string) => stdin.emit("data", chunk) };
-}
 
-describe("TUI responsiveness profile", () => {
+	it("finishes when a reply follows the handoff shortcut in the same chunk", async (t) => {
+		const { directory } = setup(t);
+		const { send, queries } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+		const terminal = new ProcessTerminal();
+		const ui = new TuiMainScreen(terminal, false, directory);
+		let finished = false;
+		ui.addInputListener(() => {
+			void prepareTuiHandoff(terminal).then(() => {
+				finished = true;
+			});
+		});
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 1);
+			send("\x1a\x1b[0n");
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(finished, true);
+		} finally {
+			ui.stop();
+		}
+	});
+
+	it("resets exit idle time on data and settles an interrupted drain before restart", async (t) => {
+		const { send, stdin } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const terminal = new ProcessTerminal();
+		const seen: string[] = [];
+		const start = () =>
+			terminal.start(
+				(key) => seen.push(key),
+				() => {},
+			);
+		start();
+		let finished = false;
+		const waiting = terminal.drainInput().then(() => {
+			finished = true;
+		});
+		t.mock.timers.tick(49);
+		send("x");
+		t.mock.timers.tick(49);
+		await Promise.resolve();
+		assert.equal(finished, false);
+		t.mock.timers.tick(1);
+		await waiting;
+		terminal.stop();
+		start();
+		const interrupted = terminal.drainInput();
+		terminal.stop();
+		start();
+		await interrupted;
+		t.mock.timers.tick(1000);
+		send("y");
+		assert.deepEqual(seen, ["y"]);
+		terminal.stop();
+		assert.equal(stdin.listenerCount("data"), 0);
+	});
+
 	it("coalesces handoffs, drains a fragmented reply and leaves no extra stdin listeners", async (t) => {
 		const { directory } = setup(t);
 		const { stdin, send, queries } = processStreams(t);
@@ -77,7 +147,7 @@ describe("TUI responsiveness profile", () => {
 		t.mock.timers.tick(250);
 		const waiting = prepareTuiHandoff(terminal);
 		assert.equal(prepareTuiHandoff(terminal), waiting);
-		assert.equal(stdin.listenerCount("data"), 2);
+		assert.equal(stdin.listenerCount("data"), 1);
 		send("\x1b[3");
 		t.mock.timers.tick(51);
 		send("n");
@@ -100,10 +170,13 @@ describe("TUI responsiveness profile", () => {
 		ui.start();
 		t.mock.timers.tick(250);
 		now = 5000;
-		const waiting = prepareTuiHandoff(terminal);
+		let finished = false;
+		const waiting = prepareTuiHandoff(terminal).then(() => {
+			finished = true;
+		});
 		t.mock.timers.tick(999);
 		await Promise.resolve();
-		assert.equal(stdin.listenerCount("data"), 2);
+		assert.equal(finished, false);
 		t.mock.timers.tick(1);
 		await waiting;
 		assert.equal(stdin.listenerCount("data"), 1);
@@ -236,6 +309,74 @@ describe("TUI responsiveness profile", () => {
 		tui.stop();
 		assert.deepEqual(seen, ["z", "\x1b[0", "q", "n", "\x1b[A", "\x1b[200~\x1b[0n\x1b[201~", "!"]);
 	});
+	for (const replace of [false, true]) {
+		it(`recognizes every status reply split with a ${replace ? "new" : "reused"} terminal wrapper`, async (t) => {
+			const { directory, file } = setup(t);
+			const { send, queries } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+			let now = 0;
+			t.mock.method(performance, "now", () => now);
+			let terminal = new ProcessTerminal();
+			let sent = 0;
+			for (const reply of ["\x1b[0n", "\x1b[3n"]) {
+				for (let split = 1; split < reply.length; split++) {
+					const regular = new TuiMainScreen(terminal, false, directory);
+					regular.start();
+					now += 250;
+					t.mock.timers.tick(250);
+					assert.equal(queries(), ++sent);
+					send(reply.slice(0, split));
+					regular.stop({ preserveScreen: true });
+					if (replace) terminal = new ProcessTerminal();
+					const fullscreen = new TuiAltScreen(terminal, false, directory);
+					const input = new Input();
+					fullscreen.addChild(input);
+					fullscreen.setFocus(input);
+					fullscreen.start();
+					now += 42;
+					for (const byte of reply.slice(split)) send(byte);
+					send("x");
+					fullscreen.stop({ preserveScreen: true });
+					assert.equal(input.getValue(), "x");
+				}
+			}
+			await flushTuiProfiles();
+			const windows = readFileSync(file, "utf8").trim().split("\n");
+			assert.equal(windows.length, 2 * sent);
+			for (const line of windows) {
+				const { mode, terminalRttMs } = JSON.parse(line);
+				assert.equal(terminalRttMs.count, mode === "fullscreen" ? 1 : 0);
+				if (mode === "fullscreen") assert.ok(Math.abs(terminalRttMs.max - 42) < 1);
+			}
+		});
+	}
+
+	it("replays only the new renderer's keys when a carried reply prefix mismatches", (t) => {
+		const { directory } = setup(t);
+		const { send } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		const seen: string[] = [];
+		ui.addInputListener((data) => {
+			seen.push(data);
+		});
+		ui.start();
+		t.mock.timers.tick(250);
+		send("\x1b");
+		ui.stop();
+		ui.start();
+		send("[0x");
+		send("\x1b[3");
+		ui.stop();
+		ui.start();
+		send("\x1b[200~n\x1b[201~");
+		send("\x1b");
+		t.mock.timers.tick(150);
+		send("\x1b[0n");
+		ui.stop();
+		assert.deepEqual(seen, ["[", "0", "x", "\x1b[200~n\x1b[201~", "\x1b"]);
+	});
+
 	it("does not write a profile when disabled", async (t) => {
 		const { terminal, directory, file } = setup(t, false);
 		t.mock.timers.enable({ apis: ["setInterval"] });

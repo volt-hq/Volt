@@ -13,7 +13,7 @@ import { initTheme, stopThemeWatcher } from "../core/theme/runtime.ts";
 import { ConfigSelectorComponent } from "../modes/interactive/components/config-selector.ts";
 import { ExtensionSettingsComponent, extensionDetail } from "../modes/interactive/components/extension-settings.ts";
 import { isLocalPath } from "../utils/paths.ts";
-import { finishCliTui } from "./finish-tui.ts";
+import { runCliSelector } from "./finish-tui.ts";
 
 export interface ConfigSelectorOptions {
 	resolvedPaths: ResolvedPaths;
@@ -61,14 +61,14 @@ export async function selectConfig(options: ConfigSelectorOptions): Promise<void
 	const { settingsManager } = options;
 
 	const ui = new TuiMainScreen(new ProcessTerminal());
-	const result = await new Promise<"close" | "exit">((resolve) => {
+	const result = await runCliSelector<"close" | "exit">(ui, (finish) => {
 		const selector: ConfigSelectorComponent = new ConfigSelectorComponent(
 			options.resolvedPaths,
 			settingsManager,
 			options.cwd,
 			options.agentDir,
-			() => resolve("close"),
-			() => resolve("exit"),
+			() => finish("close"),
+			() => finish("exit"),
 			() => ui.requestRender(),
 			ui.terminal.rows,
 			{
@@ -104,7 +104,6 @@ export async function selectConfig(options: ConfigSelectorOptions): Promise<void
 		ui.setFocus(selector.getResourceList());
 		ui.start();
 	});
-	await finishCliTui(ui);
 	stopThemeWatcher();
 	if (result === "exit") process.exit(0);
 }

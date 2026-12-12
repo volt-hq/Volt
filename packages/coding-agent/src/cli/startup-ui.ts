@@ -169,8 +169,8 @@ export class StartupTerminal implements HostPromptDialogs {
 				signal?.removeEventListener("abort", close);
 				this.closeShown = undefined;
 				component.dispose();
-				this.stopped = clearStartupTui(ui).then(() => finishCliTui(ui));
-				resolve(outcome);
+				this.stopped = finishCliTui(ui, clearStartupTui);
+				resolve(this.stopped.then(() => outcome));
 			};
 			const close = (): void => settle({ kind: "dismissed" });
 			const component = create(ui, settle);
@@ -236,19 +236,17 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 		const ui = createStartupTui(settingsManager);
 
 		let settled = false;
-		const finish = async (result: FirstTimeSetupResult | undefined) => {
-			if (settled) {
-				return;
-			}
+		const finish = (result: FirstTimeSetupResult | undefined) => {
+			if (settled) return;
 			settled = true;
-			if (result) {
-				settingsManager.setTheme(result.theme);
-				settingsManager.setEnableAnalytics(result.shareAnalytics);
-				await settingsManager.flush();
-			}
-			await clearStartupTui(ui);
-			await finishCliTui(ui);
-			resolve();
+			resolve(
+				finishCliTui(ui, clearStartupTui).then(async () => {
+					if (!result) return;
+					settingsManager.setTheme(result.theme);
+					settingsManager.setEnableAnalytics(result.shareAnalytics);
+					await settingsManager.flush();
+				}),
+			);
 		};
 
 		const showSetup = async () => {
@@ -261,8 +259,8 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 					setTheme(themeName);
 					ui.requestRender();
 				},
-				onSubmit: (result) => void finish(result),
-				onCancel: () => void finish(undefined),
+				onSubmit: finish,
+				onCancel: () => finish(undefined),
 			});
 			ui.addChild(component);
 			ui.setFocus(component);

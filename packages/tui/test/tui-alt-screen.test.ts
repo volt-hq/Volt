@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { encode } from "fast-png";
 import { findAltScreenSearchMatches } from "../src/alt-screen-search.ts";
 import { HStack } from "../src/components/h-stack.ts";
@@ -23,6 +23,7 @@ import {
 } from "../src/terminal-image.ts";
 import { CURSOR_MARKER } from "../src/tui.ts";
 import { TuiAltScreen, type TuiAltScreenOptions } from "../src/tui-alt-screen.ts";
+import { processStreams } from "./process-streams.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -88,71 +89,16 @@ class RecordingTerminal extends VirtualTerminal {
 	}
 }
 
-interface ProcessTerminalTestInternals {
-	inputHandler: ((data: string) => void) | undefined;
-	resizeHandler: (() => void) | undefined;
-	stdinBuffer: { destroy(): void } | undefined;
-	stdinDataHandler: ((data: string) => void) | undefined;
-	setupStdinBuffer(): void;
-}
-
-class RecordingProcessTerminal extends ProcessTerminal {
-	readonly writes: string[] = [];
-	private readonly testColumns: number;
-	private readonly testRows: number;
-
-	constructor(columns = 80, rows = 24) {
-		super();
-		this.testColumns = columns;
-		this.testRows = rows;
-	}
-
-	override start(onInput: (data: string) => void, onResize: () => void): void {
-		const internals = this as unknown as ProcessTerminalTestInternals;
-		internals.inputHandler = onInput;
-		internals.resizeHandler = onResize;
-		internals.setupStdinBuffer();
-	}
-
-	override stop(): void {
-		const internals = this as unknown as ProcessTerminalTestInternals;
-		internals.stdinBuffer?.destroy();
-		internals.stdinBuffer = undefined;
-		internals.stdinDataHandler = undefined;
-		internals.inputHandler = undefined;
-		internals.resizeHandler = undefined;
-	}
-
-	override write(data: string): void {
-		this.writes.push(data);
-	}
-
-	override get columns(): number {
-		return this.testColumns;
-	}
-
-	override get rows(): number {
-		return this.testRows;
-	}
-
-	override hideCursor(): void {
-		this.write("\x1b[?25l");
-	}
-
-	override showCursor(): void {
-		this.write("\x1b[?25h");
-	}
-
-	sendInput(data: string): void {
-		const handler = (this as unknown as ProcessTerminalTestInternals).stdinDataHandler;
-		assert.ok(handler, "ProcessTerminal input must be initialized");
-		handler(data);
-	}
-
-	async waitForRender(): Promise<void> {
-		await new Promise<void>((resolve) => process.nextTick(resolve));
-		await new Promise<void>((resolve) => setTimeout(resolve, 20));
-	}
+function recordingProcessTerminal(t: TestContext, columns = 80, rows = 24) {
+	const { writes, send } = processStreams(t, columns, rows);
+	return Object.assign(new ProcessTerminal(), {
+		writes,
+		sendInput: send,
+		async waitForRender(): Promise<void> {
+			await new Promise<void>((resolve) => process.nextTick(resolve));
+			await new Promise<void>((resolve) => setTimeout(resolve, 20));
+		},
+	});
 }
 
 describe("TuiAltScreen", () => {
@@ -1496,8 +1442,8 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
-	it("cleans up active selection through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 4);
+	it("cleans up active selection through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 4);
 		const existingFocusChanges: boolean[] = [];
 		const existingFocusCallback = (focused: boolean) => existingFocusChanges.push(focused);
 		terminal.onFocusChange = existingFocusCallback;
@@ -1528,8 +1474,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(copiedAfterFocusLoss, false);
 	});
 
-	it("stops selection auto-scroll through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 4);
+	it("stops selection auto-scroll through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.addChild(new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
 		tui.start();
@@ -1549,8 +1495,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(viewportTopAfterFocusLoss, viewportTopAtFocusLoss);
 	});
 
-	it("stops scrollbar dragging through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(10, 5);
+	it("stops scrollbar dragging through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 10, 5);
 		const tui = new TuiAltScreen(terminal);
 		const scrollView = new ScrollView(
 			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
@@ -1574,8 +1520,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(scrollTopAfterOrphanedDrag, 3);
 	});
 
-	it("clears scrollbar hover through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(10, 5);
+	it("clears scrollbar hover through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 10, 5);
 		const tui = new TuiAltScreen(terminal);
 		const scrollView = new ScrollView(
 			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
@@ -1596,8 +1542,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(visibleAfterFocusLoss, false);
 	});
 
-	it("cancels pressed hyperlinks through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 1);
+	it("cancels pressed hyperlinks through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 1);
 		const openedUrls: string[] = [];
 		const tui = new TuiAltScreen(terminal, undefined, undefined, {
 			openUrl: (url) => openedUrls.push(url),
@@ -1615,8 +1561,8 @@ describe("TuiAltScreen", () => {
 		assert.deepStrictEqual(openedUrls, []);
 	});
 
-	it("resets click counting through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 1);
+	it("resets click counting through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 1);
 		const tui = new TuiAltScreen(terminal);
 		tui.addChild(new Text("alpha beta", 0, 0));
 		tui.start();
@@ -1634,8 +1580,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(copiedAfterFocusLoss, false);
 	});
 
-	it("preserves a ProcessTerminal focus callback across TUI restarts", () => {
-		const terminal = new RecordingProcessTerminal();
+	it("preserves a ProcessTerminal focus callback across TUI restarts", (t) => {
+		const terminal = recordingProcessTerminal(t);
 		const focusChanges: boolean[] = [];
 		const callbackReceivers: unknown[] = [];
 		function existingFocusCallback(this: unknown, focused: boolean): void {
@@ -2227,6 +2173,28 @@ describe("fullscreen row shifts", () => {
 		} finally {
 			tui.stop({ preserveScreen: true });
 		}
+	});
+
+	it("uses the ordinary diff when a full-width scroller is clipped by its parent", async () => {
+		const scroll = async (term: string) => {
+			const terminal = new RecordingTerminal(40, 10);
+			const tui = new TuiAltScreen(terminal);
+			const view = new ScrollView(new ListRow(numberedLines), { follow: "end", primary: true });
+			tui.setLayoutRoot(new VStack([{ component: view, basis: 12, shrink: 0 }]));
+			startWithTerm(tui, term);
+			try {
+				tui.renderNow();
+				assert.equal(view.viewportHeight, 12);
+				tui.scrollBy(-2);
+				assert.doesNotMatch(paint(tui, terminal), margins);
+				return await terminal.flushAndGetViewport();
+			} finally {
+				tui.stop({ preserveScreen: true });
+			}
+		};
+		const baseline = await scroll("dumb");
+		assert.deepStrictEqual(baseline, numberedLines.slice(66, 76));
+		assert.deepStrictEqual(await scroll("xterm"), baseline);
 	});
 
 	it("does not shift partial-width panes or a replacement scroller", async () => {

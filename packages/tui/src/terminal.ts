@@ -188,8 +188,8 @@ export interface Terminal {
 	stop(): void;
 
 	/**
-	 * Drain stdin before exiting to prevent Kitty key release events from
-	 * leaking to the parent shell over slow SSH connections.
+	 * Stop dispatching user input immediately, until the next start. Keep
+	 * consuming replies and late key releases before relinquishing stdin.
 	 * @param maxMs - Maximum time to drain (default: 1000ms)
 	 * @param idleMs - Exit early if no input arrives within this time (default: 50ms)
 	 */
@@ -246,15 +246,15 @@ const probes = new WeakMap<object, TerminalProbe>();
 
 /** Stop probing and let an in-flight reply arrive before giving another program stdin. */
 export function prepareTuiHandoff(terminal: Terminal): Promise<void> {
-	const probe = probes.get(terminal instanceof ProcessTerminal ? process.stdin : terminal);
-	return probe?.prepareHandoff(terminal) ?? Promise.resolve();
+	probes.get(terminal instanceof ProcessTerminal ? process.stdin : terminal)?.pause();
+	return terminal.drainInput(1000, 0);
 }
 
 export class TerminalProbe {
 	private timer: NodeJS.Timeout | undefined;
 	private sentAt: number | "expired" | undefined;
-	private handoff: Promise<void> | undefined;
 	private fragment = "";
+	private carriedLength = 0;
 	private onReply: ((ms: number) => void) | undefined;
 
 	static for(terminal: Terminal): TerminalProbe {
@@ -287,17 +287,6 @@ export class TerminalProbe {
 		this.onReply = undefined;
 	}
 
-	prepareHandoff(terminal: Terminal): Promise<void> {
-		this.pause();
-		if (this.handoff) return this.handoff;
-		if (this.pendingMs === undefined) return Promise.resolve();
-		this.handoff = terminal.drainInput(1000, 0).finally(() => {
-			this.expirePending();
-			this.handoff = undefined;
-		});
-		return this.handoff;
-	}
-
 	expirePending(): void {
 		// A reply may still arrive after resume. Don't time it or send another
 		// indistinguishable query until it arrives.
@@ -308,40 +297,67 @@ export class TerminalProbe {
 		return typeof this.sentAt === "number" ? Math.round(performance.now() - this.sentAt) : undefined;
 	}
 
-	// StdinBuffer can time out before the final byte. Retain only a possible
-	// response, never a lone Escape or arbitrary input from the previous UI.
-	holdPrefix(data: string): boolean {
+	// Only at a renderer boundary can an unexpired lone Escape be part of a
+	// reply. During normal input, StdinBuffer owns the Escape key timeout.
+	carryPrefix(buffered: string): void {
+		if (this.sentAt === undefined) return;
+		if (buffered) this.fragment = /^\x1b(?:\[[03]?)?$/.test(buffered) ? buffered : "";
+		this.carriedLength = this.fragment.length;
+	}
+
+	route(sequence: string, dispatch: (data: string) => void): void {
+		if (this.fragment) {
+			if (this.match(this.fragment + sequence)) return;
+			this.flushPrefix(dispatch);
+		}
+		if (!this.match(sequence)) dispatch(sequence);
+	}
+
+	private match(data: string): boolean {
+		if (this.consume(data)) return true;
 		if (this.sentAt === undefined || !/^\x1b\[[03]?$/.test(data)) return false;
 		this.fragment = data;
 		return true;
 	}
 
-	takePrefix(): string {
-		const prefix = this.fragment;
+	flushPrefix(dispatch: (data: string) => void): void {
+		const fragment = this.fragment;
+		const carriedLength = this.carriedLength;
 		this.fragment = "";
-		return prefix;
+		this.carriedLength = 0;
+		// A mismatch belongs to the user. Never replay bytes from the old UI;
+		// the new UI's part arrived as individual printable characters.
+		if (carriedLength) {
+			for (const key of fragment.slice(carriedLength)) dispatch(key);
+		} else if (fragment) dispatch(fragment);
 	}
 
 	consume(data: string): boolean {
 		if (data !== "\x1b[0n" && data !== "\x1b[3n") return false;
+		this.fragment = "";
+		this.carriedLength = 0;
 		if (typeof this.sentAt === "number") this.onReply?.(performance.now() - this.sentAt);
 		this.sentAt = undefined;
 		return true;
 	}
 }
 
+type InputState =
+	| { kind: "stopped" }
+	| { kind: "active"; onInput: (data: string) => void }
+	| { kind: "draining"; promise: Promise<void>; onData: () => void; finish: () => void };
+
 /**
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
 	private wasRaw = false;
-	private inputHandler: ((data: string) => void) | undefined;
+	private input: InputState = { kind: "stopped" };
 	private resizeHandler: (() => void) | undefined;
 	private _kittyProtocolActive = false;
 	private _modifyOtherKeysActive = false;
 	private _focusState: TerminalFocusState = "unknown";
 	private title: string | undefined;
-	private started = false;
 	private titlePushed = false;
 	public onFocusChange?: (focused: boolean) => void;
 	public onDeviceAttributes?: (attributes: readonly number[]) => void;
@@ -378,7 +394,8 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
-		this.inputHandler = onInput;
+		if (this.input.kind !== "stopped") return;
+		this.input = { kind: "active", onInput };
 		this.resizeHandler = onResize;
 
 		// Save previous state and enable raw mode
@@ -403,7 +420,6 @@ export class ProcessTerminal implements Terminal {
 		if (this.title !== undefined) {
 			process.stdout.write(`\x1b]0;${this.title}\x07`);
 		}
-		this.started = true;
 
 		// Set up resize handler immediately
 		process.stdout.on("resize", this.resizeHandler);
@@ -437,6 +453,8 @@ export class ProcessTerminal implements Terminal {
 		this.stdinBuffer = new StdinBuffer({ escapeTimeout: resolveEscapeTimeoutMs() });
 
 		const dispatch = (sequence: string) => {
+			// Draining keeps the status parser attached, not the keyboard negotiator.
+			if (this.input.kind !== "active") return;
 			const negotiationSequence = this.readKeyboardProtocolNegotiationSequence(sequence);
 			if (negotiationSequence === "pending") {
 				this.scheduleKeyboardProtocolNegotiationBufferFlush();
@@ -451,30 +469,23 @@ export class ProcessTerminal implements Terminal {
 
 		this.stdinBuffer.on("data", (sequence) => {
 			const probe = probes.get(process.stdin);
-			if (probe) {
-				const prefix = probe.takePrefix();
-				if (prefix) {
-					const joined = prefix + sequence;
-					if (probe.consume(joined) || probe.holdPrefix(joined)) return;
-					dispatch(prefix);
-				}
-				if (probe.consume(sequence) || probe.holdPrefix(sequence)) return;
-			}
-			dispatch(sequence);
+			if (probe) probe.route(sequence, dispatch);
+			else dispatch(sequence);
 		});
 
 		// Re-wrap paste content with bracketed paste markers for existing editor handling
 		this.stdinBuffer.on("paste", (content) => {
-			const prefix = probes.get(process.stdin)?.takePrefix();
-			if (prefix) this.forwardInputSequence(prefix);
-			if (this.inputHandler) {
-				this.inputHandler(`\x1b[200~${content}\x1b[201~`);
+			probes.get(process.stdin)?.flushPrefix((data) => this.forwardInputSequence(data));
+			if (this.input.kind === "active") {
+				this.input.onInput(`\x1b[200~${content}\x1b[201~`);
 			}
 		});
 
 		// Handler that pipes stdin data through the buffer
 		this.stdinDataHandler = (data: string) => {
 			this.stdinBuffer!.process(data);
+			// The shortcut that started the drain and its reply can share this chunk.
+			if (this.input.kind === "draining") this.input.onData();
 		};
 	}
 
@@ -582,12 +593,12 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	private forwardInputSequence(sequence: string): void {
+		if (this.input.kind !== "active") return;
 		const focusEvent = parseFocusEvent(sequence);
 		if (focusEvent) {
 			this.handleFocusEvent(focusEvent === "in");
 			return;
 		}
-		if (!this.inputHandler) return;
 		const shouldDetectNativeShiftEnter =
 			sequence === "\r" && (isAppleTerminalSession() || process.platform === "win32");
 		const input = normalizeNativeShiftEnterInput(
@@ -595,7 +606,7 @@ export class ProcessTerminal implements Terminal {
 			shouldDetectNativeShiftEnter,
 			shouldDetectNativeShiftEnter && isNativeModifierPressed("shift"),
 		);
-		this.inputHandler(input);
+		this.input.onInput(input);
 	}
 
 	private handleFocusEvent(focused: boolean): void {
@@ -606,9 +617,21 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	private enableModifyOtherKeys(): void {
-		if (this._kittyProtocolActive || this._modifyOtherKeysActive) return;
+		if (!this.keyboardProtocolPushed || this._kittyProtocolActive || this._modifyOtherKeysActive) return;
 		process.stdout.write("\x1b[>4;2m");
 		this._modifyOtherKeysActive = true;
+	}
+
+	private releaseKeyboardModes(): void {
+		this.clearKeyboardProtocolNegotiationBuffer();
+		// Only our startup push owns a pop. A flags reply is not a second push.
+		if (this.keyboardProtocolPushed) {
+			this.keyboardProtocolPushed = false;
+			this._kittyProtocolActive = false;
+			setKittyProtocolActive(false);
+			process.stdout.write("\x1b[<u");
+		}
+		this.disableModifyOtherKeys();
 	}
 
 	private disableModifyOtherKeys(): void {
@@ -652,59 +675,42 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	private draining: Promise<void> | undefined;
-
 	drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
-		this.draining ??= this.drain(maxMs, idleMs).finally(() => {
-			this.draining = undefined;
-		});
-		return this.draining;
-	}
+		if (this.input.kind === "stopped") return Promise.resolve();
+		if (this.input.kind === "draining") return this.input.promise;
 
-	private async drain(maxMs: number, idleMs: number): Promise<void> {
-		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
-		this.clearKeyboardProtocolNegotiationBuffer();
-		if (shouldDisableKittyProtocol) {
-			// Disable Kitty keyboard protocol first so any late key releases
-			// do not generate new Kitty escape sequences.
-			process.stdout.write("\x1b[<u");
-			this.keyboardProtocolPushed = false;
-			this._kittyProtocolActive = false;
-			setKittyProtocolActive(false);
-		}
-		this.disableModifyOtherKeys();
-
-		// Don't send another status query while returning the terminal to the shell.
+		// StdinBuffer may still be emitting the rest of the shortcut's chunk.
 		const probe = probes.get(process.stdin);
 		probe?.pause();
-		const previousHandler = this.inputHandler;
-		this.inputHandler = undefined;
-
 		const done = Promise.withResolvers<void>();
-		const deadline = setTimeout(done.resolve, maxMs);
 		let idle: NodeJS.Timeout | undefined;
-		// This listener runs after StdinBuffer has consumed any reply. A pending
-		// probe needs the full handoff budget, regardless of when it was sent.
-		const onData = () => {
-			if (probe?.pendingMs !== undefined) return;
-			clearTimeout(idle);
-			if (idleMs === 0) done.resolve();
-			else idle = setTimeout(done.resolve, idleMs);
-		};
-		process.stdin.on("data", onData);
-		try {
-			onData();
-			await done.promise;
-		} finally {
+		let finished = false;
+		const finish = () => {
+			if (finished) return;
+			finished = true;
 			clearTimeout(deadline);
 			clearTimeout(idle);
-			process.stdin.removeListener("data", onData);
 			probe?.expirePending();
-			this.inputHandler = previousHandler;
-		}
+			done.resolve();
+		};
+		const deadline = setTimeout(finish, maxMs);
+		const onData = () => {
+			if (finished || probe?.pendingMs !== undefined) return;
+			clearTimeout(idle);
+			if (idleMs === 0) finish();
+			else idle = setTimeout(finish, idleMs);
+		};
+		this.input = { kind: "draining", promise: done.promise, onData, finish };
+
+		this.releaseKeyboardModes();
+		onData();
+		return done.promise;
 	}
 
 	stop(): void {
+		if (this.input.kind === "stopped") return;
+		if (this.input.kind === "draining") this.input.finish();
+		this.input = { kind: "stopped" };
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
 
@@ -716,27 +722,16 @@ export class ProcessTerminal implements Terminal {
 		// never started still stops the terminal, and an extra pop would discard
 		// an entry saved by the shell or a multiplexer. The title is kept for the
 		// next start().
-		this.started = false;
 		if (this.titlePushed) {
 			process.stdout.write(TITLE_POP_SEQUENCE);
 			this.titlePushed = false;
 		}
 
-		const shouldDisableKittyProtocol = this.keyboardProtocolPushed || this._kittyProtocolActive;
-		this.clearKeyboardProtocolNegotiationBuffer();
-
-		// Disable Kitty keyboard protocol if not already done by drainInput()
-		if (shouldDisableKittyProtocol) {
-			process.stdout.write("\x1b[<u");
-			this.keyboardProtocolPushed = false;
-			this._kittyProtocolActive = false;
-			setKittyProtocolActive(false);
-		}
-		this.disableModifyOtherKeys();
+		this.releaseKeyboardModes();
 
 		// Clean up StdinBuffer
 		if (this.stdinBuffer) {
-			probes.get(process.stdin)?.holdPrefix(this.stdinBuffer.getBuffer());
+			probes.get(process.stdin)?.carryPrefix(this.stdinBuffer.getBuffer());
 			this.stdinBuffer.destroy();
 			this.stdinBuffer = undefined;
 		}
@@ -746,7 +741,6 @@ export class ProcessTerminal implements Terminal {
 			process.stdin.removeListener("data", this.stdinDataHandler);
 			this.stdinDataHandler = undefined;
 		}
-		this.inputHandler = undefined;
 		if (this.resizeHandler) {
 			process.stdout.removeListener("resize", this.resizeHandler);
 			this.resizeHandler = undefined;
@@ -820,7 +814,7 @@ export class ProcessTerminal implements Terminal {
 		// next start() would push Volt's title as the one to restore. Record the
 		// title and let start() apply it.
 		this.title = title;
-		if (!this.started) return;
+		if (this.input.kind === "stopped") return;
 		// OSC 0;title BEL - set terminal window title
 		process.stdout.write(`\x1b]0;${title}\x07`);
 	}

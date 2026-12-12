@@ -98,8 +98,10 @@ describe("StartupTerminal", () => {
 	it("shows a newer prompt in place of the shown one, only once its terminal stopped", async () => {
 		const terminal = createTerminal();
 		const first = terminal.select("First", ["A"]);
-		await shown(0);
+		const firstUi = await shown(0);
+		const drain = vi.spyOn(firstUi, "drainInput");
 		const second = terminal.select("Second", ["B"]);
+		expect(drain).toHaveBeenCalledOnce();
 		await expect(first).resolves.toEqual(DISMISSED);
 		(await shown(1)).sendInput(ENTER);
 		await expect(second).resolves.toEqual({ kind: "answered", value: "B" });

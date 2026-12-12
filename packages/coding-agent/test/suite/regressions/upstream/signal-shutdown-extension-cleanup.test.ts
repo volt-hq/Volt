@@ -221,7 +221,10 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		const order: string[] = [];
 		const context = createContext(order);
 
-		await callShutdown(context);
+		const shutdown = callShutdown(context);
+		// Revoke input in this turn, before even the first asynchronous cleanup.
+		expect(order).toEqual(["drainInput"]);
+		await shutdown;
 
 		expect(order).toEqual(["drainInput", "clearResume", "stop", "dispose"]);
 	});

@@ -4512,7 +4512,12 @@ export class InteractiveMode {
 			this.settingsManager.rememberActiveProfile();
 			await this.settingsManager.flush();
 		};
-		await this.closeLspTrace().catch(() => {});
+		// A confirmed quit owns this turn's remaining input. Drain late key releases
+		// while closing traces, but don't write to a dying terminal before host disposal.
+		await Promise.all([
+			options?.fromSignal ? undefined : this.ui.terminal.drainInput(1000),
+			this.closeLspTrace().catch(() => {}),
+		]);
 		this.cleanupAllScratchDirectories();
 
 		if (options?.fromSignal) {
@@ -4534,9 +4539,6 @@ export class InteractiveMode {
 		// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
 		// TUI before emitting shutdown events so extension UI cleanup cannot repaint
 		// the final frame while the process is exiting.
-		// Drain any in-flight Kitty key release events before stopping.
-		// This prevents escape sequences from leaking to the parent shell over slow SSH.
-		await this.ui.terminal.drainInput(1000);
 		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
 		// hint names both.
 		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
@@ -4703,9 +4705,8 @@ export class InteractiveMode {
 			// Send SIGTSTP to process group (pid=0 means all processes in group)
 			process.kill(0, "SIGTSTP");
 		} catch (error) {
-			clearInterval(suspendKeepAlive);
-			process.removeListener("SIGINT", ignoreSigint);
 			process.removeListener("SIGCONT", resume);
+			resume();
 			throw error;
 		}
 	}

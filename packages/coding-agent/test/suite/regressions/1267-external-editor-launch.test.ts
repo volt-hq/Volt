@@ -6,6 +6,7 @@ import * as tui from "@hansjm10/volt-tui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
 import { type ExternalEditorScratch, editInExternalEditor } from "../../../src/modes/interactive/external-editor.ts";
+import { createTuiHarness } from "../tui-harness.ts";
 
 type UiCall = { stop: TuiStopOptions | undefined } | "start" | { requestRender: boolean | undefined };
 
@@ -55,6 +56,7 @@ describe("issue #1267 external editor launch", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+		vi.unstubAllEnvs();
 		rmSync(root, { recursive: true, force: true });
 	});
 
@@ -86,6 +88,30 @@ describe("issue #1267 external editor launch", () => {
 		expect(calls).toEqual([{ stop: { preserveScreen: false } }, "start", { requestRender: true }]);
 		expect(scratchDirectories).toHaveLength(1);
 		expect(existsSync(scratchDirectories[0] ?? "")).toBe(false);
+	});
+
+	it("does not submit the draft or launch twice after the editor shortcut", async () => {
+		const harness = await createTuiHarness();
+		try {
+			vi.stubEnv("VISUAL", editorCommand('writeFileSync(file, readFileSync(file, "utf8") + " edited");'));
+			const { terminal, ui } = await harness.startMode();
+			const editor = ui.getFocusedComponent();
+			if (!(editor instanceof tui.Editor)) throw new Error("Expected a focused prompt editor");
+			editor.setText("draft");
+			const submit = vi.fn();
+			editor.onSubmit = submit;
+			const stop = vi.spyOn(terminal, "stop");
+			terminal.sendInput("\x07");
+			terminal.sendInput("\r");
+			terminal.sendInput("\x07");
+			await vi.waitFor(() => expect(editor.getText()).toBe("draft edited"));
+			expect(submit).not.toHaveBeenCalled();
+			expect(stop).toHaveBeenCalledOnce();
+			terminal.sendInput("!");
+			expect(editor.getText()).toBe("draft edited!");
+		} finally {
+			await harness.cleanup();
+		}
 	});
 
 	it("keeps the screen when it stops a fullscreen TUI", async () => {

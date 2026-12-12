@@ -715,6 +715,7 @@ The TUI works with any object implementing the `Terminal` interface:
 interface Terminal {
   start(onInput: (data: string) => void, onResize: () => void): void;
   stop(): void;
+  drainInput(maxMs?: number, idleMs?: number): Promise<void>;
   write(data: string): void;
   get columns(): number;
   get rows(): number;
@@ -924,18 +925,25 @@ If the spinner stalls but frames stay fast, check `loopLateMs.max` and `cpuMs` f
 
 #### Handing off the terminal
 
-Before launching an editor, suspending, or returning to the shell, wait for any pending status reply **while stdin is still attached**. If you already call `await tui.terminal.drainInput()` to drain keyboard releases on exit, `ProcessTerminal` handles the status reply there too. Do not drain just to switch renderers on the same terminal.
+Start the handoff **inside the callback that accepts the shortcut or selection**, before resolving a result or awaiting other work. `ProcessTerminal` immediately stops forwarding keys, mouse events and pastes, even from the same stdin chunk. It keeps parsing terminal replies until `stop()`. Input resumes only on the next `start()`.
+
+- **Editor, suspension or selector close:** `await prepareTuiHandoff(tui.terminal)` stops new probes and waits only for a pending status reply. With no pending reply, there is no idle delay.
+- **Returning to the shell:** use `await tui.terminal.drainInput()` instead. It also waits for 50 ms of quiet so late key releases don't reach the shell.
+- **Switching renderers on the same stdin:** don't drain. Stop the old renderer and start the new one synchronously. An outstanding status query and its partial reply survive the switch.
 
 ```typescript
 import { flushTuiProfiles, prepareTuiHandoff } from "@hansjm10/volt-tui";
 
-await prepareTuiHandoff(tui.terminal);
-tui.stop({ preserveScreen: tui.mode === "fullscreen" });
-// The terminal is restored now. Before calling process.exit():
-await flushTuiProfiles();
+// Closing a standalone selector:
+try {
+  await prepareTuiHandoff(tui.terminal);
+} finally {
+  tui.stop({ preserveScreen: tui.mode === "fullscreen" });
+  await flushTuiProfiles(); // Restore the terminal before waiting for disk I/O.
+}
 ```
 
-`prepareTuiHandoff` stops new queries. With `ProcessTerminal` it waits only if a query is pending, for at most one second. A later reply can still reach the next program. After a timeout, Volt sends no further probes on that input stream until it receives and discards the stale reply. Other metrics continue normally.
+Both drain policies wait at most one second from the start of the drain by default. A later reply can still reach the next program. After a timeout, Volt sends no further probes on that input stream until it receives and discards the stale reply. Other metrics continue normally.
 
 `stop()` stays synchronous. `flushTuiProfiles()` waits for already queued writes, not future windows. Disk errors don't prevent terminal restoration. An emergency exit may lose queued samples.
 

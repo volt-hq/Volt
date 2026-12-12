@@ -137,7 +137,7 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		expect(ui.requestRender).toHaveBeenCalledWith(true);
 	});
 
-	test("cleans up the temporary handlers if suspension fails", async () => {
+	test("cleans up the temporary handlers and restores the TUI if suspension fails", async () => {
 		const ui: FakeUi = {
 			terminal: new VirtualTerminal(),
 			start: vi.fn(),
@@ -174,7 +174,8 @@ describe("InteractiveMode.handleCtrlZ", () => {
 		expect(setIntervalSpy).toHaveBeenCalledTimes(1);
 		expect(clearIntervalSpy).toHaveBeenCalledWith(keepAliveHandle);
 		expect(removeListenerSpy).toHaveBeenCalledWith("SIGINT", expect.any(Function));
-		expect(ui.start).not.toHaveBeenCalled();
-		expect(ui.requestRender).not.toHaveBeenCalled();
+		expect(removeListenerSpy).toHaveBeenCalledWith("SIGCONT", expect.any(Function));
+		expect(ui.start).toHaveBeenCalledTimes(1);
+		expect(ui.requestRender).toHaveBeenCalledExactlyOnceWith(true);
 	});
 });

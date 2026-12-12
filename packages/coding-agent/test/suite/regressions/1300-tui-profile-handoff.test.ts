@@ -3,6 +3,7 @@ import { join } from "node:path";
 import * as tui from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
+import { selectConfig } from "../../../src/cli/config-selector.ts";
 import { selectSession } from "../../../src/cli/session-picker.ts";
 import { initTheme, stopThemeWatcher } from "../../../src/core/theme/runtime.ts";
 import { createHarness } from "../harness.ts";
@@ -25,13 +26,48 @@ afterEach(() => {
 });
 
 describe("#1300 profile handoff", () => {
+	it("does not toggle a config resource after Ctrl+C in the same turn", async () => {
+		const harness = await createHarness();
+		const { settingsManager, tempDir } = harness;
+		const toggle = vi.spyOn(settingsManager, "setSkillPaths");
+		try {
+			const result = selectConfig({
+				settingsManager,
+				cwd: tempDir,
+				agentDir: tempDir,
+				resolvedPaths: {
+					extensions: [],
+					prompts: [],
+					themes: [],
+					skills: [
+						{
+							path: join(tempDir, "test", "SKILL.md"),
+							enabled: true,
+							metadata: { origin: "top-level", scope: "user", source: "auto" },
+						},
+					],
+				},
+			});
+			await vi.waitFor(() => expect(terminals).toHaveLength(1));
+			const terminal = terminals[0]!;
+			terminal.sendInput(" ");
+			terminal.sendInput("\x03");
+			terminal.sendInput(" ");
+			await result;
+			expect(toggle).toHaveBeenCalledOnce();
+		} finally {
+			stopThemeWatcher();
+			await harness.cleanup();
+		}
+	});
+
 	it("finishes the picker only once and waits for the profile before returning", async () => {
 		const harness = await createHarness();
 		vi.stubEnv("VOLT_CODING_AGENT_DIR", harness.tempDir);
 		initTheme("dark");
 		const reply = Promise.withResolvers<void>();
 		const write = Promise.withResolvers<void>();
-		const prepare = vi.spyOn(tui, "prepareTuiHandoff").mockReturnValue(reply.promise);
+		const prepare = vi.spyOn(tui, "prepareTuiHandoff");
 		const flush = vi.spyOn(tui, "flushTuiProfiles").mockReturnValue(write.promise);
 		try {
 			const result = selectSession(
@@ -41,13 +77,18 @@ describe("#1300 profile handoff", () => {
 			);
 			const terminal = terminals[0]!;
 			const stop = vi.spyOn(terminal, "stop");
+			const drain = terminal.drainInput.bind(terminal);
+			vi.spyOn(terminal, "drainInput").mockImplementation(async (...args) => {
+				await drain(...args);
+				await reply.promise;
+			});
 			let returned = false;
 			void result.then(() => {
 				returned = true;
 			});
 			terminal.sendInput("\x1b");
 			terminal.sendInput("\x1b");
-			await vi.waitFor(() => expect(prepare).toHaveBeenCalledExactlyOnceWith(terminal));
+			expect(prepare).toHaveBeenCalledExactlyOnceWith(terminal);
 			expect(stop).not.toHaveBeenCalled();
 			reply.resolve();
 			await vi.waitFor(() => expect(flush).toHaveBeenCalledOnce());

@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { describe, it, mock } from "node:test";
+import { describe, it, mock, type TestContext } from "node:test";
 import { setKittyProtocolActive } from "../src/keys.ts";
 import { hasNativeModifierSupport } from "../src/native-modifiers.ts";
 import {
@@ -7,8 +7,11 @@ import {
 	ProcessTerminal,
 	parseFocusEvent,
 	parseKeyboardProtocolNegotiationSequence,
+	prepareTuiHandoff,
 	resolveEscapeTimeoutMs,
+	TerminalProbe,
 } from "../src/terminal.ts";
+import { processStreams } from "./process-streams.ts";
 
 describe("resolveEscapeTimeoutMs", () => {
 	it("uses VOLT_TUI_ESC_TIMEOUT when configured", () => {
@@ -75,70 +78,29 @@ describe("parseKeyboardProtocolNegotiationSequence", () => {
 	});
 });
 
-describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
-	type NegotiationHarness = {
-		terminal: ProcessTerminal;
-		writes: string[];
-		send(data: string): void;
-		getInput(): string | undefined;
-		cleanup(): void;
+function startTerminal(t: TestContext) {
+	const { send, writes } = processStreams(t);
+	const terminal = new ProcessTerminal();
+	const inputs: string[] = [];
+	const focusChanges: boolean[] = [];
+	terminal.onFocusChange = (focused) => focusChanges.push(focused);
+	terminal.start((data) => inputs.push(data), noopResize);
+	return {
+		terminal,
+		writes,
+		inputs,
+		focusChanges,
+		send,
+		getInput: () => inputs.at(-1),
+		cleanup: () => terminal.stop(),
 	};
+}
 
-	function setupNegotiation(): NegotiationHarness {
-		const terminal = new ProcessTerminal();
-		const writes: string[] = [];
-		let input: string | undefined;
-		let dataHandler: ((data: string) => void) | undefined;
-		let cleaned = false;
-		const previousWrite = process.stdout.write;
-		const previousOn = process.stdin.on;
-
-		process.stdout.write = ((chunk: string | Uint8Array) => {
-			writes.push(String(chunk));
-			return true;
-		}) as typeof process.stdout.write;
-		process.stdin.on = ((event: string | symbol, listener: (...args: unknown[]) => void) => {
-			if (event === "data") dataHandler = listener as (data: string) => void;
-			return process.stdin;
-		}) as typeof process.stdin.on;
-
-		(
-			terminal as unknown as {
-				inputHandler?: (data: string) => void;
-				queryAndEnableKittyProtocol(): void;
-			}
-		).inputHandler = (data) => {
-			input = data;
-		};
-		(terminal as unknown as { queryAndEnableKittyProtocol(): void }).queryAndEnableKittyProtocol();
-
-		return {
-			terminal,
-			writes,
-			send(data: string): void {
-				dataHandler?.(data);
-			},
-			getInput(): string | undefined {
-				return input;
-			},
-			cleanup(): void {
-				if (cleaned) return;
-				cleaned = true;
-				try {
-					terminal.stop();
-				} finally {
-					process.stdout.write = previousWrite;
-					process.stdin.on = previousOn;
-					setKittyProtocolActive(false);
-				}
-			},
-		};
-	}
-
-	it("queries Kitty mode before enabling modifyOtherKeys fallback", () => {
-		const harness = setupNegotiation();
+describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
+	it("queries Kitty mode before enabling modifyOtherKeys fallback", (t) => {
+		const harness = startTerminal(t);
 		try {
-			assert.equal(harness.writes[0], "\x1b[>7u\x1b[?u\x1b[c");
+			assert.ok(harness.writes.includes("\x1b[>7u\x1b[?u\x1b[c"));
 			assert.equal(harness.writes.includes("\x1b[>4;2m"), false);
 			assert.equal(harness.terminal.kittyProtocolActive, false);
 		} finally {
@@ -146,8 +108,8 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
-	it("activates Kitty mode for non-zero negotiated flags", () => {
-		const harness = setupNegotiation();
+	it("activates Kitty mode for non-zero negotiated flags", (t) => {
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[?7u");
 
@@ -164,8 +126,39 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
-	it("falls back to modifyOtherKeys for zero Kitty flags", () => {
-		const harness = setupNegotiation();
+	it("ignores late negotiation while draining and pops once per startup push", async (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+		const { terminal, send, writes, inputs } = startTerminal(t);
+		const probe = TerminalProbe.for(terminal);
+		probe.start(terminal, () => {});
+		try {
+			t.mock.timers.tick(250);
+			assert.ok(writes.includes("\x1b[5n"));
+			const drain = prepareTuiHandoff(terminal);
+			send("\x1b[?62;4c\x1b[?0u\x1b[?7u");
+			send("\x1b[0n");
+			await drain;
+			assert.equal(terminal.kittyProtocolActive, false);
+			assert.equal(terminal.modifyOtherKeysActive, false);
+			assert.ok(!writes.includes("\x1b[>4;2m"));
+			assert.deepEqual(inputs, []);
+			terminal.stop();
+			terminal.stop();
+			assert.equal(writes.filter((s) => s === "\x1b[<u").length, 1);
+			terminal.start(noopInput, noopResize);
+			send("\x1b[?7u");
+			assert.equal(terminal.kittyProtocolActive, true);
+			terminal.stop();
+			assert.equal(writes.filter((s) => s.startsWith("\x1b[>7u")).length, 2);
+			assert.equal(writes.filter((s) => s === "\x1b[<u").length, 2);
+		} finally {
+			probe.detach();
+			terminal.stop();
+		}
+	});
+
+	it("falls back to modifyOtherKeys for zero Kitty flags", (t) => {
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[?0u");
 
@@ -180,8 +173,8 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
-	it("reports device attributes before falling back to modifyOtherKeys", () => {
-		const harness = setupNegotiation();
+	it("reports device attributes before falling back to modifyOtherKeys", (t) => {
+		const harness = startTerminal(t);
 		let attributes: readonly number[] | undefined;
 		harness.terminal.onDeviceAttributes = (reported) => {
 			attributes = reported;
@@ -198,8 +191,8 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
-	it("forwards normal input while waiting for Kitty response", () => {
-		const harness = setupNegotiation();
+	it("forwards normal input while waiting for Kitty response", (t) => {
+		const harness = startTerminal(t);
 		try {
 			harness.send("a");
 
@@ -210,9 +203,9 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
-	it("tracks split Kitty confirmation", () => {
+	it("tracks split Kitty confirmation", (t) => {
 		mock.timers.enable({ apis: ["setTimeout"] });
-		const harness = setupNegotiation();
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[?7");
 			mock.timers.tick(10);
@@ -229,9 +222,9 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
-	it("replays buffered CSI-prefix input when it is not a Kitty response", () => {
+	it("replays buffered CSI-prefix input when it is not a Kitty response", (t) => {
 		mock.timers.enable({ apis: ["setTimeout"] });
-		const harness = setupNegotiation();
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[");
 			mock.timers.tick(50); // StdinBuffer sequence timeout, not the lone-ESC timeout
@@ -264,66 +257,8 @@ describe("parseFocusEvent", () => {
 });
 
 describe("ProcessTerminal focus reporting", () => {
-	type FocusHarness = {
-		terminal: ProcessTerminal;
-		writes: string[];
-		inputs: string[];
-		focusChanges: boolean[];
-		send(data: string): void;
-		cleanup(): void;
-	};
-
-	function setupFocusHarness(): FocusHarness {
-		const terminal = new ProcessTerminal();
-		const writes: string[] = [];
-		const inputs: string[] = [];
-		const focusChanges: boolean[] = [];
-		let dataHandler: ((data: string) => void) | undefined;
-		let cleaned = false;
-		const previousWrite = process.stdout.write;
-		const previousOn = process.stdin.on;
-
-		process.stdout.write = ((chunk: string | Uint8Array) => {
-			writes.push(String(chunk));
-			return true;
-		}) as typeof process.stdout.write;
-		process.stdin.on = ((event: string | symbol, listener: (...args: unknown[]) => void) => {
-			if (event === "data") dataHandler = listener as (data: string) => void;
-			return process.stdin;
-		}) as typeof process.stdin.on;
-
-		terminal.onFocusChange = (focused) => {
-			focusChanges.push(focused);
-		};
-		(terminal as unknown as { inputHandler?: (data: string) => void }).inputHandler = (data) => {
-			inputs.push(data);
-		};
-		(terminal as unknown as { queryAndEnableKittyProtocol(): void }).queryAndEnableKittyProtocol();
-
-		return {
-			terminal,
-			writes,
-			inputs,
-			focusChanges,
-			send(data: string): void {
-				dataHandler?.(data);
-			},
-			cleanup(): void {
-				if (cleaned) return;
-				cleaned = true;
-				try {
-					terminal.stop();
-				} finally {
-					process.stdout.write = previousWrite;
-					process.stdin.on = previousOn;
-					setKittyProtocolActive(false);
-				}
-			},
-		};
-	}
-
-	it("starts with unknown focus state", () => {
-		const harness = setupFocusHarness();
+	it("starts with unknown focus state", (t) => {
+		const harness = startTerminal(t);
 		try {
 			assert.equal(harness.terminal.focusState, "unknown");
 		} finally {
@@ -331,8 +266,8 @@ describe("ProcessTerminal focus reporting", () => {
 		}
 	});
 
-	it("tracks focus events without forwarding them as input", () => {
-		const harness = setupFocusHarness();
+	it("tracks focus events without forwarding them as input", (t) => {
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[O");
 			assert.equal(harness.terminal.focusState, "unfocused");
@@ -347,8 +282,8 @@ describe("ProcessTerminal focus reporting", () => {
 		}
 	});
 
-	it("does not fire onFocusChange for repeated focus events", () => {
-		const harness = setupFocusHarness();
+	it("does not fire onFocusChange for repeated focus events", (t) => {
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[I");
 			harness.send("\x1b[I");
@@ -358,8 +293,8 @@ describe("ProcessTerminal focus reporting", () => {
 		}
 	});
 
-	it("still forwards normal input", () => {
-		const harness = setupFocusHarness();
+	it("still forwards normal input", (t) => {
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[I");
 			harness.send("a");
@@ -369,8 +304,8 @@ describe("ProcessTerminal focus reporting", () => {
 		}
 	});
 
-	it("disables focus reporting and resets state on stop", () => {
-		const harness = setupFocusHarness();
+	it("disables focus reporting and resets state on stop", (t) => {
+		const harness = startTerminal(t);
 		try {
 			harness.send("\x1b[I");
 			harness.cleanup();

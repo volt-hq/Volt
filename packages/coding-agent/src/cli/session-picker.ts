@@ -11,7 +11,7 @@ import {
 	type SessionSelectorItem,
 } from "../modes/interactive/components/session-selector.ts";
 import { canonicalizePath } from "../utils/paths.ts";
-import { finishCliTui } from "./finish-tui.ts";
+import { runCliSelector } from "./finish-tui.ts";
 
 type SessionsLoader = (onProgress?: SessionListProgress, query?: string) => Promise<SessionInfo[]>;
 
@@ -59,16 +59,16 @@ export async function selectSession(
 		return ref;
 	};
 	const ui = new TuiMainScreen(new ProcessTerminal());
-	const result = await new Promise<SessionSelectorItem | null | "exit">((resolve) => {
+	const result = await runCliSelector<SessionSelectorItem | null | "exit">(ui, (finish) => {
 		const keybindings = KeybindingsManager.create();
 		setKeybindings(keybindings);
 
 		const selector = new SessionSelectorComponent(
 			listed(currentSessionsLoader),
 			listed(allSessionsLoader),
-			(session) => resolve(session),
-			() => resolve(null),
-			() => resolve("exit"),
+			finish,
+			() => finish(null),
+			() => finish("exit"),
 			() => ui.requestRender(),
 			{
 				showRenameHint: false,
@@ -81,7 +81,6 @@ export async function selectSession(
 		ui.setFocus(selector.getSessionList());
 		ui.start();
 	});
-	await finishCliTui(ui);
 	if (result === "exit") process.exit(0);
 	return result === null ? null : refOf(result);
 }
