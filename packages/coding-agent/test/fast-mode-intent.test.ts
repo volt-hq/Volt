@@ -96,6 +96,34 @@ describe("Fast mode intent", () => {
 		expect(session.settingsManager.getGlobalSettings()).not.toHaveProperty("defaultFastMode");
 	});
 
+	it.each([
+		{ enabled: true, failure: "load" },
+		{ enabled: true, failure: "write" },
+		{ enabled: false, failure: "write" },
+	])(
+		"reports the committed Fast state and cost when saving fails ($enabled, $failure)",
+		async ({ enabled, failure }) => {
+			const { session, context } = fastModeSession({ model: model(), enabled: !enabled });
+			session.settingsManager = SettingsManager.fromStorage({
+				withLock(scope, update) {
+					if (scope === "global" && (failure === "load" || update(undefined) !== undefined)) {
+						throw new Error("settings unavailable");
+					}
+				},
+			});
+			const reason =
+				failure === "load"
+					? "Host global settings could not be loaded; repair them and reload"
+					: "settings unavailable";
+			const status = enabled ? "Fast mode is on here. Priority processing may cost more." : "Fast mode is off here.";
+			await expect(
+				intentRegistry.invoke({ ...context, inputSource: "interactive" }, "set_fast_mode", { enabled }),
+			).rejects.toThrow(new Error(`${status} Could not save the default: ${reason}`));
+			expect(session.fastModeEnabled).toBe(enabled);
+			expect(session.settingsManager.getGlobalSettings()).not.toHaveProperty("defaultFastMode");
+		},
+	);
+
 	it("keeps an enabled Fast toggle available after switching to an unsupported model", async () => {
 		const { setFastModeEnabled, descriptor, invoke } = fastModeSession({
 			model: { ...model(), provider: "anthropic", api: "anthropic-messages" } as Model<Api>,

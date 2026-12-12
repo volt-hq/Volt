@@ -194,10 +194,12 @@ export function liveIntentAvailability(session: AgentSession): IntentAvailabilit
 	];
 }
 
+export const FAST_MODE_COST_WARNING = "Priority processing may cost more.";
+
 /** The interactive /fast command also saves the choice for new sessions. */
 export function describeFastModeChange(outcome: { requested: boolean; wasEnabled: boolean; enabled: boolean }): string {
 	const already = outcome.wasEnabled === outcome.enabled ? "already " : "";
 	const status = outcome.enabled ? "enabled" : "disabled";
-	const warning = outcome.requested ? " Priority processing may cost more." : "";
+	const warning = outcome.requested ? ` ${FAST_MODE_COST_WARNING}` : "";
 	return `Fast mode ${already}${status}.${warning} Saved for new sessions.`;
 }

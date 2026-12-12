@@ -1091,7 +1091,6 @@ export class SettingsManager {
 				this.assertProjectTrustedForWrite();
 			}
 			task();
-			this.clearModifiedScope(scope);
 			// A later accepted write may already have changed the effective values.
 			// Publish only once the latest snapshot is durable, not after an older write.
 			if (this.writeWatermark === write) this.notifySettingsObservers();
@@ -1131,6 +1130,13 @@ export class SettingsManager {
 		return snapshot;
 	}
 
+	private writeSettings(scope: SettingsScope, merge: (current: Settings) => Settings): void {
+		this.storage.withLock(scope, (current) => {
+			const settings = current ? (JSON.parse(current) as Settings) : {};
+			return JSON.stringify(merge(settings), null, 2);
+		});
+	}
+
 	private persistScopedSettings(
 		scope: SettingsScope,
 		snapshotSettings: Settings,
@@ -1140,8 +1146,7 @@ export class SettingsManager {
 		modifiedProfileNestedFields: ModifiedProfileNestedFields,
 		modifiedCompactionThresholds?: Map<string | undefined, Set<string>>,
 	): void {
-		this.storage.withLock(scope, (current) => {
-			const currentFileSettings: Settings = current ? (JSON.parse(current) as Settings) : {};
+		this.writeSettings(scope, (currentFileSettings) => {
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {
 				const value = snapshotSettings[field];
@@ -1220,8 +1225,9 @@ export class SettingsManager {
 				}
 			}
 
-			return JSON.stringify(mergedSettings, null, 2);
+			return mergedSettings;
 		});
+		this.clearModifiedScope(scope);
 	}
 
 	private save(): void {
@@ -1436,7 +1442,7 @@ export class SettingsManager {
 		});
 	}
 
-	/** A project cannot opt the user into premium processing. */
+	/** A trusted project can select the global profile, but only global settings supply the Fast default. */
 	getDefaultFastMode(): boolean {
 		return this.globalEffectiveSettings.defaultFastMode === true;
 	}
@@ -1445,8 +1451,14 @@ export class SettingsManager {
 		if (this.globalSettingsLoadError) {
 			throw new Error("Host global settings could not be loaded; repair them and reload");
 		}
-		this.updateGlobalSettings("defaultFastMode", (settings) => {
-			settings.defaultFastMode = enabled;
+		// Keep this choice out of other saves' snapshots: a failed /fast must never be retried by an unrelated edit.
+		const profile = this.activeProfile;
+		const change = { defaultFastMode: enabled };
+		const patch = profile ? { profiles: { [profile]: change } } : change;
+		this.enqueueWrite("global", () => {
+			this.writeSettings("global", (current) => deepMergeSettings(current, patch));
+			this.globalSettings = deepMergeSettings(this.globalSettings, patch);
+			this.mergeEffectiveSettings(false);
 		});
 	}
 

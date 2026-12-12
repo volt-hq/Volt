@@ -21,6 +21,7 @@ import {
 	ambiguousInputAvailability,
 	ambiguousInputPreview,
 	ambiguousInputState,
+	FAST_MODE_COST_WARNING,
 	fastModeAvailability,
 	fastModeState,
 } from "./state.ts";
@@ -442,9 +443,8 @@ export const setFastModeIntent = defineIntent({
 				await session.settingsManager.flush();
 			} catch (error) {
 				const reason = error instanceof Error ? error.message : String(error);
-				throw new Error(
-					`Fast mode is ${input.enabled ? "on" : "off"} here, but could not save the default: ${reason}`,
-				);
+				const status = input.enabled ? `Fast mode is on here. ${FAST_MODE_COST_WARNING}` : "Fast mode is off here.";
+				throw new Error(`${status} Could not save the default: ${reason}`);
 			}
 		}
 		return { requested: input.enabled, wasEnabled, enabled: session.fastModeEnabled === true };
