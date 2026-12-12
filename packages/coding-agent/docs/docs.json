@@ -76,6 +76,26 @@
       ]
     },
     {
+      "title": "How-to guides",
+      "items": [
+        {
+          "title": "Continue a coding session on your iPhone",
+          "path": "iphone.md",
+          "description": "Pair the Volt iOS app with your computer, join the coding session open in your terminal, and keep a task running when you step away."
+        },
+        {
+          "title": "Use a model subscription in Volt",
+          "path": "subscriptions.md",
+          "description": "Sign in to Volt with ChatGPT, Claude, or GitHub Copilot, choose a model from that provider, and check which usage and billing rules apply."
+        },
+        {
+          "title": "Manage context in a long coding session",
+          "path": "manage-context.md",
+          "description": "Decide when to compact a Volt session, what to keep in a summary, and what a cold or expired prompt cache means for the next request."
+        }
+      ]
+    },
+    {
       "title": "Customization",
       "items": [
         {

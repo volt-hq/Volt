@@ -2,6 +2,8 @@
 
 LLMs have limited context windows. When conversations grow too long, volt uses compaction to summarize older content while preserving recent work. This page covers both auto-compaction and branch summarization.
 
+For a worked example of `/compact` and when to use it, see [Manage context in a long coding session](manage-context.md).
+
 **Source files**:
 - [`packages/coding-agent/src/core/compaction/context-compaction.ts`](../src/core/compaction/context-compaction.ts) - Cache-preserving session compaction
 - [`packages/coding-agent/src/core/compaction/compaction.ts`](../src/core/compaction/compaction.ts) - Cut-point preparation and chunked fallback

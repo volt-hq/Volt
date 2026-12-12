@@ -53,7 +53,7 @@ Start volt and run:
 /login
 ```
 
-Then select a provider. Built-in subscription logins include Claude Pro/Max, ChatGPT Plus/Pro (Codex), and GitHub Copilot.
+Then select a provider. Built-in subscription logins include Claude Pro/Max, ChatGPT Plus/Pro (Codex), and GitHub Copilot. See [Use a model subscription in Volt](subscriptions.md) to check billing and select a model after signing in.
 
 ### Option 2: API key
 
@@ -109,6 +109,8 @@ Pair only devices you control. Phone prompts can run tools on your computer, and
 Direct and self-hosted connections are separate from Volt Pro's managed relay and completion-notification services. An endpoint marked ready does not confirm managed relay access; `/remote` reports relay enrollment and subscription status separately. See the [privacy policy](https://volt-cli.dev/privacy) and [terms](https://volt-cli.dev/terms).
 
 If the phone cannot connect, run `volt remote status` and inspect `/remote`. It exits successfully only when phone transport is ready and managed relay access is available. See [Background daemon](daemon.md) for transport errors and [Security](security.md#remote-access-over-iroh-preview) for access boundaries.
+
+Before leaving your desk, [test the handoff to your iPhone](iphone.md#check-the-handoff-before-leaving).
 
 ## Give volt project instructions
 
@@ -183,6 +185,7 @@ Use `--mode json` for JSON event output or `--mode rpc` for process integration.
 
 ## Next steps
 
+- [Manage context in a long coding session](manage-context.md) - decide when to compact and what to keep.
 - [Using Volt](usage.md) - interactive mode, slash commands, sessions, context files, and CLI reference.
 - [Providers](providers.md) - authentication and model setup.
 - [Settings](settings.md) - global and project configuration.
