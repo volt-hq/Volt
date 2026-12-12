@@ -97,10 +97,10 @@ volt remote pair --workspace my-project
 3. Reconnect using the saved computer next time; ordinary reconnects do not require another QR scan.
 
 <p align="center">
-<img src="images/shared-session-phone.png" alt="Volt iOS app showing the conversation Discuss a Small Todo App in the volt workspace on branch fix/511-stale-default-models. The prompt Tell me about a small todo app, sent from the phone, is followed by the model's reply. The composer shows Build mode and the gpt-6-luna model." width="240">
-<img src="images/shared-session-terminal.png" alt="The same conversation open in the Volt terminal UI on the computer, showing the same prompt and reply. The footer shows the branch, session name, gpt-6-luna, and [phone 1], meaning one phone is attached." width="540">
+<img src="images/shared-session-phone.png" alt="Volt on an iPhone shows three passing slug tests and a follow-up about accented letters in the Accented slugs session." width="169">
+<img src="images/shared-session-terminal.png" alt="The Volt terminal shows the same test results and the question sent from the phone. The footer reads [phone 1]." width="580">
 </p>
-<p align="center"><em>One conversation in the Volt iOS app and in the terminal (Volt 0.2.1). The prompt came from the phone and ran on the computer; <code>[phone 1]</code> in the terminal footer shows the attached phone.</em></p>
+<p align="center"><em>The tests ran on the computer. The follow-up came from the iPhone. <code>[phone 1]</code> in the terminal shows the phone is connected.</em></p>
 
 You can also open `/remote` in the terminal to register the current directory, pair a phone, or revoke a device. Interactive Volt starts the daemon automatically.
 
