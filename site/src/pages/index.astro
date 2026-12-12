@@ -66,12 +66,12 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
 
     <main class="site-main">
       <section class="hero">
-        <p class="kicker">Open source · Public beta</p>
+        <p class="kicker">Open source · CLI in public beta</p>
         <h1>Your coding agent,<br />from terminal to phone.</h1>
         <p class="lede">
-          Volt is a coding agent you use from your terminal. It runs on your own computer with the
-          model subscription or API key you already have. When you step away, you can open the same
-          conversation on your iPhone and keep going.
+          Volt runs in your terminal with your existing <a href="/docs/subscriptions/">model subscription</a>{" "}
+          or API key. The iPhone companion app lets you pick up the same conversation away from your
+          desk. It isn’t on the App Store yet.
         </p>
         <div class="install" id="install-box" data-unix={installUnix} data-windows={installWindows}>
           <span class="install-legend" id="install-label">Install · macOS / Linux</span>
@@ -132,7 +132,8 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
               <li>
                 <p>
                   The footer has the working directory, branch, session name, model, how much context
-                  you've used, and what the session has cost so far.
+                  you've used, and what the session has cost so far. Learn how to{" "}
+                  <a href="/docs/manage-context/">manage context in long sessions</a>.
                 </p>
               </li>
             </ol>
@@ -196,12 +197,11 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
               code once. After that, the app remembers your computer.
             </p>
             <p class="links">
-              <a href="/docs/quickstart/#continue-from-your-iphone">Set up phone access →</a>
+              <a href="/docs/iphone/">Continue a session on your iPhone →</a>
               <a href="/docs/usage/#remote-access-over-iroh-preview">How remote access works →</a>
             </p>
           </div>
           <ul class="notes">
-            <li>The iPhone app is in App Store review.</li>
             <li>
               Phone access needs the npm install (Node.js 22.19 or newer) on an Apple silicon Mac,
               Linux, or Windows. The standalone executables only work locally.
@@ -313,9 +313,9 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
         {hasPublishedPosts && <a href="/blog/">Blog</a>}
         <a href="/docs/">Docs</a>
         <a href="/docs/security/">Security</a>
-        <a href="/privacy">Privacy</a>
-        <a href="/terms">Terms</a>
-        <a href="/support">Support</a>
+        <a href="/privacy/">Privacy</a>
+        <a href="/terms/">Terms</a>
+        <a href="/support/">Support</a>
         <a href="https://github.com/volt-hq/Volt/blob/main/CONTRIBUTING.md">Contributing</a>
       </nav>
     </footer>
@@ -356,6 +356,11 @@ const dateFormatter = new Intl.DateTimeFormat("en", { dateStyle: "long", timeZon
     </script>
 
     <style>
+      .site-main p a {
+        text-decoration: underline;
+        text-underline-offset: 0.18em;
+      }
+
       .hero {
         padding-block: 6rem 5.5rem;
       }

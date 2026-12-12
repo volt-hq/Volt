@@ -50,7 +50,7 @@ Connectivity and notifications depend on your computer, network, operating syste
 
 ## Privacy
 
-Our [Privacy Policy](/privacy) describes the information used for managed connections, purchases, notifications, and support. Notification content passes through push services separately from the end-to-end encrypted conversation connection. Avoid placing secrets in notifications or support material.
+Our [Privacy Policy](/privacy/) describes the information used for managed connections, purchases, notifications, and support. Notification content passes through push services separately from the end-to-end encrypted conversation connection. Avoid placing secrets in notifications or support material.
 
 ## Disclaimers and liability
 
