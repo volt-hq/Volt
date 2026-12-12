@@ -48,6 +48,7 @@ import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
 import { isSafeFormPattern } from "../host/live-state.ts";
 import { RESERVED_PLAN_COMMAND_NAMES, RESERVED_PLAN_TOOL_NAMES } from "../planning.ts";
+import { collectExtensionEntries } from "../resource-discovery.ts";
 import { EXTENSION_REVIEW_ENGINES_MAX, REVIEW_ENGINE_NAME_PATTERN, validateReviewEngine } from "../review-engine.ts";
 import { createSyntheticSourceInfo, type SourceInfo, type SourceScope } from "../source-info.ts";
 import { HOST_CUSTOM_MESSAGE_TYPES } from "../ui/message-presenters.ts";
@@ -1137,81 +1138,6 @@ export async function declareExtensions(
 	return { declarations, errors };
 }
 
-function isExtensionFile(name: string): boolean {
-	return name.endsWith(".ts") || name.endsWith(".js");
-}
-
-/**
- * Resolve extension entry points from a directory.
- *
- * Checks for:
- * 1. package.json whose "volt" field declares an extension -> the directory, a package
- * 2. index.ts or index.js -> the index file, a single-file extension
- *
- * Returns resolved paths or null if no entry points found.
- */
-function resolveExtensionEntries(dir: string): string[] | null {
-	if (declaresPackageExtension(dir)) {
-		return [dir];
-	}
-
-	// Check for index.ts or index.js
-	const indexTs = path.join(dir, "index.ts");
-	const indexJs = path.join(dir, "index.js");
-	if (fs.existsSync(indexTs)) {
-		return [indexTs];
-	}
-	if (fs.existsSync(indexJs)) {
-		return [indexJs];
-	}
-
-	return null;
-}
-
-/**
- * Discover extensions in a directory.
- *
- * Discovery rules:
- * 1. Direct files: `extensions/*.ts` or `*.js` → load
- * 2. Subdirectory with index: `extensions/* /index.ts` or `index.js` → load
- * 3. Subdirectory with package.json: `extensions/* /package.json` declaring an extension → load the package
- *
- * No recursion beyond one level. Complex packages must use package.json manifest.
- */
-function discoverExtensionsInDir(dir: string): string[] {
-	if (!fs.existsSync(dir)) {
-		return [];
-	}
-
-	const discovered: string[] = [];
-
-	try {
-		const entries = fs.readdirSync(dir, { withFileTypes: true });
-
-		for (const entry of entries) {
-			const entryPath = path.join(dir, entry.name);
-
-			// 1. Direct files: *.ts or *.js
-			if ((entry.isFile() || entry.isSymbolicLink()) && isExtensionFile(entry.name)) {
-				discovered.push(entryPath);
-				continue;
-			}
-
-			// 2 & 3. Subdirectories
-			if (entry.isDirectory() || entry.isSymbolicLink()) {
-				const entries = resolveExtensionEntries(entryPath);
-				if (entries) {
-					discovered.push(...entries);
-				}
-			}
-		}
-	} catch {
-		return [];
-	}
-
-	return discovered;
-}
-
 /**
  * Discover and load extensions from standard locations: the project's
  * (scope `project`), the user's (scope `user`), then `configuredPaths`
@@ -1241,24 +1167,17 @@ export async function discoverAndLoadExtensions(
 
 	// 1. Project-local extensions: cwd/${CONFIG_DIR_NAME}/extensions/
 	const localExtDir = path.join(resolvedCwd, CONFIG_DIR_NAME, "extensions");
-	addPaths(discoverExtensionsInDir(localExtDir), "project");
+	addPaths(collectExtensionEntries(localExtDir, "sdk-standard"), "project");
 
 	// 2. Global extensions: agentDir/extensions/
 	const globalExtDir = path.join(resolvedAgentDir, "extensions");
-	addPaths(discoverExtensionsInDir(globalExtDir), "user");
+	addPaths(collectExtensionEntries(globalExtDir, "sdk-standard"), "user");
 
 	// 3. Explicitly configured paths
 	for (const p of configuredPaths) {
 		const resolved = resolvePath(p, resolvedCwd, { normalizeUnicodeSpaces: true });
 		if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-			// Check for a package manifest or index.ts
-			const entries = resolveExtensionEntries(resolved);
-			if (entries) {
-				addPaths(entries, "temporary");
-				continue;
-			}
-			// No explicit entries - discover individual files in directory
-			addPaths(discoverExtensionsInDir(resolved), "temporary");
+			addPaths(collectExtensionEntries(resolved, "sdk-configured"), "temporary");
 			continue;
 		}
 

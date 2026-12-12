@@ -166,6 +166,56 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("resource paths", () => {
+		it("warns about invalid lists and keeps valid paths and exclusions without rewriting the file", async () => {
+			const path = join(agentDir, "settings.json");
+			const settings = {
+				extensionPaths: ["-extensions/disabled.ts", 1, "./custom.ts"],
+				skills: "./skills",
+				prompts: {},
+				themes: ["./theme.json"],
+			};
+			writeFileSync(path, JSON.stringify(settings));
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getExtensionPaths()).toEqual(["-extensions/disabled.ts", "./custom.ts"]);
+			expect(manager.getSkillPaths()).toEqual([]);
+			expect(manager.getPromptTemplatePaths()).toEqual([]);
+			expect(manager.getThemePaths()).toEqual(settings.themes);
+			expect(manager.getLoadError("global")).toBeNull();
+			expect(manager.drainErrors().map(({ kind, scope, error }) => [kind, scope, error.message])).toEqual([
+				["warning", "global", expect.stringContaining('"extensionPaths"')],
+				["warning", "global", expect.stringContaining('"skills"')],
+				["warning", "global", expect.stringContaining('"prompts"')],
+			]);
+
+			manager.setTheme("light");
+			await manager.flush();
+			expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({ ...settings, theme: "light" });
+		});
+
+		it("validates trusted project profiles before merging, preserving explicit clears", () => {
+			writeFileSync(
+				join(projectDir, ".volt", "settings.json"),
+				JSON.stringify({
+					skills: ["./base"],
+					themes: ["./theme.json"],
+					profiles: { work: { skills: null, themes: false } },
+				}),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir, { projectTrusted: false });
+			expect(manager.drainErrors()).toEqual([]);
+			manager.setProjectTrusted(true);
+			expect(manager.getLoadError("project")).toBeNull();
+			expect(manager.drainErrors().map(({ kind, scope, error }) => [kind, scope, error.message])).toEqual([
+				["warning", "project", expect.stringContaining('"profiles.work.themes"')],
+			]);
+			manager.setActiveProfile("work");
+			expect(manager.getProjectEffectiveSettings().themes).toEqual(["./theme.json"]);
+			expect(manager.getSkillPaths()).toEqual([]);
+		});
+	});
+
 	describe("packages migration", () => {
 		it("should keep local-only extensions in the extensionPaths array", () => {
 			const settingsPath = join(agentDir, "settings.json");
@@ -739,6 +789,20 @@ describe("SettingsManager", () => {
 			expect(manager.getDefaultModel()).toBe("claude-sonnet");
 		});
 
+		it("keeps previous settings when the JSON root is not an object", async () => {
+			const path = join(agentDir, "settings.json");
+			writeFileSync(path, JSON.stringify({ prompts: ["./review.md"] }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			writeFileSync(path, "null");
+			await manager.reload();
+			expect(manager.getPromptTemplatePaths()).toEqual(["./review.md"]);
+			expect(manager.drainErrors()).toMatchObject([
+				{ kind: "load", scope: "global", error: { message: expect.stringContaining("object") } },
+			]);
+			expect(manager.getLoadError("global")?.message).toContain("object");
+			expect(manager.getLoadError("project")).toBeNull();
+		});
+
 		it("should keep previous settings when file is invalid", async () => {
 			const settingsPath = join(agentDir, "settings.json");
 			writeFileSync(settingsPath, JSON.stringify({ theme: "dark" }));
@@ -772,11 +836,45 @@ describe("SettingsManager", () => {
 
 			manager.setTheme("first");
 			await expect(manager.flush()).rejects.toThrow("injected settings write failure");
-			expect(manager.drainErrors().map(({ error }) => error.message)).toEqual(["injected settings write failure"]);
+			expect(manager.drainErrors()).toMatchObject([
+				{ kind: "write", scope: "global", error: { message: "injected settings write failure" } },
+			]);
+			expect(manager.getLoadError("global")).toBeNull();
 
 			manager.setTheme("second");
 			await expect(manager.flush()).resolves.toBeUndefined();
 			expect(JSON.parse(globalSettings ?? "{}")).toMatchObject({ theme: "second" });
+		});
+
+		it.each(["global", "project"] as const)("rejects blocked %s saves until repair and reload", async (scope) => {
+			const globalPath = join(agentDir, "settings.json");
+			const projectPath = join(projectDir, ".volt", "settings.json");
+			const brokenPath = scope === "global" ? globalPath : projectPath;
+			const otherPath = scope === "global" ? projectPath : globalPath;
+			writeFileSync(brokenPath, "[]");
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.drainErrors()).toMatchObject([{ kind: "load", scope }]);
+			await expect(manager.flush()).resolves.toBeUndefined();
+			expect(manager.drainErrors()).toEqual([]);
+
+			const save = (target: "global" | "project", source: string) => {
+				if (target === "global") manager.setPackages([source]);
+				else manager.setProjectPackages([source]);
+			};
+			save(scope, "npm:blocked");
+			await expect(manager.flush()).rejects.toThrow(`${scope} settings could not be loaded; repair them and reload`);
+			expect(manager.drainErrors()).toMatchObject([{ kind: "write", scope }]);
+			save(scope === "global" ? "project" : "global", "npm:other");
+			await manager.flush();
+			expect(JSON.parse(readFileSync(otherPath, "utf8")).packages).toEqual(["npm:other"]);
+			expect(readFileSync(brokenPath, "utf8")).toBe("[]");
+
+			writeFileSync(brokenPath, "{}");
+			await manager.reload();
+			expect(manager.getLoadError(scope)).toBeNull();
+			save(scope, "npm:recovered");
+			await manager.flush();
+			expect(JSON.parse(readFileSync(brokenPath, "utf8")).packages).toEqual(["npm:recovered"]);
 		});
 
 		it("should collect and clear load errors via drainErrors", () => {
@@ -791,6 +889,10 @@ describe("SettingsManager", () => {
 			expect(errors).toHaveLength(2);
 			expect(errors.map((e) => e.scope).sort()).toEqual(["global", "project"]);
 			expect(manager.drainErrors()).toEqual([]);
+			for (const { kind, scope, error } of errors) {
+				expect(kind).toBe("load");
+				expect(manager.getLoadError(scope)).toBe(error);
+			}
 		});
 	});
 

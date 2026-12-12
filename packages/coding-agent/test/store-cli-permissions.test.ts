@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionPermission } from "@hansjm10/volt-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ENV_AGENT_DIR } from "../src/config.ts";
+import { CONFIG_DIR_NAME, ENV_AGENT_DIR } from "../src/config.ts";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
 import { promptConfirm } from "../src/daemon/cli.ts";
 import type { StorePackageInspection } from "../src/store/inspector.ts";
@@ -144,6 +144,62 @@ describe("store CLI permission review", () => {
 		else process.env[ENV_AGENT_DIR] = originalAgentDir;
 		process.exitCode = undefined;
 		rmSync(tempDir, { recursive: true, force: true });
+	});
+
+	it.each(["global", "project"])("refuses installation only into the broken %s scope", async (scope) => {
+		setTerminal(false);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => Response.json(testCatalog())),
+		);
+		const root = writePackage("rtk", []);
+		inspectorMock.inspectStorePackage.mockImplementation(async ({ source }) => inspection(source, []));
+		const install = vi.spyOn(DefaultPackageManager.prototype, "install");
+		const globalPath = join(agentDir, "settings.json");
+		const projectPath = join(projectDir, CONFIG_DIR_NAME, "settings.json");
+		mkdirSync(join(projectDir, CONFIG_DIR_NAME));
+		const brokenPath = scope === "global" ? globalPath : projectPath;
+		writeFileSync(brokenPath, "[]");
+		const args = ["store", "install", root, "--yes", "--approve"];
+
+		await handleStoreCommand(scope === "global" ? args : [...args, "--local"]);
+		expect(process.exitCode).toBe(1);
+		expect(logs.join("\n")).toContain(`${scope} settings could not be loaded; repair them and reload`);
+		expect(logs.join("\n")).not.toContain("Installed ");
+		expect(install).not.toHaveBeenCalled();
+		expect(readFileSync(brokenPath, "utf8")).toBe("[]");
+
+		process.exitCode = undefined;
+		await handleStoreCommand(scope === "global" ? [...args, "--local"] : args);
+		expect(process.exitCode).toBeUndefined();
+		expect(install).toHaveBeenCalledOnce();
+		const otherPath = scope === "global" ? projectPath : globalPath;
+		expect(JSON.parse(readFileSync(otherPath, "utf8")).packages).toHaveLength(1);
+		expect(readFileSync(brokenPath, "utf8")).toBe("[]");
+	});
+
+	it("reports the installed path instead of success when settings break after loading", async () => {
+		setTerminal(false);
+		vi.stubGlobal(
+			"fetch",
+			vi.fn(async () => Response.json(testCatalog())),
+		);
+		const root = writePackage("rtk", []);
+		const path = join(agentDir, "settings.json");
+		writeFileSync(path, "{}");
+		inspectorMock.inspectStorePackage.mockImplementation(async ({ source }) => {
+			// Simulate an external edit between the initial load and the locked write.
+			writeFileSync(path, "[]");
+			return inspection(source, []);
+		});
+
+		await handleStoreCommand(["store", "install", root, "--yes"]);
+		expect(process.exitCode).toBe(1);
+		const output = logs.join("\n");
+		expect(output).toContain(`Package was installed at ${root}, but settings persistence failed.`);
+		expect(output).toContain("Settings must be a JSON object");
+		expect(output).not.toContain("Installed ");
+		expect(readFileSync(path, "utf8")).toBe("[]");
 	});
 
 	it("asks after an install in a terminal, removing the package when declined", async () => {
