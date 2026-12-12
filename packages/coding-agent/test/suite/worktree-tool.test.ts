@@ -550,6 +550,57 @@ describe("worktree tool", () => {
 		);
 	});
 
+	it("keeps the declaring write's origin on late diagnostics in a linked worktree", async () => {
+		const { home, worktree } = repository();
+		const server = join(__dirname, "..", "fixtures", "fake-lsp-server.mjs");
+		const harness = await harnessIn(home, {
+			settings: {
+				lsp: {
+					enabled: true,
+					inlineDiagnosticsMs: 0,
+					servers: {
+						fake: {
+							command: [process.execPath, server, "--delay", "200"],
+							fileExtensions: [".foo"],
+							rootMarkers: [],
+						},
+					},
+				},
+			},
+		});
+		const write = fauxToolCall("write", { path: "a.foo", content: "ERROR" });
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), { stopReason: "toolUse" }),
+			fauxAssistantMessage([fauxToolCall("read", { path: "MARKER.txt" }), write], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+			fauxAssistantMessage("noted"),
+		]);
+
+		await harness.session.prompt("write in the worktree");
+		expect(readFileSync(join(worktree, "a.foo"), "utf8")).toBe("ERROR");
+		const owner = harness.sessionManager
+			.getEntries()
+			.find(
+				(entry) =>
+					entry.type === "message" &&
+					entry.message.role === "assistant" &&
+					entry.message.content.some((block) => block.type === "toolCall" && block.id === write.id),
+			);
+		if (!owner) throw new Error("Missing assistant entry for write");
+		const report = await vi.waitUntil(
+			() =>
+				harness.session.messages.find(
+					(message) => message.role === "custom" && message.customType === "lsp_diagnostics",
+				),
+			{ timeout: 15_000 },
+		);
+		await harness.session.waitForIdle();
+		expect(getMessageText(report)).toContain("found ERROR on line 1");
+		expect(report).toMatchObject({
+			details: { toolCallId: write.id, origin: { assistantEntryId: owner.id, toolCallIndex: 1 } },
+		});
+	});
+
 	it("refuses a move called beside other tools, which still run where the conversation works", async () => {
 		const { home, worktree } = repository();
 		const harness = await harnessIn(home);

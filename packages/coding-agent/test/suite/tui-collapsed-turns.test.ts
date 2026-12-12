@@ -862,21 +862,46 @@ describe("finished turns in fullscreen", () => {
 });
 
 describe("finished turns in regular mode", () => {
-	it("shows every row, and /transcript folds them as fullscreen does", async () => {
-		const { tui } = await start({ tuiMode: "regular", before: finishedTurn });
-		const regular = await waitForScreen(tui, "$ echo alpha", "private reasoning", "The repo is fine.");
+	it("shows every row, including late diagnostics, and folds them only in /transcript", async () => {
+		const { tui } = await start({
+			tuiMode: "regular",
+			before: async (session) => {
+				await user(session, "write the file");
+				const write = fauxToolCall("write", { path: "a.ts", content: "new" });
+				const origin = await recordCall(session, write);
+				await session.sessionWriter.appendMessage(assistant(session, [fauxText("File written.")]));
+				await session.sessionWriter.appendCustomMessageEntry("lsp_diagnostics", "Late finding", true, {
+					toolCallId: write.id,
+					trigger: "write",
+					path: "a.ts",
+					origin,
+				});
+				// A later turn puts the report in regular scrollback rather than the last live row.
+				await finishedTurn(session);
+			},
+		});
+		const regular = await waitForScreen(
+			tui,
+			"a.ts",
+			"Late finding",
+			"$ echo alpha",
+			"private reasoning",
+			"The repo is fine.",
+		);
 		expect(regular).not.toContain("Worked for");
 
 		await tui.submit("/transcript");
-		const viewer = await waitForScreen(tui, "Transcript", "Worked for", "The repo is fine.");
+		const viewer = await waitForScreen(tui, "Transcript", "1 tool call", "File written.", "The repo is fine.");
+		expect(viewer).not.toContain("a.ts");
+		expect(viewer).not.toContain("Late finding");
 		expect(viewer).not.toContain("$ echo alpha");
 
 		tui.terminal.sendInput(EXPAND_TURNS);
-		await waitForScreen(tui, "Transcript", "$ echo alpha", "The repo is fine.");
+		await waitForScreen(tui, "Transcript", "a.ts", "Late finding", "$ echo alpha", "The repo is fine.");
 
 		tui.terminal.sendInput(ESC);
 		await vi.waitFor(() => expect((tui.mode as unknown as ModeAccess).renderer.mode).toBe("regular"));
-		const back = await waitForScreen(tui, "$ echo alpha", "The repo is fine.");
+		const back = await waitForScreen(tui, "a.ts", "Late finding", "$ echo alpha", "The repo is fine.");
 		expect(back).not.toContain("Worked for ");
 	});
 });
