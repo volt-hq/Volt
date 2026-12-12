@@ -1,4 +1,5 @@
 ---
+import { site, socialImageMeta } from "../social.mjs";
 import "../styles/site.css";
 import "../styles/blog.css";
 
@@ -23,10 +24,11 @@ const {
   publishedAt,
   updatedAt,
 } = Astro.props;
-const siteUrl = Astro.site ?? new URL("https://volt-cli.dev");
+const siteUrl = Astro.site ?? site;
 const canonicalUrl = new URL(canonicalPath, siteUrl).href;
-const imageUrl = image ? new URL(image, siteUrl).href : undefined;
-const resolvedImageAlt = imageAlt ?? title;
+const card = image
+  ? { url: new URL(image, siteUrl).href, alt: imageAlt ?? title, width: "1200", height: "630", type: "image/png" }
+  : undefined;
 const rssUrl = new URL("/rss.xml", siteUrl).href;
 ---
 
@@ -45,16 +47,9 @@ const rssUrl = new URL("/rss.xml", siteUrl).href;
     <meta property="og:description" content={description} />
     <meta property="og:type" content={type} />
     <meta property="og:url" content={canonicalUrl} />
-    {imageUrl && <meta property="og:image" content={imageUrl} />}
-    {imageUrl && <meta property="og:image:alt" content={resolvedImageAlt} />}
-    {imageUrl && <meta property="og:image:width" content="1200" />}
-    {imageUrl && <meta property="og:image:height" content="630" />}
-    {imageUrl && <meta property="og:image:type" content="image/png" />}
-    <meta name="twitter:card" content={imageUrl ? "summary_large_image" : "summary"} />
+    {socialImageMeta(card).map((attrs) => <meta {...attrs} />)}
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
-    {imageUrl && <meta name="twitter:image" content={imageUrl} />}
-    {imageUrl && <meta name="twitter:image:alt" content={resolvedImageAlt} />}
     {publishedAt && <meta property="article:published_time" content={publishedAt.toISOString()} />}
     {updatedAt && <meta property="article:modified_time" content={updatedAt.toISOString()} />}
     <slot name="head" />
