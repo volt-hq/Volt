@@ -4,7 +4,7 @@
 
 You can start a code review at your desk and pick up the same conversation [on your iPhone](#continue-from-your-iphone). The companion app isn’t on the App Store yet.
 
-[Quickstart](https://volt-cli.dev/docs/quickstart/) · [Documentation](https://volt-cli.dev/docs/) · [Releases](https://github.com/volt-hq/Volt/releases) · [Roadmap](https://github.com/orgs/volt-hq/projects/1) · [Website](https://volt-cli.dev/)
+[**Watch the demo (27s)**](https://volt-cli.dev/media/volt-terminal-to-iphone.mp4) · [Quickstart](https://volt-cli.dev/docs/quickstart/) · [Documentation](https://volt-cli.dev/docs/) · [Releases](https://github.com/volt-hq/Volt/releases) · [Roadmap](https://github.com/orgs/volt-hq/projects/1) · [Website](https://volt-cli.dev/)
 
 ## Install and start
 
@@ -17,7 +17,7 @@ volt
 
 Run `/login` to connect a [subscription](https://volt-cli.dev/docs/subscriptions/) or [API key](https://volt-cli.dev/docs/providers/#api-keys), then `/model` to pick a model. Volt supports ChatGPT Plus and Pro, GitHub Copilot, and Claude Pro and Max. Anthropic bills Claude subscription requests through Volt as extra usage.
 
-<p align="center"><img src="packages/coding-agent/docs/images/interactive-mode.png" alt="Volt runs node check.js, fixes how slug.js handles accented letters, and reruns the tests. All three pass." width="720"></p>
+<p align="center"><a href="https://volt-cli.dev/media/volt-terminal-to-iphone.mp4" title="Watch the terminal-to-iPhone demo (27 seconds, MP4)"><img src="packages/coding-agent/docs/images/interactive-mode.png" alt="Volt runs node check.js, fixes how slug.js handles accented letters, and reruns the tests. All three pass." width="720"></a></p>
 <p align="center"><em>Volt 0.9.2 fixing a failing test in a sample project. A scripted demo provider drives the session.</em></p>
 
 ## What Volt includes
