@@ -415,13 +415,16 @@ export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = unk
 	 */
 	prepareArguments?(args: unknown): Static<TParameters>;
 	/** Execute the tool call. Throw on unstructured failure, or return `isError: true` to preserve structured failure details. */
-	execute(
+	execute<THostContext>(
 		toolCallId: string,
 		params: Static<TParameters>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TDetails>,
-		/** Reserved for the host context when registered as an extension tool. The agent loop passes undefined. */
-		hostContext?: unknown,
+		/**
+		 * An extension host may supply a context, but the loop passes undefined.
+		 * A generic keeps method bivariance from admitting tools that require a specific context.
+		 */
+		hostContext?: THostContext,
 		origin?: ToolCallOrigin,
 	): Promise<AgentToolResult<TDetails>>;
 	/**

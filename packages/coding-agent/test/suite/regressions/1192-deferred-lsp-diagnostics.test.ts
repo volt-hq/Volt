@@ -160,17 +160,21 @@ describe("deferred LSP diagnostics (#1192)", () => {
 		"persists the declaring call for %s despite result hooks",
 		async (scenario) => {
 			const script = scenario === "failed script";
+			const paths = ["a.foo", "b.foo"];
 			harness = await createHarness({
 				log: "sqlite",
 				settings: { lsp: lspSettings(500), codeMode: { enabled: script } },
 				extensionFactories: [
 					(volt) => {
 						volt.on("tool_result", async (event) => {
-							if (event.toolName !== "write") return;
-							if (!script) return event.input.path === "b.foo" ? { isError: true } : undefined;
-							// Script teardown cancels outstanding checks. Let the report queue before the script fails.
+							if (event.toolName !== "write" || event.input.path !== "b.foo") return;
+							if (!script) return { isError: true };
+							// Script teardown cancels outstanding checks. Let both reports queue before the script fails.
 							await vi.waitFor(
-								() => expect(lateDiagnostics(harness?.control.conversation.queue.steer ?? [])).toHaveLength(1),
+								() =>
+									expect(lateDiagnostics(harness?.control.conversation.queue.steer ?? [])).toHaveLength(
+										paths.length,
+									),
 								{ timeout: 10_000 },
 							);
 						});
@@ -184,11 +188,15 @@ describe("deferred LSP diagnostics (#1192)", () => {
 			});
 			const calls = script
 				? [
+						fauxToolCall("jobs", { action: "list" }),
 						fauxToolCall("run_code", {
-							code: "await tools.write({path: 'a.foo', content: 'ERROR'}); throw new Error('later failure');",
+							code: `
+								for (const path of ${JSON.stringify(paths)}) await tools.write({ path, content: "ERROR" });
+								throw new Error("later failure");
+							`,
 						}),
 					]
-				: ["a.foo", "b.foo"].map((path) => fauxToolCall("write", { path, content: "ERROR" }, { id: "shared" }));
+				: paths.map((path) => fauxToolCall("write", { path, content: "ERROR" }, { id: "shared" }));
 			harness.setResponses([
 				fauxAssistantMessage([fauxText("changing files"), ...calls], { stopReason: "toolUse" }),
 				fauxAssistantMessage("done"),
@@ -196,17 +204,22 @@ describe("deferred LSP diagnostics (#1192)", () => {
 				fauxAssistantMessage("noted again"),
 			]);
 			await harness.session.prompt("write the files");
-			await vi.waitFor(() => expect(lateDiagnostics(harness?.session.messages ?? [])).toHaveLength(calls.length), {
+			await vi.waitFor(() => expect(lateDiagnostics(harness?.session.messages ?? [])).toHaveLength(paths.length), {
 				timeout: 15_000,
 			});
 			await harness.session.waitForIdle();
 			const results = harness.session.messages.filter((message) => message.role === "toolResult");
-			if (script) expect(results).toMatchObject([{ toolName: "run_code", isError: true, details: {} }]);
-			else
+			if (script) {
+				expect(results).toMatchObject([
+					{ toolName: "jobs", isError: false },
+					{ toolName: "run_code", isError: true, details: {} },
+				]);
+			} else {
 				expect(results).toMatchObject([
 					{ toolName: "renamed" },
 					{ toolName: "write", isError: true, details: { lsp: { outcome: "pending" } } },
 				]);
+			}
 
 			const ref = harness.sessionManager.getSessionRef();
 			if (!ref) throw new Error("Expected a persisted session");
@@ -219,7 +232,9 @@ describe("deferred LSP diagnostics (#1192)", () => {
 				const reports = entries.flatMap((entry) =>
 					entry.type === "custom_message" && entry.customType === "lsp_diagnostics" ? [entry.details] : [],
 				);
-				for (const [toolCallIndex, path] of (script ? ["a.foo"] : ["a.foo", "b.foo"]).entries()) {
+				expect(reports).toHaveLength(paths.length);
+				for (const [index, path] of paths.entries()) {
+					const toolCallIndex = script ? 1 : index;
 					expect(reports).toContainEqual(
 						expect.objectContaining({ path, origin: { assistantEntryId: owner.id, toolCallIndex } }),
 					);
