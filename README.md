@@ -1,6 +1,6 @@
 # <img src="site/public/volt-mark.svg" alt="" width="20"> Volt
 
-**Volt is an open-source AI coding agent for your terminal.** It reads your code, edits files, and runs commands on your computer. You choose the model.
+**Volt is an open-source AI coding agent for your terminal.** The CLI reads your code, edits files, and runs commands on your computer. You choose the model.
 
 You can start a code review at your desk and pick up the same conversation [on your iPhone](#continue-from-your-iphone). The companion app isn’t on the App Store yet.
 
@@ -33,7 +33,13 @@ Volt also supports [language servers (LSP)](https://volt-cli.dev/docs/lsp/), [MC
 
 Interactive sessions run in a background daemon on your computer. A paired iPhone can join the session that’s open in your terminal. Tools run on your computer, where your provider credentials are stored. The phone receives the conversation over an encrypted connection, and model requests go to your chosen provider.
 
-With the companion app installed, open `/remote` in Volt, register the project, and scan the pairing QR code. Keep your computer awake and online. [See the pairing steps and screenshots](https://volt-cli.dev/docs/quickstart/#continue-from-your-iphone) or [troubleshoot a connection](https://volt-cli.dev/docs/iphone/).
+<p align="center">
+<img src="packages/coding-agent/docs/images/shared-session-phone.png" alt="Volt on an iPhone shows three passing slug tests and a follow-up about accented letters in the Accented slugs session." width="169">
+<img src="packages/coding-agent/docs/images/shared-session-terminal.png" alt="The Volt terminal shows the same test results and the question sent from the phone. The footer reads [phone 1]." width="580">
+</p>
+<p align="center"><em>The tests ran on the computer. The follow-up came from the iPhone. <code>[phone 1]</code> in the terminal shows the phone is connected.</em></p>
+
+With the companion app installed, open `/remote` in Volt, register the project, and scan the pairing QR code. Keep your computer awake and online. [Continue a coding session on your iPhone](https://volt-cli.dev/docs/iphone/) covers pairing, reconnecting, and troubleshooting.
 
 Phone access requires the npm install above with optional dependencies enabled. [Standalone executables](packages/coding-agent/BINARY-CAPABILITIES.md) and Intel Macs support local sessions only. Direct and self-hosted connections are separate from Volt Pro’s managed relay and notifications. See the [privacy policy](https://volt-cli.dev/privacy/) and [terms](https://volt-cli.dev/terms/).
 
