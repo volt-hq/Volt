@@ -359,12 +359,24 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			return;
 		}
 
-		// A sequence timeout or renderer switch left a possible reply at this
-		// boundary. On mismatch, only bytes from the current UI belong to it.
+		// A timeout or renderer switch left a possible reply. Never replay bytes
+		// from another renderer or an Escape already dispatched as a key.
 		if (this.statusPrefix) {
 			const candidate = this.statusPrefix + str;
 			if (STATUS_PREFIX.test(candidate)) {
 				this.statusPrefix = candidate;
+				// After an already dispatched Escape, '[' or '[0' may be ordinary typing.
+				// Don't hold those keys indefinitely on terminals that never reply.
+				if (this.carriedLength && this.pendingStatus?.() === "active") {
+					this.timeout = setTimeout(() => {
+						this.timeout = null;
+						if (this.pendingStatus?.() === "draining") return;
+						const keys = this.statusPrefix.slice(this.carriedLength);
+						this.statusPrefix = "";
+						this.carriedLength = 0;
+						for (const key of keys) this.emitDataSequence(key);
+					}, this.timeoutMs);
+				}
 				return;
 			}
 			const prefix = this.statusPrefix;
@@ -470,9 +482,12 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			() => {
 				this.timeout = null;
 				const pending = this.pendingStatus?.();
-				// A partial CSI can outlast the sequence timeout. Only a drain can
-				// hold an Escape key beyond its timeout: it has its own deadline.
-				if (pending && (!isEscapeKey || pending === "draining")) {
+				// Dispatch a lone Escape on time, but remember it for a delayed reply.
+				// During a drain there is no key to dispatch and a separate deadline.
+				if (pending === "active" && this.buffer === ESC) {
+					this.statusPrefix = ESC;
+					this.carriedLength = 1;
+				} else if (pending && (!isEscapeKey || pending === "draining")) {
 					const prefix = this.buffer.startsWith(ESC_PAIR) ? this.buffer.slice(1) : this.buffer;
 					if (STATUS_PREFIX.test(prefix)) {
 						this.statusPrefix = prefix;

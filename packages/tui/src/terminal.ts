@@ -1,11 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { setKittyProtocolActive } from "./keys.ts";
 import { loadNativeAddon } from "./native-loader.ts";
 import { isNativeModifierPressed } from "./native-modifiers.ts";
-import { isStatusReply, StdinBuffer } from "./stdin-buffer.ts";
+import { StdinBuffer } from "./stdin-buffer.ts";
+import { TerminalSession } from "./terminal-session.ts";
 
 const moduleUrl: string | undefined = import.meta.url;
 
@@ -242,81 +242,47 @@ export interface Terminal {
 
 // Device Status Reports have no request ID. A renderer can stop and start
 // between a query and its reply, even with a new wrapper around the same stdin.
-const probes = new WeakMap<object, TerminalProbe>();
+const sessions = new WeakMap<object, TerminalSession>();
+
+export function terminalSession(terminal: Terminal): TerminalSession {
+	const key = terminal instanceof ProcessTerminal ? process.stdin : terminal;
+	let session = sessions.get(key);
+	if (!session) {
+		session = new TerminalSession();
+		sessions.set(key, session);
+	}
+	return session;
+}
+
+/** ProcessTerminal filters before keyboard negotiation; custom adapters deliver complete sequences here. */
+export function startTerminalSession(
+	terminal: Terminal,
+	onInput: (data: string) => void,
+	onResize: () => void,
+): TerminalSession {
+	const session = terminalSession(terminal);
+	if (terminal instanceof ProcessTerminal) {
+		terminal.start(onInput, onResize);
+	} else {
+		terminal.start((data) => {
+			if (session.accept(data)) onInput(data);
+		}, onResize);
+	}
+	return session;
+}
 
 /** Stop probing and let an in-flight reply arrive before giving another program stdin. */
 export function prepareTuiHandoff(terminal: Terminal): Promise<void> {
-	probes.get(terminal instanceof ProcessTerminal ? process.stdin : terminal)?.pause();
-	return terminal.drainInput(1000, 0);
+	if (terminal instanceof ProcessTerminal) return terminal.drainInput(1000, 0);
+	return terminalSession(terminal).handoff(terminal, 1000);
 }
-
-export class TerminalProbe {
-	private timer: NodeJS.Timeout | undefined;
-	private sentAt: number | "expired" | undefined;
-	private onReply: ((ms: number) => void) | undefined;
-
-	static for(terminal: Terminal): TerminalProbe {
-		const key = terminal instanceof ProcessTerminal ? process.stdin : terminal;
-		let probe = probes.get(key);
-		if (!probe) {
-			probe = new TerminalProbe();
-			probes.set(key, probe);
-		}
-		return probe;
-	}
-
-	start(terminal: Terminal, onReply: (ms: number) => void): void {
-		this.pause();
-		this.onReply = onReply;
-		this.timer = setInterval(() => {
-			if (this.sentAt !== undefined) return;
-			this.sentAt = performance.now();
-			terminal.write("\x1b[5n");
-		}, 250).unref();
-	}
-
-	pause(): void {
-		clearInterval(this.timer);
-		this.timer = undefined;
-	}
-
-	detach(): void {
-		this.pause();
-		this.onReply = undefined;
-	}
-
-	expirePending(): void {
-		// A reply may still arrive after resume. Don't time it or send another
-		// indistinguishable query until it arrives.
-		if (this.sentAt !== undefined) this.sentAt = "expired";
-	}
-
-	get awaitingReply(): boolean {
-		return this.sentAt !== undefined;
-	}
-
-	get pendingMs(): number | undefined {
-		return typeof this.sentAt === "number" ? Math.round(performance.now() - this.sentAt) : undefined;
-	}
-
-	replied(): void {
-		if (typeof this.sentAt === "number") this.onReply?.(performance.now() - this.sentAt);
-		this.sentAt = undefined;
-	}
-}
-
-type InputState =
-	| { kind: "stopped" }
-	| { kind: "quiet" }
-	| { kind: "active"; onInput: (data: string) => void }
-	| { kind: "draining"; promise: Promise<void>; onData: () => void; finish: () => void };
 
 /**
  * Real terminal using process.stdin/stdout
  */
 export class ProcessTerminal implements Terminal {
 	private wasRaw = false;
-	private input: InputState = { kind: "stopped" };
+	private input: { session: TerminalSession; onInput: (data: string) => void } | undefined;
 	private resizeHandler: (() => void) | undefined;
 	private _kittyProtocolActive = false;
 	private _modifyOtherKeysActive = false;
@@ -358,8 +324,8 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
-		if (this.input.kind !== "stopped") return;
-		this.input = { kind: "active", onInput };
+		if (this.input) return;
+		this.input = { session: terminalSession(this), onInput };
 		this.resizeHandler = onResize;
 
 		// Save previous state and enable raw mode
@@ -402,7 +368,7 @@ export class ProcessTerminal implements Terminal {
 
 		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
 		// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
-		this.queryAndEnableKittyProtocol();
+		this.queryAndEnableKittyProtocol(this.input.session);
 	}
 
 	/**
@@ -413,19 +379,19 @@ export class ProcessTerminal implements Terminal {
 	 * This is done here (after stdinBuffer parsing) rather than on raw stdin
 	 * to handle the case where the response arrives split across multiple events.
 	 */
-	private setupStdinBuffer(): void {
+	private setupStdinBuffer(session: TerminalSession): void {
 		this.stdinBuffer = new StdinBuffer({
 			escapeTimeout: resolveEscapeTimeoutMs(),
 			statusStream: process.stdin,
 			pendingStatus: () => {
-				if (!probes.get(process.stdin)?.awaitingReply) return undefined;
-				return this.input.kind === "active" ? "active" : "draining";
+				if (!session.probe.awaitingReply) return undefined;
+				return session.acceptsInput ? "active" : "draining";
 			},
 		});
 
-		const dispatch = (sequence: string) => {
+		this.stdinBuffer.on("data", (sequence) => {
 			// Draining keeps the status parser attached, not the keyboard negotiator.
-			if (this.input.kind !== "active") return;
+			if (!session.accept(sequence)) return;
 			const negotiationSequence = this.readKeyboardProtocolNegotiationSequence(sequence);
 			if (negotiationSequence === "pending") {
 				this.scheduleKeyboardProtocolNegotiationBufferFlush();
@@ -436,17 +402,11 @@ export class ProcessTerminal implements Terminal {
 			}
 
 			this.forwardInputSequence(sequence);
-		};
-
-		this.stdinBuffer.on("data", (sequence) => {
-			const probe = probes.get(process.stdin);
-			if (probe && isStatusReply(sequence)) probe.replied();
-			else dispatch(sequence);
 		});
 
 		// Re-wrap paste content with bracketed paste markers for existing editor handling
 		this.stdinBuffer.on("paste", (content) => {
-			if (this.input.kind === "active") {
+			if (this.input && session.acceptsInput) {
 				this.input.onInput(`\x1b[200~${content}\x1b[201~`);
 			}
 		});
@@ -455,7 +415,7 @@ export class ProcessTerminal implements Terminal {
 		this.stdinDataHandler = (data: string) => {
 			this.stdinBuffer!.process(data);
 			// The shortcut that started the drain and its reply can share this chunk.
-			if (this.input.kind === "draining") this.input.onData();
+			session.onData();
 		};
 	}
 
@@ -472,8 +432,8 @@ export class ProcessTerminal implements Terminal {
 	 * - 2 = report event types (press/repeat/release)
 	 * - 4 = report alternate keys (shifted key, base layout key)
 	 */
-	private queryAndEnableKittyProtocol(): void {
-		this.setupStdinBuffer();
+	private queryAndEnableKittyProtocol(session: TerminalSession): void {
+		this.setupStdinBuffer(session);
 		process.stdin.on("data", this.stdinDataHandler!);
 		this.keyboardProtocolPushed = true;
 		this.clearKeyboardProtocolNegotiationBuffer();
@@ -563,7 +523,7 @@ export class ProcessTerminal implements Terminal {
 	}
 
 	private forwardInputSequence(sequence: string): void {
-		if (this.input.kind !== "active") return;
+		if (!this.input?.session.acceptsInput) return;
 		const focusEvent = parseFocusEvent(sequence);
 		if (focusEvent) {
 			this.handleFocusEvent(focusEvent === "in");
@@ -645,49 +605,23 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	/** Keep parsing replies without dispatching keys or writing keyboard-mode changes. */
+	/** Keep parsing replies without dispatching keys or writing to the tty. */
 	quiesceForShutdown(): void {
-		if (this.input.kind !== "active") return;
-		this.input = { kind: "quiet" };
+		this.input?.session.quiesce();
 		this.clearKeyboardProtocolNegotiationBuffer();
 	}
 
 	drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
-		if (this.input.kind === "stopped") return Promise.resolve();
-		if (this.input.kind === "draining") return this.input.promise;
-
-		// StdinBuffer may still be emitting the rest of the shortcut's chunk.
-		const probe = probes.get(process.stdin);
-		probe?.pause();
-		const done = Promise.withResolvers<void>();
-		let idle: NodeJS.Timeout | undefined;
-		let finished = false;
-		const finish = () => {
-			if (finished) return;
-			finished = true;
-			clearTimeout(deadline);
-			clearTimeout(idle);
-			probe?.expirePending();
-			done.resolve();
-		};
-		const deadline = setTimeout(finish, maxMs);
-		const onData = () => {
-			if (finished || probe?.pendingMs !== undefined) return;
-			clearTimeout(idle);
-			if (idleMs === 0) finish();
-			else idle = setTimeout(finish, idleMs);
-		};
-		this.input = { kind: "draining", promise: done.promise, onData, finish };
-
+		if (!this.input) return Promise.resolve();
+		const drain = this.input.session.drainInput(maxMs, idleMs);
 		this.releaseKeyboardModes();
-		onData();
-		return done.promise;
+		return drain;
 	}
 
 	stop(): void {
-		if (this.input.kind === "stopped") return;
-		if (this.input.kind === "draining") this.input.finish();
-		this.input = { kind: "stopped" };
+		if (!this.input) return;
+		this.input.session.beginRestoration();
+		this.input = undefined;
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
 
@@ -733,8 +667,14 @@ export class ProcessTerminal implements Terminal {
 		}
 	}
 
-	write(data: string): void {
+	private writeOutput(data: string): boolean {
+		if (this.input?.session.outputPaused) return false;
 		process.stdout.write(data);
+		return true;
+	}
+
+	write(data: string): void {
+		if (!this.writeOutput(data)) return;
 		if (this.writeLogPath) {
 			try {
 				fs.appendFileSync(this.writeLogPath, data, { encoding: "utf8" });
@@ -757,32 +697,32 @@ export class ProcessTerminal implements Terminal {
 	moveBy(lines: number): void {
 		if (lines > 0) {
 			// Move down
-			process.stdout.write(`\x1b[${lines}B`);
+			this.writeOutput(`\x1b[${lines}B`);
 		} else if (lines < 0) {
 			// Move up
-			process.stdout.write(`\x1b[${-lines}A`);
+			this.writeOutput(`\x1b[${-lines}A`);
 		}
 		// lines === 0: no movement
 	}
 
 	hideCursor(): void {
-		process.stdout.write("\x1b[?25l");
+		this.writeOutput("\x1b[?25l");
 	}
 
 	showCursor(): void {
-		process.stdout.write("\x1b[?25h");
+		this.writeOutput("\x1b[?25h");
 	}
 
 	clearLine(): void {
-		process.stdout.write("\x1b[K");
+		this.writeOutput("\x1b[K");
 	}
 
 	clearFromCursor(): void {
-		process.stdout.write("\x1b[J");
+		this.writeOutput("\x1b[J");
 	}
 
 	clearScreen(): void {
-		process.stdout.write("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
+		this.writeOutput("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
 	}
 
 	setTitle(title: string): void {
@@ -790,18 +730,18 @@ export class ProcessTerminal implements Terminal {
 		// next start() would push Volt's title as the one to restore. Record the
 		// title and let start() apply it.
 		this.title = title;
-		if (this.input.kind === "stopped" || this.input.kind === "quiet") return;
+		if (!this.input) return;
 		// OSC 0;title BEL - set terminal window title
-		process.stdout.write(`\x1b]0;${title}\x07`);
+		this.writeOutput(`\x1b]0;${title}\x07`);
 	}
 
 	alert(): void {
 		// BEL is the most portable terminal alert: local terminals, Windows Terminal,
 		// Apple Terminal, Linux terminal emulators, and tmux all handle or forward it.
-		process.stdout.write(TERMINAL_ALERT_SEQUENCE);
+		this.writeOutput(TERMINAL_ALERT_SEQUENCE);
 	}
 
 	notify(title: string, body: string): void {
-		process.stdout.write(buildNotificationSequence(title, body));
+		this.writeOutput(buildNotificationSequence(title, body));
 	}
 }

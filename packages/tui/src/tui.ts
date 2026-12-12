@@ -15,8 +15,7 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import { isStatusReply } from "./stdin-buffer.ts";
-import { ProcessTerminal, type Terminal, TerminalProbe } from "./terminal.ts";
+import { startTerminalSession, type Terminal } from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -32,6 +31,7 @@ import {
 	setCellDimensions,
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
+import type { TerminalSession } from "./terminal-session.ts";
 import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 import { type WorkingDirectoryContext, workingDirectorySequence } from "./working-directory.ts";
@@ -424,9 +424,8 @@ export abstract class TuiBase extends Container implements TUI {
 	private pendingOsc11BackgroundQueries: PendingOsc11BackgroundQuery[] = [];
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
-	private terminalStarted = false;
+	private session: TerminalSession | undefined;
 	private shutdownSuspension: RenderSuspensionLease | undefined;
-	private probe: TerminalProbe | undefined;
 	private programStatus: ProgramStatus | undefined;
 	/** The OSC 7501 report last written, the clear included; none before the first. */
 	private programStatusWritten: string | undefined;
@@ -532,11 +531,15 @@ export abstract class TuiBase extends Container implements TUI {
 		return this.showHardwareCursor;
 	}
 
+	private hideCursor(): void {
+		if (!this.stopped && !this.shutdownSuspension) this.terminal.hideCursor();
+	}
+
 	setShowHardwareCursor(enabled: boolean): void {
 		if (this.showHardwareCursor === enabled) return;
 		this.showHardwareCursor = enabled;
 		if (!enabled) {
-			this.terminal.hideCursor();
+			this.hideCursor();
 		}
 		this.requestRender();
 	}
@@ -740,7 +743,7 @@ export abstract class TuiBase extends Container implements TUI {
 		if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
 			this.setFocus(component);
 		}
-		this.terminal.hideCursor();
+		this.hideCursor();
 		this.requestRender();
 
 		// Return handle for controlling this overlay
@@ -756,7 +759,7 @@ export abstract class TuiBase extends Container implements TUI {
 						const topVisible = this.getTopmostVisibleOverlay();
 						this.setFocus(topVisible?.component ?? entry.preFocus);
 					}
-					if (this.overlayStack.length === 0) this.terminal.hideCursor();
+					if (this.overlayStack.length === 0) this.hideCursor();
 					this.requestRender();
 				}
 			},
@@ -834,7 +837,7 @@ export abstract class TuiBase extends Container implements TUI {
 			const topVisible = this.getTopmostVisibleOverlay();
 			this.setFocus(topVisible?.component ?? overlay.preFocus);
 		}
-		if (this.overlayStack.length === 0) this.terminal.hideCursor();
+		if (this.overlayStack.length === 0) this.hideCursor();
 		this.requestRender();
 	}
 
@@ -884,7 +887,8 @@ export abstract class TuiBase extends Container implements TUI {
 		this.previousTerminalDeviceAttributes = this.terminal.onDeviceAttributes;
 		this.terminal.onDeviceAttributes = this.terminalDeviceAttributesHandler;
 		this.beforeTerminalStart();
-		this.terminal.start(
+		const session = startTerminalSession(
+			this.terminal,
 			(data) => this.handleTerminalInput(data),
 			() => this.requestRender(),
 		);
@@ -893,7 +897,7 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}
-		this.terminalStarted = true;
+		this.session = session;
 		// While stopped, a shell prompt or another program may have replaced the record.
 		this.writeProgramStatus(true);
 		// While stopped, another program the shell ran may have replaced the record.
@@ -905,10 +909,9 @@ export abstract class TuiBase extends Container implements TUI {
 		this.queryCellSize();
 		const { VOLT_TUI_PROFILE } = process.env;
 		if (VOLT_TUI_PROFILE === "1" && !tuiProfiles.has(this.terminal)) {
-			this.probe = TerminalProbe.for(this.terminal);
-			const profile = new TuiProfile(this, this.logDirectory, this.probe);
+			const profile = new TuiProfile(this, this.logDirectory, session.probe);
 			tuiProfiles.set(this.terminal, profile);
-			this.probe.start(this.terminal, (ms) => profile.roundTrip(ms));
+			session.probe.start(this.terminal, (ms) => profile.roundTrip(ms));
 		}
 		this.requestRender();
 	}
@@ -958,7 +961,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Report the command when it changed since the last report, or when `restate`; a clear only after a report. */
 	private writeProgramResume(restate: boolean): void {
-		if (!this.terminalStarted || this.shutdownSuspension) return;
+		if (!this.session || this.shutdownSuspension) return;
 		const resume = this.programResume;
 		const written = this.programResumeWritten;
 		const ownership = { pid: process.pid, time: Math.floor(Date.now() / 1000) };
@@ -988,7 +991,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Report the directory when it differs from the last report; without one, the process's own in place of a report. */
 	private writeWorkingDirectory(): void {
-		if (!this.terminalStarted || this.shutdownSuspension) return;
+		if (!this.session || this.shutdownSuspension) return;
 		const cwd = this.workingDirectory;
 		if (cwd === this.workingDirectoryWritten) return;
 		if (cwd === undefined) {
@@ -1013,7 +1016,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Write the status when it changed since the last report, or when `restate`; a clear only after a status was sent. */
 	private writeProgramStatus(restate: boolean): void {
-		if (!this.terminalStarted) return;
+		if (!this.session) return;
 		const written = this.programStatusWritten;
 		let sequence: string;
 		if (this.programStatus !== undefined) {
@@ -1029,7 +1032,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	setTerminalProgress(progress: TerminalProgress | undefined): void {
 		this.terminalProgress = progress;
-		if (this.terminalStarted && !this.shutdownSuspension && progress !== this.terminalProgressShown) {
+		if (this.session && !this.shutdownSuspension && progress !== this.terminalProgressShown) {
 			this.showTerminalProgress();
 		}
 	}
@@ -1058,23 +1061,21 @@ export abstract class TuiBase extends Container implements TUI {
 	quiesceForShutdown(): void {
 		if (this.stopped || this.shutdownSuspension) return;
 		this.shutdownSuspension = this.suspendRendering();
-		this.probe?.pause();
 		this.stopTerminalProgressKeepalive();
-		if (this.terminal instanceof ProcessTerminal) this.terminal.quiesceForShutdown();
+		this.session?.quiesce();
 	}
 
 	stop(options: TuiStopOptions = {}): void {
 		if (this.stopped) return;
 		this.stopped = true;
+		this.session?.beginRestoration();
 		if (this.shutdownSuspension) {
 			this.shutdownSuspension.release();
 			this.shutdownSuspension = undefined;
 			// Shutdown may have changed the final program status while writes were paused.
 			this.writeProgramStatus(false);
 		}
-		this.terminalStarted = false;
-		this.probe?.detach();
-		this.probe = undefined;
+		this.session = undefined;
 		tuiProfiles.get(this.terminal)?.stop();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
@@ -1214,12 +1215,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private handleTerminalInput(data: string): void {
-		// Custom terminals deliver complete sequences without ProcessTerminal's parser.
-		if (this.probe && isStatusReply(data)) {
-			this.probe.replied();
-			return;
-		}
-		if (this.shutdownSuspension) return;
+		if (this.stopped || this.shutdownSuspension) return;
 		if (this.consumeOsc11BackgroundResponse(data)) {
 			return;
 		}

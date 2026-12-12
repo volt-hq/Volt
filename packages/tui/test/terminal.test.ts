@@ -9,7 +9,7 @@ import {
 	parseKeyboardProtocolNegotiationSequence,
 	prepareTuiHandoff,
 	resolveEscapeTimeoutMs,
-	TerminalProbe,
+	terminalSession,
 } from "../src/terminal.ts";
 import { processStreams } from "./process-streams.ts";
 
@@ -129,7 +129,7 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	it("ignores late negotiation while draining and pops once per startup push", async (t) => {
 		t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 		const { terminal, send, writes, inputs } = startTerminal(t);
-		const probe = TerminalProbe.for(terminal);
+		const probe = terminalSession(terminal).probe;
 		probe.start(terminal, () => {});
 		try {
 			t.mock.timers.tick(250);

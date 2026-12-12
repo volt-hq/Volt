@@ -7,7 +7,8 @@ import {
 	performance,
 	type RecordableHistogram,
 } from "node:perf_hooks";
-import type { Terminal, TerminalProbe } from "./terminal.ts";
+import type { Terminal } from "./terminal.ts";
+import type { TerminalProbe } from "./terminal-session.ts";
 import type { TUI } from "./tui.ts";
 
 // A loader may hold a proxy that follows the active renderer across mode changes.
