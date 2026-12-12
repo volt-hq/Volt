@@ -5,8 +5,8 @@
 //   from docs.json. Docs not in the navigation are
 //   development-facing and never become site routes; links to them resolve to
 //   the GitHub repo.
-// - Rewrites relative .md links to /docs/<slug>/ routes; links that escape
-//   the published set point at the GitHub repo instead.
+// - Checks relative links against the checkout. Published docs stay local;
+//   repository files and directories link to their GitHub blob or tree.
 // - Copies the images/ directory to public/docs-images and rewrites image
 //   references (markdown and raw <img> HTML) to that absolute path, since
 //   relative paths break against trailing-slash routes.
@@ -16,16 +16,17 @@
 // packages/coding-agent/docs/docs.json stays the single source of truth for
 // navigation; this script has no nav configuration of its own.
 
-import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const siteRoot = fileURLToPath(new URL("..", import.meta.url));
-const docsSource = join(siteRoot, "..", "packages", "coding-agent", "docs");
+const repoRoot = join(siteRoot, "..");
+const docsSource = join(repoRoot, "packages", "coding-agent", "docs");
 const contentOut = join(siteRoot, "src", "content", "docs", "docs");
 const generatedOut = join(siteRoot, "src", "generated");
 
-const GITHUB_BLOB = "https://github.com/volt-hq/Volt/blob/main";
+const GITHUB_REPO = "https://github.com/volt-hq/Volt";
 
 const manifest = JSON.parse(readFileSync(join(docsSource, "docs.json"), "utf8"));
 
@@ -46,7 +47,7 @@ for (const { path: file, description } of docs) {
 }
 // index.md collapses to the folder route (/docs/), everything else is /docs/<name>.
 const slugFor = (file) => (basename(file, ".md") === "index" ? "docs" : `docs/${basename(file, ".md")}`);
-const knownSlugs = new Set(docs.map((item) => basename(item.path, ".md")));
+const publishedDocs = new Set(docs.map((item) => item.path));
 
 rmSync(contentOut, { recursive: true, force: true });
 mkdirSync(contentOut, { recursive: true });
@@ -55,19 +56,24 @@ mkdirSync(generatedOut, { recursive: true });
 const escapeYaml = (s) => `"${s.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
 function rewriteLink(target, sourceFile) {
-  // Leave absolute URLs, anchors, and non-markdown assets alone.
-  if (/^[a-z]+:/i.test(target) || target.startsWith("#")) return target;
-  const [path, anchor = ""] = target.split("#");
-  const suffix = anchor ? `#${anchor}` : "";
-  if (!path.endsWith(".md")) return target;
-  // Links that stay inside the docs directory become site routes.
-  if (!path.includes("/") || path.startsWith("./")) {
-    const name = basename(path, ".md");
-    if (knownSlugs.has(name)) return name === "index" ? `/docs/${suffix}` : `/docs/${name}/${suffix}`;
+  if (/^(?:[a-z][a-z0-9+.-]*:|[/#?])/i.test(target)) return target;
+
+  const url = new URL(target, pathToFileURL(join(docsSource, sourceFile)));
+  const file = fileURLToPath(url);
+  const repoPath = relative(repoRoot, file).split(sep).join("/");
+  if (repoPath === ".." || repoPath.startsWith("../") || isAbsolute(repoPath)) {
+    throw new Error(`${sourceFile}: link outside the repository: ${target}`);
   }
-  // Everything else (../../README.md, tla/…, cross-package paths) goes to GitHub.
-  const resolved = new URL(path, `${GITHUB_BLOB}/packages/coding-agent/docs/${sourceFile}`).href;
-  return `${resolved}${suffix}`;
+  const entry = statSync(file, { throwIfNoEntry: false });
+  if (!entry) throw new Error(`${sourceFile}: missing link target: ${target}`);
+
+  const docPath = relative(docsSource, file).split(sep).join("/");
+  const suffix = url.search + url.hash;
+  if (publishedDocs.has(docPath)) return `/${slugFor(docPath)}/${suffix}`;
+  if (docPath.startsWith("images/")) return `/docs-images/${docPath.slice("images/".length)}${suffix}`;
+
+  const path = repoPath.split("/").map(encodeURIComponent).join("/");
+  return `${GITHUB_REPO}/${entry.isDirectory() ? "tree" : "blob"}/main/${path}${suffix}`;
 }
 
 const sidebarEntries = new Map();
@@ -85,8 +91,15 @@ for (const { path: file, title: navTitle, description } of docs) {
   }
   title ??= basename(file, ".md");
 
-  body = body.replace(/\]\(([^)\s]+)\)/g, (m, target) => `](${rewriteLink(target, file)})`);
-  body = body.replace(/(\]\(|src=")(?:\.\/)?images\//g, "$1/docs-images/");
+  // Skip code examples, including JavaScript calls like `tools["name"](args)`.
+  body = body.replace(
+    /(`+|~{3,})[\s\S]*?\1|\]\(([^)\s]+)\)|src="((?:\.\/)?images\/[^"\n]+)"/g,
+    (match, code, target, image) => {
+      if (code) return match;
+      if (image) return `src="${rewriteLink(image, file)}"`;
+      return `](${rewriteLink(target, file)})`;
+    },
+  );
 
   const frontmatter = `---\ntitle: ${escapeYaml(title)}\ndescription: ${escapeYaml(description.trim())}\n---\n\n`;
   writeFileSync(join(contentOut, file), frontmatter + body);

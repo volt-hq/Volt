@@ -27,12 +27,14 @@ the MIT License.
 ```bash
 npm install --ignore-scripts
 npm run dev        # syncs docs, then serves at localhost:4321
-npm run build      # syncs docs, builds to dist/, then checks rendered text spacing
+npm run build      # syncs docs, builds to dist/, then checks spacing and doc links
 ```
 
 The spacing regression checks run against the production HTML, where whitespace
 compression can remove separators around inline links and code. After a build,
 rerun them with `node --test test/spacing.test.mjs` from this directory.
+
+`npm run sync-docs` checks relative Markdown link targets against the checkout. Published pages and images stay on the site; links to repository files and directories open on GitHub. Run `node --test test/docs-links.test.mjs` to test link generation without building the site.
 
 Docs edits go in `packages/coding-agent/docs/`; re-run `npm run sync-docs` (or restart dev) to pick them up. Add each new page to `docs.json` with a `title`, `path`, and unique `description`. Starlight uses the description for search snippets and link previews.
 
