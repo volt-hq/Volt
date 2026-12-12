@@ -94,8 +94,13 @@ const structuredData = JSON.stringify({
 
     {
       post.data.tags.length > 0 && (
-        <footer class="post-tags" aria-label="Tags">
-          {post.data.tags.map((tag) => <span>{tag}</span>)}
+        <footer class="post-footer">
+          {post.data.tags.includes("diary") && (
+            <p class="diary-note">I write my diary entries myself. I use AI to help edit them.</p>
+          )}
+          <div class="post-tags" role="group" aria-label="Tags">
+            {post.data.tags.map((tag) => <span>{tag}</span>)}
+          </div>
         </footer>
       )
     }
