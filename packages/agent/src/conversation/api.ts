@@ -271,6 +271,14 @@ export interface ConversationPolicy {
 		context: AgentLoopNextActionContext,
 		signal: AbortSignal,
 	) => AgentLoopNextAction | undefined | Promise<AgentLoopNextAction | undefined>;
+	/** Host-only projection, after replay and optional inputs. Not used for summaries. */
+	readonly providerPrefix?: (request: {
+		readonly model: Model<Api>;
+		readonly state: ConversationState;
+		readonly context: Context;
+		readonly authority: AgentRequestAuthority;
+		readonly dropEntryId: string | undefined;
+	}) => Context["providerPrefix"];
 	/** Adds optional request-local messages after the delivered input committed. */
 	readonly requestBoundary?: (
 		boundary: ConversationRequestBoundary,

@@ -48,6 +48,7 @@ import { worktreeCallConflict } from "../tools/worktree.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
 import type { SessionJobs } from "./jobs.ts";
 import { subagentDetailsForAbortedCall } from "./lifecycle.ts";
+import { prefixOverhead, projectProviderPrefix } from "./provider-policy.ts";
 import type { SessionRetry } from "./retry-policy.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
 
@@ -291,8 +292,23 @@ export class SessionTurnPolicy {
 				this.host.assertActive();
 				return reduceNextAction(context, this.nextActionPolicies(), signal);
 			},
-			requestBoundary: async (boundary, context, signal) =>
-				await this.host.extensionServices().collect(boundary, context, signal),
+			providerPrefix: (request) => projectProviderPrefix(this.host.tools(), request),
+			requestBoundary: async (boundary, context, signal) => {
+				const { model, state } = this.host.conversation();
+				const prefix =
+					model &&
+					boundary.batch &&
+					projectProviderPrefix(this.host.tools(), {
+						model,
+						state,
+						context,
+						authority: boundary.requestAuthority,
+						dropEntryId: undefined,
+					});
+				return await this.host
+					.extensionServices()
+					.collect(boundary, context, signal, prefixOverhead(context, prefix));
+			},
 			retry: (_error, attempt, message) => this.host.retry.delay(message, attempt),
 			compaction: (_usage, cause, check) => this.host.compactionDecision(cause, check),
 		};

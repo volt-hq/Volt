@@ -947,6 +947,7 @@ export class AgentSession {
 			thinkingLevel: () => this.thinkingLevel,
 			fastModeEnabled: () => this.fastModeEnabled,
 			systemPrompt: () => this.systemPrompt,
+			tools: () => this._tools,
 			messages: () => this.messages,
 			captureGenerationAssertion: (assertExternalAuthorityCurrent) =>
 				this._captureConversationGenerationAssertion(assertExternalAuthorityCurrent),

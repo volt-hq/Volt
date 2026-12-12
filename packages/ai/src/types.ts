@@ -152,6 +152,8 @@ export interface StreamOptions {
 	 * Return undefined to keep the payload unchanged.
 	 */
 	onPayload?: (payload: unknown, model: Model<Api>) => unknown | undefined | Promise<unknown | undefined>;
+	/** Discard the rejected snapshot and supply a current-authority check for active-only recovery. */
+	onProviderPrefixRejected?: () => () => boolean;
 	/**
 	 * Optional callback invoked after an HTTP response is received and before
 	 * its body stream is consumed.
@@ -179,7 +181,8 @@ export interface StreamOptions {
 	/**
 	 * Maximum retries of a request the provider rejected before streaming any of its response.
 	 * Only retryable failures (rate limits, overload, server, network, and timeout errors) retry.
-	 * Default: 0.
+	 * Default: 0 ordinary retries. An explicit prefix validation rejection allows one rebuilt
+	 * active-only send unless this limit is explicitly zero. That send consumes a retry.
 	 */
 	maxRetries?: number;
 	/**
@@ -500,7 +503,20 @@ export type ContextMessage =
 	| AssistantMessage
 	| ToolResultMessage;
 
+/** A wire-only alternative to the active prompt and tools. Never used for execution. */
+export interface ProviderPrefix {
+	readonly systemPrompt: string;
+	readonly tools: Tool[];
+	readonly controls: readonly {
+		/** Index of a retained assistant in Context.messages, or messages.length. */
+		readonly before: number;
+		readonly instructions: string;
+		readonly active: readonly string[];
+	}[];
+}
+
 export interface Context {
+	providerPrefix?: ProviderPrefix;
 	systemPrompt?: string;
 	messages: ContextMessage[];
 	tools?: Tool[];

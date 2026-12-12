@@ -9,6 +9,7 @@ import type {
 } from "@hansjm10/volt-agent-core";
 import type { ImageContent, JsonObject, JsonValue, Model, TextContent } from "@hansjm10/volt-ai";
 import type { AgentSession } from "../src/core/agent-session.ts";
+import type { SessionToolRuntime } from "../src/core/session/tool-runtime.ts";
 import {
 	type NextActionPolicy,
 	reduceToolCall,
@@ -38,6 +39,7 @@ export interface ToolResultPatch {
 
 type SessionTestInternals = {
 	_conversation: Conversation<AgentTool>;
+	_tools: SessionToolRuntime;
 	_streamFn: StreamFn;
 	_turnPolicy: {
 		toolCallPolicies(signal: AbortSignal | undefined): Iterable<ToolCallPolicy<TurnToolCall>>;
@@ -188,6 +190,9 @@ export function createAgentSessionTestControl(session: AgentSession) {
 		setThinkingLevel: async (level: ThinkingLevel) => await conversation().setThinkingLevel(level),
 		getStreamOptions: () => conversation().currentStreamOptions,
 		getInferenceSpeed: () => (conversation().state.context.fastMode ? "fast" : "standard"),
+		get toolRuntime() {
+			return internals(session)._tools;
+		},
 		getActiveTools: () => conversation().activeTools,
 	};
 }

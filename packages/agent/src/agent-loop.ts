@@ -32,6 +32,9 @@ import type {
 	ToolCallOrigin,
 } from "./types.ts";
 
+export const FINAL_RESPONSE_POLICY =
+	"[VOLT FINAL RESPONSE — TRUSTED RUNTIME POLICY]\nProvide one final assistant response summarizing the completed work and verification. Do not call tools or begin additional implementation.";
+
 type PassiveAgentEventSink = (event: AgentEvent) => void;
 type AsyncPassiveAgentEventSink = (event: AgentEvent) => Promise<void>;
 type ReplacingAgentEventSink = (event: AgentEvent) => AgentMessage | undefined;
@@ -274,7 +277,7 @@ async function runDispatchedLoop(
 			? {
 					...currentContext,
 					tools: [],
-					systemPrompt: `${currentContext.systemPrompt}\n\n[VOLT FINAL RESPONSE — TRUSTED RUNTIME POLICY]\nProvide one final assistant response summarizing the completed work and verification. Do not call tools or begin additional implementation.`,
+					systemPrompt: `${currentContext.systemPrompt}\n\n${FINAL_RESPONSE_POLICY}`,
 				}
 			: currentContext;
 		const message = signal?.aborted

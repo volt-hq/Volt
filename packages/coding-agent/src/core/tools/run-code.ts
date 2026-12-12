@@ -191,6 +191,13 @@ const RESULT_SHAPES = new Map([
  * connected, so connecting a server does not change it.
  */
 export function describeRunCode(sources: CodeModeBindingSources): string {
+	const { lines, shell } = runCodeBindings(sources);
+	const limits = shell ? `${LIMITS} ${shell}` : LIMITS;
+	if (lines.length === 0) return [INTRO, LANGUAGE, NO_TOOLS, OUTPUT, limits, STORE].join("\n\n");
+	return [INTRO, LANGUAGE, `${CALLS}:\n${lines.join("\n")}`, ERRORS, OUTPUT, limits, STORE].join("\n\n");
+}
+
+export function runCodeBindings(sources: CodeModeBindingSources) {
 	const bindings = computeCodeModeBindings({ ...sources, mcpTools: [] });
 	const trusted = new Set(sources.activeTools.flatMap((tool) => (tool.kind === "builtin" ? [tool.name] : [])));
 	const shaped = new Set<string>();
@@ -208,9 +215,7 @@ export function describeRunCode(sources: CodeModeBindingSources): string {
 	if (plain.length > 0)
 		lines.push(`- ${plain.map((name) => codeModeCallExpression([name])).join(", ")}: Promise<string>`);
 	if (codeModeCallsMcpTools(sources)) lines.push(MCP_LINE);
-	const limits = shaped.has("bash") ? `${LIMITS} ${SHELL}` : LIMITS;
-	if (lines.length === 0) return [INTRO, LANGUAGE, NO_TOOLS, OUTPUT, limits, STORE].join("\n\n");
-	return [INTRO, LANGUAGE, `${CALLS}:\n${lines.join("\n")}`, ERRORS, OUTPUT, limits, STORE].join("\n\n");
+	return { lines, shell: shaped.has("bash") ? SHELL : undefined };
 }
 
 /** The description of the registered tool, before a session stages the one that lists its bindings. */

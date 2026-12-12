@@ -45,14 +45,77 @@ export interface BuildSystemPromptOptions {
 	skills?: Skill[];
 }
 
+export function toolGuidance({ selectedTools, toolSnippets, promptGuidelines }: BuildSystemPromptOptions) {
+	// Build tools list based on selected tools.
+	// A tool appears in Available tools only when the caller provides a one-line snippet.
+	const tools = selectedTools || ["read", "bash", "edit", "write", "web_search", "web_fetch"];
+	const visibleTools = tools.filter((name) => !!toolSnippets?.[name]);
+	const toolsList =
+		visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets![name]}`).join("\n") : "(none)";
+
+	// Build guidelines based on which tools are actually available
+	const guidelinesList: string[] = [];
+	const guidelinesSet = new Set<string>();
+	const addGuideline = (guideline: string): void => {
+		if (guidelinesSet.has(guideline)) {
+			return;
+		}
+		guidelinesSet.add(guideline);
+		guidelinesList.push(guideline);
+	};
+
+	const hasBash = tools.includes("bash");
+	const hasGrep = tools.includes("grep");
+	const hasFind = tools.includes("find");
+	const hasLs = tools.includes("ls");
+
+	// File exploration guidelines
+	if (hasBash && !hasGrep && !hasFind && !hasLs) {
+		addGuideline("Use bash for file operations like ls, rg, find");
+	}
+
+	for (const guideline of promptGuidelines ?? []) {
+		const normalized = guideline.trim();
+		if (normalized.length > 0) {
+			addGuideline(normalized);
+		}
+	}
+
+	// Always include these
+	addGuideline(
+		'Write tests against observable behavior and public contracts, not implementation text; avoid source-content assertions like file.contains("SomeView(...)") unless the feature is a textual artifact.',
+	);
+	addGuideline("Be concise in your responses");
+	addGuideline("Show file paths clearly when working with files");
+
+	const guidelines = guidelinesList.map((g) => `- ${g}`).join("\n");
+
+	return {
+		available: `<available_tools>
+Available tools:
+${toolsList}
+</available_tools>`,
+		guidelines: `<active_tool_guidelines>
+Guidelines:
+${guidelines}
+</active_tool_guidelines>`,
+	};
+}
+
 /** Build the system prompt with tools, guidelines, and context */
 export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
+	return renderSystemPrompt(options, false);
+}
+
+export function invariantSystemPrompt(options: BuildSystemPromptOptions): string {
+	return renderSystemPrompt(options, true);
+}
+
+function renderSystemPrompt(options: BuildSystemPromptOptions, separateTools: boolean): string {
 	const {
 		customPrompt,
 		personality,
 		selectedTools,
-		toolSnippets,
-		promptGuidelines,
 		appendSystemPrompt,
 		cwd,
 		scratchDirectory,
@@ -113,50 +176,8 @@ export function buildSystemPrompt(options: BuildSystemPromptOptions): string {
 	const docsPath = getDocsPath();
 	const examplesPath = getExamplesPath();
 
-	// Build tools list based on selected tools.
-	// A tool appears in Available tools only when the caller provides a one-line snippet.
-	const tools = selectedTools || ["read", "bash", "edit", "write", "web_search", "web_fetch"];
-	const visibleTools = tools.filter((name) => !!toolSnippets?.[name]);
-	const toolsList =
-		visibleTools.length > 0 ? visibleTools.map((name) => `- ${name}: ${toolSnippets![name]}`).join("\n") : "(none)";
-
-	// Build guidelines based on which tools are actually available
-	const guidelinesList: string[] = [];
-	const guidelinesSet = new Set<string>();
-	const addGuideline = (guideline: string): void => {
-		if (guidelinesSet.has(guideline)) {
-			return;
-		}
-		guidelinesSet.add(guideline);
-		guidelinesList.push(guideline);
-	};
-
-	const hasBash = tools.includes("bash");
-	const hasGrep = tools.includes("grep");
-	const hasFind = tools.includes("find");
-	const hasLs = tools.includes("ls");
-	const hasRead = tools.includes("read");
-
-	// File exploration guidelines
-	if (hasBash && !hasGrep && !hasFind && !hasLs) {
-		addGuideline("Use bash for file operations like ls, rg, find");
-	}
-
-	for (const guideline of promptGuidelines ?? []) {
-		const normalized = guideline.trim();
-		if (normalized.length > 0) {
-			addGuideline(normalized);
-		}
-	}
-
-	// Always include these
-	addGuideline(
-		'Write tests against observable behavior and public contracts, not implementation text; avoid source-content assertions like file.contains("SomeView(...)") unless the feature is a textual artifact.',
-	);
-	addGuideline("Be concise in your responses");
-	addGuideline("Show file paths clearly when working with files");
-
-	const guidelines = guidelinesList.map((g) => `- ${g}`).join("\n");
+	const hasRead = !selectedTools || selectedTools.includes("read");
+	const guidance = separateTools ? undefined : toolGuidance(options);
 
 	let prompt = `You are Volt, an expert coding assistant operating inside a coding-agent harness. You help users understand, modify, test, and maintain software using the tools available in this session.
 
@@ -180,12 +201,13 @@ ${getPersonalityPrompt(personality)}
 ${SCOPE_AND_FAILURE_CONTAINMENT_POLICY}
 </scope_and_failure_containment>
 
-<available_tools>
-Available tools:
-${toolsList}
-</available_tools>
+${
+	guidance
+		? `${guidance.available}
 
-In addition to the tools above, you may have access to other custom tools depending on the project. Use only tools that are actually available in this session, and use each tool according to its schema and guidance.
+In addition to the tools above, you may have access to other custom tools depending on the project. Use only tools that are actually available in this session, and use each tool according to its schema and guidance.`
+		: "Tool definitions describe capabilities, not grants. Follow the latest host mode and tool selection."
+}
 
 <workflow>
 - ${ACTIONABLE_REQUEST_POLICY}
@@ -197,10 +219,7 @@ In addition to the tools above, you may have access to other custom tools depend
 - Report what changed, where, and what was verified. Keep final answers concise.
 </workflow>
 
-<active_tool_guidelines>
-Guidelines:
-${guidelines}
-</active_tool_guidelines>
+${guidance?.guidelines ?? ""}
 
 <tool_use>
 - Read before editing. Use code intelligence when available for definitions, references, diagnostics, renames, and quick fixes.

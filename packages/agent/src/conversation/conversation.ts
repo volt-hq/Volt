@@ -260,6 +260,7 @@ interface TurnRun {
 }
 
 interface RecordedRequest {
+	readonly planning: ConversationState["planning"];
 	readonly model: Model<Api>;
 	readonly context: Context;
 	readonly options: SimpleStreamOptions;
@@ -2003,7 +2004,12 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 							signal,
 						);
 						if (signal?.aborted) return createAbortedAssistantStream(admittedModel);
-						if (this.foldState.context !== state.context || epoch !== this.configurationEpoch) continue;
+						if (
+							this.foldState.context !== state.context ||
+							this.foldState.planning !== state.planning ||
+							epoch !== this.configurationEpoch
+						)
+							continue;
 					}
 					const include =
 						optional !== undefined &&
@@ -2018,9 +2024,34 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 								: admitted.messages,
 						),
 					};
+					if (prepared && this.policy.providerPrefix && this.streamOptions.cacheRetention !== "none") {
+						const prefix = this.policy.providerPrefix({
+							model: admittedModel,
+							state,
+							context: admitted,
+							authority: prepared.boundary.requestAuthority,
+							dropEntryId: run.dropEntryId,
+						});
+						if (prefix) admitted.providerPrefix = prefix;
+					}
 					settle(include);
 					const options = this.requestOptions(state, signal, loopOptions);
 					this.recordRequest(admittedModel, admitted, options, state, epoch);
+					if (admitted.providerPrefix) {
+						const recorded = this.lastRequest;
+						options.onProviderPrefixRejected = () => {
+							if (this.lastRequest === recorded) this.lastRequest = undefined;
+							// Optional input was a single-use admission. Do not replay it after settlement.
+							return () =>
+								!include &&
+								!signal?.aborted &&
+								run.request === prepared &&
+								this.foldState.context === state.context &&
+								this.foldState.planning === state.planning &&
+								this.configurationEpoch === epoch &&
+								this.requestBatch === batch;
+						};
+					}
 					return this.baseStream(admittedModel, admitted, options);
 				} finally {
 					settle(false);
@@ -2096,6 +2127,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	): void {
 		const { signal: _signal, onPayload: _onPayload, onResponse: _onResponse, ...replayOptions } = options;
 		this.lastRequest = {
+			planning: state.planning,
 			model,
 			context: {
 				...context,
@@ -2784,6 +2816,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		if (!isPrefix(target.messages, context.messages)) return "branch_changed";
 		if (
 			target.configurationEpoch !== this.configurationEpoch ||
+			(target.context.providerPrefix !== undefined && target.planning !== this.foldState.planning) ||
 			target.modelRef !== `${context.model?.provider}/${context.model?.modelId}` ||
 			target.thinkingLevel !== context.thinkingLevel ||
 			target.fastMode !== context.fastMode
