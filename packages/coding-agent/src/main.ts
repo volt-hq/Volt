@@ -1085,7 +1085,9 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exitCode = 1;
 		return;
 	}
-	if (requestedSessionName) {
+	// Leave a new log empty until the SDK applies startup defaults. Rename existing sessions before model validation.
+	const deferSessionName = sessionManagerOwner.current.getOrdinal() === 0;
+	if (requestedSessionName && !deferSessionName) {
 		try {
 			await sessionManagerOwner.current.logWriter.appendSessionInfo(requestedSessionName);
 		} catch (error) {
@@ -1297,6 +1299,7 @@ export async function main(args: string[], options?: MainOptions) {
 	time("openStartupConversation");
 	await runWithOwnedConversationHost(host, async (transferRuntime) => {
 		const { services, session } = conversation;
+		if (requestedSessionName && deferSessionName) await session.setSessionName(requestedSessionName);
 		const { settingsManager, modelRegistry, resourceLoader } = services;
 		applyHttpProxySettings(settingsManager.getGlobalSettings().httpProxy);
 		configureHttpDispatcher(settingsManager.getHttpIdleTimeoutMs());

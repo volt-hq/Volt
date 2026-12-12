@@ -5,6 +5,7 @@ import {
 	type Message,
 	type Model,
 	type PromptCacheRefresher,
+	supportsFastInference,
 	type ToolArgumentLimits,
 } from "@hansjm10/volt-ai";
 import { getAgentDir } from "../config.ts";
@@ -445,7 +446,9 @@ async function createAgentSessionWithTrackedResources(
 		}
 	}
 
-	// Check if session has existing branch state to restore, including message-free durable policy.
+	// Check before startup options (such as Plan mode) add entries. A resumed branch or a
+	// seeded handoff owns its Fast policy, even when off is implicit in the log.
+	const freshSession = sessionManager.getOrdinal() === 0;
 	let planning = branchPlanningState(sessionManager.getConversationState().planning);
 	if (options.agentMode !== undefined && planning.mode !== options.agentMode) {
 		await sessionManager.logWriter.appendPlanningState({ ...planning, mode: options.agentMode });
@@ -698,6 +701,15 @@ async function createAgentSessionWithTrackedResources(
 	}
 	if (options.thinkingLevel !== undefined || !hasThinkingEntry) {
 		await sessionManager.logWriter.appendThinkingLevelChange(thinkingLevel);
+	}
+	if (
+		freshSession &&
+		!isSubagentRuntime &&
+		settingsManager.getDefaultFastMode() &&
+		model &&
+		supportsFastInference(model)
+	) {
+		await sessionManager.logWriter.appendFastModeChange(true);
 	}
 
 	const gitContextProvider = options.gitContextProvider ?? new GitContextProvider(cwd);

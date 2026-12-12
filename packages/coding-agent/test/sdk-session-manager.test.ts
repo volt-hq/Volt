@@ -349,6 +349,57 @@ describe("createAgentSession session manager defaults", () => {
 		await session.waitForClosed();
 	});
 
+	it("starts supported sessions with the saved Fast default without changing existing branches", async () => {
+		const model = getModel("openai", "gpt-5.4")!;
+		const open = async (sessionManager?: SessionManager) => {
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				model,
+				sessionManager,
+				agentMode: "plan",
+				resourceLoader: createTestResourceLoader(),
+				disableMcp: true,
+			});
+			sessions.push(session);
+			return session;
+		};
+		const original = await open();
+		const ref = original.sessionRef!;
+		expect(original.fastModeEnabled).toBe(false);
+		original.dispose();
+		await original.waitForClosed();
+
+		const settings = SettingsManager.create(cwd, agentDir);
+		settings.setDefaultFastMode(true);
+		await settings.flush();
+		const fresh = await open();
+		expect(fresh.fastModeEnabled).toBe(true);
+		expect(fresh.sessionManager.getBranch().filter((entry) => entry.type === "fast_mode_change")).toHaveLength(1);
+		expect((await open(await SessionManager.open(ref))).fastModeEnabled).toBe(false);
+
+		const seeded = SessionManager.inMemory(cwd);
+		await seeded.logWriter.appendFastModeChange(false);
+		expect((await open(seeded)).fastModeEnabled).toBe(false);
+		settings.setDefaultFastMode(false);
+		await settings.flush();
+		expect((await open()).fastModeEnabled).toBe(false);
+		expect(fresh.fastModeEnabled).toBe(true);
+	});
+
+	it("does not enable Fast on an unsupported startup model", async () => {
+		const { session } = await createAgentSession({
+			cwd,
+			agentDir,
+			model: getModel("anthropic", "claude-haiku-4-5")!,
+			settingsManager: SettingsManager.inMemory({ defaultFastMode: true }),
+			resourceLoader: createTestResourceLoader(),
+			disableMcp: true,
+		});
+		sessions.push(session);
+		expect(session.fastModeEnabled).toBe(false);
+	});
+
 	it("persists a model policy when Fast mode is pre-seeded for a new session", async () => {
 		const faux = createFauxProvider({
 			models: [

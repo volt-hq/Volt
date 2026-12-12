@@ -243,6 +243,7 @@ export interface IntentContext {
 export interface IntentState {
 	readonly isReviewDiscussion?: boolean;
 	readonly isBusy?: boolean;
+	readonly operation?: AgentSession["operation"];
 	readonly isStreaming: boolean;
 	readonly isCompacting: boolean;
 	readonly model?: Model<Api>;
