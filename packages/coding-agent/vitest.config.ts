@@ -4,9 +4,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { configDefaults, defineConfig } from "vitest/config";
 
-const testAgentDir = join(tmpdir(), `volt-coding-agent-vitest-${randomUUID()}`);
-// The global setup bundles the session-store worker here; the --import hook loads it for source-mode store workers.
-const sessionStoreWorkerBundle = `${testAgentDir}-session-store-worker.mjs`;
+const testRun = `volt-coding-agent-vitest-${randomUUID()}`;
+const testAgentDir = join(tmpdir(), testRun);
+// Match the depth of dist/core/npm so the bundled CLI can resolve package-relative native assets.
+const testBundleDir = fileURLToPath(new URL(`./.vitest/bundles/${testRun}`, import.meta.url));
 const sessionStoreWorkerRedirect = new URL("./test/session-store-worker-redirect.mjs", import.meta.url).href;
 const aiSrcIndex = fileURLToPath(new URL("../ai/src/index.ts", import.meta.url));
 const aiSrcOAuth = fileURLToPath(new URL("../ai/src/oauth.ts", import.meta.url));
@@ -33,7 +34,7 @@ export default defineConfig({
 		env: {
 			VOLT_CODING_AGENT_DIR: testAgentDir,
 			VOLT_CODING_AGENT_SESSION_DIR: "",
-			VOLT_TEST_SESSION_STORE_WORKER: sessionStoreWorkerBundle,
+			VOLT_TEST_BUNDLE_DIR: testBundleDir,
 			// Reviews keep private diagnostics by default; tests that check them opt in.
 			VOLT_REVIEW_PRIVATE_DIAGNOSTICS: "0",
 		},
