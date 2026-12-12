@@ -287,12 +287,22 @@ describe("the TUI's input as intents", () => {
 		await turn.started;
 		await runsTurn(tui);
 		// The command runs while the turn does; its entry waits for the turn to settle.
-		submit(tui, "!printf 'beside\\n'");
-		await vi.waitFor(() => expect(tui.store.value("bash")).toMatchObject({ exitCode: 0 }));
-		await waitForScreen(tui, "$ printf", "beside");
-		expect(session.messages.some((message) => message.role === "bashExecution")).toBe(false);
-
-		turn.release();
+		try {
+			submit(tui, "!printf 'beside\\n'");
+			// Shell startup on Windows can exceed the default one-second wait.
+			const completed = await vi.waitUntil(
+				() => {
+					const state = tui.store.value("bash");
+					return state?.kind === "bash" && state.exitCode !== undefined && state;
+				},
+				{ timeout: 10_000 },
+			);
+			expect(completed.exitCode).toBe(0);
+			await waitForScreen(tui, "$ printf", "beside");
+			expect(session.messages.some((message) => message.role === "bashExecution")).toBe(false);
+		} finally {
+			turn.release();
+		}
 		await vi.waitFor(() => expect(session.messages.at(-1)).toMatchObject({ role: "bashExecution" }));
 		await vi.waitFor(() => expect(tui.store.value("bash")).toBeUndefined());
 		const shown = await screen(tui);
