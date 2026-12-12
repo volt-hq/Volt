@@ -13,6 +13,8 @@ Volt supports subscription-based providers via OAuth and API key providers via e
 
 ## Subscriptions
 
+For a walkthrough, see [Sign in, select a model, and check subscription usage](subscriptions.md).
+
 Use `/login` in interactive mode, then select a provider:
 
 - ChatGPT Plus/Pro (Codex)

@@ -2,6 +2,8 @@
 
 Volt saves conversations as sessions so you can continue work, branch from earlier turns, and revisit previous paths.
 
+To join a live terminal session from another device, see [Continue a coding session on your iPhone](iphone.md).
+
 ## Session Storage
 
 Volt stores the sessions of every working directory in one SQLite database, `~/.volt/agent/sessions/sessions.sqlite`. When it creates a session, it records the session's directory by its real path, so a session started through a symlink belongs to the link's target. A custom `--session-dir` (or `VOLT_CODING_AGENT_SESSION_DIR`, or the `sessionDir` setting) contains its own `sessions.sqlite`. This SQLite database is the live authoritative store; sessions are addressed by stable IDs instead of live files.
