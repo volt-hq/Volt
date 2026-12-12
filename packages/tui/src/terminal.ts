@@ -254,6 +254,32 @@ export function terminalSession(terminal: Terminal): TerminalSession {
 	return session;
 }
 
+/** Keep the adapter's own drain available for release without replacing methods on caller-owned objects. */
+const sessionTerminals = new WeakMap<TerminalSession, Terminal>();
+
+export function terminalForTui(terminal: Terminal): Terminal {
+	if (terminal instanceof ProcessTerminal) return terminal;
+	const session = terminalSession(terminal);
+	const existing = sessionTerminals.get(session);
+	if (existing) return existing;
+
+	const drainInput = (maxMs = 1000, idleMs = 50) => session.drainInput(maxMs, idleMs, terminal);
+	const view = new Proxy(terminal, {
+		get(target, key) {
+			if (key === "drainInput") return drainInput;
+			const value: unknown = Reflect.get(target, key);
+			// Prototype methods need the real receiver for private fields. Instance fields
+			// include callbacks that must retain their identity across start and stop.
+			if (typeof value !== "function" || key === "constructor" || Object.hasOwn(target, key)) return value;
+			return value.bind(target);
+		},
+		set: (target, key, value) => Reflect.set(target, key, value),
+	});
+	sessions.set(view, session);
+	sessionTerminals.set(session, view);
+	return view;
+}
+
 /** ProcessTerminal filters before keyboard negotiation; custom adapters deliver complete sequences here. */
 export function startTerminalSession(
 	terminal: Terminal,
@@ -273,8 +299,7 @@ export function startTerminalSession(
 
 /** Stop probing and let an in-flight reply arrive before giving another program stdin. */
 export function prepareTuiHandoff(terminal: Terminal): Promise<void> {
-	if (terminal instanceof ProcessTerminal) return terminal.drainInput(1000, 0);
-	return terminalSession(terminal).handoff(terminal, 1000);
+	return terminalForTui(terminal).drainInput(1000, 0);
 }
 
 /**

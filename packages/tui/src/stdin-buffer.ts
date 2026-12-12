@@ -364,19 +364,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		if (this.statusPrefix) {
 			const candidate = this.statusPrefix + str;
 			if (STATUS_PREFIX.test(candidate)) {
-				this.statusPrefix = candidate;
-				// After an already dispatched Escape, '[' or '[0' may be ordinary typing.
-				// Don't hold those keys indefinitely on terminals that never reply.
-				if (this.carriedLength && this.pendingStatus?.() === "active") {
-					this.timeout = setTimeout(() => {
-						this.timeout = null;
-						if (this.pendingStatus?.() === "draining") return;
-						const keys = this.statusPrefix.slice(this.carriedLength);
-						this.statusPrefix = "";
-						this.carriedLength = 0;
-						for (const key of keys) this.emitDataSequence(key);
-					}, this.timeoutMs);
-				}
+				this.holdStatusPrefix(candidate);
 				return;
 			}
 			const prefix = this.statusPrefix;
@@ -476,22 +464,37 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		if (this.buffer) this.scheduleFlush();
 	}
 
+	private holdStatusPrefix(prefix: string): void {
+		this.statusPrefix = prefix;
+		// After an already dispatched Escape, '[' or '[0' may be ordinary typing.
+		// Don't hold those keys indefinitely on terminals that never reply.
+		if (!this.carriedLength || prefix.length === this.carriedLength || this.pendingStatus?.() !== "active") return;
+		this.timeout = setTimeout(() => {
+			this.timeout = null;
+			if (this.pendingStatus?.() === "draining") return;
+			const keys = this.statusPrefix.slice(this.carriedLength);
+			this.statusPrefix = "";
+			this.carriedLength = 0;
+			for (const key of keys) this.emitDataSequence(key);
+		}, this.timeoutMs);
+	}
+
 	private scheduleFlush(): void {
 		const isEscapeKey = this.buffer === ESC || this.buffer.startsWith(ESC_PAIR);
 		this.timeout = setTimeout(
 			() => {
 				this.timeout = null;
 				const pending = this.pendingStatus?.();
-				// Dispatch a lone Escape on time, but remember it for a delayed reply.
-				// During a drain there is no key to dispatch and a separate deadline.
-				if (pending === "active" && this.buffer === ESC) {
-					this.statusPrefix = ESC;
-					this.carriedLength = 1;
-				} else if (pending && (!isEscapeKey || pending === "draining")) {
-					const prefix = this.buffer.startsWith(ESC_PAIR) ? this.buffer.slice(1) : this.buffer;
+				if (pending) {
+					const pair = this.buffer.startsWith(ESC_PAIR);
+					const prefix = pair ? this.buffer.slice(1) : this.buffer;
 					if (STATUS_PREFIX.test(prefix)) {
-						this.statusPrefix = prefix;
+						// Dispatch the key intact, but its final Escape may also start a delayed reply.
+						const dispatch = pending === "active" && isEscapeKey;
 						this.buffer = "";
+						this.carriedLength = dispatch ? 1 : 0;
+						this.holdStatusPrefix(prefix);
+						if (dispatch) this.emitDataSequence(pair ? ESC_PAIR : ESC);
 						return;
 					}
 				}

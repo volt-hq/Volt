@@ -352,6 +352,93 @@ describe("TUI responsiveness profile", () => {
 		});
 	}
 
+	it("keeps custom shell input attached through the reply and restarts quiet time on late keys", async (t) => {
+		const { directory, terminal } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const drain = t.mock.method(terminal, "drainInput");
+		const writes = t.mock.method(terminal, "write", (_data: string) => {});
+		const queries = () => writes.mock.calls.filter((call) => call.arguments[0] === "\x1b[5n").length;
+		const seen: string[] = [];
+		ui.addInputListener((key) => {
+			seen.push(key);
+		});
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 1);
+			const shell = ui.terminal.drainInput();
+			assert.equal(ui.terminal.drainInput(), shell);
+			assert.equal(prepareTuiHandoff(terminal), shell);
+			terminal.sendInput("x");
+			t.mock.timers.tick(200);
+			await Promise.resolve();
+			assert.equal(drain.mock.callCount(), 0);
+			terminal.sendInput("\x1b[0n");
+			t.mock.timers.tick(49);
+			terminal.sendInput("\x1b[97;1:3u");
+			t.mock.timers.tick(49);
+			await Promise.resolve();
+			assert.equal(drain.mock.callCount(), 0);
+			assert.equal(queries(), 1);
+			t.mock.timers.tick(1);
+			await shell;
+			assert.equal(drain.mock.callCount(), 1);
+			assert.deepEqual(seen, []);
+			ui.stop();
+			ui.start();
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 2);
+		} finally {
+			ui.stop();
+		}
+	});
+
+	it("bounds a custom shell drain even when it supersedes a pending editor handoff", async (t) => {
+		const { directory, terminal } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const drain = t.mock.method(terminal, "drainInput");
+		t.mock.method(terminal, "write", (_data: string) => {});
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			const editor = prepareTuiHandoff(ui.terminal);
+			const shell = ui.terminal.drainInput(100);
+			t.mock.timers.tick(99);
+			await Promise.resolve();
+			assert.equal(drain.mock.callCount(), 0);
+			t.mock.timers.tick(1);
+			await Promise.all([editor, shell]);
+			assert.equal(drain.mock.callCount(), 1);
+			assert.equal(drain.mock.calls[0]!.arguments[0], 0);
+		} finally {
+			ui.stop();
+		}
+	});
+
+	it("pauses probes before a custom adapter begins an asynchronous shell drain", async (t) => {
+		const { directory, terminal } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const release = Promise.withResolvers<void>();
+		const drain = t.mock.method(terminal, "drainInput", () => release.promise);
+		const writes = t.mock.method(terminal, "write", (_data: string) => {});
+		ui.start();
+		try {
+			const shell = ui.terminal.drainInput();
+			t.mock.timers.tick(250);
+			await Promise.resolve();
+			assert.equal(drain.mock.callCount(), 1);
+			assert.ok(!writes.mock.calls.some((call) => call.arguments[0] === "\x1b[5n"));
+			release.resolve();
+			await shell;
+		} finally {
+			release.resolve();
+			ui.stop();
+		}
+	});
+
 	it("orders final windows after a blocked append across renderers", async (t) => {
 		const { directory, terminal, file } = setup(t);
 		t.mock.timers.enable({ apis: ["setInterval"] });
@@ -466,7 +553,7 @@ describe("TUI responsiveness profile", () => {
 			assert.equal(samples, replies);
 		});
 
-		it(`recognizes the delayed tail of ${JSON.stringify(reply)} after dispatching Escape`, (t) => {
+		it(`recognizes the delayed tail of ${JSON.stringify(reply)} after a single or paired Escape`, (t) => {
 			const { directory } = setup(t);
 			const { send, queries } = processStreams(t);
 			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
@@ -478,14 +565,17 @@ describe("TUI responsiveness profile", () => {
 			ui.start();
 			try {
 				t.mock.timers.tick(250);
-				send("\x1b");
-				t.mock.timers.tick(150);
-				assert.deepEqual(seen, ["\x1b"]);
-				send("[");
-				send(`${reply.slice(2)}x`);
-				assert.deepEqual(seen, ["\x1b", "x"]);
-				t.mock.timers.tick(250);
-				assert.equal(queries(), 2);
+				for (const key of ["\x1b", "\x1b\x1b"]) {
+					const before = queries();
+					send(key);
+					t.mock.timers.tick(150);
+					assert.deepEqual(seen.splice(0), [key]);
+					send("[");
+					send(`${reply.slice(2)}x`);
+					assert.deepEqual(seen.splice(0), ["x"]);
+					t.mock.timers.tick(250);
+					assert.equal(queries(), before + 1);
+				}
 			} finally {
 				ui.stop();
 			}
@@ -526,6 +616,20 @@ describe("TUI responsiveness profile", () => {
 			}
 		});
 	}
+
+	it("keeps a partial reply that arrived between the Escape pair and its timeout", (t) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const buffer = new StdinBuffer({ pendingStatus: () => "active", escapeTimeout: 10, timeout: 50 });
+		const keys: string[] = [];
+		buffer.on("data", (key) => keys.push(key));
+		buffer.process("\x1b\x1b");
+		buffer.process("[0");
+		t.mock.timers.tick(10);
+		assert.deepEqual(keys.splice(0), ["\x1b\x1b"]);
+		buffer.process("n");
+		assert.deepEqual(keys, ["\x1b[0n"]);
+		buffer.destroy();
+	});
 
 	it("replays ordinary typing after a timed-out Escape exactly once", (t) => {
 		t.mock.timers.enable({ apis: ["setTimeout"] });

@@ -15,7 +15,7 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import { startTerminalSession, type Terminal } from "./terminal.ts";
+import { startTerminalSession, type Terminal, terminalForTui } from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -464,7 +464,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	constructor(terminal: Terminal, showHardwareCursor?: boolean, logDirectory?: string) {
 		super();
-		this.terminal = terminal;
+		this.terminal = terminalForTui(terminal);
 		this.logDirectory =
 			logDirectory ?? process.env["VOLT_CODING_AGENT_DIR"] ?? path.join(os.homedir(), ".volt", "agent");
 		if (showHardwareCursor !== undefined) {

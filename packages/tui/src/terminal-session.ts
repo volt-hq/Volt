@@ -84,46 +84,24 @@ export class TerminalSession {
 
 	/** Replies still belong to this session after user input has been revoked. */
 	accept(sequence: string): boolean {
-		if (this.probe.consume(sequence)) {
+		if (this.probe.consume(sequence) || !this.acceptsInput) {
 			this.onData();
 			return false;
 		}
-		return this.acceptsInput;
+		return true;
 	}
 
 	onData(): void {
 		this.drain?.onData();
 	}
 
-	/** A custom adapter may detach its only reply callback as soon as drainInput is called. */
-	handoff(terminal: Terminal, maxMs: number): Promise<void> {
-		if (this.drain) return this.drain.promise;
-		const drain = this.startDrain(maxMs, 0);
-		if (this.probe.pendingMs === undefined) {
-			// Without a reply to wait for, release the adapter in the shortcut's turn.
-			drain.promise = terminal.drainInput(maxMs, 0);
-			return drain.promise;
-		}
-		const deadline = performance.now() + maxMs;
-		drain.promise = drain.promise.then(() => {
-			// A stop/restart while waiting must not detach the next renderer.
-			if (this.drain !== drain) return;
-			const remaining = Math.max(0, Math.ceil(deadline - performance.now()));
-			return terminal.drainInput(remaining, 0);
-		});
-		return drain.promise;
-	}
-
-	drainInput(maxMs: number, idleMs: number): Promise<void> {
-		if (this.drain && this.drain.idleMs >= idleMs) return this.drain.promise;
-		return this.startDrain(maxMs, idleMs).promise;
-	}
-
-	private startDrain(maxMs: number, idleMs: number): Drain {
-		// A shell exit supersedes an editor handoff, even if its promise has already settled.
-		// Never let a subsequent handoff weaken the shell's quiet period.
+	/** Keep the reply callback attached until the reply and requested quiet period, or the deadline. */
+	drainInput(maxMs: number, idleMs: number, adapter?: Terminal): Promise<void> {
+		// A shell exit supersedes an editor handoff, never the other way around.
 		const previous = this.drain;
+		if (previous && previous.idleMs >= idleMs) return previous.promise;
 		this.probe.pause();
+		const deadlineAt = performance.now() + maxMs;
 		const done = Promise.withResolvers<void>();
 		let idle: NodeJS.Timeout | undefined;
 		let finished = false;
@@ -135,17 +113,36 @@ export class TerminalSession {
 			if (!successor) this.probe.expirePending();
 			done.resolve(successor);
 		};
-		const deadline = setTimeout(finish, maxMs);
+		let expired = false;
+		const deadline = setTimeout(() => {
+			expired = true;
+			finish();
+		}, maxMs);
 		const onData = () => {
 			if (finished || this.probe.pendingMs !== undefined) return;
 			clearTimeout(idle);
 			if (idleMs === 0) finish();
 			else idle = setTimeout(finish, idleMs);
 		};
-		this.drain = { idleMs, promise: done.promise, onData, finish };
-		// Clear the old timers without expiring the reply the successor is waiting for.
-		previous?.finish(done.promise);
+		const drain = { idleMs, promise: done.promise, onData, finish };
+		this.drain = drain;
 		onData();
-		return this.drain;
+		if (adapter) {
+			// Custom adapters may detach immediately. The session already waited for quiet,
+			// so only pass on the remaining budget, with no second idle delay.
+			if (finished) {
+				// An editor shortcut without a pending reply releases input in the same turn.
+				drain.promise = adapter.drainInput(maxMs, 0);
+			} else {
+				drain.promise = done.promise.then(() => {
+					// A stop/restart or stronger drain must not detach the next renderer.
+					if (this.drain !== drain) return;
+					const remaining = expired ? 0 : Math.max(0, Math.ceil(deadlineAt - performance.now()));
+					return adapter.drainInput(remaining, 0);
+				});
+			}
+		}
+		previous?.finish(drain.promise);
+		return drain.promise;
 	}
 }
