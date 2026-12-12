@@ -393,6 +393,7 @@ export interface SettingsStorage {
 }
 
 export interface SettingsError {
+	kind: "warning" | "load" | "write";
 	scope: SettingsScope;
 	error: Error;
 }
@@ -606,7 +607,7 @@ export class SettingsManager {
 			return;
 		}
 		this.reportedMissingProfiles.add(profileName);
-		this.recordError("global", new Error(`Profile "${profileName}" was selected but is not defined`));
+		this.recordError("global", "warning", new Error(`Profile "${profileName}" was selected but is not defined`));
 	}
 
 	/** Re-merge effective settings from global, project, profile overlays, and session overrides */
@@ -766,11 +767,11 @@ export class SettingsManager {
 					}
 				}
 			}
-			for (const error of warnings) errors.push({ scope, error });
+			for (const error of warnings) errors.push({ kind: "warning", scope, error });
 			return { settings, error: null };
 		} catch (cause) {
 			const error = cause instanceof Error ? cause : new Error(String(cause));
-			errors.push({ scope, error });
+			errors.push({ kind: "load", scope, error });
 			return { settings: {}, error };
 		}
 	}
@@ -1038,9 +1039,9 @@ export class SettingsManager {
 		}
 	}
 
-	private recordError(scope: SettingsScope, error: unknown): void {
+	private recordError(scope: SettingsScope, kind: SettingsError["kind"], error: unknown): void {
 		const normalizedError = error instanceof Error ? error : new Error(String(error));
-		this.errors.push({ scope, error: normalizedError });
+		this.errors.push({ kind, scope, error: normalizedError });
 	}
 
 	private clearModifiedScope(scope: SettingsScope): void {
@@ -1060,9 +1061,14 @@ export class SettingsManager {
 	}
 
 	private enqueueWrite(scope: SettingsScope, task: () => void): void {
+		// A blocked save must reject the same flush() as a failed disk write.
+		const loadError = this.getLoadError(scope);
 		const write = this.writeQueue.then(() => {
 			if (scope === "project") {
 				this.assertProjectTrustedForWrite();
+			}
+			if (loadError) {
+				throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`, { cause: loadError });
 			}
 			task();
 			this.clearModifiedScope(scope);
@@ -1071,7 +1077,7 @@ export class SettingsManager {
 			if (this.writeWatermark === write) this.notifySettingsObservers();
 		});
 		this.writeQueue = write.catch((error) => {
-			this.recordError(scope, error);
+			this.recordError(scope, "write", error);
 		});
 		this.writeWatermark = write;
 		void write.catch(() => {});
@@ -1201,10 +1207,6 @@ export class SettingsManager {
 	private save(): void {
 		this.mergeEffectiveSettings(false);
 
-		if (this.globalSettingsLoadError) {
-			return;
-		}
-
 		const snapshotGlobalSettings = structuredClone(this.globalSettings);
 		const modifiedFields = new Set(this.modifiedFields);
 		const modifiedNestedFields = this.cloneModifiedNestedFields(this.modifiedNestedFields);
@@ -1228,11 +1230,7 @@ export class SettingsManager {
 	private saveProjectSettings(settings: Settings): void {
 		this.assertProjectTrustedForWrite();
 		this.projectSettings = structuredClone(settings);
-		this.mergeEffectiveSettings();
-
-		if (this.projectSettingsLoadError) {
-			return;
-		}
+		this.mergeEffectiveSettings(false);
 
 		const snapshotProjectSettings = structuredClone(this.projectSettings);
 		const modifiedFields = new Set(this.modifiedProjectFields);
@@ -1312,6 +1310,12 @@ export class SettingsManager {
 		await this.writeWatermark;
 	}
 
+	/** The scope's latest load failure, independent of whether its diagnostics were reported. */
+	getLoadError(scope: SettingsScope): Error | null {
+		return scope === "global" ? this.globalSettingsLoadError : this.projectSettingsLoadError;
+	}
+
+	/** Drain diagnostics for display. Use getLoadError() and flush() for load and write outcomes. */
 	drainErrors(): SettingsError[] {
 		const drained = [...this.errors];
 		this.errors = [];

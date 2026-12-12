@@ -650,6 +650,11 @@ export class DefaultPackageManager implements PackageManager {
 	}
 
 	async installAndPersist(source: string, options?: PackageInstallOptions): Promise<void> {
+		const scope = options?.local ? "project" : "global";
+		const loadError = this.settingsManager.getLoadError(scope);
+		if (loadError) {
+			throw new Error(`Host ${scope} settings could not be loaded; repair them and reload`, { cause: loadError });
+		}
 		await this.install(source, options);
 		this.addSourceToSettings(source, options);
 	}

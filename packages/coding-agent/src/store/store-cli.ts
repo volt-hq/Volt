@@ -38,6 +38,7 @@ import {
 	renderStoreShow,
 } from "./render.ts";
 import { resolveStoreSource } from "./resolver.ts";
+import { flushStoreSettings, type StoreContext } from "./settings.ts";
 import {
 	chooseStoreRemoveTarget,
 	chooseStoreUpdateTarget,
@@ -480,13 +481,8 @@ async function runShow(
 	return true;
 }
 
-async function runInstall(
-	options: StoreCommandOptions,
-	cwd: string,
-	agentDir: string,
-	settingsManager: SettingsManager,
-	packageManager: DefaultPackageManager,
-): Promise<boolean> {
+async function runInstall(options: StoreCommandOptions, agentDir: string, store: StoreContext): Promise<boolean> {
+	const { cwd, settingsManager, packageManager } = store;
 	const input = options.input;
 	if (!input) {
 		console.error(chalk.red("Missing store install source."));
@@ -543,19 +539,7 @@ async function runInstall(
 	}
 
 	await packageManager.installAndPersist(plan.source, { local: options.local, scripts });
-	await settingsManager.flush();
-	const settingsErrors = settingsManager.drainErrors();
-	if (settingsErrors.length > 0) {
-		const installedPath = packageManager.getInstalledPath(plan.source, scope);
-		for (const { scope: errorScope, error } of settingsErrors) {
-			console.error(chalk.yellow(`Warning (${errorScope} settings): ${error.message}`));
-		}
-		if (installedPath) {
-			console.error(chalk.yellow(`Package was installed at ${installedPath}, but settings persistence failed.`));
-		}
-		process.exitCode = 1;
-		return true;
-	}
+	await flushStoreSettings(store, plan);
 
 	const permissions = await reviewInstalledPermissions(
 		packageManager,
@@ -570,7 +554,7 @@ async function runInstall(
 		console.error(chalk.red("Could not find the installed package to review its permissions"));
 	if (permissions === "declined" || permissions === "failed" || permissions === "missing") {
 		await packageManager.removeAndPersist(plan.source, { local: options.local });
-		await settingsManager.flush();
+		await flushStoreSettings(store);
 		console.error(chalk.red(`Removed ${formatStoreInstallPlanTarget(plan)}: its permissions were not acknowledged`));
 		process.exitCode = 1;
 		return true;
@@ -580,12 +564,8 @@ async function runInstall(
 	return true;
 }
 
-async function runRemove(
-	options: StoreCommandOptions,
-	agentDir: string,
-	settingsManager: SettingsManager,
-	packageManager: DefaultPackageManager,
-): Promise<boolean> {
+async function runRemove(options: StoreCommandOptions, agentDir: string, store: StoreContext): Promise<boolean> {
+	const { packageManager } = store;
 	const input = options.input;
 	if (!input) {
 		console.error(chalk.red("Missing store remove source."));
@@ -633,15 +613,7 @@ async function runRemove(
 	const removed = await packageManager.removeAndPersist(target.actionSource ?? target.source, {
 		local: target.scope === "project",
 	});
-	await settingsManager.flush();
-	const settingsErrors = settingsManager.drainErrors();
-	if (settingsErrors.length > 0) {
-		for (const { scope: errorScope, error } of settingsErrors) {
-			console.error(chalk.yellow(`Warning (${errorScope} settings): ${error.message}`));
-		}
-		process.exitCode = 1;
-		return true;
-	}
+	await flushStoreSettings(store);
 	if (!removed) {
 		console.error(chalk.red(`No matching package found for ${input}`));
 		process.exitCode = 1;
@@ -651,13 +623,8 @@ async function runRemove(
 	return true;
 }
 
-async function runUpdate(
-	options: StoreCommandOptions,
-	cwd: string,
-	agentDir: string,
-	settingsManager: SettingsManager,
-	packageManager: DefaultPackageManager,
-): Promise<boolean> {
+async function runUpdate(options: StoreCommandOptions, agentDir: string, store: StoreContext): Promise<boolean> {
+	const { cwd, settingsManager, packageManager } = store;
 	const input = options.input;
 	if (!input) {
 		if (!(await confirmMutation({ yes: options.yes, action: "update" }))) {
@@ -763,6 +730,7 @@ async function runUpdate(
 	if (permissions === "declined" || permissions === "failed" || permissions === "missing") {
 		// The new pin was never configured: dropping its checkout leaves the installed pin as it was.
 		await packageManager.removeAndPersist(plan.source, { local });
+		await flushStoreSettings(store);
 		console.error(chalk.red(`Kept ${currentLabel}: the update's permissions were not acknowledged`));
 		process.exitCode = 1;
 		return true;
@@ -770,19 +738,7 @@ async function runUpdate(
 	// The new pin takes over the installed one's settings entry, and the installed pin's checkout goes.
 	packageManager.addSourceToSettings(plan.source, { local, scripts: "never", replace: target.source });
 	await packageManager.removeAndPersist(target.actionSource ?? target.source, { local });
-	await settingsManager.flush();
-	const settingsErrors = settingsManager.drainErrors();
-	if (settingsErrors.length > 0) {
-		const installedPath = packageManager.getInstalledPath(plan.source, target.scope);
-		for (const { scope: errorScope, error } of settingsErrors) {
-			console.error(chalk.yellow(`Warning (${errorScope} settings): ${error.message}`));
-		}
-		if (installedPath) {
-			console.error(chalk.yellow(`Package was installed at ${installedPath}, but settings persistence failed.`));
-		}
-		process.exitCode = 1;
-		return true;
-	}
+	await flushStoreSettings(store, plan);
 	console.log(chalk.green(`Updated ${currentLabel} to ${formatStoreInstallPlanTarget(plan)}`));
 	return true;
 }
@@ -877,6 +833,12 @@ export async function handleStoreCommand(
 		reportSettingsErrors(settingsManager, "store command");
 
 		const packageManager = new DefaultPackageManager({ cwd: projectCwd, agentDir, settingsManager });
+		const store: StoreContext = {
+			cwd: projectCwd,
+			packageManager,
+			settingsManager,
+			warn: (message) => console.error(chalk.yellow(`Warning: ${message}`)),
+		};
 		packageManager.setProgressCallback((event) => {
 			if (event.type === "start" && event.message) {
 				process.stdout.write(chalk.dim(`${formatStoreProgressMessage(event.source, event.message)}\n`));
@@ -887,11 +849,11 @@ export async function handleStoreCommand(
 			case "show":
 				return await runShow(options, projectCwd, agentDir, settingsManager);
 			case "install":
-				return await runInstall(options, projectCwd, agentDir, settingsManager, packageManager);
+				return await runInstall(options, agentDir, store);
 			case "remove":
-				return await runRemove(options, agentDir, settingsManager, packageManager);
+				return await runRemove(options, agentDir, store);
 			case "update":
-				return await runUpdate(options, projectCwd, agentDir, settingsManager, packageManager);
+				return await runUpdate(options, agentDir, store);
 		}
 	} catch (error: unknown) {
 		const message = error instanceof Error ? error.message : "Unknown store command error";

@@ -7,9 +7,9 @@
  * new permissions keeps the tracking install as it was.
  */
 
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import { DefaultPackageManager } from "../src/core/package-manager.ts";
@@ -256,9 +256,14 @@ describe("the TUI's /store", () => {
 		expect(settings.packages).toEqual([trackedGitSource]);
 	});
 
-	it("reviews the permissions of a package installed by a path relative to the cwd", async () => {
-		const { harness, tui } = await startTui(harnesses, {});
-		writeExtensionPackage(join(harness.tempDir, "packages", "rtk"), ["exec"]);
+	it("reviews a cwd-relative install and offers reload despite a project warning", async ({ onTestFinished }) => {
+		const project = mkdtempSync(join(tmpdir(), "volt-store-warning-"));
+		onTestFinished(() => rmSync(project, { recursive: true, force: true }));
+		mkdirSync(join(project, ".volt"));
+		writeFileSync(join(project, ".volt", "settings.json"), JSON.stringify({ prompts: "" }));
+		const { harness, tui } = await startTui(harnesses, {}, project);
+		const root = join(project, "packages", "rtk");
+		writeExtensionPackage(root, ["exec"]);
 		resolverMock.resolveStoreSource.mockImplementation(async (options) => ({
 			input: options.input,
 			source: "./packages/rtk",
@@ -272,8 +277,17 @@ describe("the TUI's /store", () => {
 		await choose(tui, "Yes");
 		await waitForScreen(tui, "Extension permissions", "exec: run commands");
 		await choose(tui, "Yes");
+		await waitForScreen(tui, "Reload to load the change?");
 		await choose(tui, "Later");
-		await waitForScreen(tui, "Installed");
+		const screen = await waitForScreen(
+			tui,
+			'project settings: "prompts"',
+			"Installed",
+			"Run /reload to load the change.",
+		);
+		expect(screen).not.toContain("settings persistence failed");
+		const settings = JSON.parse(readFileSync(join(harness.tempDir, "settings.json"), "utf8"));
+		expect(settings.packages).toEqual([{ source: relative(harness.tempDir, root), scripts: "never" }]);
 		const acknowledged = JSON.parse(readFileSync(join(harness.tempDir, "extension-permissions.json"), "utf8"));
 		expect(acknowledged.rtk).toMatchObject({ permissions: ["exec"] });
 	});

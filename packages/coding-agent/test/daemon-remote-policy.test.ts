@@ -28,8 +28,18 @@ describe("voltd remote tool policy settings", () => {
 		return status;
 	}
 
-	it("syncs remote.allowTools into daemon state without collapsing deny-all", async () => {
-		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify({ remote: { allowTools: [] } }, null, 2)}\n`);
+	it.each([
+		["[]", "failed to load global settings"],
+		[JSON.stringify({ remote: { allowTools: "read" } }), "invalid remote.allowTools"],
+	])("refuses to start with %s", async (content, message) => {
+		writeFileSync(join(agentDir, "settings.json"), content);
+		await expect(runVoltDaemon({ agentDir, foreground: false })).resolves.toBe(1);
+		expect(readFileSync(getDaemonPaths(agentDir).logPath, "utf8")).toContain(message);
+	});
+
+	it("warns about an inactive profile's prompts and preserves deny-all remote.allowTools", async () => {
+		const settings = { remote: { allowTools: [] }, profiles: { inactive: { prompts: "" } } };
+		writeFileSync(join(agentDir, "settings.json"), JSON.stringify(settings));
 		const daemon = runVoltDaemon({ agentDir, foreground: false });
 		const probe = await waitForHealthy();
 		const client = createDaemonClient({
@@ -49,6 +59,9 @@ describe("voltd remote tool policy settings", () => {
 		await client.request({ type: "shutdown" });
 		await client.close();
 		await expect(daemon).resolves.toBe(0);
+		expect(readFileSync(getDaemonPaths(agentDir).logPath, "utf8")).toContain(
+			'warn daemon global settings: "profiles.inactive.prompts"',
+		);
 
 		const persisted = JSON.parse(readFileSync(getDaemonPaths(agentDir).statePath, "utf8")) as {
 			settings?: { allowTools?: string[] | null };

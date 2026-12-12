@@ -421,14 +421,14 @@ export default function(volt) {
 			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ prompts: "" }));
 			await loader.reload();
 			expect(loader.getPrompts().prompts).toEqual([]);
-			expect(settingsManager.drainErrors().map(({ error }) => error.message)).toEqual([
-				expect.stringContaining('"prompts"'),
-			]);
+			const warning = { kind: "warning", scope: "global", error: { message: expect.stringContaining('"prompts"') } };
+			expect(settingsManager.drainErrors()).toMatchObject([warning]);
 
 			mkdirSync(join(agentDir, "prompts"));
 			writeFileSync(join(agentDir, "prompts", "review.md"), "Review");
 			await loader.reload();
 			expect(loader.getPrompts().prompts.map((prompt) => prompt.name)).toEqual(["review"]);
+			expect(settingsManager.drainErrors()).toMatchObject([warning]);
 		});
 
 		it("should honor overrides for auto-discovered resources", async () => {

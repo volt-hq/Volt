@@ -395,10 +395,13 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	// settings are deliberately excluded: registering a workspace must never
 	// widen or silently replace a paired client's workstation-level ceiling.
 	const settingsManager = SettingsManager.create(agentDir, agentDir, { projectTrusted: false });
-	const globalSettingsErrors = settingsManager.drainErrors().filter((error) => error.scope === "global");
-	if (globalSettingsErrors.length > 0) {
-		log("error", `failed to load global settings: ${globalSettingsErrors[0]?.error.message ?? "unknown error"}`);
+	const loadError = settingsManager.getLoadError("global");
+	if (loadError) {
+		log("error", `failed to load global settings: ${loadError.message}`);
 		return finishBeforeServing(1);
+	}
+	for (const { kind, scope, error } of settingsManager.drainErrors()) {
+		if (kind === "warning") log("warn", `${scope} settings: ${error.message}`);
 	}
 	const remoteSettings = settingsManager.getRemoteSettings() as Record<string, unknown>;
 	const configuredAllowTools = remoteSettings.allowTools;
