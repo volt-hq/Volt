@@ -44,6 +44,8 @@ async function bundleTestCli(outdir: string): Promise<void> {
 	await build({
 		entryPoints: {
 			cli: fileURLToPath(new URL("../src/cli.ts", import.meta.url)),
+			// Splitting shares the CLI's ModelRegistry with the faux provider installed by this preload.
+			"lsp-cli-preload": fileURLToPath(new URL("./fixtures/lsp-cli-preload.ts", import.meta.url)),
 			"session-store-worker": fileURLToPath(new URL("../src/core/session-store/worker.ts", import.meta.url)),
 		},
 		outdir,
