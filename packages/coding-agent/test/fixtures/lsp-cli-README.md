@@ -12,9 +12,9 @@ provider request is needed. Existing dependencies and the normal workspace-fs
 native artifact must be available, just as for other source CLI tests.
 
 The standalone command runs the same assertions as Vitest and prints a one-line
-JSON summary on success. Failures exit nonzero with assertion evidence. Each child
-uses a fresh source-transpilation cache, so all ten scenarios can take several
-minutes. Use `--reporter=verbose` with Vitest for per-scenario progress, and allow
+JSON summary on success. Failures exit nonzero with assertion evidence. Vitest
+bundles the CLI and faux-provider preload once from source; each scenario still
+starts a fresh process. Use `--reporter=verbose` for per-scenario progress, and allow
 an overall command deadline longer than the sum of the per-child deadlines. Temporary
 artifacts are removed on success **and** failure; there is no keep-temp mode.
 
@@ -35,9 +35,10 @@ artifacts are removed on success **and** failure; there is no keep-temp mode.
 
 ## What is real and what is synthetic
 
-`lsp-cli-runner.mjs` uses the Jiti source aliases from `source-cli-runner.mjs`.
-An isolated child registers `registerFauxProvider` and queues `fauxToolCall`
-responses, writes its own `models.json`, and imports production `src/cli.ts` with
+The standalone `lsp-cli-runner.mjs` uses Jiti. Vitest uses Node’s `--import`
+to run `lsp-cli-preload.ts` before the bundled CLI. In both cases an isolated child
+registers the faux provider, queues `fauxToolCall` responses, writes its own
+`models.json`, and loads production `src/cli.ts` with
 `--mode json`. It does **not** inject tools, create a session directly, replace
 settings/services, or mock diagnostics. Production startup creates the ordinary
 write/edit/LSP tools, manager, process transport, protocol subscription (JSON mode writes its

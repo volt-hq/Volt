@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { openDaemonConversation } from "../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../src/client/protocol-client.ts";
 import { ConversationLockedError } from "../src/core/conversation-log/conversation-lock.ts";
@@ -30,6 +30,7 @@ import { probeDaemon } from "../src/daemon/spawn.ts";
 import { holdWorkerGate, waitForWorkerGate } from "../src/daemon/worker-gate.ts";
 import { type LaunchedWorker, ProcessWorkerLauncher, type WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
+import { useBundledDaemonCli } from "./utilities/bundled-daemon-cli.ts";
 import { nativeIrohAvailable, pairPhone } from "./utilities/daemon-phone.ts";
 import {
 	expectEnded,
@@ -41,7 +42,8 @@ import {
 	writeSleeper,
 } from "./utilities/process-tree.ts";
 
-/** A worker process starts from source here: compiling it can take a while on a cold cache. */
+beforeAll(useBundledDaemonCli);
+
 const PROCESS_TEST_TIMEOUT_MS = 180_000;
 
 const cleanups: Array<() => Promise<unknown>> = [];

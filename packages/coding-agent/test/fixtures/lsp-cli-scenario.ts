@@ -110,7 +110,6 @@ export interface LspCliReport {
 	cleanup: { tempRemoved: boolean; childClosed: boolean; serversExited: boolean };
 }
 
-const runner = fileURLToPath(new URL("../lsp-cli-runner.mjs", import.meta.url));
 const fakeServer = fileURLToPath(new URL("./fake-lsp-server.mjs", import.meta.url));
 const CHILD_DEADLINE_MS = 45_000;
 const CLEANUP_DEADLINE_MS = 2_000;
@@ -211,8 +210,8 @@ function isolatedEnvironment(root: string): NodeJS.ProcessEnv {
 	};
 }
 
-/** Called only in the isolated child before importing production src/cli.ts. */
-export function prepareLspCliChild(scenario: LspCliScenario, root: string): void {
+/** Called only in the isolated child before loading the production CLI entry. */
+export function prepareLspCliChild(scenario: LspCliScenario, root: string, cliPath: string): void {
 	assert.ok(LSP_CLI_SCENARIOS.includes(scenario), `Unknown scenario: ${scenario}`);
 	const definition = scenarioDefinition(scenario);
 	const faux = createFauxProvider({ api: "faux-lsp-cli", provider: "faux-lsp-cli" });
@@ -263,7 +262,7 @@ export function prepareLspCliChild(scenario: LspCliScenario, root: string): void
 	);
 	process.argv = [
 		process.execPath,
-		fileURLToPath(new URL("../../src/cli.ts", import.meta.url)),
+		cliPath,
 		"--mode",
 		"json",
 		"--offline",
@@ -313,7 +312,11 @@ function killOwnedTree(child: ChildProcess, signal: NodeJS.Signals): void {
 }
 
 /** Real CLI process, filesystem, stdio LSP, JSON projection, and SQLite persistence. */
-export async function runLspCliScenario(scenario: LspCliScenario, signal?: AbortSignal): Promise<LspCliReport> {
+export async function runLspCliScenario(
+	scenario: LspCliScenario,
+	entryArgs: readonly string[],
+	signal?: AbortSignal,
+): Promise<LspCliReport> {
 	assert.ok(LSP_CLI_SCENARIOS.includes(scenario), `Unknown scenario: ${scenario}`);
 	const root = realpathSync(mkdtempSync(join(tmpdir(), "volt-lsp-cli-")));
 	const workspace = join(root, "workspace");
@@ -365,7 +368,7 @@ export async function runLspCliScenario(scenario: LspCliScenario, signal?: Abort
 			writeFileSync(join(workspace, "Package.swift"), "// Context marker only; this fixture never invokes Swift.\n");
 		}
 		if (scenario === "swift-build-server") writeFileSync(join(workspace, "buildServer.json"), "{}\n");
-		child = spawn(process.execPath, [runner, "--child", scenario, root], {
+		child = spawn(process.execPath, [...entryArgs, scenario, root], {
 			cwd: workspace,
 			env: isolatedEnvironment(root),
 			stdio: ["ignore", "pipe", "pipe"],
