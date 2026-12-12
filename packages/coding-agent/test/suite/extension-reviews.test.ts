@@ -16,6 +16,7 @@ import { createLoopbackClient, type LoopbackClient } from "../../src/client/prot
 import type { ExtensionContext, ExtensionFactory } from "../../src/core/extensions/index.ts";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
 import type { ReviewEngineContext } from "../../src/core/review-engine.ts";
+import { gitFixture } from "../utilities/git-fixture.ts";
 import { createHostHarness } from "./host-harness.ts";
 
 const PROBE = "ext:reviewer/probe";
@@ -29,7 +30,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-function initializeRepository(cwd: string): void {
+const initializeBaseRepository = gitFixture((cwd) => {
 	const git = (...args: string[]): void => {
 		const result = spawnSync("git", args, { cwd, encoding: "utf8" });
 		if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
@@ -43,6 +44,10 @@ function initializeRepository(cwd: string): void {
 	writeFileSync(join(cwd, "src", "value.ts"), "export const value = 1;\nexport const other = 2;\n");
 	git("add", ".");
 	git("commit", "-m", "initial");
+}, "sessions");
+
+function initializeRepository(cwd: string): void {
+	initializeBaseRepository(cwd);
 	writeFileSync(join(cwd, "src", "value.ts"), "export const value = 1;\nexport const other = 3;\n");
 }
 
