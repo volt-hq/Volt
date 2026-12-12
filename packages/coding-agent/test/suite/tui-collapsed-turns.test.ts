@@ -780,6 +780,10 @@ describe("finished turns in fullscreen", () => {
 					...details,
 					origin: { ...origin, toolCallIndex: -1 },
 				});
+				await writer.appendCustomMessageEntry("lsp_diagnostics", "Fractional index", true, {
+					...details,
+					origin: { ...origin, toolCallIndex: 0.5 },
+				});
 				await writer.appendMessage(assistant(session, [{ type: "text", text: "Done." }]));
 			},
 		});
@@ -790,6 +794,7 @@ describe("finished turns in fullscreen", () => {
 			"No origin",
 			"Missing sibling",
 			"Invalid index",
+			"Fractional index",
 			"Done.",
 		);
 		expect(shown).not.toContain(details.path);

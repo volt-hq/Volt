@@ -126,7 +126,7 @@ describe("deferred LSP diagnostics (#1192)", () => {
 		});
 	});
 
-	it("passes the declaring call to a write tool registered directly by an extension", async () => {
+	it.each(["extension", "base tool override"])("passes the declaring call to write (%s)", async (registration) => {
 		const cwd = mkdtempSync(join(tmpdir(), "volt-lsp-deferred-"));
 		roots.push(cwd);
 		const check = Promise.withResolvers<LspResult>();
@@ -142,7 +142,11 @@ describe("deferred LSP diagnostics (#1192)", () => {
 				},
 			},
 		});
-		harness = await createHarness({ cwd, extensionFactories: [(volt) => volt.registerTool(write)] });
+		harness = await createHarness(
+			registration === "extension"
+				? { cwd, extensionFactories: [(volt) => volt.registerTool(write)] }
+				: { cwd, tools: [write] },
+		);
 		harness.setResponses([
 			fauxAssistantMessage([fauxToolCall("write", { path: "a.foo", content: "value" })], { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
