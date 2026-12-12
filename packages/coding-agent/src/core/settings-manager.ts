@@ -289,6 +289,12 @@ function isSettingsRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function parseSettingsObject(content: string): Record<string, unknown> {
+	const value: unknown = JSON.parse(content);
+	if (!isSettingsRecord(value)) throw new Error("Settings must be a JSON object");
+	return value;
+}
+
 function defineOwnEnumerableProperty(target: Record<string, unknown>, key: string, value: unknown): void {
 	Object.defineProperty(target, key, {
 		value,
@@ -715,21 +721,9 @@ export class SettingsManager {
 	/** Create a SettingsManager from an arbitrary storage backend */
 	static fromStorage(storage: SettingsStorage, options: SettingsManagerCreateOptions = {}): SettingsManager {
 		const projectTrusted = options.projectTrusted ?? true;
-		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global");
-		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", projectTrusted);
 		const initialErrors: SettingsError[] = [];
-		if (globalLoad.error) {
-			initialErrors.push({ scope: "global", error: globalLoad.error });
-		}
-		if (projectLoad.error) {
-			initialErrors.push({ scope: "project", error: projectLoad.error });
-		}
-		for (const [scope, load] of [
-			["global", globalLoad],
-			["project", projectLoad],
-		] as const) {
-			for (const error of SettingsManager.shapeErrors(load.settings, scope)) initialErrors.push({ scope, error });
-		}
+		const globalLoad = SettingsManager.tryLoadFromStorage(storage, "global", initialErrors);
+		const projectLoad = SettingsManager.tryLoadFromStorage(storage, "project", initialErrors, projectTrusted);
 
 		return new SettingsManager(
 			storage,
@@ -750,54 +744,56 @@ export class SettingsManager {
 		return SettingsManager.fromStorage(storage, options);
 	}
 
-	private static loadFromStorage(storage: SettingsStorage, scope: SettingsScope, projectTrusted = true): Settings {
-		if (scope === "project" && !projectTrusted) {
-			return {};
-		}
-
-		let content: string | undefined;
-		storage.withLock(scope, (current) => {
-			content = current;
-			return undefined;
-		});
-
-		if (!content) {
-			return {};
-		}
-		return JSON.parse(content) as Settings;
-	}
-
 	private static tryLoadFromStorage(
 		storage: SettingsStorage,
 		scope: SettingsScope,
+		errors: SettingsError[],
 		projectTrusted = true,
 	): { settings: Settings; error: Error | null } {
+		if (scope === "project" && !projectTrusted) return { settings: {}, error: null };
 		try {
-			return { settings: SettingsManager.loadFromStorage(storage, scope, projectTrusted), error: null };
-		} catch (error) {
-			return { settings: {}, error: error as Error };
-		}
-	}
-
-	/** Why parts of loaded settings are ignored, in the settings themselves and in each of their profiles. */
-	private static shapeErrors(settings: Settings, scope: SettingsScope): Error[] {
-		const errors = SettingsManager.shapeErrorsAt(settings, "", scope);
-		if (isSettingsRecord(settings.profiles)) {
-			for (const [name, profile] of Object.entries(settings.profiles)) {
-				if (isSettingsRecord(profile))
-					errors.push(...SettingsManager.shapeErrorsAt(profile, `profiles.${name}.`, scope));
+			let content: string | undefined;
+			storage.withLock(scope, (current) => {
+				content = current;
+				return undefined;
+			});
+			const settings = content ? parseSettingsObject(content) : {};
+			const warnings = SettingsManager.validateSettingsAt(settings, "", scope);
+			if (isSettingsRecord(settings.profiles)) {
+				for (const [name, profile] of Object.entries(settings.profiles)) {
+					if (isSettingsRecord(profile)) {
+						warnings.push(...SettingsManager.validateSettingsAt(profile, `profiles.${name}.`, scope));
+					}
+				}
 			}
+			for (const error of warnings) errors.push({ scope, error });
+			return { settings, error: null };
+		} catch (cause) {
+			const error = cause instanceof Error ? cause : new Error(String(cause));
+			errors.push({ scope, error });
+			return { settings: {}, error };
 		}
-		return errors;
 	}
 
-	/** Shape errors of one settings object or profile; `path` prefixes the setting names in messages. */
-	private static shapeErrorsAt(
-		settings: Pick<Settings, "extensions" | "promptCache">,
-		path: string,
-		scope: SettingsScope,
-	): Error[] {
+	/** Validate a freshly parsed settings object or profile before it participates in a merge. */
+	private static validateSettingsAt(settings: Record<string, unknown>, path: string, scope: SettingsScope): Error[] {
 		const errors: Error[] = [];
+		for (const key of ["extensionPaths", "skills", "prompts", "themes"]) {
+			const value = settings[key];
+			// A profile can explicitly clear the inherited list.
+			if (value === undefined || (path && value === null)) continue;
+			if (!Array.isArray(value)) {
+				delete settings[key];
+				errors.push(new Error(`"${path}${key}" must be a list of paths; it is ignored`));
+				continue;
+			}
+			// Keep valid exclusions even when another entry is malformed.
+			const paths = value.filter((entry) => typeof entry === "string");
+			if (paths.length === value.length) continue;
+			if (paths.length) settings[key] = paths;
+			else delete settings[key];
+			errors.push(new Error(`"${path}${key}" must contain only strings; non-string entries are ignored`));
+		}
 		// `extensions` holds a list of paths, which `extensionPaths` now holds.
 		if (Array.isArray(settings.extensions)) {
 			errors.push(
@@ -816,7 +812,7 @@ export class SettingsManager {
 				}
 			}
 		}
-		const retention: unknown = settings.promptCache?.retention;
+		const retention = isSettingsRecord(settings.promptCache) ? settings.promptCache.retention : undefined;
 		if (retention !== undefined && retention !== "short" && retention !== "long") {
 			errors.push(
 				new Error(
@@ -938,27 +934,17 @@ export class SettingsManager {
 			return;
 		}
 
-		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", trusted);
+		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.errors, trusted);
 		this.projectSettings = projectLoad.settings;
 		this.projectSettingsLoadError = projectLoad.error;
-		if (projectLoad.error) {
-			this.recordError("project", projectLoad.error);
-		}
-		for (const error of SettingsManager.shapeErrors(projectLoad.settings, "project"))
-			this.recordError("project", error);
 		this.mergeEffectiveSettings();
 	}
 
 	async reload(): Promise<void> {
 		await this.writeQueue;
-		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global");
-		if (!globalLoad.error) {
-			this.globalSettings = globalLoad.settings;
-			this.globalSettingsLoadError = null;
-		} else {
-			this.globalSettingsLoadError = globalLoad.error;
-			this.recordError("global", globalLoad.error);
-		}
+		const globalLoad = SettingsManager.tryLoadFromStorage(this.storage, "global", this.errors);
+		if (!globalLoad.error) this.globalSettings = globalLoad.settings;
+		this.globalSettingsLoadError = globalLoad.error;
 
 		this.modifiedFields.clear();
 		this.modifiedNestedFields.clear();
@@ -970,20 +956,9 @@ export class SettingsManager {
 		this.modifiedProjectProfileFields.clear();
 		this.modifiedProjectProfileNestedFields.clear();
 
-		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.projectTrusted);
-		if (!projectLoad.error) {
-			this.projectSettings = projectLoad.settings;
-			this.projectSettingsLoadError = null;
-		} else {
-			this.projectSettingsLoadError = projectLoad.error;
-			this.recordError("project", projectLoad.error);
-		}
-		for (const [scope, settings] of [
-			["global", this.globalSettings],
-			["project", this.projectSettings],
-		] as const) {
-			for (const error of SettingsManager.shapeErrors(settings, scope)) this.recordError(scope, error);
-		}
+		const projectLoad = SettingsManager.tryLoadFromStorage(this.storage, "project", this.errors, this.projectTrusted);
+		if (!projectLoad.error) this.projectSettings = projectLoad.settings;
+		this.projectSettingsLoadError = projectLoad.error;
 
 		this.mergeEffectiveSettings();
 	}
@@ -1140,7 +1115,7 @@ export class SettingsManager {
 		modifiedCompactionThresholds?: Map<string | undefined, Set<string>>,
 	): void {
 		this.storage.withLock(scope, (current) => {
-			const currentFileSettings: Settings = current ? (JSON.parse(current) as Settings) : {};
+			const currentFileSettings = current ? parseSettingsObject(current) : {};
 			const mergedSettings: Settings = { ...currentFileSettings };
 			for (const field of modifiedFields) {
 				const value = snapshotSettings[field];

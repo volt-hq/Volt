@@ -1,19 +1,17 @@
 import type { ChildProcessByStdio } from "node:child_process";
-import { type Dirent, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, type Stats, statSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, type Stats, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { join, relative, sep } from "node:path";
 import type { Readable } from "node:stream";
-import { globSync } from "glob";
-import { minimatch } from "minimatch";
+import { type ExtensionManifest, readPackageManifest, readVoltFieldManifest } from "../core/extensions/manifest.ts";
 import {
-	declaresPackageExtension,
-	type ExtensionManifest,
-	readPackageManifest,
-	readVoltFieldManifest,
-} from "../core/extensions/manifest.ts";
+	discoverPackageResources,
+	RESOURCE_TYPES,
+	readResourceLists,
+	uniqueResourcePaths,
+} from "../core/resource-discovery.ts";
 import { spawnProcess } from "../utils/child-process.ts";
 import { parseGitUrl } from "../utils/git.ts";
-import { addIgnoreRules, createIgnoreMatcher, type IgnoreMatcher } from "../utils/ignore-files.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { StoreResourceType } from "./catalog.ts";
 
@@ -72,24 +70,13 @@ interface InspectionDiscoveryOptions {
 	localFallbackExtension?: boolean;
 }
 
-const RESOURCE_TYPES: StoreResourceType[] = ["extensions", "skills", "prompts", "themes"];
 const EMPTY_RESOURCES: Record<StoreResourceType, string[]> = {
 	extensions: [],
 	skills: [],
 	prompts: [],
 	themes: [],
 };
-const FILE_PATTERNS: Record<StoreResourceType, RegExp> = {
-	extensions: /\.(ts|js)$/,
-	skills: /\.md$/,
-	prompts: /\.md$/,
-	themes: /\.json$/,
-};
 const COMMAND_TIMEOUT_MS = 30000;
-
-function toPosixPath(path: string): string {
-	return path.split(sep).join("/");
-}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -97,13 +84,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function readString(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
-}
-
-function readStringArray(value: unknown): string[] | undefined {
-	if (!Array.isArray(value) || !value.every((entry) => typeof entry === "string")) {
-		return undefined;
-	}
-	return [...value];
 }
 
 function readStringRecord(value: unknown): Record<string, string> {
@@ -148,18 +128,12 @@ function readStoreVoltField(volt: unknown, root: string | undefined, warnings: s
 	if (volt === undefined) {
 		return undefined;
 	}
-	const field: StoreVoltField = {};
+	const field: StoreVoltField = readResourceLists(volt);
 	try {
 		const manifest = root === undefined ? readVoltFieldManifest(volt) : readPackageManifest(root)?.manifest;
 		if (manifest !== undefined) field.manifest = manifest;
 	} catch (error: unknown) {
 		warnings.push(`Invalid extension manifest: ${error instanceof Error ? error.message : String(error)}`);
-	}
-	if (isRecord(volt)) {
-		for (const resourceType of ["skills", "prompts", "themes"] as const) {
-			const entries = readStringArray(volt[resourceType]);
-			if (entries !== undefined) field[resourceType] = entries;
-		}
 	}
 	return field;
 }
@@ -192,14 +166,6 @@ function readPackageJsonFile(packageJsonPath: string): PackageJsonData {
 	return readPackageJsonData(parsed);
 }
 
-function isDirectory(path: string): boolean {
-	try {
-		return statSync(path).isDirectory();
-	} catch {
-		return false;
-	}
-}
-
 function statIfExists(path: string): Stats | undefined {
 	try {
 		return statSync(path);
@@ -208,329 +174,22 @@ function statIfExists(path: string): Stats | undefined {
 	}
 }
 
-function getDirentKind(entry: Dirent, fullPath: string): { isDirectory: boolean; isFile: boolean } | undefined {
-	if (!entry.isSymbolicLink()) {
-		return { isDirectory: entry.isDirectory(), isFile: entry.isFile() };
-	}
-	const stats = statIfExists(fullPath);
-	if (!stats) {
-		return undefined;
-	}
-	return { isDirectory: stats.isDirectory(), isFile: stats.isFile() };
-}
-
-function collectSkillResourceFiles(dir: string, root = dir, ignoreMatcher?: IgnoreMatcher): string[] {
-	if (!existsSync(dir)) {
-		return [];
-	}
-
-	const ig = ignoreMatcher ?? createIgnoreMatcher();
-	addIgnoreRules(ig, dir, root);
-	const entries = readdirSync(dir, { withFileTypes: true });
-	for (const entry of entries) {
-		const fullPath = join(dir, entry.name);
-		const kind = getDirentKind(entry, fullPath);
-		if (!kind) {
-			continue;
-		}
-		const relPath = toPosixPath(relative(root, fullPath));
-		if (entry.name === "SKILL.md" && kind.isFile && !ig.ignores(relPath)) {
-			return [fullPath];
-		}
-	}
-
-	const files: string[] = [];
-	for (const entry of entries) {
-		if (entry.name.startsWith(".") || entry.name === "node_modules") {
-			continue;
-		}
-		const fullPath = join(dir, entry.name);
-		const kind = getDirentKind(entry, fullPath);
-		if (!kind) {
-			continue;
-		}
-		const relPath = toPosixPath(relative(root, fullPath));
-		if (kind.isDirectory) {
-			if (ig.ignores(`${relPath}/`)) {
-				continue;
-			}
-			files.push(...collectSkillResourceFiles(fullPath, root, ig));
-		} else if (dir === root && kind.isFile && FILE_PATTERNS.skills.test(entry.name) && !ig.ignores(relPath)) {
-			files.push(fullPath);
-		}
-	}
-	return files;
-}
-
-function collectResourceFiles(
-	dir: string,
-	resourceType: StoreResourceType,
-	root = dir,
-	ignoreMatcher?: IgnoreMatcher,
-): string[] {
-	if (resourceType === "extensions") {
-		return collectConventionalExtensionFiles(dir);
-	}
-	if (resourceType === "skills") {
-		return collectSkillResourceFiles(dir);
-	}
-	if (!existsSync(dir)) {
-		return [];
-	}
-
-	const ig = ignoreMatcher ?? createIgnoreMatcher();
-	addIgnoreRules(ig, dir, root);
-	const files: string[] = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		if (entry.name.startsWith(".") || entry.name === "node_modules") {
-			continue;
-		}
-		const fullPath = join(dir, entry.name);
-		const kind = getDirentKind(entry, fullPath);
-		if (!kind) {
-			continue;
-		}
-		const relPath = toPosixPath(relative(root, fullPath));
-		const ignorePath = kind.isDirectory ? `${relPath}/` : relPath;
-		if (ig.ignores(ignorePath)) {
-			continue;
-		}
-		if (kind.isDirectory) {
-			files.push(...collectResourceFiles(fullPath, resourceType, root, ig));
-		} else if (kind.isFile && FILE_PATTERNS[resourceType].test(entry.name)) {
-			files.push(fullPath);
-		}
-	}
-	return files;
-}
-
-/** A directory's extension, as the runtime finds it: the package when package.json declares one, else its index module. */
-function resolveConventionalExtensionEntries(dir: string): string[] | undefined {
-	if (declaresPackageExtension(dir)) {
-		return [dir];
-	}
-
-	const indexTs = join(dir, "index.ts");
-	const indexJs = join(dir, "index.js");
-	if (existsSync(indexTs)) {
-		return [indexTs];
-	}
-	if (existsSync(indexJs)) {
-		return [indexJs];
-	}
-	return undefined;
-}
-
-function collectConventionalExtensionFiles(dir: string): string[] {
-	if (!existsSync(dir)) {
-		return [];
-	}
-
-	const rootEntries = resolveConventionalExtensionEntries(dir);
-	if (rootEntries) {
-		return rootEntries;
-	}
-
-	const ig = createIgnoreMatcher();
-	addIgnoreRules(ig, dir, dir);
-	const files: string[] = [];
-	for (const entry of readdirSync(dir, { withFileTypes: true })) {
-		if (entry.name.startsWith(".") || entry.name === "node_modules") {
-			continue;
-		}
-		const fullPath = join(dir, entry.name);
-		const kind = getDirentKind(entry, fullPath);
-		if (!kind) {
-			continue;
-		}
-		const relPath = toPosixPath(relative(dir, fullPath));
-		const ignorePath = kind.isDirectory ? `${relPath}/` : relPath;
-		if (ig.ignores(ignorePath)) {
-			continue;
-		}
-		if (kind.isDirectory) {
-			const resolvedEntries = resolveConventionalExtensionEntries(fullPath);
-			if (resolvedEntries) {
-				files.push(...resolvedEntries);
-			}
-		} else if (kind.isFile && FILE_PATTERNS.extensions.test(entry.name)) {
-			files.push(fullPath);
-		}
-	}
-	return files;
-}
-
-function collectFilesFromPaths(paths: string[], resourceType: StoreResourceType): string[] {
-	const files: string[] = [];
-	for (const path of paths) {
-		const stats = statIfExists(path);
-		if (!stats) {
-			continue;
-		}
-		if (stats.isDirectory()) {
-			files.push(...collectResourceFiles(path, resourceType));
-		} else if (stats.isFile()) {
-			files.push(path);
-		}
-	}
-	return files;
-}
-
-function hasGlobPattern(entry: string): boolean {
-	return entry.includes("*") || entry.includes("?");
-}
-
-function isOverridePattern(entry: string): boolean {
-	return entry.startsWith("!") || entry.startsWith("+") || entry.startsWith("-");
-}
-
-function matchesAnyPattern(filePath: string, patterns: string[], baseDir: string): boolean {
-	const rel = toPosixPath(relative(baseDir, filePath));
-	const name = basename(filePath);
-	const filePathPosix = toPosixPath(filePath);
-	const isSkillFile = name === "SKILL.md";
-	const parentDir = isSkillFile ? dirname(filePath) : undefined;
-	const parentRel = isSkillFile ? toPosixPath(relative(baseDir, parentDir!)) : undefined;
-	const parentName = isSkillFile ? basename(parentDir!) : undefined;
-	const parentDirPosix = isSkillFile ? toPosixPath(parentDir!) : undefined;
-
-	return patterns.some((pattern) => {
-		const normalizedPattern = toPosixPath(pattern);
-		if (
-			minimatch(rel, normalizedPattern) ||
-			minimatch(name, normalizedPattern) ||
-			minimatch(filePathPosix, normalizedPattern)
-		) {
-			return true;
-		}
-		if (!isSkillFile) return false;
-		return (
-			minimatch(parentRel!, normalizedPattern) ||
-			minimatch(parentName!, normalizedPattern) ||
-			minimatch(parentDirPosix!, normalizedPattern)
-		);
-	});
-}
-
-function normalizeExactPattern(pattern: string): string {
-	const normalized = pattern.startsWith("./") || pattern.startsWith(".\\") ? pattern.slice(2) : pattern;
-	return toPosixPath(normalized);
-}
-
-function matchesAnyExactPattern(filePath: string, patterns: string[], baseDir: string): boolean {
-	if (patterns.length === 0) return false;
-	const rel = toPosixPath(relative(baseDir, filePath));
-	const name = basename(filePath);
-	const filePathPosix = toPosixPath(filePath);
-	const isSkillFile = name === "SKILL.md";
-	const parentDir = isSkillFile ? dirname(filePath) : undefined;
-	const parentRel = isSkillFile ? toPosixPath(relative(baseDir, parentDir!)) : undefined;
-	const parentDirPosix = isSkillFile ? toPosixPath(parentDir!) : undefined;
-
-	return patterns.some((pattern) => {
-		const normalized = normalizeExactPattern(pattern);
-		if (normalized === rel || normalized === filePathPosix) {
-			return true;
-		}
-		if (!isSkillFile) return false;
-		return normalized === parentRel || normalized === parentDirPosix;
-	});
-}
-
-function applyManifestPatterns(allFiles: string[], entries: string[], baseDir: string): Set<string> {
-	const includes: string[] = [];
-	const excludes: string[] = [];
-	const forceIncludes: string[] = [];
-	const forceExcludes: string[] = [];
-
-	for (const entry of entries) {
-		if (entry.startsWith("+")) {
-			forceIncludes.push(entry.slice(1));
-		} else if (entry.startsWith("-")) {
-			forceExcludes.push(entry.slice(1));
-		} else if (entry.startsWith("!")) {
-			excludes.push(entry.slice(1));
-		} else {
-			includes.push(entry);
-		}
-	}
-
-	let result =
-		includes.length === 0 ? [...allFiles] : allFiles.filter((file) => matchesAnyPattern(file, includes, baseDir));
-	if (excludes.length > 0) {
-		result = result.filter((file) => !matchesAnyPattern(file, excludes, baseDir));
-	}
-	if (forceIncludes.length > 0) {
-		for (const file of allFiles) {
-			if (!result.includes(file) && matchesAnyExactPattern(file, forceIncludes, baseDir)) {
-				result.push(file);
-			}
-		}
-	}
-	if (forceExcludes.length > 0) {
-		result = result.filter((file) => !matchesAnyExactPattern(file, forceExcludes, baseDir));
-	}
-	return new Set(result);
-}
-
-function collectManifestFiles(root: string, entries: string[], resourceType: StoreResourceType): string[] {
-	const sourceEntries = entries.filter((entry) => !isOverridePattern(entry));
-	const resolved = sourceEntries.flatMap((entry) => {
-		if (!hasGlobPattern(entry)) {
-			return [resolve(root, entry)];
-		}
-		return globSync(entry, {
-			cwd: root,
-			absolute: true,
-			dot: false,
-			nodir: false,
-		}).map((match) => resolve(match));
-	});
-	const files = collectFilesFromPaths(resolved, resourceType);
-	const overridePatterns = entries.filter(isOverridePattern);
-	const enabled = applyManifestPatterns(files, overridePatterns, root);
-	return files.filter((file) => enabled.has(file));
-}
-
-function toRelativeResourcePath(root: string, path: string): string {
-	return toPosixPath(relative(root, path)) || ".";
-}
-
 function discoverResources(
 	root: string,
-	volt?: StoreVoltField,
+	volt: unknown,
 	options: InspectionDiscoveryOptions = {},
 ): Record<StoreResourceType, string[]> {
-	const discovered = structuredClone(EMPTY_RESOURCES);
-	if (volt) {
-		for (const resourceType of RESOURCE_TYPES) {
-			// A package's extension is the package itself, when its manifest declares one.
-			const entries =
-				resourceType === "extensions" ? (declaresPackageExtension(root) ? ["."] : undefined) : volt[resourceType];
-			discovered[resourceType] = entries
-				? collectManifestFiles(root, entries, resourceType).map((path) => toRelativeResourcePath(root, path))
-				: [];
-		}
-		return discovered;
-	}
-
-	let hasAnyResourcePath = false;
-	for (const resourceType of RESOURCE_TYPES) {
-		const dir = join(root, resourceType);
-		if (existsSync(dir)) {
-			hasAnyResourcePath = true;
-		}
-		discovered[resourceType] = isDirectory(dir)
-			? collectResourceFiles(dir, resourceType).map((path) => toRelativeResourcePath(root, path))
-			: [];
-	}
-	if (options.localFallbackExtension && !hasAnyResourcePath) {
+	const { paths, hasLayout } = discoverPackageResources(root, volt);
+	if (options.localFallbackExtension && !hasLayout) {
 		const stats = statIfExists(root);
-		if (stats?.isDirectory() || stats?.isFile()) {
-			discovered.extensions = [toRelativeResourcePath(root, root)];
-		}
+		if (stats?.isDirectory() || stats?.isFile()) paths.extensions.push(root);
 	}
-	return discovered;
+	for (const type of RESOURCE_TYPES) {
+		paths[type] = uniqueResourcePaths(paths[type], (path) => path).map(
+			(path) => relative(root, path).split(sep).join("/") || ".",
+		);
+	}
+	return paths;
 }
 
 function buildInspection(
@@ -549,7 +208,9 @@ function buildInspection(
 		...(pkg.license !== undefined ? { packageLicense: pkg.license } : {}),
 		...(pkg.repository !== undefined ? { packageRepository: pkg.repository } : {}),
 		...(volt !== undefined ? { volt } : {}),
-		discoveredResources: root ? discoverResources(root, volt, discoveryOptions) : structuredClone(EMPTY_RESOURCES),
+		discoveredResources: root
+			? discoverResources(root, pkg.volt, discoveryOptions)
+			: structuredClone(EMPTY_RESOURCES),
 		dependencies: pkg.dependencies,
 		peerDependencies: pkg.peerDependencies,
 		optionalDependencies: pkg.optionalDependencies,
