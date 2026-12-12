@@ -281,7 +281,7 @@ describe("Codex redacted request diagnostics", () => {
 				{ role: "user", content: [{ type: "input_text", text: "private-next-prompt" }] },
 			]);
 			expect(compactedBody.previous_response_id).toBeUndefined();
-			expect(compactedBody.input).toHaveLength(2);
+			expect(compactedBody.input).toHaveLength(3);
 			expect(compactedBody.input.slice(0, firstBody.input.length)).toEqual(firstBody.input);
 
 			const firstDetails = onlyRequestDiagnostic(first).details;
@@ -363,7 +363,7 @@ describe("Codex redacted request diagnostics", () => {
 			expect(mock.websocketBodies).toHaveLength(2);
 			const [firstBody, compactionBody] = mock.websocketBodies;
 			expect(firstBody.previous_response_id).toBeUndefined();
-			expect(firstBody.input).toHaveLength(2);
+			expect(firstBody.input).toHaveLength(3);
 			const checkpointInput = [{ role: "user", content: [{ type: "input_text", text: checkpointInstruction }] }];
 			expect(compactionBody).toEqual({
 				...firstBody,
@@ -388,7 +388,7 @@ describe("Codex redacted request diagnostics", () => {
 				requestMode: "delta",
 				continuationReason: "eligible",
 				connectionReused: true,
-				fullInputItems: 4,
+				fullInputItems: 5,
 				wireInputItems: 1,
 			});
 			const preCheckpointInput = [
@@ -412,6 +412,34 @@ describe("Codex redacted request diagnostics", () => {
 		},
 	);
 
+	it("replays the full input when the developer prompt changes on a cached WebSocket", async () => {
+		const mock = mockTransports();
+		const firstContext = context();
+		const first = await streamOpenAICodexResponses(model, firstContext, options).result();
+		const nextContext = appendReply(firstContext, first);
+		nextContext.systemPrompt = "private-updated-instructions";
+		const next = await streamOpenAICodexResponses(model, nextContext, options).result();
+
+		expect(next.stopReason).toBe("stop");
+		const [, replay] = mock.websocketBodies;
+		expect(replay.previous_response_id).toBeUndefined();
+		expect(replay).not.toHaveProperty("instructions");
+		expect(replay.input).toMatchObject([
+			{ role: "developer", content: [{ type: "input_text", text: nextContext.systemPrompt }] },
+			{ role: "user" },
+			{ role: "assistant" },
+			{ role: "user" },
+		]);
+		const record = onlyRequestDiagnostic(next);
+		expect(record.details).toMatchObject({
+			requestMode: "full",
+			continuationReason: "input_prefix_changed",
+			connectionReused: true,
+		});
+		expect(record.details.hashes?.inputItems[0]).toBe(hash(replay.input[0]));
+		expect(JSON.stringify(record)).not.toContain(nextContext.systemPrompt);
+	});
+
 	it("identifies the first changed history item without exposing its content", async () => {
 		const mock = mockTransports();
 		const firstContext = context();
@@ -421,7 +449,7 @@ describe("Codex redacted request diagnostics", () => {
 		changedContext.messages[1] = { role: "user", content: "private-replaced-history", timestamp: 2 };
 		const changed = await streamOpenAICodexResponses(model, changedContext, options).result();
 		expect(changed.stopReason).toBe("stop");
-		expect(mock.websocketBodies[1].input).toHaveLength(4);
+		expect(mock.websocketBodies[1].input).toHaveLength(5);
 		expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
 		const originalDetails = onlyRequestDiagnostic(first).details;
 		const changedDetails = onlyRequestDiagnostic(changed).details;
@@ -433,7 +461,7 @@ describe("Codex redacted request diagnostics", () => {
 		expectHashes(changedDetails, mock.websocketBodies[1].input, mock.websocketBodies[1]);
 		const originalHashes = originalDetails.hashes!.inputItems;
 		const changedHashes = changedDetails.hashes!.inputItems;
-		expect(originalHashes.findIndex((value, index) => value !== changedHashes[index])).toBe(1);
+		expect(originalHashes.findIndex((value, index) => value !== changedHashes[index])).toBe(2);
 		expect(changedDetails.hashes?.configuration).toBe(originalDetails.hashes?.configuration);
 		expect(JSON.stringify(requestDiagnostics(changed))).not.toContain("private-replaced-history");
 	});
@@ -454,7 +482,7 @@ describe("Codex redacted request diagnostics", () => {
 				...changedOptions,
 			}).result();
 			expect(second.stopReason).toBe("stop");
-			expect(mock.websocketBodies[1].input).toHaveLength(3);
+			expect(mock.websocketBodies[1].input).toHaveLength(4);
 			expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
 			const firstDetails = onlyRequestDiagnostic(first).details;
 			const secondDetails = onlyRequestDiagnostic(second).details;
@@ -713,7 +741,7 @@ describe("Codex redacted request diagnostics", () => {
 			).result();
 			expect(second.stopReason).toBe("stop");
 			expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
-			expect(mock.websocketBodies[1].input).toHaveLength(3);
+			expect(mock.websocketBodies[1].input).toHaveLength(4);
 			const details = onlyRequestDiagnostic(second).details;
 			expect(details).toMatchObject({
 				transport: "websocket",
@@ -841,8 +869,8 @@ describe("Codex redacted request diagnostics", () => {
 				requestMode: "full",
 				continuationReason: "no_previous_response",
 				connectionReused: false,
-				fullInputItems: 1,
-				wireInputItems: 1,
+				fullInputItems: 2,
+				wireInputItems: 2,
 				hashesAvailable: false,
 			});
 			expect(JSON.stringify(record)).not.toContain("private-crypto-failure-secret");

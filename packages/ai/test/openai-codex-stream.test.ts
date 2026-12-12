@@ -589,6 +589,34 @@ describe("openai-codex streaming", () => {
 		await streamResult.result();
 	});
 
+	it.each(["Follow the project conventions.", "", undefined])(
+		"puts the system prompt (%s) in the cacheable Codex input over SSE",
+		async (systemPrompt) => {
+			const fetchMock = vi.fn(
+				async (_url: string, _init: RequestInit) =>
+					new Response(buildSSEPayload({ status: "completed" }), { status: 200 }),
+			);
+			vi.stubGlobal("fetch", fetchMock);
+			const result = await streamOpenAICodexResponses(
+				getModel("openai-codex", "gpt-6.3-astra"),
+				{ systemPrompt, messages: [{ role: "user", content: "Say hello", timestamp: 1 }] },
+				{ apiKey: mockToken(), transport: "sse", sessionId: "cache-test" },
+			).result();
+
+			expect(result.stopReason).toBe("stop");
+			const body = JSON.parse(String(fetchMock.mock.calls[0][1].body)) as Record<string, unknown>;
+			expect(body).not.toHaveProperty("instructions");
+			expect(body.prompt_cache_key).toBe("cache-test");
+			expect(body.input).toEqual([
+				{
+					role: "developer",
+					content: [{ type: "input_text", text: systemPrompt || "You are a helpful assistant." }],
+				},
+				{ role: "user", content: [{ type: "input_text", text: "Say hello" }] },
+			]);
+		},
+	);
+
 	it("clamps prompt_cache_key to OpenAI's 64-character limit", async () => {
 		const token = mockToken();
 		const sessionId = "x".repeat(67);
@@ -1296,8 +1324,8 @@ describe("openai-codex streaming", () => {
 		expect(sentBodies).toHaveLength(2);
 		expect(sentBodies[0].previous_response_id).toBeUndefined();
 		expect(sentBodies[1].previous_response_id).toBeUndefined();
-		expect(sentBodies[0].input).toHaveLength(1);
-		expect(sentBodies[1].input).toHaveLength(3);
+		expect(sentBodies[0].input).toHaveLength(2);
+		expect(sentBodies[1].input).toHaveLength(4);
 		expect(JSON.stringify(sentBodies[1].input)).toContain("Say hello");
 		expect(JSON.stringify(sentBodies[1].input)).toContain("Now finish");
 		expect(getOpenAICodexWebSocketDebugStats(options.sessionId)).toMatchObject({
@@ -1741,7 +1769,11 @@ describe("openai-codex streaming", () => {
 		const secondBody = sentBodies[1] as { input: unknown[]; previous_response_id?: string; store?: boolean };
 		expect(firstBody.store).toBe(false);
 		expect(firstBody.previous_response_id).toBeUndefined();
-		expect(firstBody.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "Say hello" }] }]);
+		expect(firstBody).not.toHaveProperty("instructions");
+		expect(firstBody.input).toEqual([
+			{ role: "developer", content: [{ type: "input_text", text: firstContext.systemPrompt }] },
+			{ role: "user", content: [{ type: "input_text", text: "Say hello" }] },
+		]);
 		expect(secondBody.store).toBe(false);
 		expect(secondBody.previous_response_id).toBe("resp_1");
 		expect(secondBody.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "Now finish" }] }]);
