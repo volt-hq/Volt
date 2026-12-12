@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StoreCatalog } from "../src/store/catalog.ts";
@@ -127,10 +127,14 @@ function expectRuntimeEnv(env: NodeJS.ProcessEnv | undefined): void {
 }
 
 describe("store subprocess environment", () => {
-	it("runs npm package inspection with the process's current environment", async () => {
+	it("uses the current environment but not local files for npm inspection", async ({ onTestFinished }) => {
 		prepareRuntimeEnv();
+		const cwd = mkdtempSync(join(osState.tempDir, "volt-store-npm-"));
+		onTestFinished(() => rmSync(cwd, { recursive: true, force: true }));
+		mkdirSync(join(cwd, "prompts"));
+		writeFileSync(join(cwd, "prompts", "review.md"), "Local prompt");
 
-		const preview = await inspectStorePackage({ source: "npm:env-probe@1.0.0", cwd: ".", npmCommand: ["npm"] });
+		const preview = await inspectStorePackage({ source: "npm:env-probe@1.0.0", cwd, npmCommand: ["npm"] });
 		expect(preview.volt?.prompts).toEqual(["prompts"]);
 		expect(preview.discoveredResources.prompts).toEqual([]);
 		expect(subprocessState.calls.map((call) => call.args[0])).toEqual(["view"]);

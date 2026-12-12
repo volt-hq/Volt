@@ -166,6 +166,54 @@ describe("SettingsManager", () => {
 		});
 	});
 
+	describe("resource paths", () => {
+		it("warns about invalid lists and keeps valid paths and exclusions without rewriting the file", async () => {
+			const path = join(agentDir, "settings.json");
+			const settings = {
+				extensionPaths: ["-extensions/disabled.ts", 1, "./custom.ts"],
+				skills: "./skills",
+				prompts: {},
+				themes: ["./theme.json"],
+			};
+			writeFileSync(path, JSON.stringify(settings));
+
+			const manager = SettingsManager.create(projectDir, agentDir);
+			expect(manager.getExtensionPaths()).toEqual(["-extensions/disabled.ts", "./custom.ts"]);
+			expect(manager.getSkillPaths()).toEqual([]);
+			expect(manager.getPromptTemplatePaths()).toEqual([]);
+			expect(manager.getThemePaths()).toEqual(settings.themes);
+			expect(manager.drainErrors().map(({ scope, error }) => [scope, error.message])).toEqual([
+				["global", expect.stringContaining('"extensionPaths"')],
+				["global", expect.stringContaining('"skills"')],
+				["global", expect.stringContaining('"prompts"')],
+			]);
+
+			manager.setTheme("light");
+			await manager.flush();
+			expect(JSON.parse(readFileSync(path, "utf-8"))).toEqual({ ...settings, theme: "light" });
+		});
+
+		it("validates trusted project profiles before merging, preserving explicit clears", () => {
+			writeFileSync(
+				join(projectDir, ".volt", "settings.json"),
+				JSON.stringify({
+					skills: ["./base"],
+					themes: ["./theme.json"],
+					profiles: { work: { skills: null, themes: false } },
+				}),
+			);
+			const manager = SettingsManager.create(projectDir, agentDir, { projectTrusted: false });
+			expect(manager.drainErrors()).toEqual([]);
+			manager.setProjectTrusted(true);
+			expect(manager.drainErrors().map(({ scope, error }) => [scope, error.message])).toEqual([
+				["project", expect.stringContaining('"profiles.work.themes"')],
+			]);
+			manager.setActiveProfile("work");
+			expect(manager.getProjectEffectiveSettings().themes).toEqual(["./theme.json"]);
+			expect(manager.getSkillPaths()).toEqual([]);
+		});
+	});
+
 	describe("packages migration", () => {
 		it("should keep local-only extensions in the extensionPaths array", () => {
 			const settingsPath = join(agentDir, "settings.json");
@@ -737,6 +785,18 @@ describe("SettingsManager", () => {
 			expect(manager.getTheme()).toBe("light");
 			expect(manager.getExtensionPaths()).toEqual(["/after.ts"]);
 			expect(manager.getDefaultModel()).toBe("claude-sonnet");
+		});
+
+		it("keeps previous settings when the JSON root is not an object", async () => {
+			const path = join(agentDir, "settings.json");
+			writeFileSync(path, JSON.stringify({ prompts: ["./review.md"] }));
+			const manager = SettingsManager.create(projectDir, agentDir);
+			writeFileSync(path, "null");
+			await manager.reload();
+			expect(manager.getPromptTemplatePaths()).toEqual(["./review.md"]);
+			expect(manager.drainErrors()).toMatchObject([
+				{ scope: "global", error: { message: expect.stringContaining("object") } },
+			]);
 		});
 
 		it("should keep previous settings when file is invalid", async () => {

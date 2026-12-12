@@ -3,7 +3,7 @@ import { type Dirent, existsSync, readdirSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { globSync } from "glob";
 import { minimatch } from "minimatch";
-import { addIgnoreRules, createIgnoreMatcher, type IgnoreMatcher } from "../utils/ignore-files.ts";
+import { createIgnoreMatcher, type IgnoreMatcher } from "../utils/ignore-files.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import { declaresPackageExtension, voltFieldDeclaresExtension } from "./extensions/manifest.ts";
 
@@ -41,20 +41,24 @@ function entryKind(
 	if (ignore && (entry.name.startsWith(".") || entry.name === "node_modules")) return undefined;
 	const stats = entry.isSymbolicLink() ? statIfAccessible(path) : entry;
 	if (!stats) return undefined;
+	const kind = stats.isDirectory() ? "directory" : stats.isFile() ? "file" : undefined;
+	if (!ignore || !kind) return kind;
 	const rel = toPosixPath(relative(root, path));
-	if (stats.isDirectory()) return ignore?.ignores(`${rel}/`) ? undefined : "directory";
-	if (stats.isFile() && !ignore?.ignores(rel)) return "file";
-	return undefined;
+	try {
+		return ignore.ignores(kind === "directory" ? `${rel}/` : rel) ? undefined : kind;
+	} catch {
+		// Ignore patterns compile lazily. Skip entries we cannot safely classify.
+		return undefined;
+	}
 }
 
 /** A SKILL.md owns its directory. Only Volt roots also accept loose Markdown files. */
 export function collectSkillEntries(root: string, mode: "volt" | "agents"): string[] {
 	const files: string[] = [];
-	const ignore = createIgnoreMatcher();
-	function visit(dir: string): void {
+	function visit(dir: string, parent?: IgnoreMatcher): void {
 		const entries = readDirectory(dir);
 		if (entries.length === 0) return;
-		addIgnoreRules(ignore, dir, root);
+		const ignore = createIgnoreMatcher(dir, root, parent);
 		const skill = entries.find((entry) => entry.name === "SKILL.md");
 		if (skill) {
 			const path = join(dir, skill.name);
@@ -66,7 +70,7 @@ export function collectSkillEntries(root: string, mode: "volt" | "agents"): stri
 		for (const entry of entries) {
 			const path = join(dir, entry.name);
 			const kind = entryKind(entry, path, root, ignore);
-			if (kind === "directory") visit(path);
+			if (kind === "directory") visit(path, ignore);
 			else if (kind === "file" && mode === "volt" && dir === root && entry.name.endsWith(".md")) files.push(path);
 		}
 	}
@@ -81,15 +85,14 @@ export function collectDocumentFiles(
 	mode: "auto" | "recursive" | "explicit",
 ): string[] {
 	const files: string[] = [];
-	const ignore = mode === "explicit" ? undefined : createIgnoreMatcher();
-	function visit(dir: string): void {
+	function visit(dir: string, parent?: IgnoreMatcher): void {
 		const entries = mode === "explicit" ? readdirSync(dir, { withFileTypes: true }) : readDirectory(dir);
 		if (entries.length === 0) return;
-		if (ignore) addIgnoreRules(ignore, dir, root);
+		const ignore = mode === "explicit" ? undefined : createIgnoreMatcher(dir, root, parent);
 		for (const entry of entries) {
 			const path = join(dir, entry.name);
 			const kind = entryKind(entry, path, root, ignore);
-			if (kind === "directory" && mode === "recursive") visit(path);
+			if (kind === "directory" && mode === "recursive") visit(path, ignore);
 			else if (kind === "file" && entry.name.endsWith(suffix)) files.push(path);
 		}
 	}
@@ -117,8 +120,7 @@ export function collectExtensionEntries(
 		if (root) return [root];
 	}
 	const files: string[] = [];
-	const ignore = mode === "auto" ? createIgnoreMatcher() : undefined;
-	if (ignore) addIgnoreRules(ignore, dir, dir);
+	const ignore = mode === "auto" ? createIgnoreMatcher(dir, dir) : undefined;
 	for (const entry of readDirectory(dir)) {
 		const path = join(dir, entry.name);
 		const moduleName = entry.name.endsWith(".ts") || entry.name.endsWith(".js");

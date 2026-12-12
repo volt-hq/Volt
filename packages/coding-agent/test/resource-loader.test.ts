@@ -80,6 +80,25 @@ Skill content here.`,
 			expect(diagnostics.some((d) => d.path?.endsWith("EFFICIENCY.md"))).toBe(false);
 		});
 
+		it("isolates an invalid ignore rule to its skill directory", async () => {
+			for (const name of ["broken", "kept"]) {
+				const dir = join(agentDir, "skills", name);
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: Test skill\n---\nBody.`);
+			}
+			// The matcher compiles this invalid range on the first match, not when adding it.
+			writeFileSync(join(agentDir, "skills", "broken", ".gitignore"), "[z-!]\n");
+			mkdirSync(join(agentDir, "prompts"));
+			writeFileSync(join(agentDir, "prompts", "review.md"), "Review");
+
+			const loader = new DefaultResourceLoader({ cwd, agentDir });
+			await loader.reload();
+			const names = loader.getSkills().skills.map((skill) => skill.name);
+			expect(names).toContain("kept");
+			expect(names).not.toContain("broken");
+			expect(loader.getPrompts().prompts.map((prompt) => prompt.name)).toEqual(["review"]);
+		});
+
 		it("should discover prompts from agentDir", async () => {
 			const promptsDir = join(agentDir, "prompts");
 			mkdirSync(promptsDir, { recursive: true });
@@ -394,6 +413,22 @@ export default function(volt) {
 				{ path: invalid, type: "warning" },
 				{ path: missing, type: "warning" },
 			]);
+		});
+
+		it("warns about a malformed prompt list on reload with and without discovered prompts", async () => {
+			const settingsManager = SettingsManager.create(cwd, agentDir);
+			const loader = new DefaultResourceLoader({ cwd, agentDir, settingsManager });
+			writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ prompts: "" }));
+			await loader.reload();
+			expect(loader.getPrompts().prompts).toEqual([]);
+			expect(settingsManager.drainErrors().map(({ error }) => error.message)).toEqual([
+				expect.stringContaining('"prompts"'),
+			]);
+
+			mkdirSync(join(agentDir, "prompts"));
+			writeFileSync(join(agentDir, "prompts", "review.md"), "Review");
+			await loader.reload();
+			expect(loader.getPrompts().prompts.map((prompt) => prompt.name)).toEqual(["review"]);
 		});
 
 		it("should honor overrides for auto-discovered resources", async () => {
