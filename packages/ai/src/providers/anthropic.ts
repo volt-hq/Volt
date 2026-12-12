@@ -24,6 +24,7 @@ import type {
 	Model,
 	PromptCacheRefreshFunction,
 	ProviderEnv,
+	ProviderPrefix,
 	SimpleStreamOptions,
 	StreamFunction,
 	StreamOptions,
@@ -39,11 +40,16 @@ import type { JsonObject } from "../utils/json-value.ts";
 import { ANTHROPIC_OAUTH_BETA, ANTHROPIC_OAUTH_USER_AGENT } from "../utils/oauth/anthropic-client.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
 
-import { canRefreshAnthropicPromptCache, supportsAnthropicPerMessageEffort } from "./anthropic-capabilities.ts";
+import {
+	canRefreshAnthropicPromptCache,
+	supportsAnthropicPerMessageEffort,
+	supportsInlineTools,
+} from "./anthropic-capabilities.ts";
 import { extractAnthropicSearchSources } from "./anthropic-web-search.ts";
 import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { resolvePromptCacheRetention, supportsPromptCacheMode } from "./prompt-cache.ts";
+import { rememberRejection, unsupportedControl, usablePrefix } from "./provider-prefix.ts";
 import { adjustMaxTokensForThinking, buildBaseOptions } from "./simple-options.ts";
 import { transformMessages } from "./transform-messages.ts";
 
@@ -156,11 +162,17 @@ export type AnthropicThinkingDisplay = "summarized" | "omitted";
 
 const FINE_GRAINED_TOOL_STREAMING_BETA = "fine-grained-tool-streaming-2025-05-14";
 const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14";
+const INLINE_TOOLS_BETA = "inline-tools-2026-09-15";
 const PER_MESSAGE_EFFORT_BETA = "mid-conversation-output-config-2026-07-01";
 
 // The installed SDK does not yet type effort-only system messages. Keep the extension
 // explicit here and assert it only at the SDK payload boundary.
-type AnthropicMessageParam = MessageParam | { role: "system"; content: []; output_config: { effort: AnthropicEffort } };
+type PolicyBlock =
+	| { type: "text"; text: string }
+	| { type: "tool_addition" | "tool_removal"; tool: { type: "tool_reference"; name: string } };
+type AnthropicMessageParam =
+	| MessageParam
+	| { role: "system"; content: PolicyBlock[]; output_config?: { effort: AnthropicEffort } };
 
 function getAnthropicCompat(
 	model: Model<"anthropic-messages">,
@@ -242,7 +254,7 @@ export interface AnthropicOptions extends StreamOptions {
 }
 
 function mergeHeaders(
-	requiredBeta: string | undefined,
+	requiredBetas: string[],
 	...headerSources: (Record<string, string | null> | undefined)[]
 ): Record<string, string | null> {
 	const merged: Record<string, string | null> = {};
@@ -250,7 +262,7 @@ function mergeHeaders(
 	for (const headers of headerSources) {
 		if (headers) {
 			Object.assign(merged, headers);
-			if (requiredBeta) {
+			if (requiredBetas.length) {
 				for (const [key, value] of Object.entries(headers)) {
 					if (key.toLowerCase() === "anthropic-beta") {
 						betaHeader = value ?? "";
@@ -260,14 +272,13 @@ function mergeHeaders(
 			}
 		}
 	}
-	if (requiredBeta) {
-		// Explicit beta overrides still replace optional betas, but cannot remove the
-		// beta required by the effort controls we add to this request's payload.
+	if (requiredBetas.length) {
+		// Overrides may replace optional betas, never those required by the payload.
 		const betas = betaHeader
 			.split(",")
 			.map((value) => value.trim())
 			.filter(Boolean);
-		merged["anthropic-beta"] = [...new Set([...betas, requiredBeta])].join(",");
+		merged["anthropic-beta"] = [...new Set([...betas, ...requiredBetas])].join(",");
 	}
 	return merged;
 }
@@ -532,10 +543,19 @@ export const streamAnthropic: StreamFunction<"anthropic-messages", AnthropicOpti
 	AnthropicUsageCounts
 >({
 	buildRequest({ model, context, options }) {
-		const { client, isOAuthToken: isOAuth } = createRequestClient(model, context, options);
-		const payload = buildParams(model, context, isOAuth, options);
+		const { client, isOAuth, payload, prefix } = prepareRequest(model, context, options);
 		return {
 			payload,
+			prefixRejected(error) {
+				if (
+					!prefix ||
+					!(error instanceof Anthropic.APIError) ||
+					!unsupportedControl(error.status, error.error, "claude")
+				)
+					return false;
+				rememberRejection(model, options.sessionId);
+				return true;
+			},
 			async send(params, { signal }) {
 				const response = await client.messages
 					.create(
@@ -873,8 +893,8 @@ export const refreshPromptCacheAnthropic: PromptCacheRefreshFunction<"anthropic-
 	if (!getCacheControl(model, options.cacheRetention).cacheControl) {
 		return { status: "unsupported", reason: "request has no cache breakpoints" };
 	}
-	const { client, isOAuthToken } = createRequestClient(model, context, options);
-	let params = buildParams(model, context, isOAuthToken, options);
+	const { client, payload } = prepareRequest(model, context, options);
+	let params = payload;
 	const nextParams = await options.onPayload?.(params, model);
 	if (nextParams !== undefined) {
 		params = nextParams as MessageCreateParamsStreaming;
@@ -944,8 +964,7 @@ export async function searchAnthropicWeb(
 		maxTokens: 512,
 		cacheRetention: "none",
 	};
-	const { client, isOAuthToken } = createRequestClient(model, context, requestOptions);
-	const params = buildParams(model, context, isOAuthToken, requestOptions);
+	const { client, payload: params } = prepareRequest(model, context, requestOptions);
 	params.tools = [
 		{
 			type: "web_search_20250305",
@@ -967,11 +986,27 @@ function isOAuthToken(apiKey: string): boolean {
 	return apiKey.includes("sk-ant-oat");
 }
 
+function prepareRequest(model: Model<"anthropic-messages">, context: Context, options: AnthropicOptions) {
+	const prefix =
+		!options.client && (!options.toolChoice || options.toolChoice === "auto") && supportsInlineTools(model.id)
+			? usablePrefix(model, context, options)
+			: undefined;
+	if (prefix) {
+		const wire = { ...context, systemPrompt: prefix.systemPrompt, tools: prefix.tools };
+		const { client, isOAuthToken: isOAuth } = createRequestClient(model, wire, options, true);
+		const payload = buildParams(model, wire, isOAuth, options, prefix);
+		if (payload) return { client, isOAuth, payload, prefix };
+	}
+	const { client, isOAuthToken: isOAuth } = createRequestClient(model, context, options);
+	return { client, isOAuth, payload: buildParams(model, context, isOAuth, options)!, prefix: undefined };
+}
+
 /** Client and auth mode for one request; streaming and cache refresh must build the same payload. */
 function createRequestClient(
 	model: Model<"anthropic-messages">,
 	context: Context,
 	options?: AnthropicOptions,
+	inlineTools = false,
 ): { client: Anthropic; isOAuthToken: boolean } {
 	if (options?.client) return { client: options.client, isOAuthToken: false };
 	const apiKey = options?.apiKey;
@@ -994,6 +1029,7 @@ function createRequestClient(
 		options?.interleavedThinking ?? true,
 		shouldUseFineGrainedToolStreamingBeta(model, context),
 		getInitialMessageEffort(model, context, options) !== undefined,
+		inlineTools,
 		options?.headers,
 		copilotDynamicHeaders,
 		options?.sessionId,
@@ -1008,6 +1044,7 @@ function createClient(
 	interleavedThinking: boolean,
 	useFineGrainedToolStreamingBeta: boolean,
 	usePerMessageEffort: boolean,
+	inlineTools: boolean,
 	optionsHeaders?: Record<string, string>,
 	dynamicHeaders?: Record<string, string>,
 	sessionId?: string,
@@ -1016,16 +1053,15 @@ function createClient(
 ): { client: Anthropic; isOAuthToken: boolean } {
 	// Adaptive thinking models have interleaved thinking built in, so skip the beta header.
 	const needsInterleavedBeta = interleavedThinking && model.compat?.forceAdaptiveThinking !== true;
-	const requiredBeta = usePerMessageEffort ? PER_MESSAGE_EFFORT_BETA : undefined;
+	const requiredBetas: string[] = [];
+	if (usePerMessageEffort) requiredBetas.push(PER_MESSAGE_EFFORT_BETA);
+	if (inlineTools) requiredBetas.push(INLINE_TOOLS_BETA);
 	const betaFeatures: string[] = [];
 	if (useFineGrainedToolStreamingBeta) {
 		betaFeatures.push(FINE_GRAINED_TOOL_STREAMING_BETA);
 	}
 	if (needsInterleavedBeta) {
 		betaFeatures.push(INTERLEAVED_THINKING_BETA);
-	}
-	if (usePerMessageEffort) {
-		betaFeatures.push(PER_MESSAGE_EFFORT_BETA);
 	}
 
 	if (model.provider === "cloudflare-ai-gateway") {
@@ -1035,7 +1071,7 @@ function createClient(
 			baseURL: resolveCloudflareBaseUrl(model, env),
 			dangerouslyAllowBrowser: true,
 			defaultHeaders: mergeHeaders(
-				requiredBeta,
+				requiredBetas,
 				{
 					accept: "application/json",
 					"anthropic-dangerous-direct-browser-access": "true",
@@ -1060,7 +1096,7 @@ function createClient(
 			baseURL: model.baseUrl,
 			dangerouslyAllowBrowser: true,
 			defaultHeaders: mergeHeaders(
-				requiredBeta,
+				requiredBetas,
 				{
 					accept: "application/json",
 					"anthropic-dangerous-direct-browser-access": "true",
@@ -1085,7 +1121,7 @@ function createClient(
 			defaultQuery: { beta: "true" },
 			dangerouslyAllowBrowser: true,
 			defaultHeaders: mergeHeaders(
-				requiredBeta,
+				inlineTools ? [...requiredBetas, "claude-code-20250219", ANTHROPIC_OAUTH_BETA] : requiredBetas,
 				{
 					accept: "application/json",
 					"anthropic-dangerous-direct-browser-access": "true",
@@ -1115,7 +1151,7 @@ function createClient(
 		baseURL: model.baseUrl,
 		dangerouslyAllowBrowser: true,
 		defaultHeaders: mergeHeaders(
-			requiredBeta,
+			requiredBetas,
 			{
 				accept: "application/json",
 				"anthropic-dangerous-direct-browser-access": "true",
@@ -1135,20 +1171,28 @@ function buildParams(
 	context: Context,
 	isOAuthToken: boolean,
 	options?: AnthropicOptions,
-): MessageCreateParamsStreaming {
+	prefix?: ProviderPrefix,
+): MessageCreateParamsStreaming | undefined {
 	const { cacheControl } = getCacheControl(model, options?.cacheRetention);
 	const compat = getAnthropicCompat(model);
 	const initialEffort = getInitialMessageEffort(model, context, options);
+	const initial = prefix && new Set(prefix.controls[0].active);
+	// Even a no-tool first request needs one non-deferred definition. Withdraw it immediately.
+	if (initial && !initial.size) initial.add(prefix!.tools[0].name);
+	const messages = convertMessages(
+		context.messages,
+		model,
+		isOAuthToken,
+		cacheControl,
+		compat.allowEmptySignature,
+		initialEffort,
+		prefix,
+		initial,
+	);
+	if (!messages) return undefined;
 	const params: MessageCreateParamsStreaming = {
 		model: model.id,
-		messages: convertMessages(
-			context.messages,
-			model,
-			isOAuthToken,
-			cacheControl,
-			compat.allowEmptySignature,
-			initialEffort,
-		) as MessageParam[],
+		messages: messages as MessageParam[],
 		max_tokens: options?.maxTokens ?? model.maxTokens,
 		stream: true,
 	};
@@ -1191,6 +1235,7 @@ function buildParams(
 			isOAuthToken,
 			compat.supportsEagerToolInputStreaming,
 			compat.supportsCacheControlOnTools ? cacheControl : undefined,
+			initial,
 		);
 	}
 
@@ -1250,13 +1295,36 @@ function convertMessages(
 	cacheControl?: CacheControlEphemeral,
 	allowEmptySignature = false,
 	initialEffort?: AnthropicEffort,
-): AnthropicMessageParam[] {
+	prefix?: ProviderPrefix,
+	initial?: Set<string>,
+): AnthropicMessageParam[] | undefined {
 	const params: AnthropicMessageParam[] = [];
 	let activeEffort = initialEffort;
 
 	// Transform messages for cross-provider compatibility
 	const transformedMessages = transformMessages(messages, model, normalizeToolCallId);
 
+	let active = initial;
+	let controlIndex = 0;
+	const pending = new Set<string>();
+	const appendControl = (index: number) => {
+		const control = prefix?.controls[controlIndex];
+		if (!control || control.before !== index || !active) return true;
+		if (params.at(-1)?.role !== "user" || pending.size) return false;
+		const content: PolicyBlock[] = [{ type: "text", text: sanitizeSurrogates(control.instructions) }];
+		const next = new Set(control.active);
+		for (const name of new Set([...active, ...next])) {
+			if (active.has(name) === next.has(name)) continue;
+			content.push({
+				type: next.has(name) ? "tool_addition" : "tool_removal",
+				tool: { type: "tool_reference", name: isOAuthToken ? toClaudeCodeName(name) : name },
+			});
+		}
+		params.push({ role: "system", content });
+		active = next;
+		controlIndex++;
+		return true;
+	};
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
 
@@ -1342,7 +1410,12 @@ function convertMessages(
 					});
 				}
 			}
-			if (blocks.length === 0) continue;
+			if (blocks.length === 0) {
+				if (prefix) return undefined;
+				continue;
+			}
+			if (!appendControl(i)) return undefined;
+			if (prefix) for (const block of blocks) if (block.type === "tool_use") pending.add(block.id);
 			params.push({
 				role: "assistant",
 				content: blocks,
@@ -1372,6 +1445,9 @@ function convertMessages(
 				j++;
 			}
 
+			if (prefix)
+				for (const block of toolResults)
+					if (block.type === "tool_result" && !pending.delete(block.tool_use_id)) return undefined;
 			// Skip the messages we've already processed
 			i = j - 1;
 
@@ -1407,6 +1483,8 @@ function convertMessages(
 		}
 	}
 
+	if (prefix && (pending.size || !appendControl(messages.length) || controlIndex !== prefix.controls.length))
+		return undefined;
 	return params;
 }
 
@@ -1419,8 +1497,10 @@ function convertTools(
 	isOAuthToken: boolean,
 	supportsEagerToolInputStreaming: boolean,
 	cacheControl?: CacheControlEphemeral,
+	initial?: Set<string>,
 ): Anthropic.Messages.Tool[] {
 	if (!tools) return [];
+	const breakpoint = initial ? tools.findLastIndex((t) => initial.has(t.name)) : tools.length - 1;
 
 	return tools.map((tool, index) => {
 		const schema = tool.parameters as { properties?: unknown; required?: string[] };
@@ -1434,7 +1514,8 @@ function convertTools(
 				properties: schema.properties ?? {},
 				required: schema.required ?? [],
 			},
-			...(cacheControl && index === tools.length - 1 ? { cache_control: cacheControl } : {}),
+			...(initial && !initial.has(tool.name) ? { defer_loading: true } : {}),
+			...(cacheControl && index === breakpoint ? { cache_control: cacheControl } : {}),
 		};
 	});
 }

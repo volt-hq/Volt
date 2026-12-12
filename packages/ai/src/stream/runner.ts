@@ -81,6 +81,8 @@ export interface ProviderRequest<TPayload, TBody> {
 	 * body is parsed. Throw on rejection; the runner retries retryable failures.
 	 */
 	send(payload: TPayload, attempt: ProviderSendAttempt): Promise<ProviderSendResult<TBody>>;
+	/** Only for a request actually carrying native prefix controls. */
+	prefixRejected?(error: unknown): boolean;
 	/** Runs once before the terminal fragment, after success or failure. */
 	finish?(): Promise<void>;
 }
@@ -201,12 +203,25 @@ async function runProviderStream<TApi extends Api, TOptions extends StreamOption
 		await pending?.();
 	};
 	try {
-		const request = await provider.buildRequest(ctx);
-		finish = request.finish?.bind(request);
-		let payload = request.payload;
-		const replacement = payload === undefined ? undefined : await options.onPayload?.(payload, model);
-		if (replacement !== undefined) payload = replacement as TPayload;
-		const sent = await sendWithRetry(request, payload, options, describeFailure);
+		const prepare = async (input: Context) => {
+			const request = await provider.buildRequest({ ...ctx, context: input });
+			finish = request.finish?.bind(request);
+			let payload = request.payload;
+			const replacement = payload === undefined ? undefined : await options.onPayload?.(payload, model);
+			if (replacement !== undefined) payload = replacement as TPayload;
+			return { request, payload };
+		};
+		const { request, payload } = await prepare(context);
+		const sent = await sendWithRetry(request, payload, options, describeFailure, async (error) => {
+			const current = options.onProviderPrefixRejected?.();
+			if (signal.aborted || (current && !current()) || (options.maxRetries ?? 1) < 1) throw error;
+			await runFinish();
+			const { providerPrefix: _prefix, ...active } = context;
+			const fallback = await prepare(active);
+			if (signal.aborted || (current && !current())) throw error;
+			// Deliberately outside the retry loop. Neither this send nor an accepted response can downgrade again.
+			return fallback.request.send(fallback.payload, { index: 1, signal });
+		});
 		if (sent.response) await options.onResponse?.(sent.response, model);
 		// Parse even after an abort: the provider observes the signal and releases what `send` acquired.
 		await provider.parse(sent.body, sink, ctx);
@@ -261,6 +276,7 @@ async function sendWithRetry<TPayload, TBody>(
 	payload: TPayload,
 	options: StreamOptions & { signal: AbortSignal },
 	describeFailure: (error: unknown) => ProviderFailure,
+	recover: (error: unknown) => Promise<ProviderSendResult<TBody>>,
 ): Promise<ProviderSendResult<TBody>> {
 	const maxRetries = Math.max(0, Math.floor(options.maxRetries ?? 0));
 	const maxRetryDelayMs = options.maxRetryDelayMs ?? DEFAULT_MAX_RETRY_DELAY_MS;
@@ -269,6 +285,7 @@ async function sendWithRetry<TPayload, TBody>(
 		try {
 			return await request.send(payload, { index: attempt, signal: options.signal });
 		} catch (error) {
+			if (!options.signal.aborted && attempt === 0 && request.prefixRejected?.(error)) return recover(error);
 			if (options.signal.aborted || attempt >= maxRetries) throw error;
 			const failure = describeFailure(error);
 			if (!failure.error.retryable) throw error;

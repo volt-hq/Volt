@@ -50,9 +50,11 @@ import {
 	processResponsesStream,
 	type ResponsesStop,
 	type ResponsesUsageReport,
+	responsesToolChoice,
 	scaleCost,
 } from "./openai-responses-shared.ts";
 import { resolvePromptCacheRetention } from "./prompt-cache.ts";
+import { rememberRejection, unsupportedControl, usablePrefix } from "./provider-prefix.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 // ============================================================================
@@ -97,7 +99,7 @@ interface RequestBody {
 	previous_response_id?: string;
 	input?: ResponseInput;
 	tools?: OpenAITool[];
-	tool_choice?: "auto";
+	tool_choice?: ResponseCreateParamsStreaming["tool_choice"];
 	parallel_tool_calls?: boolean;
 	temperature?: number;
 	reasoning?: { effort?: string; summary?: string };
@@ -176,6 +178,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const cacheSessionId = cacheRetention === "none" ? undefined : transportSessionId;
 			// Cached WebSocket continuation removes only a verified prefix already present in model context.
 			const payload = buildRequestBody(model, context, { ...options, sessionId: cacheSessionId });
+			const projected = payload.tool_choice !== "auto";
 			const websocketRequestId = cacheSessionId || createCodexRequestId();
 			const sseHeaders = buildSSEHeaders(model.headers, options.headers, accountId, apiKey, cacheSessionId);
 			const websocketHeaders = buildWebSocketHeaders(
@@ -191,11 +194,29 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const diagnosticsEnabled = options.requestDiagnostics === true;
 			const requestDiagnostics: Promise<AssistantMessageDiagnostic | undefined>[] = [];
 			let websocketAttempted = false;
+			let transportFailed = false;
 			let cleanupResponseSignal: (() => void) | undefined;
 
 			return {
 				payload,
-				async send(body, { signal }) {
+				prefixRejected(error) {
+					if (transportFailed || !projected) return false;
+					const firstError =
+						error instanceof CodexApiError &&
+						error.payload?.type === "error" &&
+						!error.payload.response_id &&
+						!error.payload.response &&
+						(error.payload.status === undefined ||
+							error.payload.status === 400 ||
+							error.payload.status === 422) &&
+						unsupportedControl(400, error.payload, "responses");
+					if (!firstError && !(error instanceof UnsupportedPrefixError)) return false;
+					rememberRejection(model, options.sessionId);
+					const entry = cacheSessionId && websocketSessionCache.get(cacheSessionId);
+					if (entry) entry.continuation = undefined;
+					return true;
+				},
+				async send(body, { signal, index }) {
 					const bodyJson = JSON.stringify(body);
 					const recordRequest = diagnosticsEnabled
 						? (wireJson: string, dispatch: CodexRequestDispatch): void => {
@@ -212,7 +233,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 						: undefined;
 
 					// Only the first attempt tries the WebSocket; retries and fallbacks use SSE.
-					if (transport !== "sse" && !websocketAttempted) {
+					if (transport !== "sse" && index === 0 && !websocketAttempted) {
 						websocketAttempted = true;
 						if (isWebSocketSseFallbackActive(transportSessionId)) {
 							recordWebSocketSseFallback(transportSessionId);
@@ -232,6 +253,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 								);
 							} catch (error) {
 								if (signal.aborted || isCodexNonTransportError(error)) throw error;
+								transportFailed = true;
 								fragments.push({
 									type: "meta",
 									patch: {
@@ -381,7 +403,9 @@ function buildRequestBody(
 	context: Context,
 	options: OpenAICodexResponsesOptions | undefined,
 ): RequestBody {
+	const prefix = usablePrefix(model, context, options);
 	const messages = convertResponsesMessages(model, context, CODEX_TOOL_CALL_PROVIDERS, {
+		prefix,
 		includeSystemPrompt: false,
 	});
 	// GPT-6.2+ appends top-level instructions after the cacheable prefix. Keep them
@@ -389,7 +413,10 @@ function buildRequestBody(
 	messages.unshift({
 		role: "developer",
 		content: [
-			{ type: "input_text", text: sanitizeSurrogates(context.systemPrompt || "You are a helpful assistant.") },
+			{
+				type: "input_text",
+				text: sanitizeSurrogates(prefix?.systemPrompt || context.systemPrompt || "You are a helpful assistant."),
+			},
 		],
 	});
 
@@ -401,7 +428,7 @@ function buildRequestBody(
 		text: { verbosity: options?.textVerbosity || "low" },
 		include: ["reasoning.encrypted_content"],
 		prompt_cache_key: clampOpenAIPromptCacheKey(options?.sessionId),
-		tool_choice: "auto",
+		tool_choice: prefix ? responsesToolChoice(prefix) : "auto",
 		parallel_tool_calls: true,
 	};
 
@@ -413,8 +440,9 @@ function buildRequestBody(
 		body.service_tier = options.serviceTier;
 	}
 
-	if (context.tools && context.tools.length > 0) {
-		body.tools = convertResponsesTools(context.tools, { strict: null });
+	const tools = prefix?.tools ?? context.tools;
+	if (tools?.length) {
+		body.tools = convertResponsesTools(tools, { strict: null });
 	}
 
 	if (options?.reasoningEffort !== undefined) {
@@ -1325,17 +1353,21 @@ async function openWebSocketStream(
 // Error Handling
 // ============================================================================
 
+class UnsupportedPrefixError extends ProviderStreamError {}
+
 /** Classify a failed SSE response, keeping the friendly ChatGPT usage-limit message. */
 async function parseErrorResponse(response: Response): Promise<ProviderStreamError> {
 	const raw = await response.text();
 	let message = raw || response.statusText || "Request failed";
 	let friendlyMessage: string | undefined;
 	let providerCode: string | undefined;
+	let unsupported = false;
 
 	try {
 		const parsed = JSON.parse(raw) as {
 			error?: { code?: string; type?: string; message?: string; plan_type?: string; resets_at?: number };
 		};
+		unsupported = unsupportedControl(response.status, parsed, "responses");
 		const err = parsed?.error;
 		if (err) {
 			const code = err.code || err.type || "";
@@ -1357,7 +1389,8 @@ async function parseErrorResponse(response: Response): Promise<ProviderStreamErr
 		response.headers.get("retry-after-ms") ?? undefined,
 		response.headers.get("retry-after") ?? undefined,
 	);
-	return new ProviderStreamError(error.kind, error.message, {
+	const Failure = unsupported ? UnsupportedPrefixError : ProviderStreamError;
+	return new Failure(error.kind, error.message, {
 		...(error.providerCode === undefined ? {} : { providerCode: error.providerCode }),
 		...(retryAfterMs === undefined ? {} : { retryAfterMs }),
 	});

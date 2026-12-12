@@ -74,7 +74,9 @@ Discovery advertises a mixed tool when at least one operation is compatible with
 
 ## Cache-safe model context
 
-Plan state is not rendered into the system prompt or appended ephemerally to every provider request. The system prompt contains only static policy selected by mode and phase, so draft and progress revisions leave provider instructions byte-identical.
+Volt separates the tools a turn can execute from the schemas a provider can cache. From the first eligible cache-enabled turn, the provider gets a stable base (including project and skill context) and an ordered catalog of eligible built-in schemas. Mode-dependent guidance, including scratch restrictions and `run_code` bindings, follows the conversation instead of rewriting that base. Draft edits and progress updates do not change the policy unless the effective mode or authority changes.
+
+Volt derives these privileged instructions from committed planning state on the selected branch, never by parsing user text, plan text, summaries, extension messages or tool results. It reconstructs the initial policy and changes at retained assistant boundaries and the current tail, after complete tool results. Compaction starts from the retained suffix; a new-context handoff starts its own history. Only a request with final-response authority disables every tool for that reply. The next ordinary request restores Build guidance. No extra privileged transcript entries are persisted.
 
 Canonical state reaches the model through append-only context:
 
@@ -84,7 +86,19 @@ Canonical state reaches the model through append-only context:
 - compaction appends a fresh checkpoint after the new context boundary
 - restoration adds a checkpoint only when the current revision is absent from retained tool results or prior checkpoints
 
-This preserves Codex WebSocket continuation and provider prefix caching during ordinary planning and execution turns. Mode, phase, or tool-policy boundaries may still cause one intentional cache miss.
+### Provider behavior and limits
+
+- OpenAI Responses and ChatGPT Codex send privileged input updates plus `tool_choice` with [allowed tools](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged?site_locale=en) or `none`. Codex still verifies exact WebSocket continuation eligibility. A selector change can require a full send without changing the cacheable prefix. Neither a full send nor a delta tells us how many tokens the provider read from cache.
+- Claude Messages uses [mid-conversation system messages and tool changes](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) on the documented families, including dated models but not Sonnet 5. `inline-tools-2026-09-15` enables references to initially deferred or withdrawn tools. The initial definitions stay fixed, with at least one non-deferred tool. OAuth name mapping, thinking and effort controls also apply to cache refreshes.
+- These defaults do not require a successful benchmark. Volt uses the active prompt and tools together when caching is off, the adapter or model lacks support, tool choice is forced, placement is ambiguous, or the projection could disclose non-built-in definitions or misrepresent policy. Examples include direct MCP or overridden tools, subagent restrictions, changes to skill visibility, prompt overrides and transforming hooks. Resource, model or configuration changes can change the prefix. Host grants, post-hook argument checks and nested operation authorization remain authoritative even if a provider ignores its selector.
+- The catalog and retained updates cost input tokens even on Build-only turns. Admission and compaction budget for them without adding them again to reported usage. The default Build fixture limits estimated extra input to 4,096 tokens; this is a regression bound, not a provider token count. If headroom is insufficient, the turn uses the active view.
+- Only a definitive validation rejection naming an unsupported control before acceptance can trigger one full active-only rebuild. Volt remembers it in memory for that session, provider route and model, discards stale replay state, and checks cancellation, retry limits and current authority before resending. Explicit zero retries or single-use optional input preclude a resend. A miss, timeout, generic error or accepted stream never triggers this downgrade.
+
+### Measuring cache reuse
+
+Offline tests compare serialized prefixes and grants, not live hit rates. With separate authorization and a budget, `test/sdk-plan-cache-probe.ts` in `packages/coding-agent` compares active-only and default synthetic histories (~30k tokens) on separate stable keys for Build-only and transition runs. It requires `--live`, a provider, a positive USD budget and `VOLT_PROBE_API_KEY`. It sends at most 22 SSE requests with a 64-token output limit, no retries and no tool execution. A route rejecting the cap stops the probe. The budget uses modeled prices, not an invoice guarantee.
+
+Compare transition reads with same-mode warm controls, and compare total modeled costs including cache writes. The probe reports incomplete usage as unmeasured and a missing or weak warm control (under 24k reads) as inconclusive. It emits hashes and metrics, not payloads. Actual cache reuse depends on provider support, scheduling and eviction; measurements are not a rollout gate.
 
 Working-draft revisions compact the model's current understanding into canonical plan state, but they do not remove earlier research or prior revisions from the append-only model context. Normal context compaction remains responsible for reclaiming context tokens and appends the latest complete plan checkpoint after its new boundary.
 

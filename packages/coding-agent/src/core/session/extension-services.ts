@@ -191,6 +191,7 @@ export class SessionExtensionServices {
 		boundary: ConversationRequestBoundary,
 		context: Context,
 		signal?: AbortSignal,
+		prefixOverhead = 0,
 	): Promise<ConversationRequestContext | undefined> {
 		if (!this.host.isCurrent() || signal?.aborted) return undefined;
 		const batch = boundary.batch;
@@ -248,6 +249,7 @@ export class SessionExtensionServices {
 		}
 		const reserve = this.host.settingsManager.getCompactionSettings(model).reserveTokens;
 		const mandatory =
+			prefixOverhead +
 			estimateMessagesTokens(context.messages) +
 			estimateToolDefinitionTokens(context.tools) +
 			Math.ceil((context.systemPrompt?.length ?? 0) / 4);

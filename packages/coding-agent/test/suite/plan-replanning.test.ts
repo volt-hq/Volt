@@ -17,7 +17,11 @@ describe("automatic read-only plan revision", () => {
 	});
 
 	async function approved() {
-		const harness = await createHarness({ log: "memory", initialActiveToolNames: ["read", "write"] });
+		const harness = await createHarness({
+			api: "openai-responses",
+			log: "memory",
+			initialActiveToolNames: ["read", "write"],
+		});
 		harnesses.push(harness);
 		const { session } = harness;
 		const evidence = join(harness.tempDir, "evidence.txt");
@@ -75,6 +79,7 @@ describe("automatic read-only plan revision", () => {
 		const summary = `${reason} Preserve the verified contract and add a separate verification step.`;
 		harness.setResponses([
 			(context) => {
+				expect(context.providerPrefix?.controls.at(-1)?.active).toContain("request_replan");
 				expect(context.systemPrompt).toContain("Approval authorizes all remaining checklist items");
 				expect(context.systemPrompt).toContain("without asking for per-item confirmation");
 				expect(context.systemPrompt).toContain("required project/host approval gates");
@@ -95,6 +100,8 @@ describe("automatic read-only plan revision", () => {
 					{ ...first!, status: "completed" },
 					{ ...second!, status: "pending" },
 				]);
+				expect(context.providerPrefix?.controls.at(-2)?.active).toContain("request_replan");
+				expect(context.providerPrefix?.controls.at(-1)?.active).toEqual(session.getActiveToolNames());
 				expect(context.systemPrompt).toContain("[VOLT PLAN MODE — TRUSTED HOST POLICY]");
 				expect(context.systemPrompt).toContain("without waiting for a user continuation message");
 				expect(context.systemPrompt).not.toContain("[VOLT APPROVED PLAN — TRUSTED HOST POLICY]");

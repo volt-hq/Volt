@@ -7,6 +7,7 @@ import {
 	resetOpenAICodexWebSocketDebugStats,
 	streamOpenAICodexResponses,
 } from "../src/providers/openai-codex-responses.ts";
+import { cleanupSessionResources } from "../src/session-resources.ts";
 import type { AssistantMessage, Context, Model } from "../src/types.ts";
 import type { AssistantMessageDiagnostic } from "../src/utils/diagnostics.ts";
 
@@ -178,7 +179,15 @@ function responseEvents(requestNumber: number): Record<string, unknown>[] {
 	];
 }
 
-function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: boolean } = {}) {
+const unsupported = {
+	type: "error",
+	code: "unsupported_value",
+	param: "tool_choice",
+	message: "allowed_tools unsupported",
+};
+function mockTransports(
+	settings: { failWebSocketSend?: boolean; retrySse?: boolean; rejectAt?: number; rejectSse?: boolean } = {},
+) {
 	const websocketBodies: SentBody[] = [];
 	const sseBodies: SentBody[] = [];
 	const sseBodyJson: string[] = [];
@@ -213,6 +222,7 @@ function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: bool
 			websocketBodies.push(JSON.parse(data) as SentBody);
 			if (settings.failWebSocketSend) throw new Error("fixture websocket dispatch failed");
 			const events = responseEvents(websocketBodies.length);
+			if (settings.rejectAt !== undefined) events.splice(settings.rejectAt, events.length, unsupported);
 			queueMicrotask(() => {
 				for (const event of events) this.dispatch("message", { data: JSON.stringify(event) });
 			});
@@ -235,6 +245,8 @@ function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: bool
 		sseRequests.push({ url, headers: new Headers(init.headers), method: init.method });
 		sseBodies.push(JSON.parse(init.body) as SentBody);
 		sseBodyJson.push(init.body);
+		if (settings.rejectSse && sseBodies.length === 1)
+			return Response.json({ error: { code: "unsupported_parameter", param: "tool_choice" } }, { status: 400 });
 		if (settings.retrySse && sseBodies.length === 1) {
 			return new Response("service unavailable", { status: 503, headers: { "retry-after-ms": "1" } });
 		}
@@ -249,6 +261,76 @@ function mockTransports(settings: { failWebSocketSend?: boolean; retrySse?: bool
 }
 
 describe("Codex redacted request diagnostics", () => {
+	it.each(["sse", 0, 1, 4] as const)("recovers from pre-acceptance validation only: %s", async (rejectAt) => {
+		const mock = mockTransports(rejectAt === "sse" ? { rejectSse: true } : { rejectAt });
+		const ctx = context();
+		const tools = ctx.tools!;
+		ctx.providerPrefix = {
+			systemPrompt: "stable",
+			tools: [...tools, { ...tools[0], name: "inactive" }],
+			controls: [{ before: 1, instructions: "policy", active: [tools[0].name] }],
+		};
+		const request = {
+			...options,
+			sessionId: "reject-test",
+			transport: rejectAt === "sse" ? ("sse" as const) : ("auto" as const),
+		};
+		try {
+			const result = await streamOpenAICodexResponses(model, ctx, request).result();
+			if (rejectAt === 1 || rejectAt === 4) {
+				expect(result.stopReason).toBe("error");
+				expect(mock.sseBodies).toHaveLength(0);
+				return;
+			}
+			expect(result.stopReason).toBe("stop");
+			const bodies = [...mock.websocketBodies, ...mock.sseBodies];
+			expect(bodies).toHaveLength(2);
+			expect(bodies[0].tools).toHaveLength(2);
+			expect(bodies[1].tools).toHaveLength(1);
+			expect(bodies[1].previous_response_id).toBeUndefined();
+			expect(bodies[1].tool_choice).toBe("auto");
+			expect(bodies[1].input[0]).toMatchObject({ content: [{ text: ctx.systemPrompt }] });
+		} finally {
+			cleanupSessionResources(request.sessionId);
+		}
+	});
+	it.each(["auto", "websocket-cached", "sse", "fallback"] as const)(
+		"keeps the stable catalog and verifies selector changes on %s",
+		async (transport) => {
+			const mock = mockTransports({ failWebSocketSend: transport === "fallback" });
+			const request = { ...options, transport: transport === "fallback" ? ("auto" as const) : transport };
+			const initial = context();
+			const build = { before: 1, instructions: "Build", active: ["private_tool_name"] };
+			const tools = [...initial.tools!, { ...initial.tools![0], name: "plan" }];
+			initial.providerPrefix = { systemPrompt: "base", tools, controls: [build] };
+			const first = await streamOpenAICodexResponses(model, initial, request).result();
+			const next = appendReply(initial, first);
+			next.tools = [tools[1]];
+			next.providerPrefix = {
+				...initial.providerPrefix,
+				controls: [build, { before: 3, instructions: "Plan", active: ["plan"] }],
+			};
+			const second = await streamOpenAICodexResponses(model, next, request).result();
+			const third = await streamOpenAICodexResponses(model, appendReply(next, second), request).result();
+			expect([first, second, third].map((m) => m.stopReason)).toEqual(["stop", "stop", "stop"]);
+			const socket = transport === "auto" || transport === "websocket-cached";
+			const [a, b, c] = socket ? mock.websocketBodies : mock.sseBodies;
+			expect(a.tools).toHaveLength(2);
+			expect(b.tools).toEqual(a.tools);
+			expect(b.input.slice(0, a.input.length)).toEqual(a.input);
+			expect(b.input.at(-1)).toEqual({ role: "developer", content: "Plan" });
+			expect(b.tool_choice).toEqual({
+				type: "allowed_tools",
+				mode: "auto",
+				tools: [{ type: "function", name: "plan" }],
+			});
+			expect(b.previous_response_id).toBeUndefined();
+			if (socket) {
+				expect(onlyRequestDiagnostic(second).details.continuationReason).toBe("non_input_changed");
+				expect(c.previous_response_id).toBe(second.responseId);
+			}
+		},
+	);
 	it.each(["auto", "websocket-cached"] as const)(
 		"records full, append-only delta, and shorter-prefix requests with %s transport",
 		async (transport) => {
