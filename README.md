@@ -1,63 +1,41 @@
-# Volt
+# <img src="site/public/volt-mark.svg" alt="" width="20"> Volt
 
-**A coding agent from terminal to phone.**
+**Volt is an open-source AI coding agent for your terminal.** It reads your code, edits files, and runs commands on your computer. You choose the model.
 
-Volt runs the agent and its tools on your computer. Use it in the terminal, then continue the same live conversation from the Volt iOS companion app when you step away. Bring your preferred model and keep your existing development environment.
+You can start a code review at your desk and pick up the same conversation [on your iPhone](#continue-from-your-iphone). The companion app isn’t on the App Store yet.
 
-[Website](https://volt-cli.dev/) · [Documentation](https://volt-cli.dev/docs/) · [Quickstart](https://volt-cli.dev/docs/quickstart/) · [Releases](https://github.com/volt-hq/Volt/releases) · [Roadmap](https://github.com/orgs/volt-hq/projects/1)
-
-## What Volt includes
-
-- **Terminal and phone sessions:** interactive conversations run in a background daemon, which connects the iOS app to registered workspaces over encrypted Iroh connections, so the terminal and the phone share one live conversation.
-- **Planning and code review:** native Plan mode for research and approved execution, plus snapshot-based reviews with independent verification.
-- **Subagents and background jobs:** delegate bounded tasks to isolated agents and inspect or cancel session-owned work.
-- **Code intelligence and tools:** file editing, shell execution, web search, LSP navigation/refactoring, and native MCP integration.
-- **Persistent conversations:** resume sessions, branch from earlier turns, and compact long histories.
-- **Customization and integration:** TypeScript extensions, skills, prompt templates, themes, installable packages, an SDK, and JSON/RPC modes.
+[Quickstart](https://volt-cli.dev/docs/quickstart/) · [Documentation](https://volt-cli.dev/docs/) · [Releases](https://github.com/volt-hq/Volt/releases) · [Roadmap](https://github.com/orgs/volt-hq/projects/1) · [Website](https://volt-cli.dev/)
 
 ## Install and start
 
-Requires **Node.js 22.19 or newer**.
+With **Node.js 22.19 or newer**, run this in a project you trust:
 
 ```bash
 npm install -g --ignore-scripts @hansjm10/volt-coding-agent
-cd /path/to/project
 volt
 ```
 
-Run `/login` to configure a supported subscription or API-key provider, then `/model` to choose a model. You can also configure provider credentials through environment variables. See [Providers](packages/coding-agent/docs/providers.md) for setup and provider-specific billing details.
+Run `/login` to connect a [subscription](https://volt-cli.dev/docs/subscriptions/) or [API key](https://volt-cli.dev/docs/providers/#api-keys), then `/model` to pick a model. Volt supports ChatGPT Plus and Pro, GitHub Copilot, and Claude Pro and Max. Anthropic bills Claude subscription requests through Volt as extra usage.
 
-`--ignore-scripts` disables dependency lifecycle scripts; Volt does not need them for normal npm installs. Keep optional dependencies enabled for phone transport.
+<p align="center"><img src="packages/coding-agent/docs/images/interactive-mode.png" alt="Volt runs node check.js, fixes how slug.js handles accented letters, and reruns the tests. All three pass." width="720"></p>
+<p align="center"><em>Volt 0.9.2 fixing a failing test in a sample project. A scripted demo provider drives the session.</em></p>
 
-Standalone executables are available on the [releases page](https://github.com/volt-hq/Volt/releases), but provide **local CLI/TUI only**: their daemon runs your terminal's conversations but cannot connect the iOS app. Use the npm installation for phone access. Intel macOS also lacks the native phone-transport binding. See [Standalone Binary Capabilities](packages/coding-agent/BINARY-CAPABILITIES.md).
+## What Volt includes
 
-<p align="center"><img src="packages/coding-agent/docs/images/interactive-mode.png" alt="Volt terminal session in a sample project. Below the startup header, the user asks Volt to make a failing slugify test pass. Volt reads src/slugify.js, runs npm test and sees the failure, edits the file with an inline diff, reruns npm test successfully, and summarizes the fix. The editor and footer show the project path, git branch, session name, model, and context usage." width="720"></p>
-<p align="center"><em>Volt 0.2.1 fixing a failing test in a sample project. See <a href="packages/coding-agent/docs/usage.md">Using Volt</a> for the interface and <a href="packages/coding-agent/docs/sessions.md">Sessions</a> for branching with <code>/tree</code>.</em></p>
+- **Plan a change.** Use [Plan mode](packages/coding-agent/README.md#plan-mode) to research the code and approve a plan before Volt edits files.
+- **Review a diff.** Run [`/review`](https://volt-cli.dev/docs/usage/#code-review) on local changes, a branch, a commit, or a pull request. Volt checks each finding independently.
+- **Try another approach.** Use [`/tree`](https://volt-cli.dev/docs/sessions/#branching-with-tree) to go back to an earlier message and branch without losing the original conversation.
+- **Work in parallel.** Give [subagents](https://volt-cli.dev/docs/usage/#subagents-mvp) separate tasks and use `/work` to inspect them and [background jobs](https://volt-cli.dev/docs/usage/#background-jobs).
+
+Volt also supports [language servers (LSP)](https://volt-cli.dev/docs/lsp/), [MCP servers](https://volt-cli.dev/docs/mcp/), [TypeScript extensions](https://volt-cli.dev/docs/extensions/), and [skills](https://volt-cli.dev/docs/skills/). To embed Volt in another application, see the [SDK](https://volt-cli.dev/docs/sdk/) and [RPC](https://volt-cli.dev/docs/rpc/) guides.
 
 ## Continue from your iPhone
 
-With the Volt companion app installed, start the host and register a project:
+Interactive sessions run in a background daemon on your computer. A paired iPhone can join the session that’s open in your terminal. Tools run on your computer, where your provider credentials are stored. The phone receives the conversation over an encrypted connection, and model requests go to your chosen provider.
 
-```bash
-volt daemon start
-volt remote workspace add /path/to/project --name my-project
-volt remote pair --workspace my-project
-```
+With the companion app installed, open `/remote` in Volt, register the project, and scan the pairing QR code. Keep your computer awake and online. [See the pairing steps and screenshots](https://volt-cli.dev/docs/quickstart/#continue-from-your-iphone) or [troubleshoot a connection](https://volt-cli.dev/docs/iphone/).
 
-Scan the one-time pairing QR in the app. You can also manage pairing, registered workspaces, and device revocation through `/remote` in the terminal.
-
-- The app connects to the host runtime; it does not run the coding agent on the phone. Provider credentials and tool execution stay on your computer. Conversation content is transmitted to the app, and model requests go to your selected provider.
-- Reconnect to the saved computer without scanning another QR. Terminal conversations run in the daemon, so the phone can join a conversation that is open in the terminal.
-- Disconnecting or backgrounding the app does not cancel active work. Your computer must remain running and reachable; shutting down the host stops in-memory work.
-- Direct and self-hosted connections are separate from Volt Pro's managed relay and completion-notification services. See the [privacy policy](https://volt-cli.dev/privacy) and [terms](https://volt-cli.dev/terms) for service details.
-
-<p align="center">
-<img src="packages/coding-agent/docs/images/shared-session-phone.png" alt="Volt iOS app showing the conversation Discuss a Small Todo App in the volt workspace on branch fix/511-stale-default-models. The prompt Tell me about a small todo app, sent from the phone, is followed by the model's reply. The composer shows Build mode and the gpt-6-luna model." width="240">
-<img src="packages/coding-agent/docs/images/shared-session-terminal.png" alt="The same conversation open in the Volt terminal UI on the computer, showing the same prompt and reply. The footer shows the branch, session name, gpt-6-luna, and [phone 1], meaning one phone is attached." width="540">
-</p>
-<p align="center"><em>One conversation in the Volt iOS app and in the terminal (Volt 0.2.1). The prompt came from the phone and ran on the computer; <code>[phone 1]</code> in the terminal footer shows the attached phone.</em></p>
-
-See the [phone quickstart](packages/coding-agent/docs/quickstart.md#continue-from-your-iphone), [daemon guide](packages/coding-agent/docs/daemon.md), and [remote security model](packages/coding-agent/docs/security.md#remote-access-over-iroh-preview) for requirements and troubleshooting.
+Phone access requires the npm install above with optional dependencies enabled. [Standalone executables](packages/coding-agent/BINARY-CAPABILITIES.md) and Intel Macs support local sessions only. Direct and self-hosted connections are separate from Volt Pro’s managed relay and notifications. See the [privacy policy](https://volt-cli.dev/privacy/) and [terms](https://volt-cli.dev/terms/).
 
 ## Safety
 

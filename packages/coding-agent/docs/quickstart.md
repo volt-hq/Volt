@@ -82,7 +82,7 @@ Volt runs with your user account's permissions, not inside a built-in sandbox. U
 
 ## Continue from your iPhone
 
-The Volt iOS companion app connects to the agent on your computer; it does not run the agent or its tools on the phone. Install and authenticate the CLI first, and keep the computer running and reachable.
+The Volt iOS companion app isn’t on the App Store yet. It connects to the agent on your computer; it does not run the agent or its tools on the phone. Install and authenticate the CLI first, and keep the computer running and reachable.
 
 From a shell on that computer:
 
