@@ -5,7 +5,7 @@ import { encode } from "fast-png";
 import { HStack } from "../src/components/h-stack.ts";
 import { Image } from "../src/components/image.ts";
 import { Text } from "../src/components/text.ts";
-import { type Component, TuiMainScreen } from "../src/index.ts";
+import { type Component, ProcessTerminal, TuiMainScreen } from "../src/index.ts";
 import { concatRenderFrames, createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
 import {
 	deleteKittyImage,
@@ -14,6 +14,7 @@ import {
 	setCapabilities,
 	setCellDimensions,
 } from "../src/terminal-image.ts";
+import { processStreams } from "./process-streams.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 class TestComponent implements Component {
@@ -142,6 +143,46 @@ function scrollToBottom(terminal: VirtualTerminal): void {
 	const xterm = (terminal as unknown as { xterm: XtermTerminalType }).xterm;
 	xterm.scrollToBottom();
 }
+
+describe("regular screen signal restoration", () => {
+	for (const request of ["explicit", "queued", "preserved", "suspended"]) {
+		it(`only writes an explicit, unsuspended exit frame (${request})`, (t) => {
+			const { writes } = processStreams(t);
+			const tui = new TuiMainScreen(new ProcessTerminal());
+			tui.addChild(new Text("final frame", 0, 0));
+			tui.start();
+			const suspension = request === "suspended" ? tui.suspendRendering() : undefined;
+			tui.quiesceForShutdown();
+			const before = writes.length;
+			if (request === "queued") tui.requestRender(true);
+			else tui.renderNow();
+			assert.strictEqual(writes.length, before);
+			tui.stop({ preserveScreen: request === "preserved" });
+			suspension?.release();
+			assert.strictEqual(
+				writes.filter((write) => write.includes("final frame")).length,
+				request === "explicit" ? 1 : 0,
+			);
+		});
+	}
+
+	it("releases the terminal even if the exit frame throws", (t) => {
+		const terminal = new VirtualTerminal();
+		const stop = t.mock.method(terminal, "stop");
+		const tui = new TuiMainScreen(terminal);
+		const component = new TestComponent();
+		t.mock.method(component, "render", () => {
+			throw new Error("exit frame failed");
+		});
+		tui.addChild(component);
+		tui.start();
+		tui.quiesceForShutdown();
+		tui.renderNow();
+		assert.throws(() => tui.stop(), /exit frame failed/);
+		tui.stop();
+		assert.strictEqual(stop.mock.callCount(), 1);
+	});
+});
 
 describe("TUI Kitty image cleanup", () => {
 	it("clears reserved Kitty image rows before drawing appended image placements", async () => {

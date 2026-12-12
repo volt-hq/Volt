@@ -255,13 +255,18 @@ export function terminalSession(terminal: Terminal): TerminalSession {
 }
 
 /** Keep the adapter's own drain available for release without replacing methods on caller-owned objects. */
-const sessionTerminals = new WeakMap<TerminalSession, Terminal>();
+const sessionTerminals = new WeakMap<TerminalSession, { adapter: Terminal; view: Terminal }>();
+
+/** A renderer switch may pass the previous view, but callbacks belong to the original adapter. */
+export function terminalCallbackReceiver(terminal: Terminal): Terminal {
+	return sessionTerminals.get(terminalSession(terminal))?.adapter ?? terminal;
+}
 
 export function terminalForTui(terminal: Terminal): Terminal {
 	if (terminal instanceof ProcessTerminal) return terminal;
 	const session = terminalSession(terminal);
 	const existing = sessionTerminals.get(session);
-	if (existing) return existing;
+	if (existing) return existing.view;
 
 	const drainInput = (maxMs = 1000, idleMs = 50) => session.drainInput(maxMs, idleMs, terminal);
 	const view = new Proxy(terminal, {
@@ -276,7 +281,7 @@ export function terminalForTui(terminal: Terminal): Terminal {
 		set: (target, key, value) => Reflect.set(target, key, value),
 	});
 	sessions.set(view, session);
-	sessionTerminals.set(session, view);
+	sessionTerminals.set(session, { adapter: terminal, view });
 	return view;
 }
 

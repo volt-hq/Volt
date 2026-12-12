@@ -122,6 +122,62 @@ describe("StartupTerminal", () => {
 });
 
 describe("host prompts on the startup terminal", () => {
+	it("returns Yes before the worker deadline but waits for cleanup before reuse or disposal", async () => {
+		const terminal = createTerminal();
+		const release = Promise.withResolvers<void>();
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+		try {
+			const deadline = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 1000));
+			const answer = answerHostPrompt(terminal, {
+				kind: "confirm",
+				title: "Trust?",
+				message: "Project",
+				timeoutMs: 1000,
+			});
+			const response = Promise.race([answer, deadline]);
+			await vi.advanceTimersByTimeAsync(990);
+			const ui = terminals[0]!;
+			expect(ui.started).toBe(true);
+			const drain = vi.spyOn(ui, "drainInput").mockReturnValue(release.promise);
+			ui.sendInput("\x1b[B");
+			ui.sendInput(ENTER);
+			expect(drain).toHaveBeenCalledOnce();
+			await vi.advanceTimersByTimeAsync(10);
+			await expect(response).resolves.toEqual({ confirmed: true });
+
+			const next = terminal.input("Name");
+			await vi.advanceTimersByTimeAsync(0);
+			expect(events).toEqual(["start 0"]);
+			const disposed = vi.fn();
+			const done = terminal.dispose().then(disposed);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(disposed).not.toHaveBeenCalled();
+			release.resolve();
+			await vi.advanceTimersByTimeAsync(25);
+			await done;
+			await expect(next).resolves.toEqual(DISMISSED);
+			expect(events).toEqual(["start 0", "stop 0"]);
+		} finally {
+			vi.useRealTimers();
+			release.resolve();
+			await terminal.dispose();
+		}
+	});
+
+	it("preserves a drain failure for reuse and disposal without retracting the answer", async () => {
+		const terminal = createTerminal();
+		const answer = terminal.select("Pick", ["First"]);
+		const ui = await shown(0);
+		const error = new Error("drain failed");
+		vi.spyOn(ui, "drainInput").mockRejectedValue(error);
+		ui.sendInput(ENTER);
+		await expect(answer).resolves.toEqual({ kind: "answered", value: "First" });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		await expect(terminal.input("Next")).rejects.toBe(error);
+		await expect(terminal.dispose()).rejects.toBe(error);
+		expect(events).toEqual(["start 0", "stop 0"]);
+	});
+
 	it("answers each prompt as the TUI answers it (test/suite/tui-open-questions.test.ts)", async () => {
 		const terminal = createTerminal();
 		const answers: Array<HostResponse | undefined> = [];

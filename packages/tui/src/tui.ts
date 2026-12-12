@@ -15,7 +15,7 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import { startTerminalSession, type Terminal, terminalForTui } from "./terminal.ts";
+import { startTerminalSession, type Terminal, terminalCallbackReceiver, terminalForTui } from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -425,7 +425,7 @@ export abstract class TuiBase extends Container implements TUI {
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
 	private session: TerminalSession | undefined;
-	private shutdownSuspension: RenderSuspensionLease | undefined;
+	private shutdownSuspension: { lease: RenderSuspensionLease; renderOnStop: boolean } | undefined;
 	private programStatus: ProgramStatus | undefined;
 	/** The OSC 7501 report last written, the clear included; none before the first. */
 	private programStatusWritten: string | undefined;
@@ -444,7 +444,7 @@ export abstract class TuiBase extends Container implements TUI {
 	private previousTerminalDeviceAttributes: ((attributes: readonly number[]) => void) | undefined;
 	private readonly terminalDeviceAttributesHandler = (attributes: readonly number[]): void => {
 		const capabilitiesChanged = applyDeviceAttributes(attributes);
-		this.previousTerminalDeviceAttributes?.call(this.terminal, attributes);
+		this.previousTerminalDeviceAttributes?.call(terminalCallbackReceiver(this.terminal), attributes);
 		if (!capabilitiesChanged) return;
 		this.onTerminalCapabilitiesChanged();
 		this.queryCellSize();
@@ -1060,21 +1060,31 @@ export abstract class TuiBase extends Container implements TUI {
 	/** Silence background activity before signal cleanup, without touching the tty. */
 	quiesceForShutdown(): void {
 		if (this.stopped || this.shutdownSuspension) return;
-		this.shutdownSuspension = this.suspendRendering();
+		this.shutdownSuspension = { lease: this.suspendRendering(), renderOnStop: false };
 		this.stopTerminalProgressKeepalive();
 		this.session?.quiesce();
 	}
 
 	stop(options: TuiStopOptions = {}): void {
 		if (this.stopped) return;
-		this.stopped = true;
 		this.session?.beginRestoration();
-		if (this.shutdownSuspension) {
-			this.shutdownSuspension.release();
-			this.shutdownSuspension = undefined;
-			// Shutdown may have changed the final program status while writes were paused.
-			this.writeProgramStatus(false);
+		try {
+			const shutdown = this.shutdownSuspension;
+			if (shutdown) {
+				this.shutdownSuspension = undefined;
+				shutdown.lease.release();
+				// Shutdown may have changed the final program status while writes were paused.
+				this.writeProgramStatus(false);
+				if (shutdown.renderOnStop && !options.preserveScreen) this.executeRender();
+			}
+		} finally {
+			// A failed render can itself call stop() before throwing.
+			if (!this.stopped) this.finishStop(options);
 		}
+	}
+
+	private finishStop(options: TuiStopOptions): void {
+		this.stopped = true;
 		this.session = undefined;
 		tuiProfiles.get(this.terminal)?.stop();
 		this.renderRequested = false;
@@ -1116,6 +1126,9 @@ export abstract class TuiBase extends Container implements TUI {
 
 	renderNow(force = false): void {
 		if (this.stopped) return;
+		// The regular screen keeps its last frame. Defer an explicit replacement (e.g. for
+		// the loading screen) until restoration, without reviving background requestRender work.
+		if (this.shutdownSuspension && this.mode === "regular") this.shutdownSuspension.renderOnStop = true;
 		this.renderRequested = true;
 		if (force) this.forceRenderRequested = true;
 		if (this.renderSuspensions.size > 0) return;

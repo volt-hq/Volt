@@ -204,7 +204,10 @@ function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | unde
 	return codepoint >= 32 ? codepoint : undefined;
 }
 
-function extractCompleteSequences(buffer: string): { sequences: string[]; remainder: string } {
+function extractCompleteSequences(
+	buffer: string,
+	pendingStatus: StdinBufferOptions["pendingStatus"],
+): { sequences: string[]; remainder: string } {
 	const sequences: string[] = [];
 	let pos = 0;
 
@@ -247,6 +250,13 @@ function extractCompleteSequences(buffer: string): { sequences: string[]; remain
 					pos += seqEnd;
 					break;
 				} else if (status === "incomplete") {
+					// A fresh ESC interrupts a CSI. While awaiting a reply, restart at that
+					// ESC before its '[' can be mistaken for the previous CSI's final byte.
+					if (remaining[seqEnd] === ESC && candidate[1] === "[" && pendingStatus?.()) {
+						sequences.push(candidate);
+						pos += seqEnd;
+						break;
+					}
 					seqEnd++;
 				} else {
 					// Should not happen when starting with ESC
@@ -420,7 +430,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		if (startIndex !== -1) {
 			if (startIndex > 0) {
 				const beforePaste = this.buffer.slice(0, startIndex);
-				const result = extractCompleteSequences(beforePaste);
+				const result = extractCompleteSequences(beforePaste, this.pendingStatus);
 				for (const sequence of result.sequences) {
 					this.emitDataSequence(sequence);
 				}
@@ -450,7 +460,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			return;
 		}
 
-		const result = extractCompleteSequences(this.buffer);
+		const result = extractCompleteSequences(this.buffer, this.pendingStatus);
 		this.buffer = result.remainder;
 
 		for (const [index, sequence] of result.sequences.entries()) {

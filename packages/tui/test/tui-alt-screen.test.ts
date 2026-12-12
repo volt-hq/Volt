@@ -23,6 +23,7 @@ import {
 } from "../src/terminal-image.ts";
 import { CURSOR_MARKER } from "../src/tui.ts";
 import { TuiAltScreen, type TuiAltScreenOptions } from "../src/tui-alt-screen.ts";
+import { TuiMainScreen } from "../src/tui-main-screen.ts";
 import { processStreams } from "./process-streams.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
@@ -1578,6 +1579,39 @@ describe("TuiAltScreen", () => {
 
 		tui.stop();
 		assert.strictEqual(copiedAfterFocusLoss, false);
+	});
+
+	it("preserves custom callback receivers and identities across restarts and renderer switches", () => {
+		class Adapter extends VirtualTerminal {
+			readonly #events: (boolean | readonly number[])[] = [];
+			override onFocusChange = function (this: Adapter, focused: boolean) {
+				this.#events.push(focused);
+			};
+			onDeviceAttributes = function (this: Adapter, attributes: readonly number[]) {
+				this.#events.push(attributes);
+			};
+			get events() {
+				return this.#events;
+			}
+		}
+		const terminal = new Adapter();
+		const { onFocusChange, onDeviceAttributes } = terminal;
+		const regular = new TuiMainScreen(terminal);
+		regular.start();
+		terminal.onDeviceAttributes([1]);
+		regular.stop();
+		assert.strictEqual(terminal.onDeviceAttributes, onDeviceAttributes);
+
+		const fullscreen = new TuiAltScreen(regular.terminal);
+		for (const focused of [false, true]) {
+			fullscreen.start();
+			terminal.setFocus(focused);
+			terminal.onDeviceAttributes([2]);
+			fullscreen.stop();
+			assert.strictEqual(terminal.onFocusChange, onFocusChange);
+			assert.strictEqual(terminal.onDeviceAttributes, onDeviceAttributes);
+		}
+		assert.deepStrictEqual(terminal.events, [[1], false, [2], true, [2]]);
 	});
 
 	it("preserves a ProcessTerminal focus callback across TUI restarts", (t) => {

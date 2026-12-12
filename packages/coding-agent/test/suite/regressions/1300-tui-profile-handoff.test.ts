@@ -1,10 +1,12 @@
 import fs from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import * as tui from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
 import { selectConfig } from "../../../src/cli/config-selector.ts";
 import { selectSession } from "../../../src/cli/session-picker.ts";
+import { showStartupSelector } from "../../../src/cli/startup-ui.ts";
 import { initTheme, stopThemeWatcher } from "../../../src/core/theme/runtime.ts";
 import { createHarness } from "../harness.ts";
 import { createTuiHarness } from "../tui-harness.ts";
@@ -26,6 +28,55 @@ afterEach(() => {
 });
 
 describe("#1300 profile handoff", () => {
+	for (const override of ["tilde", "file URL"]) {
+		it.each(["startup", "picker", "config"] as const)(
+			`profiles %s in the resolved agent directory (${override})`,
+			async (screen) => {
+				const harness = await createHarness();
+				const { settingsManager, tempDir } = harness;
+				const project = join(tempDir, "project");
+				const agentDir = join(tempDir, "volt-data");
+				const cwd = process.cwd();
+				try {
+					await fs.mkdir(project);
+					process.chdir(project);
+					vi.stubEnv("HOME", tempDir);
+					vi.stubEnv("USERPROFILE", tempDir);
+					vi.stubEnv("VOLT_CODING_AGENT_DIR", override === "tilde" ? "~/volt-data" : pathToFileURL(agentDir).href);
+					vi.stubEnv("VOLT_TUI_PROFILE", "1");
+					initTheme("dark");
+					let result: Promise<unknown>;
+					if (screen === "startup") {
+						result = showStartupSelector(settingsManager, "Pick", [{ label: "First", value: 1 }]);
+					} else if (screen === "picker") {
+						result = selectSession(
+							async () => [],
+							async () => [],
+							undefined,
+						);
+					} else {
+						result = selectConfig({
+							settingsManager,
+							cwd: project,
+							agentDir,
+							resolvedPaths: { extensions: [], prompts: [], themes: [], skills: [] },
+						});
+					}
+					await vi.waitFor(() => expect(terminals).toHaveLength(1));
+					terminals[0]!.sendInput(screen === "config" ? "\x03" : "\x1b");
+					await result;
+					expect(await fs.readdir(project)).toEqual([]);
+					const profile = await fs.readFile(join(agentDir, `tui-profile-${process.pid}.jsonl`), "utf8");
+					expect(JSON.parse(profile.split("\n")[0]!).mode).toBe("regular");
+				} finally {
+					process.chdir(cwd);
+					stopThemeWatcher();
+					await harness.cleanup();
+				}
+			},
+		);
+	}
+
 	it("does not toggle a config resource after Ctrl+C in the same turn", async () => {
 		const harness = await createHarness();
 		const { settingsManager, tempDir } = harness;

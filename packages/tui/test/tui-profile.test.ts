@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { performance } from "node:perf_hooks";
+import perfHooks, { createHistogram, performance } from "node:perf_hooks";
 import { describe, it, type TestContext } from "node:test";
 import {
 	createRenderFrame,
+	Editor,
 	flushTuiProfiles,
 	Input,
 	Loader,
@@ -18,6 +20,7 @@ import {
 } from "../src/index.ts";
 import { StdinBuffer } from "../src/stdin-buffer.ts";
 import { processStreams } from "./process-streams.ts";
+import { defaultEditorTheme } from "./test-themes.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 function setup(t: TestContext, enabled = true) {
@@ -439,6 +442,52 @@ describe("TUI responsiveness profile", () => {
 		}
 	});
 
+	it("reports CPU deltas and loop lateness independently in periodic and final windows", async (t) => {
+		const { directory, file, terminal } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		let cpu = { user: 100_000, system: 90_000 };
+		t.mock.method(process, "cpuUsage", () => cpu);
+		const loop = Object.assign(createHistogram(), { enable: () => true, disable: () => true });
+		const monitor = t.mock.method(perfHooks, "monitorEventLoopDelay", () => loop);
+		// Update the profiler's named import only while it creates the monitor.
+		const ui = new TuiMainScreen(terminal, false, directory);
+		try {
+			syncBuiltinESMExports();
+			ui.start();
+		} finally {
+			monitor.mock.restore();
+			syncBuiltinESMExports();
+		}
+		try {
+			cpu = { user: 110_000, system: 92_000 };
+			loop.record(26_000_000);
+			t.mock.timers.tick(1000);
+			await flushTuiProfiles();
+			cpu = { user: 113_000, system: 94_000 };
+			loop.record(9_000_000);
+		} finally {
+			ui.stop();
+		}
+		await flushTuiProfiles();
+		const windows = readFileSync(file, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		assert.deepEqual(
+			windows.map((sample) => sample.cpuMs),
+			[12, 5],
+		);
+		assert.deepEqual(
+			windows.map((sample) => sample.loopLateMs.count),
+			[1, 1],
+		);
+		for (const metric of ["p50", "p95", "max"]) {
+			// Histogram buckets round the 26 ms sample slightly; the 9 ms sample clamps to zero.
+			assert.ok(Math.abs(windows[0].loopLateMs[metric] - 16) < 0.03);
+			assert.equal(windows[1].loopLateMs[metric], 0);
+		}
+	});
+
 	it("orders final windows after a blocked append across renderers", async (t) => {
 		const { directory, terminal, file } = setup(t);
 		t.mock.timers.enable({ apis: ["setInterval"] });
@@ -509,6 +558,38 @@ describe("TUI responsiveness profile", () => {
 	});
 
 	for (const reply of ["\x1b[0n", "\x1b[3n"]) {
+		it(`keeps ${JSON.stringify(reply)} after an unfinished CSI out of the editor and drains promptly`, async (t) => {
+			const { directory, file } = setup(t);
+			const { send, queries } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+			const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+			const editor = new Editor(ui, defaultEditorTheme);
+			ui.addChild(editor);
+			ui.setFocus(editor);
+			ui.start();
+			try {
+				t.mock.timers.tick(250);
+				assert.equal(queries(), 1);
+				send("x\x1b[");
+				send(`${reply}y`);
+				assert.equal(editor.getText(), "xy");
+				t.mock.timers.tick(250);
+				assert.equal(queries(), 2);
+				let drained = false;
+				void prepareTuiHandoff(ui.terminal).then(() => {
+					drained = true;
+				});
+				send(`\x1b[${reply.slice(0, 2)}`);
+				send(reply.slice(2));
+				await Promise.resolve();
+				assert.equal(drained, true);
+			} finally {
+				ui.stop();
+			}
+			await flushTuiProfiles();
+			assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 2);
+		});
+
 		it(`separates Escape from every chunking of ${JSON.stringify(reply)}`, async (t) => {
 			const { directory, file } = setup(t);
 			const { send, queries } = processStreams(t);

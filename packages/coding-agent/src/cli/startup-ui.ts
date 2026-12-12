@@ -7,7 +7,7 @@ import {
 	type HostPromptDialogs,
 	type HostPromptOutcome,
 } from "../client/host-prompt.ts";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getSettingsPath, PACKAGE_NAME } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
@@ -41,7 +41,7 @@ function isOfficialDistribution({ packageName, appName, configDirName }: Distrib
 function createStartupTui(settingsManager: SettingsManager): TUI {
 	initTheme(settingsManager.getTheme());
 	setKeybindings(KeybindingsManager.create());
-	const ui = new TuiMainScreen(new ProcessTerminal(), settingsManager.getShowHardwareCursor());
+	const ui = new TuiMainScreen(new ProcessTerminal(), settingsManager.getShowHardwareCursor(), getAgentDir());
 	ui.setClearOnShrink(settingsManager.getClearOnShrink());
 	return ui;
 }
@@ -170,7 +170,10 @@ export class StartupTerminal implements HostPromptDialogs {
 				this.closeShown = undefined;
 				component.dispose();
 				this.stopped = finishCliTui(ui, clearStartupTui);
-				resolve(this.stopped.then(() => outcome));
+				// The worker's deadline applies to the answer, not terminal cleanup. Observe failures
+				// now; the next prompt or dispose still awaits the original promise.
+				void this.stopped.catch(() => {});
+				resolve(outcome);
 			};
 			const close = (): void => settle({ kind: "dismissed" });
 			const component = create(ui, settle);

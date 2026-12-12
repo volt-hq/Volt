@@ -60,7 +60,7 @@ export async function selectConfig(options: ConfigSelectorOptions): Promise<void
 	const permissionStore = new ExtensionPermissionStore(options.agentDir);
 	const { settingsManager } = options;
 
-	const ui = new TuiMainScreen(new ProcessTerminal());
+	const ui = new TuiMainScreen(new ProcessTerminal(), undefined, options.agentDir);
 	const result = await runCliSelector<"close" | "exit">(ui, (finish) => {
 		const selector: ConfigSelectorComponent = new ConfigSelectorComponent(
 			options.resolvedPaths,

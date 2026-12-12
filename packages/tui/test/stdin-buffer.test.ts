@@ -98,6 +98,34 @@ describe("StdinBuffer", () => {
 			assert.strictEqual(buffer.getBuffer(), "");
 		});
 
+		it("keeps an unfinished CSI separate from a pending status reply, not pasted bytes", (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const input = new StdinBuffer({ pendingStatus: () => "active" });
+			const keys: string[] = [];
+			const pasted: string[] = [];
+			input.on("data", (key) => keys.push(key));
+			input.on("paste", (text) => pasted.push(text));
+			for (const reply of ["\x1b[0n", "\x1b[3n"]) {
+				const bytes = `\x1b[${reply}`;
+				for (let split = 1; split < bytes.length; split++) {
+					input.process(bytes.slice(0, split));
+					input.process(bytes.slice(split));
+					assert.deepStrictEqual(keys.splice(0), ["\x1b[", reply]);
+				}
+				input.process(`${bytes}\x1b[200~${bytes}\x1b[201~`);
+				assert.deepStrictEqual(keys.splice(0), ["\x1b[", reply]);
+				assert.deepStrictEqual(pasted.splice(0), [bytes]);
+			}
+			input.process("\x1b[1;\x1b[3");
+			t.mock.timers.tick(51);
+			input.process("nx");
+			assert.deepStrictEqual(keys.splice(0), ["\x1b[1;", "\x1b[3n", "x"]);
+			input.process("\x1b[\x1b[3");
+			input.process("~y");
+			assert.deepStrictEqual(keys, ["\x1b[", "\x1b[3~", "y"]);
+			input.destroy();
+		});
+
 		it("should buffer incomplete CSI sequence", () => {
 			processInput("\x1b[");
 			assert.deepStrictEqual(emittedSequences, []);
