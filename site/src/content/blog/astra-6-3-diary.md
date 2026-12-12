@@ -12,6 +12,8 @@ tags:
 draft: false
 ---
 
+This really isn’t going to be a completely coherent thought, just a few notes I wrote down throughout the day that I felt like getting onto paper.
+
 As I’m writing this, OpenAI has just released Astra 6.3, which is neat. It looks better, obviously, and some OpenAI employees are saying users prefer the way it talks, which is great.
 
 I found 6.2 Sol and Astra to be a major downgrade when it came to actually talking to the model. The work 6.2 produced was fine, but reading what it put out just made me feel like an idiot. It was like, “Yes, I can read these words individually, but together they don’t mean anything.” It was almost like a different dialect of English.
