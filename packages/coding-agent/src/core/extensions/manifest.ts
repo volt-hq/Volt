@@ -121,7 +121,7 @@ export function validateManifest(value: unknown, options: { readonly package: bo
 }
 
 /** The `volt` field of `root/package.json`; undefined when there is none or the file cannot be read. */
-function readVoltField(root: string): { readonly volt: unknown; readonly version: unknown } | undefined {
+export function readVoltField(root: string): { readonly volt: unknown; readonly version: unknown } | undefined {
 	const packageJsonPath = join(root, "package.json");
 	if (!existsSync(packageJsonPath)) return undefined;
 	let pkg: unknown;
@@ -140,10 +140,14 @@ function readVoltField(root: string): { readonly volt: unknown; readonly version
  * through its manifest.
  */
 export function declaresPackageExtension(root: string): boolean {
-	const field = readVoltField(root);
-	if (field === undefined) return false;
-	if (!isRecord(field.volt)) return true;
-	return Object.keys(field.volt).some((key) => !PACKAGE_RESOURCE_KEYS.has(key));
+	return voltFieldDeclaresExtension(readVoltField(root)?.volt);
+}
+
+/** Malformed declarations are still extensions: validation should report them, not load an index instead. */
+export function voltFieldDeclaresExtension(volt: unknown): boolean {
+	if (volt === undefined) return false;
+	if (!isRecord(volt)) return true;
+	return Object.keys(volt).some((key) => !PACKAGE_RESOURCE_KEYS.has(key));
 }
 
 /** A package's extension: its manifest, version, and entry module. */

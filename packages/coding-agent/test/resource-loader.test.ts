@@ -337,6 +337,65 @@ export default function(volt) {
 			expect(extensionsResult.extensions.map((extension) => extension.path)).toContain(profileExtensionPath);
 		});
 
+		it("keeps explicit prompt and theme directories shallow without applying automatic exclusions", async () => {
+			const prompts = join(agentDir, "prompts");
+			const themes = join(agentDir, "themes");
+			const theme = readFileSync(join(process.cwd(), "src", "core", "theme", "dark.json"), "utf-8");
+			mkdirSync(join(prompts, "nested"), { recursive: true });
+			mkdirSync(join(themes, "nested"), { recursive: true });
+			writeFileSync(join(prompts, ".ignore"), "ignored.md\n");
+			writeFileSync(join(prompts, "ignored.md"), "Explicit");
+			writeFileSync(join(prompts, ".hidden.md"), "Hidden");
+			writeFileSync(join(prompts, "nested", "nested.md"), "Nested");
+			writeFileSync(join(themes, ".hidden.json"), theme);
+			writeFileSync(join(themes, "nested", "bad.json"), "invalid");
+
+			const auto = new DefaultResourceLoader({ cwd, agentDir });
+			await auto.reload();
+			expect(auto.getPrompts().prompts).toEqual([]);
+			expect(auto.getThemes()).toEqual({ themes: [], diagnostics: [] });
+
+			const explicit = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				noPromptTemplates: true,
+				noThemes: true,
+				additionalPromptTemplatePaths: [prompts],
+				additionalThemePaths: [themes],
+			});
+			await explicit.reload();
+			expect(
+				explicit
+					.getPrompts()
+					.prompts.map((prompt) => prompt.name)
+					.sort(),
+			).toEqual([".hidden", "ignored"]);
+			expect(explicit.getThemes().themes.map((item) => item.sourcePath)).toEqual([join(themes, ".hidden.json")]);
+			expect(explicit.getThemes().diagnostics).toEqual([]);
+		});
+
+		it("reports missing explicit paths and invalid themes in directories", async () => {
+			const missing = join(cwd, "missing");
+			const invalid = join(cwd, "bad.json");
+			writeFileSync(invalid, "invalid");
+			const loader = new DefaultResourceLoader({
+				cwd,
+				agentDir,
+				additionalSkillPaths: [missing],
+				additionalPromptTemplatePaths: [missing],
+				additionalThemePaths: [cwd, missing],
+			});
+			await loader.reload();
+			expect(loader.getSkills().diagnostics).toContainEqual(
+				expect.objectContaining({ path: missing, type: "warning" }),
+			);
+			expect(loader.getPrompts().diagnostics).toMatchObject([{ path: missing, type: "error" }]);
+			expect(loader.getThemes().diagnostics).toMatchObject([
+				{ path: invalid, type: "warning" },
+				{ path: missing, type: "warning" },
+			]);
+		});
+
 		it("should honor overrides for auto-discovered resources", async () => {
 			const settingsManager = SettingsManager.inMemory();
 			settingsManager.setExtensionPaths(["-extensions/disabled.ts"]);
@@ -553,6 +612,22 @@ Extra prompt content`,
 			expect(loadedPrompt).toBeDefined();
 			expect(loadedPrompt?.sourceInfo?.source).toBe("extension:extra");
 			expect(loadedPrompt?.sourceInfo?.path).toBe(promptPath);
+		});
+
+		it("attributes prompt and theme files to the extension that supplied their directory", async () => {
+			const dir = join(tempDir, "extra");
+			mkdirSync(dir);
+			const prompt = join(dir, "review.md");
+			const theme = join(dir, "night.json");
+			writeFileSync(prompt, "Review this.");
+			writeFileSync(theme, readFileSync(join(process.cwd(), "src", "core", "theme", "dark.json")));
+			const loader = new DefaultResourceLoader({ cwd, agentDir });
+			await loader.reload();
+			const metadata = { source: "extension:extra", scope: "temporary", origin: "top-level", baseDir: dir } as const;
+			loader.extendResources({ promptPaths: [{ path: dir, metadata }], themePaths: [{ path: dir, metadata }] });
+
+			expect(loader.getPrompts().prompts[0]?.sourceInfo).toMatchObject({ source: metadata.source, path: prompt });
+			expect(loader.getThemes().themes[0]?.sourceInfo).toMatchObject({ source: metadata.source, path: theme });
 		});
 
 		it("should load extension resources returned as file URLs", async () => {

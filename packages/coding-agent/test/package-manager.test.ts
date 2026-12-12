@@ -1480,6 +1480,26 @@ Content`,
 			expect(result.skills.some((r) => pathEndsWith(r.path, "baz/SKILL.md"))).toBe(false);
 		});
 
+		it("falls back per type for filtered packages and keeps explicitly disabled files", async () => {
+			const source = join(tempDir, "filtered-layout");
+			const prompt = join(source, "prompts", "nested", "review.md");
+			const theme = join(source, "themes", "nested", "night.json");
+			mkdirSync(join(source, "prompts", "nested"), { recursive: true });
+			mkdirSync(join(source, "themes", "nested"), { recursive: true });
+			writeFileSync(prompt, "Review");
+			writeFileSync(theme, "{}");
+			writeFileSync(join(source, "package.json"), JSON.stringify({ volt: { prompts: [] } }));
+
+			const unfiltered = await packageManager.resolveExtensionSources([source]);
+			expect(unfiltered.prompts).toEqual([]);
+			expect(unfiltered.themes).toEqual([]);
+
+			settingsManager.setPackages([{ source, prompts: [] }]);
+			const filtered = await packageManager.resolve();
+			expect(filtered.prompts).toMatchObject([{ path: prompt, enabled: false }]);
+			expect(filtered.themes).toMatchObject([{ path: theme, enabled: true }]);
+		});
+
 		it("should turn a package's extension off with an empty extensions filter", async () => {
 			const pkgDir = join(tempDir, "filtered-ext-pkg");
 			mkdirSync(pkgDir, { recursive: true });

@@ -350,6 +350,25 @@ export default function(volt) {
 		expect(result.extensions).toHaveLength(0);
 	});
 
+	it("scans standard SDK directories beside an index but prefers the index in configured directories", async () => {
+		const configured = path.join(tempDir, "configured");
+		fs.mkdirSync(configured);
+		fs.writeFileSync(path.join(extensionsDir, "index.ts"), extensionCode("standard-index"));
+		fs.writeFileSync(path.join(extensionsDir, "other.ts"), extensionCode("standard-other"));
+		fs.writeFileSync(path.join(extensionsDir, ".ignore"), "other.ts\n");
+		fs.writeFileSync(path.join(configured, "index.js"), extensionCode("configured-index"));
+		fs.writeFileSync(path.join(configured, "other.ts"), extensionCode("configured-other"));
+
+		const result = await discoverAndLoadExtensions([configured], tempDir, tempDir);
+		expect(result.errors).toEqual([]);
+		expect(result.extensions.map((extension) => extension.id).sort()).toEqual([
+			"configured-index",
+			"standard-index",
+			"standard-other",
+		]);
+		expect(result.extensions.map((extension) => extension.sourceInfo.scope)).toEqual(["user", "user", "temporary"]);
+	});
+
 	it("handles explicitly configured paths", async () => {
 		const customPath = path.join(tempDir, "custom-location", "my-ext.ts");
 		fs.mkdirSync(path.dirname(customPath), { recursive: true });

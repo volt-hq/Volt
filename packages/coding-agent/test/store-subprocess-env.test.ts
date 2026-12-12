@@ -1,3 +1,5 @@
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { StoreCatalog } from "../src/store/catalog.ts";
 import { inspectStorePackage } from "../src/store/inspector.ts";
@@ -87,7 +89,7 @@ vi.mock("../src/utils/child-process.ts", () => {
 			return "0123456789abcdef0123456789abcdef01234567\tHEAD";
 		}
 		if (args.includes("view")) {
-			return JSON.stringify({ name: "env-probe", version: "1.0.0" });
+			return JSON.stringify({ name: "env-probe", version: "1.0.0", volt: { prompts: ["prompts"] } });
 		}
 		return "";
 	}
@@ -95,6 +97,11 @@ vi.mock("../src/utils/child-process.ts", () => {
 	return {
 		spawnProcess: vi.fn((command: string, args: string[], options: CapturedSpawnOptions) => {
 			subprocessState.calls.push({ command, args, cwd: options.cwd, env: options.env });
+			if (command === "git" && args[0] === "clone") {
+				const dir = join(args[2], "prompts");
+				mkdirSync(dir, { recursive: true });
+				writeFileSync(join(dir, "review.md"), "Review");
+			}
 			return new FakeChildProcess(getStdout(args));
 		}),
 	};
@@ -123,7 +130,10 @@ describe("store subprocess environment", () => {
 	it("runs npm package inspection with the process's current environment", async () => {
 		prepareRuntimeEnv();
 
-		await inspectStorePackage({ source: "npm:env-probe@1.0.0", cwd: ".", npmCommand: ["npm"] });
+		const preview = await inspectStorePackage({ source: "npm:env-probe@1.0.0", cwd: ".", npmCommand: ["npm"] });
+		expect(preview.volt?.prompts).toEqual(["prompts"]);
+		expect(preview.discoveredResources.prompts).toEqual([]);
+		expect(subprocessState.calls.map((call) => call.args[0])).toEqual(["view"]);
 
 		const npmCall = subprocessState.calls.find((call) => call.command === "npm" && call.args[0] === "view");
 		expect(npmCall).toBeDefined();
@@ -133,7 +143,9 @@ describe("store subprocess environment", () => {
 	it("runs git package inspection with the process's current environment", async () => {
 		prepareRuntimeEnv();
 
-		await inspectStorePackage({ source: "git:https://github.com/user/repo@main", cwd: "." });
+		const preview = await inspectStorePackage({ source: "git:https://github.com/user/repo@main", cwd: "." });
+		expect(preview.discoveredResources.prompts).toEqual(["prompts/review.md"]);
+		expect(subprocessState.calls.map((call) => call.args[0])).toEqual(["clone", "checkout"]);
 
 		const cloneCall = subprocessState.calls.find((call) => call.command === "git" && call.args[0] === "clone");
 		expect(cloneCall).toBeDefined();
