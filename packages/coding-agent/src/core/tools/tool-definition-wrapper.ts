@@ -27,7 +27,7 @@ export function wrapToolDefinition<TParameters extends TSchema, TDetails = unkno
 		parameters: definition.parameters,
 		prepareArguments: definition.prepareArguments,
 		executionMode: definition.executionMode,
-		execute: async (toolCallId, params, signal, onUpdate, origin) => {
+		execute: async (toolCallId, params, signal, onUpdate, _ctx, origin) => {
 			let acceptingUpdates = true;
 			let invalidUpdate: Error | undefined;
 			const invalidUpdateController = onUpdate ? new AbortController() : undefined;
@@ -96,6 +96,6 @@ export function createToolDefinitionFromAgentTool(tool: AgentTool<any, any>): To
 		prepareArguments: tool.prepareArguments,
 		executionMode: tool.executionMode,
 		execute: async (toolCallId, params, signal, onUpdate, _ctx, origin) =>
-			tool.execute(toolCallId, params, signal, onUpdate, origin),
+			tool.execute(toolCallId, params, signal, onUpdate, undefined, origin),
 	};
 }

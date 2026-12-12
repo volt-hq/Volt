@@ -35,7 +35,7 @@ export function wrapRegisteredTool(
 	if (!lostSignal) return tool;
 	return {
 		...tool,
-		execute: (toolCallId, params, signal, onUpdate, origin) => {
+		execute: (toolCallId, params, signal, onUpdate, ...rest) => {
 			let acceptingUpdates = true;
 			let abandon: (() => void) | undefined;
 			return new Promise<AgentToolResult>((resolve, reject) => {
@@ -59,7 +59,7 @@ export function wrapRegisteredTool(
 									if (acceptingUpdates) onUpdate(result);
 								}
 							: undefined,
-						origin,
+						...rest,
 					)
 					.then(resolve, reject);
 			}).finally(() => {

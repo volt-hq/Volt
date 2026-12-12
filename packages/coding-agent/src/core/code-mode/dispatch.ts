@@ -364,7 +364,7 @@ async function run(
 	origin: ToolCallOrigin | undefined,
 ): Promise<AgentToolResult<unknown>> {
 	try {
-		return await withoutBackgroundJobs(() => tool.execute(toolCallId, input, signal, undefined, origin));
+		return await withoutBackgroundJobs(() => tool.execute(toolCallId, input, signal, undefined, undefined, origin));
 	} catch (error) {
 		return { content: [{ type: "text", text: errorMessage(error) }], isError: true };
 	}

@@ -905,6 +905,7 @@ async function executePreparedToolCall(
 					).then(() => {}),
 				);
 			},
+			undefined,
 			prepared.origin,
 		);
 		acceptingUpdates = false;

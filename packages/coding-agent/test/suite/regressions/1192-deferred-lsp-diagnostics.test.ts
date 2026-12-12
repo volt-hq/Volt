@@ -9,12 +9,13 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentMessage } from "@hansjm10/volt-agent-core";
+import type { AgentMessage, ToolCallOrigin } from "@hansjm10/volt-agent-core";
 import { type Context, fauxAssistantMessage, fauxText, fauxToolCall } from "@hansjm10/volt-ai";
+import { createWriteTool } from "@hansjm10/volt-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveLspConfig } from "../../../src/core/lsp/config.ts";
 import { LspManager } from "../../../src/core/lsp/manager.ts";
-import type { LspOperationMetadata } from "../../../src/core/lsp/outcome.ts";
+import { type LspOperationMetadata, type LspResult, lspResult } from "../../../src/core/lsp/outcome.ts";
 import { SessionManager } from "../../../src/core/session-manager.ts";
 import { PENDING_DIAGNOSTICS_TEXT } from "../../../src/core/tools/diagnostics-provider.ts";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
@@ -123,6 +124,36 @@ describe("deferred LSP diagnostics (#1192)", () => {
 				lsp: { outcome: "success", diagnosticCount: 1, deferredFrom: pending.operationId },
 			},
 		});
+	});
+
+	it("passes the declaring call to a write tool registered directly by an extension", async () => {
+		const cwd = mkdtempSync(join(tmpdir(), "volt-lsp-deferred-"));
+		roots.push(cwd);
+		const check = Promise.withResolvers<LspResult>();
+		let origin: ToolCallOrigin | undefined;
+		const write = createWriteTool(cwd, {
+			diagnosticsProvider: { getDiagnostics: () => check.promise },
+			diagnosticsDeferral: {
+				inlineMs: () => 0,
+				supersede: async () => 1,
+				defer: (deferred) => {
+					origin = deferred.origin;
+					check.resolve(lspResult("empty", ""));
+				},
+			},
+		});
+		harness = await createHarness({ cwd, extensionFactories: [(volt) => volt.registerTool(write)] });
+		harness.setResponses([
+			fauxAssistantMessage([fauxToolCall("write", { path: "a.foo", content: "value" })], { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+		await harness.session.prompt("write it");
+		const owner = harness.sessionManager
+			.getEntries()
+			.find((entry) => entry.type === "message" && entry.message.role === "assistant");
+		if (!owner) throw new Error("Missing assistant entry");
+		expect(origin?.assistantEntryId).toBe(owner.id);
+		expect(origin?.toolCallIndex).toBe(0);
 	});
 
 	it.each(["sibling writes", "failed script"])(
@@ -241,6 +272,14 @@ describe("deferred LSP diagnostics (#1192)", () => {
 		// The first edit's report never reached the model.
 		expect(secondRequest).not.toContain(`tool call ${editResults(harness)[0].toolCallId}`);
 		// The finding it held, still present, is reported for the second edit instead.
+		const entries = harness.sessionManager.getEntries();
+		const [, secondOwner] = entries.filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+		expect(secondOwner).toBeDefined();
+		expect(
+			entries.find((entry) => entry.type === "custom_message" && entry.customType === "lsp_diagnostics"),
+		).toMatchObject({
+			details: { toolCallId: second.toolCallId, origin: { assistantEntryId: secondOwner.id, toolCallIndex: 0 } },
+		});
 		const [late] = lateDiagnostics(harness.session.messages);
 		expect(late).toContain(`tool call ${second.toolCallId}`);
 		expect(late).toContain("a.foo(1,1): error: found ERROR on line 1");

@@ -420,6 +420,8 @@ export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = unk
 		params: Static<TParameters>,
 		signal?: AbortSignal,
 		onUpdate?: AgentToolUpdateCallback<TDetails>,
+		/** Reserved for the host context when registered as an extension tool. The agent loop passes undefined. */
+		hostContext?: unknown,
 		origin?: ToolCallOrigin,
 	): Promise<AgentToolResult<TDetails>>;
 	/**
