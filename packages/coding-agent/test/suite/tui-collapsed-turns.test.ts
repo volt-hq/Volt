@@ -422,6 +422,7 @@ describe("finished turns in fullscreen", () => {
 			before: async (session) => {
 				const writer = session.sessionWriter;
 				await user(session, "write the file");
+				await call(session, "bash-0", "echo before");
 				const origin = await recordCall(
 					session,
 					fauxToolCall("write", { path: details.path, content: "new" }, { id: details.toolCallId }),
