@@ -15,13 +15,13 @@ import {
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatLspAudit, handleLspAuditCommand, parseLspAuditArgs } from "../src/cli/lsp-audit.ts";
 import type { LspOperationMetadata } from "../src/core/lsp/outcome.ts";
 import { getDefaultSessionDirPath } from "../src/core/session-manager.ts";
 import { auditLsp } from "../src/core/session-store/lsp-audit.ts";
 import { initializeSessionStoreSchema, sessionCwdKey } from "../src/core/session-store/schema-migration.ts";
+import { testBundlePath } from "./cli-process.ts";
 
 const roots: string[] = [];
 const databases: DatabaseSync[] = [];
@@ -615,7 +615,7 @@ describe("offline LSP audit", () => {
 		const output = spawnSync(
 			process.execPath,
 			[
-				fileURLToPath(new URL("../../../scripts/run-coding-agent-source.mjs", import.meta.url)),
+				testBundlePath("cli.js"),
 				"lsp",
 				"audit",
 				"--json",

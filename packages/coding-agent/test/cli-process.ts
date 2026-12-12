@@ -18,10 +18,14 @@ export function createCliDirs() {
 	return { root, agentDir, projectDir: realpathSync(projectDir), sessionDir: join(root, "sessions") };
 }
 
+export function testPackageDir(): string {
+	const dir = process.env.VOLT_TEST_PACKAGE_DIR;
+	if (!dir) throw new Error("CLI tests require the coding-agent Vitest global setup");
+	return dir;
+}
+
 export function testBundlePath(entry: "cli.js" | "lsp-cli-preload.js"): string {
-	const bundleDir = process.env.VOLT_TEST_BUNDLE_DIR;
-	if (!bundleDir) throw new Error("CLI tests require the coding-agent Vitest global setup");
-	return join(bundleDir, entry);
+	return join(testPackageDir(), "dist", entry);
 }
 
 /** Run the CLI built once by Vitest global setup, with a fresh process and isolated state by default. */

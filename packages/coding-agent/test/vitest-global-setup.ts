@@ -28,12 +28,12 @@ function requireTestAgentDir(project: TestProject): string {
 	return agentDir;
 }
 
-function requireTestBundleDir(project: TestProject, agentDir: string): string {
-	const configured = project.config.env.VOLT_TEST_BUNDLE_DIR;
+function requireTestPackageDir(project: TestProject, agentDir: string): string {
+	const configured = project.config.env.VOLT_TEST_PACKAGE_DIR;
 	// Derive the cleanup target independently of the environment path.
-	const expected = resolve(fileURLToPath(new URL("../.vitest/bundles/", import.meta.url)), basename(agentDir));
+	const expected = resolve(fileURLToPath(new URL("../.vitest/", import.meta.url)), basename(agentDir));
 	if (!configured || resolve(configured) !== expected) {
-		throw new Error(`Coding-agent tests require VOLT_TEST_BUNDLE_DIR=${expected}`);
+		throw new Error(`Coding-agent tests require VOLT_TEST_PACKAGE_DIR=${expected}`);
 	}
 	return expected;
 }
@@ -67,7 +67,8 @@ async function bundleTestCli(outdir: string): Promise<void> {
 
 export default async function setup(project: TestProject): Promise<() => Promise<void>> {
 	const agentDir = requireTestAgentDir(project);
-	const bundleDir = requireTestBundleDir(project, agentDir);
+	const packageDir = requireTestPackageDir(project, agentDir);
+	const bundleDir = resolve(packageDir, "dist");
 	await mkdir(agentDir, { mode: 0o700 });
 	const ownedDirs = [agentDir];
 	const cleanup = async () => {
@@ -77,9 +78,9 @@ export default async function setup(project: TestProject): Promise<() => Promise
 
 	try {
 		await chmod(agentDir, 0o700);
-		await mkdir(dirname(bundleDir), { recursive: true });
-		await mkdir(bundleDir, { mode: 0o700 });
-		ownedDirs.push(bundleDir);
+		await mkdir(dirname(packageDir), { recursive: true });
+		await mkdir(packageDir, { mode: 0o700 });
+		ownedDirs.push(packageDir);
 		await bundleTestCli(bundleDir);
 		project.onTestsRerun(() => bundleTestCli(bundleDir));
 	} catch (error) {

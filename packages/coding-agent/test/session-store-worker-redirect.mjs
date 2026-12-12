@@ -16,8 +16,8 @@ registerHooks({
 	resolve(specifier, context, nextResolve) {
 		const resolved = nextResolve(specifier, context);
 		// Read lazily: Vitest applies its test env after this hook loads into a worker process.
-		const bundleDir = process.env.VOLT_TEST_BUNDLE_DIR;
-		if (!bundleDir || resolved.url !== sourceWorker) return resolved;
-		return { ...resolved, url: pathToFileURL(join(bundleDir, "session-store-worker.js")).href, format: "module" };
+		const packageDir = process.env.VOLT_TEST_PACKAGE_DIR;
+		if (!packageDir || resolved.url !== sourceWorker) return resolved;
+		return { ...resolved, url: pathToFileURL(join(packageDir, "dist", "session-store-worker.js")).href, format: "module" };
 	},
 });
