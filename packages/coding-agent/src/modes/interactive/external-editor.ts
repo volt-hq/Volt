@@ -5,10 +5,9 @@
 
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
-import type { TUI } from "@hansjm10/volt-tui";
-import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
+import { writePrivateNewFileSync } from "../../utils/private-files.ts";
+import type { TerminalHandoff, TerminalLifecycle } from "./terminal-handoff.ts";
 
 /** Where the draft file lives while the editor runs. */
 export interface ExternalEditorScratch {
@@ -17,11 +16,6 @@ export interface ExternalEditorScratch {
 	/** Remove a directory `create` returned. */
 	remove(directoryPath: string): void;
 }
-
-const temporaryScratch: ExternalEditorScratch = {
-	create: () => createPrivateTempDirectorySync(path.join(os.tmpdir(), "volt-editor-")),
-	remove: (directoryPath) => fs.rmSync(directoryPath, { recursive: true, force: true }),
-};
 
 /** The configured external editor command, with any arguments, or undefined when none is set. */
 export function externalEditorCommand(): string | undefined {
@@ -36,13 +30,14 @@ export function externalEditorCommand(): string | undefined {
  * created; the TUI is then left running.
  */
 export async function editInExternalEditor(
-	ui: Pick<TUI, "mode" | "stop" | "start" | "requestRender">,
+	lifecycle: TerminalLifecycle,
 	editorCommand: string,
 	text: string,
-	scratch: ExternalEditorScratch = temporaryScratch,
+	scratch: ExternalEditorScratch,
 ): Promise<string | undefined> {
+	if (!lifecycle.active) return undefined;
 	let scratchDirectory: string | undefined;
-	let stopped = false;
+	let handoff: TerminalHandoff | undefined;
 	try {
 		let draftFile: string;
 		try {
@@ -57,8 +52,8 @@ export async function editInExternalEditor(
 		}
 
 		// Release the terminal without printing a fullscreen transcript.
-		ui.stop({ preserveScreen: ui.mode === "fullscreen" });
-		stopped = true;
+		handoff = await lifecycle.acquire();
+		if (!handoff || handoff.signal.aborted) return undefined;
 
 		// Split by space to support editor arguments (e.g., "code --wait").
 		const [editor, ...editorArgs] = editorCommand.split(" ");
@@ -76,13 +71,13 @@ export async function editInExternalEditor(
 			child.on("close", (code) => resolve(code));
 		});
 
-		return status === 0 ? fs.readFileSync(draftFile, "utf-8").replace(/\n$/, "") : undefined;
+		if (handoff.signal.aborted || status !== 0) return undefined;
+		return fs.readFileSync(draftFile, "utf-8").replace(/\n$/, "");
 	} finally {
-		if (scratchDirectory !== undefined) scratch.remove(scratchDirectory);
-		if (stopped) {
-			// External editors use the alternate screen, so the whole frame must be redrawn.
-			ui.start();
-			ui.requestRender(true);
+		try {
+			if (scratchDirectory !== undefined) scratch.remove(scratchDirectory);
+		} finally {
+			handoff?.resume();
 		}
 	}
 }

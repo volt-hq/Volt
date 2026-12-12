@@ -63,6 +63,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	flushTuiProfiles,
 	fuzzyFilter,
 	HStack,
 	isKeyRelease,
@@ -71,6 +72,7 @@ import {
 	Loader,
 	Markdown,
 	ProcessTerminal,
+	prepareTuiHandoff,
 	renderStyledText,
 	Spacer,
 	sanitizeText,
@@ -210,6 +212,7 @@ import {
 	MAX_PROMPT_IMAGE_ATTACHMENTS,
 	mayAttachImages,
 } from "./prompt-image-attachments.ts";
+import { TerminalLifecycle } from "./terminal-handoff.ts";
 import { terminalTitle } from "./terminal-title.ts";
 import { createClientIntentSink } from "./ui-node/intents.ts";
 import { PanelFocus, UiPanels } from "./ui-node/panels.ts";
@@ -572,6 +575,7 @@ export class InteractiveMode {
 	/** The live state of the conversation the TUI shows: extension panels and title, notices, dialogs, and approvals. */
 	private readonly liveView: TuiLiveView;
 	private renderer: TuiMainScreen | TuiAltScreen;
+	private readonly terminalLifecycle = new TerminalLifecycle(() => this.renderer);
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private sessionRenderSuspension: RenderSuspensionLease | undefined;
@@ -1174,13 +1178,14 @@ export class InteractiveMode {
 	}
 
 	async init(): Promise<void> {
-		if (this.isInitialized) return;
+		if (this.isInitialized || !this.terminalLifecycle.active) return;
 
 		this.registerSignalHandlers();
 
 		// Ensure fd and rg are available (downloads if missing, adds to PATH via getBinDir)
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands
 		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
+		if (!this.terminalLifecycle.active) return;
 		this.fdPath = fdPath;
 
 		// The loading screen shows until the conversation does. The editor keeps the keyboard, so what is
@@ -1429,7 +1434,7 @@ export class InteractiveMode {
 		} catch (error) {
 			const cleanupErrors: unknown[] = [];
 			try {
-				this.stop();
+				await this.finish();
 			} catch (cleanupError) {
 				cleanupErrors.push(cleanupError);
 			}
@@ -2590,7 +2595,7 @@ export class InteractiveMode {
 		stopThemeWatcher();
 		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
 		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
-		this.stop();
+		await this.finish();
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
 		process.stderr.write(`${prefix}: ${message}\n`);
@@ -3351,6 +3356,7 @@ export class InteractiveMode {
 				prefill,
 				(value) => settle(value),
 				dismiss,
+				(editor) => this.openExternalEditor(editor),
 			);
 
 			this.activateView(this.createDedicatedView(this.extensionEditor), this.extensionEditor);
@@ -3520,7 +3526,7 @@ export class InteractiveMode {
 		// Register app action handlers
 		this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
 		this.defaultEditor.onCtrlD = () => this.handleCtrlD();
-		this.defaultEditor.onAction("app.suspend", () => this.handleCtrlZ());
+		this.defaultEditor.onAction("app.suspend", () => this.runKeyAction(() => this.handleCtrlZ()));
 		this.defaultEditor.onAction("app.thinking.cycle", () => this.runKeyAction(() => this.cycleThinkingLevel()));
 		this.defaultEditor.onAction("app.mode.toggle", () => this.runKeyAction(() => this.toggleAgentMode()));
 		this.defaultEditor.onAction("app.model.cycleForward", () => this.runKeyAction(() => this.cycleModel("forward")));
@@ -4459,12 +4465,9 @@ export class InteractiveMode {
 		});
 	}
 
-	/**
-	 * Gracefully shutdown the agent.
-	 * Stops the TUI before emitting shutdown events so extension UI cleanup cannot
-	 * repaint the final frame while the process is exiting.
-	 */
-	private isShuttingDown = false;
+	private get isShuttingDown(): boolean {
+		return this.terminalLifecycle.closing;
+	}
 
 	/**
 	 * Let go of the TUI's conversation through its connector: a daemon
@@ -4497,8 +4500,10 @@ export class InteractiveMode {
 	}
 
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
-		if (this.isShuttingDown) return;
-		this.isShuttingDown = true;
+		if (!this.terminalLifecycle.beginShutdown()) return;
+		// Stop independent writers before the first await. Even a keyboard-mode
+		// restore can fail on a disconnected terminal, so defer that to the drain.
+		if (options?.fromSignal) this.renderer.quiesceForShutdown();
 		this.connector.stopServing();
 		this.dismissWorkInspector?.();
 		// Keep signal handlers registered until terminal cleanup has completed.
@@ -4509,7 +4514,12 @@ export class InteractiveMode {
 			this.settingsManager.rememberActiveProfile();
 			await this.settingsManager.flush();
 		};
-		await this.closeLspTrace().catch(() => {});
+		// A confirmed quit owns this turn's remaining input. Drain late key releases
+		// while closing traces, but don't write to a dying terminal before host disposal.
+		await Promise.all([
+			options?.fromSignal ? undefined : this.ui.terminal.drainInput(1000),
+			this.closeLspTrace().catch(() => {}),
+		]);
 		this.cleanupAllScratchDirectories();
 
 		if (options?.fromSignal) {
@@ -4524,16 +4534,13 @@ export class InteractiveMode {
 			await rememberActiveProfile();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
-			await this.flushStdout();
+			await Promise.all([this.flushStdout(), flushTuiProfiles()]);
 			process.exit(0);
 		}
 
 		// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
 		// TUI before emitting shutdown events so extension UI cleanup cannot repaint
 		// the final frame while the process is exiting.
-		// Drain any in-flight Kitty key release events before stopping.
-		// This prevents escape sequences from leaking to the parent shell over slow SSH.
-		await this.ui.terminal.drainInput(1000);
 		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
 		// hint names both.
 		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
@@ -4552,12 +4559,12 @@ export class InteractiveMode {
 			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}
 
-		await this.flushStdout();
+		await Promise.all([this.flushStdout(), flushTuiProfiles()]);
 		process.exit(0);
 	}
 
 	private emergencyTerminalExit(): never {
-		this.isShuttingDown = true;
+		this.terminalLifecycle.stop();
 		this.unregisterSignalHandlers();
 		killTrackedDetachedChildren();
 		// The host closes the language server traces as the process exits.
@@ -4579,10 +4586,9 @@ export class InteractiveMode {
 	 * paste / Kitty / modifyOtherKeys sequences.
 	 */
 	private uncaughtCrash(error: Error): never {
-		if (this.isShuttingDown) {
+		if (!this.terminalLifecycle.beginShutdown()) {
 			process.exit(1);
 		}
-		this.isShuttingDown = true;
 		try {
 			this.unregisterSignalHandlers();
 		} catch {}
@@ -4669,11 +4675,14 @@ export class InteractiveMode {
 		this.signalCleanupHandlers = [];
 	}
 
-	private handleCtrlZ(): void {
+	private async handleCtrlZ(): Promise<void> {
 		if (process.platform === "win32") {
 			this.showStatus("Suspend to background is not supported on Windows");
 			return;
 		}
+
+		const handoff = await this.terminalLifecycle.acquire();
+		if (!handoff || handoff.signal.aborted) return;
 
 		// Keep the event loop alive while suspended. Without this, stopping the TUI
 		// can leave Node with no ref'ed handles, causing the process to exit on fg
@@ -4685,23 +4694,22 @@ export class InteractiveMode {
 		const ignoreSigint = () => {};
 		process.on("SIGINT", ignoreSigint);
 
-		// Set up handler to restore TUI when resumed
-		process.once("SIGCONT", () => {
+		// Shutdown also owns cleanup if SIGCONT never arrives.
+		const resume = () => {
 			clearInterval(suspendKeepAlive);
 			process.removeListener("SIGINT", ignoreSigint);
-			this.ui.start();
-			this.ui.requestRender(true);
-		});
+			process.removeListener("SIGCONT", resume);
+			handoff.signal.removeEventListener("abort", resume);
+			handoff.resume();
+		};
+		handoff.signal.addEventListener("abort", resume, { once: true });
+		process.once("SIGCONT", resume);
 
 		try {
-			// Stop the TUI (restore terminal to normal mode without printing a fullscreen transcript).
-			this.ui.stop({ preserveScreen: this.ui.mode === "fullscreen" });
-
 			// Send SIGTSTP to process group (pid=0 means all processes in group)
 			process.kill(0, "SIGTSTP");
 		} catch (error) {
-			clearInterval(suspendKeepAlive);
-			process.removeListener("SIGINT", ignoreSigint);
+			resume();
 			throw error;
 		}
 	}
@@ -5184,21 +5192,22 @@ export class InteractiveMode {
 		this.showStatus(`Finished turns: ${this.finishedTurnsExpanded ? "expanded" : "collapsed"}`);
 	}
 
-	private async openExternalEditor(): Promise<void> {
+	private async openExternalEditor(editor: EditorComponent = this.editor): Promise<void> {
 		const editorCommand = externalEditorCommand();
 		if (!editorCommand) {
-			this.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
+			if (editor === this.editor)
+				this.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
 			return;
 		}
 
-		const currentText = this.editor.getExpandedText?.() ?? this.editor.getText();
-		// The draft directory is tracked so shutdown removes it if the editor is still open.
-		const edited = await editInExternalEditor(this.ui, editorCommand, currentText, {
+		const currentText = editor.getExpandedText?.() ?? editor.getText();
+		// Track both prompt and extension drafts for cleanup even if the child is still open.
+		const edited = await editInExternalEditor(this.terminalLifecycle, editorCommand, currentText, {
 			create: () => this.createScratchDirectory("volt-editor-"),
 			remove: (directoryPath) => this.removeScratchDirectory(directoryPath),
 		});
 		// When the editor did not exit cleanly, the original text stays.
-		if (edited !== undefined) this.editor.setText(edited);
+		if (edited !== undefined && !this.isShuttingDown) editor.setText(edited);
 	}
 
 	// =========================================================================
@@ -5394,7 +5403,7 @@ export class InteractiveMode {
 	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
-		if (previousUi.hasOverlayEntries) return false;
+		if (previousUi.hasOverlayEntries || (startRenderer && !this.terminalLifecycle.active)) return false;
 
 		const focus = previousUi.getFocusedComponent();
 		const terminal = previousUi.terminal;
@@ -8268,7 +8277,19 @@ export class InteractiveMode {
 		}
 	}
 
+	/** Controlled exits outside shutdown(), which already drains Kitty key releases. */
+	async finish(): Promise<void> {
+		if (!this.terminalLifecycle.beginShutdown()) return;
+		try {
+			if (this.isInitialized) await prepareTuiHandoff(this.ui.terminal);
+		} finally {
+			this.stop();
+			await flushTuiProfiles();
+		}
+	}
+
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		this.terminalLifecycle.stop();
 		// What the terminal keeps of Volt once it stops: nothing when it quits, the error when it fails.
 		if (!this.programStatusFinal) {
 			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);

@@ -815,7 +815,7 @@ async function runInteractive(parsed: Args, context: InteractiveStartupContext):
 		await interactiveMode.init();
 		time("interactiveMode.init");
 		printTimings();
-		interactiveMode.stop();
+		await interactiveMode.finish();
 		await connector.dispose();
 		stopThemeWatcher();
 		if (process.stdout.writableLength > 0) {

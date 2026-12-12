@@ -121,7 +121,8 @@ export class VirtualTerminal implements Terminal {
 	}
 
 	async drainInput(_maxMs?: number, _idleMs?: number): Promise<void> {
-		// No-op for virtual terminal - no stdin to drain
+		// No physical stdin to drain, but the outgoing UI still loses input immediately.
+		this.inputHandler = undefined;
 	}
 
 	stop(): void {
@@ -273,6 +274,17 @@ export class VirtualTerminal implements Terminal {
 		}
 
 		return lines;
+	}
+
+	getCellStyle(x: number, y: number) {
+		const buffer = this.xterm.buffer.active;
+		const cell = buffer.getLine(buffer.viewportY + y)?.getCell(x);
+		if (!cell) throw new RangeError(`No cell at ${x},${y}`);
+		return {
+			foreground: cell.isFgDefault() ? undefined : cell.getFgColor(),
+			background: cell.isBgDefault() ? undefined : cell.getBgColor(),
+			bold: Boolean(cell.isBold()),
+		};
 	}
 
 	/**

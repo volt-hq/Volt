@@ -292,6 +292,25 @@ describe("StdinBuffer", () => {
 			assert.deepStrictEqual(emittedSequences, ["\x1b\x1b"]);
 		});
 
+		it("keeps a trailing Escape pair intact on status mismatch or timeout", (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const buffer = new StdinBuffer({ pendingStatus: () => "active", escapeTimeout: 10 });
+			const keys: string[] = [];
+			buffer.on("data", (key) => keys.push(key));
+			buffer.process("\x1b\x1b");
+			buffer.process("[3");
+			assert.deepEqual(keys, []);
+			buffer.process("x");
+			assert.deepEqual(keys.splice(0), ["\x1b\x1b", "[", "3", "x"]);
+			buffer.process("\x1b\x1b");
+			t.mock.timers.tick(10);
+			assert.deepEqual(keys.splice(0), ["\x1b\x1b"]);
+			buffer.process("\x1b");
+			t.mock.timers.tick(10);
+			assert.deepEqual(keys, ["\x1b"]);
+			buffer.destroy();
+		});
+
 		it("should handle plain characters mixed with Kitty sequences", () => {
 			// Plain 'a' followed by Kitty release
 			processInput("a\x1b[97;1:3u");

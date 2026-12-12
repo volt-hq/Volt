@@ -1,10 +1,14 @@
 // Upstream Pi regression: https://github.com/earendil-works/pi/issues/5080
 
 import type { ConversationInfo } from "@hansjm10/volt-protocol";
+import { flushTuiProfiles, TuiMainScreen } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import { VirtualTerminal } from "../../../../../tui/test/virtual-terminal.ts";
 import { APP_NAME } from "../../../../src/config.ts";
 import { InteractiveMode } from "../../../../src/modes/interactive/interactive-mode.ts";
+import { TerminalLifecycle } from "../../../../src/modes/interactive/terminal-handoff.ts";
+import { createHarness } from "../../harness.ts";
 
 // On SIGTERM/SIGHUP the graceful shutdown must emit `session_shutdown`
 // (the conversation's close) BEFORE touching the terminal. Extension teardown such
@@ -14,7 +18,8 @@ import { InteractiveMode } from "../../../../src/modes/interactive/interactive-m
 // the final TUI frame.
 
 type ShutdownThis = {
-	isShuttingDown: boolean;
+	terminalLifecycle: TerminalLifecycle;
+	renderer: { quiesceForShutdown: () => void };
 	disposeRuntimeHost: () => Promise<void>;
 	flushStdout: () => Promise<void>;
 	unregisterSignalHandlers: () => void;
@@ -74,7 +79,10 @@ function restoreStdoutIsTTY(): void {
 
 function createContext(order: string[], info = conversationInfo()): ShutdownThis {
 	return {
-		isShuttingDown: false,
+		terminalLifecycle: new TerminalLifecycle(() => {
+			throw new Error("unexpected handoff");
+		}),
+		renderer: { quiesceForShutdown: vi.fn() },
 		disposeRuntimeHost: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).disposeRuntimeHost,
 		flushStdout: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).flushStdout,
 		unregisterSignalHandlers: vi.fn(),
@@ -148,7 +156,57 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		await callShutdown(context, { fromSignal: true });
 
 		expect(order).toEqual(["dispose", "drainInput", "stop"]);
-		expect(context.isShuttingDown).toBe(true);
+		expect(context.terminalLifecycle.closing).toBe(true);
+	});
+
+	test("keeps a profiled renderer silent while trace and host cleanup are blocked", async () => {
+		const harness = await createHarness();
+		vi.stubEnv("VOLT_TUI_PROFILE", "1");
+		vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval"] });
+		const terminal = new VirtualTerminal();
+		const renderer = new TuiMainScreen(terminal, false, harness.tempDir);
+		const order: string[] = [];
+		const context = createContext(order);
+		context.renderer = renderer;
+		const trace = Promise.withResolvers<void>();
+		const disposing = Promise.withResolvers<void>();
+		const dispose = Promise.withResolvers<void>();
+		context.closeLspTrace = () => trace.promise;
+		context.connector.dispose = async () => {
+			disposing.resolve();
+			await dispose.promise;
+			order.push("dispose");
+		};
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new ProcessExitError();
+		});
+		vi.spyOn(process.stdout, "write").mockImplementation(completeStdoutWrite as typeof process.stdout.write);
+		try {
+			renderer.start();
+			const write = vi.spyOn(terminal, "write");
+			const pending = callShutdown(context, { fromSignal: true });
+			await vi.advanceTimersByTimeAsync(500);
+			expect(write).not.toHaveBeenCalled();
+			expect(order).toEqual([]);
+			trace.resolve();
+			await disposing.promise;
+			await vi.advanceTimersByTimeAsync(500);
+			expect(write).not.toHaveBeenCalled();
+			expect(order).toEqual([]);
+			expect(exit).not.toHaveBeenCalled();
+			dispose.resolve();
+			await pending;
+			expect(order).toEqual(["dispose", "drainInput", "stop"]);
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+		} finally {
+			trace.resolve();
+			dispose.resolve();
+			renderer.stop();
+			vi.useRealTimers();
+			vi.unstubAllEnvs();
+			await flushTuiProfiles();
+			await harness.cleanup();
+		}
 	});
 
 	test("signal-triggered shutdown waits for stdout to flush before force-exiting", async () => {
@@ -221,7 +279,10 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		const order: string[] = [];
 		const context = createContext(order);
 
-		await callShutdown(context);
+		const shutdown = callShutdown(context);
+		// Revoke input in this turn, before even the first asynchronous cleanup.
+		expect(order).toEqual(["drainInput"]);
+		await shutdown;
 
 		expect(order).toEqual(["drainInput", "clearResume", "stop", "dispose"]);
 	});
@@ -303,7 +364,7 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		}) as typeof process.exit);
 		const order: string[] = [];
 		const context = createContext(order);
-		context.isShuttingDown = true;
+		context.terminalLifecycle.beginShutdown();
 
 		await callShutdown(context, { fromSignal: true });
 

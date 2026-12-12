@@ -18,6 +18,7 @@ import {
 	FirstTimeSetupComponent,
 	type FirstTimeSetupResult,
 } from "../modes/interactive/components/first-time-setup.ts";
+import { finishCliTui } from "./finish-tui.ts";
 
 const OFFICIAL_PACKAGE_NAME = "@hansjm10/volt-coding-agent";
 const OFFICIAL_APP_NAME = "volt";
@@ -168,8 +169,8 @@ export class StartupTerminal implements HostPromptDialogs {
 				signal?.removeEventListener("abort", close);
 				this.closeShown = undefined;
 				component.dispose();
-				this.stopped = clearStartupTui(ui).then(() => ui.stop());
-				resolve(outcome);
+				this.stopped = finishCliTui(ui, clearStartupTui);
+				resolve(this.stopped.then(() => outcome));
 			};
 			const close = (): void => settle({ kind: "dismissed" });
 			const component = create(ui, settle);
@@ -235,19 +236,17 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 		const ui = createStartupTui(settingsManager);
 
 		let settled = false;
-		const finish = async (result: FirstTimeSetupResult | undefined) => {
-			if (settled) {
-				return;
-			}
+		const finish = (result: FirstTimeSetupResult | undefined) => {
+			if (settled) return;
 			settled = true;
-			if (result) {
-				settingsManager.setTheme(result.theme);
-				settingsManager.setEnableAnalytics(result.shareAnalytics);
-				await settingsManager.flush();
-			}
-			await clearStartupTui(ui);
-			ui.stop();
-			resolve();
+			resolve(
+				finishCliTui(ui, clearStartupTui).then(async () => {
+					if (!result) return;
+					settingsManager.setTheme(result.theme);
+					settingsManager.setEnableAnalytics(result.shareAnalytics);
+					await settingsManager.flush();
+				}),
+			);
 		};
 
 		const showSetup = async () => {
@@ -260,8 +259,8 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 					setTheme(themeName);
 					ui.requestRender();
 				},
-				onSubmit: (result) => void finish(result),
-				onCancel: () => void finish(undefined),
+				onSubmit: finish,
+				onCancel: () => finish(undefined),
 			});
 			ui.addChild(component);
 			ui.setFocus(component);

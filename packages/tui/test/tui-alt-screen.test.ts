@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { encode } from "fast-png";
 import { findAltScreenSearchMatches } from "../src/alt-screen-search.ts";
 import { HStack } from "../src/components/h-stack.ts";
@@ -21,7 +21,9 @@ import {
 	setCapabilities,
 	setCellDimensions,
 } from "../src/terminal-image.ts";
+import { CURSOR_MARKER } from "../src/tui.ts";
 import { TuiAltScreen, type TuiAltScreenOptions } from "../src/tui-alt-screen.ts";
+import { processStreams } from "./process-streams.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
@@ -87,71 +89,16 @@ class RecordingTerminal extends VirtualTerminal {
 	}
 }
 
-interface ProcessTerminalTestInternals {
-	inputHandler: ((data: string) => void) | undefined;
-	resizeHandler: (() => void) | undefined;
-	stdinBuffer: { destroy(): void } | undefined;
-	stdinDataHandler: ((data: string) => void) | undefined;
-	setupStdinBuffer(): void;
-}
-
-class RecordingProcessTerminal extends ProcessTerminal {
-	readonly writes: string[] = [];
-	private readonly testColumns: number;
-	private readonly testRows: number;
-
-	constructor(columns = 80, rows = 24) {
-		super();
-		this.testColumns = columns;
-		this.testRows = rows;
-	}
-
-	override start(onInput: (data: string) => void, onResize: () => void): void {
-		const internals = this as unknown as ProcessTerminalTestInternals;
-		internals.inputHandler = onInput;
-		internals.resizeHandler = onResize;
-		internals.setupStdinBuffer();
-	}
-
-	override stop(): void {
-		const internals = this as unknown as ProcessTerminalTestInternals;
-		internals.stdinBuffer?.destroy();
-		internals.stdinBuffer = undefined;
-		internals.stdinDataHandler = undefined;
-		internals.inputHandler = undefined;
-		internals.resizeHandler = undefined;
-	}
-
-	override write(data: string): void {
-		this.writes.push(data);
-	}
-
-	override get columns(): number {
-		return this.testColumns;
-	}
-
-	override get rows(): number {
-		return this.testRows;
-	}
-
-	override hideCursor(): void {
-		this.write("\x1b[?25l");
-	}
-
-	override showCursor(): void {
-		this.write("\x1b[?25h");
-	}
-
-	sendInput(data: string): void {
-		const handler = (this as unknown as ProcessTerminalTestInternals).stdinDataHandler;
-		assert.ok(handler, "ProcessTerminal input must be initialized");
-		handler(data);
-	}
-
-	async waitForRender(): Promise<void> {
-		await new Promise<void>((resolve) => process.nextTick(resolve));
-		await new Promise<void>((resolve) => setTimeout(resolve, 20));
-	}
+function recordingProcessTerminal(t: TestContext, columns = 80, rows = 24) {
+	const { writes, send } = processStreams(t, columns, rows);
+	return Object.assign(new ProcessTerminal(), {
+		writes,
+		sendInput: send,
+		async waitForRender(): Promise<void> {
+			await new Promise<void>((resolve) => process.nextTick(resolve));
+			await new Promise<void>((resolve) => setTimeout(resolve, 20));
+		},
+	});
 }
 
 describe("TuiAltScreen", () => {
@@ -1495,8 +1442,8 @@ describe("TuiAltScreen", () => {
 		tui.stop();
 	});
 
-	it("cleans up active selection through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 4);
+	it("cleans up active selection through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 4);
 		const existingFocusChanges: boolean[] = [];
 		const existingFocusCallback = (focused: boolean) => existingFocusChanges.push(focused);
 		terminal.onFocusChange = existingFocusCallback;
@@ -1527,8 +1474,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(copiedAfterFocusLoss, false);
 	});
 
-	it("stops selection auto-scroll through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 4);
+	it("stops selection auto-scroll through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 4);
 		const tui = new TuiAltScreen(terminal);
 		tui.addChild(new Text(Array.from({ length: 10 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0));
 		tui.start();
@@ -1548,8 +1495,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(viewportTopAfterFocusLoss, viewportTopAtFocusLoss);
 	});
 
-	it("stops scrollbar dragging through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(10, 5);
+	it("stops scrollbar dragging through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 10, 5);
 		const tui = new TuiAltScreen(terminal);
 		const scrollView = new ScrollView(
 			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
@@ -1573,8 +1520,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(scrollTopAfterOrphanedDrag, 3);
 	});
 
-	it("clears scrollbar hover through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(10, 5);
+	it("clears scrollbar hover through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 10, 5);
 		const tui = new TuiAltScreen(terminal);
 		const scrollView = new ScrollView(
 			new Text(Array.from({ length: 20 }, (_, index) => `line ${index + 1}`).join("\n"), 0, 0),
@@ -1595,8 +1542,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(visibleAfterFocusLoss, false);
 	});
 
-	it("cancels pressed hyperlinks through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 1);
+	it("cancels pressed hyperlinks through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 1);
 		const openedUrls: string[] = [];
 		const tui = new TuiAltScreen(terminal, undefined, undefined, {
 			openUrl: (url) => openedUrls.push(url),
@@ -1614,8 +1561,8 @@ describe("TuiAltScreen", () => {
 		assert.deepStrictEqual(openedUrls, []);
 	});
 
-	it("resets click counting through ProcessTerminal semantic focus loss", async () => {
-		const terminal = new RecordingProcessTerminal(20, 1);
+	it("resets click counting through ProcessTerminal semantic focus loss", async (t) => {
+		const terminal = recordingProcessTerminal(t, 20, 1);
 		const tui = new TuiAltScreen(terminal);
 		tui.addChild(new Text("alpha beta", 0, 0));
 		tui.start();
@@ -1633,8 +1580,8 @@ describe("TuiAltScreen", () => {
 		assert.strictEqual(copiedAfterFocusLoss, false);
 	});
 
-	it("preserves a ProcessTerminal focus callback across TUI restarts", () => {
-		const terminal = new RecordingProcessTerminal();
+	it("preserves a ProcessTerminal focus callback across TUI restarts", (t) => {
+		const terminal = recordingProcessTerminal(t);
 		const focusChanges: boolean[] = [];
 		const callbackReceivers: unknown[] = [];
 		function existingFocusCallback(this: unknown, focused: boolean): void {
@@ -2036,6 +1983,300 @@ class ListRow {
 function listRows(rows: readonly ListRow[], prompts: ReadonlySet<number> = new Set()): VirtualListRow[] {
 	return rows.map((component, index) => ({ key: `row${index}`, component, prompt: prompts.has(index) }));
 }
+
+function startWithTerm(tui: TuiAltScreen, term: string, extra: NodeJS.ProcessEnv = {}): void {
+	const keys = ["TERM", "TERM_PROGRAM", "TMUX", "STY", "ZELLIJ"];
+	const saved = new Map(keys.map((key) => [key, process.env[key]]));
+	try {
+		for (const key of keys) delete process.env[key];
+		Object.assign(process.env, { TERM: term, ...extra });
+		tui.start();
+	} finally {
+		for (const [key, value] of saved) {
+			if (value === undefined) delete process.env[key];
+			else process.env[key] = value;
+		}
+	}
+}
+
+function paint(tui: TuiAltScreen, terminal: RecordingTerminal): string {
+	const start = terminal.events.length;
+	tui.renderNow();
+	const writes = terminal.events.slice(start).filter((event) => event.type === "write");
+	assert.strictEqual(writes.length, 1);
+	const output = writes[0]!.data;
+	assert.ok(output.startsWith("\x1b[?2026h") && output.endsWith("\x1b[?2026l"));
+	return output;
+}
+
+async function scrollReplay(term: string, kind: "list" | "scroll") {
+	const terminal = new RecordingTerminal(80, 35);
+	const tui = new TuiAltScreen(terminal, true);
+	const lines = Array.from(
+		{ length: 80 },
+		(_, i) => `\x1b[1;3${1 + (i % 6)}mLine ${100 + i} — styled transcript text\x1b[0m`,
+	);
+	const options = { follow: "end", primary: true, scrollbar: "hidden" } as const;
+	const transcript =
+		kind === "list"
+			? new VirtualList(listRows(lines.map((line) => new ListRow([line]))), options)
+			: new ScrollView(new ListRow(lines), options);
+	tui.setLayoutRoot(
+		new VStack([
+			new ListRow(["header"]),
+			{ component: transcript, basis: 0, grow: 1 },
+			new ListRow([`edit${CURSOR_MARKER}or`, "footer"]),
+		]),
+	);
+	startWithTerm(tui, term);
+	try {
+		tui.renderNow();
+		const frames = [];
+		for (const key of ["\x1b[<64;1;2M", "\x1b[<65;1;2M", "\x1b[5~", "\x1b[6~"]) {
+			const before = tui.getRenderMetrics();
+			terminal.sendInput(key);
+			const output = paint(tui, terminal);
+			const after = tui.getRenderMetrics();
+			assert.strictEqual(after.fullRedraws, before.fullRedraws);
+			const viewport = await terminal.flushAndGetViewport();
+			const styles = viewport.map((_, y) => terminal.getCellStyle(0, y));
+			frames.push({
+				output,
+				bytes: after.terminalBytes - before.terminalBytes,
+				display: {
+					viewport,
+					styles,
+					cursor: terminal.getCursorPosition(),
+					top: tui.viewportTop,
+					follow: tui.isFollowingOutput,
+				},
+			});
+		}
+		return frames;
+	} finally {
+		tui.stop({ preserveScreen: true });
+		if (transcript instanceof VirtualList) transcript.dispose();
+	}
+}
+
+for (const kind of ["list", "scroll"] as const) {
+	it(`replays fullscreen wheel and page moves with a fixed dock (${kind})`, async (t) => {
+		const baseline = await scrollReplay("dumb", kind);
+		const direct = await scrollReplay("xterm-256color", kind);
+		assert.deepStrictEqual(
+			direct.map((f) => f.display),
+			baseline.map((f) => f.display),
+		);
+		assert.deepStrictEqual(
+			baseline.map((f) => f.display.top),
+			[45, 48, 20, 48],
+		);
+		for (const [index, { display, bytes, output }] of baseline.entries()) {
+			assert.doesNotMatch(output, /\x1b\[\d+;\d+r/);
+			const shifted = direct[index]!;
+			const move = ["3T", "3S", "28T", "28S"][index];
+			assert.ok(shifted.output.startsWith(`\x1b[?2026h\x1b[2;33r\x1b[2;1H\x1b[${move}\x1b[r`));
+			assert.ok(shifted.bytes < bytes);
+			if (index < 2)
+				assert.ok(shifted.bytes <= bytes / 4, `three-row scroll used ${shifted.bytes} of ${bytes} bytes`);
+			assert.ok(display.styles[1]!.bold);
+			assert.strictEqual(display.follow, display.top === 48);
+			assert.deepStrictEqual(display.cursor, { x: 4, y: 33 });
+			assert.deepStrictEqual(display.viewport, [
+				"header",
+				...Array.from({ length: 32 }, (_, i) => `Line ${100 + display.top + i} — styled transcript text`),
+				"editor",
+				"footer",
+			]);
+		}
+		t.diagnostic(
+			`UTF-8 bytes (wheel up/down, page up/down): baseline ${baseline.map((f) => f.bytes)}; direct ${direct.map((f) => f.bytes)}`,
+		);
+	});
+}
+
+describe("fullscreen row shifts", () => {
+	const margins = /\x1b\[\d+;\d+r/;
+	const numberedLines = Array.from({ length: 80 }, (_, i) => `line ${i}`);
+
+	it("repairs streaming rows, scrollbar and dock after coalesced scrolls and reversals", async () => {
+		const terminal = new RecordingTerminal(40, 17);
+		const tui = new TuiAltScreen(terminal);
+		const rows = numberedLines.map((line) => new ListRow([line]));
+		const list = new VirtualList(listRows(rows), { follow: "end", primary: true, scrollbar: "auto" });
+		const dock = new ListRow(["working"]);
+		tui.setLayoutRoot(new VStack([{ component: list, basis: 0, grow: 1 }, dock]));
+		startWithTerm(tui, "xterm");
+		try {
+			tui.renderNow();
+			tui.scrollBy(-3);
+			tui.scrollBy(-3);
+			tui.scrollBy(2);
+			rows[69]!.lines = ["streaming"];
+			list.markDirty("row69");
+			dock.lines = ["done"];
+			assert.ok(paint(tui, terminal).includes("\x1b[4T\x1b[r"));
+			const expected = [...numberedLines];
+			expected[69] = "streaming";
+			// The thumb paints a styled space in the last column of rows 12–14.
+			const withThumb = (await terminal.flushAndGetViewport()).map((line) => line.trimEnd());
+			assert.deepStrictEqual(withThumb, [...expected.slice(60, 76), "done"]);
+			for (let y = 0; y < 16; y++)
+				assert.strictEqual(terminal.getCellStyle(39, y).background, y >= 12 && y <= 14 ? 8 : undefined);
+
+			list.setScrollbar("hidden");
+			tui.scrollBy(2);
+			assert.ok(paint(tui, terminal).includes("\x1b[2S\x1b[r"));
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), [...expected.slice(62, 78), "done"]);
+			for (let y = 0; y < 16; y++) assert.strictEqual(terminal.getCellStyle(39, y).background, undefined);
+			dock.lines = ["idle"];
+			const output = paint(tui, terminal);
+			assert.doesNotMatch(output, margins);
+			assert.ok(!output.includes("line "));
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), [...expected.slice(62, 78), "idle"]);
+		} finally {
+			tui.stop({ preserveScreen: true });
+			list.dispose();
+		}
+	});
+
+	it("uses the ordinary diff across layout changes, large jumps and restart", async () => {
+		const terminal = new RecordingTerminal(36, 10);
+		const tui = new TuiAltScreen(terminal);
+		const transcript = new ScrollView(new ListRow(numberedLines), { follow: "end" });
+		const dock = new ListRow(["dock"]);
+		const root = () => new VStack([{ component: transcript, basis: 0, grow: 1 }, dock]);
+		tui.setLayoutRoot(root());
+		startWithTerm(tui, "xterm-kitty");
+		try {
+			tui.renderNow();
+			tui.scrollBy(-1);
+			tui.setLayoutRoot(root());
+			assert.doesNotMatch(paint(tui, terminal), margins);
+			tui.scrollBy(-1);
+			terminal.resize(38, 10);
+			assert.doesNotMatch(paint(tui, terminal), margins);
+			tui.scrollBy(-1);
+			dock.lines = ["editor", "dock"];
+			assert.doesNotMatch(paint(tui, terminal), margins);
+			tui.scrollBy(-8);
+			assert.doesNotMatch(paint(tui, terminal), margins);
+			tui.scrollBy(-1);
+			assert.ok(paint(tui, terminal).includes("\x1b[1T\x1b[r"));
+			// An independent terminal scroll must now include the dock, not just the transcript.
+			terminal.write("\x1b[1S");
+			assert.deepStrictEqual((await terminal.flushAndGetViewport()).slice(-2), ["dock", ""]);
+			tui.stop({ preserveScreen: true });
+			startWithTerm(tui, "xterm-kitty");
+			assert.doesNotMatch(paint(tui, terminal), margins);
+			assert.deepStrictEqual((await terminal.flushAndGetViewport()).slice(-2), ["editor", "dock"]);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("uses the ordinary diff when a full-width scroller is clipped by its parent", async () => {
+		const scroll = async (term: string) => {
+			const terminal = new RecordingTerminal(40, 10);
+			const tui = new TuiAltScreen(terminal);
+			const view = new ScrollView(new ListRow(numberedLines), { follow: "end", primary: true });
+			tui.setLayoutRoot(new VStack([{ component: view, basis: 12, shrink: 0 }]));
+			startWithTerm(tui, term);
+			try {
+				tui.renderNow();
+				assert.equal(view.viewportHeight, 12);
+				tui.scrollBy(-2);
+				assert.doesNotMatch(paint(tui, terminal), margins);
+				return await terminal.flushAndGetViewport();
+			} finally {
+				tui.stop({ preserveScreen: true });
+			}
+		};
+		const baseline = await scroll("dumb");
+		assert.deepStrictEqual(baseline, numberedLines.slice(66, 76));
+		assert.deepStrictEqual(await scroll("xterm"), baseline);
+	});
+
+	it("does not shift partial-width panes or a replacement scroller", async () => {
+		const terminal = new RecordingTerminal(40, 10);
+		const tui = new TuiAltScreen(terminal);
+		const transcript = new ScrollView(new ListRow(numberedLines), { follow: "end" });
+		const body = new HStack([
+			{ component: transcript, basis: 0, grow: 1 },
+			{ component: new Text("side", 0, 0), basis: 10 },
+		]);
+		tui.setLayoutRoot(body);
+		startWithTerm(tui, "xterm");
+		try {
+			tui.renderNow();
+			tui.scrollBy(-2);
+			assert.doesNotMatch(paint(tui, terminal), margins);
+			assert.strictEqual((await terminal.flushAndGetViewport())[0], "line 68".padEnd(30) + "side".padEnd(10));
+			const root = new VStack([transcript]);
+			tui.setLayoutRoot(root);
+			tui.renderNow();
+			root.removeChild(transcript);
+			root.addChild(new ScrollView(new ListRow(numberedLines), { follow: "end" }));
+			assert.doesNotMatch(paint(tui, terminal), margins);
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), numberedLines.slice(-10));
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("shifts partially reusable rows only when UTF-8 savings exceed command bytes", async () => {
+		// Reusing the first row costs an extra repaint of the exposed final x.
+		// The row controls cancel out, leaving 1, 19 or 20 bytes saved before the 19-byte shift.
+		const commands = "\x1b[1;4r\x1b[1;1H\x1b[2S\x1b[r";
+		for (const [reused, shift] of [
+			["é", false],
+			["é".repeat(10), false],
+			[`${"é".repeat(10)}z`, true],
+		] as const) {
+			const terminal = new RecordingTerminal(40, 4);
+			const tui = new TuiAltScreen(terminal);
+			const lines = ["a", "x", reused, "x", "b", "x"];
+			tui.setLayoutRoot(new ScrollView(new ListRow(lines), { primary: true, scrollbar: "hidden" }));
+			startWithTerm(tui, "xterm");
+			try {
+				tui.renderNow();
+				tui.scrollBy(2);
+				const output = paint(tui, terminal);
+				if (shift) assert.ok(output.includes(commands));
+				else assert.doesNotMatch(output, margins);
+				assert.deepStrictEqual(await terminal.flushAndGetViewport(), lines.slice(2));
+			} finally {
+				tui.stop({ preserveScreen: true });
+			}
+		}
+	});
+
+	it("skips shifts for multiplexers, unknown terminals, unchanged rows and visible graphics", () => {
+		const cases: [string, NodeJS.ProcessEnv, string[], string][] = [
+			["unknown", {}, numberedLines, ""],
+			["xterm-256color", { TMUX: "session" }, numberedLines, ""],
+			["xterm", { ZELLIJ: "0" }, numberedLines, ""],
+			["xterm", { STY: "screen" }, numberedLines, ""],
+			["xterm", {}, numberedLines.map(() => "same"), ""],
+			["xterm", {}, numberedLines, "\x1b_Ga=p,i=7;\x1b\\"],
+		];
+		for (const [term, env, lines, header] of cases) {
+			const terminal = new RecordingTerminal(36, 10);
+			const tui = new TuiAltScreen(terminal);
+			const transcript = new ScrollView(new ListRow(lines), { follow: "end" });
+			tui.setLayoutRoot(new VStack([new ListRow([header]), { component: transcript, basis: 0, grow: 1 }]));
+			startWithTerm(tui, term, env);
+			try {
+				tui.renderNow();
+				tui.scrollBy(-1);
+				assert.doesNotMatch(paint(tui, terminal), margins);
+				assert.strictEqual(tui.viewportTop, 70);
+			} finally {
+				tui.stop({ preserveScreen: true });
+			}
+		}
+	});
+});
 
 async function waitForViewport(
 	terminal: VirtualTerminal,

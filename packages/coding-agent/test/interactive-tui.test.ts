@@ -17,6 +17,7 @@ import {
 	createInteractiveTuiReference,
 	InteractiveMode,
 } from "../src/modes/interactive/interactive-mode.ts";
+import { TerminalLifecycle } from "../src/modes/interactive/terminal-handoff.ts";
 
 class RecordingTerminal extends VirtualTerminal implements Terminal {
 	readonly writes: string[] = [];
@@ -38,6 +39,39 @@ class RecordingTerminal extends VirtualTerminal implements Terminal {
 		super.stop();
 	}
 }
+
+describe("TerminalLifecycle", () => {
+	it("keeps exclusive ownership until resume and rejects stale resumes", async () => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "regular",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		renderer.start();
+		try {
+			const pending = lifecycle.acquire();
+			expect(lifecycle.active).toBe(false);
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+			const first = await pending;
+			expect(first).toBeDefined();
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+			first?.resume();
+			const second = await lifecycle.acquire();
+			first?.resume();
+			expect(lifecycle.beginShutdown()).toBe(true);
+			expect(second?.signal.aborted).toBe(true);
+			second?.resume();
+			lifecycle.stop();
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+			expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
+		} finally {
+			renderer.stop();
+		}
+	});
+});
 
 describe("createInteractiveTui", () => {
 	it("selects the alternate-screen renderer only when requested", async () => {
@@ -90,6 +124,7 @@ describe("createInteractiveTui", () => {
 		renderer.setFocus(component);
 
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			terminalLifecycle: new TerminalLifecycle(() => renderer),
 			renderer,
 			ui: undefined as unknown as TUI,
 			activeView: view,
@@ -128,6 +163,11 @@ describe("createInteractiveTui", () => {
 		await terminal.waitForRender();
 		expect(context.renderer.getRenderMetrics().frames).toBeGreaterThan(0);
 
+		const pending = context.terminalLifecycle.acquire();
+		expect(prototype.switchTuiMode.call(context, "regular")).toBe(false);
+		context.terminalLifecycle.beginShutdown();
+		await expect(pending).resolves.toBeUndefined();
+		expect(terminal.stopCount).toBe(1);
 		prototype.stopInteractiveTui.call(context, "resume-hint");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
 	});
@@ -158,6 +198,7 @@ describe("createInteractiveTui", () => {
 			fullscreenRoot: temporary,
 		};
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			terminalLifecycle: new TerminalLifecycle(() => renderer),
 			renderer,
 			ui: undefined as unknown as TUI,
 			activeView: conversationView,
@@ -259,6 +300,7 @@ describe("createInteractiveTui", () => {
 		previousRenderer.addChild(component);
 
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			terminalLifecycle: new TerminalLifecycle(() => previousRenderer),
 			renderer: previousRenderer,
 			ui: undefined as unknown as TUI,
 			activeView: view,
