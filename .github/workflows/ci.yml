@@ -267,9 +267,17 @@ jobs:
       - name: Load Windows x64 Iroh binding
         run: node scripts/check-iroh-native-load.mjs
 
-      # Run the non-coding-agent portions of the root test script only once.
+      # Run each extra suite once, off the Git-heavy worktree and PR checkout shards (1 and 3).
+      - name: Test AI
+        if: matrix.shard == 5
+        shell: bash
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: ./test.sh test --workspace packages/ai --if-present
+
       - name: Test other suites
-        if: matrix.shard == 1
+        if: matrix.shard == 6
         shell: bash
         env:
           TEMP: ${{ runner.temp }}
@@ -277,7 +285,7 @@ jobs:
         run: |
           ./test.sh run test:memory-benchmark
           ./test.sh run test:swebench-benchmark
-          ./test.sh test --workspace packages/agent --workspace packages/ai --workspace packages/protocol --workspace packages/tui --if-present
+          ./test.sh test --workspace packages/agent --workspace packages/protocol --workspace packages/tui --if-present
           ./test.sh --prefix packages/coding-agent/examples/remote/firebase-push-relay/functions test
 
       - name: Test coding-agent shard
