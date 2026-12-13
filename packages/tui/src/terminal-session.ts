@@ -13,7 +13,13 @@ export class TerminalProbe {
 		this.timer = setInterval(() => {
 			if (this.sentAt !== undefined) return;
 			this.sentAt = performance.now();
-			terminal.write("\x1b[5n");
+			try {
+				terminal.write("\x1b[5n");
+			} catch {
+				// Profiling is optional. Don't crash the renderer or drain an unsent query.
+				this.sentAt = undefined;
+				this.pause();
+			}
 		}, 250).unref();
 	}
 

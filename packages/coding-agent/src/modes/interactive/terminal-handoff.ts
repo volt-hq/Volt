@@ -46,9 +46,13 @@ export class TerminalLifecycle {
 
 	private resume(ui: Renderer, owner: Ownership): void {
 		if (this.owner !== owner) return;
-		ui.start();
-		ui.requestRender(true);
-		if (this.owner === owner) this.owner = "active";
+		try {
+			ui.start();
+			if (this.owner === owner) ui.requestRender(true);
+		} finally {
+			// Startup can throw after reattaching input. Consume the claim even then.
+			if (this.owner === owner) this.owner = "active";
+		}
 	}
 
 	async acquire(): Promise<TerminalHandoff | undefined> {

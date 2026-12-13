@@ -127,7 +127,8 @@ const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
 const DEFAULT_SSH_ESCAPE_TIMEOUT_MS = 100;
 const DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS = 7;
 const KEYBOARD_PROTOCOL_RESPONSE_FRAGMENT_TIMEOUT_MS = 150;
-const KITTY_KEYBOARD_PROTOCOL_QUERY = `\x1b[>${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u\x1b[?u\x1b[c`;
+const KITTY_KEYBOARD_PROTOCOL_PUSH = `\x1b[>${DESIRED_KITTY_KEYBOARD_PROTOCOL_FLAGS}u`;
+const KITTY_KEYBOARD_PROTOCOL_QUERY = "\x1b[?u\x1b[c";
 
 export type KeyboardProtocolNegotiationSequence =
 	| { type: "kitty-flags"; flags: number }
@@ -244,8 +245,17 @@ export interface Terminal {
 // between a query and its reply, even with a new wrapper around the same stdin.
 const sessions = new WeakMap<object, TerminalSession>();
 
+// An override can supply an independent stream or delegate to super.start().
+// Only the latter installs the process parser and owns its drain.
+const processInputs = new WeakSet<Terminal>();
+
+function usesProcessInput(terminal: Terminal): boolean {
+	return terminal.start === ProcessTerminal.prototype.start || processInputs.has(terminal);
+}
+
 export function terminalSession(terminal: Terminal): TerminalSession {
-	const key = terminal instanceof ProcessTerminal ? process.stdin : terminal;
+	const adapter = terminalCallbackReceiver(terminal);
+	const key = usesProcessInput(adapter) ? process.stdin : adapter;
 	let session = sessions.get(key);
 	if (!session) {
 		session = new TerminalSession();
@@ -255,11 +265,11 @@ export function terminalSession(terminal: Terminal): TerminalSession {
 }
 
 /** Keep the adapter's own drain available for release without replacing methods on caller-owned objects. */
-const sessionTerminals = new WeakMap<TerminalSession, { adapter: Terminal; view: Terminal }>();
+const sessionTerminals = new WeakMap<Terminal, { adapter: Terminal; view: Terminal }>();
 
 /** A renderer switch may pass the previous view, but callbacks belong to the original adapter. */
 export function terminalCallbackReceiver(terminal: Terminal): Terminal {
-	return sessionTerminals.get(terminalSession(terminal))?.adapter ?? terminal;
+	return sessionTerminals.get(terminal)?.adapter ?? terminal;
 }
 
 function isTerminalCallback(key: string | symbol): boolean {
@@ -283,12 +293,14 @@ const terminalMethods = new Set<PropertyKey>([
 ] satisfies (keyof Terminal)[]);
 
 export function terminalForTui(terminal: Terminal): Terminal {
-	if (terminal instanceof ProcessTerminal) return terminal;
-	const session = terminalSession(terminal);
-	const existing = sessionTerminals.get(session);
+	const existing = sessionTerminals.get(terminal);
 	if (existing) return existing.view;
+	if (usesProcessInput(terminal)) return terminal;
 
-	const drainInput = (maxMs = 1000, idleMs = 50) => session.drainInput(maxMs, idleMs, terminal);
+	const drainInput = (maxMs = 1000, idleMs = 50) =>
+		usesProcessInput(terminal)
+			? terminal.drainInput(maxMs, idleMs)
+			: terminalSession(terminal).drainInput(maxMs, idleMs, terminal);
 	// Proxy a view, not the adapter itself: a proxy cannot return a bound function
 	// in place of a non-configurable, read-only method on its target.
 	const view = new Proxy(Object.create(terminal) as Terminal, {
@@ -322,26 +334,23 @@ export function terminalForTui(terminal: Terminal): Terminal {
 			return Reflect.deleteProperty(terminal, key);
 		},
 	});
-	sessions.set(view, session);
-	sessionTerminals.set(session, { adapter: terminal, view });
+	const pair = { adapter: terminal, view };
+	sessionTerminals.set(terminal, pair);
+	sessionTerminals.set(view, pair);
 	return view;
 }
 
 /** ProcessTerminal filters before keyboard negotiation; custom adapters deliver complete sequences here. */
-export function startTerminalSession(
-	terminal: Terminal,
-	onInput: (data: string) => void,
-	onResize: () => void,
-): TerminalSession {
-	const session = terminalSession(terminal);
-	if (terminal instanceof ProcessTerminal) {
-		terminal.start(onInput, onResize);
+export function startTerminalSession(terminal: Terminal, onInput: (data: string) => void, onResize: () => void): void {
+	const adapter = terminalCallbackReceiver(terminal);
+	if (usesProcessInput(adapter)) {
+		adapter.start(onInput, onResize);
 	} else {
-		terminal.start((data) => {
-			if (session.accept(data)) onInput(data);
+		const session = terminalSession(adapter);
+		adapter.start((data) => {
+			if (processInputs.has(adapter) || session.accept(data)) onInput(data);
 		}, onResize);
 	}
-	return session;
 }
 
 /** Stop probing and let an in-flight reply arrive before giving another program stdin. */
@@ -397,6 +406,7 @@ export class ProcessTerminal implements Terminal {
 
 	start(onInput: (data: string) => void, onResize: () => void): void {
 		if (this.input) return;
+		processInputs.add(this);
 		this.input = { session: terminalSession(this), onInput };
 		this.resizeHandler = onResize;
 
@@ -417,8 +427,10 @@ export class ProcessTerminal implements Terminal {
 
 		// Save the current title so stop() can restore it, then apply Volt's
 		// title again after a suspend, external editor, or TUI mode switch.
-		process.stdout.write(TITLE_PUSH_SEQUENCE);
-		this.titlePushed = true;
+		if (!this.titlePushed) {
+			process.stdout.write(TITLE_PUSH_SEQUENCE);
+			this.titlePushed = true;
+		}
 		if (this.title !== undefined) {
 			process.stdout.write(`\x1b]0;${this.title}\x07`);
 		}
@@ -509,9 +521,11 @@ export class ProcessTerminal implements Terminal {
 	private queryAndEnableKittyProtocol(session: TerminalSession): void {
 		this.setupStdinBuffer(session);
 		process.stdin.on("data", this.stdinDataHandler!);
-		this.keyboardProtocolPushed = true;
 		this.clearKeyboardProtocolNegotiationBuffer();
-		process.stdout.write(KITTY_KEYBOARD_PROTOCOL_QUERY);
+		// A failed pop still owns the previous push. Query again without stacking another.
+		const push = this.keyboardProtocolPushed ? "" : KITTY_KEYBOARD_PROTOCOL_PUSH;
+		process.stdout.write(push + KITTY_KEYBOARD_PROTOCOL_QUERY);
+		this.keyboardProtocolPushed = true;
 	}
 
 	private handleKeyboardProtocolNegotiationSequence(
@@ -630,10 +644,10 @@ export class ProcessTerminal implements Terminal {
 		this.clearKeyboardProtocolNegotiationBuffer();
 		// Only our startup push owns a pop. A flags reply is not a second push.
 		if (this.keyboardProtocolPushed) {
-			this.keyboardProtocolPushed = false;
 			this._kittyProtocolActive = false;
 			setKittyProtocolActive(false);
 			process.stdout.write("\x1b[<u");
+			this.keyboardProtocolPushed = false;
 		}
 		this.disableModifyOtherKeys();
 	}
@@ -696,6 +710,7 @@ export class ProcessTerminal implements Terminal {
 		if (!this.input) return;
 		this.input.session.beginRestoration();
 		this.input = undefined;
+		processInputs.delete(this);
 		try {
 			this.restoreOutputModes();
 		} finally {

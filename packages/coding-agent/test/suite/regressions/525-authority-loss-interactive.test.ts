@@ -8,6 +8,7 @@ type TestAccess = {
 	registerSignalHandlers(): void;
 	unregisterSignalHandlers(): void;
 	endLostConversation(): Promise<void>;
+	shutdown(options: { fromSignal: boolean }): Promise<void>;
 	handleFatalRuntimeError: (prefix: string, error: unknown, options?: FatalOptions) => Promise<void>;
 };
 
@@ -59,6 +60,43 @@ describe("regression #525: interactive mode ends a conversation whose session lo
 		// Ending again does nothing.
 		await access.endLostConversation();
 		expect(handleFatalRuntimeError).toHaveBeenCalledTimes(1);
+	});
+
+	it("leaves exit to signal shutdown if it takes ownership during lost-session disposal", async () => {
+		const harness = await createTuiHarness();
+		harnesses.push(harness);
+		const { mode, terminal } = await harness.startMode();
+		const access = mode as unknown as TestAccess;
+		const disposal = Promise.withResolvers<void>();
+		const drained = Promise.withResolvers<void>();
+		const dispose = vi.spyOn(harness.connector, "dispose").mockReturnValue(disposal.promise);
+		const drain = vi.spyOn(terminal, "drainInput").mockReturnValue(drained.promise);
+		const stop = vi.spyOn(terminal, "stop");
+		const exited = new Error("exit intercepted");
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw exited;
+		});
+		const lost = access.endLostConversation();
+		const signal = access.shutdown({ fromSignal: true });
+		const finished = Promise.allSettled([lost, signal]);
+		try {
+			await vi.waitFor(() => expect(dispose).toHaveBeenCalledTimes(2));
+			disposal.resolve();
+			await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
+			expect(stop).not.toHaveBeenCalled();
+			expect(exit).not.toHaveBeenCalled();
+			drained.resolve();
+			await finished;
+			await expect(signal).rejects.toBe(exited);
+			await expect(lost).resolves.toBeUndefined();
+			expect(stop).toHaveBeenCalledOnce();
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+		} finally {
+			disposal.resolve();
+			drained.resolve();
+			await finished;
+			dispose.mockRestore();
+		}
 	});
 
 	it("crashes on a plain uncaught exception", async () => {

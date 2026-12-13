@@ -155,6 +155,39 @@ describe("#1300 profile handoff", () => {
 		}
 	});
 
+	it.each(["status", "resume"])("still stops and disposes after drain and %s clear both fail", async (report) => {
+		const harness = await createTuiHarness();
+		try {
+			const { terminal, ui, submit } = await harness.startMode();
+			if (report === "status") ui.setProgramStatus({ state: "idle", app: "volt" });
+			else ui.setProgramResume({ token: "test", cwd: harness.tempDir, argv: ["volt"] });
+			const error = new Error("terminal output failed");
+			const drain = vi.spyOn(terminal, "drainInput").mockRejectedValueOnce(error);
+			const write = terminal.write.bind(terminal);
+			const clear = vi.fn();
+			vi.spyOn(terminal, "write").mockImplementation((data) => {
+				if (data.includes(report === "status" ? "7501;state=clear" : ":clear=1:")) {
+					clear();
+					throw error;
+				}
+				write(data);
+			});
+			const stop = vi.spyOn(terminal, "stop");
+			const dispose = vi.spyOn(harness.connector, "dispose");
+			const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+				throw new Error("exit intercepted");
+			});
+			await submit("/quit");
+			expect(drain).toHaveBeenCalledOnce();
+			expect(clear).toHaveBeenCalledOnce();
+			expect(stop).toHaveBeenCalledOnce();
+			expect(dispose).toHaveBeenCalledOnce();
+			expect(exit).toHaveBeenCalledOnce();
+		} finally {
+			await harness.cleanup();
+		}
+	});
+
 	it("restores stdin before waiting for disk and flushes before process.exit on /quit", async () => {
 		const harness = await createTuiHarness();
 		vi.stubEnv("VOLT_TUI_PROFILE", "1");

@@ -287,6 +287,48 @@ describe("InteractiveMode.shutdown ordering (#5080)", () => {
 		expect(order).toEqual(["drainInput", "clearResume", "stop", "dispose"]);
 	});
 
+	test.each(["throw", "reject"])("finishes shutdown when the terminal drain fails (%s)", async (failure) => {
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new ProcessExitError();
+		});
+		for (const fromSignal of [false, true]) {
+			const order: string[] = [];
+			const context = createContext(order);
+			context.ui.terminal.drainInput = () => {
+				order.push("drainInput");
+				const error = new Error("keyboard restore failed");
+				if (failure === "throw") throw error;
+				return Promise.reject(error);
+			};
+			const shutdown = callShutdown(context, { fromSignal });
+			expect(order).toEqual(fromSignal ? [] : ["drainInput"]);
+			await shutdown;
+			expect(order).toEqual(
+				fromSignal ? ["dispose", "drainInput", "stop"] : ["drainInput", "clearResume", "stop", "dispose"],
+			);
+			expect(context.settingsManager.flush).toHaveBeenCalledOnce();
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
+			exit.mockClear();
+		}
+	});
+
+	test("still disposes the host if stop retries the failed keyboard restore and it throws again", async () => {
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw new ProcessExitError();
+		});
+		const order: string[] = [];
+		const context = createContext(order);
+		const fail = () => {
+			throw new Error("keyboard restore failed");
+		};
+		context.ui.terminal.drainInput = fail;
+		context.stop = fail;
+		await callShutdown(context);
+		expect(context.connector.dispose).toHaveBeenCalledOnce();
+		expect(context.settingsManager.flush).toHaveBeenCalledOnce();
+		expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+	});
+
 	test("interactive quit prints a resume hint for persisted sessions", async () => {
 		vi.spyOn(process, "exit").mockImplementation((() => {
 			throw new ProcessExitError();

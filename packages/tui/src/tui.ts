@@ -15,7 +15,13 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import { startTerminalSession, type Terminal, terminalCallbackReceiver, terminalForTui } from "./terminal.ts";
+import {
+	startTerminalSession,
+	type Terminal,
+	terminalCallbackReceiver,
+	terminalForTui,
+	terminalSession,
+} from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -897,17 +903,21 @@ export abstract class TuiBase extends Container implements TUI {
 			this.terminal.onDeviceAttributes = this.terminalDeviceAttributesHandler;
 		}
 		this.beforeTerminalStart();
-		const session = startTerminalSession(
-			this.terminal,
-			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
-		);
+		try {
+			startTerminalSession(
+				this.terminal,
+				(data) => this.handleTerminalInput(data),
+				() => this.requestRender(),
+			);
+		} finally {
+			// Even a failed start can attach input. The next stop must release its drain.
+			this.session = terminalSession(this.terminal);
+		}
 		this.afterTerminalStart();
 		this.terminal.hideCursor();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}
-		this.session = session;
 		// While stopped, a shell prompt or another program may have replaced the record.
 		this.writeProgramStatus(true);
 		// While stopped, another program the shell ran may have replaced the record.
@@ -919,9 +929,10 @@ export abstract class TuiBase extends Container implements TUI {
 		this.queryCellSize();
 		const { VOLT_TUI_PROFILE } = process.env;
 		if (VOLT_TUI_PROFILE === "1" && !tuiProfiles.has(this.terminal)) {
-			const profile = new TuiProfile(this, this.logDirectory, session.probe);
+			const probe = this.session.probe;
+			const profile = new TuiProfile(this, this.logDirectory, probe);
 			tuiProfiles.set(this.terminal, profile);
-			session.probe.start(this.terminal, (ms) => profile.roundTrip(ms));
+			probe.start(this.terminal, (ms) => profile.roundTrip(ms));
 		}
 		this.requestRender();
 	}

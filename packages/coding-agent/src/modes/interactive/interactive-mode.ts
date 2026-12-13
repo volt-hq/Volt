@@ -4007,6 +4007,9 @@ export class InteractiveMode {
 		// Pending dialogs settle as dismissed, so no caller waits on UI that is gone.
 		this.resetExtensionUI();
 		await this.disposeRuntimeHost().catch(() => {});
+		// A signal or quit may have claimed shutdown while the transports closed.
+		// Only that owner can exit after restoring the terminal and flushing profiles.
+		if (this.isShuttingDown) return;
 		const cause = this.lostCause?.message ?? "Its log could not be confirmed";
 		await this.handleFatalRuntimeError(
 			"Volt stopped this session because its saved state could not be confirmed",
@@ -4516,12 +4519,31 @@ export class InteractiveMode {
 			this.settingsManager.rememberActiveProfile();
 			await this.settingsManager.flush();
 		};
+		const drainInput = async () => {
+			try {
+				await this.ui.terminal.drainInput(1000);
+			} catch {
+				// Input may already be revoked. Still stop the TUI and finish shutdown.
+			}
+		};
+		const stopForExit = () => {
+			try {
+				this.stop();
+				return 0;
+			} catch {
+				// A final frame or a retried restore can fail. Ensure the renderer gets
+				// to release stdin even if stop() failed before reaching it.
+				if (this.isInitialized) {
+					try {
+						this.ui.stop({ preserveScreen: true });
+					} catch {}
+				}
+				return 1;
+			}
+		};
 		// A confirmed quit owns this turn's remaining input. Drain late key releases
 		// while closing traces, but don't write to a dying terminal before host disposal.
-		await Promise.all([
-			options?.fromSignal ? undefined : this.ui.terminal.drainInput(1000),
-			this.closeLspTrace().catch(() => {}),
-		]);
+		await Promise.all([options?.fromSignal ? undefined : drainInput(), this.closeLspTrace().catch(() => {})]);
 		this.cleanupAllScratchDirectories();
 
 		if (options?.fromSignal) {
@@ -4534,10 +4556,10 @@ export class InteractiveMode {
 			// the render loop is already idle, so this cannot hot-spin (see #4144).
 			await this.disposeRuntimeHost();
 			await rememberActiveProfile();
-			await this.ui.terminal.drainInput(1000);
-			this.stop();
+			await drainInput();
+			const exitCode = stopForExit();
 			await Promise.all([this.flushStdout(), flushTuiProfiles()]);
-			process.exit(0);
+			process.exit(exitCode);
 		}
 
 		// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
@@ -4550,8 +4572,12 @@ export class InteractiveMode {
 
 		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
 		this.programResumeFinal = true;
-		this.ui.setProgramResume(undefined);
-		this.stop();
+		try {
+			this.ui.setProgramResume(undefined);
+		} catch {
+			// Clearing the resume hint is best-effort; stdin still needs restoring.
+		}
+		const exitCode = stopForExit();
 		await this.disposeRuntimeHost();
 		await rememberActiveProfile();
 
@@ -4562,7 +4588,7 @@ export class InteractiveMode {
 		}
 
 		await Promise.all([this.flushStdout(), flushTuiProfiles()]);
-		process.exit(0);
+		process.exit(exitCode);
 	}
 
 	private emergencyTerminalExit(): never {
@@ -8313,8 +8339,12 @@ export class InteractiveMode {
 		this.terminalLifecycle.stop();
 		// What the terminal keeps of Volt once it stops: nothing when it quits, the error when it fails.
 		if (!this.programStatusFinal) {
-			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
 			this.programStatusFinal = true;
+			try {
+				this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
+			} catch {
+				// A failed status write must not prevent renderer and input cleanup.
+			}
 		}
 		this.dismissWorkInspector?.();
 		this.stopWorkTicker();

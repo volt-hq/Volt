@@ -142,6 +142,74 @@ describe("TerminalLifecycle", () => {
 		},
 	);
 
+	it.each(["resume", "drain recovery", "shutdown", "cursor", "adapter start"])(
+		"releases a failed restart claim during %s",
+		async (path) => {
+			const terminal = new RecordingTerminal();
+			const renderer = createInteractiveTui({
+				tuiMode: "regular",
+				showHardwareCursor: false,
+				logDirectory: ".",
+				terminal,
+			});
+			const lifecycle = new TerminalLifecycle(() => renderer);
+			const seen: string[] = [];
+			renderer.addInputListener((data) => {
+				seen.push(data);
+			});
+			renderer.start();
+			renderer.setTerminalProgress("indeterminate");
+			const failure = new Error("restart failed");
+			if (path === "cursor") {
+				vi.spyOn(terminal, "hideCursor").mockImplementationOnce(() => {
+					throw failure;
+				});
+			} else if (path === "adapter start") {
+				const start = terminal.start.bind(terminal);
+				vi.spyOn(terminal, "start").mockImplementationOnce((...args) => {
+					start(...args);
+					throw failure;
+				});
+			} else {
+				const write = terminal.write.bind(terminal);
+				const fault = vi.spyOn(terminal, "write").mockImplementation((data) => {
+					if (data === "\x1b]9;4;3\x07") {
+						fault.mockRestore();
+						if (path === "shutdown") lifecycle.beginShutdown();
+						throw failure;
+					}
+					write(data);
+				});
+			}
+			try {
+				if (path === "drain recovery") {
+					vi.spyOn(terminal, "drainInput").mockRejectedValueOnce(new Error("drain failed"));
+					await expect(lifecycle.acquire()).rejects.toBe(failure);
+				} else {
+					const handoff = await lifecycle.acquire();
+					expect(() => handoff?.resume()).toThrow(failure);
+					handoff?.resume(); // A failed resume still consumes the handoff.
+				}
+				terminal.sendInput("a");
+				const retry = await lifecycle.acquire();
+				if (path === "shutdown") {
+					expect(retry).toBeUndefined();
+					expect(lifecycle.closing).toBe(true);
+				} else {
+					expect(retry).toBeDefined();
+					terminal.sendInput("b");
+					retry?.resume();
+					terminal.sendInput("c");
+					expect(seen).toEqual(["a", "c"]);
+					expect(terminal.startCount).toBe(3);
+				}
+			} finally {
+				vi.restoreAllMocks();
+				renderer.stop();
+			}
+		},
+	);
+
 	it("does not restart when shutdown takes ownership before the drain rejects", async () => {
 		const terminal = new RecordingTerminal();
 		const renderer = createInteractiveTui({

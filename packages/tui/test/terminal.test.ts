@@ -157,6 +157,45 @@ describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 		}
 	});
 
+	for (const failure of ["drain pop", "stop pop", "title pop", "paste disable"]) {
+		it(`balances successful title and keyboard pushes after a failed ${failure}`, async (t) => {
+			const { stdout, writes, send } = processStreams(t);
+			const terminal = new ProcessTerminal();
+			terminal.start(noopInput, noopResize);
+			terminal.setTitle("Volt");
+			send("\x1b[?7u");
+			const write = stdout.write;
+			const sequence =
+				failure === "title pop" ? "\x1b[23;0t" : failure === "paste disable" ? "\x1b[?2004l" : "\x1b[<u";
+			stdout.write = (chunk) => {
+				if (chunk === sequence) {
+					stdout.write = write;
+					throw new Error("restore failed");
+				}
+				return write(chunk);
+			};
+			if (failure === "drain pop") {
+				await assert.rejects(async () => prepareTuiHandoff(terminal), /restore failed/);
+				terminal.stop();
+			} else {
+				assert.throws(() => terminal.stop(), /restore failed/);
+			}
+			terminal.start(noopInput, noopResize);
+			terminal.stop();
+			for (const [push, pop] of [
+				["\x1b[22;0t", "\x1b[23;0t"],
+				["\x1b[>7u", "\x1b[<u"],
+			] as const) {
+				let depth = 0;
+				for (const chunk of writes) {
+					if (chunk.startsWith(push)) assert.equal(++depth, 1, `duplicate ${push}`);
+					if (chunk === pop) assert.equal(--depth, 0, `extra ${pop}`);
+				}
+				assert.equal(depth, 0, `missing ${pop}`);
+			}
+		});
+	}
+
 	it("falls back to modifyOtherKeys for zero Kitty flags", (t) => {
 		const harness = startTerminal(t);
 		try {

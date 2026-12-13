@@ -386,6 +386,107 @@ describe("TUI responsiveness profile", () => {
 		});
 	}
 
+	it("filters a ProcessTerminal subclass's own input independently of process stdin", async (t) => {
+		const { directory } = setup(t);
+		const { queries, send } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		class Adapter extends ProcessTerminal {
+			inputHandler?: (data: string) => void;
+			override start(onInput: (data: string) => void): void {
+				this.inputHandler = onInput;
+			}
+		}
+		const adapter = new Adapter();
+		const custom = new TuiMainScreen(adapter, false, directory);
+		const real = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		const seen: string[] = [];
+		custom.addInputListener((data) => {
+			seen.push(data);
+		});
+		custom.start();
+		try {
+			t.mock.timers.tick(250);
+			adapter.inputHandler?.("\x1b[0n");
+			adapter.inputHandler?.("x");
+			assert.deepEqual(seen, ["x"]);
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 2);
+			real.start();
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 3);
+			send("\x1b[0n");
+			const handoff = prepareTuiHandoff(custom.terminal);
+			adapter.inputHandler?.("y");
+			adapter.inputHandler?.("\x1b[3n");
+			await handoff;
+			assert.deepEqual(seen, ["x"]);
+		} finally {
+			custom.stop();
+			real.stop();
+		}
+	});
+
+	it("keeps a delegated start on the process stream across renderer replacement and drain", async (t) => {
+		const { directory } = setup(t);
+		const { queries, send } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		class DelegatingTerminal extends ProcessTerminal {
+			override start(onInput: (data: string) => void, onResize: () => void): void {
+				super.start(onInput, onResize);
+			}
+		}
+		const first = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		first.start();
+		t.mock.timers.tick(250);
+		first.stop();
+		const second = new TuiMainScreen(new DelegatingTerminal(), false, directory);
+		second.start();
+		try {
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 1);
+			send("\x1b[0n");
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 2);
+			const drain = second.terminal.drainInput();
+			send("\x1b[3n");
+			t.mock.timers.tick(50);
+			await drain;
+		} finally {
+			second.stop();
+		}
+	});
+
+	it("pauses a failed probe without interrupting input or delaying a handoff", async (t) => {
+		const { directory, file, terminal } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		let attempts = 0;
+		t.mock.method(terminal, "write", (data: string) => {
+			if (data === "\x1b[5n") {
+				attempts++;
+				throw new Error("probe failed");
+			}
+		});
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const input = new Input();
+		ui.addChild(input);
+		ui.setFocus(input);
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			t.mock.timers.tick(250);
+			assert.equal(attempts, 1);
+			terminal.sendInput("x");
+			assert.equal(input.getValue(), "x");
+			await prepareTuiHandoff(ui.terminal); // No clock advancement for an unsent query.
+		} finally {
+			ui.stop();
+		}
+		await flushTuiProfiles();
+		const sample = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(sample.terminalRttMs.count, 0);
+		assert.equal(sample.terminalRttPendingMs, undefined);
+	});
+
 	it("keeps custom shell input attached through the reply and restarts quiet time on late keys", async (t) => {
 		const { directory, terminal } = setup(t);
 		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
