@@ -619,6 +619,8 @@ export class InteractiveMode {
 	/** The full-screen loading animation: while the TUI starts, moves to a new session, or reloads. */
 	private readonly loadingScreen: LoadingScreenComponent;
 	private readonly loadingView: ActiveViewDescriptor;
+	/** The loader can remain on the main screen until the next completed frame replaces it. */
+	private loadingFrame: number | undefined;
 	/** The load the loading screen shows for, with when it showed: none while it does not show. */
 	private loading: { readonly since: number } | undefined;
 	private planStatus: PlanStatusComponent;
@@ -3334,10 +3336,10 @@ export class InteractiveMode {
 				return;
 			}
 
-			let settled = false;
+			const dialog = new AbortController();
 			const settle = (value: string | undefined) => {
-				if (settled) return;
-				settled = true;
+				if (dialog.signal.aborted) return;
+				dialog.abort();
 				opts?.signal?.removeEventListener("abort", dismiss);
 				this.pendingExtensionDialogs.delete(dismiss);
 				this.hideExtensionEditor();
@@ -3356,7 +3358,7 @@ export class InteractiveMode {
 				prefill,
 				(value) => settle(value),
 				dismiss,
-				(editor) => this.openExternalEditor(editor),
+				(editor) => this.openExternalEditor(editor, dialog.signal),
 			);
 
 			this.activateView(this.createDedicatedView(this.extensionEditor), this.extensionEditor);
@@ -5192,7 +5194,7 @@ export class InteractiveMode {
 		this.showStatus(`Finished turns: ${this.finishedTurnsExpanded ? "expanded" : "collapsed"}`);
 	}
 
-	private async openExternalEditor(editor: EditorComponent = this.editor): Promise<void> {
+	private async openExternalEditor(editor: EditorComponent = this.editor, signal?: AbortSignal): Promise<void> {
 		const editorCommand = externalEditorCommand();
 		if (!editorCommand) {
 			if (editor === this.editor)
@@ -5202,12 +5204,18 @@ export class InteractiveMode {
 
 		const currentText = editor.getExpandedText?.() ?? editor.getText();
 		// Track both prompt and extension drafts for cleanup even if the child is still open.
-		const edited = await editInExternalEditor(this.terminalLifecycle, editorCommand, currentText, {
-			create: () => this.createScratchDirectory("volt-editor-"),
-			remove: (directoryPath) => this.removeScratchDirectory(directoryPath),
-		});
+		const edited = await editInExternalEditor(
+			this.terminalLifecycle,
+			editorCommand,
+			currentText,
+			{
+				create: () => this.createScratchDirectory("volt-editor-"),
+				remove: (directoryPath) => this.removeScratchDirectory(directoryPath),
+			},
+			signal,
+		);
 		// When the editor did not exit cleanly, the original text stays.
-		if (edited !== undefined && !this.isShuttingDown) editor.setText(edited);
+		if (edited !== undefined && !this.isShuttingDown && !signal?.aborted) editor.setText(edited);
 	}
 
 	// =========================================================================
@@ -5342,8 +5350,15 @@ export class InteractiveMode {
 			this.ui.stop({ exitTranscript: (width) => this.chatContainer.frames(width) });
 			return;
 		}
-		if (this.activeView === this.loadingView && this.renderer instanceof TuiMainScreen) {
-			// The main screen keeps its last frame: the conversation, not the loading screen that filled it.
+		if (
+			this.renderer instanceof TuiMainScreen &&
+			(this.activeView === this.loadingView || this.loadingFrame === this.renderer.getRenderMetrics().frames)
+		) {
+			// A resize or shutdown may have deferred the replacement, and leaving the
+			// conversation may have suspended it again. Release only the session's lease;
+			// signal shutdown still defers this explicit frame until terminal restoration.
+			this.sessionRenderSuspension?.release();
+			this.sessionRenderSuspension = undefined;
 			this.activateView(this.conversationView, null, false);
 			this.renderer.resetViewportOnNextRender();
 			this.renderer.renderNow();
@@ -5434,6 +5449,7 @@ export class InteractiveMode {
 		const nextSuspension = previousSuspension ? nextUi.suspendRendering() : undefined;
 
 		this.renderer = nextUi;
+		this.loadingFrame = undefined;
 		this.options.tuiMode = mode;
 		this.activateView(this.activeView, focus, false);
 		nextUi.invalidate();
@@ -5461,7 +5477,12 @@ export class InteractiveMode {
 		if (focus === this.workInspector) focus = this.editor;
 		this.dismissWorkInspector?.();
 		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
-		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
+		if (this.renderer instanceof TuiMainScreen) {
+			this.renderer.setScrollback(this.mainView);
+			if (this.activeView === this.loadingView && view !== this.loadingView) {
+				this.loadingFrame = this.renderer.getRenderMetrics().frames;
+			}
+		}
 		this.ui.clear();
 		for (const component of view.regularComponents) this.ui.addChild(component);
 		if (isViewportTUI(this.ui)) this.ui.setLayoutRoot(view.fullscreenRoot);

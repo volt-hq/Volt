@@ -34,8 +34,9 @@ export async function editInExternalEditor(
 	editorCommand: string,
 	text: string,
 	scratch: ExternalEditorScratch,
+	signal?: AbortSignal,
 ): Promise<string | undefined> {
-	if (!lifecycle.active) return undefined;
+	if (!lifecycle.active || signal?.aborted) return undefined;
 	let scratchDirectory: string | undefined;
 	let handoff: TerminalHandoff | undefined;
 	try {
@@ -53,7 +54,8 @@ export async function editInExternalEditor(
 
 		// Release the terminal without printing a fullscreen transcript.
 		handoff = await lifecycle.acquire();
-		if (!handoff || handoff.signal.aborted) return undefined;
+		// The host can dismiss the dialog while the terminal waits for a reply.
+		if (!handoff || handoff.signal.aborted || signal?.aborted) return undefined;
 
 		// Split by space to support editor arguments (e.g., "code --wait").
 		const [editor, ...editorArgs] = editorCommand.split(" ");
@@ -71,7 +73,7 @@ export async function editInExternalEditor(
 			child.on("close", (code) => resolve(code));
 		});
 
-		if (handoff.signal.aborted || status !== 0) return undefined;
+		if (handoff.signal.aborted || signal?.aborted || status !== 0) return undefined;
 		return fs.readFileSync(draftFile, "utf-8").replace(/\n$/, "");
 	} finally {
 		try {

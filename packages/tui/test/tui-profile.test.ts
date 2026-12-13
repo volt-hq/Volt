@@ -558,7 +558,7 @@ describe("TUI responsiveness profile", () => {
 	});
 
 	for (const reply of ["\x1b[0n", "\x1b[3n"]) {
-		it(`keeps ${JSON.stringify(reply)} after an unfinished CSI out of the editor and drains promptly`, async (t) => {
+		it(`keeps ${JSON.stringify(reply)} after unfinished CSI and SS3 out of the editor and drains promptly`, async (t) => {
 			const { directory, file } = setup(t);
 			const { send, queries } = processStreams(t);
 			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
@@ -575,11 +575,17 @@ describe("TUI responsiveness profile", () => {
 				assert.equal(editor.getText(), "xy");
 				t.mock.timers.tick(250);
 				assert.equal(queries(), 2);
+				send(`\x1bO${reply}z`);
+				assert.equal(editor.getText(), "xyz");
+				t.mock.timers.tick(250);
+				assert.equal(queries(), 3);
 				let drained = false;
 				void prepareTuiHandoff(ui.terminal).then(() => {
 					drained = true;
 				});
-				send(`\x1b[${reply.slice(0, 2)}`);
+				send("\x1b[");
+				send("\x1bO");
+				send(reply.slice(0, 2));
 				send(reply.slice(2));
 				await Promise.resolve();
 				assert.equal(drained, true);
@@ -587,7 +593,7 @@ describe("TUI responsiveness profile", () => {
 				ui.stop();
 			}
 			await flushTuiProfiles();
-			assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 2);
+			assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 3);
 		});
 
 		it(`separates Escape from every chunking of ${JSON.stringify(reply)}`, async (t) => {
@@ -931,6 +937,38 @@ describe("TUI responsiveness profile", () => {
 		// Include the 20 ms between focused inputs, then 5 ms rendering and 3 ms writing.
 		assert.ok(Math.abs(sample.inputToFrameMs.max - 28) < 0.1);
 		assert.ok(sample.inputToFrameMs.max < sample.scrollToFrameMs.max);
+	});
+
+	it("keeps the oldest input pending until the first frame after resize settles", async (t) => {
+		const { terminal, directory, file } = setup(t);
+		let now = 0;
+		t.mock.method(performance, "now", () => now);
+		const tui = new TuiMainScreen(terminal, false, directory);
+		tui.setScrollback({ requestReplay() {}, takeCommitted: () => ({ frames: [], replay: false }) });
+		const input = new Input();
+		tui.addChild(input);
+		tui.setFocus(input);
+		tui.start();
+		try {
+			tui.renderNow();
+			terminal.resize(60, 6);
+			terminal.sendInput("a");
+			tui.renderNow();
+			now = 60;
+			terminal.sendInput("b");
+			tui.renderNow();
+			assert.equal(tui.getRenderMetrics().frames, 1);
+			now = 120;
+			tui.renderNow();
+			assert.match((await terminal.flushAndGetViewport()).join("\n"), /ab/);
+		} finally {
+			tui.stop();
+		}
+		await flushTuiProfiles();
+		const sample = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(sample.frameMs.count, 2);
+		assert.equal(sample.inputToFrameMs.count, 1);
+		assert.ok(Math.abs(sample.inputToFrameMs.max - 120) < 1);
 	});
 
 	it("measures one terminal round trip at a time without passing replies to input listeners", async (t) => {

@@ -41,6 +41,69 @@ class RecordingTerminal extends VirtualTerminal implements Terminal {
 }
 
 describe("TerminalLifecycle", () => {
+	it.each(["throw", "reject"])("restores input and permits a retry after a drain failure (%s)", async (failure) => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "regular",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		const seen: string[] = [];
+		renderer.addInputListener((key) => {
+			seen.push(key);
+		});
+		const detach = terminal.drainInput.bind(terminal);
+		const drain = vi.spyOn(terminal, "drainInput").mockImplementationOnce(() => {
+			if (failure === "throw") throw new Error("drain failed");
+			return detach().then(() => {
+				throw new Error("drain failed");
+			});
+		});
+		renderer.start();
+		try {
+			await expect(lifecycle.acquire()).rejects.toThrow("drain failed");
+			terminal.sendInput("a");
+			expect(seen).toEqual(["a"]);
+			const retry = await lifecycle.acquire();
+			expect(drain).toHaveBeenCalledTimes(2);
+			terminal.sendInput("b");
+			retry?.resume();
+			terminal.sendInput("c");
+			expect(seen).toEqual(["a", "c"]);
+		} finally {
+			renderer.stop();
+			drain.mockRestore();
+		}
+	});
+
+	it("does not restart when shutdown takes ownership before the drain rejects", async () => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "fullscreen",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		const pending = Promise.withResolvers<void>();
+		const drain = vi.spyOn(terminal, "drainInput").mockReturnValueOnce(pending.promise);
+		renderer.start();
+		try {
+			const attempt = lifecycle.acquire();
+			lifecycle.beginShutdown();
+			renderer.quiesceForShutdown();
+			pending.reject(new Error("drain failed"));
+			await expect(attempt).rejects.toThrow("drain failed");
+			expect(lifecycle.closing).toBe(true);
+			expect([terminal.startCount, terminal.stopCount]).toEqual([1, 0]);
+		} finally {
+			renderer.stop({ preserveScreen: true });
+			drain.mockRestore();
+		}
+	});
+
 	it("keeps exclusive ownership until resume and rejects stale resumes", async () => {
 		const terminal = new RecordingTerminal();
 		const renderer = createInteractiveTui({

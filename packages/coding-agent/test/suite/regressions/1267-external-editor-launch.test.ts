@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../../../tui/test/virtual-terminal.ts";
 import { type ExternalEditorScratch, editInExternalEditor } from "../../../src/modes/interactive/external-editor.ts";
 import { TerminalLifecycle } from "../../../src/modes/interactive/terminal-handoff.ts";
-import { createTuiHarness } from "../tui-harness.ts";
+import { createTuiHarness, waitForScreen } from "../tui-harness.ts";
 
 // Expose a configurable spawn binding without replacing the real editor in the integration tests.
 vi.mock("node:child_process", async (original) => ({ ...(await original<typeof childProcess>()) }));
@@ -146,6 +146,39 @@ describe("issue #1267 external editor launch", () => {
 			terminal.sendInput("!");
 			expect(editor.getText()).toBe("draft edited!");
 		} finally {
+			await harness.cleanup();
+		}
+	});
+
+	it("skips a dismissed extension draft and returns input to the next dialog after draining", async () => {
+		const harness = await createTuiHarness();
+		const release = Promise.withResolvers<void>();
+		try {
+			vi.stubEnv("VISUAL", editorCommand(""));
+			const mode = await harness.startMode();
+			const { terminal } = mode;
+			const live = harness.startup.liveState;
+			const controller = new AbortController();
+			const draft = live.request({ kind: "editor", title: "First draft" }, { signal: controller.signal });
+			await waitForScreen(mode, "First draft");
+			const next = live.request({ kind: "editor", title: "Next draft" });
+			const drain = vi.spyOn(terminal, "drainInput").mockReturnValueOnce(release.promise);
+			const start = vi.spyOn(terminal, "start");
+			const spawn = vi.spyOn(childProcess, "spawn");
+			terminal.sendInput("\x07");
+			expect(drain).toHaveBeenCalledOnce();
+			controller.abort();
+			await expect(draft).resolves.toMatchObject({ status: "cancelled" });
+			await waitForScreen(mode, "Next draft");
+			release.resolve();
+			await vi.waitFor(() => expect(start).toHaveBeenCalledOnce());
+			expect(spawn).not.toHaveBeenCalled();
+			expect(announced).not.toContain("Launching external editor");
+			terminal.sendInput("x");
+			terminal.sendInput("\r");
+			await expect(next).resolves.toMatchObject({ status: "answered", response: { value: "x" } });
+		} finally {
+			release.resolve();
 			await harness.cleanup();
 		}
 	});

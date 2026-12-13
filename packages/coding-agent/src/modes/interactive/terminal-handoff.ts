@@ -44,6 +44,13 @@ export class TerminalLifecycle {
 		this.owner = "stopped";
 	}
 
+	private resume(ui: Renderer, owner: Ownership): void {
+		if (this.owner !== owner) return;
+		ui.start();
+		ui.requestRender(true);
+		if (this.owner === owner) this.owner = "active";
+	}
+
 	async acquire(): Promise<TerminalHandoff | undefined> {
 		if (!this.active) return undefined;
 		const ui = this.renderer();
@@ -53,7 +60,17 @@ export class TerminalLifecycle {
 		try {
 			// Revoke input in this turn, even for the remainder of the shortcut's chunk.
 			await prepareTuiHandoff(ui.terminal);
-			if (this.owner !== claim) return undefined;
+		} catch (error) {
+			// The session revoked input and the adapter may already have detached.
+			// Restore both through the same stop/start cycle as a completed handoff.
+			if (this.owner === claim) {
+				ui.stop({ preserveScreen: true });
+				this.resume(ui, claim);
+			}
+			throw error;
+		}
+		if (this.owner !== claim) return undefined;
+		try {
 			ui.stop({ preserveScreen: ui.mode === "fullscreen" });
 		} catch (error) {
 			if (this.owner === claim) this.owner = "active";
@@ -64,12 +81,7 @@ export class TerminalLifecycle {
 		this.owner = handoff;
 		return {
 			signal: controller.signal,
-			resume: () => {
-				if (this.owner !== handoff) return;
-				this.owner = "active";
-				ui.start();
-				ui.requestRender(true);
-			},
+			resume: () => this.resume(ui, handoff),
 		};
 	}
 }

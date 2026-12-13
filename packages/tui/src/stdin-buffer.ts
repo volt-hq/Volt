@@ -250,9 +250,8 @@ function extractCompleteSequences(
 					pos += seqEnd;
 					break;
 				} else if (status === "incomplete") {
-					// A fresh ESC interrupts a CSI. While awaiting a reply, restart at that
-					// ESC before its '[' can be mistaken for the previous CSI's final byte.
-					if (remaining[seqEnd] === ESC && candidate[1] === "[" && pendingStatus?.()) {
+					// Restart before an unfinished CSI or SS3 can consume part of a pending reply.
+					if (remaining[seqEnd] === ESC && (candidate[1] === "[" || candidate[1] === "O") && pendingStatus?.()) {
 						sequences.push(candidate);
 						pos += seqEnd;
 						break;

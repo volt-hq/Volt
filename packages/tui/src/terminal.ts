@@ -262,6 +262,10 @@ export function terminalCallbackReceiver(terminal: Terminal): Terminal {
 	return sessionTerminals.get(terminalSession(terminal))?.adapter ?? terminal;
 }
 
+function isTerminalCallback(key: string | symbol): boolean {
+	return key === "onDeviceAttributes" || key === "onFocusChange";
+}
+
 export function terminalForTui(terminal: Terminal): Terminal {
 	if (terminal instanceof ProcessTerminal) return terminal;
 	const session = terminalSession(terminal);
@@ -273,12 +277,26 @@ export function terminalForTui(terminal: Terminal): Terminal {
 		get(target, key) {
 			if (key === "drainInput") return drainInput;
 			const value: unknown = Reflect.get(target, key);
-			// Prototype methods need the real receiver for private fields. Instance fields
-			// include callbacks that must retain their identity across start and stop.
-			if (typeof value !== "function" || key === "constructor" || Object.hasOwn(target, key)) return value;
+			// Bind prototype methods for private fields, but never rebind callback values
+			// returned by accessors: renderers identify their own handlers by reference.
+			if (
+				typeof value !== "function" ||
+				key === "constructor" ||
+				isTerminalCallback(key) ||
+				Object.hasOwn(target, key)
+			)
+				return value;
 			return value.bind(target);
 		},
 		set: (target, key, value) => Reflect.set(target, key, value),
+		deleteProperty(target, key) {
+			// An initially empty callback stored by a setter must be cleared through it.
+			if (isTerminalCallback(key)) {
+				const own = Object.getOwnPropertyDescriptor(target, key);
+				if (!own || own.set) return Reflect.set(target, key, undefined);
+			}
+			return Reflect.deleteProperty(target, key);
+		},
 	});
 	sessions.set(view, session);
 	sessionTerminals.set(session, { adapter: terminal, view });

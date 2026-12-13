@@ -221,19 +221,28 @@ describe("the TUI's loading screen", () => {
 		expect(left).not.toMatch(BOLT);
 	});
 
-	it("restores the regular conversation only after signal shutdown finishes host cleanup", async () => {
+	it.each(["pending", "resizing", "before", "after"])("restores the screen after signal cleanup: %s", async (when) => {
 		const { harness, tui } = await start("regular");
 		const access = tui.mode as unknown as ModeAccess;
-		void access.showLoadingScreen("Loading a while", access.editor);
+		const loaded = access.showLoadingScreen("Loading a while", access.editor);
 		expect(await waitForScreen(tui, "Loading a while")).toMatch(BOLT);
+		if (when === "resizing") {
+			// The load ended before the signal, but its replacement frame is still deferred.
+			await loaded();
+			tui.terminal.resize(96, 30);
+			tui.ui.renderNow();
+			await tui.terminal.flush();
+			expect(tui.screen()).toContain("Loading a while");
+		}
 
 		const disposing = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		const dispose = harness.connector.dispose.bind(harness.connector);
 		vi.spyOn(harness.connector, "dispose").mockImplementationOnce(async (options) => {
+			if (when === "after") await dispose(options);
 			disposing.resolve();
 			await release.promise;
-			await dispose(options);
+			if (when !== "after") await dispose(options);
 		});
 		const exited = new Error("exit intercepted");
 		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
@@ -243,6 +252,9 @@ describe("the TUI's loading screen", () => {
 		const shutdown = access.shutdown({ fromSignal: true });
 		try {
 			await disposing.promise;
+			if (when === "before" || when === "after") await loaded();
+			// A resize while frozen must not defer the final frame past stop().
+			if (when === "after") tui.terminal.resize(90, 30);
 			tui.ui.requestRender(true);
 			await tui.terminal.waitForRender();
 			expect(write).not.toHaveBeenCalled();

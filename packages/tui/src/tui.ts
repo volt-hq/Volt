@@ -443,9 +443,10 @@ export abstract class TuiBase extends Container implements TUI {
 	private terminalProgressKeepalive: NodeJS.Timeout | undefined;
 	private previousTerminalDeviceAttributes: ((attributes: readonly number[]) => void) | undefined;
 	private readonly terminalDeviceAttributesHandler = (attributes: readonly number[]): void => {
-		const capabilitiesChanged = applyDeviceAttributes(attributes);
+		// Custom adapters can report attributes directly, outside the session input gate.
+		const capabilitiesChanged = !this.shutdownSuspension && !this.stopped && applyDeviceAttributes(attributes);
 		this.previousTerminalDeviceAttributes?.call(terminalCallbackReceiver(this.terminal), attributes);
-		if (!capabilitiesChanged) return;
+		if (!capabilitiesChanged || this.shutdownSuspension || this.stopped) return;
 		this.onTerminalCapabilitiesChanged();
 		this.queryCellSize();
 		this.invalidate();
@@ -470,6 +471,11 @@ export abstract class TuiBase extends Container implements TUI {
 		if (showHardwareCursor !== undefined) {
 			this.showHardwareCursor = showHardwareCursor;
 		}
+	}
+
+	/** A deferred attempt schedules its own retry and does not complete a frame. */
+	protected shouldDeferRender(): boolean {
+		return false;
 	}
 
 	protected abstract doRender(): void;
@@ -1075,7 +1081,8 @@ export abstract class TuiBase extends Container implements TUI {
 				shutdown.lease.release();
 				// Shutdown may have changed the final program status while writes were paused.
 				this.writeProgramStatus(false);
-				if (shutdown.renderOnStop && !options.preserveScreen) this.executeRender();
+				// An explicit final frame has no opportunity to retry after a resize.
+				if (shutdown.renderOnStop && !options.preserveScreen) this.executeRender(true);
 			}
 		} finally {
 			// A failed render can itself call stop() before throwing.
@@ -1165,12 +1172,13 @@ export abstract class TuiBase extends Container implements TUI {
 		};
 	}
 
-	private executeRender(): void {
+	private executeRender(restoring = false): void {
 		if (this.stopped || this.renderSuspensions.size > 0 || !this.renderRequested) return;
 		this.cancelRenderTimer();
 		if (this.forceRenderRequested) this.resetRenderState();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
+		if (!restoring && this.shouldDeferRender()) return;
 		this.lastRenderAt = performance.now();
 		this.renderFrameCount++;
 		this.doRender();
