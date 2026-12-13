@@ -339,6 +339,117 @@ describe("TUI responsiveness profile", () => {
 		}
 	});
 
+	it("ignores custom terminal drains before start and after stop", async (t) => {
+		const { directory, terminal } = setup(t, false);
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		const drain = t.mock.method(terminal, "drainInput");
+		for (const key of ["x", "y"]) {
+			await prepareTuiHandoff(ui.terminal);
+			ui.start();
+			terminal.sendInput(key);
+			ui.stop();
+		}
+		assert.equal(input.getValue(), "xy");
+		assert.equal(drain.mock.callCount(), 0);
+	});
+
+	for (const target of ["adapter", "view"]) {
+		it(`drains input started directly on the custom terminal ${target}`, async (t) => {
+			const { directory, terminal } = setup(t, false);
+			const ui = new TuiMainScreen(terminal, false, directory);
+			const direct = target === "adapter" ? terminal : ui.terminal;
+			const seen: string[] = [];
+			direct.start(
+				(key) => seen.push(key),
+				() => {},
+			);
+			try {
+				terminal.sendInput("a");
+				await prepareTuiHandoff(direct);
+				terminal.sendInput("b");
+			} finally {
+				direct.stop();
+			}
+			ui.addInputListener((key) => {
+				seen.push(key);
+			});
+			ui.start();
+			terminal.sendInput("c");
+			ui.stop();
+			assert.deepEqual(seen, ["a", "c"]);
+		});
+	}
+
+	it("keeps the installed callback when an adapter ignores a redundant start", (t) => {
+		const { directory, terminal } = setup(t, false);
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		ui.start();
+		try {
+			terminal.sendInput("a");
+			t.mock.method(terminal, "start", () => {});
+			ui.start();
+			terminal.sendInput("b");
+			assert.equal(input.getValue(), "ab");
+		} finally {
+			ui.stop();
+		}
+	});
+
+	for (const action of ["stop", "restart", "handoff"]) {
+		it(`honors a synchronous ${action} from custom terminal startup input`, async (t) => {
+			const { directory, terminal, file } = setup(t);
+			t.mock.timers.enable({ apis: ["setInterval"] });
+			const ui = new TuiMainScreen(terminal, false, directory);
+			const start = terminal.start.bind(terminal);
+			t.mock.method(
+				terminal,
+				"start",
+				(...[onInput, onResize]: Parameters<typeof start>) => {
+					start(onInput, onResize);
+					onInput("select");
+					onInput("late");
+				},
+				{ times: 1 },
+			);
+			const hide = t.mock.method(terminal, "hideCursor");
+			const writes = t.mock.method(terminal, "write");
+			const seen: string[] = [];
+			let handoff: Promise<void> | undefined;
+			ui.addInputListener((key) => {
+				seen.push(key);
+				if (key !== "select") return;
+				if (action === "handoff") handoff = prepareTuiHandoff(ui.terminal);
+				else {
+					ui.stop();
+					if (action === "restart") ui.start();
+				}
+			});
+			ui.start();
+			try {
+				await handoff;
+				t.mock.timers.tick(1000);
+				const queries = writes.mock.calls.filter((call) => call.arguments[0] === "\x1b[5n");
+				assert.equal(queries.length, action === "restart" ? 1 : 0);
+				assert.equal(hide.mock.callCount(), action === "restart" ? 1 : 0);
+				assert.deepEqual(seen, ["select"]);
+				if (action === "stop") {
+					await flushTuiProfiles();
+					assert.equal(existsSync(file), false);
+				}
+			} finally {
+				ui.stop();
+			}
+			ui.start();
+			terminal.sendInput("x");
+			ui.stop();
+			assert.deepEqual(seen, ["select", "x"]);
+		});
+	}
+
 	for (const timeout of [false, true]) {
 		it(`keeps custom terminal replies but not keys until ${timeout ? "the deadline" : "the reply"}`, async (t) => {
 			const { directory, terminal, file } = setup(t);

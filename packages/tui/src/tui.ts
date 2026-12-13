@@ -16,6 +16,7 @@ import {
 	sliceRenderFrame,
 } from "./render-frame.ts";
 import {
+	beginTerminalRestoration,
 	startTerminalSession,
 	type Terminal,
 	terminalCallbackReceiver,
@@ -903,16 +904,18 @@ export abstract class TuiBase extends Container implements TUI {
 			this.terminal.onDeviceAttributes = this.terminalDeviceAttributesHandler;
 		}
 		this.beforeTerminalStart();
+		let started: boolean;
 		try {
-			startTerminalSession(
+			started = startTerminalSession(
 				this.terminal,
 				(data) => this.handleTerminalInput(data),
 				() => this.requestRender(),
 			);
 		} finally {
-			// Even a failed start can attach input. The next stop must release its drain.
-			this.session = terminalSession(this.terminal);
+			// A failed start may have attached input, but a synchronous stop has already released it.
+			if (!this.stopped) this.session = terminalSession(this.terminal);
 		}
+		if (!started || this.shutdownSuspension || !this.session?.acceptsInput) return;
 		this.afterTerminalStart();
 		this.terminal.hideCursor();
 		if (this.terminalColorSchemeNotificationsEnabled) {
@@ -928,7 +931,7 @@ export abstract class TuiBase extends Container implements TUI {
 		if (this.terminalProgress !== undefined) this.showTerminalProgress();
 		this.queryCellSize();
 		const { VOLT_TUI_PROFILE } = process.env;
-		if (VOLT_TUI_PROFILE === "1" && !tuiProfiles.has(this.terminal)) {
+		if (VOLT_TUI_PROFILE === "1" && this.session?.acceptsInput && !tuiProfiles.has(this.terminal)) {
 			const probe = this.session.probe;
 			const profile = new TuiProfile(this, this.logDirectory, probe);
 			tuiProfiles.set(this.terminal, profile);
@@ -1088,7 +1091,8 @@ export abstract class TuiBase extends Container implements TUI {
 
 	stop(options: TuiStopOptions = {}): void {
 		if (this.stopped) return;
-		this.session?.beginRestoration();
+		// Even a failed or still-running start can have attached input and begun a drain.
+		beginTerminalRestoration(this.terminal);
 		try {
 			const shutdown = this.shutdownSuspension;
 			if (shutdown) {

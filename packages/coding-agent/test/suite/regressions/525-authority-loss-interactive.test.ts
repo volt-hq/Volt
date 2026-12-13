@@ -62,6 +62,37 @@ describe("regression #525: interactive mode ends a conversation whose session lo
 		expect(handleFatalRuntimeError).toHaveBeenCalledTimes(1);
 	});
 
+	it.each(["throw", "reject"])(
+		"prints recovery instructions and the draft when the drain fails (%s)",
+		async (failure) => {
+			const harness = await createTuiHarness();
+			harnesses.push(harness);
+			const { mode, terminal } = await harness.startMode();
+			const access = mode as unknown as TestAccess;
+			access.editor.setText("unsent draft");
+			const drain = vi.spyOn(terminal, "drainInput").mockImplementationOnce(() => {
+				const error = new Error("drain failed");
+				if (failure === "throw") throw error;
+				return Promise.reject(error);
+			});
+			const stop = vi.spyOn(terminal, "stop");
+			const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+			const exited = new Error("exit intercepted");
+			const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+				throw exited;
+			});
+
+			await expect(access.endLostConversation()).rejects.toBe(exited);
+			expect(drain).toHaveBeenCalledOnce();
+			expect(stop).toHaveBeenCalledOnce();
+			const output = stderr.mock.calls.map(([chunk]) => chunk).join("");
+			expect(output).toContain(FATAL_PREFIX);
+			expect(output).toContain("/resume");
+			expect(output).toContain("\nunsent draft\n");
+			expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+		},
+	);
+
 	it("leaves exit to signal shutdown if it takes ownership during lost-session disposal", async () => {
 		const harness = await createTuiHarness();
 		harnesses.push(harness);

@@ -245,6 +245,9 @@ export interface Terminal {
 // between a query and its reply, even with a new wrapper around the same stdin.
 const sessions = new WeakMap<object, TerminalSession>();
 
+// A stream survives stop/start, but its input callbacks belong to one activation.
+const activeInputs = new WeakMap<Terminal, symbol>();
+
 // An override can supply an independent stream or delegate to super.start().
 // Only the latter installs the process parser and owns its drain.
 const processInputs = new WeakSet<Terminal>();
@@ -278,8 +281,6 @@ function isTerminalCallback(key: string | symbol): boolean {
 
 // Own function fields may also be stored input/resize callbacks, not methods.
 const terminalMethods = new Set<PropertyKey>([
-	"start",
-	"stop",
 	"write",
 	"moveBy",
 	"hideCursor",
@@ -297,14 +298,25 @@ export function terminalForTui(terminal: Terminal): Terminal {
 	if (existing) return existing.view;
 	if (usesProcessInput(terminal)) return terminal;
 
-	const drainInput = (maxMs = 1000, idleMs = 50) =>
-		usesProcessInput(terminal)
-			? terminal.drainInput(maxMs, idleMs)
-			: terminalSession(terminal).drainInput(maxMs, idleMs, terminal);
+	// Callers can also start the public terminal view directly, without a renderer.
+	const start: Terminal["start"] = (onInput, onResize) => {
+		startTerminalSession(terminal, onInput, onResize);
+	};
+	const stop = () => {
+		beginTerminalRestoration(terminal);
+		terminal.stop();
+	};
+	const drainInput = (maxMs = 1000, idleMs = 50) => {
+		if (usesProcessInput(terminal)) return terminal.drainInput(maxMs, idleMs);
+		if (!activeInputs.has(terminal)) return Promise.resolve();
+		return terminalSession(terminal).drainInput(maxMs, idleMs, terminal);
+	};
 	// Proxy a view, not the adapter itself: a proxy cannot return a bound function
 	// in place of a non-configurable, read-only method on its target.
 	const view = new Proxy(Object.create(terminal) as Terminal, {
 		get(_target, key) {
+			if (key === "start") return start;
+			if (key === "stop") return stop;
 			if (key === "drainInput") return drainInput;
 			const value: unknown = Reflect.get(terminal, key);
 			// Both instance and prototype methods may access private fields. Renderers
@@ -341,21 +353,39 @@ export function terminalForTui(terminal: Terminal): Terminal {
 }
 
 /** ProcessTerminal filters before keyboard negotiation; custom adapters deliver complete sequences here. */
-export function startTerminalSession(terminal: Terminal, onInput: (data: string) => void, onResize: () => void): void {
+export function startTerminalSession(
+	terminal: Terminal,
+	onInput: (data: string) => void,
+	onResize: () => void,
+): boolean {
 	const adapter = terminalCallbackReceiver(terminal);
+	// Publish ownership before buffered input can stop or restart the renderer. A
+	// redundant start may leave the original callback installed until the next stop.
+	const activation = activeInputs.get(adapter) ?? Symbol();
+	activeInputs.set(adapter, activation);
 	if (usesProcessInput(adapter)) {
 		adapter.start(onInput, onResize);
 	} else {
 		const session = terminalSession(adapter);
 		adapter.start((data) => {
-			if (processInputs.has(adapter) || session.accept(data)) onInput(data);
+			// A late reply still belongs to the stream, but a late key belongs to the old start.
+			if (!processInputs.has(adapter) && !session.accept(data)) return;
+			if (activeInputs.get(adapter) === activation) onInput(data);
 		}, onResize);
 	}
+	return activeInputs.get(adapter) === activation;
+}
+
+export function beginTerminalRestoration(terminal: Terminal): void {
+	const adapter = terminalCallbackReceiver(terminal);
+	if (activeInputs.delete(adapter)) terminalSession(adapter).beginRestoration();
 }
 
 /** Stop probing and let an in-flight reply arrive before giving another program stdin. */
 export function prepareTuiHandoff(terminal: Terminal): Promise<void> {
-	return terminalForTui(terminal).drainInput(1000, 0);
+	// Only a raw adapter started outside Volt knows whether its own input is active.
+	const target = activeInputs.has(terminal) ? terminalForTui(terminal) : terminal;
+	return target.drainInput(1000, 0);
 }
 
 /**

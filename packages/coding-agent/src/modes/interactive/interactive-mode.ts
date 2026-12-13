@@ -2597,7 +2597,11 @@ export class InteractiveMode {
 		stopThemeWatcher();
 		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
 		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
-		await this.finish();
+		try {
+			await this.finish();
+		} catch {
+			// Terminal cleanup must not hide the original failure or the user's only copy of the draft.
+		}
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
 		process.stderr.write(`${prefix}: ${message}\n`);
