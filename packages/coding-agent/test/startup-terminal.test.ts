@@ -1,9 +1,16 @@
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { HostResponse } from "@hansjm10/volt-protocol";
 import type * as VoltTui from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { flushTuiProfiles } from "../../tui/src/tui-profile.ts";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
+import { selectConfig } from "../src/cli/config-selector.ts";
+import { selectSession } from "../src/cli/session-picker.ts";
 import { StartupTerminal } from "../src/cli/startup-ui.ts";
 import { answerHostPrompt } from "../src/client/host-prompt.ts";
+import { ENV_AGENT_DIR, getAgentDir } from "../src/config.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { HOST_PROMPT_CASES } from "./utilities/host-prompt-cases.ts";
 
@@ -61,6 +68,52 @@ afterEach(() => {
 });
 
 const DISMISSED = { kind: "dismissed" };
+
+it("writes startup prompt, resume and config profiles to the same expanded agent directory", async () => {
+	const cwd = process.cwd();
+	const root = mkdtempSync(join(tmpdir(), "volt-startup-profile-"));
+	try {
+		process.chdir(root);
+		vi.stubEnv("HOME", root);
+		vi.stubEnv("USERPROFILE", root);
+		vi.stubEnv(ENV_AGENT_DIR, "~/volt");
+		vi.stubEnv("VOLT_TUI_PROFILE", "1");
+		const agentDir = getAgentDir();
+		expect(agentDir).toBe(join(root, "volt"));
+
+		const terminal = createTerminal();
+		const prompt = terminal.select("Pick", ["Only"]);
+		(await shown(0)).sendInput(ENTER);
+		await prompt;
+		await terminal.dispose();
+
+		const resume = selectSession(
+			async () => [],
+			async () => [],
+			undefined,
+		);
+		(await shown(1)).sendInput(ESCAPE);
+		await resume;
+
+		const config = selectConfig({
+			resolvedPaths: { extensions: [], skills: [], prompts: [], themes: [] },
+			settingsManager: SettingsManager.inMemory(),
+			cwd: root,
+			agentDir,
+		});
+		(await shown(2)).sendInput(ESCAPE);
+		await config;
+		await flushTuiProfiles();
+
+		expect(existsSync(join(root, "~"))).toBe(false);
+		const profile = readFileSync(join(agentDir, `tui-profile-${process.pid}.jsonl`), "utf8");
+		expect(profile.trim().split("\n").length).toBeGreaterThanOrEqual(3);
+	} finally {
+		process.chdir(cwd);
+		vi.unstubAllEnvs();
+		rmSync(root, { recursive: true, force: true });
+	}
+});
 
 describe("StartupTerminal", () => {
 	it("resolves the label picked, a cancel, and frees the terminal on dispose", async () => {

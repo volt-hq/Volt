@@ -43,7 +43,10 @@ describe("TUI responsiveness profile", () => {
 		t.mock.timers.enable({ apis: ["setInterval"] });
 		let cpu = { user: 100_000, system: 90_000 };
 		t.mock.method(process, "cpuUsage", () => cpu);
-		const loop = Object.assign(createHistogram(), { enable: () => true, disable: () => true });
+		const loop = Object.assign(createHistogram(), {
+			enable: t.mock.fn(() => true),
+			disable: t.mock.fn(() => true),
+		});
 		const monitor = t.mock.method(perfHooks, "monitorEventLoopDelay", () => loop);
 		// Update the profiler's named import only while it creates the monitor.
 		const ui = new TuiMainScreen(terminal, false, directory);
@@ -55,15 +58,18 @@ describe("TUI responsiveness profile", () => {
 			syncBuiltinESMExports();
 		}
 		try {
+			assert.equal(loop.enable.mock.callCount(), 1);
 			cpu = { user: 110_000, system: 92_000 };
 			loop.record(26_000_000);
 			t.mock.timers.tick(1000);
 			await flushTuiProfiles();
 			cpu = { user: 113_000, system: 94_000 };
 			loop.record(9_000_000);
+			assert.equal(loop.disable.mock.callCount(), 0);
 		} finally {
 			ui.stop();
 		}
+		assert.equal(loop.disable.mock.callCount(), 1);
 		await flushTuiProfiles();
 		const windows = readFileSync(file, "utf8")
 			.trim()

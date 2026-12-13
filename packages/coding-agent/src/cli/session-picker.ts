@@ -3,6 +3,7 @@
  */
 
 import { ProcessTerminal, setKeybindings, TuiMainScreen } from "@hansjm10/volt-tui";
+import { getAgentDir } from "../config.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import { deleteStoredSession } from "../core/session-delete.ts";
 import type { SessionInfo, SessionListProgress, SessionReference } from "../core/session-manager.ts";
@@ -58,7 +59,7 @@ export async function selectSession(
 		return ref;
 	};
 	return new Promise((resolve) => {
-		const ui = new TuiMainScreen(new ProcessTerminal());
+		const ui = new TuiMainScreen(new ProcessTerminal(), undefined, getAgentDir());
 		const keybindings = KeybindingsManager.create();
 		setKeybindings(keybindings);
 		let resolved = false;
