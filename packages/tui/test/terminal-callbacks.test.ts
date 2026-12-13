@@ -30,6 +30,15 @@ describe("custom terminal callbacks", () => {
 	it("calls instance methods on the adapter without rebinding its callbacks", () => {
 		class FieldTerminal extends VirtualTerminal {
 			#handler: ((data: string) => void) | undefined;
+			#writes: string[] = [];
+
+			override write = function (this: FieldTerminal, data: string) {
+				this.#writes.push(data);
+			};
+
+			get writes(): readonly string[] {
+				return this.#writes;
+			}
 
 			override start = function (this: FieldTerminal, onInput: (data: string) => void) {
 				this.#handler = onInput;
@@ -50,12 +59,64 @@ describe("custom terminal callbacks", () => {
 		});
 		ui.start();
 		try {
+			ui.terminal.write("output");
+			assert.equal(terminal.writes.at(-1), "output");
 			terminal.sendInput("x");
 			assert.deepEqual(keys, ["x"]);
 		} finally {
 			ui.stop({ preserveScreen: true });
 		}
 		assert.equal(ui.terminal.onFocusChange, callback);
+	});
+
+	it("installs and restores a non-configurable writable callback through the view", () => {
+		const terminal = new VirtualTerminal();
+		const ui = new TuiAltScreen(terminal);
+		const focused: boolean[] = [];
+		const callback = (value: boolean) => focused.push(value);
+		Object.defineProperty(ui.terminal, "onFocusChange", { value: callback, writable: true, configurable: false });
+		const descriptor = Object.getOwnPropertyDescriptor(terminal, "onFocusChange");
+		assert.equal(descriptor?.configurable, false);
+		assert.deepEqual(Object.getOwnPropertyDescriptor(ui.terminal, "onFocusChange"), descriptor);
+		ui.start();
+		try {
+			terminal.setFocus(true);
+			assert.deepEqual(focused, [true]);
+			assert.notEqual(terminal.onFocusChange, callback);
+			assert.equal(Object.getOwnPropertyDescriptor(ui.terminal, "onFocusChange")?.value, terminal.onFocusChange);
+		} finally {
+			ui.stop({ preserveScreen: true });
+		}
+		assert.equal(terminal.onFocusChange, callback);
+		assert.deepEqual(Object.getOwnPropertyDescriptor(ui.terminal, "onFocusChange"), descriptor);
+	});
+
+	it("clears empty fixed fields and setters without deleting them on stop", () => {
+		const terminal: Terminal = new VirtualTerminal();
+		let focus: Terminal["onFocusChange"];
+		Object.defineProperty(terminal, "onFocusChange", {
+			configurable: false,
+			get: () => focus,
+			set: (callback: Terminal["onFocusChange"]) => {
+				focus = callback;
+			},
+		});
+		const ui = new TuiAltScreen(terminal);
+		Object.defineProperty(ui.terminal, "onDeviceAttributes", {
+			value: undefined,
+			writable: true,
+			configurable: false,
+		});
+		assert.equal(Object.getOwnPropertyDescriptor(ui.terminal, "onFocusChange")?.configurable, false);
+		ui.start();
+		try {
+			assert.equal(typeof terminal.onFocusChange, "function");
+			assert.equal(typeof terminal.onDeviceAttributes, "function");
+		} finally {
+			ui.stop({ preserveScreen: true });
+		}
+		assert.equal(terminal.onFocusChange, undefined);
+		assert.equal(terminal.onDeviceAttributes, undefined);
 	});
 
 	it("can still render with a read-only write method", () => {

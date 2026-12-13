@@ -20,8 +20,8 @@
 import { EventEmitter } from "events";
 
 const ESC = "\x1b";
-const ESC_PAIR = ESC + ESC;
-const STATUS_PREFIX = /^\x1b(?:\[[03]?)?$/;
+export const ESC_PAIR = ESC + ESC;
+export const STATUS_PREFIX = /^\x1b(?:\[[03]?)?$/;
 // Only a possible reply, never user input or paste state, follows a stream to its next parser.
 const carriedPrefixes = new WeakMap<object, StatusPrefix>();
 const pasting = new WeakSet<StdinBuffer>();
@@ -52,7 +52,7 @@ export function canProbe(buffer: StdinBuffer): boolean {
 	return buffer.getBuffer() === "";
 }
 
-const DEFAULT_SEQUENCE_TIMEOUT_MS = 50;
+export const DEFAULT_SEQUENCE_TIMEOUT_MS = 50;
 const DEFAULT_ESCAPE_TIMEOUT_MS = 10;
 const BRACKETED_PASTE_START = "\x1b[200~";
 const BRACKETED_PASTE_END = "\x1b[201~";

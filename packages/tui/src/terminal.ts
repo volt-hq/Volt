@@ -275,7 +275,21 @@ export function terminalCallbackReceiver(terminal: Terminal): Terminal {
 	return sessionTerminals.get(terminal)?.adapter ?? terminal;
 }
 
-function isTerminalCallback(key: string | symbol): boolean {
+type TerminalCallback = "onDeviceAttributes" | "onFocusChange";
+
+/** Empty setters and fixed writable slots must be cleared by assignment, not deletion. */
+export function restoreTerminalCallback<K extends TerminalCallback>(
+	terminal: Terminal,
+	key: K,
+	previous: Terminal[K],
+): void {
+	const adapter = terminalCallbackReceiver(terminal);
+	const own = Object.getOwnPropertyDescriptor(adapter, key);
+	if (previous === undefined && own?.configurable && !own.set) delete adapter[key];
+	else adapter[key] = previous;
+}
+
+function isTerminalCallback(key: string | symbol): key is TerminalCallback {
 	return key === "onDeviceAttributes" || key === "onFocusChange";
 }
 
@@ -313,7 +327,17 @@ export function terminalForTui(terminal: Terminal): Terminal {
 	};
 	// Proxy a view, not the adapter itself: a proxy cannot return a bound function
 	// in place of a non-configurable, read-only method on its target.
-	const view = new Proxy(Object.create(terminal) as Terminal, {
+	const target = Object.create(terminal) as Terminal;
+	const describeProperty = (key: string | symbol) => {
+		const property = Reflect.getOwnPropertyDescriptor(terminal, key);
+		if (!property || property.configurable) return property;
+		// Methods can be wrapped, but callbacks are exposed verbatim. Mirror fixed
+		// callbacks on the proxy target, including changes made via the adapter.
+		if (!isTerminalCallback(key)) return { ...property, configurable: true };
+		Reflect.defineProperty(target, key, property);
+		return property;
+	};
+	const view = new Proxy(target, {
 		get(_target, key) {
 			if (key === "start") return start;
 			if (key === "stop") return stop;
@@ -331,17 +355,19 @@ export function terminalForTui(terminal: Terminal): Terminal {
 			return value.bind(terminal);
 		},
 		ownKeys: () => Reflect.ownKeys(terminal),
-		getOwnPropertyDescriptor(_target, key) {
-			const property = Reflect.getOwnPropertyDescriptor(terminal, key);
-			return property && { ...property, configurable: true };
+		getOwnPropertyDescriptor: (_target, key) => describeProperty(key),
+		defineProperty(_target, key, descriptor) {
+			if (descriptor.configurable === false && !isTerminalCallback(key)) return false;
+			if (!Reflect.defineProperty(terminal, key, descriptor)) return false;
+			describeProperty(key);
+			return true;
 		},
-		defineProperty: (_target, key, descriptor) => Reflect.defineProperty(terminal, key, descriptor),
 		set: (_target, key, value) => Reflect.set(terminal, key, value),
 		deleteProperty(_target, key) {
 			// An initially empty callback stored by a setter must be cleared through it.
 			if (isTerminalCallback(key)) {
 				const own = Object.getOwnPropertyDescriptor(terminal, key);
-				if (!own || own.set) return Reflect.set(terminal, key, undefined);
+				if (!own || (own.configurable && own.set)) return Reflect.set(terminal, key, undefined);
 			}
 			return Reflect.deleteProperty(terminal, key);
 		},
@@ -352,7 +378,7 @@ export function terminalForTui(terminal: Terminal): Terminal {
 	return view;
 }
 
-/** ProcessTerminal filters before keyboard negotiation; custom adapters deliver complete sequences here. */
+/** ProcessTerminal filters before keyboard negotiation; custom adapters may flush partial replies. */
 export function startTerminalSession(
 	terminal: Terminal,
 	onInput: (data: string) => void,
@@ -367,10 +393,13 @@ export function startTerminalSession(
 		adapter.start(onInput, onResize);
 	} else {
 		const session = terminalSession(adapter);
-		adapter.start((data) => {
-			// A late reply still belongs to the stream, but a late key belongs to the old start.
-			if (!processInputs.has(adapter) && !session.accept(data)) return;
+		// A late reply still belongs to the stream, but a late key belongs to the old start.
+		const dispatch = (data: string) => {
 			if (activeInputs.get(adapter) === activation) onInput(data);
+		};
+		adapter.start((data) => {
+			if (processInputs.has(adapter)) dispatch(data);
+			else session.acceptAdapterInput(data, activeInputs.get(adapter) === activation ? dispatch : undefined);
 		}, onResize);
 	}
 	return activeInputs.get(adapter) === activation;
@@ -438,8 +467,19 @@ export class ProcessTerminal implements Terminal {
 		if (this.input) return;
 		processInputs.add(this);
 		this.input = { session: terminalSession(this), onInput };
-		this.resizeHandler = onResize;
+		try {
+			this.setupInput(this.input.session, onResize);
+		} catch (error) {
+			try {
+				this.stop();
+			} catch {
+				// Restoring a disconnected terminal can also fail. Report the startup error.
+			}
+			throw error;
+		}
+	}
 
+	private setupInput(session: TerminalSession, onResize: () => void): void {
 		// Save previous state and enable raw mode
 		this.wasRaw = process.stdin.isRaw || false;
 		if (process.stdin.setRawMode) {
@@ -466,6 +506,7 @@ export class ProcessTerminal implements Terminal {
 		}
 
 		// Set up resize handler immediately
+		this.resizeHandler = onResize;
 		process.stdout.on("resize", this.resizeHandler);
 
 		// Refresh terminal dimensions - they may be stale after suspend/resume
@@ -482,7 +523,7 @@ export class ProcessTerminal implements Terminal {
 
 		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
 		// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
-		this.queryAndEnableKittyProtocol(this.input.session);
+		this.queryAndEnableKittyProtocol(session);
 	}
 
 	/**

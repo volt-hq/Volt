@@ -515,6 +515,78 @@ describe("TUI responsiveness profile", () => {
 		});
 	}
 
+	for (const failure of ["throw", "reject"]) {
+		it(`retries a custom drain after an adapter ${failure} without resuming input`, async (t) => {
+			const { terminal, directory } = setup(t, false);
+			const { terminal: view } = new TuiMainScreen(terminal, false, directory);
+			const seen: string[] = [];
+			let calls = 0;
+			t.mock.method(terminal, "drainInput", () => {
+				if (++calls > 1) return Promise.resolve();
+				if (failure === "throw") throw new Error("release failed");
+				return Promise.reject(new Error("release failed"));
+			});
+			view.start(
+				(key) => seen.push(key),
+				() => {},
+			);
+			try {
+				await assert.rejects(async () => prepareTuiHandoff(view), /release failed/);
+				terminal.sendInput("x");
+				const retry = prepareTuiHandoff(view);
+				assert.equal(prepareTuiHandoff(view), retry);
+				await retry;
+				assert.equal(calls, 2);
+				assert.deepEqual(seen, []);
+			} finally {
+				view.stop();
+			}
+		});
+	}
+
+	it("waits for an in-flight custom editor release and shell quiet time without overlapping drains", async (t) => {
+		const { terminal, directory } = setup(t, false);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const { terminal: view } = new TuiMainScreen(terminal, false, directory);
+		const release = Promise.withResolvers<void>();
+		let calls = 0;
+		let shell: Promise<void> | undefined;
+		t.mock.method(terminal, "drainInput", () => {
+			if (++calls > 1) return Promise.resolve();
+			shell = view.drainInput(); // Reentrant shutdown during the editor release.
+			return release.promise;
+		});
+		view.start(
+			() => {},
+			() => {},
+		);
+		try {
+			const editor = prepareTuiHandoff(view);
+			assert.equal(calls, 1);
+			assert.ok(shell);
+			assert.equal(view.drainInput(), shell);
+			let finished = false;
+			void shell.then(() => {
+				finished = true;
+			});
+			t.mock.timers.tick(50);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(calls, 1);
+			assert.equal(finished, false);
+			terminal.sendInput("x");
+			release.resolve();
+			await editor;
+			t.mock.timers.tick(49);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(finished, false);
+			t.mock.timers.tick(1);
+			await shell;
+		} finally {
+			release.resolve();
+			view.stop();
+		}
+	});
+
 	it("keeps the installed callback when an adapter ignores a redundant start", (t) => {
 		const { directory, terminal } = setup(t, false);
 		const ui = new TuiMainScreen(terminal, false, directory);
@@ -1488,6 +1560,106 @@ describe("TUI responsiveness profile", () => {
 		assert.ok(Math.abs(sample.terminalRttMs.max - 325) < 1);
 		assert.equal(sample.inputToFrameMs.count, 0);
 		assert.equal(sample.writeMs.count, 0);
+	});
+
+	it("keeps custom terminal replies split past the buffer timeout out of focused input", async (t) => {
+		const { terminal, directory, file } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const buffer = new StdinBuffer();
+		buffer.on("data", (data) => terminal.sendInput(data));
+		t.mock.method(terminal, "write", (_data: string) => {});
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		const seen: string[] = [];
+		ui.addInputListener((data) => {
+			seen.push(data);
+		});
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			buffer.process("x\x1b[0");
+			t.mock.timers.tick(51);
+			assert.equal(buffer.getBuffer(), "");
+			buffer.process("ny");
+			assert.equal(input.getValue(), "xy");
+			assert.deepEqual(seen.splice(0), ["x", "y"]);
+			t.mock.timers.tick(250);
+			buffer.process("\x1b");
+			t.mock.timers.tick(51);
+			buffer.process("[3x"); // Not a reply. Replay the adapter's original events in order.
+			assert.deepEqual(seen.splice(0), ["\x1b", "[", "3", "x"]);
+			buffer.process("\x1b[");
+			t.mock.timers.tick(51);
+			const handoff = prepareTuiHandoff(ui.terminal);
+			buffer.process("3n");
+			await handoff; // No deadline tick needed.
+			assert.deepEqual(seen, []);
+		} finally {
+			buffer.destroy();
+			ui.stop();
+		}
+		await flushTuiProfiles();
+		assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 2);
+	});
+
+	it("preserves the current renderer's typing across stale callbacks and delayed replies after Escape pairs", (t) => {
+		const { terminal, directory } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		t.mock.method(terminal, "write", (_data: string) => {});
+		const start = t.mock.method(terminal, "start");
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const seen: string[] = [];
+		ui.addInputListener((key) => {
+			seen.push(key);
+		});
+		ui.start();
+		t.mock.timers.tick(250);
+		const stale = start.mock.calls[0]!.arguments[0];
+		ui.stop();
+		ui.start();
+		try {
+			for (const key of "\x1b[0") terminal.sendInput(key);
+			stale("late");
+			terminal.sendInput("q");
+			assert.deepEqual(seen.splice(0), ["\x1b", "[", "0", "q"]);
+			terminal.sendInput("\x1b\x1b");
+			t.mock.timers.tick(65);
+			for (const key of "[0nx") terminal.sendInput(key);
+			assert.deepEqual(seen, ["\x1b\x1b", "x"]);
+		} finally {
+			ui.stop();
+		}
+	});
+
+	it("records a synchronous startup reply in the receiving renderer at its arrival time", async (t) => {
+		const { terminal, directory, file } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		let now = 0;
+		t.mock.method(performance, "now", () => now);
+		const regular = new TuiMainScreen(terminal, false, directory);
+		regular.start();
+		now = 250;
+		t.mock.timers.tick(250);
+		regular.stop();
+		const start = terminal.start.bind(terminal);
+		t.mock.method(terminal, "start", (...[onInput, onResize]: Parameters<typeof start>) => {
+			start(onInput, onResize);
+			now = 310;
+			onInput("\x1b[3n");
+			now = 400;
+		});
+		const fullscreen = new TuiAltScreen(terminal, false, directory);
+		fullscreen.start();
+		fullscreen.stop({ preserveScreen: true });
+		await flushTuiProfiles();
+		const [first, second] = readFileSync(file, "utf8")
+			.trim()
+			.split("\n")
+			.map((line) => JSON.parse(line));
+		assert.equal(first.terminalRttMs.count, 0);
+		assert.equal(second.terminalRttMs.count, 1);
+		assert.ok(Math.abs(second.terminalRttMs.max - 60) < 1);
 	});
 
 	it("times a reply across a renderer switch from the original query", async (t) => {

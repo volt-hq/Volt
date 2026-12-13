@@ -96,6 +96,45 @@ function startTerminal(t: TestContext) {
 	};
 }
 
+describe("ProcessTerminal startup", () => {
+	for (const failure of ["\x1b[?2004h", "\x1b[>7u\x1b[?u\x1b[c"]) {
+		it(`rolls back a failed ${JSON.stringify(failure)} write before retrying start`, (t) => {
+			const { stdin, stdout, send, writes } = processStreams(t);
+			const terminal = new ProcessTerminal();
+			const pause = t.mock.method(stdin, "pause");
+			const write = stdout.write;
+			stdout.write = (data) => {
+				if (data === failure) {
+					stdout.write = write;
+					throw new Error("startup failed");
+				}
+				return write(data);
+			};
+			const seen: string[] = [];
+			const stale = () => seen.push("stale");
+			try {
+				assert.throws(() => terminal.start(stale, stale), /startup failed/);
+				assert.equal(stdin.isRaw, false);
+				assert.equal(pause.mock.callCount(), 1);
+				assert.equal(stdin.listenerCount("data"), 0);
+				assert.equal(stdout.listenerCount("resize"), 0);
+				terminal.start(
+					(key) => seen.push(key),
+					() => seen.push("resize"),
+				);
+				terminal.start(stale, stale);
+				send("x");
+				stdout.emit("resize");
+				assert.deepStrictEqual(seen, ["x", "resize"]);
+			} finally {
+				terminal.stop();
+			}
+			assert.equal(stdin.isRaw, false);
+			assert.equal(writes.filter((chunk) => chunk === "\x1b[<u").length, 1);
+		});
+	}
+});
+
 describe("ProcessTerminal Kitty keyboard protocol negotiation", () => {
 	it("queries Kitty mode before enabling modifyOtherKeys fallback", (t) => {
 		const harness = startTerminal(t);

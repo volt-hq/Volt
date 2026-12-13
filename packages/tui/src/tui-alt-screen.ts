@@ -21,7 +21,7 @@ import {
 } from "./layout.ts";
 import type { Scrollable } from "./layout-node.ts";
 import { createRenderFrame, mapRenderFrameLines, type RenderFrame, sliceRenderFrame } from "./render-frame.ts";
-import { type Terminal, terminalCallbackReceiver } from "./terminal.ts";
+import { restoreTerminalCallback, type Terminal, terminalCallbackReceiver } from "./terminal.ts";
 import {
 	deleteAllKittyImages,
 	deleteAllKittyPlacements,
@@ -483,11 +483,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		this.cancelPointerInteraction();
 		this.flashes.dispose();
 		if (this.terminal.onFocusChange === this.terminalFocusChangeHandler) {
-			if (this.previousTerminalFocusChange) {
-				this.terminal.onFocusChange = this.previousTerminalFocusChange;
-			} else {
-				delete this.terminal.onFocusChange;
-			}
+			restoreTerminalCallback(this.terminal, "onFocusChange", this.previousTerminalFocusChange);
 		}
 		this.previousTerminalFocusChange = undefined;
 		if (!this.altScreenActive) return;

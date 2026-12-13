@@ -17,6 +17,7 @@ import {
 } from "./render-frame.ts";
 import {
 	beginTerminalRestoration,
+	restoreTerminalCallback,
 	startTerminalSession,
 	type Terminal,
 	terminalCallbackReceiver,
@@ -1140,11 +1141,7 @@ export abstract class TuiBase extends Container implements TUI {
 				this.terminal.stop();
 			}
 			if (this.terminal.onDeviceAttributes === this.terminalDeviceAttributesHandler) {
-				if (this.previousTerminalDeviceAttributes) {
-					this.terminal.onDeviceAttributes = this.previousTerminalDeviceAttributes;
-				} else {
-					delete this.terminal.onDeviceAttributes;
-				}
+				restoreTerminalCallback(this.terminal, "onDeviceAttributes", this.previousTerminalDeviceAttributes);
 			}
 			this.previousTerminalDeviceAttributes = undefined;
 			this.afterTerminalStop(options);
