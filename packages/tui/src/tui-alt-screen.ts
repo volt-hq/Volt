@@ -1070,6 +1070,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.stopScrollbarDrag();
 				return true;
 			}
+			const profile = tuiProfiles.get(this.terminal);
+			const start = profile ? performance.now() : 0;
 			const box = this.currentLayout ? getScrollerBox(this.currentLayout, this.scrollbarDrag.scroller) : undefined;
 			const geometry = box ? getScrollbarGeometry(box) : undefined;
 			if (geometry) {
@@ -1080,7 +1082,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				);
 				const scrollTop =
 					maxThumbOffset === 0 ? 0 : Math.round((thumbOffset / maxThumbOffset) * geometry.maxScrollTop);
-				if (scrollTop !== this.scrollbarDrag.scroller.scrollTop) tuiProfiles.get(this.terminal)?.scroll();
+				if (profile && scrollTop !== this.scrollbarDrag.scroller.scrollTop) profile.scroll(start);
 				this.scrollbarDrag.scroller.scrollTo(scrollTop);
 			}
 			return true;

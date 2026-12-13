@@ -19,11 +19,12 @@ import {
 import { flushTuiProfiles } from "../src/tui-profile.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
 
-function setup(t: TestContext, enabled = true) {
+function setup(t: TestContext, value: "1" | "0" | "unset" = "1") {
 	const directory = mkdtempSync(join(tmpdir(), "volt-tui-profile-"));
 	const flag = "VOLT_TUI_PROFILE";
 	const previous = process.env[flag];
-	process.env[flag] = enabled ? "1" : "0";
+	if (value === "unset") delete process.env[flag];
+	else process.env[flag] = value;
 	t.after(async () => {
 		await flushTuiProfiles();
 		if (previous === undefined) delete process.env[flag];
@@ -159,19 +160,26 @@ describe("TUI responsiveness profile", () => {
 		if (process.platform !== "win32") assert.equal((await fs.stat(file)).mode & 0o077, 0);
 	});
 
-	it("does not write a profile when disabled", async (t) => {
-		const { terminal, directory, file } = setup(t, false);
-		t.mock.timers.enable({ apis: ["setInterval"] });
-		const writes = t.mock.method(terminal, "write");
-		const tui = new TuiMainScreen(terminal, false, directory);
-		tui.start();
-		tui.renderNow();
-		t.mock.timers.tick(1000);
-		tui.stop();
-		await flushTuiProfiles();
-		assert.equal(existsSync(file), false);
-		assert.ok(!writes.mock.calls.some((call) => call.arguments[0] === "\x1b[5n"));
-	});
+	for (const value of ["unset", "0"] as const) {
+		it(`does not write a profile when VOLT_TUI_PROFILE is ${value}`, async (t) => {
+			const { terminal, directory, file } = setup(t, value);
+			t.mock.timers.enable({ apis: ["setInterval"] });
+			const writes = t.mock.method(terminal, "write");
+			const tui = new TuiMainScreen(terminal, false, directory);
+			tui.start();
+			try {
+				tui.renderNow();
+				t.mock.timers.tick(1000);
+				await flushTuiProfiles();
+				assert.equal(existsSync(file), false);
+			} finally {
+				tui.stop();
+			}
+			await flushTuiProfiles();
+			assert.equal(existsSync(file), false);
+			assert.ok(!writes.mock.calls.some((call) => call.arguments[0] === "\x1b[5n"));
+		});
+	}
 
 	it("takes periodic samples without writing to the terminal or consuming input", async (t) => {
 		const { terminal, directory, file } = setup(t);
@@ -417,13 +425,22 @@ describe("TUI responsiveness profile", () => {
 		tui.renderNow();
 		assert.equal(view.scrollTop, 0);
 		now = 10;
+		t.mock.getter(
+			view,
+			"scrollTop",
+			() => {
+				now += 20; // Time spent computing thumb geometry on the first moving drag.
+				return 0;
+			},
+			{ times: 1 },
+		);
 		terminal.sendInput("\x1b[<32;40;3M");
 		const intermediate = view.scrollTop;
 		assert.ok(intermediate > 0);
-		now = 40;
+		now += 10;
 		terminal.sendInput("\x1b[<32;40;5M");
 		assert.ok(view.scrollTop > intermediate);
-		now = 60;
+		now += 20;
 		tui.renderNow();
 		terminal.sendInput("\x1b[<0;40;5m");
 		tui.renderNow();
