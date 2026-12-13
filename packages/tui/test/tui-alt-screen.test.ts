@@ -1903,6 +1903,16 @@ describe("TuiAltScreen", () => {
 		}
 	});
 
+	it("clips expanded tabs without leaking style into the next exit transcript frame", async () => {
+		const terminal = new VirtualTerminal(8, 4);
+		const tui = new TuiAltScreen(terminal);
+		tui.start();
+		tui.stop({ exitTranscript: () => [createRenderFrame(["\x1b[1mabc\tdef\x1b[0m"]), createRenderFrame(["plain"])] });
+		assert.deepStrictEqual((await terminal.flushAndGetViewport()).slice(0, 2), ["abc   de", "plain"]);
+		assert.strictEqual(terminal.getCellStyle(0, 0).bold, true);
+		assert.strictEqual(terminal.getCellStyle(0, 1).bold, false);
+	});
+
 	it("prints the complete grow-region document when leaving alt mode", async () => {
 		const terminal = new RecordingTerminal(20, 3);
 		const tui = new TuiAltScreen(terminal);
@@ -2224,6 +2234,32 @@ describe("fullscreen row shifts", () => {
 		}
 	});
 
+	it("closes clipped styles and links before skipping reused rows and painting the dock", async () => {
+		const terminal = new RecordingTerminal(8, 5);
+		const tui = new TuiAltScreen(terminal);
+		const styled = `\x1b[31m${hyperlink("123456789", "https://example.com")}\x1b[0m`;
+		const transcript = new ScrollView(new ListRow([styled, "one", "two", "three", "four"]), {
+			follow: "end",
+			primary: true,
+		});
+		const dock = new ListRow(["old"]);
+		tui.setLayoutRoot(new VStack([{ component: transcript, basis: 0, grow: 1 }, dock]));
+		startWithTerm(tui, "xterm");
+		try {
+			tui.renderNow();
+			tui.scrollBy(-1);
+			dock.lines = ["new"];
+			const output = paint(tui, terminal);
+			assert.match(output, margins);
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), ["12345678", "one", "two", "three", "new"]);
+			assert.strictEqual(terminal.getCellStyle(0, 0).foreground, 1);
+			assert.strictEqual(terminal.getCellStyle(0, 4).foreground, undefined);
+			assert.ok(output.slice(0, output.indexOf("new")).includes("\x1b]8;;\x07"));
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
 	it("uses the ordinary diff across layout changes, large jumps and restart", async () => {
 		const terminal = new RecordingTerminal(36, 10);
 		const tui = new TuiAltScreen(terminal);
@@ -2332,6 +2368,46 @@ describe("fullscreen row shifts", () => {
 			} finally {
 				tui.stop({ preserveScreen: true });
 			}
+		}
+	});
+
+	it("counts one status report per write that repaints a prompt mark, including marks outside the scroller", async () => {
+		const marked = `x${OSC133_ZONE_START}`;
+		const parameterized = "\x1b]133;A;aid=1\x07";
+		const long = "r".repeat(29);
+		for (const [reused, exposed, updateDock, savings] of [
+			// The shift saves one byte but only it needs the 21-byte report.
+			[long, marked, false, 0],
+			// A changed dock now makes both writes report, so the one-byte saving stands.
+			[long, marked, true, 1],
+			// Only the ordinary diff needs the report, offsetting 11 extra bytes for the shift.
+			[marked, "x", false, 10],
+			// Both forms clear working status. Each write must restore it, whichever wins.
+			["r".repeat(10) + OSC133_ZONE_START, `x${parameterized}`, false, 0],
+			["r".repeat(18) + parameterized, marked, false, 4],
+		] as const) {
+			const scrollBytes = async (term: string) => {
+				const terminal = new RecordingTerminal(40, 5);
+				const tui = new TuiAltScreen(terminal);
+				const lines = ["a", exposed, reused, exposed, "b", exposed];
+				const transcript = new ScrollView(new ListRow(lines), { primary: true, scrollbar: "hidden" });
+				const dock = new ListRow(["dock"]);
+				tui.setLayoutRoot(new VStack([{ component: transcript, basis: 0, grow: 1 }, dock]));
+				tui.setProgramStatus({ state: "working" });
+				startWithTerm(tui, term);
+				try {
+					tui.renderNow();
+					tui.resetRenderMetrics();
+					tui.scrollBy(2);
+					if (updateDock) dock.lines = [marked];
+					tui.renderNow();
+					assert.deepStrictEqual(await terminal.programStatus(), { state: "working" });
+					return tui.getRenderMetrics().terminalBytes;
+				} finally {
+					tui.stop({ preserveScreen: true });
+				}
+			};
+			assert.strictEqual((await scrollBytes("dumb")) - (await scrollBytes("xterm")), savings);
 		}
 	});
 

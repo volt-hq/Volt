@@ -112,7 +112,12 @@ function eraseRow(row: number): string {
 }
 
 /** Compare only the bytes that differ between the two ways of painting the same final rows. */
-function cheaperScroll(region: ScrollRegion & { delta: number }, previous: RenderFrame, next: RenderFrame) {
+function cheaperScroll(
+	region: ScrollRegion & { delta: number },
+	previous: RenderFrame,
+	next: RenderFrame,
+	statusFor: (line: string) => string | undefined,
+) {
 	if (
 		previous.images.length ||
 		next.images.length ||
@@ -126,17 +131,25 @@ function cheaperScroll(region: ScrollRegion & { delta: number }, previous: Rende
 	const commands = `\x1b[${top + 1};${end}r\x1b[${top + 1};1H\x1b[${Math.abs(delta)}${delta > 0 ? "S" : "T"}\x1b[r`;
 	const shifted: (string | undefined)[] = [...previous.lines];
 	let savedBytes = 0;
-	for (let row = top; row < end; row++) {
-		const source = row + delta;
-		// Always repaint exposed rows, even blank ones, regardless of the terminal's erase attributes.
-		shifted[row] = source >= top && source < end ? previous.lines[source] : undefined;
+	let ordinaryStatus: string | undefined;
+	let shiftedStatus: string | undefined;
+	for (let row = 0; row < next.lines.length; row++) {
+		if (row >= top && row < end) {
+			const source = row + delta;
+			// Always repaint exposed rows, even blank ones, regardless of the terminal's erase attributes.
+			shifted[row] = source >= top && source < end ? previous.lines[source] : undefined;
+		}
 		const line = next.lines[row]!;
 		const unchanged = line === previous.lines[row];
 		const reused = line === shifted[row];
+		// A prompt in any painted row, even outside the region, adds one report to the whole write.
+		if (!unchanged) ordinaryStatus ??= statusFor(line);
+		if (!reused) shiftedStatus ??= statusFor(line);
 		if (unchanged === reused) continue;
 		const bytes = eraseRow(row).length + Buffer.byteLength(line);
 		savedBytes += reused ? bytes : -bytes;
 	}
+	savedBytes += Buffer.byteLength(ordinaryStatus ?? "") - Buffer.byteLength(shiftedStatus ?? "");
 	return savedBytes > commands.length ? { commands, shifted } : undefined;
 }
 
@@ -563,9 +576,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		const cleaned = mapRenderFrameLines(frame, (line) =>
 			line.replace(OSC133_ZONE_PREFIX, "").replaceAll(CURSOR_MARKER, ""),
 		);
-		return this.applyLineResets(cleaned).lines.map((line) =>
-			isImageLine(line) || visibleWidth(line) <= width ? line : sliceByColumn(line, 0, width, true),
-		);
+		return [...this.applyLineResets(cleaned, width).lines];
 	}
 
 	/** Leave the alternate screen, then write the transcript's frames to the main screen one write per frame. */
@@ -1720,11 +1731,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 		const cursorLines = [...screenFrame.lines];
 		const cursorPos = this.extractCursorPosition(cursorLines, height);
-		screenFrame = this.applyLineResets(createRenderFrame(cursorLines, screenFrame.images));
-		screenFrame = mapRenderFrameLines(screenFrame, (line) => {
-			if (isImageLine(line) || visibleWidth(line) <= width) return line;
-			return sliceByColumn(line, 0, width, true);
-		});
+		screenFrame = this.applyLineResets(createRenderFrame(cursorLines, screenFrame.images), width);
 		const screen = [...screenFrame.lines];
 
 		const fullRedraw =
@@ -1763,7 +1770,10 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		}
 		buffer += preparedKittyScreen.evictedImageDeletion;
 
-		const shift = !redrawImages && region?.delta ? cheaperScroll(region, previousFrame, screenFrame) : undefined;
+		const shift =
+			!redrawImages && region?.delta
+				? cheaperScroll(region, previousFrame, screenFrame, (line) => this.renderStatusSequence(line))
+				: undefined;
 		if (shift) buffer += shift.commands;
 		const baseline = shift?.shifted ?? this.previousScreen;
 		const deferSixelImages = redrawImages && this.imageProtocol === "sixel";

@@ -271,7 +271,7 @@ export class Container implements Component {
  * TUI - Main class for managing terminal UI with differential rendering
  */
 const SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
-const OSC133_PROMPT_MARK = /\x1b\]133;A(?:\x07|\x1b\\)/;
+const OSC133_PROMPT_MARK = /\x1b\]133;A(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/;
 const PROGRAM_STATUS_CLEAR = programStatusSequence(undefined);
 /** The host, platform, and terminal the reported directories belong to. */
 function workingDirectoryContext(): WorkingDirectoryContext {
@@ -511,10 +511,17 @@ export abstract class TuiBase extends Container implements TUI {
 		this.generatedLineCount += count;
 	}
 
-	protected writeRenderBuffer(data: string): void {
+	protected renderStatusSequence(data: string): string | undefined {
 		// A terminal drops working and blocked records at a new prompt (OSC 133 A): restate the status in the same write.
 		if (this.programStatus !== undefined && OSC133_PROMPT_MARK.test(data)) {
-			const sequence = programStatusSequence(this.programStatus);
+			return programStatusSequence(this.programStatus);
+		}
+		return undefined;
+	}
+
+	protected writeRenderBuffer(data: string): void {
+		const sequence = this.renderStatusSequence(data);
+		if (sequence !== undefined) {
 			data += sequence;
 			this.programStatusWritten = sequence;
 		}
@@ -1520,9 +1527,14 @@ export abstract class TuiBase extends Container implements TUI {
 		return createRenderFrame(result, images);
 	}
 
-	protected applyLineResets(frame: RenderFrame): RenderFrame {
-		const reset = SEGMENT_RESET;
-		return mapRenderFrameLines(frame, (line) => (isImageLine(line) ? line : normalizeTerminalOutput(line) + reset));
+	protected applyLineResets(frame: RenderFrame, maxWidth?: number): RenderFrame {
+		return mapRenderFrameLines(frame, (line) => {
+			if (isImageLine(line)) return line;
+			const text = normalizeTerminalOutput(line);
+			// Clip before closing styles and links: the next row written may be anywhere on screen.
+			const clipped = maxWidth !== undefined && visibleWidth(text) > maxWidth;
+			return (clipped ? sliceByColumn(text, 0, maxWidth, true) : text) + SEGMENT_RESET;
+		});
 	}
 
 	private compositeLineAt(
