@@ -1,8 +1,9 @@
 import { performance } from "node:perf_hooks";
-import { isStatusReply } from "./stdin-buffer.ts";
+import { canProbe, isStatusReply, type StdinBuffer } from "./stdin-buffer.ts";
 import type { Terminal } from "./terminal.ts";
 
 export class TerminalProbe {
+	input: StdinBuffer | undefined;
 	private timer: NodeJS.Timeout | undefined;
 	private sentAt: number | "expired" | undefined;
 	private onReply: ((ms: number) => void) | undefined;
@@ -11,7 +12,7 @@ export class TerminalProbe {
 		this.pause();
 		this.onReply = onReply;
 		this.timer = setInterval(() => {
-			if (this.sentAt !== undefined) return;
+			if (this.sentAt !== undefined || (this.input && !canProbe(this.input))) return;
 			this.sentAt = performance.now();
 			try {
 				terminal.write("\x1b[5n");
@@ -31,6 +32,7 @@ export class TerminalProbe {
 	detach(): void {
 		this.pause();
 		this.onReply = undefined;
+		this.input = undefined;
 	}
 
 	expirePending(): void {
@@ -57,6 +59,7 @@ export class TerminalProbe {
 
 type Drain = {
 	idleMs: number;
+	phase: "releasing" | "ready" | "failed";
 	promise: Promise<void>;
 	onData(): void;
 	finish(successor?: Promise<void>): void;
@@ -102,10 +105,14 @@ export class TerminalSession {
 	}
 
 	/** Keep the reply callback attached until the reply and requested quiet period, or the deadline. */
-	drainInput(maxMs: number, idleMs: number, adapter?: Terminal): Promise<void> {
+	drainInput(
+		maxMs: number,
+		idleMs: number,
+		{ adapter, releaseKeyboardModes }: { adapter?: Terminal; releaseKeyboardModes?: () => void },
+	): Promise<void> {
 		// A shell exit supersedes an editor handoff, never the other way around.
 		const previous = this.drain;
-		if (previous && previous.idleMs >= idleMs) return previous.promise;
+		if (previous && previous.phase !== "failed" && previous.idleMs >= idleMs) return previous.promise;
 		this.probe.pause();
 		const deadlineAt = performance.now() + maxMs;
 		const done = Promise.withResolvers<void>();
@@ -125,13 +132,25 @@ export class TerminalSession {
 			finish();
 		}, maxMs);
 		const onData = () => {
-			if (finished || this.probe.pendingMs !== undefined) return;
+			if (drain.phase !== "ready" || finished || this.probe.pendingMs !== undefined) return;
 			clearTimeout(idle);
 			if (idleMs === 0) finish();
 			else idle = setTimeout(finish, idleMs);
 		};
-		const drain = { idleMs, promise: done.promise, onData, finish };
+		const drain: Drain = { idleMs, phase: "releasing", promise: done.promise, onData, finish };
 		this.drain = drain;
+		// Revoke input and start the deadline before writing to a potentially slow tty.
+		// Only count quiet time after a successful reset. A failed reset can be retried.
+		if (releaseKeyboardModes) {
+			previous?.finish(drain.promise);
+			try {
+				releaseKeyboardModes();
+			} catch (error) {
+				drain.phase = "failed";
+				throw error;
+			}
+		}
+		drain.phase = "ready";
 		onData();
 		if (adapter) {
 			// Custom adapters may detach immediately. The session already waited for quiet,
@@ -147,8 +166,8 @@ export class TerminalSession {
 					return adapter.drainInput(remaining, 0);
 				});
 			}
+			previous?.finish(drain.promise);
 		}
-		previous?.finish(drain.promise);
 		return drain.promise;
 	}
 }

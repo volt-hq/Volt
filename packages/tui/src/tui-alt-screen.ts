@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import {
 	AltScreenSearchComponent,
 	AltScreenSearchIndex,
@@ -698,6 +699,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private scrollToPrompt(direction: -1 | 1): void {
 		if (!this.currentLayout) return;
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
 		const scroller = this.getPrimaryScroller();
 		const box = getScrollerBox(this.currentLayout, scroller);
 		const list = box?.list;
@@ -710,7 +713,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			for (let position = first; position >= 0 && position < list.rowCount; position += direction) {
 				const row = list.rowAt(position);
 				if (!row?.prompt) continue;
-				tuiProfiles.get(this.terminal)?.scroll();
+				profile?.scroll(start);
 				scroller.scrollTo(row.start);
 				this.requestRender();
 				return;
@@ -722,7 +725,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!lines) return;
 		for (let row = scroller.scrollTop + direction; row >= 0 && row < lines.length; row += direction) {
 			if (!OSC133_PROMPT_START.test(lines[row] ?? "")) continue;
-			tuiProfiles.get(this.terminal)?.scroll();
+			profile?.scroll(start);
 			scroller.scrollTo(row);
 			this.requestRender();
 			return;
@@ -1353,12 +1356,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.stopSelectionAutoScroll();
 			return;
 		}
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
 		const remaining = scroller.scrollBy(direction);
 		if (remaining === direction) {
 			this.stopSelectionAutoScroll();
 			return;
 		}
-		tuiProfiles.get(this.terminal)?.scroll();
+		profile?.scroll(start);
 		const point = this.getScrollSelectionPoint(scroller, pointer.x, pointer.y);
 		if (point) this.updateSelectionFocus(point);
 		this.requestRender();

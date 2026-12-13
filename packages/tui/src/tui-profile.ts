@@ -92,8 +92,8 @@ export class TuiProfile {
 	}
 
 	// Multiple events can share a frame. Keep the oldest so bursts don't hide latency.
-	scroll(): void {
-		this.scrollAt ??= performance.now();
+	scroll(start?: number): void {
+		this.scrollAt ??= start ?? performance.now();
 	}
 
 	input(): void {

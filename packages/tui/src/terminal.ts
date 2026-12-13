@@ -309,7 +309,7 @@ export function terminalForTui(terminal: Terminal): Terminal {
 	const drainInput = (maxMs = 1000, idleMs = 50) => {
 		if (usesProcessInput(terminal)) return terminal.drainInput(maxMs, idleMs);
 		if (!activeInputs.has(terminal)) return Promise.resolve();
-		return terminalSession(terminal).drainInput(maxMs, idleMs, terminal);
+		return terminalSession(terminal).drainInput(maxMs, idleMs, { adapter: terminal });
 	};
 	// Proxy a view, not the adapter itself: a proxy cannot return a bound function
 	// in place of a non-configurable, read-only method on its target.
@@ -504,6 +504,7 @@ export class ProcessTerminal implements Terminal {
 		});
 
 		this.stdinBuffer = buffer;
+		session.probe.input = buffer;
 		buffer.on("data", (sequence) => {
 			// A shortcut can replace this parser mid-chunk. Replies still belong to
 			// the stream, but the old parser must not dispatch keys to the new UI.
@@ -731,9 +732,7 @@ export class ProcessTerminal implements Terminal {
 
 	drainInput(maxMs = 1000, idleMs = 50): Promise<void> {
 		if (!this.input) return Promise.resolve();
-		const drain = this.input.session.drainInput(maxMs, idleMs);
-		this.releaseKeyboardModes();
-		return drain;
+		return this.input.session.drainInput(maxMs, idleMs, { releaseKeyboardModes: () => this.releaseKeyboardModes() });
 	}
 
 	stop(): void {

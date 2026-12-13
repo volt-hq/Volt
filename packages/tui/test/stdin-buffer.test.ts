@@ -356,9 +356,14 @@ describe("StdinBuffer", () => {
 			buffer.process("\x1b\x1b");
 			t.mock.timers.tick(10);
 			assert.deepEqual(keys.splice(0), ["\x1b\x1b"]);
+			buffer.process("[0");
+			t.mock.timers.tick(50);
+			assert.deepEqual(keys.splice(0), ["[", "0"]);
 			buffer.process("\x1b");
 			t.mock.timers.tick(10);
-			assert.deepEqual(keys, ["\x1b"]);
+			assert.deepEqual(keys, []);
+			buffer.process("\x1b[0n");
+			assert.deepEqual(keys, ["\x1b", "\x1b[0n"]);
 			buffer.destroy();
 		});
 

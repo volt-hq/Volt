@@ -17,6 +17,7 @@ import {
 	ScrollView,
 	TuiAltScreen,
 	TuiMainScreen,
+	VirtualList,
 } from "../src/index.ts";
 import { StdinBuffer } from "../src/stdin-buffer.ts";
 import { processStreams } from "./process-streams.ts";
@@ -75,6 +76,39 @@ describe("TUI responsiveness profile", () => {
 			}
 		});
 	}
+
+	it("defers probes across split paste markers and preserves reply-shaped paste content", (t) => {
+		const { directory } = setup(t);
+		const { send, queries } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		const seen: string[] = [];
+		ui.addInputListener((key) => {
+			seen.push(key);
+		});
+		ui.start();
+		try {
+			t.mock.timers.tick(249);
+			send("\x1b[20");
+			t.mock.timers.tick(1);
+			assert.equal(queries(), 0);
+			send("0~a\x1b[0n");
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 0);
+			send("b\x1b[3n\x1b[201");
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 0);
+			send("~");
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 1);
+			send("\x1b[0nx");
+			assert.deepEqual(seen, ["\x1b[200~a\x1b[0nb\x1b[3n\x1b[201~", "x"]);
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 2);
+		} finally {
+			ui.stop();
+		}
+	});
 
 	it("finishes when a reply follows the handoff shortcut in the same chunk", async (t) => {
 		const { directory } = setup(t);
@@ -208,6 +242,105 @@ describe("TUI responsiveness profile", () => {
 				ui.stop();
 			}
 			assert.equal(writes.filter((s) => s === "\x1b[<u").length, 1);
+		});
+	}
+
+	it("keeps the shell drain when an editor handoff starts during the keyboard reset", async (t) => {
+		const { stdout, writes } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const terminal = new ProcessTerminal();
+		terminal.start(
+			() => {},
+			() => {},
+		);
+		try {
+			let editor: Promise<void> | undefined;
+			const write = stdout.write;
+			stdout.write = (chunk) => {
+				stdout.write = write;
+				editor = prepareTuiHandoff(terminal);
+				return write(chunk);
+			};
+			const shell = terminal.drainInput();
+			assert.equal(editor, shell);
+			assert.equal(writes.filter((chunk) => chunk === "\x1b[<u").length, 1);
+			let finished = false;
+			void shell.then(() => {
+				finished = true;
+			});
+			t.mock.timers.tick(49);
+			await Promise.resolve();
+			assert.equal(finished, false);
+			t.mock.timers.tick(1);
+			await shell;
+		} finally {
+			terminal.stop();
+		}
+	});
+
+	it("retries a failed keyboard reset without re-enabling input", async (t) => {
+		const { send, stdout, writes } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const terminal = new ProcessTerminal();
+		const seen: string[] = [];
+		terminal.start(
+			(key) => seen.push(key),
+			() => {},
+		);
+		try {
+			t.mock.method(
+				stdout,
+				"write",
+				() => {
+					throw new Error("reset failed");
+				},
+				{ times: 1 },
+			);
+			assert.throws(() => terminal.drainInput(), /reset failed/);
+			send("x");
+			const retry = terminal.drainInput();
+			assert.ok(writes.includes("\x1b[<u"));
+			t.mock.timers.tick(50);
+			await retry;
+			assert.deepEqual(seen, []);
+		} finally {
+			terminal.stop();
+		}
+	});
+
+	for (const maxMs of [80, 200]) {
+		it(`starts shell quiet time after slow keyboard resets within ${maxMs} ms`, async (t) => {
+			const { send, stdout } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const terminal = new ProcessTerminal();
+			const seen: string[] = [];
+			terminal.start(
+				(key) => seen.push(key),
+				() => {},
+			);
+			try {
+				send("\x1b[?0u");
+				const write = stdout.write;
+				stdout.write = (chunk) => {
+					if (chunk === "\x1b[<u" || chunk === "\x1b[>4;0m") {
+						send("x");
+						t.mock.timers.tick(30);
+					}
+					return write(chunk);
+				};
+				let finished = false;
+				const drain = terminal.drainInput(maxMs, 50).then(() => {
+					finished = true;
+				});
+				assert.deepEqual(seen, []);
+				t.mock.timers.tick(Math.min(50, maxMs - 60) - 1);
+				await Promise.resolve();
+				assert.equal(finished, false);
+				t.mock.timers.tick(1);
+				await drain;
+			} finally {
+				terminal.stop();
+			}
 		});
 	}
 
@@ -924,8 +1057,9 @@ describe("TUI responsiveness profile", () => {
 					const before = queries();
 					send(key);
 					t.mock.timers.tick(150);
-					assert.deepEqual(seen.splice(0), [key]);
+					assert.deepEqual(seen.splice(0), key.length === 1 ? [] : [key]);
 					send("[");
+					if (key.length === 1) t.mock.timers.tick(100);
 					send(`${reply.slice(2)}x`);
 					assert.deepEqual(seen.splice(0), ["x"]);
 					t.mock.timers.tick(250);
@@ -986,6 +1120,29 @@ describe("TUI responsiveness profile", () => {
 		buffer.destroy();
 	});
 
+	it("does not claim a real Escape already buffered when a probe tick arrives", (t) => {
+		const { directory } = setup(t);
+		const { send, queries } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		const seen: string[] = [];
+		ui.addInputListener((key) => {
+			seen.push(key);
+		});
+		ui.start();
+		try {
+			t.mock.timers.tick(249);
+			send("\x1b");
+			t.mock.timers.tick(150);
+			assert.deepEqual(seen, ["\x1b"]);
+			assert.equal(queries(), 0);
+			t.mock.timers.tick(101);
+			assert.equal(queries(), 1);
+		} finally {
+			ui.stop();
+		}
+	});
+
 	it("replays ordinary typing after a timed-out Escape exactly once", (t) => {
 		t.mock.timers.enable({ apis: ["setTimeout"] });
 		const buffer = new StdinBuffer({ pendingStatus: () => "active", escapeTimeout: 10, timeout: 50 });
@@ -995,7 +1152,9 @@ describe("TUI responsiveness profile", () => {
 		t.mock.timers.tick(10);
 		buffer.process("[0");
 		t.mock.timers.tick(50);
-		assert.deepEqual(keys.splice(0), ["\x1b", "[", "0"]);
+		assert.deepEqual(keys, []);
+		buffer.process("q");
+		assert.deepEqual(keys.splice(0), ["\x1b", "[", "0", "q"]);
 		buffer.process("\x1b");
 		t.mock.timers.tick(10);
 		buffer.process("[");
@@ -1189,7 +1348,7 @@ describe("TUI responsiveness profile", () => {
 		ui.start();
 		send("[");
 		t.mock.timers.tick(51);
-		assert.deepEqual(seen, ["[", "0", "x", "\x1b[200~n\x1b[201~", "\x1b", "["]);
+		assert.deepEqual(seen, ["[", "0", "x", "\x1b[200~n\x1b[201~"]);
 		send("\x1b[0n");
 		ui.stop();
 		assert.equal(seen.at(-1), "[");
@@ -1380,16 +1539,74 @@ describe("TUI responsiveness profile", () => {
 		assert.equal(sample.terminalRttPendingMs, 435);
 	});
 
+	for (const mode of ["list", "document"]) {
+		it(`includes ${mode} prompt lookup in scroll latency only when a prompt is found`, async (t) => {
+			const { terminal, directory, file } = setup(t);
+			let now = 0;
+			t.mock.method(performance, "now", () => now);
+			const tui = new TuiAltScreen(terminal, false, directory);
+			const lines = Array.from({ length: 12 }, (_, i) => (i === 4 ? "\x1b]133;A\x07prompt" : String(i)));
+			const view =
+				mode === "list"
+					? new VirtualList(
+							lines.map((line, i) => ({
+								key: String(i),
+								prompt: i === 4,
+								component: { render: () => createRenderFrame([line]), invalidate() {} },
+							})),
+							{ primary: true },
+						)
+					: new ScrollView({ render: () => createRenderFrame(lines), invalidate() {} }, { primary: true });
+			tui.setLayoutRoot(view);
+			tui.start();
+			try {
+				tui.renderNow();
+				terminal.sendInput("\x1b[1;6A"); // No previous prompt.
+				tui.renderNow();
+				now = 100;
+				t.mock.getter(
+					view,
+					"scrollTop",
+					() => {
+						now += 25;
+						return 0;
+					},
+					{ times: 1 },
+				);
+				terminal.sendInput("\x1b[1;6B");
+				assert.equal(tui.viewportTop, 4);
+				now += 5;
+				tui.renderNow();
+			} finally {
+				tui.stop({ preserveScreen: true });
+				if (view instanceof VirtualList) view.dispose();
+			}
+			await flushTuiProfiles();
+			const { scrollToFrameMs } = JSON.parse(readFileSync(file, "utf8"));
+			assert.equal(scrollToFrameMs.count, 1);
+			assert.ok(Math.abs(scrollToFrameMs.max - 30) < 0.1);
+		});
+	}
+
 	it("measures selection auto-scroll from the first moving tick, not a tick at the boundary", async (t) => {
 		const { terminal, directory, file } = setup(t);
 		t.mock.timers.enable({ apis: ["setInterval"] });
 		let now = 0;
 		t.mock.method(performance, "now", () => now);
 		const tui = new TuiAltScreen(terminal, false, directory);
-		tui.addChild({
-			render: () => createRenderFrame(Array.from({ length: 8 }, (_, i) => String(i))),
-			invalidate() {},
+		const view = new ScrollView(
+			{
+				render: () => createRenderFrame(Array.from({ length: 8 }, (_, i) => String(i))),
+				invalidate() {},
+			},
+			{ primary: true, follow: "end" },
+		);
+		const scrollBy = view.scrollBy.bind(view);
+		t.mock.method(view, "scrollBy", (lines: number) => {
+			now += 8;
+			return scrollBy(lines);
 		});
+		tui.setLayoutRoot(view);
 		tui.start();
 		try {
 			tui.renderNow();
