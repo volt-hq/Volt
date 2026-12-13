@@ -665,11 +665,16 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		return { lines, evictedImageDeletion };
 	}
 
+	protected override invalidateScreenSize(): void {
+		// A resize can discard rows even if the dimensions change back before the next paint.
+		this.previousScreenWidth = 0;
+		this.previousScreenHeight = 0;
+	}
+
 	protected override resetRenderState(): void {
 		this.previousScreen = [];
 		this.previousImages = [];
-		this.previousScreenWidth = 0;
-		this.previousScreenHeight = 0;
+		this.invalidateScreenSize();
 		this.previousRegion = undefined;
 		this.currentLayout = undefined;
 	}

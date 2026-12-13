@@ -2194,6 +2194,36 @@ describe("fullscreen row shifts", () => {
 		}
 	});
 
+	it("repaints after a shrink and restore in one frame, then resumes row reuse", async () => {
+		const terminal = new RecordingTerminal(36, 10);
+		const tui = new TuiAltScreen(terminal);
+		tui.setLayoutRoot(new ScrollView(new ListRow(numberedLines), { follow: "end", primary: true }));
+		startWithTerm(tui, "xterm");
+		try {
+			tui.renderNow();
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), numberedLines.slice(-10));
+
+			terminal.resize(36, 5);
+			terminal.resize(36, 10);
+			tui.scrollBy(-1);
+			const output = paint(tui, terminal);
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), numberedLines.slice(69, 79));
+			assert.doesNotMatch(output, margins);
+
+			tui.scrollBy(1);
+			assert.match(paint(tui, terminal), margins);
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), numberedLines.slice(-10));
+
+			// The ordinary diff would also miss discarded rows when nothing scrolls.
+			terminal.resize(36, 5);
+			terminal.resize(36, 10);
+			paint(tui, terminal);
+			assert.deepStrictEqual(await terminal.flushAndGetViewport(), numberedLines.slice(-10));
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
 	it("uses the ordinary diff across layout changes, large jumps and restart", async () => {
 		const terminal = new RecordingTerminal(36, 10);
 		const tui = new TuiAltScreen(terminal);
