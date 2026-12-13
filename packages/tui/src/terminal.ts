@@ -266,6 +266,22 @@ function isTerminalCallback(key: string | symbol): boolean {
 	return key === "onDeviceAttributes" || key === "onFocusChange";
 }
 
+// Own function fields may also be stored input/resize callbacks, not methods.
+const terminalMethods = new Set<PropertyKey>([
+	"start",
+	"stop",
+	"write",
+	"moveBy",
+	"hideCursor",
+	"showCursor",
+	"clearLine",
+	"clearFromCursor",
+	"clearScreen",
+	"setTitle",
+	"alert",
+	"notify",
+] satisfies (keyof Terminal)[]);
+
 export function terminalForTui(terminal: Terminal): Terminal {
 	if (terminal instanceof ProcessTerminal) return terminal;
 	const session = terminalSession(terminal);
@@ -273,29 +289,37 @@ export function terminalForTui(terminal: Terminal): Terminal {
 	if (existing) return existing.view;
 
 	const drainInput = (maxMs = 1000, idleMs = 50) => session.drainInput(maxMs, idleMs, terminal);
-	const view = new Proxy(terminal, {
-		get(target, key) {
+	// Proxy a view, not the adapter itself: a proxy cannot return a bound function
+	// in place of a non-configurable, read-only method on its target.
+	const view = new Proxy(Object.create(terminal) as Terminal, {
+		get(_target, key) {
 			if (key === "drainInput") return drainInput;
-			const value: unknown = Reflect.get(target, key);
-			// Bind prototype methods for private fields, but never rebind callback values
-			// returned by accessors: renderers identify their own handlers by reference.
+			const value: unknown = Reflect.get(terminal, key);
+			// Both instance and prototype methods may access private fields. Renderers
+			// identify their callbacks by reference, so those must remain unbound.
 			if (
 				typeof value !== "function" ||
 				key === "constructor" ||
 				isTerminalCallback(key) ||
-				Object.hasOwn(target, key)
+				(Object.hasOwn(terminal, key) && !terminalMethods.has(key))
 			)
 				return value;
-			return value.bind(target);
+			return value.bind(terminal);
 		},
-		set: (target, key, value) => Reflect.set(target, key, value),
-		deleteProperty(target, key) {
+		ownKeys: () => Reflect.ownKeys(terminal),
+		getOwnPropertyDescriptor(_target, key) {
+			const property = Reflect.getOwnPropertyDescriptor(terminal, key);
+			return property && { ...property, configurable: true };
+		},
+		defineProperty: (_target, key, descriptor) => Reflect.defineProperty(terminal, key, descriptor),
+		set: (_target, key, value) => Reflect.set(terminal, key, value),
+		deleteProperty(_target, key) {
 			// An initially empty callback stored by a setter must be cleared through it.
 			if (isTerminalCallback(key)) {
-				const own = Object.getOwnPropertyDescriptor(target, key);
-				if (!own || own.set) return Reflect.set(target, key, undefined);
+				const own = Object.getOwnPropertyDescriptor(terminal, key);
+				if (!own || own.set) return Reflect.set(terminal, key, undefined);
 			}
-			return Reflect.deleteProperty(target, key);
+			return Reflect.deleteProperty(terminal, key);
 		},
 	});
 	sessions.set(view, session);
@@ -428,7 +452,7 @@ export class ProcessTerminal implements Terminal {
 	 * to handle the case where the response arrives split across multiple events.
 	 */
 	private setupStdinBuffer(session: TerminalSession): void {
-		this.stdinBuffer = new StdinBuffer({
+		const buffer = new StdinBuffer({
 			escapeTimeout: resolveEscapeTimeoutMs(),
 			statusStream: process.stdin,
 			pendingStatus: () => {
@@ -437,9 +461,11 @@ export class ProcessTerminal implements Terminal {
 			},
 		});
 
-		this.stdinBuffer.on("data", (sequence) => {
-			// Draining keeps the status parser attached, not the keyboard negotiator.
-			if (!session.accept(sequence)) return;
+		this.stdinBuffer = buffer;
+		buffer.on("data", (sequence) => {
+			// A shortcut can replace this parser mid-chunk. Replies still belong to
+			// the stream, but the old parser must not dispatch keys to the new UI.
+			if (!session.accept(sequence) || this.stdinBuffer !== buffer) return;
 			const negotiationSequence = this.readKeyboardProtocolNegotiationSequence(sequence);
 			if (negotiationSequence === "pending") {
 				this.scheduleKeyboardProtocolNegotiationBufferFlush();
@@ -453,15 +479,15 @@ export class ProcessTerminal implements Terminal {
 		});
 
 		// Re-wrap paste content with bracketed paste markers for existing editor handling
-		this.stdinBuffer.on("paste", (content) => {
-			if (this.input && session.acceptsInput) {
+		buffer.on("paste", (content) => {
+			if (this.stdinBuffer === buffer && this.input && session.acceptsInput) {
 				this.input.onInput(`\x1b[200~${content}\x1b[201~`);
 			}
 		});
 
 		// Handler that pipes stdin data through the buffer
 		this.stdinDataHandler = (data: string) => {
-			this.stdinBuffer!.process(data);
+			buffer.process(data);
 			// The shortcut that started the drain and its reply can share this chunk.
 			session.onData();
 		};
@@ -670,6 +696,15 @@ export class ProcessTerminal implements Terminal {
 		if (!this.input) return;
 		this.input.session.beginRestoration();
 		this.input = undefined;
+		try {
+			this.restoreOutputModes();
+		} finally {
+			// A failed restore must not leave listeners or raw mode behind on restart.
+			this.detachInput();
+		}
+	}
+
+	private restoreOutputModes(): void {
 		// Disable bracketed paste mode
 		process.stdout.write("\x1b[?2004l");
 
@@ -687,7 +722,9 @@ export class ProcessTerminal implements Terminal {
 		}
 
 		this.releaseKeyboardModes();
+	}
 
+	private detachInput(): void {
 		// Clean up StdinBuffer
 		if (this.stdinBuffer) {
 			this.stdinBuffer.destroy();

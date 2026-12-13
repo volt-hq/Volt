@@ -57,23 +57,19 @@ export class TerminalLifecycle {
 		const controller = new AbortController();
 		const claim = { phase: "draining", controller } as const;
 		this.owner = claim;
+		let drained = false;
 		try {
-			// Revoke input in this turn, even for the remainder of the shortcut's chunk.
-			await prepareTuiHandoff(ui.terminal);
-		} catch (error) {
-			// The session revoked input and the adapter may already have detached.
-			// Restore both through the same stop/start cycle as a completed handoff.
-			if (this.owner === claim) {
-				ui.stop({ preserveScreen: true });
-				this.resume(ui, claim);
+			try {
+				// Revoke input in this turn, even for the remainder of the shortcut's chunk.
+				await prepareTuiHandoff(ui.terminal);
+				drained = true;
+			} finally {
+				// Even a failed drain can detach input. Stop before restarting the session.
+				if (this.owner === claim) ui.stop({ preserveScreen: !drained || ui.mode === "fullscreen" });
 			}
-			throw error;
-		}
-		if (this.owner !== claim) return undefined;
-		try {
-			ui.stop({ preserveScreen: ui.mode === "fullscreen" });
 		} catch (error) {
-			if (this.owner === claim) this.owner = "active";
+			// stop() itself can fail after the renderer has released the terminal.
+			this.resume(ui, claim);
 			throw error;
 		}
 		if (this.owner !== claim) return undefined;

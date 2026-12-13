@@ -126,6 +126,29 @@ describe("StdinBuffer", () => {
 			input.destroy();
 		});
 
+		it("preserves control string terminators and splits only pending status replies", (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const input = new StdinBuffer({ pendingStatus: () => "active" });
+			const sequences: string[] = [];
+			input.on("data", (key) => sequences.push(key));
+			for (const prefix of ["\x1b]11;rgb:00", "\x1bP>|version", "\x1b_Gi=1;OK"]) {
+				input.process(`${prefix}\x1b`);
+				input.process("\\");
+				assert.deepStrictEqual(sequences.splice(0), [`${prefix}\x1b\\`]);
+				input.process(`${prefix}\x1b`);
+				t.mock.timers.tick(51);
+				input.process("\\");
+				assert.ok(!sequences.splice(0).includes("\x1b"), "slow terminator is not an Escape key");
+				input.process(`${prefix}\x1b[3`);
+				t.mock.timers.tick(51);
+				input.process("nx");
+				assert.deepStrictEqual(sequences.splice(0), [prefix, "\x1b[3n", "x"]);
+			}
+			input.process("\x1b]11;rgb:00\x07");
+			assert.deepStrictEqual(sequences, ["\x1b]11;rgb:00\x07"]);
+			input.destroy();
+		});
+
 		it("should buffer incomplete CSI sequence", () => {
 			processInput("\x1b[");
 			assert.deepStrictEqual(emittedSequences, []);
@@ -518,6 +541,25 @@ describe("StdinBuffer", () => {
 			buffer.on("paste", (data) => {
 				emittedPaste.push(data);
 			});
+		});
+
+		it("transfers only reply fragments outside paste when a listener switches parsers", () => {
+			for (const complete of [false, true]) {
+				const options = { statusStream: {}, pendingStatus: () => "active" as const };
+				const first = new StdinBuffer(options);
+				const keys: string[] = [];
+				let next: StdinBuffer | undefined;
+				first.on(complete ? "paste" : "data", () => {
+					first.destroy();
+					next = new StdinBuffer(options);
+					next.on("data", (key) => keys.push(key));
+				});
+				first.process(complete ? "\x1b[200~text\x1b[201~\x1b[0" : "x\x1b[200~text\x1b[0");
+				assert.ok(next);
+				next.process("n");
+				assert.deepStrictEqual(keys, [complete ? "\x1b[0n" : "n"]);
+				next.destroy();
+			}
 		});
 
 		it("should emit paste event for complete bracketed paste", () => {

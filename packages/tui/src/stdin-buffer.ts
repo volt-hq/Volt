@@ -23,7 +23,23 @@ const ESC = "\x1b";
 const ESC_PAIR = ESC + ESC;
 const STATUS_PREFIX = /^\x1b(?:\[[03]?)?$/;
 // Only a possible reply, never user input or paste state, follows a stream to its next parser.
-const carriedPrefixes = new WeakMap<object, string>();
+const carriedPrefixes = new WeakMap<object, StatusPrefix>();
+
+type StatusPrefix = {
+	bytes: string;
+	/** Skip bytes from a previous renderer or an already dispatched event on mismatch. */
+	replayFrom: number;
+	/** Only typing after an Escape key should be replayed on a timer. */
+	dispatchedEscape: boolean;
+};
+
+type InputSequence = string | { paste: string };
+
+// A trailing Escape may belong to a pair, a control string terminator or a split reply.
+function statusSuffix(buffer: string): string | undefined {
+	const suffix = buffer.slice(buffer.lastIndexOf(ESC));
+	return STATUS_PREFIX.test(suffix) ? suffix : undefined;
+}
 
 export function isStatusReply(sequence: string): boolean {
 	return sequence === "\x1b[0n" || sequence === "\x1b[3n";
@@ -207,8 +223,8 @@ function parseUnmodifiedKittyPrintableCodepoint(sequence: string): number | unde
 function extractCompleteSequences(
 	buffer: string,
 	pendingStatus: StdinBufferOptions["pendingStatus"],
-): { sequences: string[]; remainder: string } {
-	const sequences: string[] = [];
+	sequences: InputSequence[],
+): string {
 	let pos = 0;
 
 	while (pos < buffer.length) {
@@ -250,8 +266,13 @@ function extractCompleteSequences(
 					pos += seqEnd;
 					break;
 				} else if (status === "incomplete") {
-					// Restart before an unfinished CSI or SS3 can consume part of a pending reply.
-					if (remaining[seqEnd] === ESC && (candidate[1] === "[" || candidate[1] === "O") && pendingStatus?.()) {
+					// CSI and SS3 restart on Escape. Inside OSC, DCS or APC it may instead
+					// start the string terminator, so split only on a recognized reply.
+					if (
+						remaining[seqEnd] === ESC &&
+						pendingStatus?.() &&
+						(candidate[1] === "[" || candidate[1] === "O" || isStatusReply(remaining.slice(seqEnd, seqEnd + 4)))
+					) {
 						sequences.push(candidate);
 						pos += seqEnd;
 						break;
@@ -266,7 +287,7 @@ function extractCompleteSequences(
 			}
 
 			if (seqEnd > remaining.length) {
-				return { sequences, remainder: remaining };
+				return remaining;
 			}
 		} else {
 			// Not an escape sequence - take a single character
@@ -275,7 +296,7 @@ function extractCompleteSequences(
 		}
 	}
 
-	return { sequences, remainder: "" };
+	return "";
 }
 
 export type StdinBufferOptions = {
@@ -311,8 +332,8 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	private readonly escapeTimeoutMs: number;
 	private readonly pendingStatus: StdinBufferOptions["pendingStatus"];
 	private readonly statusStream: object | undefined;
-	private statusPrefix = "";
-	private carriedLength = 0;
+	private statusPrefix: StatusPrefix | undefined;
+	private replyQueued = false;
 	private pasteMode: boolean = false;
 	private pasteBuffer: string = "";
 	private pendingKittyPrintableCodepoint: number | undefined;
@@ -325,8 +346,7 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.pendingStatus = options.pendingStatus;
 		this.statusStream = options.statusStream;
 		if (this.statusStream) {
-			this.statusPrefix = carriedPrefixes.get(this.statusStream) ?? "";
-			this.carriedLength = this.statusPrefix.length;
+			this.statusPrefix = carriedPrefixes.get(this.statusStream);
 			carriedPrefixes.delete(this.statusStream);
 		}
 	}
@@ -368,21 +388,20 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			return;
 		}
 
+		const sequences: InputSequence[] = [];
 		// A timeout or renderer switch left a possible reply. Never replay bytes
 		// from another renderer or an Escape already dispatched as a key.
 		if (this.statusPrefix) {
-			const candidate = this.statusPrefix + str;
+			const prefix = this.statusPrefix;
+			const candidate = prefix.bytes + str;
 			if (STATUS_PREFIX.test(candidate)) {
-				this.holdStatusPrefix(candidate);
+				this.holdStatusPrefix({ ...prefix, bytes: candidate });
 				return;
 			}
-			const prefix = this.statusPrefix;
-			const carried = this.carriedLength;
-			this.statusPrefix = "";
-			this.carriedLength = 0;
+			this.statusPrefix = undefined;
 			if (isStatusReply(candidate.slice(0, 4))) str = candidate;
-			else if (carried) str = prefix.slice(carried) + str;
-			else this.emitDataSequence(prefix);
+			else if (prefix.replayFrom === 0) sequences.push(prefix.bytes);
+			else str = candidate.slice(prefix.replayFrom);
 		}
 
 		// A chunk ended in ESC ESC while awaiting a status report. Only split
@@ -397,94 +416,65 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 			if (!isStatusReply(candidate.slice(0, 4))) {
 				str = this.buffer.slice(2) + str;
 				this.buffer = "";
-				this.emitDataSequence(ESC_PAIR);
+				sequences.push(ESC_PAIR);
 			}
 		}
 
+		// Parse the whole chunk before any key or paste listener can replace this parser.
+		// Only the unparsed suffix outside a paste can belong to the next renderer.
 		this.buffer += str;
-
-		if (this.pasteMode) {
+		while (this.buffer) {
+			if (!this.pasteMode) {
+				const start = this.buffer.indexOf(BRACKETED_PASTE_START);
+				if (start === -1) {
+					this.buffer = extractCompleteSequences(this.buffer, this.pendingStatus, sequences);
+					break;
+				}
+				extractCompleteSequences(this.buffer.slice(0, start), this.pendingStatus, sequences);
+				this.buffer = this.buffer.slice(start + BRACKETED_PASTE_START.length);
+				this.pasteMode = true;
+			}
 			this.pasteBuffer += this.buffer;
 			this.buffer = "";
-
-			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
-			if (endIndex !== -1) {
-				const pastedContent = this.pasteBuffer.slice(0, endIndex);
-				const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
-
-				this.pasteMode = false;
-				this.pasteBuffer = "";
-				this.pendingKittyPrintableCodepoint = undefined;
-
-				this.emit("paste", pastedContent);
-
-				if (remaining.length > 0) {
-					this.process(remaining);
-				}
-			}
-			return;
+			const end = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
+			if (end === -1) break;
+			sequences.push({ paste: this.pasteBuffer.slice(0, end) });
+			this.buffer = this.pasteBuffer.slice(end + BRACKETED_PASTE_END.length);
+			this.pasteBuffer = "";
+			this.pasteMode = false;
 		}
 
-		const startIndex = this.buffer.indexOf(BRACKETED_PASTE_START);
-		if (startIndex !== -1) {
-			if (startIndex > 0) {
-				const beforePaste = this.buffer.slice(0, startIndex);
-				const result = extractCompleteSequences(beforePaste, this.pendingStatus);
-				for (const sequence of result.sequences) {
-					this.emitDataSequence(sequence);
-				}
-			}
-
-			this.pendingKittyPrintableCodepoint = undefined;
-			this.buffer = this.buffer.slice(startIndex + BRACKETED_PASTE_START.length);
-			this.pasteMode = true;
-			this.pasteBuffer = this.buffer;
-			this.buffer = "";
-
-			const endIndex = this.pasteBuffer.indexOf(BRACKETED_PASTE_END);
-			if (endIndex !== -1) {
-				const pastedContent = this.pasteBuffer.slice(0, endIndex);
-				const remaining = this.pasteBuffer.slice(endIndex + BRACKETED_PASTE_END.length);
-
-				this.pasteMode = false;
-				this.pasteBuffer = "";
-				this.pendingKittyPrintableCodepoint = undefined;
-
-				this.emit("paste", pastedContent);
-
-				if (remaining.length > 0) {
-					this.process(remaining);
-				}
-			}
-			return;
-		}
-
-		const result = extractCompleteSequences(this.buffer, this.pendingStatus);
-		this.buffer = result.remainder;
-
-		for (const [index, sequence] of result.sequences.entries()) {
-			if (sequence === ESC_PAIR && !this.buffer && index === result.sequences.length - 1 && this.pendingStatus?.()) {
+		// A reply already in the batch satisfies the only outstanding probe. Don't
+		// transfer a later Escape or CSI if an earlier callback switches renderers.
+		const trailingPair = !this.buffer && !this.pasteMode && sequences.at(-1) === ESC_PAIR;
+		if ((this.buffer || trailingPair) && this.pendingStatus?.()) {
+			this.replyQueued = sequences.some((sequence) => typeof sequence === "string" && isStatusReply(sequence));
+			if (trailingPair && !this.replyQueued) {
+				sequences.pop();
 				this.buffer = ESC_PAIR;
-			} else {
-				this.emitDataSequence(sequence);
 			}
 		}
-
+		for (const sequence of sequences) {
+			if (typeof sequence === "string") this.emitDataSequence(sequence);
+			else {
+				this.pendingKittyPrintableCodepoint = undefined;
+				this.emit("paste", sequence.paste);
+			}
+		}
+		this.replyQueued = false;
 		if (this.buffer) this.scheduleFlush();
 	}
 
-	private holdStatusPrefix(prefix: string): void {
+	private holdStatusPrefix(prefix: StatusPrefix): void {
 		this.statusPrefix = prefix;
-		// After an already dispatched Escape, '[' or '[0' may be ordinary typing.
-		// Don't hold those keys indefinitely on terminals that never reply.
-		if (!this.carriedLength || prefix.length === this.carriedLength || this.pendingStatus?.() !== "active") return;
+		// A renderer change alone must not turn a reply fragment into ordinary typing.
+		if (!prefix.dispatchedEscape || prefix.bytes.length === prefix.replayFrom || this.pendingStatus?.() !== "active")
+			return;
 		this.timeout = setTimeout(() => {
 			this.timeout = null;
 			if (this.pendingStatus?.() === "draining") return;
-			const keys = this.statusPrefix.slice(this.carriedLength);
-			this.statusPrefix = "";
-			this.carriedLength = 0;
-			for (const key of keys) this.emitDataSequence(key);
+			this.statusPrefix = undefined;
+			for (const key of prefix.bytes.slice(prefix.replayFrom)) this.emitDataSequence(key);
 		}, this.timeoutMs);
 	}
 
@@ -495,15 +485,18 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 				this.timeout = null;
 				const pending = this.pendingStatus?.();
 				if (pending) {
-					const pair = this.buffer.startsWith(ESC_PAIR);
-					const prefix = pair ? this.buffer.slice(1) : this.buffer;
-					if (STATUS_PREFIX.test(prefix)) {
+					const bytes = statusSuffix(this.buffer);
+					if (bytes) {
 						// Dispatch the key intact, but its final Escape may also start a delayed reply.
 						const dispatch = pending === "active" && isEscapeKey;
+						const interrupted = this.buffer.slice(0, -bytes.length);
 						this.buffer = "";
-						this.carriedLength = dispatch ? 1 : 0;
-						this.holdStatusPrefix(prefix);
-						if (dispatch) this.emitDataSequence(pair ? ESC_PAIR : ESC);
+						// An Escape at the end of a control string may still introduce ST.
+						// Don't replay it as a standalone shortcut if the reply never matches.
+						const replayFrom = dispatch || (!isEscapeKey && interrupted && bytes === ESC) ? 1 : 0;
+						this.holdStatusPrefix({ bytes, replayFrom, dispatchedEscape: dispatch });
+						if (dispatch) this.emitDataSequence(interrupted ? ESC_PAIR : ESC);
+						else if (!isEscapeKey && interrupted) this.emitDataSequence(interrupted);
 						return;
 					}
 				}
@@ -556,8 +549,8 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 		this.pasteBuffer = "";
 		this.pendingKittyPrintableCodepoint = undefined;
 		this.staleMouseFragment = undefined;
-		this.statusPrefix = "";
-		this.carriedLength = 0;
+		this.statusPrefix = undefined;
+		this.replyQueued = false;
 	}
 
 	getBuffer(): string {
@@ -565,10 +558,15 @@ export class StdinBuffer extends EventEmitter<StdinBufferEventMap> {
 	}
 
 	destroy(): void {
-		if (this.statusStream && this.pendingStatus?.()) {
-			const buffered = this.buffer.startsWith(ESC_PAIR) ? this.buffer.slice(1) : this.buffer;
-			const prefix = this.statusPrefix || buffered;
-			if (STATUS_PREFIX.test(prefix)) carriedPrefixes.set(this.statusStream, prefix);
+		if (this.statusStream && !this.replyQueued && this.pendingStatus?.()) {
+			const prefix = this.statusPrefix?.bytes ?? statusSuffix(this.buffer);
+			if (prefix) {
+				carriedPrefixes.set(this.statusStream, {
+					bytes: prefix,
+					replayFrom: prefix.length,
+					dispatchedEscape: this.statusPrefix?.dispatchedEscape ?? false,
+				});
+			}
 		}
 		this.clear();
 	}

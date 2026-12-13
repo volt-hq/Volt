@@ -27,6 +27,51 @@ class AccessorTerminal extends VirtualTerminal {
 }
 
 describe("custom terminal callbacks", () => {
+	it("calls instance methods on the adapter without rebinding its callbacks", () => {
+		class FieldTerminal extends VirtualTerminal {
+			#handler: ((data: string) => void) | undefined;
+
+			override start = function (this: FieldTerminal, onInput: (data: string) => void) {
+				this.#handler = onInput;
+			};
+
+			override sendInput(data: string): void {
+				this.#handler?.(data);
+			}
+		}
+		const terminal = new FieldTerminal();
+		const callback = () => {};
+		const ui = new TuiAltScreen(terminal);
+		Object.defineProperty(ui.terminal, "onFocusChange", { value: callback, writable: true, configurable: true });
+		assert.equal(terminal.onFocusChange, callback);
+		const keys: string[] = [];
+		ui.addInputListener((key) => {
+			keys.push(key);
+		});
+		ui.start();
+		try {
+			terminal.sendInput("x");
+			assert.deepEqual(keys, ["x"]);
+		} finally {
+			ui.stop({ preserveScreen: true });
+		}
+		assert.equal(ui.terminal.onFocusChange, callback);
+	});
+
+	it("can still render with a read-only write method", () => {
+		const terminal = new VirtualTerminal();
+		const writes: string[] = [];
+		Object.defineProperty(terminal, "write", { value: (data: string) => writes.push(data) });
+		const ui = new TuiMainScreen(terminal);
+		ui.start();
+		try {
+			ui.terminal.write("output");
+			assert.ok(writes.includes("output"));
+		} finally {
+			ui.stop();
+		}
+	});
+
 	for (const installed of [false, true]) {
 		it(`restores ${installed ? "existing" : "empty"} prototype callbacks across restarts`, () => {
 			const terminal: Terminal = new AccessorTerminal();

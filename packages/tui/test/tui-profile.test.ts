@@ -246,6 +246,37 @@ describe("TUI responsiveness profile", () => {
 		assert.equal(stdin.listenerCount("data"), 0);
 	});
 
+	for (const failure of ["\x1b]9;4;0;\x07", "\x1b[?2004l"]) {
+		it(`releases raw mode and renegotiates input when writing ${JSON.stringify(failure)} fails`, async (t) => {
+			const { directory } = setup(t, false);
+			const { stdin, stdout, writes } = processStreams(t);
+			const ui = new TuiAltScreen(new ProcessTerminal(), false, directory);
+			ui.start();
+			ui.setTerminalProgress("indeterminate");
+			await prepareTuiHandoff(ui.terminal);
+			const write = stdout.write;
+			stdout.write = (chunk) => {
+				if (chunk === failure) throw new Error("restore failed");
+				return write(chunk);
+			};
+			assert.throws(() => ui.stop({ preserveScreen: true }), /restore failed/);
+			stdout.write = write;
+			assert.equal(stdin.isRaw, false);
+			writes.length = 0;
+			ui.start();
+			try {
+				assert.equal(stdin.listenerCount("data"), 1);
+				assert.equal(stdout.listenerCount("resize"), 1);
+				assert.ok(writes.some((data) => data.includes("\x1b[?u")));
+			} finally {
+				ui.stop({ preserveScreen: true });
+			}
+			assert.equal(stdin.isRaw, false);
+			assert.equal(stdin.listenerCount("data"), 0);
+			assert.equal(stdout.listenerCount("resize"), 0);
+		});
+	}
+
 	it("coalesces handoffs, drains a fragmented reply and leaves no extra stdin listeners", async (t) => {
 		const { directory } = setup(t);
 		const { stdin, send, queries } = processStreams(t);
@@ -596,6 +627,31 @@ describe("TUI responsiveness profile", () => {
 			assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 3);
 		});
 
+		it(`consumes ${JSON.stringify(reply)} after interrupted OSC, DCS and APC strings`, (t) => {
+			const { directory } = setup(t);
+			const { send, queries } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+			const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+			const seen: string[] = [];
+			ui.addInputListener((key) => {
+				seen.push(key);
+			});
+			ui.start();
+			try {
+				t.mock.timers.tick(250);
+				for (const prefix of ["\x1b]", "\x1bP", "\x1b_"]) {
+					const before = queries();
+					send(prefix);
+					send(reply);
+					t.mock.timers.tick(250);
+					assert.deepEqual(seen.splice(0), [prefix]);
+					assert.equal(queries(), before + 1);
+				}
+			} finally {
+				ui.stop();
+			}
+		});
+
 		it(`separates Escape from every chunking of ${JSON.stringify(reply)}`, async (t) => {
 			const { directory, file } = setup(t);
 			const { send, queries } = processStreams(t);
@@ -783,6 +839,44 @@ describe("TUI responsiveness profile", () => {
 		assert.deepEqual(seen, ["z", "\x1b[0", "q", "n", "\x1b[A", "\x1b[200~\x1b[0n\x1b[201~", "!"]);
 	});
 	for (const replace of [false, true]) {
+		it(`transfers a trailing Escape pair during input dispatch to a ${replace ? "new" : "reused"} terminal`, (t) => {
+			const { directory } = setup(t);
+			const { send, queries } = processStreams(t);
+			t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+			const terminal = new ProcessTerminal();
+			const first = new TuiMainScreen(terminal, false, directory);
+			const second = new TuiMainScreen(replace ? new ProcessTerminal() : terminal, false, directory);
+			const seen: string[] = [];
+			first.addInputListener((key) => {
+				assert.equal(key, "x");
+				first.stop();
+				second.start();
+			});
+			second.addInputListener((key) => {
+				seen.push(key);
+			});
+			first.start();
+			try {
+				t.mock.timers.tick(250);
+				assert.equal(queries(), 1);
+				send("x\x1b\x1b");
+				send("[3n");
+				t.mock.timers.tick(250);
+				assert.deepEqual(seen, []);
+				assert.equal(queries(), 2);
+				second.stop();
+				first.start();
+				// The rest of the old chunk still owns the reply, but not the new UI.
+				send("xy\x1b[0n\x1b\x1b");
+				send("[3n");
+				t.mock.timers.tick(250);
+				assert.deepEqual(seen, ["[", "3", "n"]);
+				assert.equal(queries(), 3);
+			} finally {
+				second.stop();
+			}
+		});
+
 		it(`recognizes every status reply split with a ${replace ? "new" : "reused"} terminal wrapper`, async (t) => {
 			const { directory, file } = setup(t);
 			const { send, queries } = processStreams(t);
@@ -807,7 +901,10 @@ describe("TUI responsiveness profile", () => {
 					fullscreen.setFocus(input);
 					fullscreen.start();
 					now += 42;
-					for (const byte of reply.slice(split)) send(byte);
+					for (const byte of reply.slice(split)) {
+						t.mock.timers.tick(51);
+						send(byte);
+					}
 					send("x");
 					fullscreen.stop({ preserveScreen: true });
 					assert.equal(input.getValue(), "x");
@@ -866,16 +963,24 @@ describe("TUI responsiveness profile", () => {
 		send("\x1b");
 		ui.stop();
 		ui.start();
-		send("[0x");
+		send("[0");
+		t.mock.timers.tick(51);
+		assert.deepEqual(seen, []);
+		send("x");
 		send("\x1b[3");
 		ui.stop();
 		ui.start();
 		send("\x1b[200~n\x1b[201~");
 		send("\x1b");
 		t.mock.timers.tick(150);
+		ui.stop();
+		ui.start();
+		send("[");
+		t.mock.timers.tick(51);
+		assert.deepEqual(seen, ["[", "0", "x", "\x1b[200~n\x1b[201~", "\x1b", "["]);
 		send("\x1b[0n");
 		ui.stop();
-		assert.deepEqual(seen, ["[", "0", "x", "\x1b[200~n\x1b[201~", "\x1b"]);
+		assert.equal(seen.at(-1), "[");
 	});
 
 	it("does not write a profile when disabled", async (t) => {
@@ -1061,6 +1166,41 @@ describe("TUI responsiveness profile", () => {
 		const sample = JSON.parse(readFileSync(file, "utf8"));
 		assert.equal(sample.terminalRttMs.count, 0);
 		assert.equal(sample.terminalRttPendingMs, 435);
+	});
+
+	it("measures selection auto-scroll from the first moving tick, not a tick at the boundary", async (t) => {
+		const { terminal, directory, file } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval"] });
+		let now = 0;
+		t.mock.method(performance, "now", () => now);
+		const tui = new TuiAltScreen(terminal, false, directory);
+		tui.addChild({
+			render: () => createRenderFrame(Array.from({ length: 8 }, (_, i) => String(i))),
+			invalidate() {},
+		});
+		tui.start();
+		try {
+			tui.renderNow();
+			assert.equal(tui.viewportTop, 2);
+			terminal.sendInput("\x1b[<0;1;3M");
+			terminal.sendInput("\x1b[<32;1;1M");
+			now = 50;
+			t.mock.timers.tick(50);
+			now = 100;
+			t.mock.timers.tick(50);
+			assert.equal(tui.viewportTop, 0);
+			now = 110;
+			tui.renderNow();
+			now = 150;
+			t.mock.timers.tick(50);
+			tui.renderNow();
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+		await flushTuiProfiles();
+		const sample = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(sample.scrollToFrameMs.count, 1);
+		assert.ok(Math.abs(sample.scrollToFrameMs.max - 60) < 0.1);
 	});
 
 	it("measures only moving thumb drags, from the first move through the frame", async (t) => {

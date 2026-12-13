@@ -426,8 +426,11 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	protected override beforeTerminalStart(): void {
-		this.previousTerminalFocusChange = this.terminal.onFocusChange;
-		this.terminal.onFocusChange = this.terminalFocusChangeHandler;
+		const onFocusChange = this.terminal.onFocusChange;
+		if (onFocusChange !== this.terminalFocusChangeHandler) {
+			this.previousTerminalFocusChange = onFocusChange;
+			this.terminal.onFocusChange = this.terminalFocusChangeHandler;
+		}
 		this.stopSelectionAutoScroll();
 		this.selectionPressActive = false;
 		this.stopScrollbarHover();
@@ -1355,6 +1358,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.stopSelectionAutoScroll();
 			return;
 		}
+		tuiProfiles.get(this.terminal)?.scroll();
 		const point = this.getScrollSelectionPoint(scroller, pointer.x, pointer.y);
 		if (point) this.updateSelectionFocus(point);
 		this.requestRender();

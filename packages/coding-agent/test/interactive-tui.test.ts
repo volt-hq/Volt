@@ -78,6 +78,70 @@ describe("TerminalLifecycle", () => {
 		}
 	});
 
+	it.each(["progress reset", "adapter stop", "fullscreen exit", "shutdown"])(
+		"recovers a failed handoff during %s unless closing",
+		async (failure) => {
+			const terminal = new RecordingTerminal();
+			const renderer = createInteractiveTui({
+				tuiMode: "fullscreen",
+				showHardwareCursor: false,
+				logDirectory: ".",
+				terminal,
+			});
+			const lifecycle = new TerminalLifecycle(() => renderer);
+			const seen: string[] = [];
+			renderer.addInputListener((key) => {
+				seen.push(key);
+			});
+			const attributes = vi.fn();
+			const focus = vi.fn();
+			renderer.terminal.onDeviceAttributes = attributes;
+			terminal.onFocusChange = focus;
+			renderer.start();
+			renderer.setTerminalProgress("indeterminate");
+			const shutdown = failure === "shutdown";
+			const sequence = failure === "progress reset" ? "\x1b]9;4;0;" : "\x1b[?1049l";
+			const error = new Error(`${failure} failed`);
+			const stop = terminal.stop.bind(terminal);
+			const write = terminal.write.bind(terminal);
+			const fault =
+				failure === "adapter stop"
+					? vi.spyOn(terminal, "stop").mockImplementationOnce(() => {
+							stop();
+							throw error;
+						})
+					: vi.spyOn(terminal, "write").mockImplementation((data) => {
+							if (data.includes(sequence)) {
+								if (shutdown) lifecycle.beginShutdown();
+								throw error;
+							}
+							write(data);
+						});
+			try {
+				await expect(lifecycle.acquire()).rejects.toBe(error);
+				fault.mockRestore();
+				terminal.sendInput("a");
+				expect(seen).toEqual(shutdown ? [] : ["a"]);
+				expect(lifecycle.active).toBe(!shutdown);
+				expect(terminal.startCount).toBe(shutdown ? 1 : 2);
+				if (!shutdown) {
+					renderer.terminal.onDeviceAttributes?.([1]);
+					expect(attributes).toHaveBeenCalledExactlyOnceWith([1]);
+					terminal.setFocus(true);
+					expect(focus).toHaveBeenCalledExactlyOnceWith(true);
+					await terminal.waitForRender();
+					expect(renderer.getRenderMetrics().frames).toBeGreaterThan(0);
+					const retry = await lifecycle.acquire();
+					expect(retry).toBeDefined();
+					retry?.resume();
+				}
+			} finally {
+				fault.mockRestore();
+				renderer.stop({ preserveScreen: true });
+			}
+		},
+	);
+
 	it("does not restart when shutdown takes ownership before the drain rejects", async () => {
 		const terminal = new RecordingTerminal();
 		const renderer = createInteractiveTui({

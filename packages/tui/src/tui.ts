@@ -890,8 +890,12 @@ export abstract class TuiBase extends Container implements TUI {
 		this.stopped = false;
 		// Cached image lines can depend on terminal-side preparation cleared by stop().
 		this.invalidate();
-		this.previousTerminalDeviceAttributes = this.terminal.onDeviceAttributes;
-		this.terminal.onDeviceAttributes = this.terminalDeviceAttributesHandler;
+		// A failed stop may have left our handler installed. Never chain it to itself.
+		const onDeviceAttributes = this.terminal.onDeviceAttributes;
+		if (onDeviceAttributes !== this.terminalDeviceAttributesHandler) {
+			this.previousTerminalDeviceAttributes = onDeviceAttributes;
+			this.terminal.onDeviceAttributes = this.terminalDeviceAttributesHandler;
+		}
 		this.beforeTerminalStart();
 		const session = startTerminalSession(
 			this.terminal,
@@ -1102,21 +1106,24 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		this.timedOutOsc11BackgroundReplies = 0;
 		try {
-			// No progress state outlives the TUI: nothing would clear it. The next start shows it again.
-			this.stopTerminalProgressKeepalive();
-			if (this.terminalProgressShown !== undefined) {
-				this.terminalProgressShown = undefined;
-				this.terminal.write(terminalProgressSequence(undefined));
+			try {
+				// No progress state outlives the TUI: nothing would clear it. The next start shows it again.
+				this.stopTerminalProgressKeepalive();
+				if (this.terminalProgressShown !== undefined) {
+					this.terminalProgressShown = undefined;
+					this.terminal.write(terminalProgressSequence(undefined));
+				}
+				if (this.terminalColorSchemeNotificationsEnabled) {
+					this.terminal.write("\x1b[?2031l");
+				}
+				// The next program runs in the process's directory, not the reported one.
+				this.restoreWorkingDirectory();
+				this.beforeTerminalStop(options);
+				this.terminal.showCursor();
+			} finally {
+				// Even if a restore write failed, a restart needs a fresh keyboard negotiation.
+				this.terminal.stop();
 			}
-			if (this.terminalColorSchemeNotificationsEnabled) {
-				this.terminal.write("\x1b[?2031l");
-			}
-			// The shell (or the next program) runs in the process's directory, not the reported one. The next start reports it
-			// again.
-			this.restoreWorkingDirectory();
-			this.beforeTerminalStop(options);
-			this.terminal.showCursor();
-			this.terminal.stop();
 			if (this.terminal.onDeviceAttributes === this.terminalDeviceAttributesHandler) {
 				if (this.previousTerminalDeviceAttributes) {
 					this.terminal.onDeviceAttributes = this.previousTerminalDeviceAttributes;
