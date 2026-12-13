@@ -6,7 +6,7 @@ type Ownership =
 	| "active"
 	| "shuttingDown"
 	| "stopped"
-	| { phase: "draining" | "handedOff"; controller: AbortController };
+	| { phase: "draining" | "handedOff" | "restarting"; controller: AbortController };
 
 export interface TerminalHandoff {
 	readonly signal: AbortSignal;
@@ -18,9 +18,11 @@ export interface TerminalHandoff {
 export class TerminalLifecycle {
 	private owner: Ownership = "active";
 	private readonly renderer: () => Renderer;
+	private readonly onRestartFailure: ((error: unknown) => void) | undefined;
 
-	constructor(renderer: () => Renderer) {
+	constructor(renderer: () => Renderer, onRestartFailure?: (error: unknown) => void) {
 		this.renderer = renderer;
+		this.onRestartFailure = onRestartFailure;
 	}
 
 	get active(): boolean {
@@ -45,13 +47,31 @@ export class TerminalLifecycle {
 	}
 
 	private resume(ui: Renderer, owner: Ownership): void {
-		if (this.owner !== owner) return;
-		try {
+		if (this.owner !== owner || typeof owner !== "object") return;
+		// Consume the handoff before start can synchronously dispatch input.
+		const restarting = { phase: "restarting", controller: owner.controller } as const;
+		this.owner = restarting;
+		const start = () => {
 			ui.start();
-			if (this.owner === owner) ui.requestRender(true);
-		} finally {
-			// Startup can throw after reattaching input. Consume the claim even then.
-			if (this.owner === owner) this.owner = "active";
+			if (this.owner !== restarting) return;
+			this.owner = "active";
+			ui.requestRender(true);
+		};
+		try {
+			start();
+		} catch (error) {
+			if (this.owner !== restarting) throw error;
+			// A failed start may have rolled stdin back or left a partial listener.
+			// Tear down that activation before attempting one clean attachment.
+			try {
+				ui.stop({ preserveScreen: true });
+				if (this.owner === restarting) start();
+			} catch (failure) {
+				if (this.owner !== restarting || !this.onRestartFailure) throw failure;
+				this.onRestartFailure(failure);
+				return;
+			}
+			throw error;
 		}
 	}
 

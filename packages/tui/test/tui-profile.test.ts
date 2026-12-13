@@ -7,6 +7,7 @@ import { join } from "node:path";
 import perfHooks, { createHistogram, performance } from "node:perf_hooks";
 import { describe, it, type TestContext } from "node:test";
 import {
+	CURSOR_MARKER,
 	createRenderFrame,
 	Editor,
 	flushTuiProfiles,
@@ -543,6 +544,35 @@ describe("TUI responsiveness profile", () => {
 			}
 		});
 	}
+
+	it("bounds a shell drain that joins an already running adapter release", async (t) => {
+		const { terminal, directory } = setup(t, false);
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const release = Promise.withResolvers<void>();
+		const drain = t.mock.method(terminal, "drainInput", () => release.promise);
+		ui.start();
+		const editor = prepareTuiHandoff(ui.terminal);
+		try {
+			assert.equal(drain.mock.callCount(), 1);
+			let finished = false;
+			const shell = ui.terminal.drainInput(100).then(() => {
+				finished = true;
+			});
+			t.mock.timers.tick(99);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(finished, false);
+			t.mock.timers.tick(1);
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.equal(finished, true);
+			await shell;
+			assert.equal(drain.mock.callCount(), 1);
+		} finally {
+			release.resolve();
+			await editor;
+			ui.stop();
+		}
+	});
 
 	it("waits for an in-flight custom editor release and shell quiet time without overlapping drains", async (t) => {
 		const { terminal, directory } = setup(t, false);
@@ -1235,6 +1265,56 @@ describe("TUI responsiveness profile", () => {
 		buffer.destroy();
 	});
 
+	it("keeps typing after a timed-out CSI separate from the original event on mismatch", (t) => {
+		const { directory } = setup(t);
+		const { send } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			for (const digit of ["3", "0"]) {
+				send("\x1b[");
+				t.mock.timers.tick(51);
+				send(digit);
+				send("x");
+			}
+			send("\x1b[");
+			t.mock.timers.tick(51);
+			send("3");
+			send("ny");
+			assert.equal(input.getValue(), "3x0xy");
+		} finally {
+			ui.stop();
+		}
+	});
+
+	it("keeps Kitty printable deduplication intact across a profiling reply", async (t) => {
+		const { directory, file } = setup(t);
+		const { send } = processStreams(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(new ProcessTerminal(), false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		ui.start();
+		try {
+			send("\x1b[64u");
+			send("@");
+			assert.equal(input.getValue(), "@");
+			send("\x1b[64u");
+			t.mock.timers.tick(250);
+			send("\x1b[0n");
+			send("@");
+			assert.equal(input.getValue(), "@@");
+		} finally {
+			ui.stop();
+		}
+		await flushTuiProfiles();
+		assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 1);
+	});
+
 	it("keeps split status replies out of focused input across timeouts and stdin replacement", (t) => {
 		const { directory } = setup(t);
 		const { send, queries } = processStreams(t);
@@ -1440,6 +1520,35 @@ describe("TUI responsiveness profile", () => {
 		assert.ok(!writes.mock.calls.some((call) => call.arguments[0] === "\x1b[5n"));
 	});
 
+	it("times regular frame cursor visibility writes separately from buffered movement", async (t) => {
+		const { terminal, directory, file } = setup(t);
+		let now = 0;
+		t.mock.method(performance, "now", () => now);
+		const ui = new TuiMainScreen(terminal, true, directory);
+		let line = "row";
+		ui.addChild({ render: () => createRenderFrame([line]), invalidate() {} });
+		ui.start();
+		try {
+			ui.renderNow();
+			t.mock.method(terminal, "hideCursor", () => {
+				now += 7;
+			});
+			t.mock.method(terminal, "showCursor", () => {
+				now += 5;
+			});
+			ui.renderNow(); // Same row, only hideCursor writes.
+			line += CURSOR_MARKER;
+			ui.renderNow(); // Position, then showCursor.
+		} finally {
+			ui.stop();
+		}
+		await flushTuiProfiles();
+		const sample = JSON.parse(readFileSync(file, "utf8"));
+		assert.equal(sample.totals.terminalWrites, 2);
+		assert.equal(sample.writeMs.count, 5);
+		assert.ok(Math.abs(sample.writeMs.max - 7) < 0.1);
+	});
+
 	it("measures the oldest coalesced scroll and focused input through frame completion, without recording content", async (t) => {
 		const { terminal, directory, file } = setup(t);
 		let now = 0;
@@ -1562,6 +1671,81 @@ describe("TUI responsiveness profile", () => {
 		assert.equal(sample.writeMs.count, 0);
 	});
 
+	it("separates custom replies from adjacent typing, including a split after typing", async (t) => {
+		const { terminal, directory, file } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			terminal.sendInput("\x1b[0nx");
+			t.mock.timers.tick(250);
+			terminal.sendInput("y\x1b[3");
+			terminal.sendInput("nz");
+			assert.equal(input.getValue(), "xyz");
+		} finally {
+			ui.stop();
+		}
+		await flushTuiProfiles();
+		assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 2);
+	});
+
+	it("does not count a custom terminal's pasted reply as a probe response", async (t) => {
+		const { terminal, directory, file } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		ui.start();
+		try {
+			t.mock.timers.tick(250);
+			terminal.sendInput("\x1b[200~");
+			terminal.sendInput("\x1b[0n");
+			terminal.sendInput("\x1b[201~");
+			assert.equal(input.getValue(), "\x1b[0n");
+			t.mock.timers.tick(250);
+			terminal.sendInput("\x1b[20");
+			terminal.sendInput("0~\x1b[3n\x1b[201");
+			terminal.sendInput("~\x1b[0nx");
+			assert.equal(input.getValue(), "\x1b[0n\x1b[3nx");
+		} finally {
+			ui.stop();
+		}
+		await flushTuiProfiles();
+		assert.equal(JSON.parse(readFileSync(file, "utf8")).terminalRttMs.count, 1);
+	});
+
+	it("protects a custom paste split before the first probe or immediately after a reply", (t) => {
+		const { terminal, directory } = setup(t);
+		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+		const writes = t.mock.method(terminal, "write", (_data: string) => {});
+		const queries = () => writes.mock.calls.filter((call) => call.arguments[0] === "\x1b[5n").length;
+		const ui = new TuiMainScreen(terminal, false, directory);
+		const input = new Input();
+		ui.setFocus(input);
+		ui.start();
+		try {
+			t.mock.timers.tick(249);
+			terminal.sendInput("\x1b[20");
+			t.mock.timers.tick(1);
+			assert.equal(queries(), 0);
+			terminal.sendInput("0~");
+			terminal.sendInput("\x1b[0n");
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 0);
+			terminal.sendInput("\x1b[201~");
+			t.mock.timers.tick(250);
+			assert.equal(queries(), 1);
+			terminal.sendInput("\x1b[0nx\x1b[20");
+			terminal.sendInput("0~\x1b[3n\x1b[201~y");
+			assert.equal(input.getValue(), "\x1b[0nx\x1b[3ny");
+		} finally {
+			ui.stop();
+		}
+	});
+
 	it("keeps custom terminal replies split past the buffer timeout out of focused input", async (t) => {
 		const { terminal, directory, file } = setup(t);
 		t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
@@ -1619,10 +1803,17 @@ describe("TUI responsiveness profile", () => {
 		ui.stop();
 		ui.start();
 		try {
+			stale("\x1b[200~"); // An old paste must not capture the current renderer's reply.
+			terminal.sendInput("\x1b[0n");
+			assert.deepEqual(seen, []);
+			t.mock.timers.tick(250);
 			for (const key of "\x1b[0") terminal.sendInput(key);
 			stale("late");
 			terminal.sendInput("q");
 			assert.deepEqual(seen.splice(0), ["\x1b", "[", "0", "q"]);
+			for (const key of "\x1b[2") terminal.sendInput(key);
+			t.mock.timers.tick(51);
+			assert.deepEqual(seen.splice(0), ["\x1b", "[", "2"]);
 			terminal.sendInput("\x1b\x1b");
 			t.mock.timers.tick(65);
 			for (const key of "[0nx") terminal.sendInput(key);

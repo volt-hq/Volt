@@ -575,7 +575,14 @@ export class InteractiveMode {
 	/** The live state of the conversation the TUI shows: extension panels and title, notices, dialogs, and approvals. */
 	private readonly liveView: TuiLiveView;
 	private renderer: TuiMainScreen | TuiAltScreen;
-	private readonly terminalLifecycle = new TerminalLifecycle(() => this.renderer);
+	private readonly terminalLifecycle = new TerminalLifecycle(
+		() => this.renderer,
+		(error) => {
+			void this.handleFatalRuntimeError("Volt could not restart the terminal", error, {
+				unsentDraft: this.editor.getText(),
+			});
+		},
+	);
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private sessionRenderSuspension: RenderSuspensionLease | undefined;
@@ -743,8 +750,8 @@ export class InteractiveMode {
 	private shutdownRequested = false;
 	private turnDoneAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 
-	/** The conversation the TUI shows lost its log, and the TUI is exiting. */
-	private endingLostSession = false;
+	/** Saved before disposal so whichever path owns shutdown can return the draft. */
+	private endingLostSession: { unsentDraft: string } | undefined;
 	/**
 	 * Set once the user explicitly picks a theme this session; daemon
 	 * theme_snapshot broadcasts and extensions' `set_theme` directives then
@@ -2593,14 +2600,16 @@ export class InteractiveMode {
 		options?: { unsentDraft?: string },
 	): Promise<never> {
 		const message = error instanceof Error ? error.message : String(error);
-		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
-		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
-		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
-		try {
-			await this.finish();
-		} catch {
-			// Terminal cleanup must not hide the original failure or the user's only copy of the draft.
+		if (!this.isShuttingDown) {
+			this.showError(`${prefix}: ${message}`);
+			// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
+			this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
+			try {
+				await this.finish();
+			} catch {
+				// Terminal cleanup must not hide the original failure or the user's only copy of the draft.
+			}
 		}
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
@@ -4005,20 +4014,21 @@ export class InteractiveMode {
 	 */
 	private async endLostConversation(): Promise<void> {
 		if (this.isShuttingDown || this.endingLostSession) return;
-		this.endingLostSession = true;
+		this.endingLostSession = { unsentDraft: this.editor.getText() };
 		this.connector.stopServing();
-		const unsentDraft = this.editor.getText();
 		// Pending dialogs settle as dismissed, so no caller waits on UI that is gone.
 		this.resetExtensionUI();
 		await this.disposeRuntimeHost().catch(() => {});
 		// A signal or quit may have claimed shutdown while the transports closed.
-		// Only that owner can exit after restoring the terminal and flushing profiles.
-		if (this.isShuttingDown) return;
+		if (!this.isShuttingDown) await this.reportLostSession(this.endingLostSession);
+	}
+
+	private reportLostSession(draft: { unsentDraft: string }): Promise<never> {
 		const cause = this.lostCause?.message ?? "Its log could not be confirmed";
-		await this.handleFatalRuntimeError(
+		return this.handleFatalRuntimeError(
 			"Volt stopped this session because its saved state could not be confirmed",
 			new Error(`${cause}. Run volt again and /resume the session to continue from what was saved.`),
-			{ unsentDraft },
+			draft,
 		);
 	}
 
@@ -4550,7 +4560,7 @@ export class InteractiveMode {
 		await Promise.all([options?.fromSignal ? undefined : drainInput(), this.closeLspTrace().catch(() => {})]);
 		this.cleanupAllScratchDirectories();
 
-		if (options?.fromSignal) {
+		if (options?.fromSignal || this.endingLostSession) {
 			// Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
 			// (session_shutdown) BEFORE touching the terminal. Extension teardown
 			// such as removing sockets does not write to the tty, so it must not be
@@ -4558,11 +4568,19 @@ export class InteractiveMode {
 			// terminal. If the terminal is gone, the restore writes below emit EIO,
 			// which the stdout/stderr error handler turns into emergencyTerminalExit;
 			// the render loop is already idle, so this cannot hot-spin (see #4144).
-			await this.disposeRuntimeHost();
-			await rememberActiveProfile();
-			await drainInput();
+			// A lost session is already closing. Join disposal instead of querying
+			// the dying host for a normal quit hint, even on interactive quit.
+			try {
+				await this.disposeRuntimeHost();
+				await rememberActiveProfile();
+			} catch (error) {
+				if (!this.endingLostSession) throw error;
+			}
+			if (options?.fromSignal) await drainInput();
+			if (this.endingLostSession) this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
 			const exitCode = stopForExit();
 			await Promise.all([this.flushStdout(), flushTuiProfiles()]);
+			if (this.endingLostSession) return this.reportLostSession(this.endingLostSession);
 			process.exit(exitCode);
 		}
 

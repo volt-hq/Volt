@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import type { Component, RenderSuspensionLease, Terminal, TUI, TuiMode } from "@hansjm10/volt-tui";
 import {
 	Container,
@@ -201,7 +202,7 @@ describe("TerminalLifecycle", () => {
 					retry?.resume();
 					terminal.sendInput("c");
 					expect(seen).toEqual(["a", "c"]);
-					expect(terminal.startCount).toBe(3);
+					expect(terminal.startCount).toBe(4); // Initial, failed, clean recovery, subsequent handoff.
 				}
 			} finally {
 				vi.restoreAllMocks();
@@ -209,6 +210,69 @@ describe("TerminalLifecycle", () => {
 			}
 		},
 	);
+
+	it("recovers process stdin after a failed restart rolls back the Kitty query", async () => {
+		const stdin = new PassThrough();
+		vi.spyOn(process, "stdin", "get").mockReturnValue(stdin as unknown as typeof process.stdin);
+		vi.spyOn(process, "kill").mockReturnValue(true);
+		let failQuery = false;
+		vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+			if (failQuery && String(chunk).includes("\x1b[?u")) {
+				failQuery = false;
+				throw new Error("query failed");
+			}
+			return true;
+		});
+		const renderer = createInteractiveTui({ tuiMode: "regular", showHardwareCursor: false, logDirectory: "." });
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		const seen: string[] = [];
+		renderer.addInputListener((key) => {
+			seen.push(key);
+		});
+		try {
+			renderer.start();
+			const handoff = await lifecycle.acquire();
+			failQuery = true;
+			expect(() => handoff?.resume()).toThrow("query failed");
+			handoff?.resume();
+			expect(lifecycle.active).toBe(true);
+			expect(stdin.listenerCount("data")).toBe(1);
+			stdin.write("a");
+			expect(seen).toEqual(["a"]);
+		} finally {
+			renderer.stop();
+			vi.restoreAllMocks();
+			stdin.destroy();
+		}
+	});
+
+	it("reports a persistent restart failure once without marking a disconnected renderer active", async () => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "regular",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const fatal = vi.fn();
+		const lifecycle = new TerminalLifecycle(() => renderer, fatal);
+		renderer.start();
+		try {
+			const handoff = await lifecycle.acquire();
+			const error = new Error("stdin disconnected");
+			vi.spyOn(terminal, "start").mockImplementation(() => {
+				throw error;
+			});
+			handoff?.resume();
+			handoff?.resume();
+			expect(fatal).toHaveBeenCalledExactlyOnceWith(error);
+			expect(lifecycle.active).toBe(false);
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+		} finally {
+			vi.restoreAllMocks();
+			renderer.stop();
+		}
+	});
 
 	it("does not restart when shutdown takes ownership before the drain rejects", async () => {
 		const terminal = new RecordingTerminal();

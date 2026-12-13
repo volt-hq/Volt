@@ -93,42 +93,52 @@ describe("regression #525: interactive mode ends a conversation whose session lo
 		},
 	);
 
-	it("leaves exit to signal shutdown if it takes ownership during lost-session disposal", async () => {
-		const harness = await createTuiHarness();
-		harnesses.push(harness);
-		const { mode, terminal } = await harness.startMode();
-		const access = mode as unknown as TestAccess;
-		const disposal = Promise.withResolvers<void>();
-		const drained = Promise.withResolvers<void>();
-		const dispose = vi.spyOn(harness.connector, "dispose").mockReturnValue(disposal.promise);
-		const drain = vi.spyOn(terminal, "drainInput").mockReturnValue(drained.promise);
-		const stop = vi.spyOn(terminal, "stop");
-		const exited = new Error("exit intercepted");
-		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
-			throw exited;
-		});
-		const lost = access.endLostConversation();
-		const signal = access.shutdown({ fromSignal: true });
-		const finished = Promise.allSettled([lost, signal]);
-		try {
-			await vi.waitFor(() => expect(dispose).toHaveBeenCalledTimes(2));
-			disposal.resolve();
-			await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
-			expect(stop).not.toHaveBeenCalled();
-			expect(exit).not.toHaveBeenCalled();
-			drained.resolve();
-			await finished;
-			await expect(signal).rejects.toBe(exited);
-			await expect(lost).resolves.toBeUndefined();
-			expect(stop).toHaveBeenCalledOnce();
-			expect(exit).toHaveBeenCalledExactlyOnceWith(0);
-		} finally {
-			disposal.resolve();
-			drained.resolve();
-			await finished;
-			dispose.mockRestore();
-		}
-	});
+	it.each([true, false])(
+		"hands the lost-session error and draft to shutdown during disposal (signal=%s)",
+		async (fromSignal) => {
+			const harness = await createTuiHarness();
+			harnesses.push(harness);
+			const { mode, terminal } = await harness.startMode();
+			const access = mode as unknown as TestAccess;
+			const disposal = Promise.withResolvers<void>();
+			const drained = Promise.withResolvers<void>();
+			const dispose = vi.spyOn(harness.connector, "dispose").mockReturnValue(disposal.promise);
+			const drain = vi.spyOn(terminal, "drainInput").mockReturnValue(drained.promise);
+			const stop = vi.spyOn(terminal, "stop");
+			const exited = new Error("exit intercepted");
+			const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+				throw exited;
+			});
+			const stderr = vi.spyOn(process.stderr, "write").mockReturnValue(true);
+			access.editor.setText("original unsent draft");
+			const lost = access.endLostConversation();
+			access.editor.setText("");
+			const signal = access.shutdown({ fromSignal });
+			const finished = Promise.allSettled([lost, signal]);
+			try {
+				if (fromSignal) await vi.waitFor(() => expect(dispose).toHaveBeenCalledTimes(2));
+				disposal.resolve();
+				await vi.waitFor(() => expect(drain).toHaveBeenCalledOnce());
+				expect(stop).not.toHaveBeenCalled();
+				expect(exit).not.toHaveBeenCalled();
+				drained.resolve();
+				await finished;
+				await expect(signal).rejects.toBe(exited);
+				await expect(lost).resolves.toBeUndefined();
+				expect(stop).toHaveBeenCalledOnce();
+				expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+				const output = stderr.mock.calls.map(([chunk]) => chunk).join("");
+				expect(output).toContain(FATAL_PREFIX);
+				expect(output).toContain("/resume");
+				expect(output.split("\noriginal unsent draft\n")).toHaveLength(2);
+			} finally {
+				disposal.resolve();
+				drained.resolve();
+				await finished;
+				dispose.mockRestore();
+			}
+		},
+	);
 
 	it("crashes on a plain uncaught exception", async () => {
 		const { access, exit } = await fixture();

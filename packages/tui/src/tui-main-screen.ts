@@ -9,6 +9,7 @@ import {
 } from "./render-frame.ts";
 import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { tuiProfiles } from "./tui-profile.ts";
 import { visibleWidth } from "./utils.ts";
 
 function isTermuxSession(): boolean {
@@ -821,7 +822,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 */
 	private positionHardwareCursor(cursorPos: { row: number; col: number } | null, totalLines: number): void {
 		if (totalLines <= 0) {
-			this.terminal.hideCursor();
+			this.writeCursorVisibility(false);
 			return;
 		}
 
@@ -836,7 +837,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		if (buffer) this.writeRenderBuffer(buffer);
 		this.hardwareCursorRow = targetRow;
-		if (cursorPos && this.getShowHardwareCursor()) this.terminal.showCursor();
+		this.writeCursorVisibility(cursorPos !== null && this.getShowHardwareCursor());
+	}
+
+	private writeCursorVisibility(visible: boolean): void {
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
+		if (visible) this.terminal.showCursor();
 		else this.terminal.hideCursor();
+		profile?.wrote(start);
 	}
 }
