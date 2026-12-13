@@ -63,6 +63,7 @@ import {
 	CombinedAutocompleteProvider,
 	type Component,
 	Container,
+	flushTuiProfiles,
 	fuzzyFilter,
 	HStack,
 	isKeyRelease,
@@ -71,6 +72,7 @@ import {
 	Loader,
 	Markdown,
 	ProcessTerminal,
+	prepareTuiHandoff,
 	renderStyledText,
 	Spacer,
 	sanitizeText,
@@ -210,6 +212,7 @@ import {
 	MAX_PROMPT_IMAGE_ATTACHMENTS,
 	mayAttachImages,
 } from "./prompt-image-attachments.ts";
+import { TerminalLifecycle } from "./terminal-handoff.ts";
 import { terminalTitle } from "./terminal-title.ts";
 import { createClientIntentSink } from "./ui-node/intents.ts";
 import { PanelFocus, UiPanels } from "./ui-node/panels.ts";
@@ -572,6 +575,14 @@ export class InteractiveMode {
 	/** The live state of the conversation the TUI shows: extension panels and title, notices, dialogs, and approvals. */
 	private readonly liveView: TuiLiveView;
 	private renderer: TuiMainScreen | TuiAltScreen;
+	private readonly terminalLifecycle = new TerminalLifecycle(
+		() => this.renderer,
+		(error) => {
+			void this.handleFatalRuntimeError("Volt could not restart the terminal", error, {
+				unsentDraft: this.editor.getText(),
+			});
+		},
+	);
 	private ui: TUI;
 	private mainScreenRenderState: TuiMainScreenRenderState | undefined;
 	private sessionRenderSuspension: RenderSuspensionLease | undefined;
@@ -615,6 +626,8 @@ export class InteractiveMode {
 	/** The full-screen loading animation: while the TUI starts, moves to a new session, or reloads. */
 	private readonly loadingScreen: LoadingScreenComponent;
 	private readonly loadingView: ActiveViewDescriptor;
+	/** The loader can remain on the main screen until the next completed frame replaces it. */
+	private loadingFrame: number | undefined;
 	/** The load the loading screen shows for, with when it showed: none while it does not show. */
 	private loading: { readonly since: number } | undefined;
 	private planStatus: PlanStatusComponent;
@@ -737,8 +750,8 @@ export class InteractiveMode {
 	private shutdownRequested = false;
 	private turnDoneAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
 
-	/** The conversation the TUI shows lost its log, and the TUI is exiting. */
-	private endingLostSession = false;
+	/** Saved before disposal so whichever path owns shutdown can return the draft. */
+	private endingLostSession: { unsentDraft: string } | undefined;
 	/**
 	 * Set once the user explicitly picks a theme this session; daemon
 	 * theme_snapshot broadcasts and extensions' `set_theme` directives then
@@ -1174,13 +1187,14 @@ export class InteractiveMode {
 	}
 
 	async init(): Promise<void> {
-		if (this.isInitialized) return;
+		if (this.isInitialized || !this.terminalLifecycle.active) return;
 
 		this.registerSignalHandlers();
 
 		// Ensure fd and rg are available (downloads if missing, adds to PATH via getBinDir)
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands
 		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
+		if (!this.terminalLifecycle.active) return;
 		this.fdPath = fdPath;
 
 		// The loading screen shows until the conversation does. The editor keeps the keyboard, so what is
@@ -1429,7 +1443,7 @@ export class InteractiveMode {
 		} catch (error) {
 			const cleanupErrors: unknown[] = [];
 			try {
-				this.stop();
+				await this.finish();
 			} catch (cleanupError) {
 				cleanupErrors.push(cleanupError);
 			}
@@ -2586,11 +2600,17 @@ export class InteractiveMode {
 		options?: { unsentDraft?: string },
 	): Promise<never> {
 		const message = error instanceof Error ? error.message : String(error);
-		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
-		// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
-		this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
-		this.stop();
+		if (!this.isShuttingDown) {
+			this.showError(`${prefix}: ${message}`);
+			// The terminal keeps the failure for the user to find, rather than clearing Volt's status.
+			this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
+			try {
+				await this.finish();
+			} catch {
+				// Terminal cleanup must not hide the original failure or the user's only copy of the draft.
+			}
+		}
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
 		process.stderr.write(`${prefix}: ${message}\n`);
@@ -3329,10 +3349,10 @@ export class InteractiveMode {
 				return;
 			}
 
-			let settled = false;
+			const dialog = new AbortController();
 			const settle = (value: string | undefined) => {
-				if (settled) return;
-				settled = true;
+				if (dialog.signal.aborted) return;
+				dialog.abort();
 				opts?.signal?.removeEventListener("abort", dismiss);
 				this.pendingExtensionDialogs.delete(dismiss);
 				this.hideExtensionEditor();
@@ -3351,6 +3371,7 @@ export class InteractiveMode {
 				prefill,
 				(value) => settle(value),
 				dismiss,
+				(editor) => this.openExternalEditor(editor, dialog.signal),
 			);
 
 			this.activateView(this.createDedicatedView(this.extensionEditor), this.extensionEditor);
@@ -3520,7 +3541,7 @@ export class InteractiveMode {
 		// Register app action handlers
 		this.defaultEditor.onAction("app.clear", () => this.handleCtrlC());
 		this.defaultEditor.onCtrlD = () => this.handleCtrlD();
-		this.defaultEditor.onAction("app.suspend", () => this.handleCtrlZ());
+		this.defaultEditor.onAction("app.suspend", () => this.runKeyAction(() => this.handleCtrlZ()));
 		this.defaultEditor.onAction("app.thinking.cycle", () => this.runKeyAction(() => this.cycleThinkingLevel()));
 		this.defaultEditor.onAction("app.mode.toggle", () => this.runKeyAction(() => this.toggleAgentMode()));
 		this.defaultEditor.onAction("app.model.cycleForward", () => this.runKeyAction(() => this.cycleModel("forward")));
@@ -3993,17 +4014,21 @@ export class InteractiveMode {
 	 */
 	private async endLostConversation(): Promise<void> {
 		if (this.isShuttingDown || this.endingLostSession) return;
-		this.endingLostSession = true;
+		this.endingLostSession = { unsentDraft: this.editor.getText() };
 		this.connector.stopServing();
-		const unsentDraft = this.editor.getText();
 		// Pending dialogs settle as dismissed, so no caller waits on UI that is gone.
 		this.resetExtensionUI();
 		await this.disposeRuntimeHost().catch(() => {});
+		// A signal or quit may have claimed shutdown while the transports closed.
+		if (!this.isShuttingDown) await this.reportLostSession(this.endingLostSession);
+	}
+
+	private reportLostSession(draft: { unsentDraft: string }): Promise<never> {
 		const cause = this.lostCause?.message ?? "Its log could not be confirmed";
-		await this.handleFatalRuntimeError(
+		return this.handleFatalRuntimeError(
 			"Volt stopped this session because its saved state could not be confirmed",
 			new Error(`${cause}. Run volt again and /resume the session to continue from what was saved.`),
-			{ unsentDraft },
+			draft,
 		);
 	}
 
@@ -4459,12 +4484,9 @@ export class InteractiveMode {
 		});
 	}
 
-	/**
-	 * Gracefully shutdown the agent.
-	 * Stops the TUI before emitting shutdown events so extension UI cleanup cannot
-	 * repaint the final frame while the process is exiting.
-	 */
-	private isShuttingDown = false;
+	private get isShuttingDown(): boolean {
+		return this.terminalLifecycle.closing;
+	}
 
 	/**
 	 * Let go of the TUI's conversation through its connector: a daemon
@@ -4497,8 +4519,10 @@ export class InteractiveMode {
 	}
 
 	private async shutdown(options?: { fromSignal?: boolean }): Promise<void> {
-		if (this.isShuttingDown) return;
-		this.isShuttingDown = true;
+		if (!this.terminalLifecycle.beginShutdown()) return;
+		// Stop independent writers before the first await. Even a keyboard-mode
+		// restore can fail on a disconnected terminal, so defer that to the drain.
+		if (options?.fromSignal) this.renderer.quiesceForShutdown();
 		this.connector.stopServing();
 		this.dismissWorkInspector?.();
 		// Keep signal handlers registered until terminal cleanup has completed.
@@ -4509,10 +4533,34 @@ export class InteractiveMode {
 			this.settingsManager.rememberActiveProfile();
 			await this.settingsManager.flush();
 		};
-		await this.closeLspTrace().catch(() => {});
+		const drainInput = async () => {
+			try {
+				await this.ui.terminal.drainInput(1000);
+			} catch {
+				// Input may already be revoked. Still stop the TUI and finish shutdown.
+			}
+		};
+		const stopForExit = () => {
+			try {
+				this.stop();
+				return 0;
+			} catch {
+				// A final frame or a retried restore can fail. Ensure the renderer gets
+				// to release stdin even if stop() failed before reaching it.
+				if (this.isInitialized) {
+					try {
+						this.ui.stop({ preserveScreen: true });
+					} catch {}
+				}
+				return 1;
+			}
+		};
+		// A confirmed quit owns this turn's remaining input. Drain late key releases
+		// while closing traces, but don't write to a dying terminal before host disposal.
+		await Promise.all([options?.fromSignal ? undefined : drainInput(), this.closeLspTrace().catch(() => {})]);
 		this.cleanupAllScratchDirectories();
 
-		if (options?.fromSignal) {
+		if (options?.fromSignal || this.endingLostSession) {
 			// Signal-triggered shutdown (SIGTERM/SIGHUP). Emit extension cleanup
 			// (session_shutdown) BEFORE touching the terminal. Extension teardown
 			// such as removing sockets does not write to the tty, so it must not be
@@ -4520,20 +4568,25 @@ export class InteractiveMode {
 			// terminal. If the terminal is gone, the restore writes below emit EIO,
 			// which the stdout/stderr error handler turns into emergencyTerminalExit;
 			// the render loop is already idle, so this cannot hot-spin (see #4144).
-			await this.disposeRuntimeHost();
-			await rememberActiveProfile();
-			await this.ui.terminal.drainInput(1000);
-			this.stop();
-			await this.flushStdout();
-			process.exit(0);
+			// A lost session is already closing. Join disposal instead of querying
+			// the dying host for a normal quit hint, even on interactive quit.
+			try {
+				await this.disposeRuntimeHost();
+				await rememberActiveProfile();
+			} catch (error) {
+				if (!this.endingLostSession) throw error;
+			}
+			if (options?.fromSignal) await drainInput();
+			if (this.endingLostSession) this.exitProgramStatus = { state: "error", app: PROGRAM_STATUS_APP };
+			const exitCode = stopForExit();
+			await Promise.all([this.flushStdout(), flushTuiProfiles()]);
+			if (this.endingLostSession) return this.reportLostSession(this.endingLostSession);
+			process.exit(exitCode);
 		}
 
 		// Interactive quit (Ctrl+D, Ctrl+C, /quit, extension shutdown()). Stop the
 		// TUI before emitting shutdown events so extension UI cleanup cannot repaint
 		// the final frame while the process is exiting.
-		// Drain any in-flight Kitty key release events before stopping.
-		// This prevents escape sequences from leaking to the parent shell over slow SSH.
-		await this.ui.terminal.drainInput(1000);
 		// Where the conversation's log lives, read while its host still serves it, and its settings profile: the resume
 		// hint names both.
 		const info = this.connected ? await this.sessions.info().catch(() => undefined) : undefined;
@@ -4541,8 +4594,12 @@ export class InteractiveMode {
 
 		// The user quit: the terminal has nothing to resume. A signal (the terminal ending) and a crash leave the record.
 		this.programResumeFinal = true;
-		this.ui.setProgramResume(undefined);
-		this.stop();
+		try {
+			this.ui.setProgramResume(undefined);
+		} catch {
+			// Clearing the resume hint is best-effort; stdin still needs restoring.
+		}
+		const exitCode = stopForExit();
 		await this.disposeRuntimeHost();
 		await rememberActiveProfile();
 
@@ -4552,12 +4609,12 @@ export class InteractiveMode {
 			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}
 
-		await this.flushStdout();
-		process.exit(0);
+		await Promise.all([this.flushStdout(), flushTuiProfiles()]);
+		process.exit(exitCode);
 	}
 
 	private emergencyTerminalExit(): never {
-		this.isShuttingDown = true;
+		this.terminalLifecycle.stop();
 		this.unregisterSignalHandlers();
 		killTrackedDetachedChildren();
 		// The host closes the language server traces as the process exits.
@@ -4579,10 +4636,9 @@ export class InteractiveMode {
 	 * paste / Kitty / modifyOtherKeys sequences.
 	 */
 	private uncaughtCrash(error: Error): never {
-		if (this.isShuttingDown) {
+		if (!this.terminalLifecycle.beginShutdown()) {
 			process.exit(1);
 		}
-		this.isShuttingDown = true;
 		try {
 			this.unregisterSignalHandlers();
 		} catch {}
@@ -4669,11 +4725,14 @@ export class InteractiveMode {
 		this.signalCleanupHandlers = [];
 	}
 
-	private handleCtrlZ(): void {
+	private async handleCtrlZ(): Promise<void> {
 		if (process.platform === "win32") {
 			this.showStatus("Suspend to background is not supported on Windows");
 			return;
 		}
+
+		const handoff = await this.terminalLifecycle.acquire();
+		if (!handoff || handoff.signal.aborted) return;
 
 		// Keep the event loop alive while suspended. Without this, stopping the TUI
 		// can leave Node with no ref'ed handles, causing the process to exit on fg
@@ -4685,23 +4744,22 @@ export class InteractiveMode {
 		const ignoreSigint = () => {};
 		process.on("SIGINT", ignoreSigint);
 
-		// Set up handler to restore TUI when resumed
-		process.once("SIGCONT", () => {
+		// Shutdown also owns cleanup if SIGCONT never arrives.
+		const resume = () => {
 			clearInterval(suspendKeepAlive);
 			process.removeListener("SIGINT", ignoreSigint);
-			this.ui.start();
-			this.ui.requestRender(true);
-		});
+			process.removeListener("SIGCONT", resume);
+			handoff.signal.removeEventListener("abort", resume);
+			handoff.resume();
+		};
+		handoff.signal.addEventListener("abort", resume, { once: true });
+		process.once("SIGCONT", resume);
 
 		try {
-			// Stop the TUI (restore terminal to normal mode without printing a fullscreen transcript).
-			this.ui.stop({ preserveScreen: this.ui.mode === "fullscreen" });
-
 			// Send SIGTSTP to process group (pid=0 means all processes in group)
 			process.kill(0, "SIGTSTP");
 		} catch (error) {
-			clearInterval(suspendKeepAlive);
-			process.removeListener("SIGINT", ignoreSigint);
+			resume();
 			throw error;
 		}
 	}
@@ -5184,21 +5242,28 @@ export class InteractiveMode {
 		this.showStatus(`Finished turns: ${this.finishedTurnsExpanded ? "expanded" : "collapsed"}`);
 	}
 
-	private async openExternalEditor(): Promise<void> {
+	private async openExternalEditor(editor: EditorComponent = this.editor, signal?: AbortSignal): Promise<void> {
 		const editorCommand = externalEditorCommand();
 		if (!editorCommand) {
-			this.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
+			if (editor === this.editor)
+				this.showWarning("No editor configured. Set $VISUAL or $EDITOR environment variable.");
 			return;
 		}
 
-		const currentText = this.editor.getExpandedText?.() ?? this.editor.getText();
-		// The draft directory is tracked so shutdown removes it if the editor is still open.
-		const edited = await editInExternalEditor(this.ui, editorCommand, currentText, {
-			create: () => this.createScratchDirectory("volt-editor-"),
-			remove: (directoryPath) => this.removeScratchDirectory(directoryPath),
-		});
+		const currentText = editor.getExpandedText?.() ?? editor.getText();
+		// Track both prompt and extension drafts for cleanup even if the child is still open.
+		const edited = await editInExternalEditor(
+			this.terminalLifecycle,
+			editorCommand,
+			currentText,
+			{
+				create: () => this.createScratchDirectory("volt-editor-"),
+				remove: (directoryPath) => this.removeScratchDirectory(directoryPath),
+			},
+			signal,
+		);
 		// When the editor did not exit cleanly, the original text stays.
-		if (edited !== undefined) this.editor.setText(edited);
+		if (edited !== undefined && !this.isShuttingDown && !signal?.aborted) editor.setText(edited);
 	}
 
 	// =========================================================================
@@ -5333,8 +5398,15 @@ export class InteractiveMode {
 			this.ui.stop({ exitTranscript: (width) => this.chatContainer.frames(width) });
 			return;
 		}
-		if (this.activeView === this.loadingView && this.renderer instanceof TuiMainScreen) {
-			// The main screen keeps its last frame: the conversation, not the loading screen that filled it.
+		if (
+			this.renderer instanceof TuiMainScreen &&
+			(this.activeView === this.loadingView || this.loadingFrame === this.renderer.getRenderMetrics().frames)
+		) {
+			// A resize or shutdown may have deferred the replacement, and leaving the
+			// conversation may have suspended it again. Release only the session's lease;
+			// signal shutdown still defers this explicit frame until terminal restoration.
+			this.sessionRenderSuspension?.release();
+			this.sessionRenderSuspension = undefined;
 			this.activateView(this.conversationView, null, false);
 			this.renderer.resetViewportOnNextRender();
 			this.renderer.renderNow();
@@ -5394,7 +5466,7 @@ export class InteractiveMode {
 	private switchTuiMode(mode: TuiMode, startRenderer = true): boolean {
 		const previousUi = this.renderer;
 		if (mode === previousUi.mode) return true;
-		if (previousUi.hasOverlayEntries) return false;
+		if (previousUi.hasOverlayEntries || (startRenderer && !this.terminalLifecycle.active)) return false;
 
 		const focus = previousUi.getFocusedComponent();
 		const terminal = previousUi.terminal;
@@ -5425,6 +5497,7 @@ export class InteractiveMode {
 		const nextSuspension = previousSuspension ? nextUi.suspendRendering() : undefined;
 
 		this.renderer = nextUi;
+		this.loadingFrame = undefined;
 		this.options.tuiMode = mode;
 		this.activateView(this.activeView, focus, false);
 		nextUi.invalidate();
@@ -5452,7 +5525,12 @@ export class InteractiveMode {
 		if (focus === this.workInspector) focus = this.editor;
 		this.dismissWorkInspector?.();
 		// The main screen writes the conversation's finished rows to scrollback, whichever view shows.
-		if (this.renderer instanceof TuiMainScreen) this.renderer.setScrollback(this.mainView);
+		if (this.renderer instanceof TuiMainScreen) {
+			this.renderer.setScrollback(this.mainView);
+			if (this.activeView === this.loadingView && view !== this.loadingView) {
+				this.loadingFrame = this.renderer.getRenderMetrics().frames;
+			}
+		}
 		this.ui.clear();
 		for (const component of view.regularComponents) this.ui.addChild(component);
 		if (isViewportTUI(this.ui)) this.ui.setLayoutRoot(view.fullscreenRoot);
@@ -8268,11 +8346,27 @@ export class InteractiveMode {
 		}
 	}
 
+	/** Controlled exits outside shutdown(), which already drains Kitty key releases. */
+	async finish(): Promise<void> {
+		if (!this.terminalLifecycle.beginShutdown()) return;
+		try {
+			if (this.isInitialized) await prepareTuiHandoff(this.ui.terminal);
+		} finally {
+			this.stop();
+			await flushTuiProfiles();
+		}
+	}
+
 	stop(fullscreenExitOutput = this.settingsManager.getFullscreenExitOutput()): void {
+		this.terminalLifecycle.stop();
 		// What the terminal keeps of Volt once it stops: nothing when it quits, the error when it fails.
 		if (!this.programStatusFinal) {
-			this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
 			this.programStatusFinal = true;
+			try {
+				this.reportProgramStatus(this.settingsManager.getProgramStatus() ? this.exitProgramStatus : undefined);
+			} catch {
+				// A failed status write must not prevent renderer and input cleanup.
+			}
 		}
 		this.dismissWorkInspector?.();
 		this.stopWorkTicker();

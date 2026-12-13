@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import type { Component, RenderSuspensionLease, Terminal, TUI, TuiMode } from "@hansjm10/volt-tui";
 import {
 	Container,
@@ -17,6 +18,7 @@ import {
 	createInteractiveTuiReference,
 	InteractiveMode,
 } from "../src/modes/interactive/interactive-mode.ts";
+import { TerminalLifecycle } from "../src/modes/interactive/terminal-handoff.ts";
 
 class RecordingTerminal extends VirtualTerminal implements Terminal {
 	readonly writes: string[] = [];
@@ -38,6 +40,297 @@ class RecordingTerminal extends VirtualTerminal implements Terminal {
 		super.stop();
 	}
 }
+
+describe("TerminalLifecycle", () => {
+	it.each(["throw", "reject"])("restores input and permits a retry after a drain failure (%s)", async (failure) => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "regular",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		const seen: string[] = [];
+		renderer.addInputListener((key) => {
+			seen.push(key);
+		});
+		const detach = terminal.drainInput.bind(terminal);
+		const drain = vi.spyOn(terminal, "drainInput").mockImplementationOnce(() => {
+			if (failure === "throw") throw new Error("drain failed");
+			return detach().then(() => {
+				throw new Error("drain failed");
+			});
+		});
+		renderer.start();
+		try {
+			await expect(lifecycle.acquire()).rejects.toThrow("drain failed");
+			terminal.sendInput("a");
+			expect(seen).toEqual(["a"]);
+			const retry = await lifecycle.acquire();
+			expect(drain).toHaveBeenCalledTimes(2);
+			terminal.sendInput("b");
+			retry?.resume();
+			terminal.sendInput("c");
+			expect(seen).toEqual(["a", "c"]);
+		} finally {
+			renderer.stop();
+			drain.mockRestore();
+		}
+	});
+
+	it.each(["progress reset", "adapter stop", "fullscreen exit", "shutdown"])(
+		"recovers a failed handoff during %s unless closing",
+		async (failure) => {
+			const terminal = new RecordingTerminal();
+			const renderer = createInteractiveTui({
+				tuiMode: "fullscreen",
+				showHardwareCursor: false,
+				logDirectory: ".",
+				terminal,
+			});
+			const lifecycle = new TerminalLifecycle(() => renderer);
+			const seen: string[] = [];
+			renderer.addInputListener((key) => {
+				seen.push(key);
+			});
+			const attributes = vi.fn();
+			const focus = vi.fn();
+			renderer.terminal.onDeviceAttributes = attributes;
+			terminal.onFocusChange = focus;
+			renderer.start();
+			renderer.setTerminalProgress("indeterminate");
+			const shutdown = failure === "shutdown";
+			const sequence = failure === "progress reset" ? "\x1b]9;4;0;" : "\x1b[?1049l";
+			const error = new Error(`${failure} failed`);
+			const stop = terminal.stop.bind(terminal);
+			const write = terminal.write.bind(terminal);
+			const fault =
+				failure === "adapter stop"
+					? vi.spyOn(terminal, "stop").mockImplementationOnce(() => {
+							stop();
+							throw error;
+						})
+					: vi.spyOn(terminal, "write").mockImplementation((data) => {
+							if (data.includes(sequence)) {
+								if (shutdown) lifecycle.beginShutdown();
+								throw error;
+							}
+							write(data);
+						});
+			try {
+				await expect(lifecycle.acquire()).rejects.toBe(error);
+				fault.mockRestore();
+				terminal.sendInput("a");
+				expect(seen).toEqual(shutdown ? [] : ["a"]);
+				expect(lifecycle.active).toBe(!shutdown);
+				expect(terminal.startCount).toBe(shutdown ? 1 : 2);
+				if (!shutdown) {
+					renderer.terminal.onDeviceAttributes?.([1]);
+					expect(attributes).toHaveBeenCalledExactlyOnceWith([1]);
+					terminal.setFocus(true);
+					expect(focus).toHaveBeenCalledExactlyOnceWith(true);
+					await terminal.waitForRender();
+					expect(renderer.getRenderMetrics().frames).toBeGreaterThan(0);
+					const retry = await lifecycle.acquire();
+					expect(retry).toBeDefined();
+					retry?.resume();
+				}
+			} finally {
+				fault.mockRestore();
+				renderer.stop({ preserveScreen: true });
+			}
+		},
+	);
+
+	it.each(["resume", "drain recovery", "shutdown", "cursor", "adapter start"])(
+		"releases a failed restart claim during %s",
+		async (path) => {
+			const terminal = new RecordingTerminal();
+			const renderer = createInteractiveTui({
+				tuiMode: "regular",
+				showHardwareCursor: false,
+				logDirectory: ".",
+				terminal,
+			});
+			const lifecycle = new TerminalLifecycle(() => renderer);
+			const seen: string[] = [];
+			renderer.addInputListener((data) => {
+				seen.push(data);
+			});
+			renderer.start();
+			renderer.setTerminalProgress("indeterminate");
+			const failure = new Error("restart failed");
+			if (path === "cursor") {
+				vi.spyOn(terminal, "hideCursor").mockImplementationOnce(() => {
+					throw failure;
+				});
+			} else if (path === "adapter start") {
+				const start = terminal.start.bind(terminal);
+				vi.spyOn(terminal, "start").mockImplementationOnce((...args) => {
+					start(...args);
+					throw failure;
+				});
+			} else {
+				const write = terminal.write.bind(terminal);
+				const fault = vi.spyOn(terminal, "write").mockImplementation((data) => {
+					if (data === "\x1b]9;4;3\x07") {
+						fault.mockRestore();
+						if (path === "shutdown") lifecycle.beginShutdown();
+						throw failure;
+					}
+					write(data);
+				});
+			}
+			try {
+				if (path === "drain recovery") {
+					vi.spyOn(terminal, "drainInput").mockRejectedValueOnce(new Error("drain failed"));
+					await expect(lifecycle.acquire()).rejects.toBe(failure);
+				} else {
+					const handoff = await lifecycle.acquire();
+					expect(() => handoff?.resume()).toThrow(failure);
+					handoff?.resume(); // A failed resume still consumes the handoff.
+				}
+				terminal.sendInput("a");
+				const retry = await lifecycle.acquire();
+				if (path === "shutdown") {
+					expect(retry).toBeUndefined();
+					expect(lifecycle.closing).toBe(true);
+				} else {
+					expect(retry).toBeDefined();
+					terminal.sendInput("b");
+					retry?.resume();
+					terminal.sendInput("c");
+					expect(seen).toEqual(["a", "c"]);
+					expect(terminal.startCount).toBe(4); // Initial, failed, clean recovery, subsequent handoff.
+				}
+			} finally {
+				vi.restoreAllMocks();
+				renderer.stop();
+			}
+		},
+	);
+
+	it("recovers process stdin after a failed restart rolls back the Kitty query", async () => {
+		const stdin = new PassThrough();
+		vi.spyOn(process, "stdin", "get").mockReturnValue(stdin as unknown as typeof process.stdin);
+		vi.spyOn(process, "kill").mockReturnValue(true);
+		let failQuery = false;
+		vi.spyOn(process.stdout, "write").mockImplementation((chunk) => {
+			if (failQuery && String(chunk).includes("\x1b[?u")) {
+				failQuery = false;
+				throw new Error("query failed");
+			}
+			return true;
+		});
+		const renderer = createInteractiveTui({ tuiMode: "regular", showHardwareCursor: false, logDirectory: "." });
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		const seen: string[] = [];
+		renderer.addInputListener((key) => {
+			seen.push(key);
+		});
+		try {
+			renderer.start();
+			const handoff = await lifecycle.acquire();
+			failQuery = true;
+			expect(() => handoff?.resume()).toThrow("query failed");
+			handoff?.resume();
+			expect(lifecycle.active).toBe(true);
+			expect(stdin.listenerCount("data")).toBe(1);
+			stdin.write("a");
+			expect(seen).toEqual(["a"]);
+		} finally {
+			renderer.stop();
+			vi.restoreAllMocks();
+			stdin.destroy();
+		}
+	});
+
+	it("reports a persistent restart failure once without marking a disconnected renderer active", async () => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "regular",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const fatal = vi.fn();
+		const lifecycle = new TerminalLifecycle(() => renderer, fatal);
+		renderer.start();
+		try {
+			const handoff = await lifecycle.acquire();
+			const error = new Error("stdin disconnected");
+			vi.spyOn(terminal, "start").mockImplementation(() => {
+				throw error;
+			});
+			handoff?.resume();
+			handoff?.resume();
+			expect(fatal).toHaveBeenCalledExactlyOnceWith(error);
+			expect(lifecycle.active).toBe(false);
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+		} finally {
+			vi.restoreAllMocks();
+			renderer.stop();
+		}
+	});
+
+	it("does not restart when shutdown takes ownership before the drain rejects", async () => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "fullscreen",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		const pending = Promise.withResolvers<void>();
+		const drain = vi.spyOn(terminal, "drainInput").mockReturnValueOnce(pending.promise);
+		renderer.start();
+		try {
+			const attempt = lifecycle.acquire();
+			lifecycle.beginShutdown();
+			renderer.quiesceForShutdown();
+			pending.reject(new Error("drain failed"));
+			await expect(attempt).rejects.toThrow("drain failed");
+			expect(lifecycle.closing).toBe(true);
+			expect([terminal.startCount, terminal.stopCount]).toEqual([1, 0]);
+		} finally {
+			renderer.stop({ preserveScreen: true });
+			drain.mockRestore();
+		}
+	});
+
+	it("keeps exclusive ownership until resume and rejects stale resumes", async () => {
+		const terminal = new RecordingTerminal();
+		const renderer = createInteractiveTui({
+			tuiMode: "regular",
+			showHardwareCursor: false,
+			logDirectory: ".",
+			terminal,
+		});
+		const lifecycle = new TerminalLifecycle(() => renderer);
+		renderer.start();
+		try {
+			const pending = lifecycle.acquire();
+			expect(lifecycle.active).toBe(false);
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+			const first = await pending;
+			expect(first).toBeDefined();
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+			first?.resume();
+			const second = await lifecycle.acquire();
+			first?.resume();
+			expect(lifecycle.beginShutdown()).toBe(true);
+			expect(second?.signal.aborted).toBe(true);
+			second?.resume();
+			lifecycle.stop();
+			await expect(lifecycle.acquire()).resolves.toBeUndefined();
+			expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
+		} finally {
+			renderer.stop();
+		}
+	});
+});
 
 describe("createInteractiveTui", () => {
 	it("selects the alternate-screen renderer only when requested", async () => {
@@ -90,6 +383,7 @@ describe("createInteractiveTui", () => {
 		renderer.setFocus(component);
 
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			terminalLifecycle: new TerminalLifecycle(() => renderer),
 			renderer,
 			ui: undefined as unknown as TUI,
 			activeView: view,
@@ -128,6 +422,11 @@ describe("createInteractiveTui", () => {
 		await terminal.waitForRender();
 		expect(context.renderer.getRenderMetrics().frames).toBeGreaterThan(0);
 
+		const pending = context.terminalLifecycle.acquire();
+		expect(prototype.switchTuiMode.call(context, "regular")).toBe(false);
+		context.terminalLifecycle.beginShutdown();
+		await expect(pending).resolves.toBeUndefined();
+		expect(terminal.stopCount).toBe(1);
 		prototype.stopInteractiveTui.call(context, "resume-hint");
 		expect([terminal.startCount, terminal.stopCount]).toEqual([2, 2]);
 	});
@@ -158,6 +457,7 @@ describe("createInteractiveTui", () => {
 			fullscreenRoot: temporary,
 		};
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			terminalLifecycle: new TerminalLifecycle(() => renderer),
 			renderer,
 			ui: undefined as unknown as TUI,
 			activeView: conversationView,
@@ -259,6 +559,7 @@ describe("createInteractiveTui", () => {
 		previousRenderer.addChild(component);
 
 		const context = Object.assign(Object.create(InteractiveMode.prototype), {
+			terminalLifecycle: new TerminalLifecycle(() => previousRenderer),
 			renderer: previousRenderer,
 			ui: undefined as unknown as TUI,
 			activeView: view,

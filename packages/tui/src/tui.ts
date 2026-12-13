@@ -15,7 +15,15 @@ import {
 	type RenderFrame,
 	sliceRenderFrame,
 } from "./render-frame.ts";
-import type { Terminal } from "./terminal.ts";
+import {
+	beginTerminalRestoration,
+	restoreTerminalCallback,
+	startTerminalSession,
+	type Terminal,
+	terminalCallbackReceiver,
+	terminalForTui,
+	terminalSession,
+} from "./terminal.ts";
 import {
 	isOsc11BackgroundColorResponse,
 	parseOsc11BackgroundColor,
@@ -31,6 +39,8 @@ import {
 	setCellDimensions,
 } from "./terminal-image.ts";
 import { type TerminalProgress, terminalProgressSequence } from "./terminal-progress.ts";
+import type { TerminalSession } from "./terminal-session.ts";
+import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 import { type WorkingDirectoryContext, workingDirectorySequence } from "./working-directory.ts";
 
@@ -422,7 +432,8 @@ export abstract class TuiBase extends Container implements TUI {
 	private pendingOsc11BackgroundQueries: PendingOsc11BackgroundQuery[] = [];
 	private terminalColorSchemeListeners = new Set<(scheme: TerminalColorScheme) => void>();
 	private terminalColorSchemeNotificationsEnabled = false;
-	private terminalStarted = false;
+	private session: TerminalSession | undefined;
+	private shutdownSuspension: { lease: RenderSuspensionLease; renderOnStop: boolean } | undefined;
 	private programStatus: ProgramStatus | undefined;
 	/** The OSC 7501 report last written, the clear included; none before the first. */
 	private programStatusWritten: string | undefined;
@@ -440,9 +451,10 @@ export abstract class TuiBase extends Container implements TUI {
 	private terminalProgressKeepalive: NodeJS.Timeout | undefined;
 	private previousTerminalDeviceAttributes: ((attributes: readonly number[]) => void) | undefined;
 	private readonly terminalDeviceAttributesHandler = (attributes: readonly number[]): void => {
-		const capabilitiesChanged = applyDeviceAttributes(attributes);
-		this.previousTerminalDeviceAttributes?.call(this.terminal, attributes);
-		if (!capabilitiesChanged) return;
+		// Custom adapters can report attributes directly, outside the session input gate.
+		const capabilitiesChanged = !this.shutdownSuspension && !this.stopped && applyDeviceAttributes(attributes);
+		this.previousTerminalDeviceAttributes?.call(terminalCallbackReceiver(this.terminal), attributes);
+		if (!capabilitiesChanged || this.shutdownSuspension || this.stopped) return;
 		this.onTerminalCapabilitiesChanged();
 		this.queryCellSize();
 		this.invalidate();
@@ -461,12 +473,17 @@ export abstract class TuiBase extends Container implements TUI {
 
 	constructor(terminal: Terminal, showHardwareCursor?: boolean, logDirectory?: string) {
 		super();
-		this.terminal = terminal;
+		this.terminal = terminalForTui(terminal);
 		this.logDirectory =
 			logDirectory ?? process.env["VOLT_CODING_AGENT_DIR"] ?? path.join(os.homedir(), ".volt", "agent");
 		if (showHardwareCursor !== undefined) {
 			this.showHardwareCursor = showHardwareCursor;
 		}
+	}
+
+	/** A deferred attempt schedules its own retry and does not complete a frame. */
+	protected shouldDeferRender(): boolean {
+		return false;
 	}
 
 	protected abstract doRender(): void;
@@ -518,18 +535,25 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		this.renderWriteCount++;
 		this.renderByteCount += Buffer.byteLength(data);
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
 		this.terminal.write(data);
+		profile?.wrote(start);
 	}
 
 	getShowHardwareCursor(): boolean {
 		return this.showHardwareCursor;
 	}
 
+	private hideCursor(): void {
+		if (!this.stopped && !this.shutdownSuspension) this.terminal.hideCursor();
+	}
+
 	setShowHardwareCursor(enabled: boolean): void {
 		if (this.showHardwareCursor === enabled) return;
 		this.showHardwareCursor = enabled;
 		if (!enabled) {
-			this.terminal.hideCursor();
+			this.hideCursor();
 		}
 		this.requestRender();
 	}
@@ -733,7 +757,7 @@ export abstract class TuiBase extends Container implements TUI {
 		if (!options?.nonCapturing && this.isOverlayVisible(entry)) {
 			this.setFocus(component);
 		}
-		this.terminal.hideCursor();
+		this.hideCursor();
 		this.requestRender();
 
 		// Return handle for controlling this overlay
@@ -749,7 +773,7 @@ export abstract class TuiBase extends Container implements TUI {
 						const topVisible = this.getTopmostVisibleOverlay();
 						this.setFocus(topVisible?.component ?? entry.preFocus);
 					}
-					if (this.overlayStack.length === 0) this.terminal.hideCursor();
+					if (this.overlayStack.length === 0) this.hideCursor();
 					this.requestRender();
 				}
 			},
@@ -827,7 +851,7 @@ export abstract class TuiBase extends Container implements TUI {
 			const topVisible = this.getTopmostVisibleOverlay();
 			this.setFocus(topVisible?.component ?? overlay.preFocus);
 		}
-		if (this.overlayStack.length === 0) this.terminal.hideCursor();
+		if (this.overlayStack.length === 0) this.hideCursor();
 		this.requestRender();
 	}
 
@@ -870,22 +894,34 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	start(): void {
+		if (this.shutdownSuspension) return;
 		this.stopped = false;
 		// Cached image lines can depend on terminal-side preparation cleared by stop().
 		this.invalidate();
-		this.previousTerminalDeviceAttributes = this.terminal.onDeviceAttributes;
-		this.terminal.onDeviceAttributes = this.terminalDeviceAttributesHandler;
+		// A failed stop may have left our handler installed. Never chain it to itself.
+		const onDeviceAttributes = this.terminal.onDeviceAttributes;
+		if (onDeviceAttributes !== this.terminalDeviceAttributesHandler) {
+			this.previousTerminalDeviceAttributes = onDeviceAttributes;
+			this.terminal.onDeviceAttributes = this.terminalDeviceAttributesHandler;
+		}
 		this.beforeTerminalStart();
-		this.terminal.start(
-			(data) => this.handleTerminalInput(data),
-			() => this.requestRender(),
-		);
+		let started: boolean;
+		try {
+			started = startTerminalSession(
+				this.terminal,
+				(data) => this.handleTerminalInput(data),
+				() => this.requestRender(),
+			);
+		} finally {
+			// A failed start may have attached input, but a synchronous stop has already released it.
+			if (!this.stopped) this.session = terminalSession(this.terminal);
+		}
+		if (!started || this.shutdownSuspension || !this.session?.acceptsInput) return;
 		this.afterTerminalStart();
 		this.terminal.hideCursor();
 		if (this.terminalColorSchemeNotificationsEnabled) {
 			this.terminal.write("\x1b[?2031h");
 		}
-		this.terminalStarted = true;
 		// While stopped, a shell prompt or another program may have replaced the record.
 		this.writeProgramStatus(true);
 		// While stopped, another program the shell ran may have replaced the record.
@@ -895,6 +931,13 @@ export abstract class TuiBase extends Container implements TUI {
 		// Stopping cleared the progress state; show it again.
 		if (this.terminalProgress !== undefined) this.showTerminalProgress();
 		this.queryCellSize();
+		const { VOLT_TUI_PROFILE } = process.env;
+		if (VOLT_TUI_PROFILE === "1" && this.session?.acceptsInput && !tuiProfiles.has(this.terminal)) {
+			const probe = this.session.probe;
+			const profile = new TuiProfile(this, this.logDirectory, probe);
+			tuiProfiles.set(this.terminal, profile);
+			probe.start(this.terminal, (ms) => profile.roundTrip(ms));
+		}
 		this.requestRender();
 	}
 
@@ -917,7 +960,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	setTerminalColorSchemeNotifications(enabled: boolean): void {
-		if (this.terminalColorSchemeNotificationsEnabled === enabled) {
+		if (this.shutdownSuspension || this.terminalColorSchemeNotificationsEnabled === enabled) {
 			return;
 		}
 		this.terminalColorSchemeNotificationsEnabled = enabled;
@@ -943,7 +986,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Report the command when it changed since the last report, or when `restate`; a clear only after a report. */
 	private writeProgramResume(restate: boolean): void {
-		if (!this.terminalStarted) return;
+		if (!this.session || this.shutdownSuspension) return;
 		const resume = this.programResume;
 		const written = this.programResumeWritten;
 		const ownership = { pid: process.pid, time: Math.floor(Date.now() / 1000) };
@@ -973,7 +1016,7 @@ export abstract class TuiBase extends Container implements TUI {
 
 	/** Report the directory when it differs from the last report; without one, the process's own in place of a report. */
 	private writeWorkingDirectory(): void {
-		if (!this.terminalStarted) return;
+		if (!this.session || this.shutdownSuspension) return;
 		const cwd = this.workingDirectory;
 		if (cwd === this.workingDirectoryWritten) return;
 		if (cwd === undefined) {
@@ -993,12 +1036,12 @@ export abstract class TuiBase extends Container implements TUI {
 
 	setProgramStatus(status: ProgramStatus | undefined): void {
 		this.programStatus = status;
-		this.writeProgramStatus(false);
+		if (!this.shutdownSuspension) this.writeProgramStatus(false);
 	}
 
 	/** Write the status when it changed since the last report, or when `restate`; a clear only after a status was sent. */
 	private writeProgramStatus(restate: boolean): void {
-		if (!this.terminalStarted) return;
+		if (!this.session) return;
 		const written = this.programStatusWritten;
 		let sequence: string;
 		if (this.programStatus !== undefined) {
@@ -1014,7 +1057,9 @@ export abstract class TuiBase extends Container implements TUI {
 
 	setTerminalProgress(progress: TerminalProgress | undefined): void {
 		this.terminalProgress = progress;
-		if (this.terminalStarted && progress !== this.terminalProgressShown) this.showTerminalProgress();
+		if (this.session && !this.shutdownSuspension && progress !== this.terminalProgressShown) {
+			this.showTerminalProgress();
+		}
 	}
 
 	/** Write the state to show (a clear when there is none) and keep it alive while there is one. */
@@ -1037,10 +1082,38 @@ export abstract class TuiBase extends Container implements TUI {
 		this.terminalProgressKeepalive = undefined;
 	}
 
+	/** Silence background activity before signal cleanup, without touching the tty. */
+	quiesceForShutdown(): void {
+		if (this.stopped || this.shutdownSuspension) return;
+		this.shutdownSuspension = { lease: this.suspendRendering(), renderOnStop: false };
+		this.stopTerminalProgressKeepalive();
+		this.session?.quiesce();
+	}
+
 	stop(options: TuiStopOptions = {}): void {
 		if (this.stopped) return;
+		// Even a failed or still-running start can have attached input and begun a drain.
+		beginTerminalRestoration(this.terminal);
+		try {
+			const shutdown = this.shutdownSuspension;
+			if (shutdown) {
+				this.shutdownSuspension = undefined;
+				shutdown.lease.release();
+				// Shutdown may have changed the final program status while writes were paused.
+				this.writeProgramStatus(false);
+				// An explicit final frame has no opportunity to retry after a resize.
+				if (shutdown.renderOnStop && !options.preserveScreen) this.executeRender(true);
+			}
+		} finally {
+			// A failed render can itself call stop() before throwing.
+			if (!this.stopped) this.finishStop(options);
+		}
+	}
+
+	private finishStop(options: TuiStopOptions): void {
 		this.stopped = true;
-		this.terminalStarted = false;
+		this.session = undefined;
+		tuiProfiles.get(this.terminal)?.stop();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
 		this.cancelRenderTimer();
@@ -1049,27 +1122,26 @@ export abstract class TuiBase extends Container implements TUI {
 		}
 		this.timedOutOsc11BackgroundReplies = 0;
 		try {
-			// No progress state outlives the TUI: nothing would clear it. The next start shows it again.
-			this.stopTerminalProgressKeepalive();
-			if (this.terminalProgressShown !== undefined) {
-				this.terminalProgressShown = undefined;
-				this.terminal.write(terminalProgressSequence(undefined));
-			}
-			if (this.terminalColorSchemeNotificationsEnabled) {
-				this.terminal.write("\x1b[?2031l");
-			}
-			// The shell (or the next program) runs in the process's directory, not the reported one. The next start reports it
-			// again.
-			this.restoreWorkingDirectory();
-			this.beforeTerminalStop(options);
-			this.terminal.showCursor();
-			this.terminal.stop();
-			if (this.terminal.onDeviceAttributes === this.terminalDeviceAttributesHandler) {
-				if (this.previousTerminalDeviceAttributes) {
-					this.terminal.onDeviceAttributes = this.previousTerminalDeviceAttributes;
-				} else {
-					delete this.terminal.onDeviceAttributes;
+			try {
+				// No progress state outlives the TUI: nothing would clear it. The next start shows it again.
+				this.stopTerminalProgressKeepalive();
+				if (this.terminalProgressShown !== undefined) {
+					this.terminalProgressShown = undefined;
+					this.terminal.write(terminalProgressSequence(undefined));
 				}
+				if (this.terminalColorSchemeNotificationsEnabled) {
+					this.terminal.write("\x1b[?2031l");
+				}
+				// The next program runs in the process's directory, not the reported one.
+				this.restoreWorkingDirectory();
+				this.beforeTerminalStop(options);
+				this.terminal.showCursor();
+			} finally {
+				// Even if a restore write failed, a restart needs a fresh keyboard negotiation.
+				this.terminal.stop();
+			}
+			if (this.terminal.onDeviceAttributes === this.terminalDeviceAttributesHandler) {
+				restoreTerminalCallback(this.terminal, "onDeviceAttributes", this.previousTerminalDeviceAttributes);
 			}
 			this.previousTerminalDeviceAttributes = undefined;
 			this.afterTerminalStop(options);
@@ -1080,6 +1152,9 @@ export abstract class TuiBase extends Container implements TUI {
 
 	renderNow(force = false): void {
 		if (this.stopped) return;
+		// The regular screen keeps its last frame. Defer an explicit replacement (e.g. for
+		// the loading screen) until restoration, without reviving background requestRender work.
+		if (this.shutdownSuspension && this.mode === "regular") this.shutdownSuspension.renderOnStop = true;
 		this.renderRequested = true;
 		if (force) this.forceRenderRequested = true;
 		if (this.renderSuspensions.size > 0) return;
@@ -1116,15 +1191,17 @@ export abstract class TuiBase extends Container implements TUI {
 		};
 	}
 
-	private executeRender(): void {
+	private executeRender(restoring = false): void {
 		if (this.stopped || this.renderSuspensions.size > 0 || !this.renderRequested) return;
 		this.cancelRenderTimer();
 		if (this.forceRenderRequested) this.resetRenderState();
 		this.renderRequested = false;
 		this.forceRenderRequested = false;
+		if (!restoring && this.shouldDeferRender()) return;
 		this.lastRenderAt = performance.now();
 		this.renderFrameCount++;
 		this.doRender();
+		tuiProfiles.get(this.terminal)?.rendered(this.lastRenderAt);
 		if (this.renderRequested) this.scheduleRequestedRender();
 	}
 
@@ -1178,6 +1255,7 @@ export abstract class TuiBase extends Container implements TUI {
 	}
 
 	private handleTerminalInput(data: string): void {
+		if (this.stopped || this.shutdownSuspension) return;
 		if (this.consumeOsc11BackgroundResponse(data)) {
 			return;
 		}
@@ -1242,6 +1320,7 @@ export abstract class TuiBase extends Container implements TUI {
 			if (isKeyRelease(data) && !this.focusedComponent.wantsKeyRelease) {
 				return;
 			}
+			tuiProfiles.get(this.terminal)?.input();
 			this.focusedComponent.handleInput(data);
 			// Keyboard input is latency-sensitive. Avoid the throttled timer path,
 			// where even setTimeout(0) can take a full 16 ms tick on Windows.
@@ -1565,6 +1644,7 @@ export abstract class TuiBase extends Container implements TUI {
 	 * @returns Promise containing the parsed RGB color, or undefined if it times out or fails to parse.
 	 */
 	queryTerminalBackgroundColor({ timeoutMs }: { timeoutMs: number }): Promise<RgbColor | undefined> {
+		if (this.shutdownSuspension) return Promise.resolve(undefined);
 		return new Promise((resolve) => {
 			const query: PendingOsc11BackgroundQuery = {
 				settled: false,
@@ -1592,6 +1672,7 @@ export abstract class TuiBase extends Container implements TUI {
 	 * `CSI ? 997 ; 1 n` for dark or `CSI ? 997 ; 2 n` for light.
 	 */
 	queryTerminalColorScheme({ timeoutMs }: { timeoutMs: number }): Promise<TerminalColorScheme | undefined> {
+		if (this.shutdownSuspension) return Promise.resolve(undefined);
 		return new Promise((resolve) => {
 			let settled = false;
 			let timer: NodeJS.Timeout | undefined;

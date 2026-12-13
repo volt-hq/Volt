@@ -2,6 +2,7 @@
 
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { InteractiveMode } from "../../../../src/modes/interactive/interactive-mode.ts";
+import { TerminalLifecycle } from "../../../../src/modes/interactive/terminal-handoff.ts";
 
 // `proper-lockfile` installs `signal-exit`, whose signal listener re-sends
 // SIGTERM/SIGHUP when it observes no other process listeners during the same
@@ -9,7 +10,8 @@ import { InteractiveMode } from "../../../../src/modes/interactive/interactive-m
 // registered until async terminal cleanup has completed.
 
 type ShutdownThis = {
-	isShuttingDown: boolean;
+	terminalLifecycle: TerminalLifecycle;
+	renderer: { quiesceForShutdown: () => void };
 	disposeRuntimeHost: () => Promise<void>;
 	unregisterSignalHandlers: () => void;
 	connector: { stopServing: () => void; dispose: () => Promise<void> };
@@ -62,7 +64,10 @@ describe("InteractiveMode SIGTERM shutdown with signal-exit (#5724)", () => {
 		const order: string[] = [];
 		const dispose = deferred();
 		const context: ShutdownThis = {
-			isShuttingDown: false,
+			terminalLifecycle: new TerminalLifecycle(() => {
+				throw new Error("unexpected handoff");
+			}),
+			renderer: { quiesceForShutdown: vi.fn() },
 			disposeRuntimeHost: (interactiveModePrototype as InteractiveModePrototypeWithShutdown).disposeRuntimeHost,
 			unregisterSignalHandlers: vi.fn(() => {
 				order.push("unregister");

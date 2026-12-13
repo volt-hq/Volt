@@ -170,6 +170,7 @@ export {
 	type NotificationProtocol,
 	ProcessTerminal,
 	parseFocusEvent,
+	prepareTuiHandoff,
 	sanitizeNotificationText,
 	type Terminal,
 	type TerminalFocusState,
@@ -243,6 +244,7 @@ export {
 	TuiMainScreen,
 	type TuiMainScreenRenderState,
 } from "./tui-main-screen.ts";
+export { flushTuiProfiles } from "./tui-profile.ts";
 // Utilities
 export { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "./utils.ts";
 // Working directory reports (OSC 7, OSC 9;9)

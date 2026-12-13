@@ -98,6 +98,57 @@ describe("StdinBuffer", () => {
 			assert.strictEqual(buffer.getBuffer(), "");
 		});
 
+		it("keeps an unfinished CSI separate from a pending status reply, not pasted bytes", (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const input = new StdinBuffer({ pendingStatus: () => "active" });
+			const keys: string[] = [];
+			const pasted: string[] = [];
+			input.on("data", (key) => keys.push(key));
+			input.on("paste", (text) => pasted.push(text));
+			for (const reply of ["\x1b[0n", "\x1b[3n"]) {
+				const bytes = `\x1b[${reply}`;
+				for (let split = 1; split < bytes.length; split++) {
+					input.process(bytes.slice(0, split));
+					input.process(bytes.slice(split));
+					assert.deepStrictEqual(keys.splice(0), ["\x1b[", reply]);
+				}
+				input.process(`${bytes}\x1b[200~${bytes}\x1b[201~`);
+				assert.deepStrictEqual(keys.splice(0), ["\x1b[", reply]);
+				assert.deepStrictEqual(pasted.splice(0), [bytes]);
+			}
+			input.process("\x1b[1;\x1b[3");
+			t.mock.timers.tick(51);
+			input.process("nx");
+			assert.deepStrictEqual(keys.splice(0), ["\x1b[1;", "\x1b[3n", "x"]);
+			input.process("\x1b[\x1b[3");
+			input.process("~y");
+			assert.deepStrictEqual(keys, ["\x1b[", "\x1b[3~", "y"]);
+			input.destroy();
+		});
+
+		it("preserves control string terminators and splits only pending status replies", (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const input = new StdinBuffer({ pendingStatus: () => "active" });
+			const sequences: string[] = [];
+			input.on("data", (key) => sequences.push(key));
+			for (const prefix of ["\x1b]11;rgb:00", "\x1bP>|version", "\x1b_Gi=1;OK"]) {
+				input.process(`${prefix}\x1b`);
+				input.process("\\");
+				assert.deepStrictEqual(sequences.splice(0), [`${prefix}\x1b\\`]);
+				input.process(`${prefix}\x1b`);
+				t.mock.timers.tick(51);
+				input.process("\\");
+				assert.ok(!sequences.splice(0).includes("\x1b"), "slow terminator is not an Escape key");
+				input.process(`${prefix}\x1b[3`);
+				t.mock.timers.tick(51);
+				input.process("nx");
+				assert.deepStrictEqual(sequences.splice(0), [prefix, "\x1b[3n", "x"]);
+			}
+			input.process("\x1b]11;rgb:00\x07");
+			assert.deepStrictEqual(sequences, ["\x1b]11;rgb:00\x07"]);
+			input.destroy();
+		});
+
 		it("should buffer incomplete CSI sequence", () => {
 			processInput("\x1b[");
 			assert.deepStrictEqual(emittedSequences, []);
@@ -292,6 +343,30 @@ describe("StdinBuffer", () => {
 			assert.deepStrictEqual(emittedSequences, ["\x1b\x1b"]);
 		});
 
+		it("keeps a trailing Escape pair intact on status mismatch or timeout", (t) => {
+			t.mock.timers.enable({ apis: ["setTimeout"] });
+			const buffer = new StdinBuffer({ pendingStatus: () => "active", escapeTimeout: 10 });
+			const keys: string[] = [];
+			buffer.on("data", (key) => keys.push(key));
+			buffer.process("\x1b\x1b");
+			buffer.process("[3");
+			assert.deepEqual(keys, []);
+			buffer.process("x");
+			assert.deepEqual(keys.splice(0), ["\x1b\x1b", "[", "3", "x"]);
+			buffer.process("\x1b\x1b");
+			t.mock.timers.tick(10);
+			assert.deepEqual(keys.splice(0), ["\x1b\x1b"]);
+			buffer.process("[0");
+			t.mock.timers.tick(50);
+			assert.deepEqual(keys.splice(0), ["[", "0"]);
+			buffer.process("\x1b");
+			t.mock.timers.tick(10);
+			assert.deepEqual(keys, []);
+			buffer.process("\x1b[0n");
+			assert.deepEqual(keys, ["\x1b", "\x1b[0n"]);
+			buffer.destroy();
+		});
+
 		it("should handle plain characters mixed with Kitty sequences", () => {
 			// Plain 'a' followed by Kitty release
 			processInput("a\x1b[97;1:3u");
@@ -471,6 +546,25 @@ describe("StdinBuffer", () => {
 			buffer.on("paste", (data) => {
 				emittedPaste.push(data);
 			});
+		});
+
+		it("transfers only reply fragments outside paste when a listener switches parsers", () => {
+			for (const complete of [false, true]) {
+				const options = { statusStream: {}, pendingStatus: () => "active" as const };
+				const first = new StdinBuffer(options);
+				const keys: string[] = [];
+				let next: StdinBuffer | undefined;
+				first.on(complete ? "paste" : "data", () => {
+					first.destroy();
+					next = new StdinBuffer(options);
+					next.on("data", (key) => keys.push(key));
+				});
+				first.process(complete ? "\x1b[200~text\x1b[201~\x1b[0" : "x\x1b[200~text\x1b[0");
+				assert.ok(next);
+				next.process("n");
+				assert.deepStrictEqual(keys, [complete ? "\x1b[0n" : "n"]);
+				next.destroy();
+			}
 		});
 
 		it("should emit paste event for complete bracketed paste", () => {

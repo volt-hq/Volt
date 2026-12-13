@@ -7,7 +7,7 @@ import {
 	type HostPromptDialogs,
 	type HostPromptOutcome,
 } from "../client/host-prompt.ts";
-import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getSettingsPath, PACKAGE_NAME } from "../config.ts";
+import { APP_NAME, CONFIG_DIR_NAME, ENV_AGENT_DIR, getAgentDir, getSettingsPath, PACKAGE_NAME } from "../config.ts";
 import { areExperimentalFeaturesEnabled } from "../core/experimental.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
@@ -18,6 +18,7 @@ import {
 	FirstTimeSetupComponent,
 	type FirstTimeSetupResult,
 } from "../modes/interactive/components/first-time-setup.ts";
+import { finishCliTui } from "./finish-tui.ts";
 
 const OFFICIAL_PACKAGE_NAME = "@hansjm10/volt-coding-agent";
 const OFFICIAL_APP_NAME = "volt";
@@ -40,7 +41,7 @@ function isOfficialDistribution({ packageName, appName, configDirName }: Distrib
 function createStartupTui(settingsManager: SettingsManager): TUI {
 	initTheme(settingsManager.getTheme());
 	setKeybindings(KeybindingsManager.create());
-	const ui = new TuiMainScreen(new ProcessTerminal(), settingsManager.getShowHardwareCursor());
+	const ui = new TuiMainScreen(new ProcessTerminal(), settingsManager.getShowHardwareCursor(), getAgentDir());
 	ui.setClearOnShrink(settingsManager.getClearOnShrink());
 	return ui;
 }
@@ -168,7 +169,10 @@ export class StartupTerminal implements HostPromptDialogs {
 				signal?.removeEventListener("abort", close);
 				this.closeShown = undefined;
 				component.dispose();
-				this.stopped = clearStartupTui(ui).then(() => ui.stop());
+				this.stopped = finishCliTui(ui, clearStartupTui);
+				// The worker's deadline applies to the answer, not terminal cleanup. Observe failures
+				// now; the next prompt or dispose still awaits the original promise.
+				void this.stopped.catch(() => {});
 				resolve(outcome);
 			};
 			const close = (): void => settle({ kind: "dismissed" });
@@ -235,19 +239,17 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 		const ui = createStartupTui(settingsManager);
 
 		let settled = false;
-		const finish = async (result: FirstTimeSetupResult | undefined) => {
-			if (settled) {
-				return;
-			}
+		const finish = (result: FirstTimeSetupResult | undefined) => {
+			if (settled) return;
 			settled = true;
-			if (result) {
-				settingsManager.setTheme(result.theme);
-				settingsManager.setEnableAnalytics(result.shareAnalytics);
-				await settingsManager.flush();
-			}
-			await clearStartupTui(ui);
-			ui.stop();
-			resolve();
+			resolve(
+				finishCliTui(ui, clearStartupTui).then(async () => {
+					if (!result) return;
+					settingsManager.setTheme(result.theme);
+					settingsManager.setEnableAnalytics(result.shareAnalytics);
+					await settingsManager.flush();
+				}),
+			);
 		};
 
 		const showSetup = async () => {
@@ -260,8 +262,8 @@ export async function showFirstTimeSetup(settingsManager: SettingsManager): Prom
 					setTheme(themeName);
 					ui.requestRender();
 				},
-				onSubmit: (result) => void finish(result),
-				onCancel: () => void finish(undefined),
+				onSubmit: finish,
+				onCancel: () => finish(undefined),
 			});
 			ui.addChild(component);
 			ui.setFocus(component);

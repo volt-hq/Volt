@@ -3,6 +3,7 @@
  */
 
 import { ProcessTerminal, setKeybindings, TuiMainScreen } from "@hansjm10/volt-tui";
+import { getAgentDir } from "../config.ts";
 import { KeybindingsManager } from "../core/keybindings.ts";
 import { deleteStoredSession } from "../core/session-delete.ts";
 import type { SessionInfo, SessionListProgress, SessionReference } from "../core/session-manager.ts";
@@ -11,6 +12,7 @@ import {
 	type SessionSelectorItem,
 } from "../modes/interactive/components/session-selector.ts";
 import { canonicalizePath } from "../utils/paths.ts";
+import { runCliSelector } from "./finish-tui.ts";
 
 type SessionsLoader = (onProgress?: SessionListProgress, query?: string) => Promise<SessionInfo[]>;
 
@@ -57,33 +59,17 @@ export async function selectSession(
 		if (!ref) throw new Error(`Session ${session.id} is not listed`);
 		return ref;
 	};
-	return new Promise((resolve) => {
-		const ui = new TuiMainScreen(new ProcessTerminal());
+	const ui = new TuiMainScreen(new ProcessTerminal(), undefined, getAgentDir());
+	const result = await runCliSelector<SessionSelectorItem | null | "exit">(ui, (finish) => {
 		const keybindings = KeybindingsManager.create();
 		setKeybindings(keybindings);
-		let resolved = false;
 
 		const selector = new SessionSelectorComponent(
 			listed(currentSessionsLoader),
 			listed(allSessionsLoader),
-			(session) => {
-				if (!resolved) {
-					resolved = true;
-					ui.stop();
-					resolve(refOf(session));
-				}
-			},
-			() => {
-				if (!resolved) {
-					resolved = true;
-					ui.stop();
-					resolve(null);
-				}
-			},
-			() => {
-				ui.stop();
-				process.exit(0);
-			},
+			finish,
+			() => finish(null),
+			() => finish("exit"),
 			() => ui.requestRender(),
 			{
 				showRenameHint: false,
@@ -96,4 +82,6 @@ export async function selectSession(
 		ui.setFocus(selector.getSessionList());
 		ui.start();
 	});
+	if (result === "exit") process.exit(0);
+	return result === null ? null : refOf(result);
 }

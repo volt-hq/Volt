@@ -23,6 +23,7 @@ vi.mock("../../src/utils/tools-manager.ts", async (importOriginal) => ({
 
 type ModeAccess = {
 	editor: Component & { getText(): string };
+	shutdown(options: { fromSignal: boolean }): Promise<void>;
 	showLoadingScreen(message: string, focus: Component): (focus?: Component) => Promise<void>;
 	showExtensionSelector(title: string, options: string[]): Promise<string | undefined>;
 };
@@ -213,6 +214,55 @@ describe("the TUI's loading screen", () => {
 		expect(await waitForScreen(tui, "Loading a while")).toMatch(BOLT);
 
 		tui.mode.stop("resume-hint");
+		await tui.terminal.flush();
+		const left = tui.screen();
+		expect(left).toContain(EDITOR_PLACEHOLDER);
+		expect(left).not.toContain("Loading a while");
+		expect(left).not.toMatch(BOLT);
+	});
+
+	it.each(["pending", "resizing", "before", "after"])("restores the screen after signal cleanup: %s", async (when) => {
+		const { harness, tui } = await start("regular");
+		const access = tui.mode as unknown as ModeAccess;
+		const loaded = access.showLoadingScreen("Loading a while", access.editor);
+		expect(await waitForScreen(tui, "Loading a while")).toMatch(BOLT);
+		if (when === "resizing") {
+			// The load ended before the signal, but its replacement frame is still deferred.
+			await loaded();
+			tui.terminal.resize(96, 30);
+			tui.ui.renderNow();
+			await tui.terminal.flush();
+			expect(tui.screen()).toContain("Loading a while");
+		}
+
+		const disposing = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const dispose = harness.connector.dispose.bind(harness.connector);
+		vi.spyOn(harness.connector, "dispose").mockImplementationOnce(async (options) => {
+			if (when === "after") await dispose(options);
+			disposing.resolve();
+			await release.promise;
+			if (when !== "after") await dispose(options);
+		});
+		const exited = new Error("exit intercepted");
+		const exit = vi.spyOn(process, "exit").mockImplementation(() => {
+			throw exited;
+		});
+		const write = vi.spyOn(tui.terminal, "write");
+		const shutdown = access.shutdown({ fromSignal: true });
+		try {
+			await disposing.promise;
+			if (when === "before" || when === "after") await loaded();
+			// A resize while frozen must not defer the final frame past stop().
+			if (when === "after") tui.terminal.resize(90, 30);
+			tui.ui.requestRender(true);
+			await tui.terminal.waitForRender();
+			expect(write).not.toHaveBeenCalled();
+		} finally {
+			release.resolve();
+			await expect(shutdown).rejects.toBe(exited);
+		}
+		expect(exit).toHaveBeenCalledExactlyOnceWith(0);
 		await tui.terminal.flush();
 		const left = tui.screen();
 		expect(left).toContain(EDITOR_PLACEHOLDER);
