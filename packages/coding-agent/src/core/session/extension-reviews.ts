@@ -88,6 +88,7 @@ export interface ExtensionReviewRunsHost {
 	/** Whether `workId` is work of a kind the extension `owner` registered. */
 	ownsKindWork(owner: string, workId: string): boolean;
 	startReview(target: ReviewTarget, options: ConversationReviewOptions): Promise<StartedConversationReview>;
+	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -262,7 +263,8 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 				}),
 			)
 			.finally(() => this.running.delete(workId));
-		return { id: workId, ended };
+		// Reading the run after the executor detaches still holds a store lease. Drain it before session close.
+		return { id: workId, ended: this.host.trackAncillaryWork(ended) };
 	}
 
 	async result(runId: string): Promise<ExtensionReviewResult | undefined> {

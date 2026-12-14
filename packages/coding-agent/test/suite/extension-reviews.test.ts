@@ -347,6 +347,20 @@ describe("ctx.reviews", () => {
 		expect(end.run).not.toHaveProperty("followUps");
 	});
 
+	test("finishes reading the extension review result before the conversation closes", async () => {
+		const { conversation, reviewer } = await setup();
+		const review = await reviewer.reviews.start({ target: { kind: "uncommitted" }, engine: PROBE });
+		const events: string[] = [];
+		const ended = review.ended.then((end) => events.push(end.status));
+
+		// The executor has stopped, but the extension may still be reading the run from SQLite.
+		await conversation.work.settled(review.id);
+		await conversation.close({ reason: "quit" });
+		events.push("closed");
+		await ended;
+		expect(events).toEqual(["completed", "closed"]);
+	});
+
 	test("collects follow-ups when asked: the valid ones the engine accepted, apart from the findings", async () => {
 		const { reviewer } = await setup();
 		const review = await reviewer.reviews.start({ target: { kind: "uncommitted" }, engine: PROBE, followUps: true });

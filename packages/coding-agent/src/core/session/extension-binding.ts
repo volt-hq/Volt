@@ -392,6 +392,7 @@ export class SessionExtensionBinding {
 			toolNames: () => host.session.getAllTools().map((tool) => tool.name),
 			ownsKindWork: (owner, workId) => host.extensionKinds().owns(owner, workId),
 			startReview: (target, review) => host.startReview(target, review),
+			trackAncillaryWork: (work) => host.trackAncillaryWork(work),
 		});
 		this.registry = new ExtensionRegistry(this.createRegistryHost());
 	}
