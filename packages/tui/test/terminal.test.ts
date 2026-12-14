@@ -382,18 +382,18 @@ describe("ProcessTerminal focus reporting", () => {
 	});
 });
 
-describe("ProcessTerminal title stack", () => {
+describe("ProcessTerminal start and stop", () => {
 	const PUSH = "\x1b[22;0t";
 	const POP = "\x1b[23;0t";
 
-	type TitleHarness = {
+	type TerminalHarness = {
 		terminal: ProcessTerminal;
 		/** Title-related writes (push, pop, OSC 0) since the last take(). */
 		take(): string[];
 		cleanup(): void;
 	};
 
-	function setupTitleHarness(): TitleHarness {
+	function setupTerminal(): TerminalHarness {
 		const terminal = new ProcessTerminal();
 		const writes: string[] = [];
 		const restores: Array<() => void> = [];
@@ -405,21 +405,17 @@ describe("ProcessTerminal title stack", () => {
 				else Reflect.deleteProperty(target, key);
 			});
 		};
-		const noop = () => {};
 
 		stub(process.stdout, "write", (chunk: string | Uint8Array) => {
 			writes.push(String(chunk));
 			return true;
 		});
-		stub(process.stdout, "on", () => process.stdout);
-		stub(process.stdout, "removeListener", () => process.stdout);
 		stub(process.stdin, "on", () => process.stdin);
 		stub(process.stdin, "removeListener", () => process.stdin);
 		stub(process.stdin, "resume", () => process.stdin);
 		stub(process.stdin, "pause", () => process.stdin);
 		stub(process.stdin, "setEncoding", () => process.stdin);
 		stub(process.stdin, "setRawMode", () => process.stdin);
-		stub(process, "kill", noop);
 
 		let cleaned = false;
 		return {
@@ -440,8 +436,56 @@ describe("ProcessTerminal title stack", () => {
 		};
 	}
 
+	for (const [name, resize, skip] of [
+		["stdout resize", () => process.stdout.emit("resize"), false],
+		["SIGWINCH without a stdout resize", () => process.emit("SIGWINCH", "SIGWINCH"), process.platform === "win32"],
+	] as const) {
+		it(`reports ${name} only while started`, { skip }, () => {
+			const harness = setupTerminal();
+			let resizes = 0;
+			try {
+				for (let cycle = 1; cycle <= 2; cycle++) {
+					harness.terminal.start(noopInput, () => resizes++);
+					resize();
+					assert.strictEqual(resizes, cycle);
+					harness.terminal.stop();
+					resize();
+					assert.strictEqual(resizes, cycle);
+				}
+			} finally {
+				harness.cleanup();
+			}
+		});
+	}
+
+	it(
+		"reports a size change only once when Node emits resize during SIGWINCH",
+		{ skip: process.platform === "win32" },
+		() => {
+			const harness = setupTerminal();
+			let changed = false;
+			let resizes = 0;
+			const refresh = () => {
+				if (changed) process.stdout.emit("resize");
+			};
+			process.on("SIGWINCH", refresh);
+			try {
+				harness.terminal.start(noopInput, () => resizes++);
+				changed = true;
+				process.emit("SIGWINCH", "SIGWINCH");
+				assert.strictEqual(resizes, 1);
+				changed = false;
+				process.emit("SIGWINCH", "SIGWINCH");
+				assert.strictEqual(resizes, 2);
+			} finally {
+				process.removeListener("SIGWINCH", refresh);
+				harness.cleanup();
+			}
+		},
+	);
+
 	it("pushes the title on start and pops it once on stop", () => {
-		const harness = setupTitleHarness();
+		const harness = setupTerminal();
 		try {
 			harness.terminal.start(noopInput, noopResize);
 			assert.deepEqual(harness.take(), [PUSH]);
@@ -453,7 +497,7 @@ describe("ProcessTerminal title stack", () => {
 	});
 
 	it("applies the title again after a restart", () => {
-		const harness = setupTitleHarness();
+		const harness = setupTerminal();
 		try {
 			harness.terminal.start(noopInput, noopResize);
 			harness.take();
@@ -469,7 +513,7 @@ describe("ProcessTerminal title stack", () => {
 	});
 
 	it("does not pop again on a repeated stop", () => {
-		const harness = setupTitleHarness();
+		const harness = setupTerminal();
 		try {
 			harness.terminal.start(noopInput, noopResize);
 			harness.terminal.stop();
@@ -481,7 +525,7 @@ describe("ProcessTerminal title stack", () => {
 	});
 
 	it("defers a title set while stopped to the next start", () => {
-		const harness = setupTitleHarness();
+		const harness = setupTerminal();
 		try {
 			harness.terminal.setTitle("A");
 			assert.deepEqual(harness.take(), []);

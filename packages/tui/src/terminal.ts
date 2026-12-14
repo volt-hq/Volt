@@ -246,6 +246,17 @@ export class ProcessTerminal implements Terminal {
 	private wasRaw = false;
 	private inputHandler: ((data: string) => void) | undefined;
 	private resizeHandler: (() => void) | undefined;
+	private handlingWinch = false;
+	private readonly beginWinch = (): void => {
+		this.handlingWinch = true;
+	};
+	private readonly endWinch = (): void => {
+		this.handlingWinch = false;
+		this.resizeHandler?.();
+	};
+	private readonly stdoutResize = (): void => {
+		if (!this.handlingWinch) this.resizeHandler?.();
+	};
 	private _kittyProtocolActive = false;
 	private _modifyOtherKeysActive = false;
 	private _focusState: TerminalFocusState = "unknown";
@@ -314,13 +325,15 @@ export class ProcessTerminal implements Terminal {
 		}
 		this.started = true;
 
-		// Set up resize handler immediately
-		process.stdout.on("resize", this.resizeHandler);
-
-		// Refresh terminal dimensions - they may be stale after suspend/resume
-		// (SIGWINCH is lost while process is stopped). Unix only.
+		process.stdout.on("resize", this.stdoutResize);
 		if (process.platform !== "win32") {
-			process.kill(process.pid, "SIGWINCH");
+			// Refresh dimensions after suspend/resume before subscribing, so our own refresh
+			// doesn't invalidate the first paint when the size hasn't changed.
+			process.emit("SIGWINCH", "SIGWINCH");
+			// Node synchronously emits stdout resize during SIGWINCH, but only if the final
+			// size changed. Notify once after its refresh, even for a coalesced shrink/restore.
+			process.prependListener("SIGWINCH", this.beginWinch);
+			process.on("SIGWINCH", this.endWinch);
 		}
 
 		// On Windows, enable ENABLE_VIRTUAL_TERMINAL_INPUT so the console sends
@@ -627,7 +640,12 @@ export class ProcessTerminal implements Terminal {
 		}
 		this.inputHandler = undefined;
 		if (this.resizeHandler) {
-			process.stdout.removeListener("resize", this.resizeHandler);
+			process.stdout.removeListener("resize", this.stdoutResize);
+			if (process.platform !== "win32") {
+				process.removeListener("SIGWINCH", this.beginWinch);
+				process.removeListener("SIGWINCH", this.endWinch);
+				this.handlingWinch = false;
+			}
 			this.resizeHandler = undefined;
 		}
 
