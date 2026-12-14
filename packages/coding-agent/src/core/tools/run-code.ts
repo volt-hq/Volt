@@ -232,7 +232,7 @@ type PreparedScript =
  * before the script starts. Code the TypeScript parser rejects runs unchanged, so the engine reports genuine
  * JavaScript errors.
  */
-function prepareScript(code: string): PreparedScript {
+export function prepareScript(code: string): PreparedScript {
 	const wrapped = `${SCRIPT_PREFIX}${code}${SCRIPT_SUFFIX}`;
 	let stripped: string;
 	try {

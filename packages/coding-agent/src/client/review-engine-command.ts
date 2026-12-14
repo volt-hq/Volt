@@ -50,7 +50,14 @@ export function reviewEngineWords(engines: readonly RpcReviewEngine[]): string[]
 	return [STANDARD_ENGINE_WORD, ...engines.map((engine) => reviewEngineWord(engine, engines))];
 }
 
-/** `command` with the engines offered after `--engine`: `standard` and each engine, with what it costs. */
+/** Flag only, never remembered by the launcher or sent to an extension engine. */
+const streamlined = parameterField(
+	"streamlined",
+	{ type: "boolean", description: "Try sandboxed JavaScript regression replay during standard verification." },
+	false,
+);
+
+/** `command` with the engines offered after `--engine` and the default engine's flag. */
 export function withReviewEngines(command: IntentCommand, engines: readonly RpcReviewEngine[]): IntentCommand {
 	const field = command.fields.find((candidate) => candidate.name === "engine");
 	if (field === undefined || field.kind !== "string") return command;
@@ -61,7 +68,12 @@ export function withReviewEngines(command: IntentCommand, engines: readonly RpcR
 			description: engine.cost === undefined ? engine.description : `${engine.description} ${engine.cost}`,
 		})),
 	];
-	return replaceField(command, { ...field, suggestions });
+	const offered = replaceField(command, { ...field, suggestions });
+	return {
+		...offered,
+		fields: [...offered.fields, streamlined],
+		flags: new Map(offered.flags).set(streamlined.name, { field: streamlined }),
+	};
 }
 
 function replaceField(command: IntentCommand, replacement: IntentCommandField): IntentCommand {
@@ -120,8 +132,9 @@ export function withReviewEngine(
 	engine: RpcReviewEngine,
 	options: { readonly inForm?: boolean } = {},
 ): IntentCommand {
-	const fields = [...command.fields];
+	const fields = command.fields.filter((field) => field !== streamlined);
 	const flags = new Map(command.flags);
+	if (flags.get(streamlined.name)?.field === streamlined) flags.delete(streamlined.name);
 	for (const [name, setting] of Object.entries(engine.parameters?.properties ?? {})) {
 		const flag = kebab(name);
 		if (flags.has(flag)) continue;
@@ -146,7 +159,10 @@ export function reviewEngineInput(
 	engine: RpcReviewEngine | typeof STANDARD_ENGINE_WORD | undefined,
 ): ReviewEngineStart {
 	const { engine: _word, ...rest } = input;
-	if (engine === undefined || engine === STANDARD_ENGINE_WORD) return { input: rest };
+	if (engine === undefined || engine === STANDARD_ENGINE_WORD) {
+		const { streamlined, ...input } = rest;
+		return streamlined === true ? { input, engineParams: { streamlined } } : { input };
+	}
 	const names = new Set(reviewEngineParameterNames(engine));
 	const own: IntentCommandInput = {};
 	const engineParams: Record<string, IntentCommandValue> = {};

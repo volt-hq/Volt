@@ -247,6 +247,42 @@ describe("review intent with an engine", () => {
 		for (const call of runReview.mock.calls) expect(call[1]).not.toHaveProperty("engine");
 	});
 
+	test("permits only a local boolean streamlined option and does not grant tools or change controls", async () => {
+		const local = setup();
+		const input = { target: "pr", number: "42", engineParams: { streamlined: true } } as const;
+		await intentRegistry.invoke(local.ctx, "review", input);
+		expect(local.runReview).toHaveBeenCalledWith(
+			{ kind: "pr", number: "42" },
+			{
+				remote: false,
+				requireConfirmation: false,
+				controls: {},
+				engineParams: { streamlined: true },
+			},
+		);
+		const invalid: Record<string, string | boolean>[] = [
+			{ streamlined: "false" },
+			{ streamlined: true, extra: true },
+		];
+		for (const engineParams of invalid) {
+			await expect(intentRegistry.invoke(local.ctx, "review", { ...input, engineParams })).rejects.toMatchObject({
+				code: "invalid_input",
+			});
+		}
+		expect(local.runReview).toHaveBeenCalledTimes(1);
+		const remote = setup(swarm(), true);
+		for (const streamlined of [true, false]) {
+			await expect(
+				intentRegistry.invoke(remote.ctx, "review", {
+					...input,
+					engine: "standard",
+					engineParams: { streamlined },
+				}),
+			).rejects.toMatchObject({ code: "not_allowed" });
+		}
+		expect(remote.runReview).not.toHaveBeenCalled();
+	});
+
 	test("hands the engine's id to the host that runs it", async () => {
 		const { ctx, runReview } = setup();
 		await expect(

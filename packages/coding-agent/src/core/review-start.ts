@@ -170,6 +170,10 @@ async function startReviewAt(
 			...(options.followUps ? { followUps: true } : {}),
 		});
 	}
+	const streamlined = options.engineParams?.streamlined === true;
+	if (streamlined && (options.remote || !session.settingsManager.isProjectTrusted())) {
+		throw new Error("Streamlined verification requires a local review in a trusted project.");
+	}
 	// The fast preflight runs inline so target errors fail the start; the review then runs as the conversation's work.
 	const prepared = await pipeline.prepare({
 		target,
@@ -196,7 +200,7 @@ async function startReviewAt(
 	// A remote review runs no commands, so nothing of its checkout is set up.
 	const setup = options.remote ? undefined : options.setup;
 	const parentResourceLoader = options.remote ? undefined : session.resourceLoader;
-	const reviewed = reviewWorkTarget(prepared.resolution);
+	const reviewed = reviewWorkTarget(prepared.resolution) + (streamlined ? " (streamlined verification)" : "");
 	try {
 		await session.work.start(
 			"review",
@@ -205,6 +209,7 @@ async function startReviewAt(
 				try {
 					const result = await pipeline.execute({
 						prepared,
+						...(streamlined ? { streamlined } : {}),
 						cwd: place.cwd,
 						agentDir: environment.agentDir,
 						authStorage: modelRegistry.authStorage,
