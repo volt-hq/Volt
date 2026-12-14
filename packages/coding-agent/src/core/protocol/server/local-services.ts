@@ -8,6 +8,7 @@
 import type { RpcSubagentDefinition } from "@hansjm10/volt-protocol";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
 import { executeReviewWorkflow, prepareReviewWorkflow } from "../../review.ts";
+import { issueReviewOrigin, type ProbeStart } from "../../review-probe/admission.ts";
 import { startConversationReview } from "../../review-start.ts";
 import type { SubagentDefinition } from "../../subagents/index.ts";
 import type { SubscriptionUsageService } from "../../subscription-usage.ts";
@@ -50,6 +51,7 @@ function localSubagentServices(conversation: HostedConversation): IntentSubagent
 
 export interface LocalIntentServicesOptions {
 	readonly subscriptionUsage: SubscriptionUsageService;
+	readonly probeStart?: ProbeStart;
 }
 
 /** The services local intents get on `conversation`. */
@@ -62,12 +64,25 @@ export function createLocalIntentServices(
 		abortRun: (target) => target.abort("remote_request", { deliverQueuedMessages: true }),
 		detachedReviews: true,
 		runReview: async (target, reviewOptions) => {
+			// This service is reached only after built-in intent admission. Never infer origin from options.
+			const start = options.probeStart;
+			const origin =
+				start &&
+				reviewOptions.engine === undefined &&
+				reviewOptions.engineParams?.streamlined === true &&
+				reviewOptions.parentRunId === undefined &&
+				reviewOptions.tools === undefined &&
+				reviewOptions.setup === undefined &&
+				reviewOptions.remote === (start.profile === "remote")
+					? issueReviewOrigin(conversation, start)
+					: undefined;
 			const started = await startConversationReview(
 				session,
 				{ cwd: conversation.cwd, agentDir: conversation.services.agentDir },
 				{ prepare: prepareReviewWorkflow, execute: executeReviewWorkflow },
 				target,
 				reviewOptions,
+				origin,
 			);
 			return {
 				status: "accepted",

@@ -95,6 +95,7 @@ import type { HostedConversation } from "../../host/hosted-conversation.ts";
 import type { LiveUpdate } from "../../host/live-state.ts";
 import { openFork, openNewSession, openStoredSession } from "../../host/session-intents.ts";
 import type { HostClient, HostClientMove, HostedRedirect, RedirectTarget } from "../../host/targets.ts";
+import type { ProbeHost } from "../../review-probe/policy.ts";
 import { formatMissingSessionCwdPrompt, MissingSessionCwdError } from "../../session-cwd.ts";
 import { SessionManager } from "../../session-manager.ts";
 import { SubscriptionUsageService } from "../../subscription-usage.ts";
@@ -558,6 +559,16 @@ export function serveConnection(
 	profile: Profile,
 	options: ServeConnectionOptions,
 ): ProtocolConnection {
+	return serveHostConnection(transport, profile, options);
+}
+
+/** Internal composition seam. Public connections have no native policy reader. */
+export function serveHostConnection(
+	transport: RpcTransport,
+	profile: Profile,
+	options: ServeConnectionOptions,
+	probeHost?: ProbeHost,
+): ProtocolConnection {
 	const host = options.host;
 	if (options.conversation && !host) throw new Error("A connection to a conversation needs its host");
 	const connectionId = randomUUID();
@@ -575,6 +586,8 @@ export function serveConnection(
 	const reads = new ReadBudget(profile.limits.readBurst, profile.limits.readRefillMs);
 	const subscriptions = new Map<string, Subscription>();
 	const subscriptionUsage = new SubscriptionUsageService();
+	// A review outlives its subscriber. Only explicit authority loss revokes its start.
+	const reviewRevocation = probeHost ? new AbortController() : undefined;
 	let home = options.conversation;
 	let accepts: ReadonlySet<HostRequestKind> = new Set();
 	let helloReceived = false;
@@ -1070,16 +1083,34 @@ export function serveConnection(
 		return resolveChild(id);
 	};
 
-	const intentServices = (conversation: HostedConversation | undefined): IntentServices => ({
-		...(conversation === undefined ? {} : createLocalIntentServices(conversation, { subscriptionUsage })),
+	const intentServices = (conversation: HostedConversation | undefined, intent?: string): IntentServices => ({
+		...(conversation === undefined
+			? {}
+			: createLocalIntentServices(conversation, {
+					subscriptionUsage,
+					...(intent === "review" && probeHost && reviewRevocation
+						? {
+								probeStart: {
+									profile: profile.name,
+									host: probeHost,
+									revoked: reviewRevocation.signal,
+									authority: options.authority,
+								},
+							}
+						: {}),
+				})),
 		...options.services?.(conversation),
 	});
 
-	const intentContext = (conversation: HostedConversation | undefined, intentId?: string): IntentContext => ({
+	const intentContext = (
+		conversation: HostedConversation | undefined,
+		intentId?: string,
+		intent?: string,
+	): IntentContext => ({
 		...(conversation === undefined || host === undefined
 			? {}
 			: { target: { session: conversation.session, conversation, host, client } }),
-		services: intentServices(conversation),
+		services: intentServices(conversation, intent),
 		profile: profile.intents,
 		subscriber: profile,
 		...(intentId === undefined ? {} : { intentId }),
@@ -1230,9 +1261,14 @@ export function serveConnection(
 		let prepared: ReturnType<typeof intentRegistry.prepareFrame>;
 		try {
 			prepared = ClientScope.run(client.id, () =>
-				intentRegistry.prepareFrame(intentContext(conversation, frame.intentId), frame.type, frame.input, {
-					...(frame.expectedOrdinal === undefined ? {} : { expectedOrdinal: frame.expectedOrdinal }),
-				}),
+				intentRegistry.prepareFrame(
+					intentContext(conversation, frame.intentId, frame.type),
+					frame.type,
+					frame.input,
+					{
+						...(frame.expectedOrdinal === undefined ? {} : { expectedOrdinal: frame.expectedOrdinal }),
+					},
+				),
 			);
 		} catch (error) {
 			// A refusal is not remembered: a retry is admitted afresh.
@@ -1713,6 +1749,7 @@ export function serveConnection(
 	};
 
 	function close(fatal?: { readonly code: KnownFatalCode; readonly message?: string }): Promise<void> {
+		if (fatal?.code === "revoked" || fatal?.code === "workspace_unregistered") reviewRevocation?.abort();
 		if (closing) return closing;
 		if (fatal)
 			write({ type: "fatal", code: fatal.code, ...(fatal.message === undefined ? {} : { message: fatal.message }) });

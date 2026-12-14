@@ -23,7 +23,7 @@ import type {
 } from "./review-snapshot.ts";
 import { parseReviewUsage } from "./review-usage.ts";
 import { type CustomEntry, type SessionEntry, SessionManager } from "./session-manager.ts";
-import type { SessionWriter } from "./session-writer.ts";
+import type { ConversationSessionWriter, SessionWriter } from "./session-writer.ts";
 import { parseWorkDirectoryEntryData, type WorkDirectoryEntryData } from "./work-directory.ts";
 
 export const REVIEW_RUN_CUSTOM_ENTRY_TYPE = "volt.review.run";
@@ -699,9 +699,11 @@ export async function listCanonicalReviewRuns(
 	return { ...page, runs };
 }
 
+type FindingWriter = Pick<SessionWriter, "sessionManager" | "appendCustomEntry">;
+
 /** Use the runtime-owned writer for canonical aliases; never open a second unfenced writer. */
 export async function recordReviewFindingOutcome(
-	writer: SessionWriter,
+	writer: FindingWriter,
 	transition: Omit<ReviewFindingTransitionRecord, "schemaVersion" | "createdAt">,
 	options: {
 		recordCanonicalOutcome?: (
@@ -738,7 +740,10 @@ export async function recordReviewFindingOutcome(
 	return appendReviewFindingTransition(writer, transition);
 }
 
-export async function appendReviewRun(writer: SessionWriter, record: ReviewRunRecord): Promise<void> {
+export async function appendReviewRun(
+	writer: Pick<SessionWriter, "appendCustomEntry">,
+	record: ReviewRunRecord,
+): Promise<void> {
 	const persistedRecord = structuredClone(record) as HydratedReviewRunRecord;
 	delete persistedRecord.acknowledgedAt;
 	assertRecordSize(persistedRecord);
@@ -752,10 +757,44 @@ export async function appendReviewRun(writer: SessionWriter, record: ReviewRunRe
  */
 export async function appendReviewRunDurably(writer: SessionWriter, record: ReviewRunRecord): Promise<void> {
 	await appendReviewRun(writer, record);
-	if (!record.result) {
-		const notice = createReviewAccountingMessage(record);
-		await writer.appendCustomMessageEntry(notice.customType, notice.content, notice.display, notice.details);
+	if (!record.result) await appendAccountingNotice(writer, record);
+}
+
+async function appendAccountingNotice(
+	writer: Pick<SessionWriter, "appendCustomMessageEntry">,
+	record: ReviewRunRecord,
+): Promise<void> {
+	const notice = createReviewAccountingMessage(record);
+	await writer.appendCustomMessageEntry(notice.customType, notice.content, notice.display, notice.details);
+}
+
+/** False only for our own pre-handoff veto of the record. Never retry a log error, even a rollback. */
+export async function appendGuardedReviewRun(
+	writer: ConversationSessionWriter,
+	record: ReviewRunRecord,
+	current: () => boolean,
+): Promise<boolean> {
+	if (!current()) return false;
+	const veto = new Error("Review write no longer authorized");
+	const guarded = writer.guarded(() => {
+		if (!current()) throw veto;
+		return true;
+	});
+	try {
+		await appendReviewRun(guarded, record);
+	} catch (error) {
+		if (error === veto) return false;
+		throw error;
 	}
+	// A veto of the separate notice cannot undo or replace the committed record.
+	if (!record.result && current()) {
+		try {
+			await appendAccountingNotice(guarded, record);
+		} catch (error) {
+			if (error !== veto) throw error;
+		}
+	}
+	return true;
 }
 
 export async function acknowledgeReviewRun(
@@ -781,7 +820,7 @@ export async function acknowledgeReviewRun(
 }
 
 export async function appendReviewFindingTransition(
-	writer: SessionWriter,
+	writer: Pick<SessionWriter, "appendCustomEntry">,
 	transition: Omit<ReviewFindingTransitionRecord, "schemaVersion" | "createdAt"> & { createdAt?: number },
 ): Promise<ReviewFindingTransitionRecord> {
 	const record: ReviewFindingTransitionRecord = {
@@ -1322,12 +1361,18 @@ export async function dismissedFingerprintsOfFollowedRuns(
  * does not hold, or whose outcome it cannot record, is left as it is.
  */
 export async function closeFixedFindings(
-	writer: SessionWriter,
+	writer: FindingWriter,
 	previousRunId: string,
 	reviewRunId: string,
 	fixed: readonly ReviewPriorFindingDecision[],
+	current?: () => boolean,
 ): Promise<void> {
-	if (fixed.length === 0) return;
+	if (fixed.length === 0 || current?.() === false) return;
+	const assertCurrent =
+		current &&
+		(() => {
+			if (!current()) throw new ReviewSourceUnavailableError();
+		});
 	const seen = new Set<string>();
 	let runId: string | undefined = previousRunId;
 	while (runId !== undefined && !seen.has(runId) && seen.size < MAX_FOLLOWED_RUNS) {
@@ -1335,16 +1380,21 @@ export async function closeFixedFindings(
 		const run: HydratedReviewRunRecord | undefined = await getCanonicalReviewRun(writer.sessionManager, runId).catch(
 			() => undefined,
 		);
-		if (!run) return;
+		if (!run || current?.() === false) return;
 		for (const decision of fixed) {
 			const finding = run.result?.findings.find((candidate) => candidate.id === decision.findingId);
 			if (!finding || finding.status === "fixed" || finding.status === "dismissed") continue;
-			await recordReviewFindingOutcome(writer, {
-				runId: run.runId,
-				findingId: finding.id,
-				status: "fixed",
-				note: `Review ${reviewRunId} found it fixed: ${decision.rationale}`,
-			}).catch(() => undefined);
+			await recordReviewFindingOutcome(
+				writer,
+				{
+					runId: run.runId,
+					findingId: finding.id,
+					status: "fixed",
+					note: `Review ${reviewRunId} found it fixed: ${decision.rationale}`,
+				},
+				{ assertCurrent },
+			).catch(() => undefined);
+			if (current?.() === false) return;
 		}
 		runId = run.parentRunId;
 	}
