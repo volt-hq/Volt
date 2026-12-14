@@ -81,6 +81,7 @@ async function setup() {
 		toolNames: () => [],
 		ownsKindWork: () => false,
 		startReview,
+		trackAncillaryWork: (operation) => operation,
 	});
 	return { fixture, work, sessionManager, runs, startReview };
 }
