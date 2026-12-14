@@ -871,6 +871,18 @@ export class WorkRegistry {
 		return this.active.get(workId)?.controller.signal;
 	}
 
+	/** A cancelled executor can still account for its work. An abandoned or closing one cannot write. */
+	isAttached(workId: string, signal: AbortSignal): boolean {
+		const active = this.active.get(workId);
+		return (
+			!this.closed &&
+			active !== undefined &&
+			!active.closing &&
+			!active.detached &&
+			active.controller.signal === signal
+		);
+	}
+
 	/**
 	 * The remote capabilities, beyond an intent's or query's own, a client
 	 * needs to act on `workId`: what its kind required when the work started,

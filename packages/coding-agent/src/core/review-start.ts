@@ -108,6 +108,7 @@ export async function startConversationReview(
 	pipeline: ReviewPipeline,
 	target: ReviewTarget,
 	options: ConversationReviewOptions,
+	probeOrigin?: symbol,
 ): Promise<StartedConversationReview> {
 	const inWorkDirectory = target.kind !== "pr";
 	const state = inWorkDirectory ? session.workDirectoryState : undefined;
@@ -117,7 +118,7 @@ export async function startConversationReview(
 		release: inWorkDirectory ? session.holdWorkDirectory() : () => {},
 	};
 	try {
-		return await startReviewAt(place, session, environment, pipeline, target, options);
+		return await startReviewAt(place, session, environment, pipeline, target, options, probeOrigin);
 	} catch (error) {
 		place.release();
 		throw error;
@@ -132,6 +133,7 @@ async function startReviewAt(
 	pipeline: ReviewPipeline,
 	target: ReviewTarget,
 	options: ConversationReviewOptions,
+	probeOrigin?: symbol,
 ): Promise<StartedConversationReview> {
 	if (options.engine !== undefined) {
 		const engine = session.reviewEngines.get(options.engine);
@@ -177,6 +179,7 @@ async function startReviewAt(
 	// The fast preflight runs inline so target errors fail the start; the review then runs as the conversation's work.
 	const prepared = await pipeline.prepare({
 		target,
+		...(probeOrigin === undefined ? {} : { probeOrigin }),
 		controls: options.controls,
 		...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
 		...(options.previousRunId ? { previousRunId: options.previousRunId } : {}),
