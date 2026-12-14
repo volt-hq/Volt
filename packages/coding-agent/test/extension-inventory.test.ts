@@ -98,7 +98,9 @@ describe("extension inventory views", () => {
 		for (const engine of engineDeclarations()) registry.register(engine);
 		const live = await queryRegistry.run(
 			{
-				target: { session: { reviewEngines: registry } } as never,
+				target: {
+					session: { reviewEngines: registry, settingsManager: { isProjectTrusted: () => true } },
+				} as never,
 				services: {},
 				profile: { name: "remote", grant: createIrohRemoteRpcGrant(REMOTE_CAPABILITIES) },
 			},
@@ -108,6 +110,7 @@ describe("extension inventory views", () => {
 		const local = registry.list().map(reviewEngineView);
 		const inventory = remoteExtensionInventoryView({ projectTrusted: true, extensions: [], reviewEngines: local });
 		expect(inventory.reviewEngines).toEqual(live.engines);
+		expect(live.standardReviewParameters?.properties.streamlined).toMatchObject({ type: "boolean", default: false });
 		expect(live.engines.map((engine) => engine.id)).toEqual(["ext:engines/phone", "ext:engines/tuned"]);
 		// A local-only parameter is not mentioned, in the parameters or beside them.
 		expect(JSON.stringify(live)).not.toContain("exec");

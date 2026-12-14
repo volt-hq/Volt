@@ -9,7 +9,7 @@ import {
 	type RemoteCapability,
 	type RpcSessionListItem,
 } from "@hansjm10/volt-protocol";
-import { remoteReviewEngineView, reviewEngineView } from "../../extensions/inventory.ts";
+import { remoteReviewEngineView, reviewEngineView, standardReviewOptions } from "../../extensions/inventory.ts";
 import type { ExtensionRunner } from "../../extensions/runner.ts";
 import { getMcpRpcCapabilities, listMcpRpcServers } from "../../mcp/rpc.ts";
 import type { McpGatewayExecutionContext } from "../../mcp/types.ts";
@@ -622,8 +622,10 @@ export const reviewEnginesQuery = defineQuery({
 	...review,
 	name: "review.engines",
 	async run(ctx) {
-		const views = targetOf(ctx).session.reviewEngines.list().map(reviewEngineView);
+		const { session } = targetOf(ctx);
+		const views = session.reviewEngines.list().map(reviewEngineView);
 		return {
+			...standardReviewOptions(session.settingsManager.isProjectTrusted()),
 			engines: ctx.profile.name === "remote" ? views.flatMap((view) => remoteReviewEngineView(view) ?? []) : views,
 		};
 	},

@@ -13,7 +13,9 @@ import { createLoopbackClient, type LoopbackClient } from "../../src/client/prot
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
 import { queryRegistry } from "../../src/core/protocol/queries/index.ts";
 import { createIrohRemoteRpcGrant } from "../../src/core/remote/iroh/access-grant.ts";
+import { executeReviewWorkflow, prepareReviewWorkflow } from "../../src/core/review.ts";
 import type { ReviewEngineContext } from "../../src/core/review-engine.ts";
+import { startConversationReview } from "../../src/core/review-start.ts";
 import { getReviewRun } from "../../src/core/review-state.ts";
 import { createHostHarness, type HostHarness } from "./host-harness.ts";
 
@@ -195,52 +197,73 @@ describe("a review engine an extension registers", () => {
 		expect(runs[1]!.params).toEqual({ workers: 30, thinking: "high", exec: false });
 	});
 
-	test("streamlined verification stays on standard, never grants a shell, and requires local trust", async () => {
-		const { source, client, runs, harness } = await setup();
-		// The harness's agent directory also holds the audit logs written by the first review.
-		const target = { target: "uncommitted", scope: "src/**" } as const;
-		const input = { ...target, engineParams: { streamlined: true } };
-		source.session.settingsManager.setProjectTrusted(false);
-		await expect(client.intent("review", input)).rejects.toThrow(/trusted project/);
-		source.session.settingsManager.setProjectTrusted(true);
-		let previous: string | undefined;
-		for (const streamlined of [true, false]) {
-			let tools: string[] = [];
-			harness.faux.setResponses([
-				fauxAssistantMessage(
-					fauxToolCall("report_review_candidates", { summary: "None", candidates: [], limitations: [] }),
-					{ stopReason: "toolUse" },
-				),
-				(context) => {
-					tools = context.tools?.map((tool) => tool.name) ?? [];
-					return fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" });
-				},
-				fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
-				fauxAssistantMessage(
-					fauxToolCall("report_review_verification", {
-						summary: "Done",
-						assessment: "complete",
-						decisions: [],
-						priorFindingDecisions: [],
-						limitations: [],
-					}),
-					{ stopReason: "toolUse" },
-				),
-			]);
-			const started = await client.intent("review", streamlined ? input : target);
-			const runId = (started as { result: { workId: string } }).result.workId;
-			await vi.waitFor(() => expect(getReviewRun(source.session.sessionManager, runId)).toBeDefined());
-			const run = getReviewRun(source.session.sessionManager, runId);
-			expect(run?.status).toBe("completed");
-			expect(run?.parentRunId).toBe(previous);
-			previous = runId;
-			expect(tools.includes("replay_regression")).toBe(streamlined);
-			expect(tools).not.toContain("bash");
-			expect(tools).not.toContain("run_code");
-			expect(await client.query("review.result", { runId })).toMatchObject({ engine: "standard" });
-		}
-		expect(runs).toEqual([]);
-	});
+	test.each(["local", "remote"])(
+		"%s streamlined verification stays on standard, never grants a shell, and requires project trust",
+		async (mode) => {
+			const { source, client, runs, harness } = await setup();
+			// The harness's agent directory also holds the audit logs written by the first review.
+			const target = { target: "uncommitted", scope: "src/**" } as const;
+			const input = { ...target, engineParams: { streamlined: true } };
+			const remoteStart = (streamlined: boolean) =>
+				startConversationReview(
+					source.session,
+					{ cwd: source.cwd, agentDir: source.services.agentDir },
+					{ prepare: prepareReviewWorkflow, execute: executeReviewWorkflow },
+					{ kind: "uncommitted" },
+					{
+						remote: true,
+						...(streamlined ? { engineParams: input.engineParams } : {}),
+						controls: { scope: [target.scope] },
+					},
+				);
+			source.session.settingsManager.setProjectTrusted(false);
+			expect((await client.query("review.engines", {})).standardReviewParameters).toBeUndefined();
+			await expect(mode === "remote" ? remoteStart(true) : client.intent("review", input)).rejects.toThrow(
+				/trusted project/,
+			);
+			source.session.settingsManager.setProjectTrusted(true);
+			let previous: string | undefined;
+			for (const streamlined of [true, false]) {
+				let tools: string[] = [];
+				harness.faux.setResponses([
+					fauxAssistantMessage(
+						fauxToolCall("report_review_candidates", { summary: "None", candidates: [], limitations: [] }),
+						{ stopReason: "toolUse" },
+					),
+					(context) => {
+						tools = context.tools?.map((tool) => tool.name) ?? [];
+						return fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" });
+					},
+					fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
+					fauxAssistantMessage(
+						fauxToolCall("report_review_verification", {
+							summary: "Done",
+							assessment: "complete",
+							decisions: [],
+							priorFindingDecisions: [],
+							limitations: [],
+						}),
+						{ stopReason: "toolUse" },
+					),
+				]);
+				const started =
+					mode === "remote"
+						? { result: await remoteStart(streamlined) }
+						: await client.intent("review", streamlined ? input : target);
+				const runId = (started as { result: { workId: string } }).result.workId;
+				await vi.waitFor(() => expect(getReviewRun(source.session.sessionManager, runId)).toBeDefined());
+				const run = getReviewRun(source.session.sessionManager, runId);
+				expect(run?.status).toBe("completed");
+				expect(run?.parentRunId).toBe(previous);
+				previous = runId;
+				expect(tools.includes("replay_regression")).toBe(streamlined);
+				expect(tools).not.toContain("bash");
+				expect(tools).not.toContain("run_code");
+				expect(await client.query("review.result", { runId })).toMatchObject({ engine: "standard" });
+			}
+			expect(runs).toEqual([]);
+		},
+	);
 
 	test.each([
 		[

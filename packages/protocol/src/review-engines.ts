@@ -30,7 +30,11 @@ export const RpcReviewEngineSchema = Type.Object(
 export type RpcReviewEngine = Static<typeof RpcReviewEngineSchema>;
 
 export const RpcListReviewEnginesSchema = Type.Object(
-	{ engines: Type.Array(RpcReviewEngineSchema, { maxItems: 128 }) },
+	{
+		/** Options the built-in engine accepts here, separate from extension engine ids. */
+		standardReviewParameters: Type.Optional(ExtensionSettingsSchema),
+		engines: Type.Array(RpcReviewEngineSchema, { maxItems: 128 }),
+	},
 	{ additionalProperties: false },
 );
 export type RpcListReviewEngines = Static<typeof RpcListReviewEnginesSchema>;

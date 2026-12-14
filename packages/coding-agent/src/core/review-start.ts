@@ -171,8 +171,8 @@ async function startReviewAt(
 		});
 	}
 	const streamlined = options.engineParams?.streamlined === true;
-	if (streamlined && (options.remote || !session.settingsManager.isProjectTrusted())) {
-		throw new Error("Streamlined verification requires a local review in a trusted project.");
+	if (streamlined && !session.settingsManager.isProjectTrusted()) {
+		throw new Error("Streamlined verification requires a trusted project.");
 	}
 	// The fast preflight runs inline so target errors fail the start; the review then runs as the conversation's work.
 	const prepared = await pipeline.prepare({
@@ -197,7 +197,7 @@ async function startReviewAt(
 	// Immutable snapshot tools only, unless a local caller named auxiliary tools of the conversation (never its
 	// workspace file tools). A remote review gets no auxiliary or extension tools at all.
 	const tools = options.remote ? REMOTE_REVIEW_TOOL_NAMES : (options.tools ?? REMOTE_REVIEW_TOOL_NAMES);
-	// A remote review runs no commands, so nothing of its checkout is set up.
+	// Sandbox replay needs neither a checkout nor command tools. Remote reviews still get no setup.
 	const setup = options.remote ? undefined : options.setup;
 	const parentResourceLoader = options.remote ? undefined : session.resourceLoader;
 	const reviewed = reviewWorkTarget(prepared.resolution) + (streamlined ? " (streamlined verification)" : "");

@@ -147,11 +147,11 @@ function reviewEngineOf(ctx: IntentContext, input: ReviewControlsInput, target: 
 			if (!Object.hasOwn(params, "streamlined") || Object.keys(params).length !== 1) {
 				throw new IntentRejectedError("invalid_input", "Unknown standard review option; expected streamlined");
 			}
-			if (ctx.profile.name !== "local") {
-				throw new IntentRejectedError("not_allowed", "Streamlined verification is local only");
-			}
 			if (typeof params.streamlined !== "boolean") {
 				throw new IntentRejectedError("invalid_input", "streamlined must be a boolean");
+			}
+			if (params.streamlined && !targetOf(ctx).session.settingsManager.isProjectTrusted()) {
+				throw new IntentRejectedError("not_allowed", "Streamlined verification requires a trusted project.");
 			}
 		}
 		return undefined;
