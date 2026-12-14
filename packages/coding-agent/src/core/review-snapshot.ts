@@ -10,7 +10,7 @@ import { terminateProcessTree } from "../utils/shell.ts";
 import { normalizeReviewPath, reviewPathFromBytes, reviewPathToUtf8 } from "./review-path.ts";
 import { probeBatch } from "./review-probe/blobs.ts";
 import { GIT_VIEW_OVERRIDE, PROBE_HISTORY_ENV, probeCaptureEnvironment } from "./review-probe/git.ts";
-import { type ProbeApproval, type ProbeFile, prepareProbeInputs } from "./review-probe/layout.ts";
+import { type ProbeApproval, type ProbeFile, prepareProbeInputs, probeObjects } from "./review-probe/layout.ts";
 import type { ProbeSelector } from "./review-probe/plan.ts";
 import { ProbeVerification, requireInput } from "./review-probe/verification.ts";
 
@@ -2311,8 +2311,7 @@ export function isReviewProbeEligible(snapshot: ReviewSnapshot): boolean {
 async function readProbeSide(
 	source: ProbeSource,
 	settings: GitSettings,
-	files: ProbeFile[],
-	slice: boolean,
+	batch: ReturnType<typeof probeBatch>,
 	signal: AbortSignal,
 ) {
 	const [objects, ...alternates] = source.objectDirectories;
@@ -2348,7 +2347,6 @@ async function readProbeSide(
 	if (source.index) env.GIT_INDEX_FILE = source.index;
 	if (process.platform === "win32") env.SystemRoot = process.env.SystemRoot;
 	signal.throwIfAborted();
-	const batch = probeBatch(files, slice);
 	const result = await streamGit(
 		settings,
 		[
@@ -2628,10 +2626,17 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			trees,
 			this.limits.maxBlobBytes,
 		);
+		const batch = (side: ReviewSnapshotSide, files: ProbeFile[]) => {
+			const root = searchTree(this.identity, side);
+			const objects = probeObjects(files, root, this.directoryEntries.get(side)!);
+			return probeBatch(objects, scope === "linux-slice", this.limits.maxMetadataBytes);
+		};
+		const baseBatch = batch("base", base);
+		const headBatch = batch("head", head);
 		const read = async () => {
-			const before = await readProbeSide(source, this.limits, base, scope === "linux-slice", signal);
+			const before = await readProbeSide(source, this.limits, baseBatch, signal);
 			binding.recheck();
-			const after = await readProbeSide(source, this.limits, head, scope === "linux-slice", signal);
+			const after = await readProbeSide(source, this.limits, headBatch, signal);
 			binding.recheck();
 			signal.throwIfAborted();
 			return {
@@ -2951,7 +2956,7 @@ function ancestryOids(data: Buffer, oidLength: number): string[] {
 
 async function shallowBoundaries(source: GitSource, oidLength: number): Promise<Set<string>> {
 	// --git-path handles linked worktrees, but does not reflect GIT_SHALLOW_FILE.
-	let path = source.env?.GIT_SHALLOW_FILE ?? process.env.GIT_SHALLOW_FILE;
+	let path = captureEnvironment(source.limits, source.env).GIT_SHALLOW_FILE;
 	if (path === "") return new Set();
 	if (path === undefined) {
 		const result = await git(source, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]);

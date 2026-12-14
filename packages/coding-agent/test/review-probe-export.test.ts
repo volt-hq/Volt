@@ -156,7 +156,66 @@ const product = {
 } as const satisfies ProbeApproval;
 const support = { path: "Support.swift", range: { startLine: 1, endLine: 1 }, ...pin("helper\n") };
 
+/** mktree can store modes that the index would normalize before writing the tree. */
+function commitWithModes(repo: string, value: string, modes: Record<string, string>, parent?: string) {
+	const tree = (entries: string[]) =>
+		execFileSync(gitPath, ["mktree"], { cwd: repo, input: `${entries.join("\n")}\n`, encoding: "utf8" }).trim();
+	const file = (path: string, content: string) => {
+		const oid = execFileSync(gitPath, ["hash-object", "-w", "--stdin"], {
+			cwd: repo,
+			input: content,
+			encoding: "utf8",
+		});
+		return `${modes[path] ?? "100644"} blob ${oid.trim()}\t${path.split("/").at(-1)}`;
+	};
+	const sources = tree([file(subject, value), file("Sources/data.txt", "data")]);
+	const root = tree([
+		file("Package.swift", "manifest"),
+		file("Package.resolved", "lock"),
+		file(support.path, "helper\n"),
+		`040000 tree ${sources}\tSources`,
+	]);
+	return git(repo, "commit-tree", root, ...(parent ? ["-p", parent] : []), "-m", "modes");
+}
+
 describe.runIf(supportsProbeGit)("snapshot export end to end", () => {
+	it.each([
+		{ side: "base", path: subject, approval: slice },
+		{ side: "head", path: support.path, approval: { ...slice, support: [support] } },
+		{ side: "base", path: "Package.swift", approval: product },
+		{ side: "head", path: "Sources/data.txt", approval: product },
+	])("rejects a normalized mode on $side for $path", async ({ side, path, approval }) => {
+		const repo = repository();
+		const invalid = { [path]: "100664" };
+		const base = commitWithModes(repo, "old\n", side === "base" ? invalid : {});
+		const sha = commitWithModes(repo, "new\n", side === "head" ? invalid : {}, base);
+		const snapshot = await capture(repo, { kind: "commit", sha });
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		expect(snapshot.changedFiles.map((file) => file.path)).toEqual([subject]);
+		await expect(
+			exportReviewProbeInputs(snapshot, verification, selection(), approval, new AbortController().signal),
+		).rejects.toThrow("Review probe inputs unavailable.");
+	});
+
+	it("allows executable blobs and ignores noncanonical modes outside the slice", async () => {
+		const repo = repository("sha256");
+		const modes = { [subject]: "100755", "Sources/data.txt": "100664" };
+		const base = commitWithModes(repo, "old\n", modes);
+		const sha = commitWithModes(repo, "new\n", modes, base);
+		const snapshot = await capture(repo, { kind: "commit", sha });
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		const pair = await exportReviewProbeInputs(
+			snapshot,
+			verification,
+			selection(),
+			slice,
+			new AbortController().signal,
+		);
+		expect(pair.head.map((file) => file.content.toString())).toEqual(["new\n"]);
+	});
+
 	it.each(["sha1", "sha256"] as const)(
 		"exports %s object bytes, not checkout attributes or subsequent writes",
 		async (format) => {
@@ -286,6 +345,31 @@ describe.runIf(supportsProbeGit)("snapshot export end to end", () => {
 		]);
 		expect(first.head[3].content).toEqual(Buffer.from("after \uFFFD\n"));
 		expect(first.head.at(-1)?.content).toEqual(Buffer.of(0, 255, 10));
+		function expectedDigest(record: string, data: string) {
+			const fields = [
+				subject,
+				record,
+				"Package.resolved",
+				"lock",
+				"Package.swift",
+				"manifest",
+				"Sources/data.txt",
+				data,
+				"Sources/raw",
+				Buffer.of(0, 255, 10),
+			];
+			const framed = fields.flatMap((field) => {
+				const bytes = typeof field === "string" ? Buffer.from(field) : field;
+				const length = Buffer.alloc(4);
+				length.writeUInt32BE(bytes.length);
+				return [length, bytes];
+			});
+			return createHash("sha256").update(Buffer.concat(framed)).digest("hex");
+		}
+		expect(first.digests).toEqual({
+			baseInput: expectedDigest("old\n", "before\n"),
+			headInput: expectedDigest("new\n", "after \uFFFD\n"),
+		});
 		files.reverse();
 		expect(await run()).toEqual(first);
 	});
@@ -306,36 +390,40 @@ describe.runIf(supportsProbeGit)("snapshot export end to end", () => {
 		await expect(run()).rejects.toThrow("Review probe inputs unavailable.");
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"rejects a paged product when Git omits a deletion from the patch",
-		async () => {
-			const repo = repository();
-			write(repo, "Package.swift", "manifest");
-			write(repo, "Package.resolved", "lock");
-			const gap = "context\n".repeat(10);
-			write(repo, "Sources/data.txt", `old\n${gap}removed\n`);
-			commit(repo, "old\n");
-			write(repo, subject, "new\n");
-			write(repo, "Sources/data.txt", `new\n${gap}`);
-			const shim = join(repo, ".git/short-patch");
-			writeFileSync(
-				shim,
-				`#!/bin/sh
+	it.skipIf(process.platform === "win32").each([
+		{ path: "Sources/data.txt", approval: product },
+		{ path: subject, approval: slice },
+	])("rejects a paged $path when Git omits a deletion from the patch", async ({ path, approval }) => {
+		const repo = repository();
+		write(repo, "Package.swift", "manifest");
+		write(repo, "Package.resolved", "lock");
+		const gap = "context\n".repeat(10);
+		const before = `old\n${gap}removed\n`;
+		if (path !== subject) write(repo, path, before);
+		commit(repo, path === subject ? before : "old\n");
+		if (path !== subject) write(repo, subject, "new\n");
+		write(repo, path, `new\n${gap}`);
+		const shim = join(repo, ".git/short-patch");
+		writeFileSync(
+			shim,
+			`#!/bin/sh
 case "$*" in *--patch*) "${gitPath}" "$@" | sed '/^@@ -9,/,$d'; exit $?;; esac
 exec "${gitPath}" "$@"
 `,
-				{ mode: 0o755 },
-			);
-			const snapshot = await capture(repo, undefined, { trustedProbeGit: shim });
-			const { verification } = verifier(snapshot);
-			for (const file of snapshot.changedFiles) await page(snapshot, verification.tracker, file.path);
-			const resource = snapshot.changedFiles.find((file) => file.path === "Sources/data.txt")!;
-			expect(resource).toMatchObject({ additions: 1, deletions: 2, hunks: [expect.anything()] });
-			await expect(
-				exportReviewProbeInputs(snapshot, verification, selection(), product, new AbortController().signal),
-			).rejects.toThrow("Review probe inputs unavailable.");
-		},
-	);
+			{ mode: 0o755 },
+		);
+		const snapshot = await capture(repo, undefined, { trustedProbeGit: shim });
+		const { verification } = verifier(snapshot);
+		for (const file of snapshot.changedFiles) await page(snapshot, verification.tracker, file.path);
+		const change = snapshot.changedFiles.find((file) => file.path === path)!;
+		expect(change).toMatchObject({ additions: 1, deletions: 2, hunks: [expect.anything()] });
+		expect(verification.tracker.snapshot().diffFilesFullyRead).toContain(path);
+		const input = selection();
+		if (path === subject) input.base.endLine = 12;
+		await expect(
+			exportReviewProbeInputs(snapshot, verification, input, approval, new AbortController().signal),
+		).rejects.toThrow("Review probe inputs unavailable.");
+	});
 
 	it.each([
 		[Buffer.of(0xfe, 10), Buffer.of(0xff, 10)],
@@ -402,10 +490,10 @@ exec "${gitPath}" "$@"
 describe("verified blob export", () => {
 	it("requires ordered, exact batch output, including split headers, binary data, delimiters and EOF", () => {
 		const raw = "a\0\nb";
-		const file = { path: "file", role: "resource" as const, ...pin(raw), size: 4, allowBinary: true };
+		const file = { path: "file", role: "resource" as const, mode: "100644", ...pin(raw), size: 4, allowBinary: true };
 		const header = `${file.oid} blob 4\n`;
 		const record = `${header}${raw}\n`;
-		const batch = probeBatch([file], false);
+		const batch = probeBatch([file], false, 0);
 		for (const byte of Buffer.from(record)) batch.push(Buffer.of(byte));
 		expect(batch.finish().files[0].content).toEqual(Buffer.from(raw));
 		for (const output of [
@@ -419,12 +507,32 @@ describe("verified blob export", () => {
 			record.slice(0, -1),
 			`${record}x`,
 		]) {
-			const invalid = probeBatch([{ ...file, sha256: undefined }], false);
+			const invalid = probeBatch([{ ...file, sha256: undefined }], false, 0);
 			expect(() => {
 				invalid.push(Buffer.from(output));
 				invalid.finish();
 			}).toThrow();
 		}
+	});
+
+	it("checks tree bytes, object identity and metadata limits without exporting the tree", () => {
+		const file = { path: "file", role: "subject" as const, mode: "100644", ...pin("x"), size: 1, allowBinary: false };
+		const raw = Buffer.concat([Buffer.from("100644 file\0"), Buffer.from(file.oid, "hex")]);
+		const oid = createHash("sha1").update(`tree ${raw.length}\0`).update(raw).digest("hex");
+		const tree = { oid, entries: new Map([[file.path, file]]) };
+		const record = Buffer.concat([
+			Buffer.from(`${oid} tree ${raw.length}\n`),
+			raw,
+			Buffer.from(`\n${file.oid} blob 1\nx\n`),
+		]);
+		const batch = probeBatch([tree, file], true, raw.length);
+		for (const byte of record) batch.push(Buffer.of(byte));
+		expect(batch.finish().files.map(({ path }) => path)).toEqual([file.path]);
+		expect(() => probeBatch([tree, file], true, raw.length - 1).push(record)).toThrow();
+		const wrong = "0".repeat(40);
+		const forged = Buffer.from(record);
+		forged.write(wrong);
+		expect(() => probeBatch([{ ...tree, oid: wrong }, file], true, raw.length).push(forged)).toThrow();
 	});
 
 	it("rejects LFS pointers and invalid UTF-8 code and charges exact line bytes", () => {
@@ -435,6 +543,7 @@ describe("verified blob export", () => {
 					{
 						path: subject,
 						role: "subject",
+						mode: "100644",
 						oid,
 						size: content.length,
 						allowBinary: false,
@@ -442,6 +551,7 @@ describe("verified blob export", () => {
 					},
 				],
 				true,
+				0,
 			);
 			batch.push(Buffer.concat([Buffer.from(`${oid} blob ${content.length}\n`), content, Buffer.of(10)]));
 			return batch.finish().files[0].content;
@@ -767,6 +877,46 @@ describe("native review capture", () => {
 		const snapshot = await capture(repo, { kind: "commit", sha }, { limits: { maxStderrBytes: 128 } });
 		expect(snapshot.identity.baseCommit).toBe(parent);
 		expect(isReviewProbeEligible(snapshot)).toBe(true);
+	});
+
+	it.runIf(supportsProbeGit).each(["branch", "branch_uncommitted"] as const)(
+		"ignores a late ambient shallow boundary for pinned %s capture only",
+		async (kind) => {
+			const repo = repository();
+			const base = commit(repo, "before\n");
+			git(repo, "branch", "base");
+			const head = commit(repo, "after\n");
+			const override = join(repo, ".git/custom-shallow");
+			writeFileSync(override, `${head}\n`);
+			const target = { kind, base: "refs/heads/base" };
+			const snapshot = await capture(repo, target, {
+				onProgress(message) {
+					if (message === "Resolving branch history…") vi.stubEnv("GIT_SHALLOW_FILE", override);
+				},
+			});
+			expect(isReviewProbeEligible(snapshot)).toBe(true);
+			expect(snapshot.identity.mergeBaseCommit).toBe(base);
+			await expect(capture(repo, target, { trustedProbeGit: undefined })).rejects.toThrow("Deepen or unshallow");
+		},
+	);
+
+	it.runIf(supportsProbeGit)("does not let a late empty override hide a real shallow boundary", async () => {
+		const repo = repository();
+		commit(repo, "base\n");
+		git(repo, "branch", "base");
+		const head = commit(repo, "head\n");
+		write(repo, ".git/shallow", `${head}\n`);
+		await expect(
+			capture(
+				repo,
+				{ kind: "branch", base: "refs/heads/base" },
+				{
+					onProgress(message) {
+						if (message === "Resolving branch history…") vi.stubEnv("GIT_SHALLOW_FILE", "");
+					},
+				},
+			),
+		).rejects.toThrow("Deepen or unshallow");
 	});
 
 	it.runIf(supportsProbeGit).each(["commit", "branch"] as const)(

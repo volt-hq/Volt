@@ -44,11 +44,48 @@ interface Input {
 export interface ProbeFile {
 	path: string;
 	role: Input["role"];
+	mode: string;
 	oid: string;
 	size: number;
 	allowBinary: boolean;
 	sha256?: string;
 	range?: ReviewSnapshotLineRange;
+}
+
+export interface ProbeTree {
+	oid: string;
+	entries: Map<string, Pick<ProbeFile, "mode" | "oid">>;
+}
+
+/** ls-tree normalizes modes. Request each containing tree once to check the stored entries back to the root. */
+export function probeObjects(
+	files: ProbeFile[],
+	root: string,
+	directories: ReadonlyMap<string, ReviewSnapshotTreeEntry>,
+) {
+	const trees = new Map<string, ProbeTree>();
+	for (const file of files) {
+		let { path, mode, oid } = file;
+		while (path) {
+			const slash = path.lastIndexOf("/");
+			const name = path.slice(slash + 1);
+			path = slash < 0 ? "" : path.slice(0, slash);
+			const parent = path ? directories.get(path)?.oid : root;
+			requireInput(parent && parent.length === root.length);
+			let tree = trees.get(parent);
+			if (!tree) {
+				tree = { oid: parent, entries: new Map() };
+				trees.set(parent, tree);
+			}
+			const previous = tree.entries.get(name);
+			requireInput(!previous || (previous.mode === mode && previous.oid === oid));
+			tree.entries.set(name, { mode, oid });
+			// Directory modes in the object are not zero-padded like ls-tree output.
+			mode = "40000";
+			oid = parent;
+		}
+	}
+	return [...trees.values(), ...files];
 }
 
 const MAX_FILES = 1024;
@@ -194,7 +231,7 @@ export function prepareProbeInputs(
 			// A paged diff proves inspection only if both changed blobs are lossless review text.
 			const allowBinary =
 				role === "control" || (role === "resource" && trees.base.get(path)?.oid === trees.head.get(path)?.oid);
-			return { path, role, oid, size, allowBinary, sha256: pin?.sha256, range };
+			return { path, role, mode: entry.mode, oid, size, allowBinary, sha256: pin?.sha256, range };
 		});
 	}
 	const base = side("base");

@@ -31,6 +31,18 @@ function intersects(range: ReviewSnapshotLineRange, changes: ReviewSnapshotLineR
 	return changes.some((line) => line.startLine <= range.endLine && line.endLine >= range.startLine);
 }
 
+function requireCompleteDiff(change: ReviewChangedFile, paged: ReadonlySet<string>) {
+	requireInput(change.reviewable && !change.binary && paged.has(change.path) && change.hunks.length > 0);
+	// Paging and scope both see only parsed hunks. Check them against Git's independent --numstat.
+	let additions = 0;
+	let deletions = 0;
+	for (const hunk of change.hunks) {
+		for (const range of hunk.headChangedLines) additions += range.endLine - range.startLine + 1;
+		for (const range of hunk.baseChangedLines) deletions += range.endLine - range.startLine + 1;
+	}
+	requireInput(additions === change.additions && deletions === change.deletions);
+}
+
 /** Created by the host once per verification pass, never from aggregated or caller-supplied coverage. */
 export class ProbeVerification {
 	readonly tracker: ReviewCoverageTracker;
@@ -77,7 +89,8 @@ export class ProbeVerification {
 		recheck();
 		const paged = new Set(this.tracker.snapshot().diffFilesFullyRead);
 		const file = snapshot.changedFiles.find((entry) => entry.path === path);
-		requireInput(file?.reviewable && !file.binary && file.status === "modified" && paged.has(path));
+		requireInput(file?.status === "modified");
+		requireCompleteDiff(file, paged);
 		requireInput(regularBlob(file.base) && regularBlob(file.head));
 		let hunkId: string | undefined;
 		for (const hunk of file.hunks) {
@@ -99,16 +112,8 @@ export class ProbeVerification {
 				headBlob: file.head.oid,
 			}),
 			requireProductChange(change: ReviewChangedFile) {
-				requireInput(change.reviewable && !change.binary && paged.has(change.path) && change.hunks.length > 0);
-				// Paging and scope both see only parsed hunks. Check them against Git's independent --numstat.
-				let additions = 0;
-				let deletions = 0;
-				for (const hunk of change.hunks) {
-					required.add(hunk.id);
-					for (const range of hunk.headChangedLines) additions += range.endLine - range.startLine + 1;
-					for (const range of hunk.baseChangedLines) deletions += range.endLine - range.startLine + 1;
-				}
-				requireInput(additions === change.additions && deletions === change.deletions);
+				if (change !== file) requireCompleteDiff(change, paged);
+				for (const hunk of change.hunks) required.add(hunk.id);
 			},
 			recheck,
 		};
