@@ -1,6 +1,6 @@
 import type { ReviewSnapshot } from "../review-snapshot.ts";
 import type { ProbeAdmission } from "./admission.ts";
-import type { ProbePermission } from "./policy.ts";
+import { type ProbePermission, probeCheckoutRoot } from "./policy.ts";
 
 /** One executor owns the abort latch, not a pass, client connection or disposable snapshot. */
 export class ProbeRun {
@@ -40,7 +40,7 @@ export class ProbeRun {
 		const { identity } = snapshot;
 		if (
 			runId !== this.admission.runId ||
-			snapshot.root !== policy.root.path ||
+			probeCheckoutRoot(snapshot.root, policy.platform) !== policy.root.path ||
 			identity.baseTree !== revision.baseTree ||
 			identity.headTree !== revision.headTree ||
 			identity.baseCommit !== revision.baseCommit ||

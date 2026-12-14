@@ -18,7 +18,14 @@ it.each(["local", "remote"] as const)(
 	async (profile) => {
 		const f = await probeFixture(profile);
 		const prepare = vi.spyOn(review, "prepareReviewWorkflow");
+		const reply = Promise.withResolvers<void>();
+		f.respond(() => reply.promise);
 		const runId = await f.start({ ...standard, engine: "standard" });
+		try {
+			await f.expectLiveProgress(runId);
+		} finally {
+			reply.resolve();
+		}
 		const prepared = await prepare.mock.results[0].value;
 		expect(prepared.probe?.runId).toBe(runId);
 		expect(prepared.probe?.policy.root.path).toBe(f.root);
@@ -41,13 +48,29 @@ it.each(["local", "remote"] as const)(
 			f.pack.installRoot,
 			f.project.allow[0].recipeId,
 		])
-			expect(published).not.toContain(privateValue);
+			expect(published).not.toContain(JSON.stringify(privateValue).slice(1, -1));
 		f.respond();
 		const rerun = await f.start({ runId, mode: "full" }, "review_rerun");
 		await f.source.work.settled(rerun);
 		expect((await prepare.mock.results[1].value).probe).toBeUndefined();
 	},
 );
+
+it.each([false, true])("declines native permission with async store checks (also has authority: %s)", async (both) => {
+	let current = true;
+	const f = await probeFixture("remote", {
+		revalidate: async () => current,
+		...(both ? { authority: () => undefined } : {}),
+	});
+	const read = vi.spyOn(f.host, "readPolicy");
+	f.respond(async () => {
+		current = false;
+	});
+	const id = await f.start();
+	await f.source.work.settled(id);
+	expect(read).not.toHaveBeenCalled();
+	expect(getReviewRun(f.source.session.sessionManager, id)?.status).toBe("completed");
+});
 
 it("rejects a remote starter without control and never reads policy", async () => {
 	const f = await probeFixture("observe");
@@ -72,8 +95,10 @@ it("does not treat a remote confirmation flag or implicit trust as native author
 
 it("does not grant ordinary, tool, setup, SDK or extension starts", async () => {
 	const context = Promise.withResolvers<ExtensionContext>();
-	const f = await probeFixture("local", (volt) => {
-		volt.on("session_start", (_event, ctx) => context.resolve(ctx));
+	const f = await probeFixture("local", {
+		extension: (volt) => {
+			volt.on("session_start", (_event, ctx) => context.resolve(ctx));
+		},
 	});
 	const prepare = vi.spyOn(review, "prepareReviewWorkflow");
 	const execute = vi.spyOn(review, "executeReviewWorkflow").mockImplementation(async ({ prepared }) => {
@@ -110,7 +135,7 @@ it("requires the registered PR checkout and its distinct workspace trust subject
 	const agentDir = source.services.agentDir;
 	const path = getWorktreeCheckoutPath(agentDir, repo, "head");
 	mkdirSync(path, { recursive: true });
-	const root = realpathSync(path);
+	const root = realpathSync.native(path);
 	const { host } = probeHost(root, repo);
 	const token = () => issueReviewOrigin(source, { profile: "local", host, revoked: new AbortController().signal });
 	const options = {

@@ -3,10 +3,10 @@ import { realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
-import { onTestFinished, vi } from "vitest";
+import { expect, onTestFinished, vi } from "vitest";
 import type { ExtensionFactory } from "../../src/core/extensions/index.ts";
 import { localProfile, remoteProfile } from "../../src/core/protocol/profiles.ts";
-import { serveHostConnection } from "../../src/core/protocol/server/connection.ts";
+import { type ServeConnectionOptions, serveHostConnection } from "../../src/core/protocol/server/connection.ts";
 import { createLoopbackRpcTransportPair } from "../../src/core/protocol/transport/index.ts";
 import { type FaultyConversationLog, injectFaultyLog } from "../utilities/faulty-log.ts";
 import { probeHost } from "../utilities/probe-host.ts";
@@ -15,7 +15,13 @@ import { createHostHarness } from "./host-harness.ts";
 export const standard = { target: "uncommitted", scope: "value.ts", engineParams: { streamlined: true } } as const;
 
 /** Real host, writer and protocol admission, with no confirmation UI or real provider. */
-export async function probeFixture(profile: "local" | "remote" | "observe" = "local", extension?: ExtensionFactory) {
+export async function probeFixture(
+	profile: "local" | "remote" | "observe" = "local",
+	{
+		extension,
+		...access
+	}: Pick<ServeConnectionOptions, "authority" | "revalidate"> & { extension?: ExtensionFactory } = {},
+) {
 	let log: FaultyConversationLog | undefined;
 	const harness = await createHostHarness({
 		whenUnattached: "keep",
@@ -27,7 +33,7 @@ export async function probeFixture(profile: "local" | "remote" | "observe" = "lo
 	onTestFinished(() => harness.cleanup());
 	const source = await harness.openStartup();
 	if (!log) throw new Error("No source log");
-	const root = realpathSync(source.cwd);
+	const root = realpathSync.native(source.cwd);
 	const git = (...args: string[]) => {
 		execFileSync("git", args, { cwd: root, stdio: "pipe" });
 	};
@@ -59,7 +65,7 @@ export async function probeFixture(profile: "local" | "remote" | "observe" = "lo
 	const connection = serveHostConnection(
 		pair.server,
 		subscriber,
-		{ host: harness.host, conversation: source, anchor: false },
+		{ host: harness.host, conversation: source, anchor: false, ...access },
 		policy.host,
 	);
 	onTestFinished(() => connection.close());
@@ -74,6 +80,10 @@ export async function probeFixture(profile: "local" | "remote" | "observe" = "lo
 		accepts: { hostRequests: [] },
 	});
 	await connection.ready;
+	await pair.client.write({ type: "subscribe", subscriptionId: "source", conversation: source.id, after: "snapshot" });
+	await vi.waitFor(() =>
+		expect(frames).toContainEqual(expect.objectContaining({ type: "live", subscriptionId: "source", reset: true })),
+	);
 	let id = 0;
 	const send = async (input: object = standard, type = "review") => {
 		const intentId = `probe-${++id}`;
@@ -117,5 +127,22 @@ export async function probeFixture(profile: "local" | "remote" | "observe" = "lo
 		if (frame.type !== "accepted") throw new Error(JSON.stringify(frame));
 		return (frame.result as { workId: string }).workId;
 	};
-	return { ...policy, root, source, harness, frames, connection, send, start, respond, log };
+	// Attachment sends an empty work value. Keep the run open through the first coalesced progress update.
+	const expectLiveProgress = (workId: string) =>
+		vi.waitFor(() => {
+			for (const frame of frames) {
+				if (frame.type !== "live" || frame.subscriptionId !== "source") continue;
+				for (const item of frame.items) {
+					if (
+						item.type === "set" &&
+						item.key === `work/${workId}` &&
+						item.value.kind === "work" &&
+						item.value.progress
+					)
+						return;
+				}
+			}
+			throw new Error(`Missing live progress for ${workId}`);
+		});
+	return { ...policy, root, source, harness, frames, expectLiveProgress, connection, send, start, respond, log };
 }

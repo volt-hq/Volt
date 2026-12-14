@@ -25,6 +25,18 @@ describe("native review host policy", () => {
 		expect(Object.isFrozen(policy?.permissions[0])).toBe(true);
 	});
 
+	it("matches Git's Windows checkout spelling without relaxing the native pins", () => {
+		const checkout = "C:\\work\\checkout";
+		const workspace = "C:\\projects\\original";
+		const { host, project } = probeHost(checkout, workspace);
+		const gitRoot = "C:/work/checkout";
+		expect(resolveProbePolicy(host, "local", checkout, workspace)?.platform).toBe("win32");
+		expect(resolveProbePolicy(host, "local", gitRoot, workspace)?.root).toEqual(project.root);
+		expect(resolveProbePolicy(host, "local", "C:/other/../work/checkout", workspace)).toBeUndefined();
+		project.root.fileId = "3";
+		expect(resolveProbePolicy(host, "local", gitRoot, workspace)).toBeUndefined();
+	});
+
 	it("requires the verified writable jobs pin on Darwin", () => {
 		const { host, policy, installed, pack } = probeHost(root, trust);
 		host.principal = () => ({ platform: "darwin", uid: 501 });
@@ -59,8 +71,8 @@ describe("native review host policy", () => {
 		],
 		[
 			"wrong user",
-			({ policy }) => {
-				policy.uid = 502;
+			({ host }) => {
+				host.principal = () => ({ platform: "linux", uid: 502 });
 			},
 		],
 		[

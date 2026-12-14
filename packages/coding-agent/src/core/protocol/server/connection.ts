@@ -586,8 +586,9 @@ export function serveHostConnection(
 	const reads = new ReadBudget(profile.limits.readBurst, profile.limits.readRefillMs);
 	const subscriptions = new Map<string, Subscription>();
 	const subscriptionUsage = new SubscriptionUsageService();
-	// A review outlives its subscriber. Only explicit authority loss revokes its start.
-	const reviewRevocation = probeHost ? new AbortController() : undefined;
+	// A review outlives its subscriber. Its synchronous append guard can check authority and
+	// explicit revocation, but cannot consult an independent async store. Keep those reviews probe-free.
+	const reviewRevocation = probeHost && !options.revalidate ? new AbortController() : undefined;
 	let home = options.conversation;
 	let accepts: ReadonlySet<HostRequestKind> = new Set();
 	let helloReceived = false;

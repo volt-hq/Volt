@@ -90,11 +90,16 @@ function parsePolicy(bytes: Uint8Array) {
 	if (members === 0 && Check(schema, value)) return value;
 }
 
+/** Git for Windows reports forward slashes. Match only separators, never resolve aliases in a pin. */
+export function probeCheckoutRoot(root: string, platform: ProbePolicy["platform"]): string {
+	return platform === "win32" ? root.replaceAll("/", "\\") : root;
+}
+
 /** Resolve one complete allowlist. Missing facts, conflicting bindings or a stale pack never grant a subset. */
 export function resolveProbePolicy(
 	host: ProbeHost,
 	origin: "local" | "remote",
-	root: string,
+	snapshotRoot: string,
 	trust: string,
 ): ProbePolicy | undefined {
 	try {
@@ -152,6 +157,7 @@ export function resolveProbePolicy(
 				pairs.add(pair);
 			}
 		}
+		const root = probeCheckoutRoot(snapshotRoot, principal.platform);
 		const match = policy.projects.find((item) => item.root.path === root && item.trust.path === trust);
 		if (!match?.allow.length || !(origin === "local" ? match.allowLocal : origin === "remote" && match.allowRemote))
 			return;

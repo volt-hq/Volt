@@ -1353,6 +1353,7 @@ interface ReviewPassOptions<TReport> {
 	repair: (report: TReport | undefined, final: boolean) => Promise<string[]> | string[];
 	priorUsage: SessionUsageTotals;
 	signal?: AbortSignal;
+	probe?: ProbeRun;
 	onPass?: RunReviewOptions["onPass"];
 	onEvent: (event: DeepReadonly<AgentSessionEvent>) => void;
 	onUsage?: (usage: ReviewUsageSnapshot) => void;
@@ -1521,6 +1522,8 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 				const definition = session.getToolDefinition(name);
 				return definition !== undefined && inspectionDefinitions.has(definition);
 			});
+			// The idle session may have drained an abort, or authority changed since the last poll.
+			if (options.signal?.aborted || options.probe?.current() === false) throw new Error("Review aborted");
 			try {
 				await session.prompt(
 					attempt === 0
@@ -1768,6 +1771,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					},
 					priorUsage: usage,
 					signal: options.signal,
+					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("discovery", event),
 					onUsage,
@@ -1848,6 +1852,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					},
 					priorUsage: usage,
 					signal: options.signal,
+					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("verification", event),
 					onUsage,
@@ -1926,6 +1931,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 						: ["report_review_presentations was not called with a valid payload"],
 				priorUsage: usage,
 				signal: options.signal,
+				probe: options.probe,
 				onPass: options.onPass,
 				onEvent: (event) => onSessionEvent("presentation", event),
 				onUsage,
@@ -1969,6 +1975,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 							: ["Missing challenge presentation report"],
 					priorUsage: usage,
 					signal: options.signal,
+					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("presentation", event),
 					onUsage,

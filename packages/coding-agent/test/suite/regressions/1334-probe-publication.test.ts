@@ -1,6 +1,7 @@
 import { Conversation, type ConversationLogAppend } from "@hansjm10/volt-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, expect, it, vi } from "vitest";
+import { AgentSession } from "../../../src/core/agent-session.ts";
 import * as review from "../../../src/core/review.ts";
 import {
 	followUpReviewPlan,
@@ -122,14 +123,91 @@ function reports(f: Fixture, complete: boolean, fixed: string[] = []) {
 	]);
 }
 
+it.each([
+	["initial checkpoint", "explicit revocation"],
+	["candidate validation", "explicit revocation"],
+	["initial checkpoint", "detached authority loss"],
+	["candidate validation", "detached authority loss"],
+])("stops prompts during %s on %s", async (stage, reason) => {
+	let revoked = false;
+	const f = await probeFixture("remote", { authority: () => (revoked ? "revoked" : undefined) });
+	const paused = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	if (stage === "initial checkpoint") {
+		const checkpoint = ReviewUsageCollector.prototype.checkpoint;
+		vi.spyOn(ReviewUsageCollector.prototype, "checkpoint").mockImplementationOnce(async function (
+			this: ReviewUsageCollector,
+		) {
+			await checkpoint.call(this);
+			paused.resolve();
+			await release.promise;
+		});
+	} else {
+		reports(f, true);
+		const prepare = review.prepareReviewWorkflow;
+		vi.spyOn(review, "prepareReviewWorkflow").mockImplementationOnce(async (options) => {
+			const prepared = await prepare(options);
+			const snapshot = prepared.resolution;
+			const read = snapshot.readFile.bind(snapshot);
+			vi.spyOn(snapshot, "readFile").mockImplementation(async (side, path) => {
+				if (path !== "value.ts") return read(side, path);
+				paused.resolve();
+				await release.promise;
+				return undefined; // The candidate needs a repair.
+			});
+			return prepared;
+		});
+	}
+	const id = await f.start();
+	await paused.promise;
+	try {
+		if (reason === "explicit revocation") {
+			const abort = vi.spyOn(AgentSession.prototype, "abort");
+			await f.connection.close({ code: "revoked" });
+			await abort.mock.results[0].value; // The idle pass can accept prompts again.
+		} else {
+			await f.connection.close();
+			revoked = true; // No client frames or polling tick to signal the loss before the next prompt.
+		}
+	} finally {
+		release.resolve();
+	}
+	await f.source.work.settled(id);
+	const requests = stage === "initial checkpoint" ? 0 : 1;
+	expect(f.harness.faux.state.callCount).toBe(requests);
+	expect(getReviewRun(f.source.session.sessionManager, id)).toMatchObject({
+		status: "cancelled",
+		usage: { finalized: true, summary: { requests } },
+	});
+});
+
+it("observes synchronous authority loss after the remote starter disconnects", async () => {
+	let revoked = false;
+	const f = await probeFixture("remote", { authority: () => (revoked ? "revoked" : undefined) });
+	const pause = pauseAccounting();
+	const id = await f.start();
+	await pause.started;
+	try {
+		await f.connection.close();
+		revoked = true;
+	} finally {
+		pause.release();
+	}
+	await expectCancelled(f, id);
+});
+
 it("drops late findings but retains usage on distrust during final accounting", async () => {
 	const f = await probeFixture("remote");
 	reports(f, true);
 	const pause = pauseAccounting();
 	const id = await f.start();
 	await pause.started;
-	f.decisions.set(f.root, false);
-	pause.release();
+	try {
+		await f.expectLiveProgress(id);
+		f.decisions.set(f.root, false);
+	} finally {
+		pause.release();
+	}
 	await expectCancelled(f, id);
 	expect(JSON.stringify(f.frames)).not.toContain("Unexpected new value");
 });
