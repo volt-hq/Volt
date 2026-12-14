@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { Type } from "typebox";
+import { type Static, Type } from "typebox";
 import { defineTool, type ToolDefinition } from "./extensions/types.ts";
 import { normalizeReviewPath, REVIEW_PATH_MAX_LENGTH } from "./review-path.ts";
 import type {
@@ -247,6 +247,8 @@ export interface ReviewCandidateValidationOptions {
 	includeOptional: boolean;
 	inScopeHunkIds: ReadonlySet<string>;
 	maximumAnchorLines?: number;
+	/** Check additions for duplicates against these already validated candidates without re-reading their blobs. */
+	existing?: readonly ValidatedReviewCandidate[];
 }
 
 export interface ReviewCandidateValidationResult {
@@ -382,6 +384,29 @@ export const ReviewVerificationReportSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+/** Private input to the standard verifier only. Proofs are never part of a public report. */
+const ReplayVerificationSchema = Type.Object(
+	{
+		...ReviewVerificationReportSchema.properties,
+		reproduced: Type.Optional(
+			Type.Array(
+				Type.Object(
+					{
+						candidate: CandidateSchema,
+						proofId: Type.String({ minLength: 1, maxLength: 64 }),
+						actual: Type.String({ minLength: 1, maxLength: 240 }),
+						rationale: VerificationDecisionSchema.properties.rationale,
+					},
+					{ additionalProperties: false },
+				),
+				{ maxItems: 4 },
+			),
+		),
+	},
+	{ additionalProperties: false },
+);
+export type ReviewVerifierSubmission = Static<typeof ReplayVerificationSchema>;
+
 const FindingPresentationSchema = Type.Object(
 	{
 		presentationId: Type.String({ minLength: 1, maxLength: 120 }),
@@ -455,14 +480,19 @@ export function createReviewCandidateReportCollector(): ReviewReportCollector<Re
 	};
 }
 
-export function createReviewVerificationReportCollector(): ReviewReportCollector<ReviewVerificationReport> {
-	let report: ReviewVerificationReport | undefined;
+export function createReviewVerificationReportCollector(
+	streamlined = false,
+): ReviewReportCollector<ReviewVerifierSubmission> {
+	let report: ReviewVerifierSubmission | undefined;
 	const tool = defineTool({
 		name: "report_review_verification",
 		label: "report_review_verification",
 		description:
-			"Submit one accept/reject decision for every supplied candidate, one evidence-backed state decision for every prior open finding, and assess completeness. This terminates verification. Do not originate final findings; use assessment=incomplete with a challenge when a credible issue was omitted.",
-		parameters: ReviewVerificationReportSchema,
+			"Submit one accept/reject decision for every supplied candidate, one evidence-backed state decision for every prior open finding, and assess completeness. This terminates verification. " +
+			(streamlined
+				? "Use reproduced only for new replay-confirmed P0-P2 defects. Challenge credible unresolved omissions."
+				: "Do not originate final findings; use assessment=incomplete with a challenge when a credible issue was omitted."),
+		parameters: streamlined ? ReplayVerificationSchema : ReviewVerificationReportSchema,
 		async execute(_toolCallId, params) {
 			report = structuredClone(params);
 			return {
@@ -591,6 +621,10 @@ function candidateFingerprint(
 		.digest("hex");
 }
 
+function rootCauseAnchor(candidate: ReviewCandidate): string {
+	return `${candidate.changeLocation.path}\0${candidate.category}\0${candidate.rootCauseKey}`;
+}
+
 export async function validateReviewCandidates(
 	snapshot: ReviewSnapshot,
 	report: ReviewCandidateReport,
@@ -598,9 +632,9 @@ export async function validateReviewCandidates(
 ): Promise<ReviewCandidateValidationResult> {
 	const errors: string[] = [];
 	const candidates: ValidatedReviewCandidate[] = [];
-	const candidateIds = new Set<string>();
-	const rootCauses = new Set<string>();
-	const fingerprints = new Set<string>();
+	const candidateIds = new Set(options.existing?.map((candidate) => candidate.candidateId));
+	const rootCauses = new Set(options.existing?.map(rootCauseAnchor));
+	const fingerprints = new Set(options.existing?.map((candidate) => candidate.fingerprint));
 	const maximumAnchorLines = options.maximumAnchorLines ?? 10;
 	for (const [index, candidate] of report.candidates.entries()) {
 		const label = `candidates[${index}]`;
@@ -641,7 +675,7 @@ export async function validateReviewCandidates(
 				...(await validateLocationExists(snapshot, evidence, `${label}.evidenceLocations[${evidenceIndex}]`)),
 			);
 		}
-		const rootCauseIdentity = `${candidate.changeLocation.path}\0${candidate.category}\0${candidate.rootCauseKey}`;
+		const rootCauseIdentity = rootCauseAnchor(candidate);
 		if (rootCauses.has(rootCauseIdentity)) {
 			errors.push(
 				`${label} has a duplicate root-cause anchor for ${candidate.rootCauseKey} at ${candidate.changeLocation.path}`,

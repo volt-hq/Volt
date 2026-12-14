@@ -140,14 +140,19 @@ function reviewTools(ctx: IntentContext, tools: readonly string[] | undefined): 
  * engine, it must review the target, and a remote device may start only an engine that allows it. Auxiliary tools
  * reach an engine as they do the built-in pipeline.
  */
-function reviewEngineOf(
-	ctx: IntentContext,
-	input: ReviewControlsInput,
-	target: ReviewTarget,
-): { id: string; params: Readonly<Record<string, string | boolean | number>> | undefined } | undefined {
+function reviewEngineOf(ctx: IntentContext, input: ReviewControlsInput, target: ReviewTarget): string | undefined {
 	if (input.engine === undefined || input.engine === STANDARD_REVIEW_ENGINE) {
-		if (input.engineParams !== undefined) {
-			throw new IntentRejectedError("invalid_input", "Engine options need an engine other than standard");
+		const params = input.engineParams;
+		if (params !== undefined) {
+			if (!Object.hasOwn(params, "streamlined") || Object.keys(params).length !== 1) {
+				throw new IntentRejectedError("invalid_input", "Unknown standard review option; expected streamlined");
+			}
+			if (ctx.profile.name !== "local") {
+				throw new IntentRejectedError("not_allowed", "Streamlined verification is local only");
+			}
+			if (typeof params.streamlined !== "boolean") {
+				throw new IntentRejectedError("invalid_input", "streamlined must be a boolean");
+			}
 		}
 		return undefined;
 	}
@@ -165,7 +170,7 @@ function reviewEngineOf(
 	try {
 		// Checked here to refuse early and by name; the run checks them again against the engine it runs.
 		resolveReviewEngineParameters(engine, input.engineParams, { remote: ctx.profile.name === "remote" });
-		return { id: engine.id, params: input.engineParams };
+		return engine.id;
 	} catch (error) {
 		if (error instanceof ReviewEngineParametersError) {
 			throw new IntentRejectedError(error.reason === "local_only" ? "not_allowed" : "invalid_input", error.message);
@@ -175,11 +180,7 @@ function reviewEngineOf(
 }
 
 /** Remote reviews confirm before they start, require project trust, and sanitize failures. */
-function reviewOptions(
-	ctx: IntentContext,
-	input: ReviewControlsInput,
-	engine?: { id: string; params: Readonly<Record<string, string | boolean | number>> | undefined },
-): IntentReviewOptions {
+function reviewOptions(ctx: IntentContext, input: ReviewControlsInput, engine?: string): IntentReviewOptions {
 	const remote = ctx.profile.name === "remote";
 	const tools = remote ? undefined : reviewTools(ctx, input.tools);
 	const setup = remote ? undefined : input.setup;
@@ -193,8 +194,8 @@ function reviewOptions(
 	return {
 		remote,
 		requireConfirmation: remote,
-		...(engine === undefined ? {} : { engine: engine.id }),
-		...(engine?.params === undefined ? {} : { engineParams: engine.params }),
+		...(engine === undefined ? {} : { engine }),
+		...(input.engineParams === undefined ? {} : { engineParams: input.engineParams }),
 		...(tools === undefined ? {} : { tools }),
 		...(setup === undefined ? {} : { setup }),
 		controls: {

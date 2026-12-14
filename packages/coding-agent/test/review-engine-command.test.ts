@@ -130,6 +130,21 @@ describe("offering engines after --engine", () => {
 		expect(await values("uncommitted --engine=")).toEqual([]);
 	});
 
+	it("offers replay only for standard reviews, as a one-run engine parameter", async () => {
+		expect(await values("pr 42 --str")).toEqual(["pr 42 --streamlined"]);
+		const line = parseIntentCommand(offered, "pr 42 --streamlined --full").input!;
+		expect(reviewEngineInput(line, undefined)).toEqual({
+			input: { target: "pr", number: "42", scopeMode: "full" },
+			engineParams: { streamlined: true },
+		});
+		expect(reviewEngineInput(parseIntentCommand(offered, "pr 42 --streamlined=false").input!, "standard")).toEqual({
+			input: { target: "pr", number: "42" },
+		});
+		expect(parseIntentCommand(withReviewEngine(offered, swarm), "uncommitted --streamlined").error).toContain(
+			"--streamlined",
+		);
+	});
+
 	it("leaves the options form as it was", () => {
 		expect(intentCommandForm(offered).map((field) => field.id)).toEqual(
 			intentCommandForm(base).map((field) => field.id),
