@@ -1,11 +1,12 @@
 import { mkdirSync, realpathSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ExtensionContext } from "../../../src/core/extensions/index.ts";
 import * as review from "../../../src/core/review.ts";
 import { issueReviewOrigin, prepareProbeAdmission } from "../../../src/core/review-probe/admission.ts";
 import { startConversationReview } from "../../../src/core/review-start.ts";
 import { getReviewRun } from "../../../src/core/review-state.ts";
+import { ProjectTrustStore } from "../../../src/core/trust-manager.ts";
 import { getWorktreeCheckoutPath } from "../../../src/daemon/worktree-manager.ts";
 import { writeDaemonStateFile } from "../../utilities/iroh-host-state.ts";
 import { probeHost } from "../../utilities/probe-host.ts";
@@ -92,6 +93,25 @@ it("does not treat a remote confirmation flag or implicit trust as native author
 	await f.source.work.settled(await f.start());
 	for (const result of prepare.mock.results) expect((await result.value).probe).toBeUndefined();
 });
+
+it.each([null, false, true])(
+	"requires exact saved approval for a remote probe under a trusted parent (project decision: %s)",
+	async (decision) => {
+		const f = await probeFixture("remote");
+		const prepare = vi.spyOn(review, "prepareReviewWorkflow");
+		f.decisions.clear();
+		const store = new ProjectTrustStore(f.source.services.agentDir);
+		store.set(dirname(f.root), true);
+		if (decision !== null) store.set(f.root, decision);
+
+		const id = await f.start();
+		await f.source.work.settled(id);
+		expect(getReviewRun(f.source.session.sessionManager, id)?.status).toBe("completed");
+		const { probe } = await prepare.mock.results[0].value;
+		if (decision === true) expect(probe?.runId).toBe(id);
+		else expect(probe).toBeUndefined();
+	},
+);
 
 it("does not grant ordinary, tool, setup, SDK or extension starts", async () => {
 	const context = Promise.withResolvers<ExtensionContext>();
