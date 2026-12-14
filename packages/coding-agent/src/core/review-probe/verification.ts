@@ -100,7 +100,15 @@ export class ProbeVerification {
 			}),
 			requireProductChange(change: ReviewChangedFile) {
 				requireInput(change.reviewable && !change.binary && paged.has(change.path) && change.hunks.length > 0);
-				for (const hunk of change.hunks) required.add(hunk.id);
+				// Paging and scope both see only parsed hunks. Check them against Git's independent --numstat.
+				let additions = 0;
+				let deletions = 0;
+				for (const hunk of change.hunks) {
+					required.add(hunk.id);
+					for (const range of hunk.headChangedLines) additions += range.endLine - range.startLine + 1;
+					for (const range of hunk.baseChangedLines) deletions += range.endLine - range.startLine + 1;
+				}
+				requireInput(additions === change.additions && deletions === change.deletions);
 			},
 			recheck,
 		};

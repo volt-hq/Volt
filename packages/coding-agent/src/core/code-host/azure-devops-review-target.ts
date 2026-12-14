@@ -13,6 +13,7 @@ import {
 } from "./azure-devops-rest.ts";
 import {
 	reviewTargetFailure as failure,
+	type ReviewRemoteOptions,
 	type ReviewTargetFailure,
 	readReviewRemoteUrls,
 	selectCurrentReviewRemote,
@@ -38,7 +39,7 @@ export interface AzureDevOpsReviewTarget {
 	title?: string;
 }
 
-type TargetOptions = Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "number" | "maxPullRequestNumber" | "signal">;
+type TargetOptions = ReviewRemoteOptions & Pick<ReviewCodeHostContextCaptureOptions, "number" | "maxPullRequestNumber">;
 
 /** The REST path of a repository's resources, its segments encoded. */
 export function azureDevOpsRepositoryPath(name: AzureDevOpsRepositoryName, repositoryId = name.repository): string {

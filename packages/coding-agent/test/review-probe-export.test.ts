@@ -2,8 +2,10 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as github from "../src/core/code-host/github-cli.ts";
+import * as githubDiscovery from "../src/core/code-host/github-cli-discovery.ts";
 import { probeBatch } from "../src/core/review-probe/blobs.ts";
 import { type ProbeApproval, prepareProbeInputs } from "../src/core/review-probe/layout.ts";
 import { ProbeVerification } from "../src/core/review-probe/verification.ts";
@@ -28,6 +30,7 @@ const snapshots: ReviewSnapshot[] = [];
 
 afterEach(async () => {
 	vi.unstubAllEnvs();
+	vi.restoreAllMocks();
 	for (const snapshot of snapshots.splice(0)) await snapshot.dispose();
 	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
 });
@@ -286,6 +289,53 @@ describe.runIf(supportsProbeGit)("snapshot export end to end", () => {
 		files.reverse();
 		expect(await run()).toEqual(first);
 	});
+
+	it.each(["\r", "\u2028", "\u2029"])("requires both product hunks with %j in function context", async (separator) => {
+		const context = `function before${separator}after`;
+		const gap = `  a\n  b\n  c\n${context}\n  d\n  e\n  f\n`;
+		const after = `new\n${gap}second change\n`;
+		const { snapshot, verification, scope } = await layoutFixture(`old\n${gap}second\n`, after);
+		const resource = snapshot.changedFiles.find((file) => file.path === "Sources/data.txt")!;
+		expect(resource.hunks).toHaveLength(2);
+		expect(resource.hunks[1].header).toContain(context);
+		await page(snapshot, verification.tracker, resource.path);
+		const run = () =>
+			exportReviewProbeInputs(snapshot, verification, selection(), product, new AbortController().signal);
+		expect((await run()).head.at(-1)?.content).toEqual(Buffer.from(after));
+		scope.delete(resource.hunks[1].id);
+		await expect(run()).rejects.toThrow("Review probe inputs unavailable.");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"rejects a paged product when Git omits a deletion from the patch",
+		async () => {
+			const repo = repository();
+			write(repo, "Package.swift", "manifest");
+			write(repo, "Package.resolved", "lock");
+			const gap = "context\n".repeat(10);
+			write(repo, "Sources/data.txt", `old\n${gap}removed\n`);
+			commit(repo, "old\n");
+			write(repo, subject, "new\n");
+			write(repo, "Sources/data.txt", `new\n${gap}`);
+			const shim = join(repo, ".git/short-patch");
+			writeFileSync(
+				shim,
+				`#!/bin/sh
+case "$*" in *--patch*) "${gitPath}" "$@" | sed '/^@@ -9,/,$d'; exit $?;; esac
+exec "${gitPath}" "$@"
+`,
+				{ mode: 0o755 },
+			);
+			const snapshot = await capture(repo, undefined, { trustedProbeGit: shim });
+			const { verification } = verifier(snapshot);
+			for (const file of snapshot.changedFiles) await page(snapshot, verification.tracker, file.path);
+			const resource = snapshot.changedFiles.find((file) => file.path === "Sources/data.txt")!;
+			expect(resource).toMatchObject({ additions: 1, deletions: 2, hunks: [expect.anything()] });
+			await expect(
+				exportReviewProbeInputs(snapshot, verification, selection(), product, new AbortController().signal),
+			).rejects.toThrow("Review probe inputs unavailable.");
+		},
+	);
 
 	it.each([
 		[Buffer.of(0xfe, 10), Buffer.of(0xff, 10)],
@@ -708,6 +758,118 @@ describe("native review capture", () => {
 		write(repo, ".git/objects/info/alternates", `${join(repository(), ".git/objects")}\n`);
 		expect(isReviewProbeEligible(await capture(repo))).toBe(false);
 	});
+
+	it.runIf(supportsProbeGit)("resolves a clean parent with a small Git stderr budget", async () => {
+		const repo = repository();
+		git(repo, "config", "advice.graftFileDeprecated", "true");
+		const parent = commit(repo, "parent\n");
+		const sha = commit(repo, "head\n");
+		const snapshot = await capture(repo, { kind: "commit", sha }, { limits: { maxStderrBytes: 128 } });
+		expect(snapshot.identity.baseCommit).toBe(parent);
+		expect(isReviewProbeEligible(snapshot)).toBe(true);
+	});
+
+	it.runIf(supportsProbeGit).each(["commit", "branch"] as const)(
+		"ignores mid-capture grafts for %s and keeps a grafted repository ordinary",
+		async (kind) => {
+			const repo = repository();
+			git(repo, "config", "advice.graftFileDeprecated", "false");
+			const other = commit(repo, "other\n");
+			const parent = commit(repo, "parent\n");
+			git(repo, "branch", "base");
+			const sha = commit(repo, "head\n");
+			const target: ReviewTarget = kind === "commit" ? { kind, sha } : { kind, base: "refs/heads/base" };
+			const during = await capture(repo, target, {
+				onProgress(message) {
+					if (message === "Resolving repository…") write(repo, ".git/info/grafts", `${sha} ${other}\n`);
+				},
+			});
+			expect(isReviewProbeEligible(during)).toBe(true);
+			expect(during.identity.baseTree).toBe(git(repo, "rev-parse", `${parent}^{tree}`));
+			const ordinary = await capture(repo, target);
+			expect(isReviewProbeEligible(ordinary)).toBe(false);
+			expect(ordinary.identity.baseTree).toBe(git(repo, "rev-parse", `${other}^{tree}`));
+		},
+	);
+
+	it.skipIf(!supportsProbeGit || process.platform === "win32").each([
+		{ target: "current", number: undefined, pullRequestContext: true },
+		{ target: "numbered", number: "5", pullRequestContext: false },
+	])(
+		"uses pinned Git for discovery and capture of a $target PR despite a conflicting PATH",
+		async ({ number, pullRequestContext }) => {
+			const repo = repository();
+			const baseRefOid = commit(repo, "base\n");
+			git(repo, "checkout", "-qb", "topic");
+			const headRefOid = commit(repo, "head\n");
+			git(repo, "update-ref", "refs/pull/5/head", headRefOid);
+			git(repo, "remote", "add", "origin", repo);
+			git(repo, "config", "branch.topic.remote", "origin");
+			git(repo, "config", "branch.topic.merge", "refs/heads/topic");
+			const canonicalize = githubDiscovery.canonicalizeGitHubRemoteUrl;
+			vi.spyOn(githubDiscovery, "canonicalizeGitHubRemoteUrl").mockImplementation((url) =>
+				canonicalize(url === repo ? "https://github.com/owner/project.git" : url),
+			);
+			const pullRequest = {
+				id: "PR_5",
+				number: 5,
+				title: "Local",
+				body: "",
+				state: "OPEN",
+				url: "https://github.com/owner/project/pull/5",
+				baseRefName: "main",
+				headRefName: "topic",
+				baseRefOid,
+				headRefOid,
+				headRepository: { name: "project" },
+				headRepositoryOwner: { login: "owner" },
+			};
+			const empty = { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } };
+			const node = { closingIssuesReferences: empty, comments: empty, reviews: empty, reviewThreads: empty };
+			vi.spyOn(github, "runGitHubCli").mockImplementation(async (args) => {
+				const response =
+					args[1] === "list"
+						? [pullRequest]
+						: args[1] === "view"
+							? { headRefOid }
+							: { data: { repository: { pullRequest }, node } };
+				return {
+					ok: true,
+					stdout: Buffer.from(JSON.stringify(response)),
+					stderr: "",
+					outputLimited: false,
+					timedOut: false,
+				};
+			});
+			const bin = join(repo, ".git");
+			writeFileSync(
+				join(bin, "git"),
+				`#!/bin/sh
+case "$1" in symbolic-ref|for-each-ref|config|remote) echo "$1" >> "${bin}/ambient.log";; esac
+case "$*" in "remote get-url "*) echo https://github.com/other/repo.git; exit 0;; esac
+exec "${gitPath}" "$@"
+`,
+				{ mode: 0o755 },
+			);
+			const trustedProbeGit = join(bin, "pinned");
+			writeFileSync(
+				trustedProbeGit,
+				`#!/bin/sh
+test "$GIT_NO_REPLACE_OBJECTS" = 1 && test "$GIT_GRAFT_FILE" = /dev/null || exit 1
+exec "${gitPath}" "$@"
+`,
+				{ mode: 0o755 },
+			);
+			vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH}`);
+			vi.stubEnv("GIT_ALLOW_PROTOCOL", "file");
+			const snapshot = await capture(repo, { kind: "pr", number }, { trustedProbeGit, pullRequestContext });
+			expect(existsSync(join(bin, "ambient.log"))).toBe(false);
+			expect(!!snapshot.codeHostContext).toBe(pullRequestContext);
+			expect(snapshot.identity.pullRequest?.url).toBe(pullRequest.url);
+			expect(snapshot.identity.headCommit).toBe(headRefOid);
+			expect(isReviewProbeEligible(snapshot)).toBe(true);
+		},
+	);
 
 	it.runIf(supportsProbeGit).each(["commit", "tree", "blob"])(
 		"pins the original %s across a mid-capture replacement and refuses pre-existing replacements",

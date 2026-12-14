@@ -8,6 +8,7 @@ import { spawnProcess } from "../utils/child-process.ts";
 import { terminateProcessTree } from "../utils/shell.ts";
 import { normalizeReviewPath, reviewPathFromBytes, reviewPathToUtf8 } from "./review-path.ts";
 import { probeBatch } from "./review-probe/blobs.ts";
+import { GIT_VIEW_OVERRIDE, PROBE_HISTORY_ENV, probeCaptureEnvironment } from "./review-probe/git.ts";
 import { type ProbeApproval, type ProbeFile, prepareProbeInputs } from "./review-probe/layout.ts";
 import type { ProbeSelector } from "./review-probe/plan.ts";
 import { ProbeVerification, requireInput } from "./review-probe/verification.ts";
@@ -20,6 +21,7 @@ import {
 	type ReviewCodeHostContext,
 	type ReviewPullRequestIdentity,
 	resolveCodeHostProvider,
+	supportsPinnedReviewGit,
 } from "./code-host/index.ts";
 
 export type { ReviewPullRequestIdentity } from "./code-host/index.ts";
@@ -234,6 +236,7 @@ interface GitSource {
 }
 
 interface SnapshotInit {
+	codeHostProvider?: CodeHostProvider;
 	description: string;
 	workflowDescription?: string;
 	diffCommand: string;
@@ -311,15 +314,9 @@ function formatByteLimit(bytes: number): string {
 	return `${bytes} bytes`;
 }
 
-// Initial capture still needs the user's fetch credentials. Never inherit a different repository or object view.
-const GIT_VIEW_OVERRIDE =
-	/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|REPLACE_REF_BASE|NAMESPACE|GRAFT_FILE|SHALLOW_FILE)$/i;
-
 function captureEnvironment(settings: GitSettings, overrides?: Record<string, string>): NodeJS.ProcessEnv {
-	if (!settings.probeGit) return overrides ? { ...process.env, ...overrides } : process.env;
-	const env = { ...process.env };
-	for (const key of Object.keys(env)) if (GIT_VIEW_OVERRIDE.test(key)) delete env[key];
-	return { ...env, ...overrides, GIT_NO_REPLACE_OBJECTS: "1" };
+	if (settings.probeGit) return probeCaptureEnvironment(overrides);
+	return overrides ? { ...process.env, ...overrides } : process.env;
 }
 
 function runGit(
@@ -627,7 +624,10 @@ async function captureSettings(cwd: string, options: ResolveReviewSnapshotOption
 			cwd,
 			commandOptions(limits, options.signal),
 		);
-		if (refs.ok && !refs.stderr && refs.stdout.length === 0) return settings;
+		if (!refs.ok || refs.stderr || refs.stdout.length !== 0) return limits;
+		// The default graft file lives in the common directory even in a linked worktree.
+		const common = await repositoryCommonDirectory(cwd, settings, options.signal);
+		if (common && !(await lstatIfPresent(join(common, "info", "grafts")))) return settings;
 	} catch {
 		// An unavailable probe executable must not disable ordinary review.
 	}
@@ -1780,15 +1780,17 @@ function collectLineRanges(lines: number[]): ReviewSnapshotLineRange[] {
 function parseHunks(path: string, patch: string): ReviewSnapshotHunk[] {
 	const lines = patch.split("\n");
 	const hunks: ReviewSnapshotHunk[] = [];
-	const headerPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+	// Only LF terminates a Git line. The function context after the ranges is opaque, including CR and U+2028.
+	const headerPattern = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
 	let index = 0;
 	while (index < lines.length) {
-		const match = headerPattern.exec(lines[index] ?? "");
-		if (!match) {
+		const header = lines[index] ?? "";
+		if (!header.startsWith("@@")) {
 			index++;
 			continue;
 		}
-		const header = lines[index] ?? "";
+		const match = headerPattern.exec(header);
+		if (!match) throw new Error("git diff returned a malformed hunk header.");
 		const oldStart = Number(match[1]);
 		const oldCount = Number(match[2] ?? "1");
 		const newStart = Number(match[3]);
@@ -1799,7 +1801,7 @@ function parseHunks(path: string, patch: string): ReviewSnapshotHunk[] {
 		let oldLine = oldStart;
 		let newLine = newStart;
 		index++;
-		while (index < lines.length && !lines[index]?.startsWith("@@ ")) {
+		while (index < lines.length && !lines[index]?.startsWith("@@")) {
 			const line = lines[index] ?? "";
 			if (line.startsWith("diff --git ")) break;
 			hunkLines.push(line);
@@ -2260,6 +2262,7 @@ async function pinProbeSource(init: SnapshotInit, commonDirectory: string): Prom
 	const { source } = init;
 	const git = source.limits.probeGit;
 	if (!git) return undefined;
+	if (init.identity.kind === "pr" && !supportsPinnedReviewGit(init.codeHostProvider)) return undefined;
 	try {
 		const local = join(commonDirectory, "objects");
 		const allowed = new Set([local]);
@@ -2315,7 +2318,7 @@ async function readProbeSide(
 		GIT_DIR: source.gitDirectory,
 		GIT_OBJECT_DIRECTORY: objects,
 		GIT_ALTERNATE_OBJECT_DIRECTORIES: alternates.join(delimiter),
-		GIT_NO_REPLACE_OBJECTS: "1",
+		...PROBE_HISTORY_ENV,
 		GIT_NO_LAZY_FETCH: "1",
 		GIT_ALLOW_PROTOCOL: "",
 		GIT_TERMINAL_PROMPT: "0",
@@ -3211,22 +3214,22 @@ export async function resolveReviewSnapshot(
 						error: `PR number must be a canonical positive decimal no greater than ${options.maxPullRequestNumber}.`,
 					};
 				}
+				const remote = {
+					cwd: root,
+					...(normalized ? { number: normalized } : {}),
+					signal: options.signal,
+					...(limits.probeGit ? { probeGit: limits.probeGit } : {}),
+				};
 				let codeHostProvider = options.codeHostProvider;
 				if (!codeHostProvider) {
-					const resolved = await resolveCodeHostProvider({
-						cwd: root,
-						...(normalized ? { number: normalized } : {}),
-						signal: options.signal,
-					});
+					const resolved = await resolveCodeHostProvider(remote);
 					if (!resolved.ok) return resolved;
 					codeHostProvider = resolved.provider;
 				}
 				const capture = {
-					cwd: root,
-					...(normalized ? { number: normalized } : {}),
+					...remote,
 					...(target.expectedUrl === undefined ? {} : { expectedUrl: target.expectedUrl }),
 					maxPullRequestNumber: options.maxPullRequestNumber,
-					signal: options.signal,
 					onProgress: options.onProgress,
 				};
 				const captured =
@@ -3267,6 +3270,7 @@ export async function resolveReviewSnapshot(
 					description: `PR #${pullRequest.number} (${pullRequest.title})`,
 					workflowDescription: `PR #${pullRequest.number}`,
 					diffCommand: fetchPlan.diffCommand,
+					codeHostProvider,
 					codeHostContext: captured.context,
 					identity: {
 						kind: target.kind,

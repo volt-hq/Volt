@@ -138,6 +138,8 @@ export type ReviewCodeHostIdentityCaptureResult =
 
 export interface ReviewCodeHostContextCaptureOptions {
 	cwd: string;
+	/** Host-pinned executable for every local Git lookup in a potentially probe-eligible capture. */
+	probeGit?: string;
 	number?: string;
 	/** Selected PR identity to verify against workspace resolution, never a repository override. */
 	expectedUrl?: string;
