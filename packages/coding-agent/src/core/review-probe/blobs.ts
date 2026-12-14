@@ -11,13 +11,14 @@ function verify(file: ProbeFile, content: Buffer, slice: boolean) {
 	requireInput(oid === file.oid);
 	const sha256 = createHash("sha256").update(content).digest("hex");
 	requireInput(file.sha256 === undefined || file.sha256 === sha256);
-	const prefix = content.subarray(0, 128).toString("latin1");
+	// Inspect Git LFS's full 1 KiB pointer window without trimming the exported bytes.
+	const prefix = content.subarray(0, 1024).toString("utf8");
 	requireInput(
-		!/^version https:\/\/(?:git-lfs\.github\.com\/spec\/|hawser\.github\.com\/spec\/|git-media\.io\/v\/)/.test(
+		!/^[\p{White_Space}\uFEFF]*version https:\/\/(?:git-lfs\.github\.com\/spec\/|hawser\.github\.com\/spec\/|git-media\.io\/v\/)/u.test(
 			prefix,
 		),
 	);
-	if (file.role !== "resource" && file.role !== "control") requireInput(isUtf8(content) && !content.includes(0));
+	if (!file.allowBinary) requireInput(isUtf8(content) && !content.includes(0));
 	if (file.range) {
 		// Count Git lines directly, including any CR and final LF in the byte budget. Never re-encode text.
 		let offset = 0;

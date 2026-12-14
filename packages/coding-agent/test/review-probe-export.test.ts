@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,6 +20,8 @@ import { createReviewSnapshotTools, deliverReviewDiff, ReviewCoverageTracker } f
 const gitPath = execFileSync(process.platform === "win32" ? "where.exe" : "which", ["git"], { encoding: "utf8" })
 	.trim()
 	.split(/\r?\n/)[0];
+const probeGit = spawnSync(gitPath, ["--no-replace-objects", "--no-lazy-fetch", "version"], { encoding: "utf8" });
+const supportsProbeGit = probeGit.status === 0 && probeGit.stdout.startsWith("git version ");
 const subject = "Sources/Record+Decode.swift";
 const directories: string[] = [];
 const snapshots: ReviewSnapshot[] = [];
@@ -119,15 +121,15 @@ function pin(content: string) {
 	};
 }
 
-async function layoutFixture() {
+async function layoutFixture(before: string | Buffer = "old resource\n", after: string | Buffer = "new resource\n") {
 	const repo = repository();
 	write(repo, "Package.swift", "manifest");
 	write(repo, "Package.resolved", "lock");
-	write(repo, "Sources/data.txt", "old resource\n");
+	write(repo, "Sources/data.txt", before);
 	write(repo, "Support.swift", "helper\n");
 	commit(repo, "old\n");
 	write(repo, subject, "new\n");
-	write(repo, "Sources/data.txt", "new resource\n");
+	write(repo, "Sources/data.txt", after);
 	const snapshot = await capture(repo);
 	const { verification, scope } = verifier(snapshot);
 	await page(snapshot, verification.tracker);
@@ -151,7 +153,7 @@ const product = {
 } as const satisfies ProbeApproval;
 const support = { path: "Support.swift", range: { startLine: 1, endLine: 1 }, ...pin("helper\n") };
 
-describe("snapshot export end to end", () => {
+describe.runIf(supportsProbeGit)("snapshot export end to end", () => {
 	it.each(["sha1", "sha256"] as const)(
 		"exports %s object bytes, not checkout attributes or subsequent writes",
 		async (format) => {
@@ -258,7 +260,7 @@ describe("snapshot export end to end", () => {
 		write(repo, "Sources/raw", Buffer.of(0, 255, 10));
 		commit(repo, "old\n");
 		write(repo, subject, "new\n");
-		write(repo, "Sources/data.txt", "after\n");
+		write(repo, "Sources/data.txt", "after \uFFFD\n");
 		const snapshot = await capture(repo);
 		const { verification } = verifier(snapshot);
 		for (const file of snapshot.changedFiles) await page(snapshot, verification.tracker, file.path);
@@ -279,9 +281,29 @@ describe("snapshot export end to end", () => {
 			"Sources/data.txt",
 			"Sources/raw",
 		]);
+		expect(first.head[3].content).toEqual(Buffer.from("after \uFFFD\n"));
 		expect(first.head.at(-1)?.content).toEqual(Buffer.of(0, 255, 10));
 		files.reverse();
 		expect(await run()).toEqual(first);
+	});
+
+	it.each([
+		[Buffer.of(0xfe, 10), Buffer.of(0xff, 10)],
+		[Buffer.of(0xfe, 10), Buffer.from("\uFFFD\n")],
+		[Buffer.from("\uFFFD\n"), Buffer.of(0xff, 10)],
+	])("rejects a fully paged resource with lossy UTF-8 on either side (%#)", async (before, after) => {
+		const { snapshot, verification } = await layoutFixture(before, after);
+		const path = "Sources/data.txt";
+		const resource = snapshot.changedFiles.find((file) => file.path === path)!;
+		expect(resource).toMatchObject({ binary: false, reviewable: true, additions: 1, deletions: 1 });
+		expect(resource.hunks[0].patch).toContain("-\uFFFD\n+\uFFFD");
+		expect(await snapshot.readFile("base", path)).toMatchObject({ content: before });
+		expect(await snapshot.readFile("head", path)).toMatchObject({ content: after });
+		await page(snapshot, verification.tracker, path);
+		expect(verification.tracker.snapshot().diffFilesFullyRead).toEqual([subject, path]);
+		await expect(
+			exportReviewProbeInputs(snapshot, verification, selection(), product, new AbortController().signal),
+		).rejects.toThrow("Review probe inputs unavailable.");
 	});
 
 	it.skipIf(process.platform === "win32")(
@@ -330,7 +352,7 @@ exec "${gitPath}" "$@"
 describe("verified blob export", () => {
 	it("requires ordered, exact batch output, including split headers, binary data, delimiters and EOF", () => {
 		const raw = "a\0\nb";
-		const file = { path: "file", role: "resource" as const, ...pin(raw), size: 4 };
+		const file = { path: "file", role: "resource" as const, ...pin(raw), size: 4, allowBinary: true };
 		const header = `${file.oid} blob 4\n`;
 		const record = `${header}${raw}\n`;
 		const batch = probeBatch([file], false);
@@ -359,23 +381,35 @@ describe("verified blob export", () => {
 		function read(content: Buffer, endLine = 1) {
 			const oid = createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
 			const batch = probeBatch(
-				[{ path: subject, role: "subject", oid, size: content.length, range: { startLine: 1, endLine } }],
+				[
+					{
+						path: subject,
+						role: "subject",
+						oid,
+						size: content.length,
+						allowBinary: false,
+						range: { startLine: 1, endLine },
+					},
+				],
 				true,
 			);
 			batch.push(Buffer.concat([Buffer.from(`${oid} blob ${content.length}\n`), content, Buffer.of(10)]));
 			return batch.finish().files[0].content;
 		}
 		expect(() => read(Buffer.of(255))).toThrow();
-		expect(() =>
-			read(Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${"0".repeat(64)}\nsize 3\n`)),
-		).toThrow();
+		const pointer = `version https://git-lfs.github.com/spec/v1\noid sha256:${"0".repeat(64)}\nsize 3\n`;
+		for (const prefix of ["", "\n", " \t\r\n", "\u0085", " ".repeat(160)]) {
+			expect(() => read(Buffer.from(prefix + pointer))).toThrow();
+		}
+		const example = Buffer.from(`example:\n${pointer}`);
+		expect(read(example)).toEqual(example);
 		expect(() => read(Buffer.from("line\n"), 2)).toThrow();
 		const limit = Buffer.from(`${"x".repeat(65534)}\r\n`);
 		expect(read(limit).equals(limit)).toBe(true);
 		expect(() => read(Buffer.concat([Buffer.of(65), limit]))).toThrow();
 	});
 
-	it("checks support digests, bounds and pass freshness without credit or partial output", async () => {
+	it.runIf(supportsProbeGit)("checks support digests, EOF and pass freshness without partial output", async () => {
 		const { snapshot, verification, scope } = await layoutFixture();
 		const signal = new AbortController().signal;
 		const run = (approval: ProbeApproval, endLine = 1) =>
@@ -393,7 +427,7 @@ describe("verified blob export", () => {
 		await expect(run({ ...slice, support: [{ ...support, sha256: "0".repeat(64) }] })).rejects.toThrow(
 			"Review probe inputs unavailable.",
 		);
-		for (const end of [2, 257]) await expect(run(slice, end)).rejects.toThrow();
+		await expect(run(slice, 2)).rejects.toThrow();
 		const stale = run(slice);
 		scope.clear();
 		await expect(stale).rejects.toThrow();
@@ -402,7 +436,27 @@ describe("verified blob export", () => {
 		await expect(run(slice)).rejects.toThrow();
 	});
 
-	it.skipIf(process.platform === "win32").each(["caller", "dispose"])(
+	it.runIf(supportsProbeGit)("limits a slice to 256 lines even when line 257 exists", async () => {
+		const repo = repository();
+		const rest = "x\n".repeat(256);
+		commit(repo, `old\n${rest}`);
+		write(repo, subject, `new\n${rest}`);
+		const snapshot = await capture(repo);
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		const run = (endLine: number) =>
+			exportReviewProbeInputs(
+				snapshot,
+				verification,
+				{ ...selection(), head: { startLine: 1, endLine } },
+				slice,
+				new AbortController().signal,
+			);
+		expect((await run(256)).head[0].content).toEqual(Buffer.from(`new\n${rest}`));
+		await expect(run(257)).rejects.toThrow("Review probe inputs unavailable.");
+	});
+
+	it.skipIf(!supportsProbeGit || process.platform === "win32").each(["caller", "dispose"])(
 		"stops and drains a pending Git read on %s cancellation",
 		async (mode) => {
 			const repo = repository();
@@ -444,7 +498,7 @@ setInterval(() => {}, 1000);`,
 	);
 });
 
-describe("approved layouts", () => {
+describe.runIf(supportsProbeGit)("approved layouts", () => {
 	it("keeps + and only approved support, rejecting path aliases, reserved names, invalid modes and drift", async () => {
 		const { prepare, trees } = await layoutFixture();
 		const approved = { ...slice, support: [support] };
@@ -505,6 +559,41 @@ describe("approved layouts", () => {
 		expect(() => prepare(product)).toThrow();
 	});
 
+	it("rejects product root aliases and alternate SwiftPM manifests in either inventory", async () => {
+		const { snapshot, verification, prepare, trees } = await layoutFixture();
+		await page(snapshot, verification.tracker, "Sources/data.txt");
+		const asset = { path: "Assets/Icons/icon.png", role: "resource" } as const;
+		const approved = { ...product, roots: [...product.roots, "Assets/Icons"], files: [...product.files, asset] };
+		for (const tree of [trees.base, trees.head]) {
+			tree.set(asset.path, { ...tree.get(support.path)!, path: asset.path });
+		}
+		for (const tree of [trees.base, trees.head]) {
+			const entry = tree.get(subject)!;
+			for (const path of ["SourcesExtra/Extra.swift", "Assets/Other/icon.png", "Fixtures/Package@swift-5.9.swift"]) {
+				tree.set(path, { ...entry, path });
+			}
+			expect(prepare(approved).head).toHaveLength(5);
+			for (const path of [
+				"sources/Extra.swift",
+				"\u017Fources/Extra.swift",
+				"SOURCES",
+				"assets",
+				"Assets/icons/extra.png",
+				"A\u00DFets/Icons/extra.png",
+				"package.swift",
+				"PACKAGE.RESOLVED",
+				"Package@swift-5.swift",
+				"Package@swift-5.9.swift",
+				"package@SWIFT-5.9.1.SWIFT",
+				"Pac\u212Aage@swift-6.swift",
+			]) {
+				tree.set(path, { ...entry, path });
+				expect(() => prepare(approved), path).toThrow();
+				tree.delete(path);
+			}
+		}
+	});
+
 	it("bounds support count, snapshot size, individual and aggregate sizes before reading", async () => {
 		const { prepare, trees } = await layoutFixture();
 		const limit = 8 * 1024 * 1024;
@@ -545,7 +634,7 @@ describe("approved layouts", () => {
 	});
 });
 
-describe("verifier evidence", () => {
+describe.runIf(supportsProbeGit)("verifier evidence", () => {
 	it("requires this verifier to page this snapshot and rejects stale passes", async () => {
 		const repo = repository();
 		commit(repo, "old\n");
@@ -606,7 +695,9 @@ describe("native review capture", () => {
 		const repo = repository();
 		commit(repo, "before\n");
 		write(repo, subject, "after\n");
-		for (const trustedProbeGit of [undefined, "git", process.execPath, join(repo, "missing")]) {
+		const unavailable = [undefined, "git", process.execPath, join(repo, "missing")];
+		if (!supportsProbeGit) unavailable.push(gitPath);
+		for (const trustedProbeGit of unavailable) {
 			const snapshot = await capture(repo, undefined, { trustedProbeGit });
 			expect(isReviewProbeEligible(snapshot)).toBe(false);
 			expect(snapshot.changedFiles[0].hunks[0].patch).toContain("+after");
@@ -618,8 +709,8 @@ describe("native review capture", () => {
 		expect(isReviewProbeEligible(await capture(repo))).toBe(false);
 	});
 
-	it.each(["commit", "tree", "blob"])(
-		"pins the original %s and refuses captures with a replacement already present",
+	it.runIf(supportsProbeGit).each(["commit", "tree", "blob"])(
+		"pins the original %s across a mid-capture replacement and refuses pre-existing replacements",
 		async (type) => {
 			const repo = repository();
 			commit(repo, "before\n");
@@ -633,7 +724,15 @@ describe("native review capture", () => {
 			const target = { kind: "commit", sha } as const;
 			const pinned = await capture(repo, target);
 			expect(isReviewProbeEligible(pinned)).toBe(true);
-			git(repo, "replace", from, to);
+			const during = await capture(repo, target, {
+				onProgress(message) {
+					if (message === "Resolving commit…") git(repo, "replace", from, to);
+				},
+			});
+			expect(isReviewProbeEligible(during)).toBe(true);
+			expect(during.identity).toEqual(pinned.identity);
+			expect(during.changedFiles).toEqual(pinned.changedFiles);
+			expect(during.changedFiles[0].hunks[0].patch).toContain("+after!");
 			const ordinary = await capture(repo, target);
 			expect(isReviewProbeEligible(ordinary)).toBe(false);
 			expect(ordinary.changedFiles[0].hunks[0].patch).toContain("+bogus!");

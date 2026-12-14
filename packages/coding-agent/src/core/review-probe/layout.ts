@@ -46,6 +46,7 @@ export interface ProbeFile {
 	role: Input["role"];
 	oid: string;
 	size: number;
+	allowBinary: boolean;
 	sha256?: string;
 	range?: ReviewSnapshotLineRange;
 }
@@ -82,6 +83,11 @@ function checkLayout(paths: string[]) {
 	}
 }
 
+/** Only the approved names are ASCII. Also fold sharp s, long s and Latin ligatures to their ASCII aliases. */
+function inventoryKey(path: string) {
+	return path.toLowerCase().replace(/[\u00DF\u017F\uFB00-\uFB06]/gu, (letter) => letter.toUpperCase().toLowerCase());
+}
+
 /** Resolve both inventories before allocating any blob buffers. Copy every pin needed after the first await. */
 export function prepareProbeInputs(
 	snapshot: ReviewSnapshot,
@@ -109,29 +115,43 @@ export function prepareProbeInputs(
 			scope === "darwin-product" && approval.language === "swift" && approval.files.length + 3 <= MAX_FILES,
 		);
 		requireInput(approval.roots.length > 0 && approval.roots.length <= approval.files.length + 1);
-		const roots = new Set<string>();
+		const roots = new Map<string, string>();
+		const directories = new Set<string>();
 		for (const root of approval.roots) {
-			components(root);
-			requireInput(!roots.has(root));
-			roots.add(root);
+			let key = "";
+			for (const part of components(root)) {
+				key = key ? `${key}/${part.toLowerCase()}` : part.toLowerCase();
+				directories.add(key);
+			}
+			requireInput(!roots.has(key));
+			roots.set(key, root);
 		}
 		for (const { path, role } of approval.files) {
 			requireInput(role === "resource" || (role === "source" && path.endsWith(extension)));
 			inputs.push({ path, role });
 		}
+		const controls = [
+			{ path: "Package.swift", role: "control", pin: approval.manifest },
+			{ path: "Package.resolved", role: "control", pin: approval.lock },
+		] as const;
+		const controlNames = new Map(controls.map(({ path }) => [path.toLowerCase(), path]));
 		const product = new Set([path, ...inputs.map((file) => file.path)]);
 		const used = new Set<string>();
 		for (const tree of [trees.base, trees.head]) {
 			for (const candidate of tree.keys()) {
+				const key = inventoryKey(candidate);
+				// The approval pins only Package.swift, not a toolchain-specific SwiftPM override.
+				requireInput(!/^package@swift-\d+(?:\.\d+){0,2}\.swift$/.test(key));
+				const control = controlNames.get(key.split("/", 1)[0]);
+				requireInput(control === undefined || candidate === control);
+				// A file cannot alias any directory leading to a root. Match roots folded, but require exact spelling.
+				requireInput(!directories.has(key));
 				let included = false;
-				for (
-					let slash = candidate.indexOf("/");
-					slash >= 0 && slash <= 1024;
-					slash = candidate.indexOf("/", slash + 1)
-				) {
-					const prefix = candidate.slice(0, slash);
-					if (roots.has(prefix)) {
-						used.add(prefix);
+				for (let slash = key.indexOf("/"); slash >= 0 && slash <= 1024; slash = key.indexOf("/", slash + 1)) {
+					const root = roots.get(key.slice(0, slash));
+					if (root !== undefined) {
+						requireInput(candidate.startsWith(`${root}/`));
+						used.add(root);
 						included = true;
 						break;
 					}
@@ -142,12 +162,9 @@ export function prepareProbeInputs(
 		requireInput(used.size === roots.size);
 		for (const change of snapshot.changedFiles) {
 			if (product.has(change.path)) binding.requireProductChange(change);
-			requireInput(change.path !== "Package.swift" && change.path !== "Package.resolved");
+			requireInput(!controlNames.has(inventoryKey(change.path)));
 		}
-		inputs.push(
-			{ path: "Package.swift", role: "control", pin: approval.manifest },
-			{ path: "Package.resolved", role: "control", pin: approval.lock },
-		);
+		inputs.push(...controls);
 	}
 	checkLayout([path, ...inputs.map((file) => file.path), ...approval.generatedPaths]);
 	// Byte order and JS code unit order coincide on the accepted ASCII paths.
@@ -174,7 +191,10 @@ export function prepareProbeInputs(
 			if (role === "support" || role === "control")
 				requireInput(pin && pin.oid === oid && /^[a-f0-9]{64}$/.test(pin.sha256));
 			if (scope === "linux-slice" && range) requireInput(range.endLine - range.startLine < 256);
-			return { path, role, oid, size, sha256: pin?.sha256, range };
+			// A paged diff proves inspection only if both changed blobs are lossless review text.
+			const allowBinary =
+				role === "control" || (role === "resource" && trees.base.get(path)?.oid === trees.head.get(path)?.oid);
+			return { path, role, oid, size, allowBinary, sha256: pin?.sha256, range };
 		});
 	}
 	const base = side("base");
