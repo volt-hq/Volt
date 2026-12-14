@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnProcess } from "../utils/child-process.ts";
 import { terminateProcessTree } from "../utils/shell.ts";
@@ -2320,7 +2320,8 @@ async function readProbeSide(
 		GIT_ALLOW_PROTOCOL: "",
 		GIT_TERMINAL_PROMPT: "0",
 		GIT_CONFIG_NOSYSTEM: "1",
-		GIT_CONFIG_GLOBAL: devNull,
+		// Git for Windows recognizes /dev/null but rejects Node's \\.\nul as a config path.
+		GIT_CONFIG_GLOBAL: "/dev/null",
 		GIT_OPTIONAL_LOCKS: "0",
 		LC_ALL: "C",
 	};
@@ -2335,7 +2336,7 @@ async function readProbeSide(
 			"--no-lazy-fetch",
 			"--no-pager",
 			"-c",
-			`core.hooksPath=${devNull}`,
+			"core.hooksPath=/dev/null",
 			"-c",
 			"core.fsmonitor=false",
 			"cat-file",
