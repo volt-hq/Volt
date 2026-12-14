@@ -9,6 +9,7 @@ import {
 } from "./render-frame.ts";
 import { deleteKittyImage, isImageLine } from "./terminal-image.ts";
 import { type TUI, TuiBase, type TuiStopOptions } from "./tui.ts";
+import { tuiProfiles } from "./tui-profile.ts";
 import { visibleWidth } from "./utils.ts";
 
 function isTermuxSession(): boolean {
@@ -272,7 +273,9 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 * Hold renders while the terminal resizes, until its size settled: each scrollback replay clears the screen and
 	 * redraws the newest rows, so one replays per resize, not per resize event.
 	 */
-	private deferForResize(width: number, height: number): boolean {
+	protected override shouldDeferRender(): boolean {
+		if (!this.scrollback) return false;
+		const { columns: width, rows: height } = this.terminal;
 		const resized =
 			this.previousWidth > 0 &&
 			(width !== this.previousWidth || (height !== this.previousHeight && !isTermuxSession()));
@@ -327,7 +330,6 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const width = this.terminal.columns;
 		const height = this.terminal.rows;
 		const source = this.scrollback;
-		if (source && this.deferForResize(width, height)) return;
 		const firstRender = this.previousWidth === 0;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
 		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
@@ -820,7 +822,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 	 */
 	private positionHardwareCursor(cursorPos: { row: number; col: number } | null, totalLines: number): void {
 		if (totalLines <= 0) {
-			this.terminal.hideCursor();
+			this.writeCursorVisibility(false);
 			return;
 		}
 
@@ -835,7 +837,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		if (buffer) this.writeRenderBuffer(buffer);
 		this.hardwareCursorRow = targetRow;
-		if (cursorPos && this.getShowHardwareCursor()) this.terminal.showCursor();
+		this.writeCursorVisibility(cursorPos !== null && this.getShowHardwareCursor());
+	}
+
+	private writeCursorVisibility(visible: boolean): void {
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
+		if (visible) this.terminal.showCursor();
 		else this.terminal.hideCursor();
+		profile?.wrote(start);
 	}
 }

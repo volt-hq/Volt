@@ -1,3 +1,4 @@
+import { performance } from "node:perf_hooks";
 import {
 	AltScreenSearchComponent,
 	AltScreenSearchIndex,
@@ -43,6 +44,7 @@ import {
 	VIEWPORT_TUI,
 	type ViewportTUI,
 } from "./tui.ts";
+import { tuiProfiles } from "./tui-profile.ts";
 import {
 	extractAnsiCode,
 	getGraphemeCellRange,
@@ -602,22 +604,27 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	scrollBy(lines: number): void {
+		tuiProfiles.get(this.terminal)?.scroll();
 		this.getPrimaryScroller().scrollBy(lines);
 		this.requestRender();
 	}
 
 	scrollToTop(): void {
+		tuiProfiles.get(this.terminal)?.scroll();
 		this.getPrimaryScroller().scrollToStart();
 		this.requestRender();
 	}
 
 	scrollToBottom(): void {
+		tuiProfiles.get(this.terminal)?.scroll();
 		this.getPrimaryScroller().scrollToEnd();
 		this.requestRender();
 	}
 
 	private scrollToPrompt(direction: -1 | 1): void {
 		if (!this.currentLayout) return;
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
 		const scroller = this.getPrimaryScroller();
 		const box = getScrollerBox(this.currentLayout, scroller);
 		const list = box?.list;
@@ -630,6 +637,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			for (let position = first; position >= 0 && position < list.rowCount; position += direction) {
 				const row = list.rowAt(position);
 				if (!row?.prompt) continue;
+				profile?.scroll(start);
 				scroller.scrollTo(row.start);
 				this.requestRender();
 				return;
@@ -641,6 +649,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (!lines) return;
 		for (let row = scroller.scrollTop + direction; row >= 0 && row < lines.length; row += direction) {
 			if (!OSC133_PROMPT_START.test(lines[row] ?? "")) continue;
+			profile?.scroll(start);
 			scroller.scrollTo(row);
 			this.requestRender();
 			return;
@@ -977,6 +986,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 	}
 
 	private routeWheel(event: WheelEvent): void {
+		tuiProfiles.get(this.terminal)?.scroll();
 		let remaining = event.direction * this.wheelScrollLines;
 		const seen = new Set<Scrollable>();
 		for (const scroller of this.currentLayout ? getScrollersAt(this.currentLayout, event.x, event.y) : []) {
@@ -1060,6 +1070,8 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				this.stopScrollbarDrag();
 				return true;
 			}
+			const profile = tuiProfiles.get(this.terminal);
+			const start = profile ? performance.now() : 0;
 			const box = this.currentLayout ? getScrollerBox(this.currentLayout, this.scrollbarDrag.scroller) : undefined;
 			const geometry = box ? getScrollbarGeometry(box) : undefined;
 			if (geometry) {
@@ -1070,6 +1082,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 				);
 				const scrollTop =
 					maxThumbOffset === 0 ? 0 : Math.round((thumbOffset / maxThumbOffset) * geometry.maxScrollTop);
+				if (profile && scrollTop !== this.scrollbarDrag.scroller.scrollTop) profile.scroll(start);
 				this.scrollbarDrag.scroller.scrollTo(scrollTop);
 			}
 			return true;
@@ -1269,11 +1282,14 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			this.stopSelectionAutoScroll();
 			return;
 		}
+		const profile = tuiProfiles.get(this.terminal);
+		const start = profile ? performance.now() : 0;
 		const remaining = scroller.scrollBy(direction);
 		if (remaining === direction) {
 			this.stopSelectionAutoScroll();
 			return;
 		}
+		profile?.scroll(start);
 		const point = this.getScrollSelectionPoint(scroller, pointer.x, pointer.y);
 		if (point) this.updateSelectionFocus(point);
 		this.requestRender();
