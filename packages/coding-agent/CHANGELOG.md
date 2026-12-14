@@ -1,5 +1,75 @@
 # Changelog
 
+## [0.9.3] - 2026-12-14
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- Choose GPT-6.3 Astra in the OpenAI or Codex model picker, with [Fast mode](https://volt-cli.dev/docs/usage/#slash-commands) and reasoning effort from low to max.
+- [Fullscreen and `/transcript`](https://volt-cli.dev/docs/usage/#other-options) now fold each finished turn’s tool calls and thinking into one summary row between the prompt and reply. ([#1235](https://github.com/volt-hq/Volt/issues/1235))
+  Press `Alt+O` to expand or fold all finished turns, or turn off **Collapse finished turns** in `/settings` to keep them expanded.
+- [Pair a phone](https://volt-cli.dev/docs/daemon/#manage-remote-access-from-the-tui) for direct connections without approving managed relay access, then enable the relay later without pairing again. ([#1220](https://github.com/volt-hq/Volt/issues/1220))
+  If relay setup is unavailable, `volt remote pair` and **Pair a phone** explain why the ticket is direct-only. The daemon stops retrying the relay without access, and `volt daemon status` and `volt remote status` no longer return an error just because Volt Pro is inactive.
+- In trusted projects, [standard reviews](https://volt-cli.dev/docs/usage/#code-review) can use Streamlined verification to report regressions reproduced in self-contained JavaScript or erasable TypeScript functions without another discovery pass.
+  Run `/review pr <number> --streamlined` to opt in for one review. Paired clients can also request this sandboxed check.
+
+### Improvements
+
+- **extensions:** The extension exec API now keeps at most 10 MiB of each of stdout and stderr instead of collecting output without limit; a result past the limit is marked stdoutTruncated or stderrTruncated, and maxOutputBytes changes the limit. ([#1268](https://github.com/volt-hq/Volt/issues/1268))
+- **plan:** Plan mode can write notes and drafts in the session’s [scratch directory](https://volt-cli.dev/docs/settings/#scratch-directories) while keeping project files read-only. ([#1200](https://github.com/volt-hq/Volt/issues/1200))
+- **plan:** Plan checklists use short titles with optional details, so you can read the full instructions in the plan pane, expanded cards, transcripts, and HTML exports.
+  `update_plan` accepts a `detail` alongside each item’s `text`, which is limited to 64 characters. Expanded cards show details for unfinished items and say when there isn’t room to include them.
+- **plan:** Plan updates and progress cards give each changed step its own row so long outcome names no longer crowd out substeps.
+  Above the editor, Volt shows the current step alongside the previous and next steps, with the outcome above them when space permits. Terminals shorter than 24 rows show just the current step.
+- **planning:** Switching between Plan and Build now preserves more of the reusable prompt on OpenAI Responses, ChatGPT Codex and supported Claude models.
+- **protocol:** Conversation logs mark the message that started each run with `startsRun`, so a finished turn folds apart from the next run even when a tool such as `submit_plan` stopped it and a plan approval started the next one ([#1235](https://github.com/volt-hq/Volt/issues/1235)).
+  Local projections send the mark in message and custom message payloads; remote projections, which send those entries as transcript views only, do not.
+- **remote:** Paired phones can now tell whether this computer can deliver agent alerts: host status reports push delivery as active, paused by an inactive Volt Pro subscription, or unavailable. ([#1243](https://github.com/volt-hq/Volt/issues/1243))
+- **review:** Reviews started after worktree enter now review that worktree, and the conversations that open their findings start in it.
+- **review:** The built-in reviewer focuses optional test suggestions on misleading tests and untested behavior that matters, rather than extra cases for behavior already covered.
+- **review:** Volt now looks for shared causes across findings and asks a fresh subagent to test requested fixes automatically when tools permit.
+  The fixing agent is prompted to make at most one correction pass and report any remaining failures or verification gaps. The independent check adds time and model usage to fixes, not to the review itself.
+- **standalone:** The standalone binary starts faster, uses less memory, and is 1.5 MB smaller on Apple silicon. ([#1223](https://github.com/volt-hq/Volt/issues/1223))
+  On macOS arm64, the code cache brought up the prompt about 20% sooner and saved about 20 MiB per process. Removing duplicate libraries saved another 6 MiB per process. The standalone daemon also starts about 300 ms faster.
+- **startup:** Volt starts faster and opens new conversations sooner by loading the Bedrock SDK, extension compiler, and live-state validators only when needed.
+- **tools:** A tool call refused for the agent to correct is no longer shown as a failed call: the agent reads why and retries, and the call appears only once the tool has rejected three in a row.
+  The planning tools use this for calls the plan refuses as written, such as item text over 64 characters, a stale revision, an update that changes nothing, and progress out of order. Extensions can do the same by throwing `ToolRejectionError` from a tool's `execute`; the call ends as an error result whose details are `{ rejection: { consecutive } }`. Failures the agent cannot fix by rewriting the call still show at once.
+- **tools:** Stopped grep and find tool calls from running ripgrep and fd once more just to check they are installed.
+- **tui:** Short scrolls through a full-width text transcript send less data to compatible terminals, including over SSH. ([#1300](https://github.com/volt-hq/Volt/issues/1300))
+- **tui:** Streaming replies now re-render only the Markdown blocks that changed, so each update of a long reply takes about a seventh of the time it did. ([#1269](https://github.com/volt-hq/Volt/issues/1269))
+- **tui:** The terminal title now leads with a status mark and what the session is doing, such as `● Reviewing PR #482 · my-repo` or `? Needs approval · my-repo`, instead of a fixed `Volt -` prefix.
+- **tui:** You can now use `/fast` while the agent runs, and Volt remembers your choice for new sessions on supported models. ([#1315](https://github.com/volt-hq/Volt/issues/1315))
+- **tui:** Set `VOLT_TUI_PROFILE=1` to measure scrolling, input, spinner, and rendering delays during an interactive session without logging terminal content. ([#1300](https://github.com/volt-hq/Volt/issues/1300))
+- **windows:** On Windows with Git Bash, the bash tool now tells the model to keep paths meant for another machine or container unconverted, so they are no longer rewritten into local Windows paths. ([#1209](https://github.com/volt-hq/Volt/issues/1209))
+
+### Fixes
+
+- **ai:** Fixed repeated uncached system instructions on GPT-6.2 and newer models when using OpenAI Codex.
+- **ai:** Fixed custom Gemini 2.5 Flash-Lite and Gemma 4 models on Vertex AI receiving the wrong thinking configuration; the Google and Vertex providers now build it from one shared implementation. ([#1263](https://github.com/volt-hq/Volt/issues/1263))
+- **daemon:** A terminal that is not allowed to connect to the running daemon (for example, a normal Windows terminal when the daemon was started from an Administrator one) now fails at once with the cause instead of waiting about 150 s on "Starting the Volt daemon", and `volt daemon status` reports it instead of "voltd is not running". ([#1216](https://github.com/volt-hq/Volt/issues/1216))
+- **daemon:** Relay access now shows as revoked as soon as the credential service refuses a claim, and a phone that asks for it is told to pair again from /remote instead of seeing a raw error. ([#1292](https://github.com/volt-hq/Volt/issues/1292))
+- **daemon:** The daemon no longer asks the credential service for a new relay token at every retry while the relay is down. ([#1294](https://github.com/volt-hq/Volt/issues/1294))
+- **daemon:** Show this computer's relay connection separately from relay access in daemon and remote status. ([#1296](https://github.com/volt-hq/Volt/issues/1296))
+- **extensions:** Fixed the extension exec API corrupting a multibyte character whose bytes arrived in separate output chunks. ([#1268](https://github.com/volt-hq/Volt/issues/1268))
+- **lsp:** Fixed automatic diagnostics losing a file's pre-edit baseline, and reporting its existing findings as new, when other files are edited in parallel. ([#1247](https://github.com/volt-hq/Volt/issues/1247))
+  Checks of other files no longer run while a baseline is collected, so a file that depends on one being edited is checked against the dependency's edited content, not its pre-edit content.
+- **models:** Corrected the reported cost of GPT-5.6 Terra and Luna on Codex and in OpenAI API Fast mode to reflect the July 30 price cut, and refreshed the built-in model catalog and pricing. ([#1264](https://github.com/volt-hq/Volt/issues/1264))
+- **review:** Opening review findings in a new conversation now shows each finding's full text and all of its evidence locations instead of a truncated copy. ([#1227](https://github.com/volt-hq/Volt/issues/1227))
+- **security:** Updated protobufjs to 7.6.6 in the npm CLI to fix two issues with malformed Protocol Buffers messages.
+- **sessions:** Fixed a conversation keeping an in-memory copy of every entry it appended for as long as it stayed open, so memory no longer grows with a long session's tool output and images. ([#1266](https://github.com/volt-hq/Volt/issues/1266))
+- **settings:** New CLI sessions with `--name` now honor the Fast default, and unrelated settings changes no longer retry failed `/fast` saves.
+  If `/fast on` enables priority processing but cannot save the default, Volt still warns that it may cost more.
+- **skills:** Fixed skill directories applying a nested ignore file's un-anchored patterns only one level deep and reading an escaped leading `!` as a negation, so skill loading now follows the same ignore rules as package discovery. ([#1265](https://github.com/volt-hq/Volt/issues/1265))
+- **tui:** Fixed clipped fullscreen text leaking colors or links into later rows and unnecessary scroll traffic when reporting program status.
+- **tui:** Fixed missing or misplaced fullscreen transcript lines after rapidly resizing the terminal.
+- **tui:** Fixed the external editor notice naming Pi instead of Volt, and the extension editor dialog writing its screen into the terminal scrollback when it opens an external editor from fullscreen mode. ([#1267](https://github.com/volt-hq/Volt/issues/1267))
+- **tui:** Folded turn summaries in fullscreen count only the tool calls the transcript shows, so hidden calls such as a subagent preflight no longer inflate the count.
+- **tui:** Fullscreen scroll latency now includes the time spent locating the scrollbar and calculating thumb movement during a drag.
+- **tui:** Late LSP diagnostics fold with the edit or write that produced them, even when calls reuse IDs or an extension changes a tool result.
+  This also applies to edits and writes inside `run_code` and to SDK tools registered directly by extensions. Expanding finished turns restores diagnostics in the order they arrived.
+- **tui:** Startup prompts, `--resume`, and `volt config` now write TUI profiles to the same agent directory as the conversation.
+
 ## [0.9.2] - 2026-12-08
 
 Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
