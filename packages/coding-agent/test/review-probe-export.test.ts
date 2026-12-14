@@ -1,6 +1,17 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	renameSync,
+	rmSync,
+	statSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
+import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,6 +30,11 @@ import {
 } from "../src/core/review-snapshot.ts";
 import { createReviewSnapshotTools, deliverReviewDiff, ReviewCoverageTracker } from "../src/core/review-tools.ts";
 
+vi.mock("node:fs/promises", async (original) => {
+	const actual = await original<typeof fs>();
+	return { ...actual, link: vi.fn(actual.link) };
+});
+
 const gitPath = execFileSync(process.platform === "win32" ? "where.exe" : "which", ["git"], { encoding: "utf8" })
 	.trim()
 	.split(/\r?\n/)[0];
@@ -31,6 +47,7 @@ const snapshots: ReviewSnapshot[] = [];
 afterEach(async () => {
 	vi.unstubAllEnvs();
 	vi.restoreAllMocks();
+	vi.mocked(fs.link).mockReset();
 	for (const snapshot of snapshots.splice(0)) await snapshot.dispose();
 	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
 });
@@ -270,6 +287,52 @@ describe.runIf(supportsProbeGit)("snapshot export end to end", () => {
 		},
 	);
 
+	it.each([
+		{ format: "sha1", links: true },
+		{ format: "sha256", links: true },
+		{ format: "sha1", links: false },
+	] as const)(
+		"reads a repacked $format base and loose worktree head (hard links: $links)",
+		async ({ format, links }) => {
+			const repo = repository(format);
+			commit(repo, "old\n");
+			write(repo, subject, "new\n");
+			const snapshot = await capture(repo);
+			const { verification } = verifier(snapshot);
+			await page(snapshot, verification.tracker);
+			git(repo, "repack", "-ad");
+			const oid = snapshot.changedFiles[0].base!.oid;
+			expect(existsSync(join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2)))).toBe(false);
+			if (!links)
+				vi.mocked(fs.link).mockRejectedValue(Object.assign(new Error("Unsupported"), { code: "EOPNOTSUPP" }));
+			const pair = await exportReviewProbeInputs(
+				snapshot,
+				verification,
+				selection(),
+				slice,
+				new AbortController().signal,
+			);
+			expect(pair.base[0].content).toEqual(Buffer.from("old\n"));
+			expect(pair.head[0].content).toEqual(Buffer.from("new\n"));
+		},
+	);
+
+	it("leaves unrelated packs untouched when the requested objects are loose", async () => {
+		const repo = repository();
+		commit(repo, "unrelated\n");
+		git(repo, "repack", "-ad");
+		const pack = (await fs.readdir(join(repo, ".git/objects/pack"))).find((name) => name.endsWith(".pack"))!;
+		const path = join(repo, ".git/objects/pack", pack);
+		commit(repo, "old\n");
+		write(repo, subject, "new\n");
+		const snapshot = await capture(repo);
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		const before = statSync(path, { bigint: true });
+		await exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal);
+		expect(statSync(path, { bigint: true }).ctimeNs).toBe(before.ctimeNs);
+	});
+
 	it("pairs an isolated fetched base with a worktree blob after local objects disappear", async () => {
 		const remote = repository();
 		commit(remote, "parent\n");
@@ -443,6 +506,75 @@ exec "${gitPath}" "$@"
 			exportReviewProbeInputs(snapshot, verification, selection(), product, new AbortController().signal),
 		).rejects.toThrow("Review probe inputs unavailable.");
 	});
+
+	it("rejects an unapproved alternate added after capture even when all objects are present", async () => {
+		const repo = repository();
+		commit(repo, "old\n");
+		write(repo, subject, "new\n");
+		const snapshot = await capture(repo);
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		write(repo, ".git/objects/info/alternates", `${join(repository(), ".git/objects")}\n`);
+		await expect(
+			exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal),
+		).rejects.toThrow("Review probe inputs unavailable.");
+	});
+
+	it.skipIf(process.platform === "win32")("rejects a loose object redirected outside the pinned store", async () => {
+		const repo = repository();
+		commit(repo, "old\n");
+		const sha = commit(repo, "new\n");
+		const snapshot = await capture(repo, { kind: "commit", sha });
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		const oid = snapshot.changedFiles[0].head!.oid;
+		const loose = join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2));
+		const moved = join(repo, ".git/moved");
+		renameSync(loose, moved);
+		symlinkSync(moved, loose);
+		await expect(
+			exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal),
+		).rejects.toThrow("Review probe inputs unavailable.");
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"cannot borrow a missing head from a transient alternate at batch start",
+		async () => {
+			const repo = repository();
+			commit(repo, "old\n");
+			const sha = commit(repo, "new\n");
+			const other = repository();
+			commit(other, "new\n");
+			const file = join(repo, ".git/objects/info/alternates");
+			const shim = join(repo, ".git/late-alternate");
+			writeFileSync(
+				shim,
+				`#!/bin/sh
+case "$*" in *--batch*)
+  if test -f "${shim}.base"; then
+    echo "${join(other, ".git/objects")}" > "${file}"
+    "${gitPath}" "$@" > "${shim}.head" || exit 1
+    rm "${file}"
+    exec cat "${shim}.head"
+  fi
+  touch "${shim}.base";;
+esac
+exec "${gitPath}" "$@"
+`,
+				{ mode: 0o755 },
+			);
+			const snapshot = await capture(repo, { kind: "commit", sha }, { trustedProbeGit: shim });
+			const { verification } = verifier(snapshot);
+			await page(snapshot, verification.tracker);
+			const oid = snapshot.changedFiles[0].head!.oid;
+			rmSync(join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2)));
+			await expect(
+				exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal),
+			).rejects.toThrow("Review probe inputs unavailable.");
+			expect(readFileSync(`${shim}.head`, "latin1")).toContain(`${oid} missing\n`);
+			expect(existsSync(file)).toBe(false);
+		},
+	);
 
 	it.skipIf(process.platform === "win32")(
 		"denies lazy fetch, transport, inherited config and partial results for a missing head",
@@ -627,7 +759,13 @@ describe("verified blob export", () => {
 			const stopped = `${shim}.stopped`;
 			writeFileSync(
 				shim,
-				`#!/bin/sh\ncase "$*" in *--batch*) exec "${process.execPath}" "${shim}.cjs";; esac\nexec "${gitPath}" "$@"\n`,
+				`#!/bin/sh
+case "$*" in
+  write-tree) echo "$GIT_OBJECT_DIRECTORY" > "${shim}.captured";;
+  *--batch*) exec "${process.execPath}" "${shim}.cjs";;
+esac
+exec "${gitPath}" "$@"
+`,
 				{ mode: 0o755 },
 			);
 			writeFileSync(
@@ -652,7 +790,8 @@ setInterval(() => {}, 1000);`,
 			else await snapshot.dispose();
 			await rejected;
 			expect(readFileSync(stopped, "utf8")).toBe("true");
-			expect(existsSync(readFileSync(ready, "utf8"))).toBe(mode === "caller");
+			expect(existsSync(readFileSync(ready, "utf8"))).toBe(false);
+			expect(existsSync(readFileSync(`${shim}.captured`, "utf8").trimEnd())).toBe(mode === "caller");
 			await expect(run()).rejects.toThrow();
 		},
 	);
@@ -795,6 +934,24 @@ describe.runIf(supportsProbeGit)("approved layouts", () => {
 });
 
 describe.runIf(supportsProbeGit)("verifier evidence", () => {
+	it.each([subject, "Sources/data.txt"])("cannot earn coverage for %s by swapping the inventory", async (path) => {
+		const { snapshot } = await layoutFixture();
+		const { verification } = verifier(snapshot);
+		const files = snapshot.changedFiles;
+		const file = files.find((entry) => entry.path === path)!;
+		for (const other of files) if (other !== file) await page(snapshot, verification.tracker, other.path);
+		const substitute = [{ ...file, hunks: [] }];
+		expect(Reflect.set(snapshot, "changedFiles", substitute)).toBe(false);
+		expect(Reflect.defineProperty(snapshot, "changedFiles", { get: () => substitute })).toBe(false);
+		await page(snapshot, verification.tracker, path, true);
+		const run = () =>
+			exportReviewProbeInputs(snapshot, verification, selection(), product, new AbortController().signal);
+		await expect(run()).rejects.toThrow("Review probe inputs unavailable.");
+		expect(verification.tracker.snapshot().diffFilesFullyRead).not.toContain(path);
+		await page(snapshot, verification.tracker, path);
+		expect((await run()).head[0].content).toEqual(Buffer.from("new\n"));
+	});
+
 	it("requires this verifier to page this snapshot and rejects stale passes", async () => {
 		const repo = repository();
 		commit(repo, "old\n");

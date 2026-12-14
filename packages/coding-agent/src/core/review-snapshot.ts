@@ -1,7 +1,20 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { createReadStream, type Stats } from "node:fs";
-import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
+import { constants, createReadStream, type Stats } from "node:fs";
+import {
+	copyFile,
+	link,
+	lstat,
+	mkdir,
+	mkdtemp,
+	open,
+	opendir,
+	readFile,
+	realpath,
+	rm,
+	utimes,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { buffer as readStream } from "node:stream/consumers";
@@ -2308,13 +2321,8 @@ export function isReviewProbeEligible(snapshot: ReviewSnapshot): boolean {
 	return snapshot instanceof GitReviewSnapshot && snapshot.probeEligible;
 }
 
-async function readProbeSide(
-	source: ProbeSource,
-	settings: GitSettings,
-	batch: ReturnType<typeof probeBatch>,
-	signal: AbortSignal,
-) {
-	const [objects, ...alternates] = source.objectDirectories;
+async function validateProbeStores(source: ProbeSource, signal: AbortSignal) {
+	const [, ...alternates] = source.objectDirectories;
 	// Don't accept new on-disk alternates between inventory and export. An isolated fetch may borrow
 	// one of the already pinned stores, but not an arbitrary path from a new alternates file.
 	for (const dir of source.objectDirectories) {
@@ -2330,6 +2338,72 @@ async function readProbeSide(
 			);
 		}
 	}
+}
+
+/**
+ * Git follows info/alternates recursively even with GIT_ALTERNATE_OBJECT_DIRECTORIES set. Give it
+ * private directories containing only the requested loose objects and, if necessary, packs and
+ * indexes. Pin regular files across repacks, never a live directory or a symlink into one.
+ */
+async function populateProbeStores(directories: string[], views: string[], oids: Set<string>, signal: AbortSignal) {
+	// On filesystems without hard links, bound scratch copies independently of the verified output.
+	// Two sides, each up to 32 MiB of blobs plus the default 32 MiB tree metadata allowance.
+	let copyBudget = 128 * 1024 * 1024;
+	const pin = async (index: number, subdir: string, name: string) => {
+		signal.throwIfAborted();
+		const path = join(directories[index], subdir, name);
+		const original = await lstatIfPresent(path);
+		if (!original) return false;
+		requireInput(original.isFile() && (await realpath(path)) === path);
+		const verify = (file: Stats) =>
+			requireInput(file.isFile() && file.dev === original.dev && file.ino === original.ino);
+		await mkdir(join(views[index], subdir), { recursive: true });
+		const target = join(views[index], subdir, name);
+		try {
+			await link(path, target);
+		} catch {
+			requireInput(original.size > 0 && original.size <= copyBudget);
+			copyBudget -= original.size;
+			const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+			try {
+				verify(await file.stat());
+				const bytes = file.createReadStream({ end: original.size - 1, autoClose: false });
+				await writeFile(target, bytes, { flag: "wx", mode: 0o600, signal });
+				requireInput(bytes.bytesRead === original.size);
+			} finally {
+				await file.close();
+			}
+			return true;
+		}
+		verify(await lstat(target));
+		return true;
+	};
+	for (const index of directories.keys()) {
+		for (const oid of oids) {
+			requireInput(CANONICAL_GIT_OBJECT_ID_PATTERN.test(oid));
+			if (await pin(index, oid.slice(0, 2), oid.slice(2))) oids.delete(oid);
+		}
+	}
+	if (!oids.size) return;
+	for (const [index, directory] of directories.entries()) {
+		const packs = join(directory, "pack");
+		const stat = await lstatIfPresent(packs);
+		if (!stat) continue;
+		requireInput(stat.isDirectory());
+		for await (const entry of await opendir(packs)) {
+			signal.throwIfAborted();
+			if (entry.name.endsWith(".idx") || entry.name.endsWith(".pack")) await pin(index, "pack", entry.name);
+		}
+	}
+}
+
+async function readProbeSide(
+	source: ProbeSource,
+	settings: GitSettings,
+	batch: ReturnType<typeof probeBatch>,
+	signal: AbortSignal,
+) {
+	const [objects, ...alternates] = source.objectDirectories;
 	const env: NodeJS.ProcessEnv = {
 		GIT_DIR: source.gitDirectory,
 		GIT_OBJECT_DIRECTORY: objects,
@@ -2411,7 +2485,6 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		source: ProbeSource;
 		root: string;
 		identity: ReviewSnapshotIdentity;
-		files: ReviewChangedFile[];
 	};
 	private readonly limits: GitSettings;
 	private readonly temporaryDirectories: string[];
@@ -2428,11 +2501,7 @@ class GitReviewSnapshot implements ReviewSnapshot {
 
 	get probeEligible(): boolean {
 		return (
-			!this.disposed &&
-			!!this.#probe &&
-			this.#probe.identity === this.identity &&
-			this.#probe.root === this.root &&
-			this.#probe.files === this.changedFiles
+			!this.disposed && !!this.#probe && this.#probe.identity === this.identity && this.#probe.root === this.root
 		);
 	}
 
@@ -2474,8 +2543,10 @@ class GitReviewSnapshot implements ReviewSnapshot {
 				Object.freeze(file);
 			}
 			Object.freeze(changedFiles);
+			// review_diff credits pages by path. Never allow a different inventory, even between eligibility checks.
+			Object.defineProperty(this, "changedFiles", { writable: false, configurable: false });
 			Object.freeze(this.identity);
-			this.#probe = { source: probeSource, root: this.root, identity: this.identity, files: changedFiles };
+			this.#probe = { source: probeSource, root: this.root, identity: this.identity };
 		}
 		this.treeEntries.set("base", baseInventory.entries);
 		this.treeEntries.set("head", headInventory.entries);
@@ -2626,29 +2697,59 @@ class GitReviewSnapshot implements ReviewSnapshot {
 			trees,
 			this.limits.maxBlobBytes,
 		);
+		const oids = new Set<string>();
 		const batch = (side: ReviewSnapshotSide, files: ProbeFile[]) => {
 			const root = searchTree(this.identity, side);
 			const objects = probeObjects(files, root, this.directoryEntries.get(side)!);
+			for (const { oid } of objects) oids.add(oid);
 			return probeBatch(objects, scope === "linux-slice", this.limits.maxMetadataBytes);
 		};
 		const baseBatch = batch("base", base);
 		const headBatch = batch("head", head);
 		const read = async () => {
-			const before = await readProbeSide(source, this.limits, baseBatch, signal);
-			binding.recheck();
-			const after = await readProbeSide(source, this.limits, headBatch, signal);
-			binding.recheck();
-			signal.throwIfAborted();
-			return {
-				pins: binding.pins,
-				scope,
-				base: before.files,
-				head: after.files,
-				digests: { baseInput: before.digest, headInput: after.digest },
-			};
+			await validateProbeStores(source, signal);
+			const temporary = await realpath(tmpdir());
+			const device = (await lstat(temporary)).dev;
+			const views: string[] = [];
+			try {
+				for (const directory of source.objectDirectories) {
+					signal.throwIfAborted();
+					// A repository on another volume needs a same-filesystem scratch directory for hard links.
+					const prefix = "volt-review-objects-";
+					const local =
+						(await lstat(directory)).dev !== device
+							? await mkdtemp(join(directory, prefix)).catch(() => undefined)
+							: undefined;
+					const view = local ?? (await mkdtemp(join(temporary, prefix)));
+					views.push(view);
+					requireInput(!view.includes(delimiter));
+				}
+				await populateProbeStores(source.objectDirectories, views, oids, signal);
+				const isolated = { ...source, objectDirectories: views };
+				binding.recheck();
+				const before = await readProbeSide(isolated, this.limits, baseBatch, signal);
+				binding.recheck();
+				await validateProbeStores(source, signal);
+				const after = await readProbeSide(isolated, this.limits, headBatch, signal);
+				return {
+					pins: binding.pins,
+					scope,
+					base: before.files,
+					head: after.files,
+					digests: { baseInput: before.digest, headInput: after.digest },
+				};
+			} finally {
+				const cleanup = await Promise.allSettled(
+					views.map((view) => rm(view, { recursive: true, force: true, maxRetries: 3 })),
+				);
+				requireInput(cleanup.every((result) => result.status === "fulfilled"));
+			}
 		};
 		// Disposal wins even if terminating the child also caused an I/O or framing error.
-		const work = read().finally(() => signal.throwIfAborted());
+		const work = read().finally(() => {
+			signal.throwIfAborted();
+			binding.recheck();
+		});
 		this.trackRead(work);
 		return work;
 	}
