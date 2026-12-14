@@ -413,6 +413,25 @@ describe("review snapshots", () => {
 		return { repository, baseCommit, headCommit, omittedParent, localObjects };
 	}
 
+	function createMaskedMergeBaseFixture() {
+		// R→B→H and R→F, merged as M(F,H). Cutting H still leaves a path from M to R through F.
+		const repository = createRepository();
+		const root = git(repository, "rev-parse", "HEAD");
+		const tracked = join(repository, "tracked.txt");
+		writeFileSync(tracked, "base\n");
+		git(repository, "commit", "-am", "base");
+		const base = git(repository, "rev-parse", "HEAD");
+		git(repository, "checkout", "-b", "side");
+		writeFileSync(tracked, "side\n");
+		git(repository, "commit", "-am", "side");
+		const side = git(repository, "rev-parse", "HEAD");
+		git(repository, "checkout", "-b", "topic", root);
+		writeFileSync(tracked, "fork\n");
+		git(repository, "commit", "-am", "fork");
+		git(repository, "merge", "-s", "ours", "side", "-m", "merge");
+		return { repository, root, base, side, shallow: join(repository, ".git", "shallow") };
+	}
+
 	function createBloblessPartialCloneFixture(pullRequestNumber: number): {
 		repository: string;
 		baseCommit: string;
@@ -1310,6 +1329,94 @@ if (!args.includes("--numstat")) {
 		expect(git(repository, "rev-parse", "upstream/main")).toBe(staleBase);
 	});
 
+	it.each(["branch", "branch_uncommitted"] as const)("rejects an older shallow merge base for %s", async (kind) => {
+		const { repository, root, base, side, shallow } = createMaskedMergeBaseFixture();
+		const target = { kind, base: "refs/heads/main" };
+		const full = await resolve(target, repository);
+		expect(full.identity.mergeBaseCommit).toBe(base);
+		expect((await readAvailableFile(full, "base", "tracked.txt")).content.toString()).toBe("base\n");
+
+		if (kind === "branch") writeFileSync(shallow, `${side}\n`);
+		const result = await resolveReviewSnapshot(target, repository, {
+			...OPTIONS,
+			onProgress(message) {
+				if (kind === "branch_uncommitted" && message.startsWith("Resolving branch history")) {
+					writeFileSync(shallow, `${side}\n`);
+				}
+			},
+		});
+		if (!("error" in result)) snapshots.push(result);
+		expect(git(repository, "merge-base", "main", "HEAD")).toBe(root);
+		const error =
+			"Could not resolve the branch merge base from the available shallow history. Deepen or unshallow the repository and retry.";
+		expect(result).toMatchObject({ error, remoteError: error });
+	});
+
+	it("keeps the shallow boundary when it disappears just after merge-base", async () => {
+		const { repository, side, shallow } = createMaskedMergeBaseFixture();
+		writeFileSync(shallow, `${side}\n`);
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		const bin = join(repository, ".git", "bin");
+		mkdirSync(bin);
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const result = spawnSync(${JSON.stringify(realGit)}, args, { stdio: "inherit" });
+if (result.status === 0 && args.includes("merge-base")) rmSync(${JSON.stringify(shallow)});
+process.exitCode = result.status ?? 1;
+`,
+		);
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+		const result = await resolveReviewSnapshot({ kind: "branch", base: "refs/heads/main" }, repository, OPTIONS);
+		if (!("error" in result)) snapshots.push(result);
+		expect(existsSync(shallow)).toBe(false);
+		expect(result).toMatchObject({ error: expect.stringContaining("Deepen or unshallow") });
+	});
+
+	it("bounds the effective shallow file before trusting a merge base", async () => {
+		const { repository, side } = createMaskedMergeBaseFixture();
+		const override = join(".git", "custom-shallow");
+		writeFileSync(join(repository, override), `${side}\n`.repeat(32));
+		vi.stubEnv("GIT_SHALLOW_FILE", override);
+		try {
+			const result = await resolveReviewSnapshot({ kind: "branch", base: "refs/heads/main" }, repository, {
+				...OPTIONS,
+				limits: { maxMetadataBytes: 1_024 },
+			});
+			expect(result).toMatchObject({
+				error: expect.stringMatching(/shallow history exceeded the 1 KiB capture limit/i),
+				remoteError: "Could not resolve the branch merge base.",
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
+	it("accepts divergent branches with a shallow boundary at their common base", async () => {
+		const { repository, base, shallow } = createMaskedMergeBaseFixture();
+		git(repository, "checkout", "-b", "peer", base);
+		writeFileSync(join(repository, "tracked.txt"), "peer\n");
+		git(repository, "commit", "-am", "peer");
+		writeFileSync(shallow, `${base}\n${git(repository, "rev-parse", "topic^1")}\n`);
+		const snapshot = await resolve({ kind: "branch", base: "refs/heads/side" }, repository);
+		expect(snapshot.identity.mergeBaseCommit).toBe(base);
+		expect((await readAvailableFile(snapshot, "base", "tracked.txt")).content.toString()).toBe("base\n");
+	});
+
+	it("reviews workspace edits when the refreshed shallow base is HEAD", async () => {
+		const { repository, headCommit } = createShallowBranchFixture(1, false);
+		writeFileSync(join(repository, "tracked.txt"), "edited\n");
+		const snapshot = await resolve({ kind: "branch_uncommitted", base: "origin/feature" }, repository);
+		expect(snapshot.identity.mergeBaseCommit).toBe(headCommit);
+		expect((await readAvailableFile(snapshot, "head", "tracked.txt")).content.toString()).toBe("edited\n");
+	});
+
 	it("preserves shallow boundaries while refreshing remote branch bases", async () => {
 		const { repository, baseCommit, headCommit, omittedParent, localObjects } = createShallowBranchFixture(2, true);
 		expect(git(repository, "rev-parse", "--is-shallow-repository")).toBe("true");
@@ -1438,11 +1545,19 @@ if (!args.includes("--numstat")) {
 		}
 	});
 
+	it("rejects a shallow non-root commit whose first parent is missing", async () => {
+		const { repository, baseCommit } = createShallowBranchFixture(1, false);
+		expect(spawnSync("git", ["cat-file", "-e", `${baseCommit}^{commit}`], { cwd: repository }).status).not.toBe(0);
+		const result = await resolveReviewSnapshot({ kind: "commit", sha: "HEAD" }, repository, OPTIONS);
+		if (!("error" in result)) snapshots.push(result);
+		expect(result).toMatchObject({ error: expect.stringMatching(/first parent.*deepen or unshallow/i) });
+	});
+
 	it("reviews root commits against an empty tree and merge commits against first parent", async () => {
 		const rootRepository = createRepository(false);
 		writeFileSync(join(rootRepository, "root.txt"), "root\n");
 		git(rootRepository, "add", "root.txt");
-		git(rootRepository, "commit", "-m", "root");
+		git(rootRepository, "commit", "-m", "root", "-m", `parent ${"a".repeat(40)}`);
 		const rootSnapshot = await resolve({ kind: "commit", sha: "HEAD" }, rootRepository);
 		expect(rootSnapshot.changedFiles[0]).toMatchObject({ path: "root.txt", status: "added" });
 

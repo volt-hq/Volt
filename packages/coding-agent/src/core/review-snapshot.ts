@@ -1,9 +1,10 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import type { Stats } from "node:fs";
+import { createReadStream, type Stats } from "node:fs";
 import { copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { buffer as readStream } from "node:stream/consumers";
 import { spawnProcess } from "../utils/child-process.ts";
 import { terminateProcessTree } from "../utils/shell.ts";
 import { normalizeReviewPath, reviewPathFromBytes, reviewPathToUtf8 } from "./review-path.ts";
@@ -537,6 +538,24 @@ async function requireCanonicalTree(
 	throwIfOutputLimited("git rev-parse failed", result);
 	const oid = text(result).trim();
 	return result.ok && CANONICAL_GIT_OBJECT_ID_PATTERN.test(oid) ? oid : undefined;
+}
+
+/** Unlike ancestry traversal, the stored commit header retains parents hidden by a shallow boundary. */
+async function isRootCommit(source: GitSource, commit: string): Promise<boolean> {
+	const result = await git(source, ["cat-file", "commit", commit]);
+	throwIfOutputLimited("git cat-file failed", result);
+	const end = result.stdout.indexOf("\n\n");
+	const header = end < 0 ? "" : result.stdout.toString("utf8", 0, end);
+	if (
+		!result.ok ||
+		!header.startsWith("tree ") ||
+		!CANONICAL_GIT_OBJECT_ID_PATTERN.test(header.slice(5, header.indexOf("\n"))) ||
+		!header.includes("\nauthor ") ||
+		!header.includes("\ncommitter ")
+	) {
+		throw new Error("Could not read the commit header.");
+	}
+	return !header.includes("\nparent ");
 }
 
 async function createEmptyTree(source: Pick<GitSource, "cwd" | "env" | "limits">): Promise<string> {
@@ -1151,7 +1170,6 @@ async function createRemoteBranchSource(
 	source?: GitSource;
 	baseCommit?: string;
 	temporaryDirectory?: string;
-	shallow?: boolean;
 	error?: ReviewSnapshotResolutionError;
 }> {
 	throwIfResolutionCancelled(signal);
@@ -1290,7 +1308,6 @@ async function createRemoteBranchSource(
 			source,
 			baseCommit,
 			temporaryDirectory,
-			shallow: sourceIsShallow === true,
 		};
 	} catch (error) {
 		if (error instanceof ReviewSnapshotResolutionCancelledError || signal?.aborted) throw error;
@@ -2672,6 +2689,94 @@ interface BranchComparison {
 	release(): Promise<void>;
 }
 
+function ancestryOids(data: Buffer, oidLength: number): string[] {
+	if (!data.length) return [];
+	const oids = data
+		.toString("utf8")
+		.replace(/\r?\n$/, "")
+		.split(/\r?\n/);
+	if (oids.some((oid) => oid.length !== oidLength || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(oid))) {
+		throw new Error("Invalid Git ancestry metadata.");
+	}
+	return oids;
+}
+
+async function shallowBoundaries(source: GitSource, oidLength: number): Promise<Set<string>> {
+	// --git-path handles linked worktrees, but does not reflect GIT_SHALLOW_FILE.
+	let path = source.env?.GIT_SHALLOW_FILE ?? process.env.GIT_SHALLOW_FILE;
+	if (path === "") return new Set();
+	if (path === undefined) {
+		const result = await git(source, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]);
+		throwIfOutputLimited("git rev-parse failed", result);
+		path = text(result).trimEnd();
+		if (!result.ok || !isAbsolute(path)) throw new Error("Could not locate Git shallow history.");
+	}
+	const limit = source.limits.maxMetadataBytes;
+	let data: Buffer;
+	try {
+		// The inclusive end lets us detect overflow without reading an unbounded file.
+		data = await readStream(createReadStream(resolve(source.cwd, path), { end: limit, signal: source.signal }));
+	} catch (error) {
+		if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT") return new Set();
+		throw error;
+	}
+	if (data.length > limit) throw new Error(`Git shallow history exceeded the ${formatByteLimit(limit)} capture limit`);
+	return new Set(ancestryOids(data, oidLength));
+}
+
+async function resolveBranchMergeBase(
+	source: GitSource,
+	base: string,
+	head: string,
+): Promise<string | ReviewSnapshotResolutionError> {
+	const remoteError = "Could not resolve the branch merge base.";
+	const shallowError =
+		"Could not resolve the branch merge base from the available shallow history. Deepen or unshallow the repository and retry.";
+	let directory: string | undefined;
+	try {
+		// A concurrent fetch must not change the cuts between choosing a base and checking it.
+		const boundaries = await shallowBoundaries(source, head.length);
+		let shallowFile = "";
+		if (boundaries.size) {
+			directory = await mkdtemp(join(tmpdir(), "volt-review-ancestry-"));
+			shallowFile = join(directory, "shallow");
+			await writeFile(shallowFile, `${[...boundaries].join("\n")}\n`, { signal: source.signal });
+		}
+		const pinned = { ...source, env: { ...source.env, GIT_SHALLOW_FILE: shallowFile } };
+		const result = await git(pinned, ["merge-base", base, head]);
+		const candidate = text(result).trim();
+		if (!result.ok || candidate.length !== head.length || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(candidate)) {
+			if (
+				boundaries.size &&
+				result.exitCode === 1 &&
+				!result.failure &&
+				!result.stdout.length &&
+				!result.stderr.trim()
+			) {
+				return { error: shallowError, remoteError: shallowError };
+			}
+			return { ...commandFailure("git merge-base failed", result), remoteError };
+		}
+		// A common endpoint is already optimal. Otherwise a cut outside the candidate's
+		// ancestry can hide a better common ancestor even when merge-base succeeded.
+		if (boundaries.size && candidate !== base && candidate !== head) {
+			const roots = await git(pinned, ["rev-list", "--max-parents=0", base, head, `^${candidate}`]);
+			if (!roots.ok) return { ...commandFailure("git rev-list failed", roots), remoteError };
+			for (const root of ancestryOids(roots.stdout, head.length)) {
+				if (boundaries.has(root) && !(await isRootCommit(pinned, root))) {
+					return { error: shallowError, remoteError: shallowError };
+				}
+			}
+		}
+		return candidate;
+	} catch (error) {
+		throwIfResolutionCancelled(source.signal);
+		return { error: error instanceof Error ? error.message : String(error), remoteError };
+	} finally {
+		if (directory) await rm(directory, { recursive: true, force: true }).catch(() => {});
+	}
+}
+
 /** Resolve the branch's base and merge base, refreshing a remote base into an isolated repository. */
 async function resolveBranchComparison(
 	target: Extract<ReviewTarget, { kind: "branch" | "branch_uncommitted" }>,
@@ -2698,7 +2803,6 @@ async function resolveBranchComparison(
 
 	let source = localSource;
 	let baseCommit: string | undefined;
-	let remoteSourceIsShallow = false;
 	const temporaryDirectories: string[] = [];
 	if (resolvedBase.kind === "remote") {
 		options.onProgress?.(`Refreshing ${resolvedBase.displayRef}…`);
@@ -2715,7 +2819,6 @@ async function resolveBranchComparison(
 		}
 		source = fetched.source;
 		baseCommit = fetched.baseCommit;
-		remoteSourceIsShallow = fetched.shallow === true;
 		temporaryDirectories.push(fetched.temporaryDirectory);
 		pendingTemporaryDirectories.add(fetched.temporaryDirectory);
 	} else {
@@ -2728,25 +2831,10 @@ async function resolveBranchComparison(
 			await rm(directory, { recursive: true, force: true }).catch(() => {});
 		}
 	};
-	const mergeBaseResult = await git(source, ["merge-base", baseCommit, headCommit]);
-	const mergeBaseCommit = text(mergeBaseResult).trim();
-	if (!mergeBaseResult.ok || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(mergeBaseCommit)) {
+	const mergeBaseCommit = await resolveBranchMergeBase(source, baseCommit, headCommit);
+	if (typeof mergeBaseCommit !== "string") {
 		await release();
-		if (
-			remoteSourceIsShallow &&
-			mergeBaseResult.exitCode === 1 &&
-			mergeBaseResult.failure === undefined &&
-			mergeBaseResult.stdout.length === 0 &&
-			!mergeBaseResult.stderr.trim()
-		) {
-			const error =
-				"Could not resolve the branch merge base from the available shallow history. Deepen or unshallow the repository and retry.";
-			return { error, remoteError: error };
-		}
-		return {
-			error: `git merge-base failed: ${commandError(mergeBaseResult)}`,
-			remoteError: "Could not resolve the branch merge base.",
-		};
+		return mergeBaseCommit;
 	}
 	const baseTree = await requireCanonicalTree(source, mergeBaseCommit);
 	const headCommitTree = await requireCanonicalTree(source, headCommit);
@@ -2934,6 +3022,11 @@ export async function resolveReviewSnapshot(
 				const headTree = await requireCanonicalTree(source, headCommit);
 				if (!headTree) return { error: "Could not resolve the commit tree." };
 				const parentCommit = await requireCanonicalCommit(source, `${headCommit}^1`);
+				if (!parentCommit && !(await isRootCommit(source, headCommit))) {
+					const error =
+						"Could not resolve the first parent of this commit. Deepen or unshallow the repository and retry.";
+					return { error, remoteError: error };
+				}
 				const baseTree = parentCommit
 					? await requireCanonicalTree(source, parentCommit)
 					: await createEmptyTree(source);
