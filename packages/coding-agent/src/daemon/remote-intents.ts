@@ -43,7 +43,11 @@ import {
 } from "@hansjm10/volt-protocol";
 import type { Static } from "typebox";
 import { Compile } from "typebox/compile";
-import { type ExtensionInventory, remoteExtensionInventoryView } from "../core/extensions/inventory.ts";
+import {
+	type ExtensionInventory,
+	remoteExtensionInventoryView,
+	standardReviewOptions,
+} from "../core/extensions/inventory.ts";
 import {
 	type IntentHostTheme,
 	type IntentKeepAwakeService,
@@ -584,6 +588,7 @@ export function remoteIntentServices(
 						projectTrusted: remote.projectTrusted,
 						extensions: [...remote.extensions],
 						reviewEngines: [...remote.reviewEngines],
+						...standardReviewOptions(remote.projectTrusted),
 					};
 					if (!INVENTORY_RESPONSE.Check(answer)) throw new WorkspaceIntentError("extension_inventory_failed");
 					return answer;

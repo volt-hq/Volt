@@ -396,6 +396,9 @@ describe("extension_inventory on an extensions workspace discovery stream", () =
 		expect(data).toEqual({
 			workspaceName: "volt",
 			projectTrusted: true,
+			standardReviewParameters: expect.objectContaining({
+				properties: { streamlined: expect.objectContaining({ type: "boolean", default: false }) },
+			}),
 			extensions: [remoteSummary],
 			reviewEngines: [
 				{

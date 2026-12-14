@@ -222,7 +222,7 @@ describe("review intent with an engine", () => {
 		};
 	}
 
-	function setup(engine = swarm(), remote = false) {
+	function setup(engine = swarm(), remote = false, trusted = true) {
 		const manager = SessionManager.inMemory("/workspace");
 		const reviewEngines = new ReviewEngineRegistry();
 		reviewEngines.register(engine);
@@ -231,7 +231,15 @@ describe("review intent with an engine", () => {
 			workId: "review:engine",
 		}));
 		const ctx = {
-			...contextOf(manager, { runReview }, { reviewEngines, getAllTools: () => [{ name: "bash" }] }),
+			...contextOf(
+				manager,
+				{ runReview },
+				{
+					reviewEngines,
+					settingsManager: { isProjectTrusted: () => trusted },
+					getAllTools: () => [{ name: "bash" }],
+				},
+			),
 			...(remote
 				? { profile: { name: "remote" as const, grant: createIrohRemoteRpcGrant(["conversation.control.v1"]) } }
 				: {}),
@@ -247,7 +255,7 @@ describe("review intent with an engine", () => {
 		for (const call of runReview.mock.calls) expect(call[1]).not.toHaveProperty("engine");
 	});
 
-	test("permits only a local boolean streamlined option and does not grant tools or change controls", async () => {
+	test("permits trusted streamlined verification without granting remote tools or changing controls", async () => {
 		const local = setup();
 		const input = { target: "pr", number: "42", engineParams: { streamlined: true } } as const;
 		await intentRegistry.invoke(local.ctx, "review", input);
@@ -271,16 +279,20 @@ describe("review intent with an engine", () => {
 		}
 		expect(local.runReview).toHaveBeenCalledTimes(1);
 		const remote = setup(swarm(), true);
-		for (const streamlined of [true, false]) {
-			await expect(
-				intentRegistry.invoke(remote.ctx, "review", {
-					...input,
-					engine: "standard",
-					engineParams: { streamlined },
-				}),
-			).rejects.toMatchObject({ code: "not_allowed" });
-		}
-		expect(remote.runReview).not.toHaveBeenCalled();
+		await intentRegistry.invoke(remote.ctx, "review", { ...input, engine: "standard" });
+		expect(remote.runReview).toHaveBeenCalledWith(
+			{ kind: "pr", number: "42" },
+			{ remote: true, requireConfirmation: true, controls: {}, engineParams: { streamlined: true } },
+		);
+		await expect(intentRegistry.invoke(remote.ctx, "review", { ...input, tools: ["bash"] })).rejects.toMatchObject({
+			code: "not_allowed",
+		});
+		expect(remote.runReview).toHaveBeenCalledTimes(1);
+		const untrusted = setup(swarm(), true, false);
+		await expect(intentRegistry.invoke(untrusted.ctx, "review", input)).rejects.toMatchObject({
+			code: "not_allowed",
+		});
+		expect(untrusted.runReview).not.toHaveBeenCalled();
 	});
 
 	test("hands the engine's id to the host that runs it", async () => {

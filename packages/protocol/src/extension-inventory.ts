@@ -7,7 +7,7 @@
  */
 
 import { type Static, Type } from "typebox";
-import { ExtensionSummarySchema } from "./extensions.ts";
+import { ExtensionSettingsSchema, ExtensionSummarySchema } from "./extensions.ts";
 import { IrohRemoteWorktreeIdSchema } from "./remote-handshake.ts";
 import { RpcReviewEngineSchema } from "./review-engines.ts";
 import { IrohRemoteWorkspaceNameSchema } from "./workspace.ts";
@@ -33,6 +33,8 @@ export const RpcExtensionInventorySchema = Type.Object(
 		extensions: Type.Array(ExtensionSummarySchema),
 		/** The review engines its active extensions register, as the `review.engines` query lists them. */
 		reviewEngines: Type.Array(RpcReviewEngineSchema, { maxItems: 128 }),
+		/** Predicted built-in options; the conversation's review.engines is authoritative. */
+		standardReviewParameters: Type.Optional(ExtensionSettingsSchema),
 	},
 	closed,
 );

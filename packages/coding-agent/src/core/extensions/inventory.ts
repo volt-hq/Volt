@@ -9,7 +9,7 @@
  * is not hidden by being refused, it is not mentioned), and never of an extension's fingerprint.
  */
 
-import type { ExtensionSummary, RpcReviewEngine } from "@hansjm10/volt-protocol";
+import type { ExtensionSettings, ExtensionSummary, RpcReviewEngine } from "@hansjm10/volt-protocol";
 import type { ReviewEngineDeclaration } from "../review-engine.ts";
 
 /** What a conversation in a workspace would load, as the host holds it: the local view of every item. */
@@ -20,6 +20,24 @@ export interface ExtensionInventory {
 	readonly extensions: readonly ExtensionSummary[];
 	/** The review engines its active extensions register, in load order. */
 	readonly reviewEngines: readonly RpcReviewEngine[];
+}
+
+/** The built-in review has no extension id. Both inventory and the live conversation expose its opt-ins. */
+export function standardReviewOptions(projectTrusted: boolean): { standardReviewParameters?: ExtensionSettings } {
+	if (!projectTrusted) return {};
+	return {
+		standardReviewParameters: {
+			type: "object",
+			properties: {
+				streamlined: {
+					type: "boolean",
+					title: "Streamlined verification",
+					description: "Try to reproduce JavaScript regressions in a sandbox.",
+					default: false,
+				},
+			},
+		},
+	};
 }
 
 /** An engine as a client at the host is told of it: everything it declares but the function that runs it. */
