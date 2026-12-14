@@ -1,0 +1,652 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { probeBatch } from "../src/core/review-probe/blobs.ts";
+import { type ProbeApproval, prepareProbeInputs } from "../src/core/review-probe/layout.ts";
+import { ProbeVerification } from "../src/core/review-probe/verification.ts";
+import {
+	exportReviewProbeInputs,
+	isReviewProbeEligible,
+	type ResolveReviewSnapshotOptions,
+	type ReviewSnapshot,
+	type ReviewTarget,
+	resolveReviewSnapshot,
+} from "../src/core/review-snapshot.ts";
+import { createReviewSnapshotTools, deliverReviewDiff, ReviewCoverageTracker } from "../src/core/review-tools.ts";
+
+const gitPath = execFileSync(process.platform === "win32" ? "where.exe" : "which", ["git"], { encoding: "utf8" })
+	.trim()
+	.split(/\r?\n/)[0];
+const subject = "Sources/Record+Decode.swift";
+const directories: string[] = [];
+const snapshots: ReviewSnapshot[] = [];
+
+afterEach(async () => {
+	vi.unstubAllEnvs();
+	for (const snapshot of snapshots.splice(0)) await snapshot.dispose();
+	for (const directory of directories.splice(0)) rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+});
+
+function git(cwd: string, ...args: string[]): string {
+	return execFileSync(gitPath, args, { cwd, encoding: "utf8" }).trim();
+}
+
+function write(repo: string, path: string, content: string | Buffer) {
+	mkdirSync(dirname(join(repo, path)), { recursive: true });
+	writeFileSync(join(repo, path), content);
+}
+
+function repository(format: "sha1" | "sha256" = "sha1") {
+	const repo = mkdtempSync(join(tmpdir(), "volt-probe-"));
+	directories.push(repo);
+	git(repo, "init", "-q", "--initial-branch=main", `--object-format=${format}`);
+	git(repo, "config", "user.name", "Review Test");
+	git(repo, "config", "user.email", "review@example.com");
+	git(repo, "config", "commit.gpgsign", "false");
+	git(repo, "config", "core.autocrlf", "false");
+	return repo;
+}
+
+function commit(repo: string, content: string) {
+	write(repo, subject, content);
+	git(repo, "add", ".");
+	git(repo, "commit", "-qm", "snapshot");
+	return git(repo, "rev-parse", "HEAD");
+}
+
+async function capture(
+	repo: string,
+	target: ReviewTarget = { kind: "uncommitted" },
+	overrides: Partial<ResolveReviewSnapshotOptions> = {},
+) {
+	const result = await resolveReviewSnapshot(target, repo, {
+		maxCommitRefBytes: 1024,
+		maxPullRequestNumber: 2147483647,
+		trustedProbeGit: gitPath,
+		...overrides,
+	});
+	if ("error" in result) throw new Error(result.error);
+	snapshots.push(result);
+	return result;
+}
+
+const mapping = { path: subject, subject: "Record", recipe: "swift-decode", fixture: "id" };
+function selection(base = 1, head = base) {
+	return { ...mapping, base: { startLine: base, endLine: base }, head: { startLine: head, endLine: head } };
+}
+
+function verifier(
+	snapshot: ReviewSnapshot,
+	scope = new Set(snapshot.changedFiles.flatMap((f) => f.hunks.map((h) => h.id))),
+) {
+	const pass = { runId: "run", round: 1, passId: 2, trustedRoot: snapshot.root };
+	const verification = new ProbeVerification(
+		snapshot,
+		pass,
+		scope,
+		(bound) => bound.passId === pass.passId && bound.round === pass.round && bound.runId === pass.runId,
+	);
+	return { verification, pass, scope };
+}
+
+async function page(snapshot: ReviewSnapshot, tracker: ReviewCoverageTracker, path = subject, partial = false) {
+	const tool = createReviewSnapshotTools(snapshot, tracker).find((t) => t.name === "review_diff")!;
+	let cursor: string | undefined;
+	do {
+		const result = await tool.execute("diff", { path, cursor, maxBytes: 100 }, undefined, undefined, {} as never);
+		cursor = (result.details as { nextCursor?: string }).nextCursor;
+		if (partial) break;
+	} while (cursor);
+}
+
+const slice = {
+	...mapping,
+	scope: "linux-slice",
+	language: "swift",
+	generatedPaths: ["main.swift"],
+	support: [],
+} as const satisfies ProbeApproval;
+
+function pin(content: string) {
+	return {
+		oid: createHash("sha1")
+			.update(`blob ${Buffer.byteLength(content)}\0${content}`)
+			.digest("hex"),
+		sha256: createHash("sha256").update(content).digest("hex"),
+	};
+}
+
+async function layoutFixture() {
+	const repo = repository();
+	write(repo, "Package.swift", "manifest");
+	write(repo, "Package.resolved", "lock");
+	write(repo, "Sources/data.txt", "old resource\n");
+	write(repo, "Support.swift", "helper\n");
+	commit(repo, "old\n");
+	write(repo, subject, "new\n");
+	write(repo, "Sources/data.txt", "new resource\n");
+	const snapshot = await capture(repo);
+	const { verification, scope } = verifier(snapshot);
+	await page(snapshot, verification.tracker);
+	const tree = async (revision: "base" | "head") =>
+		new Map((await snapshot.listFiles({ revision })).map((entry) => [entry.path, { ...entry }]));
+	const trees = { base: await tree("base"), head: await tree("head") };
+	const prepare = (approval: ProbeApproval, max = 16 * 1024 * 1024) =>
+		prepareProbeInputs(snapshot, verification, selection(), approval, trees, max);
+	return { snapshot, verification, scope, trees, prepare };
+}
+
+const product = {
+	...mapping,
+	language: "swift",
+	generatedPaths: [],
+	scope: "darwin-product",
+	roots: ["Sources"],
+	files: [{ path: "Sources/data.txt", role: "resource" }],
+	manifest: pin("manifest"),
+	lock: pin("lock"),
+} as const satisfies ProbeApproval;
+const support = { path: "Support.swift", range: { startLine: 1, endLine: 1 }, ...pin("helper\n") };
+
+describe("snapshot export end to end", () => {
+	it.each(["sha1", "sha256"] as const)(
+		"exports %s object bytes, not checkout attributes or subsequent writes",
+		async (format) => {
+			const repo = repository(format);
+			write(repo, ".gitattributes", "*.swift text eol=crlf filter=probe\n");
+			write(repo, "unapproved.swift", "sibling\r\n");
+			commit(repo, "old\r\nunchanged\r\n");
+			write(repo, subject, "new\r\nunchanged\r\n");
+			const snapshot = await capture(repo);
+			const { verification } = verifier(snapshot);
+			await page(snapshot, verification.tracker);
+			const before = verification.tracker.snapshot();
+			const checkout = vi.spyOn(snapshot, "materializeHead");
+			const file = snapshot.changedFiles.find((f) => f.path === subject)!;
+			const expected = { base: Buffer.from("old\nunchanged\n"), head: Buffer.from("new\nunchanged\n") };
+			write(repo, subject, "later\n");
+			git(repo, "config", "filter.probe.smudge", "echo called > filter-ran; exit 1");
+			git(repo, "config", "filter.probe.clean", "echo called > filter-ran; exit 1");
+			git(repo, "config", "filter.probe.required", "true");
+			vi.stubEnv("GIT_DIR", join(repo, "not-a-repo"));
+			vi.stubEnv("GIT_TRACE", join(repo, "git-trace"));
+			const run = () =>
+				exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal);
+			const pair = await run();
+			expect(pair.pins).toMatchObject({
+				baseBlob: file.base!.oid,
+				headBlob: file.head!.oid,
+				snapshot: { baseTree: snapshot.identity.baseTree, headTree: snapshot.identity.headTree },
+			});
+			for (const side of ["base", "head"] as const) {
+				const content = expected[side];
+				const oid = createHash(format).update(`blob ${content.length}\0`).update(content).digest("hex");
+				expect(pair[side]).toEqual([
+					{
+						path: subject,
+						role: "subject",
+						oid,
+						content,
+						sha256: createHash("sha256").update(content).digest("hex"),
+					},
+				]);
+			}
+			expect(pair.digests.baseInput).not.toBe(pair.digests.headInput);
+			pair.head[0].content.fill(0);
+			const second = await run();
+			expect(second.digests).toEqual(pair.digests);
+			expect(second.head[0].content).toEqual(expected.head);
+			expect(checkout).not.toHaveBeenCalled();
+			expect(existsSync(join(repo, "filter-ran"))).toBe(false);
+			expect(existsSync(join(repo, "git-trace"))).toBe(false);
+			expect(verification.tracker.snapshot()).toEqual(before);
+		},
+	);
+
+	it("pairs an isolated fetched base with a worktree blob after local objects disappear", async () => {
+		const remote = repository();
+		commit(remote, "parent\n");
+		commit(remote, "before\n");
+		const repo = repository();
+		git(repo, "remote", "add", "origin", remote);
+		git(repo, "fetch", "-q", "--depth=1", "origin", "+refs/heads/main:refs/remotes/origin/main");
+		git(repo, "checkout", "-q", "-b", "feature", "origin/main");
+		write(repo, subject, "after\n");
+		const snapshot = await capture(repo, { kind: "branch_uncommitted", base: "origin/main" });
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		const objects = join(repo, ".git/objects");
+		renameSync(objects, join(repo, ".git/saved"));
+		mkdirSync(objects);
+		write(repo, subject, "not the captured bytes\n");
+		const result = await exportReviewProbeInputs(
+			snapshot,
+			verification,
+			selection(),
+			slice,
+			new AbortController().signal,
+		);
+		expect(result.base[0].content.toString()).toBe("before\n");
+		expect(result.head[0].content.toString()).toBe("after\n");
+	});
+
+	it("preserves raw CRLF, ignores a same-length replacement and refuses a swapped identity", async () => {
+		const repo = repository();
+		write(repo, ".gitattributes", "*.swift -text\n");
+		commit(repo, "old\r\n");
+		const sha = commit(repo, "new\r\n");
+		const snapshot = await capture(repo, { kind: "commit", sha });
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		const file = snapshot.changedFiles[0];
+		git(repo, "replace", file.head!.oid, file.base!.oid);
+		const run = () =>
+			exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal);
+		expect((await run()).head[0].content).toEqual(Buffer.from("new\r\n"));
+		snapshot.identity = { ...snapshot.identity, headTree: snapshot.identity.baseTree };
+		await expect(run()).rejects.toThrow("Review probe inputs unavailable.");
+	});
+
+	it("exports a complete paged product in deterministic order and preserves binary resources", async () => {
+		const repo = repository();
+		write(repo, "Package.swift", "manifest");
+		write(repo, "Package.resolved", "lock");
+		write(repo, "Sources/data.txt", "before\n");
+		write(repo, "Sources/raw", Buffer.of(0, 255, 10));
+		commit(repo, "old\n");
+		write(repo, subject, "new\n");
+		write(repo, "Sources/data.txt", "after\n");
+		const snapshot = await capture(repo);
+		const { verification } = verifier(snapshot);
+		for (const file of snapshot.changedFiles) await page(snapshot, verification.tracker, file.path);
+		const files = [{ path: "Sources/raw", role: "resource" as const }, ...product.files];
+		const run = () =>
+			exportReviewProbeInputs(
+				snapshot,
+				verification,
+				selection(),
+				{ ...product, files },
+				new AbortController().signal,
+			);
+		const first = await run();
+		expect(first.head.map((file) => file.path)).toEqual([
+			subject,
+			"Package.resolved",
+			"Package.swift",
+			"Sources/data.txt",
+			"Sources/raw",
+		]);
+		expect(first.head.at(-1)?.content).toEqual(Buffer.of(0, 255, 10));
+		files.reverse();
+		expect(await run()).toEqual(first);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"denies lazy fetch, transport, inherited config and partial results for a missing head",
+		async () => {
+			const repo = repository();
+			commit(repo, "old\n");
+			const sha = commit(repo, "new\n");
+			const shim = join(repo, ".git/check-git");
+			const log = `${shim}.log`;
+			writeFileSync(
+				shim,
+				`#!/bin/sh
+case "$*" in *--batch*)
+  test "$GIT_NO_REPLACE_OBJECTS" = 1 && test "$GIT_NO_LAZY_FETCH" = 1 && test "$GIT_TERMINAL_PROMPT" = 0 &&
+  test "$GIT_CONFIG_NOSYSTEM" = 1 && test "$GIT_CONFIG_GLOBAL" = /dev/null && test "\${GIT_ALLOW_PROTOCOL-absent}" = "" &&
+  test -z "$GIT_CONFIG_COUNT" && test -z "$GIT_ASKPASS" || exit 1
+  echo batch >> "${log}";;
+esac
+exec "${gitPath}" "$@"
+`,
+				{ mode: 0o755 },
+			);
+			const snapshot = await capture(repo, { kind: "commit", sha }, { trustedProbeGit: shim });
+			const { verification } = verifier(snapshot);
+			await page(snapshot, verification.tracker);
+			const oid = snapshot.changedFiles[0].head!.oid;
+			const missing = join(repo, ".git/objects", oid.slice(0, 2), oid.slice(2));
+			rmSync(missing);
+			const sentinel = `${shim}.fetch`;
+			git(repo, "remote", "add", "origin", repository());
+			git(repo, "config", "remote.origin.promisor", "true");
+			git(repo, "config", "remote.origin.uploadpack", `echo attempted > '${sentinel}'; exit 1`);
+			vi.stubEnv("GIT_CONFIG_COUNT", "1");
+			vi.stubEnv("GIT_ASKPASS", "PRIVATE-CANARY");
+			await expect(
+				exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal),
+			).rejects.toThrow(/^Review probe inputs unavailable\.$/);
+			expect(readFileSync(log, "utf8")).toBe("batch\nbatch\n");
+			expect(existsSync(sentinel)).toBe(false);
+			expect(existsSync(missing)).toBe(false);
+		},
+	);
+});
+
+describe("verified blob export", () => {
+	it("requires ordered, exact batch output, including split headers, binary data, delimiters and EOF", () => {
+		const raw = "a\0\nb";
+		const file = { path: "file", role: "resource" as const, ...pin(raw), size: 4 };
+		const header = `${file.oid} blob 4\n`;
+		const record = `${header}${raw}\n`;
+		const batch = probeBatch([file], false);
+		for (const byte of Buffer.from(record)) batch.push(Buffer.of(byte));
+		expect(batch.finish().files[0].content).toEqual(Buffer.from(raw));
+		for (const output of [
+			"",
+			`${file.oid} missing\n`,
+			record.slice(1),
+			record.replace("blob", "tree"),
+			record.replace("blob 4", "blob 5"),
+			record.replace(raw, "xxxx"),
+			record.slice(0, -2),
+			record.slice(0, -1),
+			`${record}x`,
+		]) {
+			const invalid = probeBatch([{ ...file, sha256: undefined }], false);
+			expect(() => {
+				invalid.push(Buffer.from(output));
+				invalid.finish();
+			}).toThrow();
+		}
+	});
+
+	it("rejects LFS pointers and invalid UTF-8 code and charges exact line bytes", () => {
+		function read(content: Buffer, endLine = 1) {
+			const oid = createHash("sha1").update(`blob ${content.length}\0`).update(content).digest("hex");
+			const batch = probeBatch(
+				[{ path: subject, role: "subject", oid, size: content.length, range: { startLine: 1, endLine } }],
+				true,
+			);
+			batch.push(Buffer.concat([Buffer.from(`${oid} blob ${content.length}\n`), content, Buffer.of(10)]));
+			return batch.finish().files[0].content;
+		}
+		expect(() => read(Buffer.of(255))).toThrow();
+		expect(() =>
+			read(Buffer.from(`version https://git-lfs.github.com/spec/v1\noid sha256:${"0".repeat(64)}\nsize 3\n`)),
+		).toThrow();
+		expect(() => read(Buffer.from("line\n"), 2)).toThrow();
+		const limit = Buffer.from(`${"x".repeat(65534)}\r\n`);
+		expect(read(limit).equals(limit)).toBe(true);
+		expect(() => read(Buffer.concat([Buffer.of(65), limit]))).toThrow();
+	});
+
+	it("checks support digests, bounds and pass freshness without credit or partial output", async () => {
+		const { snapshot, verification, scope } = await layoutFixture();
+		const signal = new AbortController().signal;
+		const run = (approval: ProbeApproval, endLine = 1) =>
+			exportReviewProbeInputs(
+				snapshot,
+				verification,
+				{ ...selection(), head: { startLine: 1, endLine } },
+				approval,
+				signal,
+			);
+		const before = verification.tracker.snapshot();
+		const valid = await run({ ...slice, support: [support] });
+		expect(valid.head.map((file) => file.content.toString())).toEqual(["new\n", "helper\n"]);
+		expect(valid.base.map((file) => file.content.toString())).toEqual(["old\n", "helper\n"]);
+		await expect(run({ ...slice, support: [{ ...support, sha256: "0".repeat(64) }] })).rejects.toThrow(
+			"Review probe inputs unavailable.",
+		);
+		for (const end of [2, 257]) await expect(run(slice, end)).rejects.toThrow();
+		const stale = run(slice);
+		scope.clear();
+		await expect(stale).rejects.toThrow();
+		expect(verification.tracker.snapshot()).toEqual(before);
+		await snapshot.dispose();
+		await expect(run(slice)).rejects.toThrow();
+	});
+
+	it.skipIf(process.platform === "win32").each(["caller", "dispose"])(
+		"stops and drains a pending Git read on %s cancellation",
+		async (mode) => {
+			const repo = repository();
+			commit(repo, "old\n");
+			write(repo, subject, "new\n");
+			const shim = join(repo, ".git", "shim");
+			const ready = `${shim}.ready`;
+			const stopped = `${shim}.stopped`;
+			writeFileSync(
+				shim,
+				`#!/bin/sh\ncase "$*" in *--batch*) exec "${process.execPath}" "${shim}.cjs";; esac\nexec "${gitPath}" "$@"\n`,
+				{ mode: 0o755 },
+			);
+			writeFileSync(
+				`${shim}.cjs`,
+				`const fs = require('node:fs');
+process.on('SIGTERM', () => {
+  fs.writeFileSync(${JSON.stringify(stopped)}, String(fs.existsSync(process.env.GIT_OBJECT_DIRECTORY)));
+  fs.writeSync(1, '${pin("old\n").oid} blob 4\\nold\\n\\n');
+  process.exit(0);
+});
+fs.writeFileSync(${JSON.stringify(ready)}, process.env.GIT_OBJECT_DIRECTORY);
+setInterval(() => {}, 1000);`,
+			);
+			const snapshot = await capture(repo, undefined, { trustedProbeGit: shim });
+			const { verification } = verifier(snapshot);
+			await page(snapshot, verification.tracker);
+			const controller = new AbortController();
+			const run = () => exportReviewProbeInputs(snapshot, verification, selection(), slice, controller.signal);
+			const rejected = expect(run()).rejects.toMatchObject({ name: "AbortError" });
+			await vi.waitFor(() => expect(existsSync(ready)).toBe(true), { timeout: 5000 });
+			if (mode === "caller") controller.abort();
+			else await snapshot.dispose();
+			await rejected;
+			expect(readFileSync(stopped, "utf8")).toBe("true");
+			expect(existsSync(readFileSync(ready, "utf8"))).toBe(mode === "caller");
+			await expect(run()).rejects.toThrow();
+		},
+	);
+});
+
+describe("approved layouts", () => {
+	it("keeps + and only approved support, rejecting path aliases, reserved names, invalid modes and drift", async () => {
+		const { prepare, trees } = await layoutFixture();
+		const approved = { ...slice, support: [support] };
+		expect(prepare(approved).base.map((f) => f.path)).toEqual([subject, support.path]);
+		expect(() => prepare({ ...slice, language: "c" })).toThrow();
+		for (const name of [
+			subject,
+			subject.toLowerCase(),
+			"Sources",
+			"sources/driver",
+			`${subject}/file`,
+			"./driver",
+			"-driver",
+			"dir ",
+			"dir.",
+			".git/config",
+			"bad%FF",
+			"café",
+			"dir//file",
+			"../file",
+			"a".repeat(129),
+			`${"a/".repeat(24)}b`,
+			`${`${"a".repeat(127)}/`.repeat(8)}b`,
+		]) {
+			expect(() => prepare({ ...slice, generatedPaths: [name] }), name).toThrow();
+		}
+		const entry = trees.head.get(support.path)!;
+		for (const bad of [
+			{ mode: "120000" },
+			{ mode: "160000", type: "commit" as const },
+			{ oid: "a".repeat(40) },
+			{ size: undefined },
+		]) {
+			trees.head.set(support.path, { ...entry, ...bad });
+			expect(() => prepare(approved)).toThrow();
+		}
+		trees.head.delete(support.path);
+		expect(() => prepare(approved)).toThrow();
+	});
+
+	it("requires an exact product, unchanged controls and complete in-scope paging for changed resources", async () => {
+		const { snapshot, verification, prepare, trees, scope } = await layoutFixture();
+		expect(() => prepare(product)).toThrow();
+		await page(snapshot, verification.tracker, "Sources/data.txt");
+		expect(prepare(product).base.map((f) => f.path)).toEqual([
+			subject,
+			"Package.resolved",
+			"Package.swift",
+			"Sources/data.txt",
+		]);
+		expect(() => prepare({ ...product, files: [] })).toThrow();
+		expect(() => prepare({ ...product, lock: pin("wrong") })).toThrow();
+		expect(() => prepare({ ...product, roots: ["Other"] })).toThrow();
+		trees.head.set("Sources/extra", trees.head.get(subject)!);
+		expect(() => prepare(product)).toThrow();
+		trees.head.delete("Sources/extra");
+		scope.delete(snapshot.changedFiles.find((f) => f.path === "Sources/data.txt")!.hunks[0].id);
+		expect(() => prepare(product)).toThrow();
+	});
+
+	it("bounds support count, snapshot size, individual and aggregate sizes before reading", async () => {
+		const { prepare, trees } = await layoutFixture();
+		const limit = 8 * 1024 * 1024;
+		expect(prepare(slice, 4).head[0].size).toBe(4);
+		expect(() => prepare(slice, 3)).toThrow();
+		const files = Array.from({ length: 9 }, (_, i) => ({ ...support, path: `${i}.swift` }));
+		for (const tree of [trees.base, trees.head]) {
+			for (const [i, file] of files.entries())
+				tree.set(file.path, {
+					...tree.get(support.path)!,
+					path: file.path,
+					size: i < 3 ? limit : i === 3 ? limit - 4 : 0,
+				});
+		}
+		const approved = { ...slice, support: files.slice(0, 8) };
+		expect(prepare(approved).head.reduce((sum, f) => sum + f.size, 0)).toBe(4 * limit);
+		expect(() => prepare({ ...slice, support: files })).toThrow();
+		trees.head.get("3.swift")!.size = limit - 3;
+		expect(() => prepare(approved)).toThrow();
+		trees.base.get("0.swift")!.size = limit + 1;
+		expect(() => prepare({ ...slice, support: [files[0]] })).toThrow();
+	});
+
+	it("counts the subject and control files toward the 1024-file product cap", async () => {
+		const { snapshot, verification, prepare, trees } = await layoutFixture();
+		await page(snapshot, verification.tracker, "Sources/data.txt");
+		const files = [
+			...product.files,
+			...Array.from({ length: 1020 }, (_, i) => ({ path: `Sources/${i}`, role: "resource" as const })),
+		];
+		for (const tree of [trees.base, trees.head]) {
+			for (const { path } of files.slice(1)) tree.set(path, { ...tree.get(support.path)!, path });
+		}
+		expect(prepare({ ...product, files }).base).toHaveLength(1024);
+		for (const tree of [trees.base, trees.head])
+			tree.set("Sources/more", { ...tree.get(support.path)!, path: "Sources/more" });
+		expect(() => prepare({ ...product, files: [...files, { path: "Sources/more", role: "resource" }] })).toThrow();
+	});
+});
+
+describe("verifier evidence", () => {
+	it("requires this verifier to page this snapshot and rejects stale passes", async () => {
+		const repo = repository();
+		commit(repo, "old\n");
+		write(repo, subject, "new\n");
+		const snapshot = await capture(repo);
+		const other = await capture(repo);
+		const { verification, pass, scope } = verifier(snapshot);
+		const input = selection();
+		const bind = () => verification.bind(snapshot, input, mapping);
+		await page(snapshot, new ReviewCoverageTracker());
+		deliverReviewDiff(snapshot, verification.tracker, [...scope], 1024);
+		expect(bind).toThrow();
+		await expect(page(other, verification.tracker)).rejects.toThrow();
+		await page(snapshot, verification.tracker, subject, true);
+		expect(bind).toThrow();
+		await page(snapshot, verification.tracker);
+		const before = verification.tracker.snapshot();
+		expect(() => verification.bind(other, input, mapping)).toThrow();
+		expect(() => verification.bind(snapshot, input, { ...mapping, fixture: "different" })).toThrow();
+		const binding = bind();
+		input.base.startLine = 7;
+		expect(binding.pins.selector.base.startLine).toBe(1);
+		expect(binding.pins.hunkId).toBe([...scope][0]);
+		pass.passId++;
+		expect(binding.recheck).toThrow();
+		expect(() => verification.bind(snapshot, selection(), mapping)).toThrow();
+		expect(verification.tracker.snapshot()).toEqual(before);
+	});
+
+	it("pairs changed lines of one in-scope hunk, not context or changes in other hunks", async () => {
+		const repo = repository();
+		const gap = "context\n".repeat(10);
+		commit(repo, `old\n${gap}old\n${gap}`);
+		write(repo, subject, `new\n${gap}new\n${gap}added\n`);
+		const snapshot = await capture(repo);
+		const { verification, scope } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		for (const input of [
+			selection(2),
+			selection(1, 12),
+			selection(1, 23),
+			selection(22, 23),
+			selection(0),
+			{ ...selection(), path: `./${subject}` },
+		]) {
+			expect(() => verification.bind(snapshot, input, mapping)).toThrow();
+		}
+		const binding = verification.bind(snapshot, selection(12), mapping);
+		scope.delete(binding.pins.hunkId);
+		expect(binding.recheck).toThrow();
+		expect(() => verification.bind(snapshot, selection(12), mapping)).toThrow();
+		expect(verification.bind(snapshot, selection(), mapping).pins.hunkId).toBe(snapshot.changedFiles[0].hunks[0].id);
+	});
+});
+
+describe("native review capture", () => {
+	it("leaves ordinary review available without a capable host-pinned Git or with an ambiguous source", async () => {
+		const repo = repository();
+		commit(repo, "before\n");
+		write(repo, subject, "after\n");
+		for (const trustedProbeGit of [undefined, "git", process.execPath, join(repo, "missing")]) {
+			const snapshot = await capture(repo, undefined, { trustedProbeGit });
+			expect(isReviewProbeEligible(snapshot)).toBe(false);
+			expect(snapshot.changedFiles[0].hunks[0].patch).toContain("+after");
+		}
+		vi.stubEnv("GIT_REPLACE_REF_BASE", "refs/other/");
+		expect(isReviewProbeEligible(await capture(repo))).toBe(false);
+		vi.unstubAllEnvs();
+		write(repo, ".git/objects/info/alternates", `${join(repository(), ".git/objects")}\n`);
+		expect(isReviewProbeEligible(await capture(repo))).toBe(false);
+	});
+
+	it.each(["commit", "tree", "blob"])(
+		"pins the original %s and refuses captures with a replacement already present",
+		async (type) => {
+			const repo = repository();
+			commit(repo, "before\n");
+			const sha = commit(repo, "after!\n");
+			// Use a sibling, not a replacement whose parent is itself.
+			git(repo, "checkout", "-q", "--detach", "HEAD^");
+			const other = commit(repo, "bogus!\n");
+			const suffix = type === "commit" ? "" : type === "tree" ? "^{tree}" : `:${subject}`;
+			const from = git(repo, "rev-parse", sha + suffix);
+			const to = git(repo, "rev-parse", other + suffix);
+			const target = { kind: "commit", sha } as const;
+			const pinned = await capture(repo, target);
+			expect(isReviewProbeEligible(pinned)).toBe(true);
+			git(repo, "replace", from, to);
+			const ordinary = await capture(repo, target);
+			expect(isReviewProbeEligible(ordinary)).toBe(false);
+			expect(ordinary.changedFiles[0].hunks[0].patch).toContain("+bogus!");
+			git(repo, "update-ref", "-d", `refs/replace/${from}`);
+			expect(isReviewProbeEligible(ordinary)).toBe(false);
+			git(repo, "replace", from, to);
+			expect(await pinned.readFile("head", subject)).toMatchObject({
+				available: true,
+				content: Buffer.from("after!\n"),
+			});
+			expect((await pinned.search({ revision: "head", query: "after!", limit: 1 })).matches).toHaveLength(1);
+			await pinned.dispose();
+			expect(isReviewProbeEligible(pinned)).toBe(false);
+		},
+	);
+});

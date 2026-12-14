@@ -59,6 +59,11 @@ export class ReviewCoverageTracker {
 	private readonly diffCoverage = new Map<string, DiffCoverageState>();
 	private searchesRunValue = 0;
 	private treePagesReadValue = 0;
+	readonly #boundSnapshot?: ReviewSnapshot;
+
+	constructor(boundSnapshot?: ReviewSnapshot) {
+		this.#boundSnapshot = boundSnapshot;
+	}
 
 	recordChangedFilePage(complete: boolean): void {
 		if (complete) this.changedFileInventoryCompleteValue = true;
@@ -82,7 +87,15 @@ export class ReviewCoverageTracker {
 		this.filesReadValue.add(normalizeReviewPath(path));
 	}
 
-	recordDiffPage(path: string, start: number, end: number, totalBytes: number, hunkIds: string[]): void {
+	recordDiffPage(
+		path: string,
+		start: number,
+		end: number,
+		totalBytes: number,
+		hunkIds: string[],
+		snapshot?: ReviewSnapshot,
+	): void {
+		if (this.#boundSnapshot && this.#boundSnapshot !== snapshot) throw new Error("Wrong review snapshot.");
 		path = normalizeReviewPath(path);
 		const current = this.diffCoverage.get(path) ?? { totalBytes, intervals: [], hunkIds };
 		current.totalBytes = totalBytes;
@@ -560,7 +573,7 @@ export function createReviewSnapshotTools(
 					? undefined
 					: cursors.encode("diff", { offset: page.nextOffset, path: requestedPath });
 			const hunkIds = file.hunks.map((hunk) => hunk.id);
-			tracker.recordDiffPage(file.path, page.startByte, page.endByte, page.totalBytes, hunkIds);
+			tracker.recordDiffPage(file.path, page.startByte, page.endByte, page.totalBytes, hunkIds, snapshot);
 			const details: DiffDetails = {
 				kind: "diff",
 				path: file.path,
