@@ -2,4 +2,4 @@
 "@hansjm10/volt-ai": patch
 ---
 
-feature(ai): Added GPT-6.3 Astra to the OpenAI and Codex model pickers with Fast mode and low through max reasoning effort.
+feature(ai): Choose GPT-6.3 Astra in the OpenAI or Codex model picker, with [Fast mode](https://volt-cli.dev/docs/usage/#slash-commands) and reasoning effort from low to max.

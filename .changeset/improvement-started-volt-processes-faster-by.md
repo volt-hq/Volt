@@ -3,4 +3,4 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-improvement(startup): Started Volt processes faster by loading the AWS Bedrock SDK only for Bedrock requests and the extension compiler only when an extension file loads.
+improvement(startup): Volt starts faster and opens new conversations sooner by loading the Bedrock SDK, extension compiler, and live-state validators only when needed.

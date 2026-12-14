@@ -2,6 +2,6 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-improvement(standalone): Started the standalone binary faster and with less memory by shipping a precompiled code cache for its bundle. ([#1223](https://github.com/volt-hq/Volt/issues/1223))
+improvement(standalone): The standalone binary starts faster, uses less memory, and is 1.5 MB smaller on Apple silicon. ([#1223](https://github.com/volt-hq/Volt/issues/1223))
 
-On macOS arm64, `volt` reaches its prompt about 20% sooner, each new conversation starts about 150 ms faster, and the TUI, daemon, and conversation worker each use about 20 MiB less memory.
+On macOS arm64, the code cache brought up the prompt about 20% sooner and saved about 20 MiB per process. Removing duplicate libraries saved another 6 MiB per process. The standalone daemon also starts about 300 ms faster.
