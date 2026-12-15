@@ -317,6 +317,89 @@ describe.runIf(supportsProbeGit)("snapshot export end to end", () => {
 		},
 	);
 
+	it.each([
+		{ format: "sha1", links: false },
+		{ format: "sha256", links: true },
+	] as const)(
+		"exports $format sides from separate packs without pinning unrelated history (hard links: $links)",
+		async ({ format, links }) => {
+			const repo = repository(format);
+			git(repo, "config", "maintenance.auto", "false");
+			const packs = join(repo, ".git/objects/pack");
+			const pack = (version: 1 | 2) =>
+				git(repo, "pack-objects", "--all", "--incremental", `--index-version=${version}`, join(packs, "pack"));
+			commit(repo, "unrelated\n");
+			const unrelated = pack(2);
+			commit(repo, "old\n");
+			pack(format === "sha1" ? 1 : 2);
+			const sha = commit(repo, "new\n");
+			const head = pack(2);
+			git(repo, "prune-packed");
+			expect((await fs.readdir(packs)).filter((name) => name.endsWith(".pack"))).toHaveLength(3);
+			const snapshot = await capture(repo, { kind: "commit", sha });
+			const { verification } = verifier(snapshot);
+			await page(snapshot, verification.tracker);
+			const path = join(packs, `pack-${unrelated}.pack`);
+			await fs.chmod(path, 0o600);
+			if (!links) {
+				// Keep the real index but simulate a pack larger than the scratch budget without writing its contents.
+				await fs.truncate(path, 128 * 1024 * 1024 + 1);
+				vi.mocked(fs.link).mockRejectedValue(Object.assign(new Error("Cross-device"), { code: "EXDEV" }));
+			}
+			// Search the unrelated pack first, regardless of directory iteration order.
+			const newest = new Date(Date.now() + 60_000);
+			await fs.utimes(path, newest, newest);
+			const run = () =>
+				exportReviewProbeInputs(snapshot, verification, selection(), slice, new AbortController().signal);
+			const pair = await run();
+			expect(pair.base[0].content).toEqual(Buffer.from("old\n"));
+			expect(pair.head[0].content).toEqual(Buffer.from("new\n"));
+			expect(fs.link).not.toHaveBeenCalledWith(expect.stringContaining(unrelated), expect.anything());
+
+			// An unreadable index must not hide healthy matches in other packs.
+			const index = join(packs, `pack-${unrelated}.idx`);
+			await fs.chmod(index, 0o600);
+			await fs.truncate(index, 10);
+			expect(await run()).toEqual(pair);
+
+			// The index alone cannot supply the head. Never return just the available base.
+			rmSync(join(packs, `pack-${head}.pack`));
+			await expect(run()).rejects.toThrow("Review probe inputs unavailable.");
+		},
+	);
+
+	it("prefers a newer intact pack over an older damaged duplicate", async () => {
+		const repo = repository();
+		git(repo, "config", "maintenance.auto", "false");
+		const packs = join(repo, ".git/objects/pack");
+		const pack = () => join(packs, `pack-${git(repo, "pack-objects", "--all", join(packs, "pack"))}`);
+		commit(repo, "old\n");
+		const sha = commit(repo, "new\n");
+		const damaged = pack();
+		// A later commit gives the complete second pack a different name.
+		commit(repo, "later\n");
+		const intact = pack();
+		git(repo, "prune-packed");
+		const snapshot = await capture(repo, { kind: "commit", sha });
+		const { verification } = verifier(snapshot);
+		await page(snapshot, verification.tracker);
+		await fs.chmod(`${damaged}.pack`, 0o600);
+		await fs.truncate(`${damaged}.pack`, 10);
+		const now = Date.now() / 1000;
+		await fs.utimes(`${damaged}.pack`, now - 60, now - 60);
+		await fs.utimes(`${intact}.pack`, now, now);
+		const pair = await exportReviewProbeInputs(
+			snapshot,
+			verification,
+			selection(),
+			slice,
+			new AbortController().signal,
+		);
+		expect(pair.base[0].content).toEqual(Buffer.from("old\n"));
+		expect(pair.head[0].content).toEqual(Buffer.from("new\n"));
+		expect(fs.link).not.toHaveBeenCalledWith(expect.stringContaining(damaged), expect.anything());
+	});
+
 	it("leaves unrelated packs untouched when the requested objects are loose", async () => {
 		const repo = repository();
 		commit(repo, "unrelated\n");

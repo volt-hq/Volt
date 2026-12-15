@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { constants, createReadStream, type Stats } from "node:fs";
 import {
 	copyFile,
+	type FileHandle,
 	link,
 	lstat,
 	mkdir,
@@ -2340,6 +2341,48 @@ async function validateProbeStores(source: ProbeSource, signal: AbortSignal) {
 	}
 }
 
+/** Use the pack index only for selection. probeBatch still verifies every tree and blob against its OID. */
+async function probePackMatches(file: FileHandle, pending: ReadonlyMap<string, Buffer>, signal: AbortSignal) {
+	// gitformat-pack: v1 interleaves a 4-byte offset before each name. v2 adds a magic/version
+	// header and stores the sorted names contiguously. Both have the same cumulative fan-out table.
+	const header = Buffer.alloc(8 + 256 * 4);
+	if ((await file.read(header)).bytesRead !== header.length) return [];
+	const v2 = header.readUInt32BE(0) === 0xff744f63;
+	if (v2 && header.readUInt32BE(4) !== 2) return [];
+	const fanout = header.subarray(v2 ? 8 : 0);
+	const firstName = (v2 ? 8 : 4) + 256 * 4;
+	// Nearby requests share one bounded window, never a buffer sized by the index's counts.
+	const window = Buffer.alloc(16 * 1024);
+	let start = 0;
+	let end = 0;
+	const matches: string[] = [];
+	for (const [oid, wanted] of pending) {
+		const prefix = wanted[0];
+		let low = prefix === 0 ? 0 : fanout.readUInt32BE((prefix - 1) * 4);
+		let high = fanout.readUInt32BE(prefix * 4);
+		const stride = wanted.length + (v2 ? 0 : 4);
+		while (low < high) {
+			signal.throwIfAborted();
+			const mid = Math.floor((low + high) / 2);
+			const position = firstName + mid * stride;
+			if (position < start || position + wanted.length > end) {
+				start = Math.max(firstName, position - window.length / 2);
+				end = start + (await file.read(window, 0, window.length, start)).bytesRead;
+				if (position + wanted.length > end) return [];
+			}
+			const offset = position - start;
+			const order = window.subarray(offset, offset + wanted.length).compare(wanted);
+			if (order === 0) {
+				matches.push(oid);
+				break;
+			}
+			if (order < 0) low = mid + 1;
+			else high = mid;
+		}
+	}
+	return matches;
+}
+
 /**
  * Git follows info/alternates recursively even with GIT_ALTERNATE_OBJECT_DIRECTORIES set. Give it
  * private directories containing only the requested loose objects and, if necessary, packs and
@@ -2349,14 +2392,19 @@ async function populateProbeStores(directories: string[], views: string[], oids:
 	// On filesystems without hard links, bound scratch copies independently of the verified output.
 	// Two sides, each up to 32 MiB of blobs plus the default 32 MiB tree metadata allowance.
 	let copyBudget = 128 * 1024 * 1024;
-	const pin = async (index: number, subdir: string, name: string) => {
+	const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+	const inspect = async (path: string) => {
+		const original = await lstatIfPresent(path);
+		if (original) requireInput(original.isFile() && (await realpath(path)) === path);
+		return original;
+	};
+	const verify = (original: Stats, file: Stats) =>
+		requireInput(file.isFile() && file.dev === original.dev && file.ino === original.ino);
+	const pin = async (index: number, subdir: string, name: string, inspected?: Stats) => {
 		signal.throwIfAborted();
 		const path = join(directories[index], subdir, name);
-		const original = await lstatIfPresent(path);
+		const original = inspected ?? (await inspect(path));
 		if (!original) return false;
-		requireInput(original.isFile() && (await realpath(path)) === path);
-		const verify = (file: Stats) =>
-			requireInput(file.isFile() && file.dev === original.dev && file.ino === original.ino);
 		await mkdir(join(views[index], subdir), { recursive: true });
 		const target = join(views[index], subdir, name);
 		try {
@@ -2364,9 +2412,9 @@ async function populateProbeStores(directories: string[], views: string[], oids:
 		} catch {
 			requireInput(original.size > 0 && original.size <= copyBudget);
 			copyBudget -= original.size;
-			const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+			const file = await open(path, flags);
 			try {
-				verify(await file.stat());
+				verify(original, await file.stat());
 				const bytes = file.createReadStream({ end: original.size - 1, autoClose: false });
 				await writeFile(target, bytes, { flag: "wx", mode: 0o600, signal });
 				requireInput(bytes.bytesRead === original.size);
@@ -2375,7 +2423,7 @@ async function populateProbeStores(directories: string[], views: string[], oids:
 			}
 			return true;
 		}
-		verify(await lstat(target));
+		verify(original, await lstat(target));
 		return true;
 	};
 	for (const index of directories.keys()) {
@@ -2385,14 +2433,43 @@ async function populateProbeStores(directories: string[], views: string[], oids:
 		}
 	}
 	if (!oids.size) return;
+	const pending = new Map([...oids].sort().map((oid) => [oid, Buffer.from(oid, "hex")]));
 	for (const [index, directory] of directories.entries()) {
 		const packs = join(directory, "pack");
 		const stat = await lstatIfPresent(packs);
 		if (!stat) continue;
 		requireInput(stat.isDirectory());
-		for await (const entry of await opendir(packs)) {
+		// Like Git, prefer newer packs when the same object occurs in several of them.
+		const candidates: { name: string; mtime: number }[] = [];
+		for await (const { name } of await opendir(packs)) {
 			signal.throwIfAborted();
-			if (entry.name.endsWith(".idx") || entry.name.endsWith(".pack")) await pin(index, "pack", entry.name);
+			if (!name.endsWith(".pack")) continue;
+			const pack = await lstatIfPresent(join(packs, name));
+			if (pack?.isFile()) candidates.push({ name, mtime: pack.mtimeMs });
+		}
+		for (const { name } of candidates.sort((a, b) => b.mtime - a.mtime)) {
+			signal.throwIfAborted();
+			const indexName = `${name.slice(0, -5)}.idx`;
+			const path = join(packs, indexName);
+			const original = await inspect(path);
+			if (!original) continue;
+			// An unavailable index cannot supply objects. Leave those OIDs pending for other packs.
+			const file = await open(path, flags).catch((error: NodeJS.ErrnoException) => {
+				if (error.code === "ENOENT" || error.code === "EACCES" || error.code === "EPERM") return undefined;
+				throw error;
+			});
+			if (!file) continue;
+			try {
+				verify(original, await file.stat());
+				const matches = await probePackMatches(file, pending, signal);
+				if (!matches.length || !(await pin(index, "pack", name))) continue;
+				// Reject an index replaced between the lookup and the link or copy.
+				await pin(index, "pack", indexName, original);
+				for (const oid of matches) pending.delete(oid);
+				if (!pending.size) return;
+			} finally {
+				await file.close();
+			}
 		}
 	}
 }
