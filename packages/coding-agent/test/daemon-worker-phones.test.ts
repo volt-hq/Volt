@@ -216,6 +216,23 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		sessions = await listed();
 		expect(sessions.get(hosted.sessionId)).toMatchObject({ runtimeState: "detached", runtimeActivity: "running" });
 		expect(sessions.get(unhosted.sessionId)).not.toHaveProperty("runtimeActivity");
+
+		// `session_contexts` answers the same for exactly the sessions asked about.
+		const contexts = await paired.openWorkspace("workspaceDiscovery", "session_contexts");
+		const contextsPhone = contexts.phone!;
+		await contextsPhone.hello();
+		expect(
+			await contextsPhone.query("session_contexts", { sessionIds: [hosted.sessionId, unhosted.sessionId] }),
+		).toMatchObject({
+			type: "result",
+			data: {
+				contexts: [
+					{ sessionId: hosted.sessionId, runtime: { state: "detached", activity: "running" } },
+					{ sessionId: unhosted.sessionId, runtime: null },
+				],
+			},
+		});
+
 		expect(await client.request({ type: "worker_activity", activeSessionIds: [] })).toMatchObject({ type: "ok" });
 		expect((await listed()).get(hosted.sessionId)).toMatchObject({
 			runtimeState: "detached",

@@ -3587,6 +3587,13 @@ class IrohDaemonService {
 							authorization.workspaceGeneration,
 							sessionId,
 						),
+			listRuntimes: () =>
+				new Map(
+					[...this.workers.runtimeStates(authorization.workspace.name)].map(([sessionId, runtime]) => [
+						sessionId,
+						{ state: runtime.runtimeState, activity: runtime.runtimeActivity },
+					]),
+				),
 		});
 		return {
 			getSessionContexts: async (workspaceName, sessionIds) => {

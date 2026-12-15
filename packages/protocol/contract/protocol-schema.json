@@ -18652,7 +18652,8 @@
 						"required": [
 							"sessionId",
 							"startingGitContext",
-							"changeContext"
+							"changeContext",
+							"runtime"
 						],
 						"properties": {
 							"sessionId": {
@@ -18674,6 +18675,37 @@
 								"anyOf": [
 									{
 										"$ref": "#/$defs/RpcSessionChangeContext"
+									},
+									{
+										"type": "null"
+									}
+								]
+							},
+							"runtime": {
+								"anyOf": [
+									{
+										"type": "object",
+										"required": [
+											"state",
+											"activity"
+										],
+										"properties": {
+											"state": {
+												"type": "string",
+												"enum": [
+													"attached",
+													"detached"
+												]
+											},
+											"activity": {
+												"type": "string",
+												"enum": [
+													"running",
+													"idle"
+												]
+											}
+										},
+										"additionalProperties": false
 									},
 									{
 										"type": "null"

@@ -57,11 +57,28 @@ export const RpcSessionChangeContextSchema = Type.Union([
 ]);
 export type RpcSessionChangeContext = Static<typeof RpcSessionChangeContextSchema>;
 
+/**
+ * The conversation worker hosting a session, as `session_contexts` reports it:
+ * the `runtimeState` and `runtimeActivity` of the session's `sessions` entry.
+ */
+export const RpcSessionRuntimeSchema = Type.Object(
+	{
+		/** `attached` while a client's stream of the session is open or its worker is starting; `detached` otherwise. */
+		state: stringEnum(["attached", "detached"]),
+		/** `running` while the worker last reported the session active; `idle` otherwise, including while it starts. */
+		activity: stringEnum(["running", "idle"]),
+	},
+	{ additionalProperties: false },
+);
+export type RpcSessionRuntime = Static<typeof RpcSessionRuntimeSchema>;
+
 export const RpcSessionContextSchema = Type.Object(
 	{
 		sessionId: Type.String({ minLength: 1, maxLength: 128 }),
 		startingGitContext: Type.Union([RpcGitContextSchema, Type.Null()]),
 		changeContext: Type.Union([RpcSessionChangeContextSchema, Type.Null()]),
+		/** The worker hosting the session (daemon hosts only); null when none hosts it, so nothing runs in it. */
+		runtime: Type.Union([RpcSessionRuntimeSchema, Type.Null()]),
 	},
 	{ additionalProperties: false },
 );
