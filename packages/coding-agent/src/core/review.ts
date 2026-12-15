@@ -38,6 +38,8 @@ import type { ReviewPasses } from "./review-passes.ts";
 import { reviewPathFromUtf8 } from "./review-path.ts";
 import { reviewUsageDetail, STATIC_REVIEW_LIMITATION } from "./review-presentation.ts";
 import { createReviewPrivateDiagnostics, type ReviewPrivateDiagnostics } from "./review-private-diagnostics.ts";
+import { type ProbeAdmission, prepareProbeAdmission } from "./review-probe/admission.ts";
+import { ProbeRun } from "./review-probe/run.ts";
 import { createReviewReplay } from "./review-replay.ts";
 import {
 	buildParsedReview,
@@ -79,6 +81,7 @@ import {
 	resolveReviewSnapshot,
 } from "./review-snapshot.ts";
 import {
+	appendGuardedReviewRun,
 	appendReviewRunDurably,
 	assertFollowsReviewOf,
 	assertReviewControlsPersistLosslessly,
@@ -776,6 +779,7 @@ export interface ReviewUsageSnapshot extends SessionUsageProjection {
 }
 
 export interface RunReviewOptions {
+	readonly probe?: ProbeRun;
 	/** Per-run local opt-in. Never inferred from a previous review or its stored controls. */
 	streamlined?: boolean;
 	cwd: string;
@@ -894,6 +898,7 @@ export type ReviewWorkflowResult =
 	  };
 
 export interface PrepareReviewWorkflowOptions {
+	probeOrigin?: symbol;
 	target: ReviewTarget;
 	controls?: Partial<ReviewRunControls>;
 	/** The earlier run an incremental review builds on. */
@@ -921,6 +926,7 @@ export interface PrepareReviewWorkflowOptions {
 }
 
 export interface PreparedReviewWorkflow {
+	readonly probe?: ProbeAdmission;
 	workflowId: string;
 	action: string;
 	target: ReviewTarget;
@@ -1192,6 +1198,7 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 	if (options.parentRunId !== undefined && options.previousRunId !== undefined) {
 		throw new Error("A review builds incrementally on one run or follows one, not both.");
 	}
+	const admit = options.probeOrigin === undefined ? undefined : prepareProbeAdmission(options.probeOrigin, options);
 	const controls = controlsWithDefaults({
 		...options.controls,
 		...(options.previousRunId === undefined ? {} : { scopeMode: "full" as const }),
@@ -1226,8 +1233,11 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 			modelRegistry: options.modelRegistry,
 			discoveryModel: reviewModel.model,
 		});
+		const workflowId = options.workflowId ?? createReviewWorkflowId();
+		const probe = admit?.(workflowId, resolution);
 		return {
-			workflowId: options.workflowId ?? createReviewWorkflowId(),
+			workflowId,
+			...(probe ? { probe } : {}),
 			action: reviewActionIdForTarget(options.target),
 			target,
 			controls,
@@ -1343,6 +1353,7 @@ interface ReviewPassOptions<TReport> {
 	repair: (report: TReport | undefined, final: boolean) => Promise<string[]> | string[];
 	priorUsage: SessionUsageTotals;
 	signal?: AbortSignal;
+	probe?: ProbeRun;
 	onPass?: RunReviewOptions["onPass"];
 	onEvent: (event: DeepReadonly<AgentSessionEvent>) => void;
 	onUsage?: (usage: ReviewUsageSnapshot) => void;
@@ -1511,6 +1522,8 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 				const definition = session.getToolDefinition(name);
 				return definition !== undefined && inspectionDefinitions.has(definition);
 			});
+			// The idle session may have drained an abort, or authority changed since the last poll.
+			if (options.signal?.aborted || options.probe?.current() === false) throw new Error("Review aborted");
 			try {
 				await session.prompt(
 					attempt === 0
@@ -1594,6 +1607,14 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 	let reviewCwd = snapshot.root;
 	let phase: ReviewPass | "preparation" = "preparation";
 	try {
+		if (
+			options.probe &&
+			(!streamlined ||
+				requestedAuxiliaryTools.length ||
+				options.setup ||
+				!options.probe.checkSnapshot(options.workflowId, snapshot))
+		)
+			return { aborted: true, raw: "" };
 		if (requestedAuxiliaryTools.length > 0) {
 			reviewCwd = await snapshot.materializeHead();
 			if (options.setup) {
@@ -1750,6 +1771,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					},
 					priorUsage: usage,
 					signal: options.signal,
+					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("discovery", event),
 					onUsage,
@@ -1762,6 +1784,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 				staticInspectionOnly &&= candidatePass.staticInspectionOnly;
 				privateDiagnostics.recordModelLimitations("discovery", candidatePass.report.limitations);
 				phase = "verification";
+				if (options.probe && !options.probe.checkSnapshot(options.workflowId, snapshot))
+					return { aborted: true, raw: "" };
 				const verificationPass = await runReviewPass({
 					name: "verification",
 					accounting,
@@ -1828,6 +1852,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					},
 					priorUsage: usage,
 					signal: options.signal,
+					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("verification", event),
 					onUsage,
@@ -1836,6 +1861,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					onConversation: options.onPassConversation,
 					diagnostics: privateDiagnostics,
 				});
+				if (options.probe && !options.probe.current()) return { aborted: true, raw: "" };
 				usage = verificationPass.usage;
 				staticInspectionOnly &&= verificationPass.staticInspectionOnly;
 				candidateReport = { ...candidatePass.report, candidates: roundCandidates };
@@ -1905,6 +1931,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 						: ["report_review_presentations was not called with a valid payload"],
 				priorUsage: usage,
 				signal: options.signal,
+				probe: options.probe,
 				onPass: options.onPass,
 				onEvent: (event) => onSessionEvent("presentation", event),
 				onUsage,
@@ -1948,6 +1975,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 							: ["Missing challenge presentation report"],
 					priorUsage: usage,
 					signal: options.signal,
+					probe: options.probe,
 					onPass: options.onPass,
 					onEvent: (event) => onSessionEvent("presentation", event),
 					onUsage,
@@ -2271,6 +2299,25 @@ function reviewPassStage(pass: ReviewPass, round: number): string {
 export async function executeReviewWorkflow(
 	options: ExecuteReviewWorkflowOptions,
 ): Promise<ExecuteReviewWorkflowResult> {
+	const { probe } = options.prepared;
+	if (!probe) return executePreparedReview(options);
+	if (!options.signal || options.sessionWriter !== probe.writer || !probe.attached(options.signal)) {
+		await options.prepared.resolution.dispose();
+		return { status: "cancelled" };
+	}
+	// No timer or listeners exist until work.start has succeeded. Keep them through terminal accounting.
+	const run = new ProbeRun(probe, options.signal);
+	try {
+		return await executePreparedReview({ ...options, signal: run.signal }, run);
+	} finally {
+		run.dispose();
+	}
+}
+
+async function executePreparedReview(
+	options: ExecuteReviewWorkflowOptions,
+	probe?: ProbeRun,
+): Promise<ExecuteReviewWorkflowResult> {
 	const { prepared, work } = options;
 	const source = options.sessionWriter;
 	const sessionId = source?.sessionManager.getSessionId();
@@ -2310,11 +2357,14 @@ export async function executeReviewWorkflow(
 			}
 		}
 	} catch (error) {
-		// runReview normally owns cleanup, but the binding check precedes it.
-		await prepared.resolution.dispose();
-		throw error;
+		// A revoked run takes runReview's aborted path for cleanup and terminal accounting.
+		if (!probe || probe.current()) {
+			await prepared.resolution.dispose();
+			throw error;
+		}
 	}
 	const result = await runReview({
+		probe,
 		accounting,
 		cwd: options.cwd,
 		agentDir: options.agentDir,
@@ -2358,22 +2408,35 @@ export async function executeReviewWorkflow(
 		...(prepared.followUps ? { followUps: true } : {}),
 	});
 	const usage = await accounting.finish();
+	if (probe && !probe.attached()) return { status: "cancelled" };
 	assertSource();
-	if (result.aborted || options.signal?.aborted) {
-		const record = createReviewRunRecord({
-			workflowId: prepared.workflowId,
-			workflowAction: prepared.action,
-			startedAt: prepared.startedAt,
-			snapshot: prepared.resolution,
-			controls: prepared.controls,
-			status: "cancelled",
-			usage,
-			incrementalPlan: prepared.incrementalPlan,
-			...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
-		});
-		if (options.sessionWriter) await appendReviewRunDurably(options.sessionWriter, record);
-		return { status: "cancelled", record };
-	}
+	const terminal = {
+		workflowId: prepared.workflowId,
+		workflowAction: prepared.action,
+		startedAt: prepared.startedAt,
+		snapshot: prepared.resolution,
+		controls: prepared.controls,
+		usage,
+		incrementalPlan: prepared.incrementalPlan,
+		...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
+	};
+	const persist = async (record: ReviewRunRecord): Promise<boolean> => {
+		if (probe) {
+			// Only result-free cancellation accounting survives revocation, never detachment.
+			return appendGuardedReviewRun(
+				probe.admission.writer,
+				record,
+				record.status === "cancelled" ? () => probe.attached() : () => probe.current(),
+			);
+		}
+		if (source) await appendReviewRunDurably(source, record);
+		return true;
+	};
+	const cancel = async (): Promise<ExecuteReviewWorkflowResult> => {
+		const record = createReviewRunRecord({ ...terminal, status: "cancelled" });
+		return (await persist(record)) ? { status: "cancelled", record } : { status: "cancelled" };
+	};
+	if (result.aborted || options.signal?.aborted || (probe && !probe.current())) return cancel();
 	if (result.errorMessage || !result.parsed) {
 		const diagnostic = result.errorMessage ?? "Review produced no validated report";
 		const publicErrorMessage =
@@ -2381,40 +2444,26 @@ export async function executeReviewWorkflow(
 			"The review returned no validated report. Retry with a narrower --scope or another review model.";
 		const errorMessage =
 			options.sanitizeRemoteErrors || prepared.resolution.codeHostContext ? publicErrorMessage : diagnostic;
-		const persistedErrorMessage = publicErrorMessage;
-		const record = createReviewRunRecord({
-			workflowId: prepared.workflowId,
-			workflowAction: prepared.action,
-			startedAt: prepared.startedAt,
-			snapshot: prepared.resolution,
-			controls: prepared.controls,
-			status: "failed",
-			usage,
-			errorMessage: persistedErrorMessage,
-			incrementalPlan: prepared.incrementalPlan,
-			...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
-		});
-		if (options.sessionWriter) await appendReviewRunDurably(options.sessionWriter, record);
+		const record = createReviewRunRecord({ ...terminal, status: "failed", errorMessage: publicErrorMessage });
+		if (!(await persist(record))) return cancel();
 		return { status: "failed", errorMessage, record };
 	}
 	report("Finalizing verified findings", false);
 	const record = createReviewRunRecord({
-		workflowId: prepared.workflowId,
-		workflowAction: prepared.action,
-		startedAt: prepared.startedAt,
-		snapshot: prepared.resolution,
-		controls: prepared.controls,
+		...terminal,
 		status: result.parsed.completionStatus === "complete" ? "completed" : "incomplete",
-		usage,
 		result: result.parsed,
-		incrementalPlan: prepared.incrementalPlan,
-		...(prepared.workDirectory === undefined ? {} : { workDirectory: prepared.workDirectory }),
 	});
-	if (options.sessionWriter) {
-		await appendReviewRunDurably(options.sessionWriter, record);
-		// A complete review closes what it found fixed; an incomplete one may not have settled the rest.
-		if (record.status === "completed" && record.parentRunId && result.fixedPriorFindings) {
-			await closeFixedFindings(options.sessionWriter, record.parentRunId, record.runId, result.fixedPriorFindings);
+	if (!(await persist(record))) return cancel();
+	// The record is committed. Loss now only prevents subsequent finding transitions.
+	if (source && record.status === "completed" && record.parentRunId && result.fixedPriorFindings) {
+		const current = probe && (() => probe.current());
+		if (!current || current()) {
+			const writer =
+				probe && current
+					? { sessionManager: source.sessionManager, ...probe.admission.writer.guarded(current) }
+					: source;
+			await closeFixedFindings(writer, record.parentRunId, record.runId, result.fixedPriorFindings, current);
 		}
 	}
 	return {

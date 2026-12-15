@@ -1142,7 +1142,7 @@ export class AgentSession {
 			return conversation;
 		};
 		return new ConversationSessionWriter(this.sessionManager, {
-			append: async (entries) => await active().append(entries),
+			append: async (entries, guard) => await active().append(entries, guard),
 			setModel: async (provider, modelId) => {
 				const model = this._modelSettings.findModel(provider, modelId);
 				if (!model) throw new Error(`Model ${provider}/${modelId} is not available`);

@@ -251,7 +251,8 @@ describe("a review engine an extension registers", () => {
 						? { result: await remoteStart(streamlined) }
 						: await client.intent("review", streamlined ? input : target);
 				const runId = (started as { result: { workId: string } }).result.workId;
-				await vi.waitFor(() => expect(getReviewRun(source.session.sessionManager, runId)).toBeDefined());
+				// Wait for the review itself, not waitFor's 1 s default: the first review in a worker is the slowest.
+				await source.session.work.settled(runId);
 				const run = getReviewRun(source.session.sessionManager, runId);
 				expect(run?.status).toBe("completed");
 				expect(run?.parentRunId).toBe(previous);

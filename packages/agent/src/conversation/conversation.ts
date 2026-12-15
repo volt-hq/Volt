@@ -2557,15 +2557,19 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/**
 	 * Append host entries in one batch: registered product types, or core
 	 * `custom`, `custom_message`, or `message`. Work entries are rejected;
-	 * `work` writes them.
+	 * `work` writes them. A guard must synchronously authorize this batch on
+	 * the commit lane, just before handing it to the log. It cannot undo a write.
 	 */
-	async append(entries: readonly ConversationEntryInput[]): Promise<readonly ConversationLogEntry[]> {
+	async append(
+		entries: readonly ConversationEntryInput[],
+		guard?: () => boolean,
+	): Promise<readonly ConversationLogEntry[]> {
 		this.assertActive();
 		const bodies = entries.map((entry) => this.entryBody(entry, HOST_APPENDABLE_CORE_TYPES));
 		if (bodies.length === 0) return [];
 		return await this.commit((drafts) => {
 			for (const body of bodies) drafts.add(body);
-		});
+		}, guard);
 	}
 
 	/** A host entry checked against its type: one of `coreTypes`, or a registered product type. */
@@ -2892,12 +2896,14 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	/** Commit one batch built against the current fold, then fold and publish it. */
 	private commit(
 		build: (drafts: EntryDrafts, state: ConversationState) => void,
+		guard?: () => boolean,
 	): Promise<readonly ConversationLogEntry[]> {
-		return this.enqueueLane(() => this.commitInLane(build));
+		return this.enqueueLane(() => this.commitInLane(build, guard));
 	}
 
 	private async commitInLane(
 		build: (drafts: EntryDrafts, state: ConversationState) => void,
+		guard?: () => boolean,
 	): Promise<readonly ConversationLogEntry[]> {
 		if (this.endState) throw new ConversationError("ended", "The conversation has ended", this.endState.error);
 		const state = this.foldState;
@@ -2916,13 +2922,18 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			}
 			throw error;
 		}
+		const batch = {
+			expectedOrdinal: state.ordinal,
+			commitId: `conversation-commit:${this.createId()}`,
+			entries: drafts.drafts,
+		};
+		// A guard failure is not a storage failure. Do not await between authorization and append.
+		if (guard !== undefined && guard() !== true) {
+			throw new ConversationError("commit_rolled_back", "Host append refused by its guard");
+		}
 		let result: Awaited<ReturnType<ConversationLog["append"]>>;
 		try {
-			result = await this.log.append({
-				expectedOrdinal: state.ordinal,
-				commitId: `conversation-commit:${this.createId()}`,
-				entries: drafts.drafts,
-			});
+			result = await this.log.append(batch);
 		} catch (error) {
 			if (error instanceof ConversationLogLostError) {
 				this.handleLoss(error);
