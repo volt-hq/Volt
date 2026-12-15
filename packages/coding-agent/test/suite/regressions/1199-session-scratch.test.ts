@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
@@ -38,12 +38,38 @@ describe("regression #1199: each session has a scratch directory for its tempora
 		return harness.session.messages.filter((message) => message.role === "toolResult");
 	}
 
-	it("names the scratch directory in the system prompt", async () => {
-		const { harness, directory } = await sessionScratch();
+	it("resolves the same scratch alias in each session without exposing its directory in the prompt", async () => {
+		const first = await sessionScratch();
+		const second = await sessionScratch();
+		const path = "$VOLT_SCRATCH_DIR/notes/draft file.txt";
+		vi.stubEnv("VOLT_SCRATCH_DIR", first.harness.tempDir);
+		for (const [index, { harness, directory }] of [first, second].entries()) {
+			expect(harness.session.systemPrompt).toContain("$VOLT_SCRATCH_DIR/");
+			expect(harness.session.systemPrompt).not.toContain(getScratchDirectoryName(harness.session.sessionId));
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("write", { path, content: String(index) }), { stopReason: "toolUse" }),
+				fauxAssistantMessage(fauxToolCall("read", { path }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("save and read a draft");
+			expect(getMessageText(toolResults(harness)[1])).toBe(String(index));
+			expect(readFileSync(join(directory, "scratch", "notes", "draft file.txt"), "utf8")).toBe(String(index));
+			expect(existsSync(join(harness.tempDir, "$VOLT_SCRATCH_DIR"))).toBe(false);
+		}
+		expect(readFileSync(join(first.directory, "scratch", "notes", "draft file.txt"), "utf8")).toBe("0");
+	});
 
-		expect(harness.session.systemPrompt).toContain(
-			`Scratch directory: ${join(directory, "scratch").replace(/\\/g, "/")} ($VOLT_SCRATCH_DIR in bash).`,
-		);
+	it("leaves other variables and similar directory names literal", async () => {
+		const { harness } = await sessionScratch();
+		for (const path of ["$VOLT_SCRATCH_DIR-other", "$HOME"]) {
+			writeFileSync(join(harness.tempDir, path), "literal");
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("read", { path }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("done"),
+			]);
+			await harness.session.prompt("read the literal file");
+			expect(getMessageText(toolResults(harness).at(-1))).toBe("literal");
+		}
 	});
 
 	it("points bash commands and the programs they run at the scratch directory", async () => {
@@ -234,7 +260,8 @@ describe("regression #1199: each session has a scratch directory for its tempora
 			);
 			const childScratch = join(parentDirectory, getScratchDirectoryName(child.session.sessionId), "scratch");
 			expect(existsSync(childScratch)).toBe(true);
-			expect(child.session.systemPrompt).toContain(`Scratch directory: ${childScratch.replace(/\\/g, "/")} `);
+			expect(child.session.systemPrompt).toContain("$VOLT_SCRATCH_DIR/");
+			expect(child.session.systemPrompt).not.toContain(getScratchDirectoryName(child.session.sessionId));
 
 			await parent.work.cancel(started.workId);
 			await vi.waitFor(() => expect(manager?.childConversation?.(started.conversation)).toBeUndefined());

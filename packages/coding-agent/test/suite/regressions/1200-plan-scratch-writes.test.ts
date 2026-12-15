@@ -69,6 +69,19 @@ describe("regression #1200: Plan mode writes inside the session scratch director
 		expect(getMessageText(submitted)).toContain("requires at least one successful read");
 	});
 
+	it("authorizes and executes scratch aliases against the same file, never a sibling", async () => {
+		const { harness, directory, scratch } = await planSession();
+		const path = "$VOLT_SCRATCH_DIR/notes/plan.md";
+		await callTools(harness, [
+			["write", { path, content: "draft one" }],
+			["edit", { path, edits: [{ oldText: "one", newText: "two" }] }],
+			["write", { path: "$VOLT_SCRATCH_DIR/../escape.txt", content: "outside" }],
+		]);
+		expect(toolResults(harness).map((result) => result.isError)).toEqual([false, false, true]);
+		expect(readFileSync(join(scratch, "notes", "plan.md"), "utf8")).toBe("draft two");
+		expect(existsSync(join(directory, "escape.txt"))).toBe(false);
+	});
+
 	it("blocks writes to the workspace, the output directory, and sibling directories", async () => {
 		const { harness, directory, scratch } = await planSession();
 		writeFileSync(join(harness.tempDir, "README.md"), "original");
@@ -130,7 +143,7 @@ describe("regression #1200: Plan mode writes inside the session scratch director
 				},
 			});
 
-			await callTools(harness, [["write", { path: swapped, content: "changed" }]]);
+			await callTools(harness, [["write", { path: "$VOLT_SCRATCH_DIR/swapped.txt", content: "changed" }]]);
 
 			const [result] = toolResults(harness);
 			expect(result.isError).toBe(true);
