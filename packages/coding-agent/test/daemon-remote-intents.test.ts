@@ -55,7 +55,7 @@ import {
 	listRemoteWorkspaceSessions,
 	type RemoteIntentHost,
 	type RemoteIntentServicesOptions,
-	type RemoteSessionRuntimeState,
+	type RemoteSessionRuntime,
 	type RemoteStreamScope,
 	remoteIntentServices,
 	remoteStreamAllows,
@@ -344,12 +344,12 @@ describe("listRemoteWorkspaceSessions", () => {
 		expect(JSON.stringify([...sessionsById.values()])).not.toContain(agentDir);
 	});
 
-	it("joins the daemon's runtime state and its work association for the stream's workspace generation", async () => {
-		const runtimeStates = new Map<string, RemoteSessionRuntimeState>([
-			["s-root", "attached"],
-			["s-sub", "detached"],
-			["s-subagent", "attached"],
-			["s-gone", "attached"],
+	it("joins the daemon's runtime state and activity and its work association for the stream's workspace generation", async () => {
+		const runtimeStates = new Map<string, RemoteSessionRuntime>([
+			["s-root", { runtimeState: "attached", runtimeActivity: "idle" }],
+			["s-sub", { runtimeState: "detached", runtimeActivity: "running" }],
+			["s-subagent", { runtimeState: "detached", runtimeActivity: "idle" }],
+			["s-gone", { runtimeState: "attached", runtimeActivity: "running" }],
 		]);
 		const listRuntimeStates = vi.fn(() => runtimeStates);
 		const getChangeContext = vi.fn((_workspaceName: string, _generation: number, sessionId: string) =>
@@ -387,11 +387,12 @@ describe("listRemoteWorkspaceSessions", () => {
 		const sessionsById = byId(sessions);
 
 		expect(listRuntimeStates).toHaveBeenCalledWith("ws");
-		expect(sessionsById.get("s-root")?.runtimeState).toBe("attached");
-		expect(sessionsById.get("s-sub")?.runtimeState).toBe("detached");
-		expect(sessionsById.get("s-subagent")?.runtimeState).toBe("attached");
-		// No worker hosts it: no runtime state.
+		expect(sessionsById.get("s-root")).toMatchObject({ runtimeState: "attached", runtimeActivity: "idle" });
+		expect(sessionsById.get("s-sub")).toMatchObject({ runtimeState: "detached", runtimeActivity: "running" });
+		expect(sessionsById.get("s-subagent")).toMatchObject({ runtimeState: "detached", runtimeActivity: "idle" });
+		// No worker hosts it: neither runtime state nor activity.
 		expect(sessionsById.get("s-long")).not.toHaveProperty("runtimeState");
+		expect(sessionsById.get("s-long")).not.toHaveProperty("runtimeActivity");
 		expect(sessionsById.has("s-gone")).toBe(false);
 
 		expect(getChangeContext).toHaveBeenCalledTimes(sessions.length);
@@ -473,9 +474,14 @@ describe("listRemoteWorkspaceSessions", () => {
 			authorizationFor(workspacePath),
 		);
 		expect(sessions).toHaveLength(4);
-		expect(sessions.some((session) => session.worktreeId !== undefined || session.runtimeState !== undefined)).toBe(
-			false,
-		);
+		expect(
+			sessions.some(
+				(session) =>
+					session.worktreeId !== undefined ||
+					session.runtimeState !== undefined ||
+					session.runtimeActivity !== undefined,
+			),
+		).toBe(false);
 	});
 });
 
@@ -1289,6 +1295,7 @@ describe("remote intent services over protocol frames", () => {
 			sessionId,
 			startingGitContext: null,
 			changeContext: null,
+			runtime: null,
 		});
 		const answers: IrohRemoteSessionContext[][] = [
 			[context("s-a"), context("s-b")],

@@ -434,6 +434,57 @@ describe("worker registry", () => {
 		]);
 	});
 
+	it("reports each hosted session's runtime state, and whether it runs as the worker last reported it", async () => {
+		const { registry, open, launched, start, ready, opensOf, send } = setup();
+		const runtimes = () => registry.runtimeStates("ws");
+		const first = open("s1", "remote", "ws", "shared");
+		await waitUntil(() => launched.length === 1);
+		// Its worker starting, nothing reported yet: attached and idle.
+		expect(runtimes()).toEqual(new Map([["s1", { runtimeState: "attached", runtimeActivity: "idle" }]]));
+		const worker = await start(0);
+		const { release } = await first;
+		// A conversation routed into the worker is attached and idle while it opens, detached once open.
+		const second = open("s2", undefined, "ws", "shared");
+		await waitUntil(() => opensOf(worker).length === 2);
+		expect(runtimes().get("s2")).toEqual({ runtimeState: "attached", runtimeActivity: "idle" });
+		await ready(worker, "s2");
+		await second;
+		expect(
+			await send(worker, { type: "worker_hosts", sessionId: "s3", kind: "child", parentSessionId: "s2" }),
+		).toMatchObject({ type: "ok" });
+		expect(runtimes()).toEqual(
+			new Map([
+				["s1", { runtimeState: "attached", runtimeActivity: "idle" }],
+				["s2", { runtimeState: "detached", runtimeActivity: "idle" }],
+				["s3", { runtimeState: "detached", runtimeActivity: "idle" }],
+			]),
+		);
+
+		// Each session reports running exactly while the worker's last report names it.
+		await send(worker, { type: "worker_activity", activeSessionIds: ["s1", "s3"] });
+		expect(runtimes()).toEqual(
+			new Map([
+				["s1", { runtimeState: "attached", runtimeActivity: "running" }],
+				["s2", { runtimeState: "detached", runtimeActivity: "idle" }],
+				["s3", { runtimeState: "detached", runtimeActivity: "running" }],
+			]),
+		);
+		release();
+		await send(worker, { type: "worker_activity", activeSessionIds: ["s2", "s4"] });
+		expect(runtimes()).toEqual(
+			new Map([
+				["s1", { runtimeState: "detached", runtimeActivity: "idle" }],
+				["s2", { runtimeState: "detached", runtimeActivity: "running" }],
+				["s3", { runtimeState: "detached", runtimeActivity: "idle" }],
+			]),
+		);
+		// A session no worker hosts (s4, though the report named it) has no runtime, nor has another workspace.
+		expect(runtimes().has("s4")).toBe(false);
+		expect(registry.runtimeStates("ws2").size).toBe(0);
+		await send(worker, { type: "worker_activity", activeSessionIds: [] });
+		expect([...runtimes().values()].map((runtime) => runtime.runtimeActivity)).toEqual(["idle", "idle", "idle"]);
+	});
+
 	it("waits for a closing conversation's release, and a retiring worker's exit, before opening it again", async () => {
 		const { registry, open, start, send, stops, closes, launched } = setup({ ttlMs: 1 });
 		const opened = open("s1");

@@ -1328,7 +1328,7 @@ describe.skipIf(!nativeAvailable)("voltd iroh service (loopback)", () => {
 		expect(await reusedDiscovery.query("session_contexts", { sessionIds: ["session-missing"] })).toMatchObject({
 			type: "result",
 			data: {
-				contexts: [{ sessionId: "session-missing", startingGitContext: null, changeContext: null }],
+				contexts: [{ sessionId: "session-missing", startingGitContext: null, changeContext: null, runtime: null }],
 			},
 		});
 		reconnection.close(0n, Array.from(Buffer.from("done", "utf8")));

@@ -6,6 +6,7 @@ import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDaemonConversation } from "../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../src/client/protocol-client.ts";
+import { getDefaultSessionDir, SessionManager, type SessionReference } from "../src/core/session-manager.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
 import type { WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
 import { createIrohDaemonService } from "../src/daemon/iroh-service.ts";
@@ -52,6 +53,16 @@ async function attach(
 	await phone.hello();
 	await phone.subscribe(sessionId);
 	return { stream, phone };
+}
+
+/** A stored session of the harness's workspace with a prompt in it, so the `sessions` query lists it. */
+async function listedSession(harness: DaemonHarness): Promise<SessionReference> {
+	const manager = await SessionManager.create(harness.workspacePath, getDefaultSessionDir(harness.agentDir));
+	await manager.logWriter.appendMessage({ role: "user", content: "listed", timestamp: Date.now() });
+	const ref = manager.getSessionRef();
+	await manager.closePersistence();
+	if (!ref) throw new Error("The session was not stored");
+	return ref;
 }
 
 function assistantText(frames: readonly HostFrame[]): string[] {
@@ -160,10 +171,73 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		});
 		await opened.close();
 		await expect.poll(async () => (await harness.status()).workers[0]?.clients.remote).toBe(0);
-		// Its worker keeps it open, detached, until the retention TTL.
-		expect(harness.services.workers.runtimeStates(harness.workspaceName)).toEqual(
-			new Map([[ref.sessionId, "detached"]]),
-		);
+		// Its worker keeps it open, detached, until the retention TTL; idle once the worker reported its turn over.
+		await expect
+			.poll(() => harness.services.workers.runtimeStates(harness.workspaceName))
+			.toEqual(new Map([[ref.sessionId, { runtimeState: "detached", runtimeActivity: "idle" }]]));
+	}, 60_000);
+
+	it("lists whether each session a worker hosts runs, as its worker last reported it", async () => {
+		const launcher = new TestWorkerLauncher();
+		const harness = await startHarness({ workerLauncher: launcher });
+		const hosted = await listedSession(harness);
+		const unhosted = await listedSession(harness);
+		let worker: Promise<DaemonClient> | undefined;
+		launcher.script((request) => {
+			const scripted = scriptedWorker(request);
+			worker = scripted.client;
+			return scripted.worker;
+		});
+		await harness.openWorker(hosted);
+		if (!worker) throw new Error("The scripted worker did not launch");
+		const client = await worker;
+		const paired = await pair(harness);
+		const discovery = await paired.openWorkspace("workspaceDiscovery", "list_sessions");
+		const phone = discovery.phone!;
+		await phone.hello();
+		const listed = async (): Promise<Map<string, object>> => {
+			const answer = await phone.query("sessions");
+			if (answer.type !== "result") throw new Error(`sessions failed: ${JSON.stringify(answer)}`);
+			const { sessions } = answer.data as { sessions: Array<{ sessionId: string }> };
+			return new Map(sessions.map((session) => [session.sessionId, session]));
+		};
+
+		let sessions = await listed();
+		expect(sessions.get(hosted.sessionId)).toMatchObject({ runtimeState: "detached", runtimeActivity: "idle" });
+		// No worker hosts it: neither field.
+		expect(sessions.get(unhosted.sessionId)).toBeDefined();
+		expect(sessions.get(unhosted.sessionId)).not.toHaveProperty("runtimeState");
+		expect(sessions.get(unhosted.sessionId)).not.toHaveProperty("runtimeActivity");
+
+		// The list follows the worker's reports.
+		expect(await client.request({ type: "worker_activity", activeSessionIds: [hosted.sessionId] })).toMatchObject({
+			type: "ok",
+		});
+		sessions = await listed();
+		expect(sessions.get(hosted.sessionId)).toMatchObject({ runtimeState: "detached", runtimeActivity: "running" });
+		expect(sessions.get(unhosted.sessionId)).not.toHaveProperty("runtimeActivity");
+
+		// `session_contexts` answers the same for exactly the sessions asked about.
+		const contexts = await paired.openWorkspace("workspaceDiscovery", "session_contexts");
+		const contextsPhone = contexts.phone!;
+		await contextsPhone.hello();
+		expect(
+			await contextsPhone.query("session_contexts", { sessionIds: [hosted.sessionId, unhosted.sessionId] }),
+		).toMatchObject({
+			type: "result",
+			data: {
+				contexts: [
+					{ sessionId: hosted.sessionId, runtime: { state: "detached", activity: "running" } },
+					{ sessionId: unhosted.sessionId, runtime: null },
+				],
+			},
+		});
+
+		expect(await client.request({ type: "worker_activity", activeSessionIds: [] })).toMatchObject({ type: "ok" });
+		expect((await listed()).get(hosted.sessionId)).toMatchObject({
+			runtimeState: "detached",
+			runtimeActivity: "idle",
+		});
 	}, 60_000);
 
 	it("relays a phone into the worker a TUI opened, beside the TUI, with that worker's tools", async () => {

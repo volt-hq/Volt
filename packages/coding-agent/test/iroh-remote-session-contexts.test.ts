@@ -81,6 +81,7 @@ function backend(): IrohRemoteSessionContextsRpcBackend {
 				sessionId,
 				startingGitContext: index === 0 ? gitContext : null,
 				changeContext: index === 0 ? changeContext : null,
+				runtime: index === 0 ? { state: "detached", activity: "running" } : null,
 			})),
 	};
 }
@@ -162,8 +163,13 @@ describe("session_contexts workspace discovery", () => {
 			type: "result",
 			data: {
 				contexts: [
-					{ sessionId: "session-a", startingGitContext: gitContext, changeContext },
-					{ sessionId: "session-b", startingGitContext: null, changeContext: null },
+					{
+						sessionId: "session-a",
+						startingGitContext: gitContext,
+						changeContext,
+						runtime: { state: "detached", activity: "running" },
+					},
+					{ sessionId: "session-b", startingGitContext: null, changeContext: null, runtime: null },
 				],
 			},
 		});
@@ -198,6 +204,7 @@ describe("session_contexts workspace discovery", () => {
 					sessionId: "session-a",
 					startingGitContext: { ...gitContext, repository: WORKSPACE_PATH },
 					changeContext: { ...changeContext, repository: WORKSPACE_PATH },
+					runtime: null,
 				},
 			],
 		});
@@ -220,14 +227,31 @@ describe("session_contexts workspace discovery", () => {
 	test("contains malformed or reordered backend output", async () => {
 		const { device } = await phone({
 			getSessionContexts: async () => [
-				{ sessionId: "session-b", startingGitContext: null, changeContext: null },
-				{ sessionId: "session-a", startingGitContext: null, changeContext: null },
+				{ sessionId: "session-b", startingGitContext: null, changeContext: null, runtime: null },
+				{ sessionId: "session-a", startingGitContext: null, changeContext: null, runtime: null },
 			],
 		});
 		expect(await device.query("session_contexts", { sessionIds: ["session-a", "session-b"] })).toMatchObject({
 			type: "query_error",
 			reason: { code: "failed", message: "request_failed" },
 		});
+	});
+
+	test("contains a context that omits or malforms its runtime", async () => {
+		for (const runtime of [undefined, { state: "attached" }, { state: "attached", activity: "busy" }]) {
+			const { device } = await phone({
+				getSessionContexts: async () => [
+					{ sessionId: "session-a", startingGitContext: null, changeContext: null, runtime } as never,
+				],
+			});
+			expect(
+				await device.query("session_contexts", { sessionIds: ["session-a"] }),
+				JSON.stringify(runtime),
+			).toMatchObject({
+				type: "query_error",
+				reason: { code: "failed", message: "request_failed" },
+			});
+		}
 	});
 
 	test("backend combines targeted persisted and Work-store context without all-session listing", async () => {
@@ -250,14 +274,27 @@ describe("session_contexts workspace discovery", () => {
 				workLookups.push(sessionId);
 				return sessionId === persistedId ? changeContext : undefined;
 			},
+			// A worker hosts the persisted session and, under another workspace, the foreign one.
+			listRuntimes: () =>
+				new Map([
+					[persistedId, { state: "detached", activity: "running" }],
+					["session-foreign", { state: "attached", activity: "running" }],
+				]),
 		});
 
 		await expect(
 			sessionBackend.getSessionContexts("volt", [persistedId, "session-missing", "session-foreign"]),
 		).resolves.toEqual([
-			{ sessionId: persistedId, startingGitContext: gitContext, changeContext },
-			{ sessionId: "session-missing", startingGitContext: null, changeContext: null },
-			{ sessionId: "session-foreign", startingGitContext: null, changeContext: null },
+			{
+				sessionId: persistedId,
+				startingGitContext: gitContext,
+				changeContext,
+				runtime: { state: "detached", activity: "running" },
+			},
+			// No worker hosts it: nothing runs in it.
+			{ sessionId: "session-missing", startingGitContext: null, changeContext: null, runtime: null },
+			// Another workspace's session tells this one nothing, hosted or not.
+			{ sessionId: "session-foreign", startingGitContext: null, changeContext: null, runtime: null },
 		]);
 		expect(workLookups).toEqual([persistedId, "session-missing"]);
 		expect(listSpy).not.toHaveBeenCalled();
