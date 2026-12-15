@@ -8,7 +8,8 @@ import type { ProbeRefusal } from "./runner.ts";
 /**
  * Wire codec for the review probe helper transport: `VRH1` between Volt and the helper (fd 3 requests,
  * fd 4 replies, fd 5 liveness) and `VRP1` between the helper and the guest. Pure functions only; the
- * transport, message sequence and deadlines belong to the runner. See "Helper transport" in
+ * fd 3 reader checks each tag against its open record, and the rest of the transport, message sequence
+ * and deadlines belong to the runner. See "Helper transport" in
  * docs/execution-sandboxes-design.md for the byte layout, decoding order and error classes.
  */
 
@@ -552,6 +553,7 @@ function* parseHelperRequest(state: { open?: ProbeOpenRecord }): Parser<ProbeHel
 			return { type: "side", request: yield* parseGuestRequest(open) };
 		}
 		case TAG_FINISH:
+			check(state.open !== undefined, "sequence");
 			return { type: "finish" };
 		default:
 			return fail("field");
@@ -678,7 +680,7 @@ function createReader<T>(parse: () => Parser<T>, single: boolean): ProbeFrameRea
 
 /**
  * fd 3 as the helper reads it. The reader keeps the first open record and checks each side against it;
- * a side before an open, or a second open, is `sequence`. `open` seeds that record instead.
+ * a side or finish before an open, or a second open, is `sequence`. `open` seeds that record instead.
  */
 export function createProbeRequestReader(
 	options: ProbeReaderOptions & { readonly open?: ProbeOpenRecord } = {},

@@ -396,7 +396,7 @@ const caseArb: fc.Arbitrary<Case> = fc.oneof(
 			open,
 		),
 	),
-	fc.constant(requestCase({ type: "finish" })),
+	openArb.map((open) => requestCase({ type: "finish" }, open)),
 	fc
 		.tuple(
 			openArb,
