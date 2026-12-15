@@ -382,6 +382,30 @@ describe("background tool interface", () => {
 		});
 	});
 
+	it("tells the model one silence rule for bash with jobs, and that timeout bounds a job", () => {
+		const start = (): Promise<JobSummary> => Promise.reject(new Error("Not started"));
+		const bash = createBashToolDefinition(process.cwd());
+		const wrapped = withBackgroundJobs(bash, { start });
+		// The tool's own rule kills every silent command; with jobs a silent command moves instead.
+		expect(bash.description).toContain("is killed as hung after");
+		expect(wrapped.description).not.toContain("is killed as hung after");
+		expect(wrapped.description).toContain("Silence never stops a command running as a job");
+		expect(wrapped.parameters.properties.timeout).toMatchObject({
+			description: expect.stringContaining("only automatic limit"),
+		});
+		expect(bash.parameters.properties.timeout).not.toMatchObject({
+			description: expect.stringContaining("background job"),
+		});
+		const stub: ToolDefinition<typeof schema, undefined> = {
+			name: "bash",
+			label: "bash",
+			description: "Test Bash",
+			parameters: schema,
+			execute: async () => ({ content: [], details: undefined }),
+		};
+		expect(withBackgroundJobs(stub, { start }).parameters.properties).not.toHaveProperty("timeout");
+	});
+
 	it("keeps subagent preflight direct, preserves failure status, and finalizes actual completion once", async () => {
 		const { jobs } = await runtime();
 		const finalize = vi.fn(async (_name, _id, _input, result: AgentToolResult<unknown>) => result);
