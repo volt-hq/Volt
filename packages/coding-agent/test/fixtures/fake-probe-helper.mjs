@@ -70,13 +70,14 @@ if (scenario === "launch contract") {
 } else if (scenario === "broken") {
 	closeSync(5);
 	byte(3);
-} else if (["release", "missing", "nonzero", "crash", "stubborn", "cancel"].includes(scenario)) {
+} else if (["release", "missing", "nonzero", "crash", "stubborn", "cancel", "early-result", "large", "retiring", "refuse"].includes(scenario)) {
 	// Consume the length-prefixed open before sending ready. Only a side tag or finish follows.
 	if (byte(3) !== 0x01) process.exit(2);
 	const length = byte(3) * 256 + byte(3);
 	for (let i = 0; i < length; i++) if (byte(3) === null) process.exit(2);
-	writeSync(4, Buffer.from([0x11]));
-	if (scenario === "cancel") {
+	if (scenario === "refuse") writeSync(4, Buffer.from([0x12, 2]));
+	else writeSync(4, Buffer.from([0x11]));
+	if (["cancel", "early-result", "large"].includes(scenario)) {
 		if (byte(3) !== 0x02) process.exit(2);
 		const prefix = Buffer.alloc(4096);
 		let offset = 0;
@@ -85,13 +86,40 @@ if (scenario === "launch contract") {
 			if (!count) process.exit(2);
 			offset += count;
 		}
-		writeFileSync(join(directory, "started"), "side");
-		while (byte(5) !== null) {
-			// The caller aborts with a side outstanding and fd 3 backpressured.
+		if (scenario === "cancel") {
+			writeFileSync(join(directory, "started"), "side");
+			while (byte(5) !== null) {
+				// The caller aborts with a side outstanding and fd 3 backpressured.
+			}
+		} else {
+			// Echo the 53-byte identity after the size, with two successful control rows.
+			const result = Buffer.concat([Buffer.from([0x21, 0]), prefix.subarray(4, 57), Buffer.from([0, 1, 1, 0, 1, 1, 0])]);
+			if (scenario === "early-result") {
+				writeSync(4, result);
+				byte(5); // Hold the request back until the next beat or abort.
+			}
+			let remaining = 4 + prefix.readUInt32BE() - prefix.length;
+			const part = Buffer.alloc(65536);
+			while (remaining > 0) {
+				const count = readSync(3, part, 0, Math.min(part.length, remaining));
+				if (!count) break;
+				remaining -= count;
+			}
+			if (scenario === "early-result" && remaining) process.exit(0);
+			if (!remaining) {
+				if (scenario === "large") writeSync(4, result);
+				const finish = byte(3);
+				if (finish !== null && finish !== 0x03) process.exit(2);
+			}
 		}
-	} else if (byte(3) !== 0x03) process.exit(2);
+	} else if (scenario !== "refuse" && byte(3) !== 0x03) process.exit(2);
 	if (scenario === "stubborn") writeFileSync(join(directory, "pid"), String(process.pid));
-	if (scenario !== "missing") writeSync(4, Buffer.from([0x31, 0]));
+	if (scenario !== "missing" && scenario !== "refuse") writeSync(4, Buffer.from([0x31, 0]));
+	if (scenario === "retiring" || scenario === "refuse") {
+		closeSync(4);
+		closeSync(5);
+		byte(3); // Wait for the test to allow exit, without a timing race.
+	}
 	if (scenario === "crash") process.kill(process.pid, "SIGKILL");
 	if (scenario === "nonzero") process.exitCode = 7;
 	if (scenario === "stubborn") {

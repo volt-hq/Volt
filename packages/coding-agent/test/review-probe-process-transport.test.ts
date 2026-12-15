@@ -1,10 +1,11 @@
 import { Buffer } from "node:buffer";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { Writable } from "node:stream";
 import { text } from "node:stream/consumers";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
@@ -13,6 +14,38 @@ import { createProcessProbeTransport, spawnProbeHelper } from "../src/core/revie
 import type { ProbeTransportEvents } from "../src/core/review-probe/transport.ts";
 import { files, identity, probePlan } from "./utilities/probe-client.ts";
 import { ManualProbeClock } from "./utilities/probe-helper.ts";
+
+vi.mock("node:child_process", { spy: true });
+
+function pipe(fd: 3 | 5) {
+	const last = vi.mocked(spawn).mock.results.at(-1);
+	const stream = last?.type === "return" && last.value.stdio.at(fd);
+	if (!(stream instanceof Writable)) throw new Error(`Missing helper fd ${fd}`);
+	return stream;
+}
+
+function traceWrites(beforeFlush?: (size: number) => void) {
+	const request = pipe(3);
+	const write = request.write.bind(request);
+	const trace = { sizes: [] as number[], pending: 0, peak: 0 };
+	type Callback = (error?: Error | null) => void;
+	request.write = (chunk: Uint8Array, encoding?: BufferEncoding | Callback, callback?: Callback) => {
+		trace.sizes.push(chunk.length);
+		trace.peak = Math.max(trace.peak, ++trace.pending);
+		return write(chunk, (error) => {
+			beforeFlush?.(chunk.length);
+			trace.pending--;
+			const done = typeof encoding === "function" ? encoding : callback;
+			done?.(error);
+		});
+	};
+	return trace;
+}
+
+function largeFile() {
+	const content = Buffer.alloc(8 * 1024 * 1024);
+	return { ...files[0], content, sha256: createHash("sha256").update(content).digest("hex") };
+}
 
 function executable(scenario: string) {
 	const directory = mkdtempSync(join(tmpdir(), "volt-probe-"));
@@ -40,7 +73,7 @@ function launch(scenario: string, readable: ProbeTransportEvents["readable"]) {
 	return { transport, eof: eof.promise, exit: exit.promise, failed };
 }
 
-async function ready(scenario: string) {
+function startRunner(scenario: string) {
 	const path = executable(scenario);
 	const start = createProcessProbeTransport(path);
 	const clock = new ManualProbeClock();
@@ -65,9 +98,15 @@ async function ready(scenario: string) {
 		});
 		return transport;
 	}, clock);
-	const pair = await runner.open(probePlan(), control.signal, identity);
+	const opening = runner.open(probePlan(), control.signal, identity);
+	return { opening, control, clock, eof: eof.promise, exit, directory: dirname(path) };
+}
+
+async function ready(scenario: string) {
+	const { opening, ...state } = startRunner(scenario);
+	const pair = await opening;
 	if ("refused" in pair) throw new Error("Expected admission");
-	return { pair, control, clock, eof: eof.promise, exit, directory: dirname(path) };
+	return { pair, ...state };
 }
 
 describe.runIf(process.platform !== "win32")("POSIX probe helper", () => {
@@ -106,6 +145,20 @@ describe.runIf(process.platform !== "win32")("POSIX probe helper", () => {
 		});
 	});
 
+	it("does not pass a deliberately inheritable high descriptor to the helper", () => {
+		const path = executable("launch contract");
+		const canary = openSync(join(dirname(path), "canary"), "wx");
+		onTestFinished(() => closeSync(canary));
+		const parent = fileURLToPath(new URL("./fixtures/probe-inheritance-parent.ts", import.meta.url));
+		const fd = 64;
+		const outcome = spawnSync(process.execPath, ["--experimental-strip-types", parent, path, String(fd)], {
+			stdio: ["ignore", "pipe", "pipe", ...Array<"ignore">(fd - 3).fill("ignore"), canary],
+			timeout: 10000,
+		});
+		expect(outcome.error).toBeUndefined();
+		expect(outcome.status, outcome.stderr.toString()).toBe(0);
+	});
+
 	it.each(["node", "./private-helper", "/private-helper\0", "/dev/null/private-helper"])(
 		"rejects an invalid or missing executable without exposing the path: %j",
 		(path) => {
@@ -124,13 +177,18 @@ describe.runIf(process.platform !== "win32")("POSIX probe helper", () => {
 			if (ticks.length === 2) second.resolve();
 			return true;
 		});
+		const writes = traceWrites();
 		let sent = false;
 		const writing = transport.writeRequest(bytes).then(() => {
 			sent = true;
 		});
 		await second.promise;
 		expect(sent).toBe(false);
+		expect(writes.pending).toBe(1);
 		await writing;
+		expect(writes.peak).toBe(1);
+		expect(writes.pending).toBe(0);
+		expect(writes.sizes.every((size) => size > 0 && size <= 64 * 1024)).toBe(true);
 		transport.closeRequest();
 		await eof;
 		expect(await exit).toEqual([0, null]);
@@ -220,6 +278,35 @@ describe.runIf(process.platform !== "win32")("POSIX probe helper", () => {
 		});
 	});
 
+	it.each(["retiring", "refuse"])(
+		"accepts %s after result EOF even if liveness closes before exit",
+		async (scenario) => {
+			vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+			onTestFinished(() => {
+				vi.useRealTimers();
+			});
+			const { opening, eof, exit, clock } = startRunner(scenario);
+			const live = pipe(5);
+			const closed = once(live, "close");
+			const outcome =
+				scenario === "refuse"
+					? opening
+					: opening.then((pair) => {
+							if ("refused" in pair) throw new Error("Expected admission");
+							return pair.finish();
+						});
+			await eof;
+			await closed;
+			expect(exit).not.toHaveBeenCalled();
+			vi.advanceTimersByTime(1000);
+			live.emit("error", new Error("late heartbeat error"));
+			pipe(3).destroy();
+			await expect(outcome).resolves.toEqual(scenario === "refuse" ? { refused: "busy" } : undefined);
+			expect(exit).toHaveBeenCalledExactlyOnceWith(0, null);
+			expect(clock.pending).toBe(0);
+		},
+	);
+
 	it("releases the pair only after finished, EOF and clean exit", async () => {
 		const { pair, clock, exit } = await ready("release");
 		await pair.finish();
@@ -238,11 +325,35 @@ describe.runIf(process.platform !== "win32")("POSIX probe helper", () => {
 		expect(clock.pending).toBe(0);
 	});
 
+	it("rejects a matching result sent after just a prefix of the final file", async () => {
+		const { pair, control } = await ready("early-result");
+		await expect(pair.run("base", [largeFile()], control.signal)).rejects.toMatchObject({ initiatedBy: "protocol" });
+	});
+
+	it("accepts a matching result after the entire multi-slice file", async () => {
+		const { pair, control } = await ready("large");
+		await expect(pair.run("base", [largeFile()], control.signal)).resolves.toMatchObject({ status: "success" });
+		await pair.finish();
+	});
+
+	it("issues no more writes when a slice flushes at the deadline before the timer fires", async () => {
+		const { pair, control, clock } = await ready("large");
+		let atDeadline = 0;
+		const writes = traceWrites((size) => {
+			if (size === 64 * 1024 && !atDeadline) {
+				atDeadline = writes.sizes.length;
+				clock.advance(52_000, false);
+			}
+		});
+		await expect(pair.run("base", [largeFile()], control.signal)).resolves.toMatchObject({ status: "timeout" });
+		expect(atDeadline).toBeGreaterThan(0);
+		expect(writes.sizes).toHaveLength(atDeadline);
+		expect(clock.pending).toBe(0);
+	});
+
 	it("cancels mid-side and drains the release reply after liveness closes", async () => {
 		const { pair, control, clock, exit, directory } = await ready("cancel");
-		const content = Buffer.alloc(8 * 1024 * 1024);
-		const sha256 = createHash("sha256").update(content).digest("hex");
-		const side = pair.run("base", [{ ...files[0], content, sha256 }], control.signal);
+		const side = pair.run("base", [largeFile()], control.signal);
 		await vi.waitFor(() => expect(readFileSync(join(directory, "started"), "utf8")).toBe("side"), { timeout: 5000 });
 		control.abort();
 		await expect(side).rejects.toMatchObject({ name: "AbortError" });
