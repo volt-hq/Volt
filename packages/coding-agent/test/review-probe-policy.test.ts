@@ -9,6 +9,8 @@ describe("native review host policy", () => {
 	it("binds the exact tuple, separate consent and directory identities without sharing mutable pins", () => {
 		const { host, project, installed } = probeHost(root, trust);
 		const policy = resolveProbePolicy(host, "local", root, trust);
+		expect(policy?.principal).toEqual({ uid: 501 });
+		expect(Object.isFrozen(policy?.principal)).toBe(true);
 		expect(policy?.permissions).toEqual([
 			{ ...installed.catalog[0], ...project.allow[0], manifestSha256: installed.identity.manifestSha256 },
 		]);
@@ -36,7 +38,10 @@ describe("native review host policy", () => {
 		const workspace = "C:\\projects\\original";
 		const { host, project } = probeHost(checkout, workspace);
 		const gitRoot = "C:/work/checkout";
-		expect(resolveProbePolicy(host, "local", checkout, workspace)?.platform).toBe("win32");
+		const admitted = resolveProbePolicy(host, "local", checkout, workspace);
+		expect(admitted?.platform).toBe("win32");
+		expect(admitted?.principal).toEqual({ sid: "S-1-5-21-1-2-3-1001" });
+		expect(Object.isFrozen(admitted?.principal)).toBe(true);
 		expect(resolveProbePolicy(host, "local", gitRoot, workspace)?.root).toEqual(project.root);
 		expect(resolveProbePolicy(host, "local", "C:/other/../work/checkout", workspace)).toBeUndefined();
 		project.root.fileId = "3";

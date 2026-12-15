@@ -8,7 +8,7 @@ import type { ProbeApproval } from "./layout.ts";
 import { createProbePlan, type ProbeSelector } from "./plan.ts";
 import type { ProbeGrant } from "./policy.ts";
 import type { ProbeRun } from "./run.ts";
-import type { ProbePair, ProbeRefusal } from "./runner.ts";
+import { type ProbePair, type ProbeRefusal, ProbeRunnerFailure } from "./runner.ts";
 import type { ProbeVerification } from "./verification.ts";
 
 export const PROBE_TOOL_NAME = "probe_regression";
@@ -139,6 +139,11 @@ function inconclusive(reason: Stop): ProbeComparison {
 	return { kind: "inconclusive", reason, advisory: true };
 }
 
+function runnerFailure(error: unknown, fallback: Stop) {
+	if (!(error instanceof ProbeRunnerFailure)) return inconclusive(fallback);
+	return inconclusive(error.reason === "timeout" ? "budget" : error.reason);
+}
+
 function cancelled() {
 	return new DOMException("Review probe cancelled.", "AbortError");
 }
@@ -196,10 +201,11 @@ export function createProbeTool(options: {
 		const live = () => !signal.aborted && run.allows(grant);
 		let opened: ProbePair | { readonly refused: ProbeRefusal };
 		try {
-			opened = await run.admission.runner.open(plan, signal);
-		} catch {
+			const { principal, projectId } = run.admission.policy;
+			opened = await run.admission.runner.open(plan, signal, { principal, projectId, packId: grant.packId });
+		} catch (error) {
 			if (!live()) throw cancelled();
-			return inconclusive("unavailable");
+			return runnerFailure(error, "unavailable");
 		}
 		if ("refused" in opened) {
 			if (!live()) throw cancelled();
@@ -221,13 +227,13 @@ export function createProbeTool(options: {
 			}
 			// Only the host cancels. A runner that reports cancellation by itself broke the protocol.
 			if (comparison.kind === "cancelled") comparison = inconclusive("protocol");
-		} catch {
-			comparison = live() ? inconclusive("protocol") : undefined;
+		} catch (error) {
+			comparison = live() ? runnerFailure(error, "protocol") : undefined;
 		} finally {
 			try {
 				await pair.finish();
-			} catch {
-				if (comparison) comparison = inconclusive("cleanup");
+			} catch (error) {
+				if (comparison) comparison = runnerFailure(error, "cleanup");
 			}
 		}
 		if (!comparison || !live() || !run.current()) throw cancelled();

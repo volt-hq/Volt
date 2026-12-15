@@ -231,7 +231,17 @@ describe.runIf(supportsProbeGit)("#1336 native probe in Streamlined verification
 	const verificationTools = () => requests.filter((request) => request.tools.includes("report_review_verification"));
 
 	it("exposes the probe only to the verifier, binds the frozen bytes and reports bounded advisory evidence", async () => {
-		const { run, probes: log } = admit();
+		const { run, probes: log } = admit(({ project, installed, host, policy }) => {
+			// The selected recipe belongs to the second pack, not the first available one.
+			const other = structuredClone(installed);
+			other.identity.packId = "other";
+			const first = other.catalog[0];
+			first.packId = other.identity.packId;
+			first.recipeId = first.approval.recipe = "other-recipe";
+			policy.packs.unshift(other.identity);
+			project.allow.unshift({ packId: first.packId, recipeId: first.recipeId, fixtureSetId: first.fixtureSetId });
+			host.qualifiedPack = (id) => (id === other.identity.packId ? other : installed);
+		});
 		harness.setResponses([...discovery(), ...verification([probe()], verdict())]);
 		const { result, passes } = review(run, { tools: [PROBE_TOOL_NAME] });
 		const review_ = await result;
@@ -249,6 +259,19 @@ describe.runIf(supportsProbeGit)("#1336 native probe in Streamlined verification
 		expect(log.opens).toHaveLength(1);
 		expect(log.opens[0]?.selector).toEqual(SELECTOR);
 		expect(log.opens[0]?.runId).toBe(RUN_ID);
+		const plan = log.opens[0];
+		expect(log.records).toEqual([
+			{
+				principal: run.admission.policy.principal,
+				projectId: "volt",
+				packId: "portable",
+				policyDigest: run.admission.policy.digest,
+				planDigest: plan.digest,
+				nonces: plan.nonces,
+				recipeId: SELECTOR.recipe,
+				fixtureSetId: SELECTOR.fixture,
+			},
+		]);
 		expect(log.runs.map(({ side }) => side)).toEqual(["base", "head"]);
 		const [base, head] = log.runs.map(({ files }) => files.find((file) => file.role === "subject"));
 		expect(base?.content.toString("utf8")).toBe(BASE);
