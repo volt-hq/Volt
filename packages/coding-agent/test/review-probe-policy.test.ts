@@ -9,7 +9,9 @@ describe("native review host policy", () => {
 	it("binds the exact tuple, separate consent and directory identities without sharing mutable pins", () => {
 		const { host, project, installed } = probeHost(root, trust);
 		const policy = resolveProbePolicy(host, "local", root, trust);
-		expect(policy?.permissions).toEqual([{ ...project.allow[0], manifestSha256: installed.identity.manifestSha256 }]);
+		expect(policy?.permissions).toEqual([
+			{ ...installed.catalog[0], ...project.allow[0], manifestSha256: installed.identity.manifestSha256 },
+		]);
 		expect(resolveProbePolicy(host, "remote", root, trust)).toBeUndefined();
 		expect(resolveProbePolicy(host, "local", `${root}/src`, trust)).toBeUndefined();
 		expect(resolveProbePolicy(host, "local", root, root)).toBeUndefined();
@@ -21,8 +23,12 @@ describe("native review host policy", () => {
 		project.root.fileId = "f";
 		installed.catalog[0].recipeId = "changed";
 		expect(policy?.root.fileId).toBe("1");
+		installed.catalog[0].approval.subject = "Changed";
 		expect(policy?.permissions[0].recipeId).toBe("swift-decode");
+		expect(policy?.permissions[0].approval.subject).toBe("ProviderRecord");
 		expect(Object.isFrozen(policy?.permissions[0])).toBe(true);
+		expect(Object.isFrozen(policy?.permissions[0].approval)).toBe(true);
+		expect(Object.isFrozen(policy?.permissions[0].cases.primary)).toBe(true);
 	});
 
 	it("matches Git's Windows checkout spelling without relaxing the native pins", () => {
@@ -133,6 +139,24 @@ describe("native review host policy", () => {
 			"unknown fixture",
 			({ project }) => {
 				project.allow[0].fixtureSetId = "other";
+			},
+		],
+		[
+			"duplicate catalog recipe",
+			({ installed }) => {
+				installed.catalog.push(structuredClone(installed.catalog[0]));
+			},
+		],
+		[
+			"approval for another recipe",
+			({ installed }) => {
+				installed.catalog[0].approval.recipe = "other";
+			},
+		],
+		[
+			"approval for another fixture",
+			({ installed }) => {
+				installed.catalog[0].approval.fixture = "other";
 			},
 		],
 		[

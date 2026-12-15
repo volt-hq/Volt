@@ -780,6 +780,7 @@ export function reviewSnapshotToolGuidelines(
 	commandCapable: boolean,
 	contextRequired: boolean,
 	replay = false,
+	probe = false,
 ): string[] {
 	return [
 		...(contextRequired
@@ -793,8 +794,10 @@ export function reviewSnapshotToolGuidelines(
 		"Every review path is a canonical byte-preserving reference. Copy path/previousPath values from the snapshot tools into other tools and finding anchors without decoding %HH escapes. Display labels are not paths. Run-scope globs match these references. Checkout filenames belong to a different boundary.",
 		commandCapable
 			? "Optional command tools run in a disposable checkout of the captured head tree; report command failures rather than assuming the user's live dependencies are present."
-			: replay
-				? "No shell is available. Only replay_regression can run isolated functions. State remaining runtime limits."
-				: "No command-capable tool is available. Verify statically and state runtime checks as residual risk; do not ask for or claim test execution.",
+			: probe
+				? "No shell is available. replay_regression runs isolated JS or erasable TS functions, and probe_regression runs only the host-approved native probes listed in <native_probes>, as advisory evidence. State remaining runtime limits."
+				: replay
+					? "No shell is available. Only replay_regression can run isolated functions. State remaining runtime limits."
+					: "No command-capable tool is available. Verify statically and state runtime checks as residual risk; do not ask for or claim test execution.",
 	];
 }

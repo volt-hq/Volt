@@ -21,7 +21,7 @@ async function active(f: Awaited<ReturnType<typeof probeFixture>>, runId: string
 		settingsManager,
 		sessionManager,
 		modelRegistry,
-	})?.(runId, snapshot);
+	})?.admit(runId, snapshot);
 	if (!admission) throw new Error("Expected a grant");
 	const work = Promise.withResolvers<AbortSignal>();
 	const end = Promise.withResolvers<void>();

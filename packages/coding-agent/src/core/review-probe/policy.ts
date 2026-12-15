@@ -3,6 +3,7 @@ import { posix, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
+import type { ProbeRecipe, ProbeRunner } from "./runner.ts";
 
 const closed = { additionalProperties: false };
 const id = Type.String({ pattern: "^[A-Za-z0-9_-]{1,80}$" });
@@ -54,10 +55,16 @@ export interface ProbeHost {
 	principal(): { platform: "linux" | "darwin"; uid: number } | { platform: "win32"; sid: string };
 	directory(path: string): Directory | undefined;
 	/** Actual verified manifest, installation and eligible catalog, never derived from the policy. */
-	qualifiedPack(packId: string): { identity: Pack; catalog: readonly ProbePermission[] } | undefined;
+	qualifiedPack(packId: string): { identity: Pack; catalog: readonly ProbeRecipe[] } | undefined;
 	now(): number;
 	decisions(): ReadonlyMap<string, boolean>;
+	/** Host-owned absolute Git executable for a probe-eligible capture. */
+	git(): string | undefined;
+	/** The isolated executor. No production host supplies one. */
+	runner(): ProbeRunner | undefined;
 }
+
+export type ProbeGrant = ProbeRecipe & { readonly manifestSha256: string };
 
 export interface ProbePolicy {
 	readonly platform: ReturnType<ProbeHost["principal"]>["platform"];
@@ -65,7 +72,15 @@ export interface ProbePolicy {
 	readonly projectId: string;
 	readonly root: Readonly<Directory>;
 	readonly trust: Readonly<Directory>;
-	readonly permissions: readonly (ProbePermission & { readonly manifestSha256: string })[];
+	readonly permissions: readonly ProbeGrant[];
+}
+
+function deepFreeze<T>(value: T): T {
+	if (value && typeof value === "object") {
+		for (const field of Object.values(value)) deepFreeze(field);
+		Object.freeze(value);
+	}
+	return value;
 }
 
 /** JSON.parse validates syntax but drops duplicate keys. Each colon outside strings must correspond
@@ -175,8 +190,17 @@ export function resolveProbePolicy(
 			if (!pin || !installed || !isDeepStrictEqual(installed.identity, pin)) return;
 			verified.set(choice.packId, installed);
 			expires = Math.min(expires, Date.parse(pin.expires));
-			if (installed.catalog.filter((candidate) => isDeepStrictEqual(candidate, choice)).length !== 1) return;
-			permissions.push(Object.freeze({ ...choice, manifestSha256: pin.manifestSha256 }));
+			const recipes = installed.catalog.filter(
+				(candidate) =>
+					candidate.packId === choice.packId &&
+					candidate.recipeId === choice.recipeId &&
+					candidate.fixtureSetId === choice.fixtureSetId,
+			);
+			if (recipes.length !== 1) return;
+			// Copy the host's descriptor once. The verifier sees and plans against this frozen copy only.
+			const grant: ProbeGrant = deepFreeze({ ...structuredClone(recipes[0]), manifestSha256: pin.manifestSha256 });
+			if (grant.approval.recipe !== choice.recipeId || grant.approval.fixture !== choice.fixtureSetId) return;
+			permissions.push(grant);
 		}
 		const now = host.now();
 		if (!Number.isSafeInteger(now) || now < 0 || now >= expires) return;

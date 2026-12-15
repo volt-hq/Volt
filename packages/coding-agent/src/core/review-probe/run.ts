@@ -10,6 +10,7 @@ export class ProbeRun {
 	readonly signal: AbortSignal = this.controller.signal;
 	private timer?: NodeJS.Timeout;
 	private disposed = false;
+	private claimed = false;
 
 	constructor(admission: ProbeAdmission, work: AbortSignal) {
 		this.admission = admission;
@@ -32,6 +33,18 @@ export class ProbeRun {
 		if (!this.attached() || this.work.aborted || this.admission.revoked.aborted || !this.admission.current())
 			this.revoke();
 		return !this.signal.aborted;
+	}
+
+	/** At most one admitted pair per run, across repairs, concurrent calls and the follow-up round. */
+	get pairClaimed(): boolean {
+		return this.claimed;
+	}
+
+	/** Take the run's only pair slot. A refusal after this still spends it: no retry after admission. */
+	claimPair(): boolean {
+		if (this.claimed || !this.current()) return false;
+		this.claimed = true;
+		return true;
 	}
 
 	/** At verifier exposure check the actual snapshot, not a previously emitted description of it. */
