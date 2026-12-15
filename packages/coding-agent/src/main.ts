@@ -1241,8 +1241,9 @@ export async function main(args: string[], options?: MainOptions) {
 				sessionManager,
 				sessionStartEvent,
 				// A subagent runs with the model and thinking level its log names: its parent's as it started, its
-				// own on a resume. `--model` and `--thinking` select them for the CLI's own conversations.
-				model: subagentContext ? undefined : sessionOptions.model,
+				// own on a resume, and a model the registry does not list as the parent runs it. `--model` and
+				// `--thinking` select them for the CLI's own conversations.
+				model: subagentContext ? subagentContext.unlistedModel : sessionOptions.model,
 				thinkingLevel: subagentContext ? undefined : sessionOptions.thinkingLevel,
 				agentMode: sessionStartEvent ? undefined : sessionOptions.agentMode,
 				scopedModels: sessionOptions.scopedModels,

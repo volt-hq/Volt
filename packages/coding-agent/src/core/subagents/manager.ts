@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import type { AgentAbortSource, AgentMessage, ThinkingLevel, WorkRecord } from "@hansjm10/volt-agent-core";
-import type { DeepReadonly } from "@hansjm10/volt-ai";
+import type { Api, DeepReadonly, Model } from "@hansjm10/volt-ai";
 import { WORK_OUTPUT_MAX_UTF8_BYTES } from "@hansjm10/volt-protocol/work";
 import type { SessionWorktreeDaemon } from "../../daemon/session-worktree.ts";
 import type { AgentSessionEvent, SessionStats } from "../agent-session.ts";
@@ -219,6 +219,11 @@ export interface SubagentWorkBinding {
 	workDirectory?(): string;
 	/** The conversation's scratch directory, which its children nest theirs under. */
 	scratch?(): SessionScratchLocation | undefined;
+	/**
+	 * The object the conversation runs a model as that its registry does not list, such as a custom `--model`
+	 * id; undefined for a listed model or one the conversation does not know.
+	 */
+	unlistedModel?(provider: string, modelId: string): Model<Api> | undefined;
 }
 
 /** How a manager runs one child beyond its start options. */
@@ -1643,6 +1648,7 @@ export class SubagentManager {
 		id: string,
 		definition: SubagentDefinition | undefined,
 		delegationScope: SubagentDelegationScope,
+		unlistedModel: Model<Api> | undefined,
 	): SubagentRuntimeContext {
 		const parentPath = this.subagentContext?.path ?? [];
 		const agentName = definition?.name ?? "subagent";
@@ -1665,6 +1671,7 @@ export class SubagentManager {
 			allowedSubagents: definition?.allowedSubagents ?? [],
 			...(maxSubagentDepth !== undefined ? { maxSubagentDepth } : {}),
 			...(definition?.maxChildAgents !== undefined ? { maxChildAgents: definition.maxChildAgents } : {}),
+			...(unlistedModel === undefined ? {} : { unlistedModel }),
 			...(scratch === undefined
 				? {}
 				: {
@@ -1710,15 +1717,18 @@ export class SubagentManager {
 		let runtime: HostedConversation;
 		try {
 			id = control.resume?.item.workId ?? `sa_${randomUUID()}`;
-			subagentContext = this.createChildSubagentContext(
-				id,
-				definitionOptions?.definition,
-				delegation.scopeLease.scope,
-			);
 			if (sessionManager === undefined) {
 				sessionManager = await this.createDefaultChildSessionManager(cwd);
 				await this.inheritModelSelection(sessionManager);
 			}
+			// The log names its model by provider and id only: one the registry does not list runs as the parent runs it.
+			const namedModel = sessionManager.getConversationState().context.model;
+			subagentContext = this.createChildSubagentContext(
+				id,
+				definitionOptions?.definition,
+				delegation.scopeLease.scope,
+				namedModel ? this.workBinding?.unlistedModel?.(namedModel.provider, namedModel.modelId) : undefined,
+			);
 			managerTransferred = true;
 			runtime = await this.openChild(childHost, {
 				cwd,

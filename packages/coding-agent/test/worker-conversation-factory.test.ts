@@ -914,6 +914,86 @@ export default function (volt) {
 		}
 	});
 
+	it("starts and resumes a TUI conversation's subagent with a custom `--model` id the registry does not list", async () => {
+		const { provider, restore } = writeTwoModelConfig();
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+		try {
+			runtime = await createIrohRemoteAgentRuntime({
+				agentDir,
+				cwd,
+				cli: { ...tuiOptions(), sessionOptions: { provider, model: "custom-model", thinking: "high" } },
+			});
+			const { session } = runtime.conversation;
+			expect(session.modelRegistry.find(provider, "custom-model")).toBeUndefined();
+			expect(session.model).toMatchObject({ provider, id: "custom-model" });
+
+			const manager = session.getSubagentToolManager();
+			if (!(manager instanceof SubagentManager)) throw new Error("expected the runtime to create a SubagentManager");
+			const child = await manager.startByName("scout");
+			try {
+				const childSession = child.conversation.session;
+				expect(child.conversation.modelFallbackMessage).toBeUndefined();
+				expect(childSession.model).toMatchObject({ provider, id: "custom-model" });
+				expect(childSession.thinkingLevel).toBe("high");
+				expect(childSession.sessionManager.getConversationState().context.model).toEqual({
+					provider,
+					modelId: "custom-model",
+				});
+			} finally {
+				await child.dispose();
+			}
+
+			// A resumed child keeps the custom id its own log names.
+			const childRef = child.conversation.session.sessionManager.getSessionRef();
+			if (!childRef) throw new Error("expected a persisted child log");
+			const resumed = await manager.startByName("scout", { sessionManager: await SessionManager.open(childRef) });
+			try {
+				expect(resumed.conversation.modelFallbackMessage).toBeUndefined();
+				expect(resumed.conversation.session.model).toMatchObject({ provider, id: "custom-model" });
+				expect(resumed.conversation.session.thinkingLevel).toBe("high");
+			} finally {
+				await resumed.dispose();
+			}
+		} finally {
+			errorSpy.mockRestore();
+			await runtime?.host.close(runtime.conversation);
+			restore();
+		}
+	});
+
+	it("starts a phone conversation's subagent with a model it selected that the registry does not list", async () => {
+		const { provider, restore } = writeTwoModelConfig();
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+		try {
+			runtime = await createIrohRemoteAgentRuntime({ agentDir, cwd });
+			const { session } = runtime.conversation;
+			const selected = session.modelRegistry.find(provider, "selected-model");
+			if (!selected) throw new Error("expected the selected faux model");
+			await session.setModel({ ...selected, id: "unlisted-model" }, { persistDefault: false });
+			await session.setThinkingLevel("high", { persistDefault: false });
+			expect(session.model).toMatchObject({ provider, id: "unlisted-model" });
+
+			const manager = session.getSubagentToolManager();
+			if (!(manager instanceof SubagentManager)) throw new Error("expected the runtime to create a SubagentManager");
+			const child = await manager.startByName("scout");
+			try {
+				expect(child.conversation.modelFallbackMessage).toBeUndefined();
+				expect(child.conversation.session.model).toMatchObject({ provider, id: "unlisted-model" });
+				expect(child.conversation.session.thinkingLevel).toBe("high");
+			} finally {
+				await child.dispose();
+			}
+		} finally {
+			errorSpy.mockRestore();
+			await runtime?.host.close(runtime.conversation);
+			restore();
+		}
+	});
+
 	it("keeps custom remote tool allowlists strict", async () => {
 		writeRuntimeConfig({});
 		writeToolExtension();

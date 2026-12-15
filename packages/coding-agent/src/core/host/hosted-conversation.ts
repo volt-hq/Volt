@@ -5,6 +5,7 @@
  * queued input, and its managed-worktree pin are fixed until it closes.
  */
 
+import type { Api, Model } from "@hansjm10/volt-ai";
 import { releaseLocalSessionWorktree } from "../../daemon/session-worktree.ts";
 import type { AgentSession } from "../agent-session.ts";
 import type { AgentSessionDiagnostic, AgentSessionServices } from "../agent-session-services.ts";
@@ -49,6 +50,12 @@ export interface SubagentRuntimeContext {
 	maxChildAgents?: number;
 	/** The parent conversation's scratch directory: the child's nests under it. */
 	scratchParent?: SessionScratchLocation;
+	/**
+	 * The model the child's log names, as its parent runs it, when the parent's registry does not list it,
+	 * such as a custom `--model` id. The factory passes it as the child's configured model, so the child runs
+	 * it instead of falling back; the child's own registry resolves every other model its log names.
+	 */
+	unlistedModel?: Model<Api>;
 }
 
 /**
