@@ -360,6 +360,8 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 					services,
 					sessionManager: runtimeOptions.sessionManager,
 					sessionStartEvent: runtimeOptions.sessionStartEvent,
+					// A subagent runs a model its log names that the registry does not list as its parent runs it.
+					model: runtimeOptions.subagentContext?.unlistedModel,
 					// A grant activates every tool it names, so it names `run_code` only where `codeMode.enabled` is on.
 					tools: settingsManager.getCodeModeEnabled() ? tools : tools.filter((name) => name !== "run_code"),
 					allowUnlistedExtensionTools,
@@ -407,8 +409,13 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 					services,
 					sessionManager,
 					sessionStartEvent,
-					model: sessionOptions.model,
-					thinkingLevel: sessionOptions.thinkingLevel,
+					// A subagent runs with the model and thinking level its log names: its parent's as it started, its
+					// own on a resume, and a model the registry does not list as the parent runs it. The TUI's `--model`
+					// and `--thinking` select them for its own conversations.
+					model: runtimeOptions.subagentContext
+						? runtimeOptions.subagentContext.unlistedModel
+						: sessionOptions.model,
+					thinkingLevel: runtimeOptions.subagentContext ? undefined : sessionOptions.thinkingLevel,
 					agentMode: sessionStartEvent ? undefined : sessionOptions.agentMode,
 					scopedModels: sessionOptions.scopedModels,
 					tools: sessionOptions.tools,

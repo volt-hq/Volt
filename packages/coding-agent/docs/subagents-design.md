@@ -193,7 +193,7 @@ A child runtime is a normal Volt runtime with narrowed configuration:
 - **cwd**: default to parent cwd. Remote visible agents use the stream-bound workspace cwd.
 - **Resource loader**: inherit normal user/project resources for the child cwd, subject to project trust.
 - **System prompt**: use Volt's normal base prompt plus the selected agent definition appended as extra context.
-- **Model/thinking**: definition values are requests. Clamp through existing model registry and thinking-level logic.
+- **Model/thinking/Fast mode**: a new child's log starts with the model, thinking level, and Fast mode its parent's log names when the child starts, so the child runs with its parent's current selection instead of the settings defaults or the CLI's `--model`/`--thinking`. A resumed child keeps what its own log names. The log names the model by provider and id only, so when the parent's registry does not list the model a child's log names (a custom `--model` id), the child's factory receives the object the parent runs it as (`SubagentRuntimeContext.unlistedModel`) and configures the child with it instead of falling back. Definition values are requests applied over the inherited selection. Clamp through existing model registry and thinking-level logic.
 - **Tools**: never grant more tools than the parent/host policy allows by default.
 
 Effective tool policy is:

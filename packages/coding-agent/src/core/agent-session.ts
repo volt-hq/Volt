@@ -857,6 +857,8 @@ export class AgentSession {
 			allowedTools: () => this._tools.subagentAllowedTools(),
 			workDirectory: () => this.workDirectory,
 			scratch: () => this._scratch,
+			unlistedModel: (provider, modelId) =>
+				this.modelRegistry.find(provider, modelId) ? undefined : this._modelSettings.findModel(provider, modelId),
 		});
 		if (subagentKind) this._work.register(subagentKind);
 		this._events = new SessionEvents({

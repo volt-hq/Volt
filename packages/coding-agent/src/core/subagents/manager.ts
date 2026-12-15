@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import type { AgentAbortSource, AgentMessage, ThinkingLevel, WorkRecord } from "@hansjm10/volt-agent-core";
-import type { DeepReadonly } from "@hansjm10/volt-ai";
+import type { Api, DeepReadonly, Model } from "@hansjm10/volt-ai";
 import { WORK_OUTPUT_MAX_UTF8_BYTES } from "@hansjm10/volt-protocol/work";
 import type { SessionWorktreeDaemon } from "../../daemon/session-worktree.ts";
 import type { AgentSessionEvent, SessionStats } from "../agent-session.ts";
@@ -146,7 +146,10 @@ export interface SubagentManagerOptions {
 	workspaceName?: string;
 	baseRef?: string;
 	resourceLoader?: ResourceLoader;
-	/** Parent session used to create durable child sessions when start options do not supply one. */
+	/**
+	 * Parent session used to create durable child sessions when start options do not supply one. A child
+	 * session created this way starts with the model, thinking level, and Fast mode the parent runs with.
+	 */
 	parentSessionManager?: SessionManager;
 	/** Maximum tool policy inherited from the parent context. Definition tools are intersected with this list. */
 	allowedTools?: string[];
@@ -216,6 +219,11 @@ export interface SubagentWorkBinding {
 	workDirectory?(): string;
 	/** The conversation's scratch directory, which its children nest theirs under. */
 	scratch?(): SessionScratchLocation | undefined;
+	/**
+	 * The object the conversation runs a model as that its registry does not list, such as a custom `--model`
+	 * id; undefined for a listed model or one the conversation does not know.
+	 */
+	unlistedModel?(provider: string, modelId: string): Model<Api> | undefined;
 }
 
 /** How a manager runs one child beyond its start options. */
@@ -1640,6 +1648,7 @@ export class SubagentManager {
 		id: string,
 		definition: SubagentDefinition | undefined,
 		delegationScope: SubagentDelegationScope,
+		unlistedModel: Model<Api> | undefined,
 	): SubagentRuntimeContext {
 		const parentPath = this.subagentContext?.path ?? [];
 		const agentName = definition?.name ?? "subagent";
@@ -1662,6 +1671,7 @@ export class SubagentManager {
 			allowedSubagents: definition?.allowedSubagents ?? [],
 			...(maxSubagentDepth !== undefined ? { maxSubagentDepth } : {}),
 			...(definition?.maxChildAgents !== undefined ? { maxChildAgents: definition.maxChildAgents } : {}),
+			...(unlistedModel === undefined ? {} : { unlistedModel }),
 			...(scratch === undefined
 				? {}
 				: {
@@ -1707,12 +1717,18 @@ export class SubagentManager {
 		let runtime: HostedConversation;
 		try {
 			id = control.resume?.item.workId ?? `sa_${randomUUID()}`;
+			if (sessionManager === undefined) {
+				sessionManager = await this.createDefaultChildSessionManager(cwd);
+				await this.inheritModelSelection(sessionManager);
+			}
+			// The log names its model by provider and id only: one the registry does not list runs as the parent runs it.
+			const namedModel = sessionManager.getConversationState().context.model;
 			subagentContext = this.createChildSubagentContext(
 				id,
 				definitionOptions?.definition,
 				delegation.scopeLease.scope,
+				namedModel ? this.workBinding?.unlistedModel?.(namedModel.provider, namedModel.modelId) : undefined,
 			);
-			sessionManager ??= await this.createDefaultChildSessionManager(cwd);
 			managerTransferred = true;
 			runtime = await this.openChild(childHost, {
 				cwd,
@@ -2255,6 +2271,21 @@ export class SubagentManager {
 	}
 
 	/**
+	 * Start a new child's log with the model, thinking level, and Fast mode the parent conversation runs
+	 * with now, as its log names them: the child runs with its parent's selection, not the defaults of a new
+	 * conversation. A definition's `model` and `thinking` apply over it. A log a start supplies, such as a
+	 * resumed child's, keeps its own.
+	 */
+	private async inheritModelSelection(child: SessionManager): Promise<void> {
+		const parent = this.parentSessionManager?.getConversationState().context;
+		// A parent that names no model selected nothing to inherit.
+		if (!parent?.model) return;
+		await child.logWriter.appendModelChange(parent.model.provider, parent.model.modelId);
+		await child.logWriter.appendThinkingLevelChange(parent.thinkingLevel);
+		if (parent.fastMode) await child.logWriter.appendFastModeChange(true);
+	}
+
+	/**
 	 * Recover the runs of earlier processes into the registry from the
 	 * conversation's `subagent` work and, through each child's locator, the
 	 * child logs' (root manager only: descendants share the root registry).
@@ -2485,7 +2516,7 @@ export class SubagentManager {
 		}
 
 		if (thinkingLevel) {
-			runtime.session.setThinkingLevel(thinkingLevel, { persistDefault: false });
+			await runtime.session.setThinkingLevel(thinkingLevel, { persistDefault: false });
 		}
 	}
 

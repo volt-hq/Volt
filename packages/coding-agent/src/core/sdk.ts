@@ -696,7 +696,12 @@ async function createAgentSessionWithTrackedResources(
 	};
 	// Persist explicit startup overrides and fill any policy dimensions that were
 	// absent from setup-only sessions (for example a pre-seeded Fast policy).
-	if (model && (options.model !== undefined || existingSession.model === null)) {
+	// A model the branch already names needs no second entry.
+	if (
+		model &&
+		(options.model !== undefined || existingSession.model === null) &&
+		(existingSession.model?.provider !== model.provider || existingSession.model.modelId !== model.id)
+	) {
 		await sessionManager.logWriter.appendModelChange(model.provider, model.id);
 	}
 	if (options.thinkingLevel !== undefined || !hasThinkingEntry) {
