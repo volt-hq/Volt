@@ -33,6 +33,7 @@ import type {
 } from "../types.ts";
 import { shortHash } from "../utils/hash.ts";
 import { sanitizeSurrogates } from "../utils/sanitize-unicode.ts";
+import { openingControl } from "./provider-prefix.ts";
 import { transformMessages } from "./transform-messages.ts";
 
 // =============================================================================
@@ -178,8 +179,12 @@ export function convertResponsesMessages<TApi extends Api>(
 		});
 	}
 
+	// The first user message ends the implicit cache prefix. Later updates stay at their anchors.
+	const opening = openingControl(options?.prefix, transformedMessages);
+	if (opening) messages.push({ role, content: sanitizeSurrogates(opening.instructions) });
+
 	let msgIndex = 0;
-	let controlIndex = 0;
+	let controlIndex = opening ? 1 : 0;
 	for (const [index, msg] of transformedMessages.entries()) {
 		const control = options?.prefix?.controls[controlIndex];
 		if (control?.before === index) {

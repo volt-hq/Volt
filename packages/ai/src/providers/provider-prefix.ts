@@ -59,6 +59,14 @@ export function unsupportedControl(status: number | undefined, payload: unknown,
 	);
 }
 
+/** Only opening guidance can precede the first user without crossing a reply or tool result.
+ * Keep no-tool controls inline: Claude must withdraw its one non-deferred tool there. */
+export function openingControl(prefix: ProviderPrefix | undefined, messages: Context["messages"]) {
+	const first = prefix?.controls[0];
+	if (!first?.active.length || first.before === 0) return undefined;
+	return messages.slice(0, first.before).every((message) => message.role === "user") ? first : undefined;
+}
+
 /** The catalog, controls and selector form one unit. Never send a partial projection. */
 export function usablePrefix(
 	model: Model<string>,
