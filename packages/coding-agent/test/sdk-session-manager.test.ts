@@ -517,6 +517,47 @@ describe("createAgentSession session manager defaults", () => {
 		expect(modelChanges).toEqual([`${staleModel.provider}/${staleModel.id}`, `${fallback.provider}/${fallback.id}`]);
 	});
 
+	it("records a configured startup model only when the branch does not already name it", async () => {
+		const faux = createFauxProvider({ models: [{ id: "configured-model" }, { id: "other-model" }] });
+		const configured = faux.getModel("configured-model")!;
+		const other = faux.getModel("other-model")!;
+		const authStorage = AuthStorage.inMemory();
+		authStorage.setRuntimeApiKey(configured.provider, "faux-key");
+		const modelRegistry = ModelRegistry.inMemory(authStorage);
+		modelRegistry.registerProvider(configured.provider, {
+			baseUrl: configured.baseUrl,
+			apiKey: "faux-key",
+			api: faux.api,
+			models: faux.models,
+		});
+		const modelChangesAfterStart = async (logged: typeof configured | undefined) => {
+			const sessionManager = SessionManager.inMemory(cwd);
+			if (logged) await sessionManager.logWriter.appendModelChange(logged.provider, logged.id);
+			await sessionManager.logWriter.appendMessage({ role: "user", content: "earlier work", timestamp: Date.now() });
+			const { session } = await createAgentSession({
+				cwd,
+				agentDir,
+				authStorage,
+				modelRegistry,
+				model: configured,
+				settingsManager: SettingsManager.inMemory(),
+				resourceLoader: createTestResourceLoader(),
+				sessionManager,
+				disableMcp: true,
+				noTools: "all",
+			});
+			sessions.push(session);
+			return session.sessionManager
+				.getBranch()
+				.filter((entry) => entry.type === "model_change")
+				.map((entry) => entry.modelId);
+		};
+
+		expect(await modelChangesAfterStart(configured)).toEqual([configured.id]);
+		expect(await modelChangesAfterStart(other)).toEqual([other.id, configured.id]);
+		expect(await modelChangesAfterStart(undefined)).toEqual([configured.id]);
+	});
+
 	it("uses scoped-model bootstrap when Fast mode is pre-seeded for a new session", async () => {
 		const faux = createFauxProvider({
 			models: [
