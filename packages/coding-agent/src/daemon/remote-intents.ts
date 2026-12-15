@@ -84,7 +84,8 @@ import { getRegisteredWorkingDirectoryForWorktree, getWorktreesRootSpellings } f
 
 type SessionListItem = Static<typeof RpcSessionListItemSchema>;
 type SessionChangeContext = Static<typeof RpcSessionChangeContextSchema>;
-export type RemoteSessionRuntimeState = NonNullable<SessionListItem["runtimeState"]>;
+/** Whether a client is on a session a worker hosts, and whether it runs. */
+export type RemoteSessionRuntime = Required<Pick<SessionListItem, "runtimeState" | "runtimeActivity">>;
 
 /** Longest session title a device is sent, in Unicode scalars. */
 const SESSION_TITLE_MAX_SCALARS = 160;
@@ -119,8 +120,8 @@ export interface RemoteIntentHost {
 		worktreeId: string | undefined,
 		signal?: AbortSignal,
 	): Promise<ExtensionInventory>;
-	/** Whether a client is on each session a worker of the workspace hosts. */
-	listRuntimeStates?(workspaceName: string): ReadonlyMap<string, RemoteSessionRuntimeState>;
+	/** Whether a client is on each session a worker of the workspace hosts, and whether it runs. */
+	listRuntimeStates?(workspaceName: string): ReadonlyMap<string, RemoteSessionRuntime>;
 	/** The daemon's change and pull request association of a session. */
 	getChangeContext?(
 		workspaceName: string,
@@ -293,8 +294,8 @@ function timestamp(value: string | Date): string {
  * The sessions of the stream's workspace, newest first: the stored sessions
  * it owns, wherever under it or its worktrees they were started
  * (`currentId` the stream's own), the worktree each is in or bound to,
- * whether a worker hosts it with a client on it, and the daemon's change
- * association.
+ * whether a worker hosts it with a client on it and whether it runs, and the
+ * daemon's change association.
  */
 export async function listRemoteWorkspaceSessions(
 	host: Pick<
@@ -371,9 +372,11 @@ export async function listRemoteWorkspaceSessions(
 		// Worktree attribution is best-effort; the session list stays authoritative.
 	}
 	try {
-		for (const [sessionId, runtimeState] of host.listRuntimeStates?.(workspace.name) ?? []) {
+		for (const [sessionId, runtime] of host.listRuntimeStates?.(workspace.name) ?? []) {
 			const session = sessions.get(sessionId);
-			if (session) session.item.runtimeState = runtimeState;
+			if (!session) continue;
+			session.item.runtimeState = runtime.runtimeState;
+			session.item.runtimeActivity = runtime.runtimeActivity;
 		}
 	} catch {
 		// Runtime presence is best-effort.

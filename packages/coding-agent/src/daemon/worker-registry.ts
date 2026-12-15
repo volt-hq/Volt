@@ -103,6 +103,12 @@ export const EXCLUSIVE_WORKER_RETENTION_MS = 10_000;
 
 export type WorkerState = "starting" | "live" | "retiring";
 
+/** A hosted session as the `sessions` query reports it (`runtimeState`, `runtimeActivity`). */
+export interface WorkerSessionRuntime {
+	readonly runtimeState: "attached" | "detached";
+	readonly runtimeActivity: "running" | "idle";
+}
+
 /** The registry key of an open. */
 export interface WorkerOpenKey {
 	readonly workspaceName: string;
@@ -1627,20 +1633,27 @@ export class WorkerRegistry {
 	}
 
 	/**
-	 * Every session a registered worker of `workspaceName` hosts, and whether
-	 * a client is on it (`sessions[].runtimeState`, D18): `attached` while a
-	 * relayed stream of it is offered or open, or its worker or top-level
-	 * conversation is still starting; `detached` otherwise.
+	 * Every session a registered worker of `workspaceName` hosts, whether a
+	 * client is on it (`sessions[].runtimeState`, D18), and whether it runs
+	 * (`sessions[].runtimeActivity`). `attached` while a relayed stream of it
+	 * is offered or open, or its worker or top-level conversation is still
+	 * starting; `detached` otherwise. `running` while the worker last reported
+	 * it active (`worker_activity`, or a refused close or stop), the set whose
+	 * members keep their group's retention TTL from running; `idle` otherwise,
+	 * including while it starts, before the worker reported it.
 	 */
-	runtimeStates(workspaceName: string): Map<string, "attached" | "detached"> {
-		const states = new Map<string, "attached" | "detached">();
+	runtimeStates(workspaceName: string): Map<string, WorkerSessionRuntime> {
+		const states = new Map<string, WorkerSessionRuntime>();
 		for (const record of this.workers.values()) {
 			if (record.workspaceName !== workspaceName) continue;
 			const streamed = new Set([...record.attachments.values()].map((attachment) => attachment.sessionId));
 			for (const sessionId of record.hosts.keys()) {
 				const starting =
 					record.state === "starting" || this.topOf(record, sessionId)?.conversation.state === "opening";
-				states.set(sessionId, starting || streamed.has(sessionId) ? "attached" : "detached");
+				states.set(sessionId, {
+					runtimeState: starting || streamed.has(sessionId) ? "attached" : "detached",
+					runtimeActivity: record.active.has(sessionId) ? "running" : "idle",
+				});
 			}
 		}
 		return states;

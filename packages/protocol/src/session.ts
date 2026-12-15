@@ -88,6 +88,15 @@ export const RpcSessionListItemSchema = Type.Object(
 		 * starting, `detached` while it runs with none; absent when no worker hosts it.
 		 */
 		runtimeState: Type.Optional(stringEnum(["attached", "detached"])),
+		/**
+		 * Whether the session runs now (daemon hosts only; present exactly when
+		 * `runtimeState` is): `running` while its worker last reported it active
+		 * (a turn or other operation holds it, work runs, or an operation holds
+		 * it open: the check that stops a detached conversation's retention
+		 * timer), `idle` otherwise, including while its worker or top-level
+		 * conversation is still starting and has not reported it active.
+		 */
+		runtimeActivity: Type.Optional(stringEnum(["running", "idle"])),
 		/** The daemon-managed worktree the session is bound to. */
 		worktreeId: Type.Optional(Type.String()),
 		/** The session's working directory relative to its workspace or worktree root; absent at the root. */
