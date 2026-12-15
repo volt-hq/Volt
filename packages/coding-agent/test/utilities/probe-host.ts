@@ -3,7 +3,13 @@ import { createHash } from "node:crypto";
 import { posix, win32 } from "node:path";
 import type { ProbePlan } from "../../src/core/review-probe/plan.ts";
 import type { ProbeHost } from "../../src/core/review-probe/policy.ts";
-import type { ProbeInputFile, ProbePair, ProbeRefusal, ProbeRunner } from "../../src/core/review-probe/runner.ts";
+import {
+	type ProbeInputFile,
+	type ProbePair,
+	type ProbeRefusal,
+	type ProbeRunner,
+	probeOpenRecord,
+} from "../../src/core/review-probe/runner.ts";
 import type { ReviewSnapshotSide } from "../../src/core/review-snapshot.ts";
 
 /** The approved subject of the synthetic Swift recipe. */
@@ -82,13 +88,15 @@ export function fakeProbeRunner() {
 	};
 	const log = {
 		opens: [] as ProbePlan[],
+		records: [] as ReturnType<typeof probeOpenRecord>[],
 		runs: [] as { side: ReviewSnapshotSide; files: readonly ProbeInputFile[] }[],
 		finishes: 0,
 	};
 	const runner: ProbeRunner = {
-		async open(plan, signal) {
+		async open(plan, signal, identity) {
 			signal.throwIfAborted();
 			log.opens.push(plan);
+			log.records.push(probeOpenRecord(plan, identity));
 			if (script.refuse) return { refused: script.refuse };
 			const pair: ProbePair = {
 				async run(side, files, sideSignal) {

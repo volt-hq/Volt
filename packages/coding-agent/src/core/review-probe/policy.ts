@@ -3,7 +3,7 @@ import { posix, win32 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { type Static, Type } from "typebox";
 import { Check } from "typebox/value";
-import type { ProbeRecipe, ProbeRunner } from "./runner.ts";
+import type { ProbeOpenIdentity, ProbeRecipe, ProbeRunner } from "./runner.ts";
 
 const closed = { additionalProperties: false };
 const id = Type.String({ pattern: "^[A-Za-z0-9_-]{1,80}$" });
@@ -67,6 +67,7 @@ export interface ProbeHost {
 export type ProbeGrant = ProbeRecipe & { readonly manifestSha256: string };
 
 export interface ProbePolicy {
+	readonly principal: ProbeOpenIdentity["principal"];
 	readonly platform: ReturnType<ProbeHost["principal"]>["platform"];
 	readonly digest: string;
 	readonly projectId: string;
@@ -206,6 +207,7 @@ export function resolveProbePolicy(
 		if (!Number.isSafeInteger(now) || now < 0 || now >= expires) return;
 		return Object.freeze({
 			platform: principal.platform,
+			principal: Object.freeze("uid" in policy ? { uid: policy.uid } : { sid: policy.sid }),
 			digest: createHash("sha256").update(bytes).digest("hex"),
 			projectId: match.projectId,
 			root: Object.freeze(match.root),
