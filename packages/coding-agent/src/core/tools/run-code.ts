@@ -179,7 +179,8 @@ const SHELL = `Write shell commands with String.raw\`...\` and $VAR instead of \
 const RESULT_SHAPES = new Map([
 	[
 		"bash",
-		"Promise<{ output: string; exitCode: number | null; truncated: boolean; fullOutputPath?: string }>, resolving for any exit code",
+		// A script needs the command's result, so a nested command cannot move to a job (section 5.6).
+		"Promise<{ output: string; exitCode: number | null; truncated: boolean; fullOutputPath?: string }>, resolving for any exit code. A command silent for its stallTimeout is killed and rejects instead of moving to a background job, and background: true is refused; run long or quiet commands with a direct bash call.",
 	],
 	["read", "Promise<string | ImageRef>"],
 	["image_gen", "Promise<ImageRef>"],

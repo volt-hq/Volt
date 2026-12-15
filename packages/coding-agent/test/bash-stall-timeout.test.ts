@@ -146,9 +146,27 @@ describe("moving a silent foreground command to a background job", () => {
 		expect(text(result)).toContain(
 			`Command produced no output for 1 seconds and is still running as background job ${job.id}.`,
 		);
+		expect(text(result)).toContain("it has no timeout");
 		const [final] = (await jobs.wait([job.id])).results;
 		expect(final.status).toBe("completed");
 		expect(final.output).toContain("started\ndone");
+	}, 20000);
+
+	test("a moved command still ends at its wall-clock timeout, and the handoff says so", async () => {
+		const { jobs, tool } = await jobCapableBash();
+		const result = await tool.execute(
+			"move-timeout",
+			{ command: "sleep 30", stallTimeout: 1, timeout: 3 },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const job = jobOfDetails(result.details);
+		if (!job) throw new Error("Expected the call to name a job");
+		expect(text(result)).toContain("3-second timeout");
+		const [final] = (await jobs.wait([job.id])).results;
+		expect(final.status).toBe("failed");
+		expect(final.output).toBe("Command timed out after 3 seconds");
 	}, 20000);
 
 	test("the job, not the call, controls a moved command", async () => {

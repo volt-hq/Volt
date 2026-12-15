@@ -22,7 +22,10 @@ import { wrapToolDefinition } from "./tool-definition-wrapper.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, type TruncationResult } from "./truncate.ts";
 
 /**
- * Seconds of silence after which a command is presumed hung and killed.
+ * Seconds of silence after which a command the call waits for is presumed hung.
+ * The call stops waiting then: the command moves to a background job when one
+ * can take it, or is killed. A command a job already runs is never stopped for
+ * silence; its timeout bounds it.
  *
  * A wall-clock limit is a poor hang detector: it has to be set higher than the
  * command's legitimate runtime, so the gap between "hung" and "killed" is pure
@@ -40,11 +43,12 @@ const DEFAULT_STALL_TIMEOUT_SECONDS = 300;
 const MAX_TIMEOUT_SECONDS = 3600;
 
 /**
- * Called when a command went silent for its stall deadline. Resolves whether a
- * background job runs it from then on: a foreground command moves into one, and
- * a job's command stays. A command that no job runs is killed as hung.
+ * Called when a command went silent for its stall deadline, with its wall-clock
+ * timeout in seconds, if any. Resolves whether a background job runs it from
+ * then on: a foreground command moves into one, and a job's command stays. A
+ * command that no job runs is killed as hung.
  */
-export type BashStallMove = (silentSeconds: number) => Promise<boolean>;
+export type BashStallMove = (silentSeconds: number, timeoutSeconds: number | undefined) => Promise<boolean>;
 
 const stallMoveContext = new AsyncLocalStorage<BashStallMove>();
 
@@ -52,6 +56,19 @@ const stallMoveContext = new AsyncLocalStorage<BashStallMove>();
 export function withBashStallMove<T>(move: BashStallMove, execute: () => Promise<T>): Promise<T> {
 	return stallMoveContext.run(move, execute);
 }
+
+/** What the bash tool runs and returns, shared by its description with and without background jobs. */
+const BASH_OUTPUT_DESCRIPTION = `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, the full output is saved to a temp file. Do not pipe output through tail, head, or sort just to shorten it: they print nothing until the command exits, so a long command looks silent.`;
+
+/** The bash description when a silent foreground command can move to a background job; the jobs wrapper uses it instead of the tool's own. */
+export const BASH_JOBS_DESCRIPTION = `${BASH_OUTPUT_DESCRIPTION} When a command the call waits for produces no output for its stallTimeout (${DEFAULT_STALL_TIMEOUT_SECONDS}s by default), the call stops waiting: the command keeps running as a background job and the result names it, or, when no job can take it, it is killed as hung. Silence never stops a command running as a job, whether it moved there or started with background: true; only its timeout, a cancellation, or the end of the session does, so give a command that could hang without output a timeout.`;
+
+/** The bash `timeout` parameter when a command can run as a background job; the jobs wrapper uses it instead of the tool's own. */
+export const bashJobsTimeoutParameter = Type.Optional(
+	Type.Number({
+		description: `Overall wall-clock limit in seconds (max ${MAX_TIMEOUT_SECONDS}); the command is killed when it passes. The call does not need it to stop waiting on a hang, since silence ends the wait (see stallTimeout), but it is the only automatic limit on a command running as a background job, including one that moved there after going silent.`,
+	}),
+);
 
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
@@ -315,7 +332,7 @@ export function createBashToolDefinition(
 	return {
 		name: "bash",
 		label: "bash",
-		description: `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, the full output is saved to a temp file. Do not pipe output through tail, head, or sort just to shorten it: they print nothing until the command exits, so a long command looks silent. A command the call waits for is killed as hung after ${DEFAULT_STALL_TIMEOUT_SECONDS}s without output, so it does not need a large timeout to be safe.`,
+		description: `${BASH_OUTPUT_DESCRIPTION} A command the call waits for is killed as hung after ${DEFAULT_STALL_TIMEOUT_SECONDS}s without output, so it does not need a large timeout to be safe.`,
 		promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
 		promptGuidelines: msysShell ? [...BASH_GUIDELINES, MSYS_PATH_CONVERSION_GUIDELINE] : [...BASH_GUIDELINES],
 		parameters: bashSchema,
@@ -417,7 +434,7 @@ export function createBashToolDefinition(
 			const stalled = async () => {
 				if (moveOnStall) {
 					moving = true;
-					moved = await moveOnStall(stallSeconds).catch(() => false);
+					moved = await moveOnStall(stallSeconds, wallTimeout).catch(() => false);
 					moving = false;
 					if (moved) return;
 				}
