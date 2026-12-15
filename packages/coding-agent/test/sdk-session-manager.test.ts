@@ -22,9 +22,9 @@ import { createTestResourceLoader } from "./utilities.ts";
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==";
 
-function codexToken(): string {
+function codexToken(accountId = "account-123"): string {
 	const payload = Buffer.from(
-		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "account-123" } }),
+		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
 	).toString("base64url");
 	return `header.${payload}.signature`;
 }
@@ -270,6 +270,55 @@ describe("createAgentSession session manager defaults", () => {
 		expect((thrown as AggregateError).errors).toEqual([setupError, cleanupError]);
 		// Let test cleanup close the manager for real.
 		closePersistence.mockRestore();
+	});
+
+	it("shares only Codex subscription routing within a project and account over SSE", async () => {
+		const requests: { headers: Headers; key: unknown }[] = [];
+		vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+			requests.push({ headers: new Headers(init.headers), key: JSON.parse(String(init.body)).prompt_cache_key });
+			const event = { type: "response.completed", response: { id: "mock-response", status: "completed" } };
+			return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+		const other = join(tempDir, "other");
+		mkdirSync(other);
+		async function send(directory: string, projectCwd: string, accountId: string, oauth = true) {
+			const access = codexToken(accountId);
+			const authStorage = AuthStorage.inMemory({
+				"openai-codex": oauth
+					? { type: "oauth", accountId, access, refresh: "mock", expires: Date.now() + 3600000 }
+					: { type: "api_key", key: access },
+			});
+			const { session } = await createAgentSession({
+				cwd: directory,
+				projectCwd,
+				agentDir,
+				model: getModel("openai-codex", "gpt-6.3-astra")!,
+				authStorage,
+				modelRegistry: ModelRegistry.inMemory(authStorage),
+				settingsManager: SettingsManager.inMemory({ transport: "sse", retry: { enabled: false } }),
+				resourceLoader: createTestResourceLoader(),
+				sessionManager: SessionManager.inMemory(directory),
+				disableMcp: true,
+			});
+			sessions.push(session);
+			await session.prompt("hello");
+			expect(requests).toHaveLength(1);
+			const { headers, key } = requests.pop()!;
+			expect(key).toBe(session.sessionId);
+			expect(headers.get("x-client-request-id")).toBe(session.sessionId);
+			const route = headers.get("session-id");
+			if (oauth) expect(route).not.toBe(session.sessionId);
+			else expect(route).toBe(session.sessionId);
+			return route;
+		}
+		const route = await send(cwd, cwd, "first-account");
+		expect(route).toMatch(/^[a-f0-9-]{36}$/);
+		expect(await send(other, realpathSync(cwd), "first-account")).toBe(route);
+		expect(await send(cwd, other, "first-account")).not.toBe(route);
+		expect(await send(cwd, cwd, "second-account")).not.toBe(route);
+		await send(cwd, cwd, "first-account", false);
 	});
 
 	it("uses agentDir and session identity for generated image artifacts", async () => {

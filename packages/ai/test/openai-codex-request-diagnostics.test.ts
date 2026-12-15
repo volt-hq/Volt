@@ -240,7 +240,9 @@ function mockTransports(
 
 	const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
 		const url = input.toString();
-		if (url !== endpoint) throw new Error(`Unexpected mocked endpoint: ${url}`);
+		if (url !== endpoint && url !== "https://chatgpt.com/backend-api/codex/responses") {
+			throw new Error(`Unexpected mocked endpoint: ${url}`);
+		}
 		if (typeof init?.body !== "string") throw new Error("Expected serialized SSE request body");
 		sseRequests.push({ url, headers: new Headers(init.headers), method: init.method });
 		sseBodies.push(JSON.parse(init.body) as SentBody);
@@ -259,6 +261,92 @@ function mockTransports(
 	vi.stubGlobal("fetch", fetchMock);
 	return { websocketBodies, sseBodies, sseBodyJson, websocketConnections, sseRequests, fetchMock };
 }
+
+describe("Codex workspace cache routing", () => {
+	const direct = { ...model, baseUrl: "https://chatgpt.com/backend-api" };
+	const scoped = { ...options, metadata: { codexCacheWorkspace: hash("workspace") } };
+
+	it("shares the route but keeps socket continuations, request IDs and cache keys per conversation", async () => {
+		const mock = mockTransports();
+		const other = { ...scoped, sessionId: "other-session" };
+		const initial = context();
+		const first = await streamOpenAICodexResponses(direct, initial, scoped).result();
+		const second = await streamOpenAICodexResponses(direct, initial, other).result();
+		await streamOpenAICodexResponses(direct, appendReply(initial, first), scoped).result();
+		await streamOpenAICodexResponses(direct, appendReply(initial, second), other).result();
+
+		expect(mock.websocketConnections).toHaveLength(2);
+		const [a, b] = mock.websocketConnections.map((connection) => connection.headers!);
+		expect(a["session-id"]).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-8[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
+		expect(b["session-id"]).toBe(a["session-id"]);
+		expect([a["x-client-request-id"], b["x-client-request-id"]]).toEqual([sessionId, other.sessionId]);
+		expect(mock.websocketBodies.map((body) => body.prompt_cache_key)).toEqual([
+			sessionId,
+			other.sessionId,
+			sessionId,
+			other.sessionId,
+		]);
+		expect(mock.websocketBodies.map((body) => body.previous_response_id)).toEqual([
+			undefined,
+			undefined,
+			first.responseId,
+			second.responseId,
+		]);
+		expect(JSON.stringify(onlyRequestDiagnostic(first))).not.toContain(a["session-id"]);
+		expect(JSON.stringify(mock.websocketBodies)).not.toContain(scoped.metadata.codexCacheWorkspace);
+	});
+
+	it("keeps the same route and conversation ID on WebSocket to SSE fallback", async () => {
+		const mock = mockTransports({ failWebSocketSend: true });
+		const result = await streamOpenAICodexResponses(direct, context(), scoped).result();
+		expect(result.stopReason).toBe("stop");
+		const headers = mock.sseRequests[0].headers;
+		expect(headers.get("session-id")).toBe(mock.websocketConnections[0].headers!["session-id"]);
+		expect(headers.get("session-id")).not.toBe(sessionId);
+		expect(headers.get("x-client-request-id")).toBe(sessionId);
+		expect(mock.sseBodies[0].prompt_cache_key).toBe(sessionId);
+	});
+
+	it("starts a new socket without a continuation when the resolved account changes", async () => {
+		const mock = mockTransports();
+		const initial = context();
+		const first = await streamOpenAICodexResponses(direct, initial, scoped).result();
+		const payload = { "https://api.openai.com/auth": { chatgpt_account_id: "other-account" } };
+		const second = await streamOpenAICodexResponses(direct, appendReply(initial, first), {
+			...scoped,
+			apiKey: `fake.${Buffer.from(JSON.stringify(payload)).toString("base64")}.signature`,
+		}).result();
+		expect(second.stopReason).toBe("stop");
+		expect(mock.websocketConnections).toHaveLength(2);
+		const [a, b] = mock.websocketConnections.map((connection) => connection.headers!);
+		expect(b["session-id"]).not.toBe(a["session-id"]);
+		expect(mock.websocketBodies[1].previous_response_id).toBeUndefined();
+	});
+
+	it("keeps conversation routing when the workspace digest is invalid or hashing is unavailable", async () => {
+		const mock = mockTransports();
+		await streamOpenAICodexResponses(direct, context(), {
+			...options,
+			transport: "sse",
+			metadata: { codexCacheWorkspace: "not-a-digest" },
+		}).result();
+		vi.stubGlobal("crypto", undefined);
+		await streamOpenAICodexResponses(direct, context(), { ...scoped, transport: "sse" }).result();
+		expect(mock.sseRequests.map(({ headers }) => headers.get("session-id"))).toEqual([sessionId, sessionId]);
+	});
+
+	it("does not apply the workspace route to custom endpoints or requests with caching disabled", async () => {
+		const mock = mockTransports();
+		await streamOpenAICodexResponses(model, context(), { ...scoped, transport: "sse" }).result();
+		expect(mock.sseRequests[0].headers.get("session-id")).toBe(sessionId);
+		for (let i = 0; i < 2; i++) {
+			await streamOpenAICodexResponses(direct, context(), { ...scoped, cacheRetention: "none" }).result();
+		}
+		const [a, b] = mock.websocketConnections.map((connection) => connection.headers!);
+		expect(a["session-id"]).not.toBe(b["session-id"]);
+		expect(mock.websocketBodies.map((body) => body.prompt_cache_key)).toEqual([undefined, undefined]);
+	});
+});
 
 describe("Codex redacted request diagnostics", () => {
 	it.each(["sse", 0, 1, 4] as const)("recovers from pre-acceptance validation only: %s", async (rejectAt) => {

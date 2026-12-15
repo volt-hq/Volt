@@ -168,7 +168,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 		ResponsesStop,
 		ResponsesUsageReport
 	>({
-		buildRequest({ model, context, options, fragments }) {
+		async buildRequest({ model, context, options, fragments }) {
 			const apiKey = options.apiKey;
 			if (!apiKey) throw missingApiKeyError(model.provider);
 
@@ -179,14 +179,18 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			// Cached WebSocket continuation removes only a verified prefix already present in model context.
 			const payload = buildRequestBody(model, context, { ...options, sessionId: cacheSessionId });
 			const projected = payload.tool_choice !== "auto";
-			const websocketRequestId = cacheSessionId || createCodexRequestId();
-			const sseHeaders = buildSSEHeaders(model.headers, options.headers, accountId, apiKey, cacheSessionId);
+			// ChatGPT routes on session-id. Keep the body key, client request ID and socket ownership per conversation.
+			const routeId = cacheSessionId
+				? await codexCacheRoute(model, accountId, options.metadata?.codexCacheWorkspace)
+				: undefined;
+			const sseHeaders = buildSSEHeaders(model.headers, options.headers, accountId, apiKey, cacheSessionId, routeId);
 			const websocketHeaders = buildWebSocketHeaders(
 				model.headers,
 				options.headers,
 				accountId,
 				apiKey,
-				websocketRequestId,
+				cacheSessionId || createCodexRequestId(),
+				routeId,
 			);
 			const idleTimeoutMs = normalizeTimeoutMs(options.timeoutMs);
 			const websocketConnectTimeoutMs = normalizeTimeoutMs(options.websocketConnectTimeoutMs);
@@ -668,6 +672,7 @@ interface CachedWebSocketContinuationState {
 
 interface CachedWebSocketConnection {
 	socket: WebSocketLike;
+	routeId: string | null;
 	busy: boolean;
 	idleTimer?: ReturnType<typeof setTimeout>;
 	continuation?: CachedWebSocketContinuationState;
@@ -953,13 +958,15 @@ async function acquireWebSocket(
 		};
 	}
 
+	// Handshake headers cannot change on a live socket. A new route needs a fresh continuation too.
+	const routeId = headers.get("session-id");
 	const cached = websocketSessionCache.get(sessionId);
 	if (cached) {
 		if (cached.idleTimer) {
 			clearTimeout(cached.idleTimer);
 			cached.idleTimer = undefined;
 		}
-		if (!cached.busy && isWebSocketReusable(cached.socket)) {
+		if (!cached.busy && cached.routeId === routeId && isWebSocketReusable(cached.socket)) {
 			cached.busy = true;
 			return {
 				socket: cached.socket,
@@ -986,14 +993,12 @@ async function acquireWebSocket(
 				},
 			};
 		}
-		if (!isWebSocketReusable(cached.socket)) {
-			closeWebSocketSilently(cached.socket);
-			websocketSessionCache.delete(sessionId);
-		}
+		closeWebSocketSilently(cached.socket);
+		websocketSessionCache.delete(sessionId);
 	}
 
 	const socket = await connectWebSocket(url, headers, signal, connectTimeoutMs, env);
-	const entry: CachedWebSocketConnection = { socket, busy: true };
+	const entry: CachedWebSocketConnection = { socket, routeId, busy: true };
 	websocketSessionCache.set(sessionId, entry);
 	return {
 		socket,
@@ -1413,6 +1418,31 @@ function extractAccountId(token: string): string {
 	}
 }
 
+async function codexCacheRoute(
+	model: Model<"openai-codex-responses">,
+	accountId: string,
+	workspace: unknown,
+): Promise<string | undefined> {
+	if (
+		model.provider !== "openai-codex" ||
+		resolveCodexUrl(model.baseUrl) !== resolveCodexUrl(DEFAULT_CODEX_BASE_URL) ||
+		typeof workspace !== "string" ||
+		!/^[a-f0-9]{64}$/.test(workspace)
+	) {
+		return undefined;
+	}
+
+	// Derive an opaque UUIDv8 from the actual request account, not the stored login or access token.
+	const input = new TextEncoder().encode(`volt:codex:cache:${workspace}:${accountId}`);
+	const digest = await globalThis.crypto?.subtle?.digest("SHA-256", input).catch(() => undefined);
+	if (!digest) return undefined;
+	const bytes = new Uint8Array(digest, 0, 16);
+	bytes[6] = (bytes[6] & 0x0f) | 0x80;
+	bytes[8] = (bytes[8] & 0x3f) | 0x80;
+	const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 function createCodexRequestId(): string {
 	if (typeof globalThis.crypto?.randomUUID === "function") {
 		return globalThis.crypto.randomUUID();
@@ -1444,6 +1474,7 @@ function buildSSEHeaders(
 	accountId: string,
 	token: string,
 	sessionId?: string,
+	routeId?: string,
 ): Headers {
 	const headers = buildBaseCodexHeaders(initHeaders, additionalHeaders, accountId, token);
 	headers.set("OpenAI-Beta", "responses=experimental");
@@ -1451,7 +1482,7 @@ function buildSSEHeaders(
 	headers.set("content-type", "application/json");
 
 	if (sessionId) {
-		headers.set("session-id", sessionId);
+		headers.set("session-id", routeId ?? sessionId);
 		headers.set("x-client-request-id", sessionId);
 	}
 
@@ -1464,6 +1495,7 @@ function buildWebSocketHeaders(
 	accountId: string,
 	token: string,
 	requestId: string,
+	routeId?: string,
 ): Headers {
 	const headers = buildBaseCodexHeaders(initHeaders, additionalHeaders, accountId, token);
 	headers.delete("accept");
@@ -1472,6 +1504,6 @@ function buildWebSocketHeaders(
 	headers.delete("openai-beta");
 	headers.set("OpenAI-Beta", OPENAI_BETA_RESPONSES_WEBSOCKETS);
 	headers.set("x-client-request-id", requestId);
-	headers.set("session-id", requestId);
+	headers.set("session-id", routeId ?? requestId);
 	return headers;
 }
