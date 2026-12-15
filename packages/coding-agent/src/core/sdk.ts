@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { AgentMessage, ConversationStreamOptions, StreamFn, ThinkingLevel } from "@hansjm10/volt-agent-core";
 import {
@@ -652,6 +653,11 @@ async function createAgentSessionWithTrackedResources(
 		model: Parameters<StreamFn>[0],
 		options: Parameters<StreamFn>[2],
 	): NonNullable<Parameters<StreamFn>[2]> => {
+		// Give Codex an opaque project scope, not a path or a replacement conversation ID.
+		const useWorkspaceCache =
+			model.provider === "openai-codex" &&
+			model.api === "openai-codex-responses" &&
+			modelRegistry.isUsingOAuth(model);
 		const providerRetrySettings = settingsManager.getProviderRetrySettings();
 		const httpIdleTimeoutMs = settingsManager.getHttpIdleTimeoutMs();
 		// SDKs treat timeout=0 as 0ms (immediate timeout), not "no timeout".
@@ -666,6 +672,14 @@ async function createAgentSessionWithTrackedResources(
 			maxRetries: options?.maxRetries ?? providerRetrySettings.maxRetries,
 			maxRetryDelayMs: options?.maxRetryDelayMs ?? providerRetrySettings.maxRetryDelayMs,
 			headers: providerRequestHeaders(model, options),
+			...(useWorkspaceCache
+				? {
+						metadata: {
+							...options?.metadata,
+							codexCacheWorkspace: createHash("sha256").update(projectCwd).digest("hex"),
+						},
+					}
+				: {}),
 			requestDiagnostics: options?.requestDiagnostics ?? requestDiagnostics,
 		};
 	};
