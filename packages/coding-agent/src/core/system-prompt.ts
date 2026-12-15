@@ -37,7 +37,7 @@ export interface BuildSystemPromptOptions {
 	appendSystemPrompt?: string;
 	/** Working directory. */
 	cwd: string;
-	/** The session's scratch directory for temporary files, also `$VOLT_SCRATCH_DIR` in bash. */
+	/** When present, advertise the session's stable scratch alias, not its physical path. */
 	scratchDirectory?: string;
 	/** Pre-loaded context files. */
 	contextFiles?: Array<{ path: string; content: string }>;
@@ -135,7 +135,7 @@ function renderSystemPrompt(options: BuildSystemPromptOptions, separateTools: bo
 	const scratchLine =
 		scratchDirectory === undefined
 			? ""
-			: `\nScratch directory: ${scratchDirectory.replace(/\\/g, "/")} ($VOLT_SCRATCH_DIR in bash). Put temporary files there, not in /tmp.`;
+			: '\nFor temporary files use $VOLT_SCRATCH_DIR/file in built-in read, write and edit paths, and "$VOLT_SCRATCH_DIR/file" in bash, not /tmp.';
 
 	const contextFiles = providedContextFiles ?? [];
 	const skills = providedSkills ?? [];

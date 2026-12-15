@@ -6,7 +6,7 @@
  * `web_fetch` may read.
  */
 
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { AgentMessage, AgentTool, Conversation } from "@hansjm10/volt-agent-core";
 import type { Api, ImageContent, JsonValue, Model, Tool } from "@hansjm10/volt-ai";
 import type { AgentSessionConfig, AgentSessionEvent } from "../agent-session.ts";
@@ -112,6 +112,20 @@ const READ_CAPABILITIES: ReadonlySet<OperationCapability> = new Set([
 	"integration.discover",
 	"integration.read",
 ]);
+
+const SCRATCH_ALIAS = "$VOLT_SCRATCH_DIR";
+
+/** Resolve only the session alias, never environment variables or the parent process's scratch path. */
+function expandScratchPath(input: unknown, directory: string | undefined): unknown {
+	if (!input || typeof input !== "object" || !("path" in input) || typeof input.path !== "string") return input;
+	const { path } = input;
+	if (path !== SCRATCH_ALIAS && !path.startsWith(`${SCRATCH_ALIAS}/`) && !path.startsWith(SCRATCH_ALIAS + sep))
+		return input;
+	if (!directory) throw new Error("This session has no scratch directory.");
+	const suffix = path.slice(SCRATCH_ALIAS.length);
+	if (suffix.split(/[\\/]/).includes("..")) throw new Error("Scratch paths cannot contain '..' components.");
+	return { ...input, path: join(directory, suffix) };
+}
 
 function normalizePromptSnippet(text: string | undefined): string | undefined {
 	if (!text) return undefined;
@@ -1302,6 +1316,15 @@ export class SessionToolRuntime {
 				});
 
 		if (!this.baseToolsOverride) {
+			// Both direct model calls and run_code prepare arguments before hooks, authorization and execution.
+			for (const name of ["read", "write", "edit"] as const) {
+				const definition = baseToolDefinitions[name];
+				const prepare = definition.prepareArguments;
+				definition.prepareArguments = (input) => {
+					const expanded = expandScratchPath(input, scratch?.scratchDirectory);
+					return prepare ? prepare(expanded) : expanded;
+				};
+			}
 			const worktreeRoot = this.host.worktree.state()?.worktreeRoot;
 			for (const name of ["bash", "subagent"] as const) {
 				const definition = baseToolDefinitions[name];
