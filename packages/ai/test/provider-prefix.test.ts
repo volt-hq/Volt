@@ -1,6 +1,7 @@
 import { Type } from "typebox";
 import { afterEach, expect, it, vi } from "vitest";
 import { getModel } from "../src/models.ts";
+import { fauxAssistantMessage } from "../src/providers/faux.ts";
 import { streamOpenAIResponses } from "../src/providers/openai-responses.ts";
 import { cleanupSessionResources } from "../src/session-resources.ts";
 import type { Context } from "../src/types.ts";
@@ -37,6 +38,25 @@ const plan: Context = {
 	tools: [read],
 	providerPrefix: { ...context.providerPrefix!, controls: [{ before: 1, active: ["read"], instructions: "plan" }] },
 };
+it("puts the opening guidance before user inputs but never moves a later policy across a reply", async () => {
+	const inputs: unknown[][] = [];
+	vi.stubGlobal("fetch", async (_: unknown, init: RequestInit) => {
+		inputs.push(JSON.parse(String(init.body)).input);
+		return new Response(null, { status: 400 });
+	});
+	for (const history of [plan.messages, [...plan.messages, fauxAssistantMessage("done")]]) {
+		const messages = [...history, ...plan.messages];
+		const controls = [{ ...plan.providerPrefix!.controls[0], before: messages.length }];
+		const ctx = { ...plan, messages, providerPrefix: { ...plan.providerPrefix!, controls } };
+		await streamOpenAIResponses(model, ctx, { apiKey: "mock" }).result();
+	}
+	const base = { role: "developer", content: "base" };
+	const guidance = { role: "developer", content: "plan" };
+	const user = { role: "user" };
+	expect(inputs[0]).toMatchObject([base, guidance, user, user]);
+	expect(inputs[1]).toMatchObject([base, user, { role: "assistant" }, user, guidance]);
+});
+
 it("rebuilds once and remembers only this route, session and model until cleanup", async () => {
 	const bodies: Record<string, unknown>[] = [];
 	const onPayload = vi.fn();

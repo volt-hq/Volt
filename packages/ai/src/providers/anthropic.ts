@@ -6,6 +6,7 @@ import type {
 	MessageParam,
 	RawMessageStreamEvent,
 	RefusalStopDetails,
+	TextBlockParam,
 } from "@anthropic-ai/sdk/resources/messages.js";
 import { calculateCost, clampThinkingLevel, getModel } from "../models.ts";
 import {
@@ -49,7 +50,7 @@ import { extractAnthropicSearchSources } from "./anthropic-web-search.ts";
 import { resolveCloudflareBaseUrl } from "./cloudflare.ts";
 import { buildCopilotDynamicHeaders, hasCopilotVisionInput } from "./github-copilot-headers.ts";
 import { resolvePromptCacheRetention, supportsPromptCacheMode } from "./prompt-cache.ts";
-import { rememberRejection, unsupportedControl, usablePrefix } from "./provider-prefix.ts";
+import { openingControl, rememberRejection, unsupportedControl, usablePrefix } from "./provider-prefix.ts";
 import { adjustMaxTokensForThinking, buildBaseOptions } from "./simple-options.ts";
 import { transformMessages } from "./transform-messages.ts";
 
@@ -1179,7 +1180,7 @@ function buildParams(
 	const initial = prefix && new Set(prefix.controls[0].active);
 	// Even a no-tool first request needs one non-deferred definition. Withdraw it immediately.
 	if (initial && !initial.size) initial.add(prefix!.tools[0].name);
-	const messages = convertMessages(
+	const converted = convertMessages(
 		context.messages,
 		model,
 		isOAuthToken,
@@ -1189,40 +1190,31 @@ function buildParams(
 		prefix,
 		initial,
 	);
-	if (!messages) return undefined;
+	if (!converted) return undefined;
 	const params: MessageCreateParamsStreaming = {
 		model: model.id,
-		messages: messages as MessageParam[],
+		messages: converted.messages as MessageParam[],
 		max_tokens: options?.maxTokens ?? model.maxTokens,
 		stream: true,
 	};
 
-	// For OAuth tokens, we MUST include Claude Code identity
+	const system: TextBlockParam[] = [];
 	if (isOAuthToken) {
-		params.system = [
-			{
-				type: "text",
-				text: "You are Claude Code, Anthropic's official CLI for Claude.",
-				...(cacheControl ? { cache_control: cacheControl } : {}),
-			},
-		];
-		if (context.systemPrompt) {
-			params.system.push({
-				type: "text",
-				text: sanitizeSurrogates(context.systemPrompt),
-				...(cacheControl ? { cache_control: cacheControl } : {}),
-			});
-		}
-	} else if (context.systemPrompt) {
-		// Add cache control to system prompt for non-OAuth tokens
-		params.system = [
-			{
-				type: "text",
-				text: sanitizeSurrogates(context.systemPrompt),
-				...(cacheControl ? { cache_control: cacheControl } : {}),
-			},
-		];
+		system.push({
+			type: "text",
+			text: "You are Claude Code, Anthropic's official CLI for Claude.",
+			...(cacheControl ? { cache_control: cacheControl } : {}),
+		});
 	}
+	if (context.systemPrompt) {
+		system.push({ type: "text", text: sanitizeSurrogates(context.systemPrompt) });
+		if (converted.openingInstructions) {
+			system.push({ type: "text", text: sanitizeSurrogates(converted.openingInstructions) });
+		}
+		// Move the existing system breakpoint; OAuth, tools and history can use the other three.
+		if (cacheControl) system[system.length - 1].cache_control = cacheControl;
+	}
+	if (system.length) params.system = system;
 
 	// Temperature is incompatible with extended thinking and unsupported on Claude Opus 4.7+.
 	if (options?.temperature !== undefined && !options?.thinkingEnabled && compat.supportsTemperature) {
@@ -1297,13 +1289,14 @@ function convertMessages(
 	initialEffort?: AnthropicEffort,
 	prefix?: ProviderPrefix,
 	initial?: Set<string>,
-): AnthropicMessageParam[] | undefined {
+): { messages: AnthropicMessageParam[]; openingInstructions: string | undefined } | undefined {
 	const params: AnthropicMessageParam[] = [];
 	let activeEffort = initialEffort;
 
 	// Transform messages for cross-provider compatibility
 	const transformedMessages = transformMessages(messages, model, normalizeToolCallId);
 
+	const opening = openingControl(prefix, transformedMessages);
 	let active = initial;
 	let controlIndex = 0;
 	const pending = new Set<string>();
@@ -1311,6 +1304,11 @@ function convertMessages(
 		const control = prefix?.controls[controlIndex];
 		if (!control || control.before !== index || !active) return true;
 		if (params.at(-1)?.role !== "user" || pending.size) return false;
+		if (control === opening) {
+			// The initial catalog already selects these tools. Still validate the user anchor above.
+			controlIndex++;
+			return true;
+		}
 		const content: PolicyBlock[] = [{ type: "text", text: sanitizeSurrogates(control.instructions) }];
 		const next = new Set(control.active);
 		for (const name of new Set([...active, ...next])) {
@@ -1485,7 +1483,7 @@ function convertMessages(
 
 	if (prefix && (pending.size || !appendControl(messages.length) || controlIndex !== prefix.controls.length))
 		return undefined;
-	return params;
+	return { messages: params, openingInstructions: opening?.instructions };
 }
 
 function shouldUseFineGrainedToolStreamingBeta(model: Model<"anthropic-messages">, context: Context): boolean {

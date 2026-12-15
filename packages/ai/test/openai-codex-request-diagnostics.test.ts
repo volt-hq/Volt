@@ -316,6 +316,11 @@ describe("Codex redacted request diagnostics", () => {
 			const socket = transport === "auto" || transport === "websocket-cached";
 			const [a, b, c] = socket ? mock.websocketBodies : mock.sseBodies;
 			expect(a.tools).toHaveLength(2);
+			expect(a.input).toMatchObject([
+				{ role: "developer", content: [{ text: "base" }] },
+				{ role: "developer", content: "Build" },
+				{ role: "user", content: [{ text: "private-first-prompt" }] },
+			]);
 			expect(b.tools).toEqual(a.tools);
 			expect(b.input.slice(0, a.input.length)).toEqual(a.input);
 			expect(b.input.at(-1)).toEqual({ role: "developer", content: "Plan" });

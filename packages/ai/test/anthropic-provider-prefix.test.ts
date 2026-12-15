@@ -65,6 +65,12 @@ it.each(["sk-ant-oat-mock", "mock"])(
 		if (oauth) expect(betas[0]).toContain("oauth-");
 		const read = oauth ? "Read" : "read";
 		const write = oauth ? "Write" : "write";
+		const cache_control = { type: "ephemeral" };
+		expect(bodies[0].system).toEqual([
+			...(oauth ? [{ type: "text", text: expect.any(String), cache_control }] : []),
+			{ type: "text", text: "base" },
+			{ type: "text", text: "plan", cache_control },
+		]);
 		expect(bodies[0]).toMatchObject({
 			thinking: { type: "adaptive" },
 			output_config: { effort: "medium" },
@@ -74,7 +80,6 @@ it.each(["sk-ant-oat-mock", "mock"])(
 			],
 			messages: [
 				{ role: "user" },
-				{ role: "system", content: [{ text: "plan" }] },
 				{ role: "assistant" },
 				{ role: "user", content: [{ type: "tool_result" }, { type: "tool_result" }] },
 				{
@@ -97,6 +102,45 @@ it.each(["sk-ant-oat-mock", "mock"])(
 		expect(bodies[0].tools).not.toHaveProperty("1.cache_control");
 	},
 );
+
+it("caches the opening policy before the first user without adding a breakpoint", async () => {
+	const { bodies } = capture();
+	const prefix = context.providerPrefix!;
+	const initial: Context = {
+		...context,
+		tools: [tools[0]],
+		messages: context.messages.slice(0, 1),
+		providerPrefix: { ...prefix, controls: [prefix.controls[0]] },
+	};
+	const options = { apiKey: "mock", cacheRetention: "long" as const };
+	await streamAnthropic(model, initial, options).result();
+	await streamAnthropic(model, context, options).result();
+	const cache_control = { type: "ephemeral", ttl: "1h" };
+	expect(bodies[0].system).toEqual([
+		{ type: "text", text: "base" },
+		{ type: "text", text: "plan", cache_control },
+	]);
+	expect(bodies[0].messages).toMatchObject([{ role: "user", content: [{ text: "go", cache_control }] }]);
+	expect(bodies[1].system).toEqual(bodies[0].system);
+});
+
+it("keeps an initial tool withdrawal after the user when no tools are active", async () => {
+	const { bodies } = capture();
+	await streamAnthropic(
+		model,
+		{
+			...context,
+			messages: context.messages.slice(0, 1),
+			providerPrefix: { ...context.providerPrefix!, controls: [{ before: 1, active: [], instructions: "finish" }] },
+		},
+		{ apiKey: "mock" },
+	).result();
+	expect(bodies[0].system).toMatchObject([{ text: "base" }]);
+	expect(bodies[0].messages).toMatchObject([
+		{ role: "user" },
+		{ role: "system", content: [{ text: "finish" }, { type: "tool_removal", tool: { name: "read" } }] },
+	]);
+});
 
 it("rebuilds the Claude client without inline headers and without deferred definitions", async () => {
 	const betas: string[] = [];
