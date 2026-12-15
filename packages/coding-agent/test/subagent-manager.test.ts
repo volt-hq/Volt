@@ -2962,6 +2962,33 @@ describe("SubagentManager", () => {
 		expect(planner.fastModeEnabled).toBe(true);
 	});
 
+	it("applies a definition's thinking level to a persisted child log before the start returns", async () => {
+		const parentRoot = join(tmpdir(), `subagent-manager-parent-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+		mkdirSync(parentRoot, { recursive: true });
+		cleanups.push(() => {
+			if (existsSync(parentRoot)) {
+				rmSync(parentRoot, { recursive: true, force: true });
+			}
+		});
+		const parentSessionManager = await SessionManager.create(parentRoot, join(parentRoot, "sessions"));
+		cleanups.push(() => parentSessionManager.closePersistence());
+		const resourceLoader = createSubagentResourceLoader([
+			createDefinition({ name: "planner", model: "specialist-model", thinking: "low" }),
+		]);
+		const { manager, provider } = await createTestManager({
+			resourceLoader,
+			models: inheritanceModels,
+			modelFromLog: true,
+			parentSessionManager,
+		});
+		await selectParentModel(parentSessionManager, provider);
+
+		const planner = (await manager.startByName("planner")).conversation.session;
+		expect(planner.sessionManager.getSessionRef()).toBeTruthy();
+		expect(planner.model).toMatchObject({ id: "specialist-model" });
+		expect(planner.thinkingLevel).toBe("low");
+	});
+
 	it("leaves a child log its start supplies with its own model selection", async () => {
 		const parentSessionManager = SessionManager.inMemory();
 		const { manager, provider } = await createTestManager({

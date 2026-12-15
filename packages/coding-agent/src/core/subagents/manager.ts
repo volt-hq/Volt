@@ -2516,7 +2516,7 @@ export class SubagentManager {
 		}
 
 		if (thinkingLevel) {
-			runtime.session.setThinkingLevel(thinkingLevel, { persistDefault: false });
+			await runtime.session.setThinkingLevel(thinkingLevel, { persistDefault: false });
 		}
 	}
 
