@@ -18,7 +18,7 @@ import {
 import { parsePrReviewLaunches } from "../src/core/pr-review-placement.ts";
 import { probeCurrentBranchPullRequest } from "../src/core/review.ts";
 import { publishReviewRun } from "../src/core/review-publish.ts";
-import { resolveReviewSnapshot } from "../src/core/review-snapshot.ts";
+import { isReviewProbeEligible, resolveReviewSnapshot } from "../src/core/review-snapshot.ts";
 import type { ReviewRunRecord } from "../src/core/review-state.ts";
 import { parseSessionEntryForAdmission } from "../src/core/session-entry-codec.ts";
 
@@ -268,6 +268,25 @@ describe("code-host provider registry", () => {
 		});
 		expect(verify.mock.calls.map((call) => call.slice(0, 2))).toEqual([[fixture.repository, pullRequest]]);
 		expect(publish).toHaveBeenCalledWith(expect.objectContaining({ pullRequest }));
+	});
+
+	it("keeps PRs from providers that do not pin Git available for ordinary review only", async () => {
+		const { provider } = createProvider(fixture);
+		cleanups.push(registerCodeHostProvider(provider));
+		const trustedProbeGit = execFileSync(process.platform === "win32" ? "where.exe" : "which", ["git"], {
+			encoding: "utf8",
+		})
+			.trim()
+			.split(/\r?\n/)[0];
+		const snapshot = await resolveReviewSnapshot({ kind: "pr", number: "5" }, fixture.repository, {
+			maxCommitRefBytes: 1_024,
+			maxPullRequestNumber: 2_147_483_647,
+			trustedProbeGit,
+		});
+		if ("error" in snapshot) throw new Error(snapshot.error);
+		cleanups.push(() => snapshot.dispose());
+		expect(snapshot.identity.pullRequest?.headRefOid).toBe(fixture.headOid);
+		expect(isReviewProbeEligible(snapshot)).toBe(false);
 	});
 
 	it("validates persisted placements with the owning provider's identity rules", () => {

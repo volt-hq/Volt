@@ -12,6 +12,7 @@ export {
 	type ResolveCodeHostProviderResult,
 	registerCodeHostProvider,
 	resolveCodeHostProvider,
+	supportsPinnedReviewGit,
 } from "./registry.ts";
 export type {
 	CanonicalCodeHostRepository,

@@ -3,6 +3,7 @@ import { canonicalizeGitHubRemoteUrl, unavailableReason } from "./github-cli-dis
 import { parseGitHubPullRequestUrl } from "./github-identity.ts";
 import {
 	reviewTargetFailure as failure,
+	type ReviewRemoteOptions,
 	type ReviewTargetFailure,
 	readReviewRemoteUrls,
 	selectCurrentReviewRemote,
@@ -36,7 +37,7 @@ type CurrentPullRequestTarget =
 
 async function resolveReviewRemoteRepository(
 	remote: string,
-	options: Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "signal">,
+	options: ReviewRemoteOptions,
 ): Promise<{ ok: true; repository: string; remoteUrl: string } | ReviewTargetFailure> {
 	const urls = await readReviewRemoteUrls(remote, options);
 	if (!Array.isArray(urls)) return urls;
