@@ -290,6 +290,48 @@ describe("private review diagnostics", () => {
 		expect(records[5]).not.toHaveProperty("omittedMessages");
 	});
 
+	it("keeps only the end of a pass whose content is withheld", async () => {
+		vi.stubEnv(REVIEW_PRIVATE_DIAGNOSTICS_ENV, "1");
+		const diagnostics = createReviewPrivateDiagnostics({
+			agentDir: createAgentDir(),
+			workflowId: "review:withheld",
+			workflowAction: "review.uncommitted",
+		});
+		const canary = "native-pass-canary";
+		diagnostics.recordPass({
+			identity: { passId: 2, phase: "verification", purpose: "findings", round: 1 },
+			model: "faux/review-model",
+			outcome: "failed",
+			messages: [
+				{ role: "user", content: canary, timestamp: 1_000 },
+				fauxAssistantMessage(fauxToolCall("probe_regression", { subject: canary }), { stopReason: "toolUse" }),
+			],
+			report: { summary: canary },
+			repairErrors: [canary],
+			contentWithheld: true,
+		});
+
+		const filePath = (await diagnostics.flush())!;
+		expect(readFileSync(filePath, "utf8")).not.toContain(canary);
+		expect(readRecords(filePath)).toEqual([
+			{
+				schemaVersion: 1,
+				timestamp: expect.any(String),
+				runId: "review:withheld",
+				workflowAction: "review.uncommitted",
+				phase: "verification",
+				kind: "pass_end",
+				passId: 2,
+				round: 1,
+				purpose: "findings",
+				model: "faux/review-model",
+				outcome: "failed",
+				messageCount: 2,
+				contentWithheld: true,
+			},
+		]);
+	});
+
 	it("counts messages past the run's transcript budget and still keeps every pass's end and the verifier conclusion", async () => {
 		vi.stubEnv(REVIEW_PRIVATE_DIAGNOSTICS_ENV, "1");
 		const diagnostics = createReviewPrivateDiagnostics({

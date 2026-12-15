@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { expect, onTestFinished, vi } from "vitest";
@@ -9,7 +9,7 @@ import { localProfile, remoteProfile } from "../../src/core/protocol/profiles.ts
 import { type ServeConnectionOptions, serveHostConnection } from "../../src/core/protocol/server/connection.ts";
 import { createLoopbackRpcTransportPair } from "../../src/core/protocol/transport/index.ts";
 import { type FaultyConversationLog, injectFaultyLog } from "../utilities/faulty-log.ts";
-import { probeHost } from "../utilities/probe-host.ts";
+import { PROBE_SUBJECT_BASE, PROBE_SUBJECT_HEAD, PROBE_SUBJECT_PATH, probeHost } from "../utilities/probe-host.ts";
 import { createHostHarness } from "./host-harness.ts";
 
 export const standard = { target: "uncommitted", scope: "value.ts", engineParams: { streamlined: true } } as const;
@@ -19,8 +19,13 @@ export async function probeFixture(
 	profile: "local" | "remote" | "observe" = "local",
 	{
 		extension,
+		swift,
 		...access
-	}: Pick<ServeConnectionOptions, "authority" | "revalidate"> & { extension?: ExtensionFactory } = {},
+	}: Pick<ServeConnectionOptions, "authority" | "revalidate"> & {
+		extension?: ExtensionFactory;
+		/** Also change the approved Swift subject of the native recipe. */
+		swift?: boolean;
+	} = {},
 ) {
 	let log: FaultyConversationLog | undefined;
 	const harness = await createHostHarness({
@@ -40,9 +45,15 @@ export async function probeFixture(
 	git("init", "--initial-branch=main");
 	const file = join(root, "value.ts");
 	writeFileSync(file, "export const value = 1;\n");
-	git("add", "value.ts");
+	const subject = join(root, PROBE_SUBJECT_PATH);
+	if (swift) {
+		mkdirSync(dirname(subject), { recursive: true });
+		writeFileSync(subject, PROBE_SUBJECT_BASE);
+	}
+	git("add", "value.ts", ...(swift ? [PROBE_SUBJECT_PATH] : []));
 	git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base");
 	writeFileSync(file, "export const value = 2;\n");
+	if (swift) writeFileSync(subject, PROBE_SUBJECT_HEAD);
 	source.session.settingsManager.setProjectTrusted(true);
 	const policy = probeHost(root);
 	policy.project.allowRemote = true;

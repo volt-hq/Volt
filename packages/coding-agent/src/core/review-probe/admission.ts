@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { HostedConversation } from "../host/hosted-conversation.ts";
 import { resolveConversationProject, resolveConversationProjectTrust } from "../project-trust.ts";
 import type { PrepareReviewWorkflowOptions } from "../review.ts";
@@ -5,6 +6,7 @@ import type { ReviewSnapshot } from "../review-snapshot.ts";
 import { ConversationSessionWriter } from "../session-writer.ts";
 import { ProjectTrustStore } from "../trust-manager.ts";
 import { type ProbeHost, type ProbePolicy, resolveProbePolicy } from "./policy.ts";
+import type { ProbeRunner } from "./runner.ts";
 
 export interface ProbeStart {
 	readonly profile: "local" | "remote";
@@ -37,6 +39,7 @@ export interface ProbeAdmission {
 	readonly revoked: AbortSignal;
 	readonly attached: (signal: AbortSignal) => boolean;
 	readonly current: () => boolean;
+	readonly runner: ProbeRunner;
 }
 
 /** Reserve the origin before asynchronous preparation. A different trust mapping after resolution is not consent. */
@@ -45,6 +48,16 @@ export function prepareProbeAdmission(token: symbol, options: PrepareReviewWorkf
 	origins.delete(token);
 	if (!start || options.parentRunId !== undefined || options.previousRunId !== undefined) return;
 	const { conversation, host, profile } = start;
+	let runner: ProbeRunner | undefined;
+	let git: string | undefined;
+	try {
+		runner = host.runner();
+		git = host.git();
+	} catch {
+		// A host without a usable runner or Git leaves ordinary review unchanged.
+		return;
+	}
+	if (!runner || !git) return;
 	const { session } = conversation;
 	const { sessionManager, sessionWriter: writer, settingsManager } = session;
 	if (
@@ -83,7 +96,8 @@ export function prepareProbeAdmission(token: symbol, options: PrepareReviewWorkf
 		return saved?.path === trustPath && saved.decision;
 	};
 	let redeemed = false;
-	return (runId: string, snapshot: Pick<ReviewSnapshot, "root" | "identity">): ProbeAdmission | undefined => {
+	/** Capture with `git` first. The caller redeems only a probe-eligible snapshot. */
+	const admit = (runId: string, snapshot: Pick<ReviewSnapshot, "root" | "identity">): ProbeAdmission | undefined => {
 		if (redeemed) return;
 		redeemed = true;
 		const { root, identity } = snapshot;
@@ -103,12 +117,18 @@ export function prepareProbeAdmission(token: symbol, options: PrepareReviewWorkf
 			policy,
 			writer,
 			revoked: start.revoked,
+			runner,
 			attached: (signal: AbortSignal) => sourceCurrent() && session.work.isAttached(runId, signal),
 			revision: Object.freeze({ baseTree, headTree, baseCommit, mergeBaseCommit, headCommit }),
 			current: () => {
 				const latest = read();
-				return latest?.digest === policy.digest && latest.platform === policy.platform;
+				return (
+					latest?.digest === policy.digest &&
+					latest.platform === policy.platform &&
+					isDeepStrictEqual(latest.permissions, policy.permissions)
+				);
 			},
 		});
 	};
+	return { git, admit };
 }

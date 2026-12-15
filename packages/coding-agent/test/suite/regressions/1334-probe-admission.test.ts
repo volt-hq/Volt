@@ -210,12 +210,12 @@ it("requires the registered PR checkout and its distinct workspace trust subject
 	});
 	const snapshot = { root, identity: { kind: "pr" as const, baseTree: "a".repeat(40), headTree: "b".repeat(40) } };
 	const once = token();
-	const admit = prepareProbeAdmission(once, options);
+	const admit = prepareProbeAdmission(once, options)?.admit;
 	expect(prepareProbeAdmission(once, options)).toBeUndefined();
 	const grant = admit?.("run", snapshot);
 	expect(grant?.policy.trust.path).toBe(repo);
 	expect(admit?.("again", snapshot)).toBeUndefined();
-	expect(prepareProbeAdmission(token(), options)?.("wrong", { ...snapshot, root: repo })).toBeUndefined();
+	expect(prepareProbeAdmission(token(), options)?.admit("wrong", { ...snapshot, root: repo })).toBeUndefined();
 	await writeDaemonStateFile(agentDir, {});
 	expect(grant?.current()).toBe(false);
 });

@@ -89,6 +89,7 @@ type ReviewPrivateDiagnosticRecord =
 			omittedMessages?: number;
 			report?: unknown;
 			repairErrors?: string[];
+			contentWithheld?: true;
 	  });
 
 /** What a review pass ran: its conversation, and the report it submitted last (valid or not). */
@@ -101,6 +102,8 @@ export interface ReviewPassTranscript {
 	readonly report?: unknown;
 	/** What the host sent the pass back to repair, when its first report was missing or invalid. */
 	readonly repairErrors?: readonly string[];
+	/** Keep only the pass's end: no messages, report or repair errors (a pass that could run a native probe). */
+	readonly contentWithheld?: boolean;
 }
 
 export interface ReviewPrivateDiagnostics {
@@ -288,6 +291,20 @@ export function createReviewPrivateDiagnostics(options: {
 		},
 		recordPass(pass) {
 			const { phase, passId, round, purpose } = pass.identity;
+			if (pass.contentWithheld) {
+				records.push({
+					...baseRecord(phase),
+					kind: "pass_end",
+					passId,
+					round,
+					purpose,
+					model: pass.model,
+					outcome: pass.outcome,
+					messageCount: pass.messages.length,
+					contentWithheld: true,
+				});
+				return;
+			}
 			let kept = 0;
 			for (const [index, message] of pass.messages.entries()) {
 				const sent =
