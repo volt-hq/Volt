@@ -57,12 +57,12 @@ const bashSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(
 		Type.Number({
-			description: `Overall wall-clock limit in seconds (max ${MAX_TIMEOUT_SECONDS}); the command is killed when it passes. Usually unnecessary: silence is detected separately (see stallTimeout), so there is no need to set this to protect against hangs.`,
+			description: `Overall wall-clock limit in seconds (max ${MAX_TIMEOUT_SECONDS}); the command is killed when it passes. A call that waits for the command does not need it to protect against hangs: silence is detected separately (see stallTimeout).`,
 		}),
 	),
 	stallTimeout: Type.Optional(
 		Type.Number({
-			description: `Seconds without output before the command is presumed hung (default ${DEFAULT_STALL_TIMEOUT_SECONDS}, max ${MAX_TIMEOUT_SECONDS}, 0 disables). Raise this only for commands that are legitimately silent for long stretches.`,
+			description: `Seconds without output before a command the call waits for is presumed hung (default ${DEFAULT_STALL_TIMEOUT_SECONDS}, max ${MAX_TIMEOUT_SECONDS}, 0 disables). Raise this only for commands that are legitimately silent for long stretches.`,
 		}),
 	),
 	description: Type.Optional(
@@ -315,7 +315,7 @@ export function createBashToolDefinition(
 	return {
 		name: "bash",
 		label: "bash",
-		description: `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, the full output is saved to a temp file. Do not pipe output through tail, head, or sort just to shorten it: they print nothing until the command exits, so a long command looks silent. A command that produces no output for ${DEFAULT_STALL_TIMEOUT_SECONDS}s is killed as hung, so long-running commands do not need a large timeout to be safe.`,
+		description: `Execute a bash command in the current working directory. Returns stdout and stderr. Output is truncated to the last ${DEFAULT_MAX_LINES} lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first); if truncated, the full output is saved to a temp file. Do not pipe output through tail, head, or sort just to shorten it: they print nothing until the command exits, so a long command looks silent. A command the call waits for is killed as hung after ${DEFAULT_STALL_TIMEOUT_SECONDS}s without output, so it does not need a large timeout to be safe.`,
 		promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
 		promptGuidelines: msysShell ? [...BASH_GUIDELINES, MSYS_PATH_CONVERSION_GUIDELINE] : [...BASH_GUIDELINES],
 		parameters: bashSchema,

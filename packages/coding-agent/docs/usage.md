@@ -119,7 +119,7 @@ The `jobs` tool controls the conversation's background jobs:
 - `wait` takes 1–64 unique job `ids` and waits for terminal events without a default deadline. `mode: "any"` (the default) returns when at least one selected job is terminal; `"all"` waits for every selected job. Already-terminal jobs return immediately. An optional integer `timeoutMs` from 0 to 300000 supplies an explicit deadline; it never cancels the jobs. Use `id` only for `read` and `cancel`.
 - `cancel` requests cancellation. Status remains `cancelling` until the worker settles, then becomes `cancelled`. A cancellation request is not proof that a process has already stopped.
 - Terminal statuses are `completed`, `failed`, `cancelled`, and `interrupted`. Read the result before relying on the work or reporting success.
-- A conversation runs at most 8 jobs at once; `list` shows the newest 64. Bash wall-clock timeouts apply to background jobs, and a job started with `background: true` is killed after its silence timeout.
+- A conversation runs at most 8 jobs at once; `list` shows the newest 64. Bash wall-clock timeouts apply to background jobs; silence does not end them.
 
 After completing useful independent work, call `wait` once rather than polling or issuing shell `sleep` commands. The parent makes no model requests while the tool call waits. Worker output can update the UI without ending the wait. User steering interrupts the wait but leaves jobs running; completion notices of other jobs do not, and follow-up messages remain queued. Ordinary tool-batch boundaries still apply when sibling foreground tools are executing.
 
