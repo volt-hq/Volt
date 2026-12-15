@@ -94,7 +94,7 @@ export function withBackgroundJobs<T extends TProperties, TDetails>(
 	return {
 		...base,
 		parameters,
-		description: `${definition.description}${toolName === "bash" ? " With jobs active, a foreground command that goes silent for its stallTimeout is not killed: it keeps running as a background job, and the result names the job to wait for." : ""} Set background: true (with a short description) to return a job ID and continue independent work; use jobs to read, wait, or cancel. Subagent confirmation preflight still returns directly. Background jobs are cancelled on session abort; a job running when the runtime stops ends interrupted.`,
+		description: `${definition.description}${toolName === "bash" ? " With jobs active, a foreground command that goes silent for its stallTimeout is not killed: it keeps running as a background job, and the result names the job to wait for." : ""} Set background: true (with a short description) to return a job ID and continue independent work; use jobs to read, wait, or cancel.${toolName === "bash" ? " With background: true, silence never ends the command and stallTimeout has no effect, so its output may go to a file; set timeout if it must not run indefinitely." : ""} Subagent confirmation preflight still returns directly. Background jobs are cancelled on session abort; a job running when the runtime stops ends interrupted.`,
 		promptGuidelines: [
 			...(definition.promptGuidelines ?? []),
 			`Use ${toolName} with background: true only for independent work, and give it a short description the user sees instead of the raw ${toolName === "bash" ? "command" : "task"}. Use jobs to collect the result before relying on it or reporting success.`,
@@ -242,11 +242,18 @@ export function withBackgroundJobs<T extends TProperties, TDetails>(
 				tool: toolName,
 				toolCallId,
 				label: labelOf(description, input),
-				run: (jobSignal, update) =>
-					settleJob(
-						() => withBackgroundCleanup(() => execute(jobSignal, update, { ...ctx, signal: jobSignal })),
+				run: (jobSignal, update) => {
+					const run = () => execute(jobSignal, update, { ...ctx, signal: jobSignal });
+					return settleJob(
+						// A job holds no turn, and commands run as one often send their output elsewhere, so silence
+						// does not end a bash job: at its stall deadline it stays, as a moved foreground command does.
+						() =>
+							withBackgroundCleanup(() =>
+								toolName === "bash" ? withBashStallMove(() => Promise.resolve(true), run) : run(),
+							),
 						jobSignal,
-					),
+					);
+				},
 			});
 			return jobResult(job);
 		},

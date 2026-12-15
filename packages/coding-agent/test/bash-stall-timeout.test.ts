@@ -182,6 +182,39 @@ describe("moving a silent foreground command to a background job", () => {
 		expect(jobs.list()).toEqual([]);
 	}, 15000);
 
+	test("does not kill a command started as a background job for silence", async () => {
+		const { jobs, tool } = await jobCapableBash();
+		// Silent past its stall deadline, as a watcher that sends its output to a log file is.
+		const result = await tool.execute(
+			"background-1",
+			{ command: "sleep 3; printf 'done\\n'", stallTimeout: 1, background: true },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const job = jobOfDetails(result.details);
+		if (!job) throw new Error("Expected the call to name a job");
+		const [final] = (await jobs.wait([job.id])).results;
+		expect(final.status).toBe("completed");
+		expect(final.output).toBe("done\n");
+	}, 20000);
+
+	test("ends a silent background job at its wall-clock timeout", async () => {
+		const { jobs, tool } = await jobCapableBash();
+		const result = await tool.execute(
+			"background-2",
+			{ command: "sleep 30", stallTimeout: 1, timeout: 2, background: true },
+			undefined,
+			undefined,
+			ctx,
+		);
+		const job = jobOfDetails(result.details);
+		if (!job) throw new Error("Expected the call to name a job");
+		const [final] = (await jobs.wait([job.id])).results;
+		expect(final.status).toBe("failed");
+		expect(final.output).toBe("Command timed out after 2 seconds");
+	}, 20000);
+
 	test("a call that finishes or is aborted before its deadline does not move", async () => {
 		const { jobs, tool } = await jobCapableBash();
 		const finished = await tool.execute("move-4a", { command: "printf 'quick\\n'" }, undefined, undefined, ctx);
