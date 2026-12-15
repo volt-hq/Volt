@@ -102,6 +102,8 @@ The optional `description` is a short label for the job. Job lists, the work sta
 
 A foreground `bash` command that produces no output for its silence timeout (`stallTimeout`, 300 seconds by default) is not killed while `jobs` is active. It keeps running as a background job, and the call returns only the handoff status and job ID, without partial output or its details. Use `jobs wait` to collect the final output after the original tool's result hooks have run. A moved command is not killed for further silence, but its wall-clock `timeout` still applies. Without `jobs`, or while the conversation already runs 8 jobs, the command is killed as hung.
 
+A command started with `background: true` is not killed for silence either, so it can send its output to a file or through a filter such as `tail`. Its wall-clock `timeout`, a cancellation, or the end of the session stops it; `stallTimeout` has no effect on it.
+
 Subagent confirmation is unchanged. The first spawning call returns the registry preflight directly without starting a job. Repeat the exact request with its `confirm` token and `background: true` to start a background single, parallel, or chain job. Child concurrency, budget, tool-policy, and duplicate-request safeguards still apply. Background mode does not apply to registry list/follow/resume operations.
 
 The `jobs` tool controls the conversation's background jobs:

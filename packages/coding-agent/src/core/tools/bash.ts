@@ -40,15 +40,15 @@ const DEFAULT_STALL_TIMEOUT_SECONDS = 300;
 const MAX_TIMEOUT_SECONDS = 3600;
 
 /**
- * Moves a foreground command that went silent for its stall deadline into a
- * background job, where it keeps running. Resolves whether it moved; a command
- * that did not move is killed as hung.
+ * Called when a command went silent for its stall deadline. Resolves whether a
+ * background job runs it from then on: a foreground command moves into one, and
+ * a job's command stays. A command that no job runs is killed as hung.
  */
 export type BashStallMove = (silentSeconds: number) => Promise<boolean>;
 
 const stallMoveContext = new AsyncLocalStorage<BashStallMove>();
 
-/** Run a bash execution whose stall deadline moves it to the background instead of killing it. */
+/** Run a bash execution whose stall deadline asks `move` whether a job keeps it, instead of killing it. */
 export function withBashStallMove<T>(move: BashStallMove, execute: () => Promise<T>): Promise<T> {
 	return stallMoveContext.run(move, execute);
 }
@@ -390,7 +390,7 @@ export function createBashToolDefinition(
 				abortCause ??= "caller";
 			};
 			let stallTimer: NodeJS.Timeout | undefined;
-			// Moved to a background job: silence no longer ends the command.
+			// A background job runs the command: silence no longer ends it.
 			let moved = false;
 			// A move is being decided: output meanwhile does not re-arm the deadline.
 			let moving = false;
@@ -413,7 +413,7 @@ export function createBashToolDefinition(
 				}, stallSeconds * 1000);
 			};
 
-			// The deadline passed: the command moves to the background when the caller can take it, else it dies as hung.
+			// The deadline passed: the command keeps running when a background job takes or has it, else it dies as hung.
 			const stalled = async () => {
 				if (moveOnStall) {
 					moving = true;
