@@ -91,7 +91,8 @@ export function probeObjects(
 const MAX_FILES = 1024;
 const MIB = 1024 * 1024;
 
-function components(path: string): string[] {
+/** Guest-relative components under the export rules. Throws on any violation; shared with the wire codec. */
+export function probePathComponents(path: string): string[] {
 	// The allowed ASCII alphabet needs no review escapes; don't normalize ./ or trailing separators.
 	requireInput(path.length <= 1024 && reviewPathToUtf8(path) === path);
 	const names = path.split("/");
@@ -104,20 +105,22 @@ function components(path: string): string[] {
 	return names;
 }
 
-/** Check all prefixes, including generated files, on a case-insensitive guest. */
-function checkLayout(paths: string[]) {
+/** Add paths one at a time and check all prefixes on a case-insensitive guest. `add` returns false on a
+ * duplicate, case-fold alias or file/directory alias; it throws on a path that fails {@link probePathComponents}. */
+export function createProbeLayout(): (path: string) => boolean {
 	const names = new Map<string, string>();
-	for (const path of paths) {
+	return (path) => {
 		let prefix = "";
-		for (const part of components(path)) {
+		for (const part of probePathComponents(path)) {
 			prefix = prefix ? `${prefix}/${part}` : part;
 			const key = prefix.toLowerCase();
 			const previous = names.get(key);
 			const directory = prefix !== path;
-			requireInput(previous === undefined || (directory && previous === `${prefix}/`));
+			if (previous !== undefined && !(directory && previous === `${prefix}/`)) return false;
 			names.set(key, directory ? `${prefix}/` : prefix);
 		}
-	}
+		return true;
+	};
 }
 
 /** Only the approved names are ASCII. Also fold sharp s, long s and Latin ligatures to their ASCII aliases. */
@@ -156,7 +159,7 @@ export function prepareProbeInputs(
 		const directories = new Set<string>();
 		for (const root of approval.roots) {
 			let key = "";
-			for (const part of components(root)) {
+			for (const part of probePathComponents(root)) {
 				key = key ? `${key}/${part.toLowerCase()}` : part.toLowerCase();
 				directories.add(key);
 			}
@@ -203,7 +206,10 @@ export function prepareProbeInputs(
 		}
 		inputs.push(...controls);
 	}
-	checkLayout([path, ...inputs.map((file) => file.path), ...approval.generatedPaths]);
+	// Check every prefix, including generated files.
+	const addPath = createProbeLayout();
+	for (const layoutPath of [path, ...inputs.map((file) => file.path), ...approval.generatedPaths])
+		requireInput(addPath(layoutPath));
 	// Byte order and JS code unit order coincide on the accepted ASCII paths.
 	inputs.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 	inputs.unshift({ path, role: "subject" });

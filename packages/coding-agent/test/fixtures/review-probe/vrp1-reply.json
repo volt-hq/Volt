@@ -1,0 +1,146 @@
+{
+	"channel": "VRP1 guest reply, as the helper reads it",
+	"context": {
+		"request": {
+			"side": "base",
+			"nonce": "b0a5e0000000000000000000000000b1",
+			"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992"
+		}
+	},
+	"vectors": [
+		{
+			"name": "success",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010100010100",
+			"decoded": {
+				"side": "base",
+				"nonce": "b0a5e0000000000000000000000000b1",
+				"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+				"status": "success",
+				"rows": [
+					[
+						true,
+						true,
+						false
+					],
+					[
+						true,
+						true,
+						false
+					]
+				]
+			}
+		},
+		{
+			"name": "success with a changed primary",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000000100000100",
+			"decoded": {
+				"side": "base",
+				"nonce": "b0a5e0000000000000000000000000b1",
+				"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+				"status": "success",
+				"rows": [
+					[
+						false,
+						true,
+						false
+					],
+					[
+						false,
+						true,
+						false
+					]
+				]
+			}
+		},
+		{
+			"name": "unsupported",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920001000000000000",
+			"decoded": {
+				"side": "base",
+				"nonce": "b0a5e0000000000000000000000000b1",
+				"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+				"status": "unsupported"
+			}
+		},
+		{
+			"name": "build",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920002000000000000",
+			"decoded": {
+				"side": "base",
+				"nonce": "b0a5e0000000000000000000000000b1",
+				"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+				"status": "build"
+			}
+		},
+		{
+			"name": "runtime",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920003000000000000",
+			"decoded": {
+				"side": "base",
+				"nonce": "b0a5e0000000000000000000000000b1",
+				"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+				"status": "runtime"
+			}
+		},
+		{
+			"name": "limit",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920004000000000000",
+			"decoded": {
+				"side": "base",
+				"nonce": "b0a5e0000000000000000000000000b1",
+				"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+				"status": "limit"
+			}
+		},
+		{
+			"name": "59 bytes",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a99200000101000101",
+			"error": "truncated"
+		},
+		{
+			"name": "61 bytes",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992000001010001010000",
+			"error": "trailing"
+		},
+		{
+			"name": "VRQ1 magic",
+			"hex": "56525131b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010100010100",
+			"error": "magic"
+		},
+		{
+			"name": "side byte 2",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920200010100010100",
+			"error": "field"
+		},
+		{
+			"name": "status 5",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920005000000000000",
+			"error": "field"
+		},
+		{
+			"name": "row byte 2",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010200010100",
+			"error": "field"
+		},
+		{
+			"name": "nonzero row on a build failure",
+			"hex": "56525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920002000000000001",
+			"error": "field"
+		},
+		{
+			"name": "reply for the other side",
+			"hex": "565250314ead00000000000000000000000000e2836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920100010100010100",
+			"error": "identity"
+		},
+		{
+			"name": "another nonce",
+			"hex": "565250314ead00000000000000000000000000e2836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010100010100",
+			"error": "identity"
+		},
+		{
+			"name": "another plan",
+			"hex": "56525031b0a5e0000000000000000000000000b1b97d2bedc3430489b3aeabc0af8bbb299bde11ffc11ed77c60888f671a01c0320000010100010100",
+			"error": "identity"
+		}
+	]
+}

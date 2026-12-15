@@ -1,0 +1,294 @@
+{
+	"channel": "VRH1 fd 4, helper to Volt, as Volt reads it",
+	"context": {
+		"open": {
+			"principal": {
+				"uid": 501
+			},
+			"policyDigest": "5050505050505050505050505050505050505050505050505050505050505050",
+			"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+			"nonces": {
+				"base": "b0a5e0000000000000000000000000b1",
+				"head": "4ead00000000000000000000000000e2"
+			},
+			"projectId": "example-project",
+			"packId": "swift-linux-1",
+			"recipeId": "swift-decode",
+			"fixtureSetId": "provider-id"
+		}
+	},
+	"vectors": [
+		{
+			"name": "ready",
+			"hex": "11",
+			"decoded": {
+				"type": "ready"
+			}
+		},
+		{
+			"name": "refused: unavailable",
+			"hex": "1201",
+			"decoded": {
+				"type": "refused",
+				"reason": "unavailable"
+			}
+		},
+		{
+			"name": "refused: busy",
+			"hex": "1202",
+			"decoded": {
+				"type": "refused",
+				"reason": "busy"
+			}
+		},
+		{
+			"name": "refused: budget",
+			"hex": "1203",
+			"decoded": {
+				"type": "refused",
+				"reason": "budget"
+			}
+		},
+		{
+			"name": "result: base success",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010100010100",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "replied",
+				"reply": {
+					"side": "base",
+					"nonce": "b0a5e0000000000000000000000000b1",
+					"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+					"status": "success",
+					"rows": [
+						[
+							true,
+							true,
+							false
+						],
+						[
+							true,
+							true,
+							false
+						]
+					]
+				}
+			}
+		},
+		{
+			"name": "result: head success",
+			"hex": "2100565250314ead00000000000000000000000000e2836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920100000100000100",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "replied",
+				"reply": {
+					"side": "head",
+					"nonce": "4ead00000000000000000000000000e2",
+					"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+					"status": "success",
+					"rows": [
+						[
+							false,
+							true,
+							false
+						],
+						[
+							false,
+							true,
+							false
+						]
+					]
+				}
+			}
+		},
+		{
+			"name": "result: unsupported",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920001000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "replied",
+				"reply": {
+					"side": "base",
+					"nonce": "b0a5e0000000000000000000000000b1",
+					"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+					"status": "unsupported"
+				}
+			}
+		},
+		{
+			"name": "result: build",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920002000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "replied",
+				"reply": {
+					"side": "base",
+					"nonce": "b0a5e0000000000000000000000000b1",
+					"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+					"status": "build"
+				}
+			}
+		},
+		{
+			"name": "result: runtime",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920003000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "replied",
+				"reply": {
+					"side": "base",
+					"nonce": "b0a5e0000000000000000000000000b1",
+					"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+					"status": "runtime"
+				}
+			}
+		},
+		{
+			"name": "result: limit",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920004000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "replied",
+				"reply": {
+					"side": "base",
+					"nonce": "b0a5e0000000000000000000000000b1",
+					"planDigest": "836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992",
+					"status": "limit"
+				}
+			}
+		},
+		{
+			"name": "result: timeout",
+			"hex": "2101000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "timeout"
+			}
+		},
+		{
+			"name": "result: unavailable",
+			"hex": "2102000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "unavailable"
+			}
+		},
+		{
+			"name": "result: protocol",
+			"hex": "2103000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "protocol"
+			}
+		},
+		{
+			"name": "result: cleanup",
+			"hex": "2104000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+			"decoded": {
+				"type": "result",
+				"lifecycle": "cleanup"
+			}
+		},
+		{
+			"name": "finished: released",
+			"hex": "3100",
+			"decoded": {
+				"type": "finished",
+				"outcome": "released"
+			}
+		},
+		{
+			"name": "finished: quarantined",
+			"hex": "3101",
+			"decoded": {
+				"type": "finished",
+				"outcome": "quarantined"
+			}
+		},
+		{
+			"name": "refused tag only",
+			"hex": "12",
+			"error": "truncated"
+		},
+		{
+			"name": "result cut inside the reply",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388",
+			"error": "truncated"
+		},
+		{
+			"name": "byte after ready",
+			"hex": "1111",
+			"error": "trailing"
+		},
+		{
+			"name": "byte after a result",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a992000001010001010000",
+			"error": "trailing"
+		},
+		{
+			"name": "VRP0 magic in a reply",
+			"hex": "210056525030b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010100010100",
+			"error": "magic"
+		},
+		{
+			"name": "unknown tag",
+			"hex": "13",
+			"error": "field"
+		},
+		{
+			"name": "refusal code 0",
+			"hex": "1200",
+			"error": "field"
+		},
+		{
+			"name": "refusal code 4",
+			"hex": "1204",
+			"error": "field"
+		},
+		{
+			"name": "lifecycle 5",
+			"hex": "2105000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+			"error": "field"
+		},
+		{
+			"name": "finished outcome 2",
+			"hex": "3102",
+			"error": "field"
+		},
+		{
+			"name": "side byte 2 in a reply",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920200010100010100",
+			"error": "field"
+		},
+		{
+			"name": "status 5 in a reply",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920005000000000000",
+			"error": "field"
+		},
+		{
+			"name": "row byte 2 in a reply",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010100010102",
+			"error": "field"
+		},
+		{
+			"name": "nonzero row on a runtime failure",
+			"hex": "210056525031b0a5e0000000000000000000000000b1836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920003010000000000",
+			"error": "field"
+		},
+		{
+			"name": "nonzero byte after a timeout",
+			"hex": "2101000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001",
+			"error": "field"
+		},
+		{
+			"name": "reply from another plan",
+			"hex": "210056525031b0a5e0000000000000000000000000b1b97d2bedc3430489b3aeabc0af8bbb299bde11ffc11ed77c60888f671a01c0320000010100010100",
+			"error": "identity"
+		},
+		{
+			"name": "base reply with the head nonce",
+			"hex": "2100565250314ead00000000000000000000000000e2836240ecf5f2e388d8493bd7befa53944c0d11ef36598046785d3181ec42a9920000010100010100",
+			"error": "identity"
+		}
+	]
+}
