@@ -76,7 +76,7 @@ const DEFAULT_BUILD_TOOLS = [
 ].map(builtin);
 
 const BASH_LINE =
-	"- tools.bash(args): Promise<{ output: string; exitCode: number | null; truncated: boolean; fullOutputPath?: string }>, resolving for any exit code";
+	"- tools.bash(args): Promise<{ output: string; exitCode: number | null; truncated: boolean; fullOutputPath?: string }>, resolving for any exit code. A command silent for its stallTimeout is killed and rejects instead of moving to a background job, and background: true is refused; run long or quiet commands with a direct bash call.";
 const READ_LINE = "- tools.read(args): Promise<string | ImageRef>";
 const MCP_LINE_START = "- MCP tools: tools.mcp.<server>.<tool>(args)";
 const NO_TOOLS = "No tools are available to scripts in this session.";
