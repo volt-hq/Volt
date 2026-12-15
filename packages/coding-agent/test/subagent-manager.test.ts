@@ -41,6 +41,8 @@ import { createTestResourceLoader } from "./utilities.ts";
 
 interface TestManagerContext {
 	manager: SubagentManager;
+	/** The faux models' provider name. */
+	provider: string;
 	getDisposedSessionCount(): number;
 }
 
@@ -50,6 +52,8 @@ interface CreateTestManagerOptions {
 	simpleResponses?: FauxResponseStep[];
 	models?: FauxModelDefinition[];
 	initialModelId?: string;
+	/** Leave each runtime's model to its log and settings, as the CLI's factories do, instead of `initialModelId`. */
+	modelFromLog?: boolean;
 	noTools?: "all" | false;
 	resourceLoader?: ResourceLoader;
 	allowedTools?: string[];
@@ -216,7 +220,7 @@ describe("SubagentManager", () => {
 				services,
 				sessionManager,
 				sessionStartEvent,
-				model: initialModel,
+				...(options.modelFromLog ? {} : { model: initialModel }),
 				...(childManager ? { subagentToolManager: childManager } : {}),
 				...(options.noTools === false ? {} : { noTools: options.noTools ?? "all" }),
 			});
@@ -255,6 +259,7 @@ describe("SubagentManager", () => {
 
 		return {
 			manager,
+			provider: initialModel.provider,
 			getDisposedSessionCount: () => disposedSessionCount,
 		};
 	}
@@ -2917,6 +2922,63 @@ describe("SubagentManager", () => {
 		const handle = await manager.startByName("planner");
 		expect(handle.conversation.session.model).toMatchObject({ id: "specialist-model" });
 		expect(handle.conversation.session.thinkingLevel).toBe("high");
+	});
+
+	const inheritanceModels: FauxModelDefinition[] = [
+		{ id: "base-model", name: "Base", reasoning: true },
+		{ id: "parent-model", name: "Parent", reasoning: true },
+		{ id: "specialist-model", name: "Specialist", reasoning: true },
+	];
+
+	/** A parent log naming what its conversation runs with now: `parent-model` at `high`, Fast mode on. */
+	async function selectParentModel(parentSessionManager: SessionManager, provider: string): Promise<void> {
+		await parentSessionManager.logWriter.appendModelChange(provider, "parent-model");
+		await parentSessionManager.logWriter.appendThinkingLevelChange("high");
+		await parentSessionManager.logWriter.appendFastModeChange(true);
+	}
+
+	it("starts a child with its parent's model, thinking level, and Fast mode unless its definition names its own", async () => {
+		const resourceLoader = createSubagentResourceLoader([
+			createDefinition({ name: "plain" }),
+			createDefinition({ name: "planner", model: "specialist-model", thinking: "low" }),
+		]);
+		const parentSessionManager = SessionManager.inMemory();
+		const { manager, provider } = await createTestManager({
+			resourceLoader,
+			models: inheritanceModels,
+			modelFromLog: true,
+			parentSessionManager,
+		});
+		await selectParentModel(parentSessionManager, provider);
+
+		const plain = (await manager.startByName("plain")).conversation.session;
+		expect(plain.model).toMatchObject({ id: "parent-model" });
+		expect(plain.thinkingLevel).toBe("high");
+		expect(plain.fastModeEnabled).toBe(true);
+
+		const planner = (await manager.startByName("planner")).conversation.session;
+		expect(planner.model).toMatchObject({ id: "specialist-model" });
+		expect(planner.thinkingLevel).toBe("low");
+		expect(planner.fastModeEnabled).toBe(true);
+	});
+
+	it("leaves a child log its start supplies with its own model selection", async () => {
+		const parentSessionManager = SessionManager.inMemory();
+		const { manager, provider } = await createTestManager({
+			models: inheritanceModels,
+			modelFromLog: true,
+			parentSessionManager,
+		});
+		await selectParentModel(parentSessionManager, provider);
+		// As a resumed child's log: it names what the child ran with.
+		const childLog = SessionManager.inMemory();
+		await childLog.logWriter.appendModelChange(provider, "base-model");
+		await childLog.logWriter.appendThinkingLevelChange("low");
+
+		const child = (await manager.start({ sessionManager: childLog })).conversation.session;
+		expect(child.model).toMatchObject({ id: "base-model" });
+		expect(child.thinkingLevel).toBe("low");
+		expect(child.fastModeEnabled).toBe(false);
 	});
 
 	it("throws clear definition errors when no definitions are present", async () => {

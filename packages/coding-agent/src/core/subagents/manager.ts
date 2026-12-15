@@ -146,7 +146,10 @@ export interface SubagentManagerOptions {
 	workspaceName?: string;
 	baseRef?: string;
 	resourceLoader?: ResourceLoader;
-	/** Parent session used to create durable child sessions when start options do not supply one. */
+	/**
+	 * Parent session used to create durable child sessions when start options do not supply one. A child
+	 * session created this way starts with the model, thinking level, and Fast mode the parent runs with.
+	 */
 	parentSessionManager?: SessionManager;
 	/** Maximum tool policy inherited from the parent context. Definition tools are intersected with this list. */
 	allowedTools?: string[];
@@ -1712,7 +1715,10 @@ export class SubagentManager {
 				definitionOptions?.definition,
 				delegation.scopeLease.scope,
 			);
-			sessionManager ??= await this.createDefaultChildSessionManager(cwd);
+			if (sessionManager === undefined) {
+				sessionManager = await this.createDefaultChildSessionManager(cwd);
+				await this.inheritModelSelection(sessionManager);
+			}
 			managerTransferred = true;
 			runtime = await this.openChild(childHost, {
 				cwd,
@@ -2252,6 +2258,21 @@ export class SubagentManager {
 			origin: "subagent",
 			parentSession,
 		});
+	}
+
+	/**
+	 * Start a new child's log with the model, thinking level, and Fast mode the parent conversation runs
+	 * with now, as its log names them: the child runs with its parent's selection, not the defaults of a new
+	 * conversation. A definition's `model` and `thinking` apply over it. A log a start supplies, such as a
+	 * resumed child's, keeps its own.
+	 */
+	private async inheritModelSelection(child: SessionManager): Promise<void> {
+		const parent = this.parentSessionManager?.getConversationState().context;
+		// A parent that names no model selected nothing to inherit.
+		if (!parent?.model) return;
+		await child.logWriter.appendModelChange(parent.model.provider, parent.model.modelId);
+		await child.logWriter.appendThinkingLevelChange(parent.thinkingLevel);
+		if (parent.fastMode) await child.logWriter.appendFastModeChange(true);
 	}
 
 	/**

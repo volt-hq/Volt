@@ -407,8 +407,10 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 					services,
 					sessionManager,
 					sessionStartEvent,
-					model: sessionOptions.model,
-					thinkingLevel: sessionOptions.thinkingLevel,
+					// A subagent runs with the model and thinking level its log names: its parent's as it started,
+					// its own on a resume. The TUI's `--model` and `--thinking` select them for its own conversations.
+					model: runtimeOptions.subagentContext ? undefined : sessionOptions.model,
+					thinkingLevel: runtimeOptions.subagentContext ? undefined : sessionOptions.thinkingLevel,
 					agentMode: sessionStartEvent ? undefined : sessionOptions.agentMode,
 					scopedModels: sessionOptions.scopedModels,
 					tools: sessionOptions.tools,

@@ -807,6 +807,113 @@ export default function (volt) {
 		}
 	});
 
+	/**
+	 * Two faux models, `default-model` the saved default with thinking level `low`, and a `scout` agent that
+	 * names no model. Resolves the faux provider's name.
+	 */
+	function writeTwoModelConfig(): { provider: string; restore: () => void } {
+		const faux = createFauxProvider({
+			models: [
+				{ id: "default-model", name: "Default", reasoning: true },
+				{ id: "selected-model", name: "Selected", reasoning: true },
+			],
+		});
+		const provider = faux.getModel().provider;
+		writeRuntimeModelConfig(
+			{ api: faux.api, apiKey: "faux-key", baseUrl: "http://localhost:0", models: faux.models },
+			provider,
+		);
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			`${JSON.stringify(
+				{ defaultProvider: provider, defaultModel: "default-model", defaultThinkingLevel: "low" },
+				null,
+				2,
+			)}\n`,
+		);
+		writeAgent(join(agentDir, "agents"), "scout.md", "name: scout\ndescription: Scout child", "Scout prompt");
+		// Parent and child runtimes build their own registries; stream the faux models through them.
+		const registrySpy = registerOnCreatedModelRegistries(faux);
+		return { provider, restore: () => registrySpy.mockRestore() };
+	}
+
+	/** Select `selected-model` at `high` with Fast mode on for `session` only, as a phone does, then start `scout`. */
+	async function startScoutAfterSelecting(session: AgentSession, provider: string) {
+		const selected = session.modelRegistry.find(provider, "selected-model");
+		if (!selected) throw new Error("expected the selected faux model");
+		await session.setModel(selected, { persistDefault: false });
+		await session.setThinkingLevel("high", { persistDefault: false });
+		await session.setFastModeEnabled(true);
+		const manager = session.getSubagentToolManager();
+		if (!(manager instanceof SubagentManager)) throw new Error("expected the runtime to create a SubagentManager");
+		return manager.startByName("scout");
+	}
+
+	it("starts a phone conversation's subagent with the conversation's model, thinking level, and Fast mode", async () => {
+		const { provider, restore } = writeTwoModelConfig();
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+		try {
+			runtime = await createIrohRemoteAgentRuntime({ agentDir, cwd });
+			const { session } = runtime.conversation;
+			expect(session.model).toMatchObject({ id: "default-model" });
+
+			const child = await startScoutAfterSelecting(session, provider);
+			try {
+				const childSession = child.conversation.session;
+				expect(childSession.model).toMatchObject({ provider, id: "selected-model" });
+				expect(childSession.thinkingLevel).toBe("high");
+				expect(childSession.fastModeEnabled).toBe(true);
+				// The child's log names them, so a resume restores them.
+				expect(childSession.sessionManager.getConversationState().context).toMatchObject({
+					model: { provider, modelId: "selected-model" },
+					thinkingLevel: "high",
+					fastMode: true,
+				});
+				// The selection stays the conversation's: new conversations keep the saved default.
+				expect(session.settingsManager.getDefaultModel()).toBe("default-model");
+			} finally {
+				await child.dispose();
+			}
+		} finally {
+			errorSpy.mockRestore();
+			await runtime?.host.close(runtime.conversation);
+			restore();
+		}
+	});
+
+	it("starts a TUI conversation's subagent with the conversation's model, not the one `--model` named", async () => {
+		const { provider, restore } = writeTwoModelConfig();
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+		try {
+			runtime = await createIrohRemoteAgentRuntime({
+				agentDir,
+				cwd,
+				cli: { ...tuiOptions(), sessionOptions: { provider, model: "default-model", thinking: "low" } },
+			});
+			const { session } = runtime.conversation;
+			expect(session.model).toMatchObject({ id: "default-model" });
+			expect(session.thinkingLevel).toBe("low");
+
+			const child = await startScoutAfterSelecting(session, provider);
+			try {
+				const childSession = child.conversation.session;
+				expect(childSession.model).toMatchObject({ provider, id: "selected-model" });
+				expect(childSession.thinkingLevel).toBe("high");
+				expect(childSession.fastModeEnabled).toBe(true);
+			} finally {
+				await child.dispose();
+			}
+		} finally {
+			errorSpy.mockRestore();
+			await runtime?.host.close(runtime.conversation);
+			restore();
+		}
+	});
+
 	it("keeps custom remote tool allowlists strict", async () => {
 		writeRuntimeConfig({});
 		writeToolExtension();
