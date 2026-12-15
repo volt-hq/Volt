@@ -85,4 +85,16 @@ echo "Running tests without API keys..."
 if [[ $# -eq 0 ]]; then
     set -- test
 fi
-npm "$@"
+if [[ $GITHUB_ACTIONS == true && $OSTYPE == linux* ]]; then
+    # Actions can leave inheritable descriptors in the test process (actions/runner-images#3391).
+    # Start with only standard I/O so the probe tests control which descriptors they inherit.
+    (
+        for entry in /proc/self/fd/*; do
+            fd=${entry##*/}
+            if (( fd > 2 )); then exec {fd}>&-; fi
+        done
+        npm "$@"
+    )
+else
+    npm "$@"
+fi
