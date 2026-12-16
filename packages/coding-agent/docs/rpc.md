@@ -257,7 +257,7 @@ The Remote column says whether the remote profile (paired devices) admits the in
 | `mcp.auth_start_device`, `mcp.auth_poll`, `mcp.auth_cancel`, `mcp.logout` | `{server}` | the authorization state | yes |
 | `mcp.auth_start_browser`, `mcp.auth_complete` | `{server, …}`: browser sign-in redirects to a callback on the host | the authorization state | no |
 
-Remote-only intents (`set_keep_awake`, `set_web_search_key`, `upload_device_logs`, `register_push_target`, `unregister_workspace`, `create_worktree`, `remove_worktree`, `prepare_pr_review`) are `unavailable` in RPC mode.
+Remote-only intents (`set_keep_awake`, `set_web_search_key`, `upload_device_logs`, `register_push_target`, `unregister_workspace`, `create_worktree`, `remove_worktree`, `prepare_pr_review`, `merge_pull_request`) are `unavailable` in RPC mode.
 
 **Command hints.** The `review` intent's descriptor `input` carries an `x-volt-command` keyword that says how a client reads the input as a command line, such as `/review branch main --effort high --full`, and which fields an options form offers. It is optional and advisory: a client that sends typed input, or does not know the keyword, ignores it, and it never changes which inputs the host accepts. Every name it uses is a property of the input schema, and `title`, `description`, and `default` on a property label its form field and say what it is when omitted.
 

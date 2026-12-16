@@ -304,6 +304,8 @@ export interface CodeHostOpenPullRequest {
 	updatedAt?: number;
 	/** The branch it merges into. */
 	baseRefName?: string;
+	/** Its head commit, lowercase: what a merge names so that a head that moved since is not merged. */
+	headRefOid?: string;
 	checks?: ReviewPullRequestCheckSummary;
 	/** Where the code host's reviews of it stand; absent when no review is required or given. */
 	reviewDecision?: CodeHostPullRequestReviewDecision;
@@ -338,11 +340,49 @@ export type CodeHostOpenPullRequestListResult =
 			/** The base repository, in the display format of `ResolvedPullRequestCheckout.pullRequest.repository`. */
 			repository: string;
 			viewer?: CodeHostViewer;
+			/** The ways the repository merges a pull request, its default first; absent when the code host did not say. */
+			mergeMethods?: CodeHostPullRequestMergeMethod[];
 			/** Newest first. */
 			pullRequests: CodeHostOpenPullRequest[];
 			truncated: boolean;
 	  }
 	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason };
+
+/** One way a repository merges a pull request: a stable id, and the code host's label for it in title case. */
+export interface CodeHostPullRequestMergeMethod {
+	id: string;
+	label: string;
+}
+
+export interface CodeHostPullRequestMergeRequest {
+	/** The source checkout whose review remote names the base repository, as for `listOpenPullRequests`. */
+	cwd: string;
+	number: number;
+	/** The `id` of a method `listOpenPullRequests` answered. */
+	method: string;
+	/** The head commit the caller saw, lowercase: a pull request on any other head is not merged. */
+	headRefOid: string;
+	signal?: AbortSignal;
+}
+
+/**
+ * Why a pull request was not merged. `failed` is the only reason after which it may have merged: the code host
+ * was asked and its answer was not understood.
+ */
+export type CodeHostPullRequestMergeFailure =
+	| "head_moved"
+	| "not_open"
+	| "blocked"
+	| "method_not_allowed"
+	| "not_permitted"
+	| "not_authenticated"
+	| "unsupported_repository"
+	| "cancelled"
+	| "failed";
+
+export type CodeHostPullRequestMergeResult =
+	/** `repository` is the base repository, in the display format of `listOpenPullRequests`. */
+	{ ok: true; repository: string } | { ok: false; reason: CodeHostPullRequestMergeFailure };
 
 /** One already-associated pull request, identified by its base repository and number. */
 export interface CodeHostPullRequestStatusTarget {
@@ -428,6 +468,8 @@ export interface CodeHostTerms {
 	pullRequestPrefix: string;
 	check: string;
 	checks: string;
+	/** The verb for landing a pull request, such as `Merge`. */
+	merge: string;
 }
 
 /** Pure identity rules for persisted pull request data; must not load provider CLIs or transports. */
@@ -483,6 +525,12 @@ export interface CodeHostProvider extends CodeHostIdentity {
 	 * resolves in, so every listed number resolves there, with what the code host says of each.
 	 */
 	listOpenPullRequests?(request: CodeHostOpenPullRequestListRequest): Promise<CodeHostOpenPullRequestListResult>;
+	/**
+	 * Merge an open pull request of the repository `listOpenPullRequests` lists in the same checkout, as the
+	 * account the host is signed in as. It merges only a pull request that is still on the named head and that
+	 * the code host itself reports ready: credentials that could override a branch's rules do not.
+	 */
+	mergePullRequest?(request: CodeHostPullRequestMergeRequest): Promise<CodeHostPullRequestMergeResult>;
 	/** Daemon change status refresh for pull requests this provider associated. */
 	refreshPullRequestStatuses?(request: CodeHostPullRequestStatusRequest): Promise<CodeHostPullRequestStatusOutcome[]>;
 }

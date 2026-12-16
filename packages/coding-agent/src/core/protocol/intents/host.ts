@@ -444,6 +444,22 @@ export const preparePrReviewIntent = defineIntent({
 	accept: (result) => ({ result }),
 });
 
+export const mergePullRequestIntent = defineIntent({
+	name: "merge_pull_request",
+	label: "Merge pull request",
+	description: "Merge an open pull request on its code host, as the account this host is signed in as",
+	category: "review",
+	scope: "host",
+	fence: "none",
+	remote: "safe",
+	requires: ["code_host.write.v1"],
+	whileBusy: "run",
+	confirm: { destructive: true },
+	available: workspaceAvailability("mergePullRequest"),
+	run: (ctx, input) => workspaceService(ctx, "mergePullRequest").operation(input),
+	accept: (result) => ({ result }),
+});
+
 // ============================================================================
 // MCP servers
 // ============================================================================

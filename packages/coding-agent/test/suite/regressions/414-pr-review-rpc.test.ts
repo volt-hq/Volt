@@ -120,6 +120,12 @@ function backend() {
 			pullRequest,
 			disposition: "created" as const,
 		})),
+		mergePullRequest: vi.fn<IrohRemotePrReviewRpcBackend["mergePullRequest"]>(async (workspaceName, request) => ({
+			workspaceName,
+			repository: "volt-hq/volt",
+			number: Number(request.number),
+			merged: true as const,
+		})),
 	} satisfies IrohRemotePrReviewRpcBackend;
 }
 

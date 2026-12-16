@@ -28,6 +28,8 @@ import type {
 	PullRequestListItem,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	PullRequestMergeRequest,
+	PullRequestMergeResponse,
 	RepositoryListResponse,
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
@@ -41,6 +43,7 @@ import {
 	RpcExtensionInventorySchema,
 	RpcListPullRequestsResponseSchema,
 	RpcListRepositoriesResponseSchema,
+	RpcMergePullRequestResponseSchema,
 	RpcPreparePrReviewResponseSchema,
 	RpcResolvePrReviewResponseSchema,
 } from "@hansjm10/volt-protocol";
@@ -61,6 +64,7 @@ import {
 	type IntentWorkspaceServices,
 	WorkspaceIntentError,
 } from "../core/protocol/intents/types.ts";
+import { hasIrohRemoteRpcCapability } from "../core/remote/iroh/access-grant.ts";
 import type { IrohRemoteAgentOptionsRpcBackend } from "../core/remote/iroh/agent-options.ts";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../core/remote/iroh/authorization.ts";
@@ -69,6 +73,7 @@ import {
 	type IrohRemotePrReviewRpcBackend,
 	PrReviewPreparationError,
 	PullRequestListError,
+	PullRequestMergeError,
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import { isIrohRemoteWorkingDirectory } from "../core/remote/iroh/protocol.ts";
 import { createIrohRemoteProjectionSanitizer } from "../core/remote/iroh/sanitizer.ts";
@@ -167,6 +172,7 @@ const PURPOSE_FRAMES: Readonly<Record<string, { intents: readonly string[]; quer
 	unregister_workspace: { intents: ["unregister_workspace"], queries: [] },
 	list_workspace_directories: { intents: [], queries: ["workspace_directories"] },
 	manage_worktrees: { intents: ["create_worktree", "remove_worktree", "prepare_pr_review"], queries: ["worktrees"] },
+	code_host: { intents: ["merge_pull_request"], queries: [] },
 };
 
 /** The purposes whose answers can come from a managed worktree checkout, outside the workspace's own root. */
@@ -253,6 +259,7 @@ function codeHostDescription(codeHost: CodeHostDescription): CodeHostDescription
 			pullRequestPrefix: codeHost.terms.pullRequestPrefix,
 			check: codeHost.terms.check,
 			checks: codeHost.terms.checks,
+			merge: codeHost.terms.merge,
 		},
 	};
 }
@@ -268,6 +275,7 @@ function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
 		...(item.author === undefined ? {} : { author: item.author }),
 		...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
 		...(item.baseRefName === undefined ? {} : { baseRefName: item.baseRefName }),
+		...(item.headRefOid === undefined ? {} : { headRefOid: item.headRefOid }),
 		...(checks === undefined
 			? {}
 			: {
@@ -293,6 +301,7 @@ const RESOLVE_RESPONSE = Compile(RpcResolvePrReviewResponseSchema);
 const LIST_RESPONSE = Compile(RpcListPullRequestsResponseSchema);
 const REPOSITORIES_RESPONSE = Compile(RpcListRepositoriesResponseSchema);
 const PREPARE_RESPONSE = Compile(RpcPreparePrReviewResponseSchema);
+const MERGE_RESPONSE = Compile(RpcMergePullRequestResponseSchema);
 const INVENTORY_RESPONSE = Compile(RpcExtensionInventorySchema);
 
 /** A review preparation failure as its stable code: backend diagnostics, git output, and paths stay on the host. */
@@ -574,6 +583,11 @@ export function remoteIntentServices(
 								...(listed.viewer.canMerge === undefined ? {} : { canMerge: listed.viewer.canMerge }),
 							},
 						}),
+				// A device learns that it may merge from the list: one that may not is offered no method.
+				...(listed.mergeMethods === undefined ||
+				!hasIrohRemoteRpcCapability(authorization.client.rpcGrant, "code_host.write.v1")
+					? {}
+					: { mergeMethods: listed.mergeMethods.map((method) => ({ id: method.id, label: method.label })) }),
 				pullRequests: listed.pullRequests.map(pullRequestListItem),
 				truncated: listed.truncated,
 			};
@@ -644,6 +658,43 @@ export function remoteIntentServices(
 			(request.number !== undefined && answer.pullRequest.number !== Number(request.number))
 		) {
 			throw new WorkspaceIntentError("review_preparation_failed");
+		}
+		return answer;
+	};
+	const mergePullRequest: IntentWorkspaceServices["mergePullRequest"] = async (request: PullRequestMergeRequest) => {
+		// What was asked is recorded whatever comes of it; the code host's own words stay on the host.
+		const details = {
+			number: Number(request.number),
+			method: request.method,
+			headRefOid: request.headRefOid,
+			source,
+		};
+		let merged: PullRequestMergeResponse;
+		try {
+			merged = await host.prReviews(authorization, options.signal).mergePullRequest(workspaceName, request);
+		} catch (error) {
+			const code = error instanceof PullRequestMergeError ? error.code : "pull_request_merge_failed";
+			await audit({ type: "pull_request_merged", success: false, error: code, details });
+			throw new WorkspaceIntentError(code);
+		}
+		await audit({
+			type: "pull_request_merged",
+			success: true,
+			details: { ...details, repository: merged.repository },
+		});
+		const answer: PullRequestMergeResponse = {
+			workspaceName: merged.workspaceName,
+			repository: merged.repository,
+			number: merged.number,
+			merged: true,
+		};
+		if (
+			!MERGE_RESPONSE.Check(answer) ||
+			answer.workspaceName !== workspaceName ||
+			answer.number !== Number(request.number)
+		) {
+			// It merged; only the answer cannot be given.
+			throw new WorkspaceIntentError("pull_request_merge_failed");
 		}
 		return answer;
 	};
@@ -734,6 +785,7 @@ export function remoteIntentServices(
 					listWorktrees,
 					removeWorktree,
 					preparePrReview,
+					mergePullRequest,
 				},
 			};
 	}

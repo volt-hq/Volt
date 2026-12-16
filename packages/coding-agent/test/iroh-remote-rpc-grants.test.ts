@@ -73,14 +73,11 @@ describe("Iroh remote RPC grants", () => {
 		expect(full.allowedTools.split(",")).toContain("image_gen");
 		expect(review.allowedTools).toBe("read,grep,find,ls");
 		expect(chat.allowedTools).toBe("");
-		expect(coding.rpcGrant.capabilities).toEqual([
-			"conversation.observe.v1",
-			"conversation.control.v1",
-			"model.select.v1",
-			"host.manage.v1",
-		]);
-		expect(review.rpcGrant.capabilities).toEqual(coding.rpcGrant.capabilities);
-		expect(chat.rpcGrant.capabilities).toEqual(coding.rpcGrant.capabilities);
+		const standard = ["conversation.observe.v1", "conversation.control.v1", "model.select.v1", "host.manage.v1"];
+		// Coding agents run commands, so the device can already change a code host through one.
+		expect(coding.rpcGrant.capabilities).toEqual([...standard, "code_host.write.v1"]);
+		expect(review.rpcGrant.capabilities).toEqual(standard);
+		expect(chat.rpcGrant.capabilities).toEqual(standard);
 		expect(full.rpcGrant.capabilities).toEqual(IROH_REMOTE_RPC_CAPABILITIES);
 	});
 
@@ -364,6 +361,7 @@ const GRANT_CASES: readonly GrantCase[] = [
 	{ kind: "intent", name: "create_worktree", requires: ["worktrees.manage.v1"] },
 	{ kind: "intent", name: "remove_worktree", requires: ["worktrees.manage.v1"] },
 	{ kind: "intent", name: "prepare_pr_review", requires: [control, "worktrees.manage.v1"] },
+	{ kind: "intent", name: "merge_pull_request", requires: ["code_host.write.v1"] },
 	{ kind: "intent", name: "unregister_workspace", requires: ["workspace.manage.v1"] },
 	{ kind: "intent", name: "upload_device_logs", requires: ["diagnostics.upload.v1"] },
 	{ kind: "intent", name: "register_push_target", requires: [] },

@@ -120,7 +120,14 @@ const NO_CHECKS = {
 
 function answer(
 	nodes: unknown,
-	overrides: { totalCount?: unknown; viewer?: unknown; viewerPermission?: unknown; repository?: unknown } = {},
+	overrides: {
+		totalCount?: unknown;
+		viewer?: unknown;
+		viewerPermission?: unknown;
+		repository?: unknown;
+		/** The repository's merge settings, as GitHub names them. */
+		settings?: Record<string, unknown>;
+	} = {},
 ) {
 	return {
 		data: {
@@ -130,6 +137,7 @@ function answer(
 					? overrides.repository
 					: {
 							viewerPermission: "viewerPermission" in overrides ? overrides.viewerPermission : "WRITE",
+							...overrides.settings,
 							pullRequests: {
 								totalCount:
 									"totalCount" in overrides ? overrides.totalCount : Array.isArray(nodes) ? nodes.length : 0,
@@ -524,6 +532,69 @@ describe("what GitHub says of a listed pull request", () => {
 		expect(await requested(requests({ __typename: "User", login: "octocat" }))).toBe(false);
 		// A team the viewer may be in has no login to match.
 		expect(await requested(requests({ __typename: "Team" }, null))).toBe(false);
+	});
+});
+
+describe("what a merge needs from the list", () => {
+	const HEAD = "0123456789abcdef0123456789abcdef01234567";
+
+	it("lists the commit each pull request is on, in lowercase, and none it cannot read", async () => {
+		expect((await listOne({ headRefOid: HEAD.toUpperCase() })).pullRequest.headRefOid).toBe(HEAD);
+		expect((await listOne({ headRefOid: "a".repeat(64) })).pullRequest.headRefOid).toBe("a".repeat(64));
+		for (const headRefOid of [undefined, null, 7, "", "main", HEAD.slice(1), `${HEAD}0`, `${HEAD.slice(1)}g`]) {
+			expect((await listOne({ headRefOid })).pullRequest).not.toHaveProperty("headRefOid");
+		}
+	});
+
+	it("asks GitHub for each head commit and the repository's merge settings", async () => {
+		await listOne({});
+		const input = vi.mocked(runGitHubCli).mock.calls[0]?.[1]?.input;
+		const query = (JSON.parse(String(input)) as { query: string }).query;
+		for (const field of [
+			"headRefOid",
+			"viewerDefaultMergeMethod",
+			"mergeCommitAllowed",
+			"squashMergeAllowed",
+			"rebaseMergeAllowed",
+		]) {
+			expect(query).toContain(field);
+		}
+	});
+
+	it("offers the methods the repository allows, the viewer's default first", async () => {
+		const methods = async (settings: Record<string, unknown>) =>
+			(await listOne({}, { settings })).outcome.mergeMethods;
+		const all = { mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: true };
+
+		expect(await methods({ ...all, viewerDefaultMergeMethod: "SQUASH" })).toEqual([
+			{ id: "squash", label: "Squash and Merge" },
+			{ id: "merge", label: "Create a Merge Commit" },
+			{ id: "rebase", label: "Rebase and Merge" },
+		]);
+		// Without a default, or with one the repository does not allow, GitHub's own order stands.
+		for (const viewerDefaultMergeMethod of [undefined, null, "FAST_FORWARD", "SQUASH"]) {
+			expect(await methods({ ...all, squashMergeAllowed: false, viewerDefaultMergeMethod })).toEqual([
+				{ id: "merge", label: "Create a Merge Commit" },
+				{ id: "rebase", label: "Rebase and Merge" },
+			]);
+		}
+		expect(await methods({ mergeCommitAllowed: false, squashMergeAllowed: false, rebaseMergeAllowed: true })).toEqual(
+			[{ id: "rebase", label: "Rebase and Merge" }],
+		);
+	});
+
+	it("offers no method where the repository allows none, and says nothing where GitHub answered no setting", async () => {
+		const none = await listOne(
+			{},
+			{ settings: { mergeCommitAllowed: false, squashMergeAllowed: false, rebaseMergeAllowed: false } },
+		);
+		expect(none.outcome.mergeMethods).toEqual([]);
+		// A setting GitHub withheld is not one it allows.
+		const partial = await listOne({}, { settings: { mergeCommitAllowed: null, squashMergeAllowed: true } });
+		expect(partial.outcome.mergeMethods).toEqual([{ id: "squash", label: "Squash and Merge" }]);
+		for (const settings of [{}, { mergeCommitAllowed: null, viewerDefaultMergeMethod: "MERGE" }]) {
+			expect((await listOne({}, { settings })).outcome).not.toHaveProperty("mergeMethods");
+		}
 	});
 });
 
