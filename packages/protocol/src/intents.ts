@@ -659,6 +659,12 @@ export const INTENT_SCHEMAS = {
 				runId,
 				findingIds: Type.Array(RpcConversationIdentifierSchema, { minItems: 1, maxItems: 50, uniqueItems: true }),
 				requestId: RpcConversationIdentifierSchema,
+				/**
+				 * What each discussion is asked. `analysis`, the default, explains the finding in a new
+				 * discussion's first turn and asks nothing of an existing one. `fix` asks for an implemented and
+				 * verified fix: as a new discussion's first turn, or as the next input of an existing one.
+				 */
+				request: Type.Optional(stringEnum(["analysis", "fix"])),
 				discussionConfiguration: Type.Optional(
 					Type.Object(
 						{

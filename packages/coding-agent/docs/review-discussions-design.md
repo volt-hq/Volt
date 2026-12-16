@@ -30,14 +30,14 @@ Finding discussions are normal coding sessions: requested fixes can use Build to
 
 Source-linked identity/reset and canonical outcome authority are domain lifecycle boundaries, not read-only permissions. Generic replacement, fork/clone and clear-context plan handoff remain unavailable to avoid orphaning the discussion. Review lifecycle actions and canonical outcome recording belong to the source review; they do not prevent applying or testing code fixes here.
 
-The initial kickoff requests analysis and possible fixes, not automatic editing. Later explicit fix requests are actionable. On every runtime construction and prompt-policy refresh, trusted host policy supersedes obsolete persisted read-only context, kickoff guidance or compaction summaries. Transcripts and stored context snapshots are not rewritten, and no wire compatibility fallback is used.
+The initial kickoff requests analysis and possible fixes, not automatic editing. Later explicit fix requests are actionable. A start with `request: "fix"` (#1388) is such a request, made without opening the discussion: a discussion that has had no kickoff gets the fix request as its first turn and is never asked the analysis, and one that has gets it as the next input of its current conversation. A conversation that is working, or has an input it has not settled, is asked nothing and the finding's outcome is `failed` with `busy`. On every runtime construction and prompt-policy refresh, trusted host policy supersedes obsolete persisted read-only context, kickoff guidance or compaction summaries. Transcripts and stored context snapshots are not rewritten, and no wire compatibility fallback is used.
 
 ## RPC contract
 
 Ordinary transport correlation `id` is separate from semantic `requestId`. Mutations require current remote `conversationAuthority`.
 
 ```ts
-{ type: "start_review_discussions", runId, findingIds, requestId }
+{ type: "start_review_discussions", runId, findingIds, requestId, request?: "analysis" | "fix" }
 { type: "list_review_discussions", runId, cursor?, limit? }
 { type: "reset_review_discussion", discussionId, expectedSessionId, requestId }
 { type: "get_review_discussion_source" }
@@ -59,14 +59,17 @@ type Discussion = Link & {
   available: boolean;
   status: "idle" | "running" | "pending" | "completed" |
           "failed" | "cancelled" | "interrupted" | "unavailable";
+  fixRequested: boolean;
 };
 ```
+
+`fixRequested` says the current conversation has been asked for a fix through `request: "fix"`. It is read from that conversation's inputs, so a reset starts it over, and a fix a user typed into the discussion does not set it.
 
 State/bootstrap/session-list metadata has optional `reviewDiscussion: Link`. `sessionId` identifies the described child; `currentSessionId` identifies the current reset generation. Linkage makes no permission claim. Older children remain linked and retain normal coding permissions, and their ordinary session-list metadata permits history discovery. Source lookup on a historical child preserves its requested `sessionId` while returning the group's current pointer. List/source status is a snapshot; live conversation events remain authoritative for an attached turn.
 
 ## Retry and reset
 
-An initial kickoff has a persisted `clientMessageId`. Start retries reuse the same child and never resend an existing receipt. Partial failures retain successful siblings and recoverable IDs.
+An initial kickoff has a persisted `clientMessageId`. Start retries reuse the same child and never resend an existing receipt. A fix request's input takes its `clientMessageId` from the request's `requestId`, so the same request sent again asks nothing more and a new `requestId` asks again. Partial failures retain successful siblings and recoverable IDs.
 
 Idle reset is serialized with source starts and guarded by the old child's session actor; the source records it only if the expected child is still current in its log. It retains previous child IDs, prepares a new bound idle runtime under producer admission, and does not start inference. Replayed reset requests resolve their recorded history instead of clearing the latest context again.
 
