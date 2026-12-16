@@ -9,6 +9,8 @@ import type { CodeHostIdentity } from "./types.ts";
 export const azureDevOpsCodeHostIdentity: CodeHostIdentity = {
 	id: AZURE_DEVOPS_PROVIDER_ID,
 	displayName: "Azure DevOps",
+	// Azure DevOps writes `!` before a pull request id (`#` names a work item) and gates merges with branch policies.
+	terms: { pullRequestPrefix: "!", check: "Policy", checks: "Policies" },
 	parsePullRequestUrl(url) {
 		const locator = parseAzureDevOpsPullRequestUrl(url);
 		return locator && { url: locator.url, number: locator.number };

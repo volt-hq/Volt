@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { realpath } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { PULL_REQUEST_LIST_MAX_ITEMS } from "@hansjm10/volt-protocol";
+import { PULL_REQUEST_LIST_MAX_ITEMS, REPOSITORY_LIST_MAX_ITEMS } from "@hansjm10/volt-protocol";
 import {
 	type CodeHostProvider,
 	type CodeHostPullRequestDiscoveryUnavailableReason,
+	describeCodeHost,
 	findCodeHostProvider,
 	type ResolvedPullRequestCheckout,
 	resolveCodeHostProvider,
@@ -22,7 +23,10 @@ import {
 	type PullRequestListErrorCode,
 	type PullRequestListRequest,
 	type PullRequestListResponse,
+	type RepositoryListResponse,
+	type WorkspaceRepository,
 } from "../core/remote/iroh/pr-review-rpc.ts";
+import { isIrohRemoteWorkingDirectory } from "../core/remote/iroh/protocol.ts";
 import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
 import { getDefaultSessionDirPath, SessionManager } from "../core/session-manager.ts";
@@ -31,6 +35,7 @@ import { isPrReviewCheckoutClean } from "../utils/pr-review-clean-checkout.ts";
 import { readPrReviewOperationPaths, readPrReviewRepositoryPaths } from "../utils/pr-review-git-paths.ts";
 import { getResolvedTargetSessionId } from "./conversation-open.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
+import { listWorkspaceDirectories } from "./workspace-directory.ts";
 import {
 	getWorktreeCheckoutPath,
 	WorktreeCapacityError,
@@ -88,6 +93,19 @@ interface Source {
 	root: string;
 	rootRelativePath?: string;
 	commonDirectory: string;
+}
+
+/** First-level folders of a workspace examined for checkouts, by name. */
+const REPOSITORY_SCAN_MAX_FOLDERS = 64;
+const REPOSITORY_SCAN_CONCURRENCY = 8;
+const REPOSITORY_NAME_MAX_CHARS = 256;
+
+/** A workspace checkout on a code host, with what decides which checkout lists a repository found more than once. */
+interface RepositoryCandidate {
+	canonicalId: string;
+	/** A linked worktree or a submodule: its `.git` is a file. */
+	linked: boolean;
+	entry: WorkspaceRepository;
 }
 
 export class PrReviewCheckoutManager {
@@ -221,9 +239,89 @@ export class PrReviewCheckoutManager {
 		return {
 			workspaceName: workspace.name,
 			provider: provider.id,
+			codeHost: describeCodeHost(provider),
 			repository: listed.repository,
+			...(listed.viewer === undefined ? {} : { viewer: listed.viewer }),
 			pullRequests: listed.pullRequests,
 			truncated: listed.truncated,
+		};
+	}
+
+	/** The checkout rooted at a workspace folder (the root when absent), when its review remote names a repository. */
+	private async repositoryCandidate(
+		workspace: IrohRemoteWorkspace,
+		workingDirectory: string | undefined,
+		signal?: AbortSignal,
+	): Promise<RepositoryCandidate | undefined> {
+		const selected = await this.options.worktrees.validateWorkingDirectory(workspace, workingDirectory);
+		if (!selected.ok) return undefined;
+		const cwd = selected.directory.absolutePath;
+		// Only a checkout's own root: a folder inside one is served by the entry for its root.
+		const gitEntry = await lstat(join(cwd, ".git")).catch(() => undefined);
+		if (!gitEntry || (!gitEntry.isDirectory() && !gitEntry.isFile())) return undefined;
+		const resolved = await resolveCodeHostProvider({ cwd, numbered: true, signal }).catch(() => undefined);
+		if (!resolved?.ok || !resolved.repository) return undefined;
+		const repository = resolved.repository.path;
+		if (!repository || repository.length > REPOSITORY_NAME_MAX_CHARS || /[\u0000-\u001f\u007f]/u.test(repository)) {
+			return undefined;
+		}
+		return {
+			canonicalId: resolved.repository.canonicalId,
+			linked: gitEntry.isFile(),
+			entry: {
+				...(workingDirectory === undefined ? {} : { workingDirectory }),
+				provider: resolved.provider.id,
+				codeHost: describeCodeHost(resolved.provider),
+				repository,
+				capabilities: { pullRequests: resolved.provider.listOpenPullRequests !== undefined },
+			},
+		};
+	}
+
+	/**
+	 * The workspace's checkouts on a registered code host: its root and its first-level folders, read from Git
+	 * configuration alone. A repository checked out more than once is listed once: by the workspace root, else by a
+	 * main checkout before a linked worktree, else by the first folder name. Each entry is a `listPullRequests` source.
+	 */
+	async listRepositories(
+		workspace: IrohRemoteWorkspace,
+		authority: PrReviewPreparationAuthority,
+	): Promise<RepositoryListResponse> {
+		authority.assertCurrent();
+		const listed = await listWorkspaceDirectories(workspace.path);
+		authority.assertCurrent();
+		if (!listed.ok) throw new PrReviewCheckoutError();
+		const folders = listed.directories
+			.filter((directory) => !directory.name.startsWith(".") && isIrohRemoteWorkingDirectory(directory.path))
+			.map((directory) => directory.path);
+		const sources: Array<string | undefined> = [undefined, ...folders.slice(0, REPOSITORY_SCAN_MAX_FOLDERS)];
+		const found: Array<RepositoryCandidate | undefined> = new Array(sources.length);
+		let next = 0;
+		const examine = async (): Promise<void> => {
+			while (next < sources.length && !authority.signal?.aborted) {
+				const index = next++;
+				found[index] = await this.repositoryCandidate(workspace, sources[index], authority.signal).catch(
+					() => undefined,
+				);
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(REPOSITORY_SCAN_CONCURRENCY, sources.length) }, examine));
+		authority.signal?.throwIfAborted();
+		authority.assertCurrent();
+		const candidates = found.filter((candidate) => candidate !== undefined);
+		const rank = (candidate: RepositoryCandidate): number =>
+			candidate.entry.workingDirectory === undefined ? 0 : candidate.linked ? 2 : 1;
+		const chosen = new Map<string, RepositoryCandidate>();
+		// `found` is in listing order, so the first of equal rank is the first folder name.
+		for (const candidate of candidates) {
+			const current = chosen.get(candidate.canonicalId);
+			if (!current || rank(candidate) < rank(current)) chosen.set(candidate.canonicalId, candidate);
+		}
+		const repositories = candidates.filter((candidate) => chosen.get(candidate.canonicalId) === candidate);
+		return {
+			workspaceName: workspace.name,
+			repositories: repositories.slice(0, REPOSITORY_LIST_MAX_ITEMS).map((candidate) => candidate.entry),
+			truncated: folders.length > REPOSITORY_SCAN_MAX_FOLDERS || repositories.length > REPOSITORY_LIST_MAX_ITEMS,
 		};
 	}
 

@@ -16,6 +16,7 @@
 
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
+	CodeHostDescription,
 	IrohRemoteWorkspaceDiscoveryTarget,
 	IrohRemoteWorkspaceManagementTarget,
 	IrohRemoteWorktreeSummary,
@@ -27,6 +28,7 @@ import type {
 	PullRequestListItem,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	RepositoryListResponse,
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
 	RpcPushDeliveryState,
@@ -38,6 +40,7 @@ import {
 	type RejectionReason,
 	RpcExtensionInventorySchema,
 	RpcListPullRequestsResponseSchema,
+	RpcListRepositoriesResponseSchema,
 	RpcPreparePrReviewResponseSchema,
 	RpcResolvePrReviewResponseSchema,
 } from "@hansjm10/volt-protocol";
@@ -159,7 +162,7 @@ const PURPOSE_FRAMES: Readonly<Record<string, { intents: readonly string[]; quer
 	list_sessions: { intents: [], queries: ["sessions"] },
 	agent_options: { intents: [], queries: ["agent_options"] },
 	session_contexts: { intents: [], queries: ["session_contexts"] },
-	review: { intents: [], queries: ["pr_review", "pull_requests"] },
+	review: { intents: [], queries: ["pr_review", "pull_requests", "repositories"] },
 	extensions: { intents: [], queries: ["extension_inventory"] },
 	unregister_workspace: { intents: ["unregister_workspace"], queries: [] },
 	list_workspace_directories: { intents: [], queries: ["workspace_directories"] },
@@ -241,7 +244,21 @@ function pullRequestSummary(pullRequest: PrReviewPullRequest): PrReviewPullReque
 	};
 }
 
+function codeHostDescription(codeHost: CodeHostDescription): CodeHostDescription {
+	return {
+		name: codeHost.name,
+		terms: {
+			pullRequest: codeHost.terms.pullRequest,
+			pullRequests: codeHost.terms.pullRequests,
+			pullRequestPrefix: codeHost.terms.pullRequestPrefix,
+			check: codeHost.terms.check,
+			checks: codeHost.terms.checks,
+		},
+	};
+}
+
 function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
+	const checks = item.checks;
 	return {
 		number: item.number,
 		title: item.title,
@@ -250,11 +267,31 @@ function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
 		isDraft: item.isDraft,
 		...(item.author === undefined ? {} : { author: item.author }),
 		...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
+		...(item.baseRefName === undefined ? {} : { baseRefName: item.baseRefName }),
+		...(checks === undefined
+			? {}
+			: {
+					checks: {
+						state: checks.state,
+						totalCount: checks.totalCount,
+						passedCount: checks.passedCount,
+						pendingCount: checks.pendingCount,
+						failedCount: checks.failedCount,
+						neutralCount: checks.neutralCount,
+						unknownCount: checks.unknownCount,
+					},
+				}),
+		...(item.reviewDecision === undefined ? {} : { reviewDecision: item.reviewDecision }),
+		...(item.mergeState === undefined ? {} : { mergeState: item.mergeState }),
+		...(item.mergeBlocker === undefined ? {} : { mergeBlocker: item.mergeBlocker }),
+		...(item.viewerIsAuthor === undefined ? {} : { viewerIsAuthor: item.viewerIsAuthor }),
+		...(item.viewerReviewRequested === undefined ? {} : { viewerReviewRequested: item.viewerReviewRequested }),
 	};
 }
 
 const RESOLVE_RESPONSE = Compile(RpcResolvePrReviewResponseSchema);
 const LIST_RESPONSE = Compile(RpcListPullRequestsResponseSchema);
+const REPOSITORIES_RESPONSE = Compile(RpcListRepositoriesResponseSchema);
 const PREPARE_RESPONSE = Compile(RpcPreparePrReviewResponseSchema);
 const INVENTORY_RESPONSE = Compile(RpcExtensionInventorySchema);
 
@@ -527,7 +564,16 @@ export function remoteIntentServices(
 			answer = {
 				workspaceName: listed.workspaceName,
 				provider: listed.provider,
+				codeHost: codeHostDescription(listed.codeHost),
 				repository: listed.repository,
+				...(listed.viewer === undefined
+					? {}
+					: {
+							viewer: {
+								login: listed.viewer.login,
+								...(listed.viewer.canMerge === undefined ? {} : { canMerge: listed.viewer.canMerge }),
+							},
+						}),
 				pullRequests: listed.pullRequests.map(pullRequestListItem),
 				truncated: listed.truncated,
 			};
@@ -539,6 +585,37 @@ export function remoteIntentServices(
 		}
 		if (!LIST_RESPONSE.Check(answer) || answer.workspaceName !== workspaceName) {
 			throw new WorkspaceIntentError("pull_request_list_failed");
+		}
+		return answer;
+	};
+	const listRepositories: IntentWorkspaceServices["listRepositories"] = async () => {
+		let answer: RepositoryListResponse;
+		try {
+			const listed = await host.prReviews(authorization, options.signal).listRepositories(workspaceName);
+			answer = {
+				workspaceName: listed.workspaceName,
+				repositories: listed.repositories.map((repository) => ({
+					...(repository.workingDirectory === undefined ? {} : { workingDirectory: repository.workingDirectory }),
+					provider: repository.provider,
+					codeHost: codeHostDescription(repository.codeHost),
+					repository: repository.repository,
+					capabilities: { pullRequests: repository.capabilities.pullRequests },
+				})),
+				truncated: listed.truncated,
+			};
+		} catch {
+			// The device sees a stable code; what failed stays on the host.
+			throw new WorkspaceIntentError("request_failed");
+		}
+		if (
+			!REPOSITORIES_RESPONSE.Check(answer) ||
+			answer.workspaceName !== workspaceName ||
+			answer.repositories.some(
+				(repository) =>
+					repository.workingDirectory !== undefined && !isIrohRemoteWorkingDirectory(repository.workingDirectory),
+			)
+		) {
+			throw new WorkspaceIntentError("request_failed");
 		}
 		return answer;
 	};
@@ -643,6 +720,7 @@ export function remoteIntentServices(
 					},
 					resolvePrReview,
 					listPullRequests,
+					listRepositories,
 					...(extensionInventory === undefined ? {} : { extensionInventory }),
 				},
 			};

@@ -263,7 +263,7 @@ Every stream a paired device opens is served on the remote profile, chosen by th
 
 | Capability | Intents | Queries |
 |---|---|---|
-| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.general`, `review.result`, `review.runs` |
+| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `repositories`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.general`, `review.result`, `review.runs` |
 | `conversation.control.v1` | `prompt`, `steer`, `follow_up`, `abort`, `set_fast_mode`, `set_agent_mode`, `plan_execute`, `plan_change`, `plan_discard`, `discard_client_input`, `new_session`, `switch_session`, `cancel_work`, `set_auto_compaction`, `set_compaction_threshold`, `review`, `review_rerun`, `review_open_session`, `open_work`, `resume_work`, `review_acknowledge`, `review_record_finding_outcome`, `review_publish`, `review_start_discussions`, `review_reset_discussion`, and the dynamic `extension.command.*` (only commands registered `remoteSafe: true`), `extension.intent.*` (only intents registered `remote: true`, with the capabilities they `require`), `prompt.template.*`, and `skill.*` intents | `editor_completions` (only completion providers registered `remote: true`) |
 | `model.select.v1` | `set_model`, `set_thinking_level` (the bound session only) | `models`, `agent_options` |
 | `model.select.v1` + `host.manage.v1` | `set_default_model`, `set_default_thinking_level` (host defaults) | |
@@ -299,7 +299,7 @@ A workspace stream (hello `workspaceDiscovery` or `workspaceManagement`) is a pr
 | `workspaceDiscovery: list_sessions` | `sessions` query |
 | `workspaceDiscovery: agent_options` | `agent_options` query (`agent_options.v1`) |
 | `workspaceDiscovery: session_contexts` | `session_contexts{sessionIds}` query |
-| `workspaceDiscovery: review` | `pr_review` and `pull_requests` queries |
+| `workspaceDiscovery: review` | `pr_review`, `pull_requests` and `repositories` queries |
 | `workspaceDiscovery: extensions` | `extension_inventory{worktreeId?}` query |
 | `workspaceManagement: unregister_workspace` | `unregister_workspace{workspaceName}` intent |
 | `workspaceManagement: list_workspace_directories` | `workspace_directories{path?}` query |
@@ -387,13 +387,38 @@ It takes the same optional `workingDirectory` or `sourceWorktreeId` as `pr_revie
 but no `number`, and lists the open pull requests of the repository a numbered
 `pr_review` in that source resolves in (the branch's tracking remote, then
 `origin`, then the only remote), newest first. At most 50 are listed; `truncated`
-is true when more are open. Items carry display metadata only; `author` (a login)
-and `updatedAt` (epoch milliseconds) are optional. Listing requires
-`conversation.observe.v1`.
+is true when more are open. Listing requires `conversation.observe.v1`.
 
 ```json
-{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","repository":"owner/myrepo","pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"octocat","updatedAt":1795168800000}],"truncated":false}}
+{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
 ```
+
+`codeHost` names the provider and what it calls its things, in title case, so
+a client labels the list as the provider does instead of assuming GitHub:
+`pullRequestPrefix` is written directly before a number (`#414`; Azure DevOps
+writes `!414`), and `check`/`checks` name what gates a merge (Azure DevOps:
+`Policy`/`Policies`). A client lowercases a term inside a sentence. `viewer` is
+the account the host is signed in to the code host as; `canMerge` is absent when
+the code host does not say (a GitHub App installation token has no permission
+level).
+
+Items carry display metadata only, and everything past `isDraft` is optional: a
+provider leaves out what it cannot say.
+
+| Field | Meaning |
+|---|---|
+| `author`, `updatedAt` | The author's login; the last update in epoch milliseconds |
+| `baseRefName` | The branch it merges into |
+| `checks` | The head commit's checks counted by outcome; `state` is `failing` over `pending` over `unknown`, `passing` only when none is, and `none` without checks |
+| `reviewDecision` | `approved`, `changes_requested` or `review_required`; absent when no review is required or given |
+| `mergeState` | `ready` when the code host would merge it now (GitHub also merges past a failing check no rule requires), `blocked` otherwise; absent when the code host has not said |
+| `mergeBlocker` | What blocks a `blocked` merge, when the code host names it: `draft`, `conflicts`, `behind`, `checks_failing`, `checks_pending`, `changes_requested`, `review_required`. Treat an unknown value as an unnamed blocker |
+| `viewerIsAuthor` | The viewer wrote it |
+| `viewerReviewRequested` | The viewer's own review is requested; a request to a team the viewer is in does not count |
+
+GitHub computes whether a pull request can merge on demand, so the host reads
+the list once more after a short wait when the first answer leaves a pull
+request unsettled; `mergeState` is absent for one still unsettled after that.
 
 A listed item is not a review identity: pass its `number` to `pr_review`, which
 resolves the current head. A failure is `query_error{code:"failed"}` whose
@@ -413,6 +438,28 @@ On this response or on `reason.code: "unknown_query"`, offer manual PR-number
 entry and pass the number to `pr_review`. If `unavailable` includes
 `reason.retryAfterMs`, wait at least that long before retrying instead of
 interpreting it as missing support.
+
+To find the sources worth listing, run `repositories` on the same stream. It
+takes no parameters and answers the workspace's checkouts on a registered code
+host: the workspace root and its first-level folders that are the root of a
+checkout, read from Git configuration alone (no code-host call, so it answers
+for a host that is offline or not signed in).
+
+```json
+{"type":"query","queryId":"repos-1","query":"repositories","params":{}}
+{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks"}},"repository":"owner/api","capabilities":{"pullRequests":true}}],"truncated":false}}
+```
+
+Each entry is a `pull_requests` source: pass its `workingDirectory`, or none
+for the entry without one (the workspace root). `capabilities.pullRequests` is
+false for a provider that resolves the repository but cannot list its pull
+requests yet (Azure DevOps today); `pull_requests` answers
+`pull_request_list_unsupported` there. A repository checked out more than once
+is listed once: by the workspace root, else by a main checkout before a linked
+worktree, else by the first folder name. Hidden folders, links, and folders
+below the first level are not examined. At most 64 folders are examined and 32
+repositories answered; `truncated` is true when the workspace has more. A
+failure is `query_error{code:"failed"}` with the message `request_failed`.
 
 Resolve the PR before creating any conversation. Open `workspaceDiscovery:{"purpose":"review"}` and run the `pr_review` query:
 

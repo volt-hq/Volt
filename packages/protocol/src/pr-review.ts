@@ -1,6 +1,6 @@
 import { type Static, Type } from "typebox";
-import { stringEnum } from "./helpers.ts";
-import { RpcEpochMillisecondsSchema } from "./primitives.ts";
+import { openStringEnum, stringEnum } from "./helpers.ts";
+import { RpcEpochMillisecondsSchema, RpcSafeNonNegativeIntegerSchema } from "./primitives.ts";
 import { RPC_GIT_CONTEXT_OID_PATTERN } from "./wire-limits.ts";
 
 export const RPC_PR_REVIEW_ERROR_CODES = [
@@ -26,6 +26,9 @@ export type PullRequestListErrorCode = (typeof RPC_PULL_REQUEST_LIST_ERROR_CODES
 
 /** Most pull requests one `pull_requests` answer carries. */
 export const PULL_REQUEST_LIST_MAX_ITEMS = 50;
+
+/** Most repositories one `repositories` answer carries. */
+export const REPOSITORY_LIST_MAX_ITEMS = 32;
 
 // JavaScript's $ also matches before a final newline; the lookahead requires actual end of input.
 const workspaceName = Type.String({
@@ -91,6 +94,53 @@ export const RpcResolvePrReviewResponseSchema = Type.Object(
 	{ workspaceName, pullRequest: RpcPrReviewPullRequestSchema },
 	{ additionalProperties: false },
 );
+/**
+ * What a code host calls its things, in title case, so a client labels them as that provider does. A client
+ * lowercases a term it writes inside a sentence.
+ */
+export const RpcCodeHostTermsSchema = Type.Object(
+	{
+		pullRequest: displayText(48),
+		pullRequests: displayText(48),
+		/** Written directly before a pull request number, such as `#`. */
+		pullRequestPrefix: Type.String({
+			minLength: 1,
+			maxLength: 4,
+			pattern: "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])",
+		}),
+		check: displayText(48),
+		checks: displayText(48),
+	},
+	{ additionalProperties: false },
+);
+/** The code host serving a repository: its display name and vocabulary. */
+export const RpcCodeHostSchema = Type.Object(
+	{ name: displayText(64), terms: RpcCodeHostTermsSchema },
+	{ additionalProperties: false },
+);
+/** The checks of a pull request's head commit, counted by outcome. */
+export const RpcPullRequestChecksSchema = Type.Object(
+	{
+		state: stringEnum(["passing", "pending", "failing", "none", "unknown"]),
+		totalCount: RpcSafeNonNegativeIntegerSchema,
+		passedCount: RpcSafeNonNegativeIntegerSchema,
+		pendingCount: RpcSafeNonNegativeIntegerSchema,
+		failedCount: RpcSafeNonNegativeIntegerSchema,
+		neutralCount: RpcSafeNonNegativeIntegerSchema,
+		unknownCount: RpcSafeNonNegativeIntegerSchema,
+	},
+	{ additionalProperties: false },
+);
+/** What a code host names as blocking a merge. */
+export const RPC_PULL_REQUEST_MERGE_BLOCKERS = [
+	"draft",
+	"conflicts",
+	"behind",
+	"checks_failing",
+	"checks_pending",
+	"changes_requested",
+	"review_required",
+] as const;
 export const RpcPullRequestListRequestSchema = Type.Object(repositorySource, sourceOptions);
 export const RpcPullRequestListItemSchema = Type.Object(
 	{
@@ -102,6 +152,28 @@ export const RpcPullRequestListItemSchema = Type.Object(
 		/** The author's login on the code host. */
 		author: Type.Optional(displayText(256)),
 		updatedAt: Type.Optional(RpcEpochMillisecondsSchema),
+		/** The branch it merges into. */
+		baseRefName: Type.Optional(displayText(1024)),
+		checks: Type.Optional(RpcPullRequestChecksSchema),
+		/** Where the code host's reviews of it stand; absent when no review is required or given. */
+		reviewDecision: Type.Optional(stringEnum(["approved", "changes_requested", "review_required"])),
+		/** Whether the code host would merge it now; absent when the code host has not said. */
+		mergeState: Type.Optional(stringEnum(["ready", "blocked"])),
+		/** What blocks a `blocked` merge, when the code host names it. */
+		mergeBlocker: Type.Optional(openStringEnum(RPC_PULL_REQUEST_MERGE_BLOCKERS)),
+		/** The viewer wrote it. */
+		viewerIsAuthor: Type.Optional(Type.Boolean()),
+		/** The viewer's own review is requested; a request to a team the viewer is in does not count. */
+		viewerReviewRequested: Type.Optional(Type.Boolean()),
+	},
+	{ additionalProperties: false },
+);
+/** The account the host is signed in to the code host as. */
+export const RpcCodeHostViewerSchema = Type.Object(
+	{
+		login: displayText(256),
+		/** The account may merge pull requests in the repository; absent when the code host does not say. */
+		canMerge: Type.Optional(Type.Boolean()),
 	},
 	{ additionalProperties: false },
 );
@@ -109,11 +181,37 @@ export const RpcListPullRequestsResponseSchema = Type.Object(
 	{
 		workspaceName,
 		provider,
+		codeHost: RpcCodeHostSchema,
 		/** The base repository, in the display format of `pr_review`'s `pullRequest.repository`. */
 		repository: Type.String({ minLength: 1, maxLength: 256 }),
+		viewer: Type.Optional(RpcCodeHostViewerSchema),
 		/** Newest first, as the code host orders them. */
 		pullRequests: Type.Array(RpcPullRequestListItemSchema, { maxItems: PULL_REQUEST_LIST_MAX_ITEMS }),
 		/** More open pull requests exist than the list carries. */
+		truncated: Type.Boolean(),
+	},
+	{ additionalProperties: false },
+);
+/** A checkout in a workspace whose review remote names a repository on a registered code host. */
+export const RpcWorkspaceRepositorySchema = Type.Object(
+	{
+		/** The checkout's folder under the workspace root, as a `pull_requests` source; absent for the root itself. */
+		workingDirectory: Type.Optional(workingDirectory),
+		provider,
+		codeHost: RpcCodeHostSchema,
+		/** The repository, in the display format of `pull_requests`' `repository`. */
+		repository: Type.String({ minLength: 1, maxLength: 256 }),
+		/** What the provider serves for it. */
+		capabilities: Type.Object({ pullRequests: Type.Boolean() }, { additionalProperties: false }),
+	},
+	{ additionalProperties: false },
+);
+export const RpcListRepositoriesResponseSchema = Type.Object(
+	{
+		workspaceName,
+		/** The workspace root first, then its folders by name; each repository once. */
+		repositories: Type.Array(RpcWorkspaceRepositorySchema, { maxItems: REPOSITORY_LIST_MAX_ITEMS }),
+		/** The workspace has more folders or repositories than the answer covers. */
 		truncated: Type.Boolean(),
 	},
 	{ additionalProperties: false },
@@ -138,3 +236,7 @@ export type PrReviewPrepareResponse = Static<typeof RpcPreparePrReviewResponseSc
 export type PullRequestListRequest = Static<typeof RpcPullRequestListRequestSchema>;
 export type PullRequestListItem = Static<typeof RpcPullRequestListItemSchema>;
 export type PullRequestListResponse = Static<typeof RpcListPullRequestsResponseSchema>;
+export type PullRequestMergeBlocker = (typeof RPC_PULL_REQUEST_MERGE_BLOCKERS)[number];
+export type CodeHostDescription = Static<typeof RpcCodeHostSchema>;
+export type WorkspaceRepository = Static<typeof RpcWorkspaceRepositorySchema>;
+export type RepositoryListResponse = Static<typeof RpcListRepositoriesResponseSchema>;

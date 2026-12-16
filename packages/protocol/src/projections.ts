@@ -5,6 +5,7 @@
 
 import { Type } from "typebox";
 import { stringEnum } from "./helpers.ts";
+import { RpcPullRequestChecksSchema } from "./pr-review.ts";
 import { RpcEpochMillisecondsSchema, RpcSafeNonNegativeIntegerSchema } from "./primitives.ts";
 import { ReviewUsageAccountingSchema, ReviewUsageSummarySchema } from "./review-usage.ts";
 
@@ -32,20 +33,7 @@ export const RpcReviewPullRequestMetadataSchema = Type.Object(
 		),
 		reviewState: Type.Optional(stringEnum(["draft", "ready", "merged", "closed"])),
 		mergeability: Type.Optional(stringEnum(["mergeable", "conflicting", "unknown"])),
-		checks: Type.Optional(
-			Type.Object(
-				{
-					state: stringEnum(["passing", "pending", "failing", "none", "unknown"]),
-					totalCount: RpcSafeNonNegativeIntegerSchema,
-					passedCount: RpcSafeNonNegativeIntegerSchema,
-					pendingCount: RpcSafeNonNegativeIntegerSchema,
-					failedCount: RpcSafeNonNegativeIntegerSchema,
-					neutralCount: RpcSafeNonNegativeIntegerSchema,
-					unknownCount: RpcSafeNonNegativeIntegerSchema,
-				},
-				{ additionalProperties: false },
-			),
-		),
+		checks: Type.Optional(RpcPullRequestChecksSchema),
 		observedAt: Type.Optional(RpcEpochMillisecondsSchema),
 	},
 	{ additionalProperties: false },

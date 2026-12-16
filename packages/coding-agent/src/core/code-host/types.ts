@@ -275,7 +275,22 @@ export type CodeHostHeadPullRequestListResult =
 	| { ok: true; pullRequests: CodeHostHeadPullRequest[] }
 	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason };
 
-/** An open pull request of a base repository, as its provider lists it to choose one to review. */
+export type CodeHostPullRequestReviewDecision = "approved" | "changes_requested" | "review_required";
+
+/** What a code host names as blocking a merge. */
+export type CodeHostPullRequestMergeBlocker =
+	| "draft"
+	| "conflicts"
+	| "behind"
+	| "checks_failing"
+	| "checks_pending"
+	| "changes_requested"
+	| "review_required";
+
+/**
+ * An open pull request of a base repository, as its provider lists it. Everything past `isDraft` is optional: a
+ * provider leaves out what it cannot say.
+ */
 export interface CodeHostOpenPullRequest {
 	number: number;
 	title: string;
@@ -287,6 +302,26 @@ export interface CodeHostOpenPullRequest {
 	author?: string;
 	/** Epoch milliseconds of the pull request's last update. */
 	updatedAt?: number;
+	/** The branch it merges into. */
+	baseRefName?: string;
+	checks?: ReviewPullRequestCheckSummary;
+	/** Where the code host's reviews of it stand; absent when no review is required or given. */
+	reviewDecision?: CodeHostPullRequestReviewDecision;
+	/** Whether the code host would merge it now; absent when the code host has not said. */
+	mergeState?: "ready" | "blocked";
+	/** What blocks a `blocked` merge, when the code host names it. */
+	mergeBlocker?: CodeHostPullRequestMergeBlocker;
+	/** The viewer wrote it. */
+	viewerIsAuthor?: boolean;
+	/** The viewer's own review is requested. */
+	viewerReviewRequested?: boolean;
+}
+
+/** The account a provider's credentials on the host act as. */
+export interface CodeHostViewer {
+	login: string;
+	/** The account may merge pull requests in the listed repository; absent when the code host does not say. */
+	canMerge?: boolean;
 }
 
 export interface CodeHostOpenPullRequestListRequest {
@@ -302,6 +337,7 @@ export type CodeHostOpenPullRequestListResult =
 			ok: true;
 			/** The base repository, in the display format of `ResolvedPullRequestCheckout.pullRequest.repository`. */
 			repository: string;
+			viewer?: CodeHostViewer;
 			/** Newest first. */
 			pullRequests: CodeHostOpenPullRequest[];
 			truncated: boolean;
@@ -381,10 +417,24 @@ export interface ReviewCodeHostPublishResult {
 	url?: string;
 }
 
+/**
+ * What a code host calls its things, in title case, for a client that labels them as the provider does. A term
+ * left out takes its value in `DEFAULT_CODE_HOST_TERMS`.
+ */
+export interface CodeHostTerms {
+	pullRequest: string;
+	pullRequests: string;
+	/** Written directly before a pull request number, such as `#`. */
+	pullRequestPrefix: string;
+	check: string;
+	checks: string;
+}
+
 /** Pure identity rules for persisted pull request data; must not load provider CLIs or transports. */
 export interface CodeHostIdentity {
 	readonly id: string;
 	readonly displayName: string;
+	readonly terms?: Readonly<Partial<CodeHostTerms>>;
 	/** Hosts trusted to serve pull request author avatars in addition to the pull request host. */
 	readonly avatarHosts?: readonly string[];
 	/** The pull request a web URL of this provider names, with the URL normalized; undefined for any other URL. */
@@ -429,8 +479,8 @@ export interface CodeHostProvider extends CodeHostIdentity {
 		request: CodeHostHeadPullRequestListRequest,
 	): Promise<CodeHostHeadPullRequestListResult>;
 	/**
-	 * Remote review selection: the open pull requests of the repository a numbered `resolvePullRequestCheckout` in
-	 * the same checkout resolves in, so every listed number resolves there.
+	 * The open pull requests of the repository a numbered `resolvePullRequestCheckout` in the same checkout
+	 * resolves in, so every listed number resolves there, with what the code host says of each.
 	 */
 	listOpenPullRequests?(request: CodeHostOpenPullRequestListRequest): Promise<CodeHostOpenPullRequestListResult>;
 	/** Daemon change status refresh for pull requests this provider associated. */
