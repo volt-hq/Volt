@@ -663,7 +663,7 @@ export async function runReviewDiscussion<T>(
 export const reviewStartDiscussionsIntent = defineIntent({
 	name: "review_start_discussions",
 	label: "Discuss findings",
-	description: "Start discussion sessions for selected review findings",
+	description: "Start discussion sessions for selected review findings, or ask them for a fix",
 	category: "review",
 	scope: "conversation",
 	fence: "branch",
@@ -672,7 +672,7 @@ export const reviewStartDiscussionsIntent = defineIntent({
 	whileBusy: "run",
 	run: (ctx, input) =>
 		runReviewDiscussion(ctx, (service) =>
-			service.start(input.runId, input.findingIds, input.requestId, input.discussionConfiguration),
+			service.start(input.runId, input.findingIds, input.requestId, input.discussionConfiguration, input.request),
 		),
 	accept: (result) => ({ result }),
 });

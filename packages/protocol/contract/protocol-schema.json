@@ -11997,6 +11997,13 @@
 				"requestId": {
 					"$ref": "#/$defs/RpcConversationIdentifier"
 				},
+				"request": {
+					"type": "string",
+					"enum": [
+						"analysis",
+						"fix"
+					]
+				},
 				"discussionConfiguration": {
 					"type": "object",
 					"properties": {
@@ -22277,7 +22284,8 @@
 				"currentSessionId",
 				"sourceAvailable",
 				"available",
-				"status"
+				"status",
+				"fixRequested"
 			],
 			"properties": {
 				"discussionId": {
@@ -22316,6 +22324,9 @@
 						"interrupted",
 						"unavailable"
 					]
+				},
+				"fixRequested": {
+					"type": "boolean"
 				}
 			},
 			"additionalProperties": false
@@ -24161,7 +24172,8 @@
 										"enum": [
 											"unknown_finding",
 											"source_unavailable",
-											"launch_failed"
+											"launch_failed",
+											"busy"
 										]
 									},
 									"discussion": {

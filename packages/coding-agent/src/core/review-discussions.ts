@@ -8,7 +8,7 @@
  * the source write admission it gives (`withSourceWrite`).
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { clientInputRecovery } from "@hansjm10/volt-agent-core";
 import { clampThinkingLevel, getSupportedThinkingLevels, type JsonValue } from "@hansjm10/volt-ai";
 import type {
@@ -20,6 +20,7 @@ import type {
 	RpcStartReviewDiscussions,
 } from "@hansjm10/volt-protocol";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
+import type { AgentSession } from "./agent-session.ts";
 import { DEFAULT_THINKING_LEVEL } from "./defaults.ts";
 import type { HostedConversation } from "./host/hosted-conversation.ts";
 import { findInitialModel } from "./model-resolver.ts";
@@ -41,6 +42,51 @@ import { admitReviewRecord, type ReviewRecord, type SessionWriter } from "./sess
 import { parseWorkDirectoryEntryData, WORK_DIRECTORY_ENTRY_TYPE } from "./work-directory.ts";
 
 type DiscussionConfiguration = IntentInput<"review_start_discussions">["discussionConfiguration"];
+type DiscussionRequest = IntentInput<"review_start_discussions">["request"];
+
+const KICKOFF_PROMPT =
+	"Explain this finding, evaluate its evidence, and discuss possible fixes. This kickoff requests analysis only, not implementation. When the user later requests a fix, implement and verify it here under normal session permissions. Canonical finding outcomes remain owned by the source review.";
+
+const FIX_PROMPT =
+	"Implement and verify a fix for this finding now, following the fix guidance in this discussion's context and under normal session permissions. First check the finding against the current code; if it does not hold, explain why and change nothing. Canonical finding outcomes remain owned by the source review.";
+
+/** Client message ids of fix requests start with this, so a conversation's inputs say whether a fix was asked. */
+const FIX_CLIENT_MESSAGE_ID_PREFIX = "review-fix.";
+
+/** One id per request, so a request sent again finds its input instead of asking twice. */
+function fixClientMessageId(requestId: string): string {
+	return `${FIX_CLIENT_MESSAGE_ID_PREFIX}${createHash("sha256").update(requestId).digest("hex")}`;
+}
+
+/**
+ * Submit `text` to `session` as input `clientMessageId` and resolve once it is
+ * durably admitted. Uses ordinary durable prompt admission and turn events,
+ * not a scheduler or app-owned task.
+ */
+async function admitPrompt(
+	session: AgentSession,
+	text: string,
+	clientMessageId: string,
+	assertCurrent: () => void,
+): Promise<void> {
+	let resolve!: () => void;
+	let reject!: (error: unknown) => void;
+	const admission = new Promise<void>((yes, no) => {
+		resolve = yes;
+		reject = no;
+	});
+	void session
+		.prompt(text, {
+			source: "rpc",
+			clientMessageId,
+			assertConversationGenerationCurrent: assertCurrent,
+			preflightResult: (result) => {
+				if (result.success) resolve();
+			},
+		})
+		.then(resolve, reject);
+	await admission;
+}
 
 export class ReviewDiscussionConfigurationError extends Error {}
 
@@ -53,6 +99,7 @@ export interface ReviewDiscussionService {
 		findingIds: readonly string[],
 		requestId: string,
 		discussionConfiguration?: DiscussionConfiguration,
+		request?: DiscussionRequest,
 	): Promise<RpcStartReviewDiscussions>;
 	list(runId: string, cursor?: string, limit?: number): Promise<RpcListReviewDiscussions>;
 	reset(discussionId: string, expectedSessionId: string, requestId: string): Promise<RpcResetReviewDiscussion>;
@@ -265,10 +312,20 @@ export class HostReviewDiscussionService {
 					});
 				}),
 			// A start or reset holds its conversation open: it stays active until the operation settles.
-			start: (runId, ids, requestId, discussionConfiguration) =>
+			start: (runId, ids, requestId, discussionConfiguration, request) =>
 				runtime.whileOpen(() =>
 					this.withStore(runtime, (store, ref, assertCurrent) =>
-						this.start(runtime, store, ref, assertCurrent, runId, ids, requestId, discussionConfiguration),
+						this.start(
+							runtime,
+							store,
+							ref,
+							assertCurrent,
+							runId,
+							ids,
+							requestId,
+							discussionConfiguration,
+							request,
+						),
 					),
 				),
 			list: (runId, cursor, limit) =>
@@ -511,6 +568,7 @@ export class HostReviewDiscussionService {
 			sourceAvailable: true,
 			available,
 			status,
+			fixRequested: inputs.some((input) => input.clientMessageId.startsWith(FIX_CLIENT_MESSAGE_ID_PREFIX)),
 		};
 	}
 
@@ -523,6 +581,7 @@ export class HostReviewDiscussionService {
 		findingIds: readonly string[],
 		requestId: string,
 		discussionConfiguration?: DiscussionConfiguration,
+		request?: DiscussionRequest,
 	): Promise<RpcStartReviewDiscussions> {
 		if (findingIds.length < 1 || findingIds.length > 50 || new Set(findingIds).size !== findingIds.length)
 			throw new Error("Select between 1 and 50 unique findings");
@@ -621,9 +680,18 @@ export class HostReviewDiscussionService {
 								view = { ref: sourceRef, cwd, discussion: added.discussion };
 							}
 							assertCurrent();
-							const current = view.discussion.children.at(-1)!;
-							// A retry may resume a definitively unsubmitted first context. Never replay accepted/started input.
-							if (current.ordinal === 1) await this.ensureKickoff(runtime, store, ref, view, assertCurrent);
+							if (request === "fix") {
+								if (!(await this.requestFix(runtime, store, ref, view, requestId, assertCurrent)))
+									return {
+										findingId,
+										outcome: "failed",
+										errorCode: "busy",
+										discussion: await this.project(runtime, store, ref, view),
+									};
+							} else if (view.discussion.children.at(-1)!.ordinal === 1) {
+								// A retry may resume a definitively unsubmitted first context. Never replay accepted/started input.
+								await this.ensureKickoff(runtime, store, ref, view, assertCurrent);
+							}
 							return {
 								findingId,
 								outcome: created ? "created" : "existing",
@@ -705,10 +773,15 @@ export class HostReviewDiscussionService {
 		const current = view.discussion.children.at(-1)!;
 		const snapshot = await store.loadSession(current.child.sessionId, current.child.sessionGeneration);
 		assertCurrent();
+		// A fix asked of a child that had no kickoff is its first turn; the analysis is not asked after it.
 		if (
 			!snapshot ||
 			canonicalCwd(snapshot.session.cwd) !== canonicalCwd(view.cwd) ||
-			snapshot.clientInputs.some((input) => input.clientMessageId === current.kickoffClientMessageId)
+			snapshot.clientInputs.some(
+				(input) =>
+					input.clientMessageId === current.kickoffClientMessageId ||
+					input.clientMessageId.startsWith(FIX_CLIENT_MESSAGE_ID_PREFIX),
+			)
 		)
 			return;
 		const child = await this.prepareChild(runtime, ref, current.child, assertCurrent);
@@ -716,27 +789,49 @@ export class HostReviewDiscussionService {
 		// The child stays open until the kickoff's durable admission settles.
 		await child.whileOpen(async (session) => {
 			if (session.sessionManager.getClientInput(current.kickoffClientMessageId)) return;
-			let resolve!: () => void;
-			let reject!: (error: unknown) => void;
-			const admission = new Promise<void>((yes, no) => {
-				resolve = yes;
-				reject = no;
-			});
-			// Uses ordinary durable prompt admission and turn events, not a scheduler or app-owned task.
-			void session
-				.prompt(
-					"Explain this finding, evaluate its evidence, and discuss possible fixes. This kickoff requests analysis only, not implementation. When the user later requests a fix, implement and verify it here under normal session permissions. Canonical finding outcomes remain owned by the source review.",
-					{
-						source: "rpc",
-						clientMessageId: current.kickoffClientMessageId,
-						assertConversationGenerationCurrent: assertCurrent,
-						preflightResult: (result) => {
-							if (result.success) resolve();
-						},
-					},
-				)
-				.then(resolve, reject);
-			await admission;
+			await admitPrompt(session, KICKOFF_PROMPT, current.kickoffClientMessageId, assertCurrent);
+		});
+	}
+
+	/**
+	 * Ask the discussion's current conversation to fix its finding, once per
+	 * request: as its first turn when it has had none, else as its next input.
+	 * Resolves false, having asked nothing, while that conversation is working
+	 * or has an input it has not settled.
+	 */
+	private async requestFix(
+		runtime: HostedConversation,
+		store: SQLiteSessionStoreClient,
+		ref: SessionReference,
+		view: SourceView,
+		requestId: string,
+		assertCurrent: () => void,
+	): Promise<boolean> {
+		const current = view.discussion.children.at(-1)!;
+		const clientMessageId = fixClientMessageId(requestId);
+		const snapshot = await store.loadSession(current.child.sessionId, current.child.sessionGeneration);
+		assertCurrent();
+		// An unavailable conversation is asked nothing; its projection says so.
+		if (
+			!snapshot ||
+			canonicalCwd(snapshot.session.cwd) !== canonicalCwd(view.cwd) ||
+			snapshot.clientInputs.some((input) => input.clientMessageId === clientMessageId)
+		)
+			return true;
+		const child = await this.prepareChild(runtime, ref, current.child, assertCurrent);
+		assertCurrent();
+		// The idle check and the admission are one step for the child, as a reset's are.
+		return child.whileOpen(async (session) => {
+			if (session.sessionManager.getClientInput(clientMessageId)) return true;
+			if (
+				session.isBusy ||
+				session.pendingMessageCount > 0 ||
+				session.isCompacting ||
+				clientInputRecovery(session.sessionManager.getConversationState()).kind !== "idle"
+			)
+				return false;
+			await admitPrompt(session, FIX_PROMPT, clientMessageId, assertCurrent);
+			return true;
 		});
 	}
 
