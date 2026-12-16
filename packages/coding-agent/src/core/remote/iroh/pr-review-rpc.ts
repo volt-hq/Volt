@@ -7,6 +7,7 @@ import type {
 	PullRequestListErrorCode,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	RepositoryListResponse,
 } from "@hansjm10/volt-protocol";
 
 export type {
@@ -20,12 +21,16 @@ export type {
 	PullRequestListItem,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	RepositoryListResponse,
+	WorkspaceRepository,
 } from "@hansjm10/volt-protocol";
 
 export interface IrohRemotePrReviewRpcBackend {
 	resolvePrReview(workspaceName: string, request: PrReviewSourceRequest): Promise<PrReviewResolveResponse>;
 	/** The source repository's open pull requests, to choose one to review; failures throw {@link PullRequestListError}. */
 	listPullRequests(workspaceName: string, request: PullRequestListRequest): Promise<PullRequestListResponse>;
+	/** The workspace's checkouts on a registered code host, each a `listPullRequests` source. */
+	listRepositories(workspaceName: string): Promise<RepositoryListResponse>;
 	/** The host must synchronously fence the grant at each effect and publication boundary. */
 	preparePrReview(workspaceName: string, request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;
 }

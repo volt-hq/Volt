@@ -8512,6 +8512,9 @@
 					"$ref": "#/$defs/Frame.query.pull_requests"
 				},
 				{
+					"$ref": "#/$defs/Frame.query.repositories"
+				},
+				{
 					"$ref": "#/$defs/Frame.query.extension_inventory"
 				},
 				{
@@ -9413,6 +9416,36 @@
 				},
 				"params": {
 					"$ref": "#/$defs/QueryParams.pull_requests"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.query.repositories": {
+			"type": "object",
+			"required": [
+				"type",
+				"queryId",
+				"query"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "query"
+				},
+				"queryId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"query": {
+					"type": "string",
+					"const": "repositories"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"params": {
+					"$ref": "#/$defs/EmptyInput"
 				}
 			},
 			"additionalProperties": false
@@ -17564,6 +17597,7 @@
 				"workspace_directories",
 				"pr_review",
 				"pull_requests",
+				"repositories",
 				"extension_inventory",
 				"mcp.capabilities",
 				"mcp.servers",
@@ -17905,6 +17939,9 @@
 					"sourceWorktreeId"
 				]
 			}
+		},
+		"QueryParams.repositories": {
+			"$ref": "#/$defs/EmptyInput"
 		},
 		"QueryParams.resources": {
 			"$ref": "#/$defs/EmptyInput"
@@ -18503,6 +18540,7 @@
 			"required": [
 				"workspaceName",
 				"provider",
+				"codeHost",
 				"repository",
 				"pullRequests",
 				"truncated"
@@ -18520,10 +18558,87 @@
 					"maxLength": 64,
 					"pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
 				},
+				"codeHost": {
+					"type": "object",
+					"required": [
+						"name",
+						"terms"
+					],
+					"properties": {
+						"name": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 64,
+							"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+						},
+						"terms": {
+							"type": "object",
+							"required": [
+								"pullRequest",
+								"pullRequests",
+								"pullRequestPrefix",
+								"check",
+								"checks"
+							],
+							"properties": {
+								"pullRequest": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"pullRequests": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"pullRequestPrefix": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 4,
+									"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"check": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"checks": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								}
+							},
+							"additionalProperties": false
+						}
+					},
+					"additionalProperties": false
+				},
 				"repository": {
 					"type": "string",
 					"minLength": 1,
 					"maxLength": 256
+				},
+				"viewer": {
+					"type": "object",
+					"required": [
+						"login"
+					],
+					"properties": {
+						"login": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 256,
+							"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+						},
+						"canMerge": {
+							"type": "boolean"
+						}
+					},
+					"additionalProperties": false
 				},
 				"pullRequests": {
 					"type": "array",
@@ -18571,11 +18686,217 @@
 							},
 							"updatedAt": {
 								"$ref": "#/$defs/RpcEpochMilliseconds"
+							},
+							"baseRefName": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 1024,
+								"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+							},
+							"checks": {
+								"type": "object",
+								"required": [
+									"state",
+									"totalCount",
+									"passedCount",
+									"pendingCount",
+									"failedCount",
+									"neutralCount",
+									"unknownCount"
+								],
+								"properties": {
+									"state": {
+										"type": "string",
+										"enum": [
+											"passing",
+											"pending",
+											"failing",
+											"none",
+											"unknown"
+										]
+									},
+									"totalCount": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									},
+									"passedCount": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									},
+									"pendingCount": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									},
+									"failedCount": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									},
+									"neutralCount": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									},
+									"unknownCount": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									}
+								},
+								"additionalProperties": false
+							},
+							"reviewDecision": {
+								"type": "string",
+								"enum": [
+									"approved",
+									"changes_requested",
+									"review_required"
+								]
+							},
+							"mergeState": {
+								"type": "string",
+								"enum": [
+									"ready",
+									"blocked"
+								]
+							},
+							"mergeBlocker": {
+								"type": "string",
+								"x-volt-known-values": [
+									"draft",
+									"conflicts",
+									"behind",
+									"checks_failing",
+									"checks_pending",
+									"changes_requested",
+									"review_required"
+								]
+							},
+							"viewerIsAuthor": {
+								"type": "boolean"
+							},
+							"viewerReviewRequested": {
+								"type": "boolean"
 							}
 						},
 						"additionalProperties": false
 					},
 					"maxItems": 50
+				},
+				"truncated": {
+					"type": "boolean"
+				}
+			},
+			"additionalProperties": false
+		},
+		"QueryResult.repositories": {
+			"type": "object",
+			"required": [
+				"workspaceName",
+				"repositories",
+				"truncated"
+			],
+			"properties": {
+				"workspaceName": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 255,
+					"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+				},
+				"repositories": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"provider",
+							"codeHost",
+							"repository",
+							"capabilities"
+						],
+						"properties": {
+							"workingDirectory": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 4096,
+								"pattern": "^(?![A-Za-z]:)(?!.*(?:^|/)(?:\\.{1,2}|\\.[gG][iI][tT])(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f]+(?:/[^/\\\\\\u0000-\\u001f\\u007f]+)*$(?![\\s\\S])"
+							},
+							"provider": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 64,
+								"pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+							},
+							"codeHost": {
+								"type": "object",
+								"required": [
+									"name",
+									"terms"
+								],
+								"properties": {
+									"name": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 64,
+										"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+									},
+									"terms": {
+										"type": "object",
+										"required": [
+											"pullRequest",
+											"pullRequests",
+											"pullRequestPrefix",
+											"check",
+											"checks"
+										],
+										"properties": {
+											"pullRequest": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"pullRequests": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"pullRequestPrefix": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 4,
+												"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"check": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"checks": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											}
+										},
+										"additionalProperties": false
+									}
+								},
+								"additionalProperties": false
+							},
+							"repository": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 256
+							},
+							"capabilities": {
+								"type": "object",
+								"required": [
+									"pullRequests"
+								],
+								"properties": {
+									"pullRequests": {
+										"type": "boolean"
+									}
+								},
+								"additionalProperties": false
+							}
+						},
+						"additionalProperties": false
+					},
+					"maxItems": 32
 				},
 				"truncated": {
 					"type": "boolean"

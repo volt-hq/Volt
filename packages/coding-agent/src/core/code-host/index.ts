@@ -3,6 +3,7 @@ export {
 	listPullRequestsForHeadBranchWithGitHubCli,
 } from "./github-cli-discovery.ts";
 export { githubCliCodeHostProvider } from "./github-cli-provider.ts";
+export { DEFAULT_CODE_HOST_TERMS, describeCodeHost } from "./identity.ts";
 export {
 	codeHostPullRequestDiscoveryProvider,
 	findCodeHostProvider,
@@ -30,8 +31,12 @@ export type {
 	CodeHostPullRequestDiscoveryProvider,
 	CodeHostPullRequestDiscoveryRequest,
 	CodeHostPullRequestDiscoveryUnavailableReason,
+	CodeHostPullRequestMergeBlocker,
+	CodeHostPullRequestReviewDecision,
 	CodeHostPullRequestStatus,
 	CodeHostPullRequestSummary,
+	CodeHostTerms,
+	CodeHostViewer,
 	PullRequestFetchPlan,
 	PullRequestFetchRef,
 	ResolvedPullRequestCheckout,

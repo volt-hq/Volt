@@ -483,13 +483,22 @@ export const prReviewQuery = defineQuery({
 	run: (ctx, params) => workspaceService(ctx, "resolvePrReview").operation(params),
 });
 
-/** The open pull requests a numbered `pr_review` could resolve, to choose one to review. */
+/** The open pull requests a numbered `pr_review` could resolve, with what the code host says of each. */
 export const pullRequestsQuery = defineQuery({
 	name: "pull_requests",
 	scope: "host",
 	remote: "safe",
 	requires: observe,
 	run: (ctx, params) => workspaceService(ctx, "listPullRequests").operation(params),
+});
+
+/** The workspace's checkouts on a registered code host, each a `pull_requests` source. */
+export const repositoriesQuery = defineQuery({
+	name: "repositories",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	run: (ctx) => workspaceService(ctx, "listRepositories").operation(),
 });
 
 /** What a new conversation in the workspace would load, on hosts that evaluate it without one (the daemon). */
@@ -692,6 +701,7 @@ export const BUILTIN_QUERIES = {
 	workspace_directories: workspaceDirectoriesQuery,
 	pr_review: prReviewQuery,
 	pull_requests: pullRequestsQuery,
+	repositories: repositoriesQuery,
 	extension_inventory: extensionInventoryQuery,
 	"mcp.capabilities": mcpCapabilitiesQuery,
 	"mcp.servers": mcpServersQuery,

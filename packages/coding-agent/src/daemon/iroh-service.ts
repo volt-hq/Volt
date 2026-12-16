@@ -3739,6 +3739,8 @@ class IrohDaemonService {
 					(authority) => this.prReviewCheckouts.listPullRequests(authorization.workspace, request, authority),
 					(error) => (error instanceof PullRequestListError ? error : new PullRequestListError()),
 				),
+			listRepositories: () =>
+				run((authority) => this.prReviewCheckouts.listRepositories(authorization.workspace, authority)),
 			preparePrReview: (_workspaceName, request) =>
 				run((authority) => this.prReviewCheckouts.prepare(authorization.workspace, request, authority)),
 		};

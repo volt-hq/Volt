@@ -42,6 +42,7 @@ import {
 } from "./mcp.ts";
 import {
 	RpcListPullRequestsResponseSchema,
+	RpcListRepositoriesResponseSchema,
 	RpcPrReviewSourceRequestSchema,
 	RpcPullRequestListRequestSchema,
 	RpcResolvePrReviewResponseSchema,
@@ -423,10 +424,15 @@ export const QUERY_SCHEMAS = {
 	/** The pull request a review would target: by number, or the one for a checkout's branch. */
 	pr_review: { params: RpcPrReviewSourceRequestSchema, result: RpcResolvePrReviewResponseSchema },
 	/**
-	 * The open pull requests of the repository a numbered `pr_review` would resolve in, newest first, to choose
-	 * one to review; a failure's message is one of `RPC_PULL_REQUEST_LIST_ERROR_CODES`.
+	 * The open pull requests of the repository a numbered `pr_review` would resolve in, newest first, with what
+	 * the code host says of each; a failure's message is one of `RPC_PULL_REQUEST_LIST_ERROR_CODES`.
 	 */
 	pull_requests: { params: RpcPullRequestListRequestSchema, result: RpcListPullRequestsResponseSchema },
+	/**
+	 * The workspace's checkouts on a registered code host: its root and its first-level folders, each repository
+	 * once, from Git configuration alone. Each names a `pull_requests` source.
+	 */
+	repositories: { params: EmptyInputSchema, result: RpcListRepositoriesResponseSchema },
 	/**
 	 * What a new conversation in the workspace (or its worktree checkout `worktreeId`) would load: its
 	 * extensions and the review engines they register, predicted without opening a conversation.

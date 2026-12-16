@@ -40,6 +40,7 @@ import {
 	PrReviewPreparationError,
 	PullRequestListError,
 	type PullRequestListResponse,
+	type RepositoryListResponse,
 } from "../src/core/remote/iroh/pr-review-rpc.ts";
 import type {
 	IrohRemoteSessionContext,
@@ -1084,6 +1085,7 @@ describe("remote intent services over protocol frames", () => {
 			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
 				resolvePrReview,
 				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 			}));
 			const phone = await workspaceStream(
@@ -1122,7 +1124,7 @@ describe("remote intent services over protocol frames", () => {
 
 		it("lists open pull requests with display fields only, and failures as stable codes", async () => {
 			const workspacePath = tempDir();
-			const item = {
+			const item: PullRequestListResponse["pullRequests"][number] = {
 				number: 42,
 				title: "Fix login",
 				url: PR_URL,
@@ -1130,12 +1132,51 @@ describe("remote intent services over protocol frames", () => {
 				isDraft: false,
 				author: "octocat",
 				updatedAt: 1_795_168_800_000,
+				baseRefName: "main",
+				checks: {
+					state: "failing",
+					totalCount: 5,
+					passedCount: 2,
+					pendingCount: 1,
+					failedCount: 1,
+					neutralCount: 1,
+					unknownCount: 0,
+				},
+				reviewDecision: "changes_requested",
+				mergeState: "blocked",
+				mergeBlocker: "changes_requested",
+				viewerIsAuthor: false,
+				viewerReviewRequested: true,
+			};
+			const codeHost = {
+				name: "GitHub",
+				terms: {
+					pullRequest: "Pull Request",
+					pullRequests: "Pull Requests",
+					pullRequestPrefix: "#",
+					check: "Check",
+					checks: "Checks",
+				},
 			};
 			const answer: PullRequestListResponse = {
 				workspaceName: "ws",
 				provider: "github",
+				codeHost,
 				repository: "volt-hq/volt",
-				pullRequests: [item, { ...item, number: 41, url: `${PR_URL.slice(0, -2)}41`, isDraft: true }],
+				viewer: { login: "octocat", canMerge: true },
+				pullRequests: [
+					item,
+					{
+						number: 41,
+						title: "Draft",
+						url: `${PR_URL.slice(0, -2)}41`,
+						headRefName: "draft",
+						isDraft: true,
+						// A blocker this host does not name yet still reaches the device.
+						mergeState: "blocked",
+						mergeBlocker: "merge_queue",
+					},
+				],
 				truncated: true,
 			};
 			const answers: Array<() => Promise<PullRequestListResponse>> = [
@@ -1144,6 +1185,8 @@ describe("remote intent services over protocol frames", () => {
 					({
 						...answer,
 						checkoutPath: workspacePath,
+						codeHost: { ...codeHost, canonicalId: "github:github.com/volt-hq/volt" },
+						viewer: { ...answer.viewer, token: "secret" },
 						pullRequests: answer.pullRequests.map((pullRequest) => ({
 							...pullRequest,
 							body: "secret",
@@ -1158,6 +1201,13 @@ describe("remote intent services over protocol frames", () => {
 					pullRequests: Array.from({ length: 51 }, (_, index) => ({ ...item, number: index + 1 })),
 				}),
 				async () => ({ ...answer, pullRequests: null }) as unknown as PullRequestListResponse,
+				async () => ({ ...answer, codeHost: { ...codeHost, name: "" } }),
+				async () => ({
+					...answer,
+					codeHost: { ...codeHost, terms: { ...codeHost.terms, pullRequestPrefix: "# " } },
+				}),
+				async () => ({ ...answer, viewer: { login: "line\nbreak" } }),
+				async () => ({ ...answer, pullRequests: [{ ...item, mergeState: "maybe" as "ready" }] }),
 				async () => Promise.reject(new PullRequestListError("pull_request_list_not_authenticated")),
 				async () => Promise.reject(new PullRequestListError("pull_request_list_unsupported")),
 				async () => Promise.reject(new PrReviewPreparationError("review_preparation_stale")),
@@ -1171,6 +1221,7 @@ describe("remote intent services over protocol frames", () => {
 			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 				listPullRequests,
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 			}));
 			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
@@ -1188,6 +1239,10 @@ describe("remote intent services over protocol frames", () => {
 				"pull_request_list_failed",
 				"pull_request_list_failed",
 				"pull_request_list_failed",
+				"pull_request_list_failed",
+				"pull_request_list_failed",
+				"pull_request_list_failed",
+				"pull_request_list_failed",
 				"pull_request_list_not_authenticated",
 				"pull_request_list_unsupported",
 				"pull_request_list_failed",
@@ -1199,7 +1254,7 @@ describe("remote intent services over protocol frames", () => {
 				});
 			}
 			const frames = JSON.stringify(phone.frames);
-			for (const leaked of ["gh pr list", "secret", HEAD_OID, "checkoutPath", "review_preparation"]) {
+			for (const leaked of ["gh pr list", "secret", HEAD_OID, "checkoutPath", "canonicalId", "review_preparation"]) {
 				expect(frames).not.toContain(leaked);
 			}
 
@@ -1215,7 +1270,109 @@ describe("remote intent services over protocol frames", () => {
 				});
 			}
 			expect(answers).toHaveLength(0);
-			expect(listPullRequests).toHaveBeenCalledTimes(10);
+			expect(listPullRequests).toHaveBeenCalledTimes(14);
+		});
+
+		it("lists a workspace's repositories with display fields only, and any failure as one stable code", async () => {
+			const workspacePath = tempDir();
+			const codeHost = {
+				name: "Azure DevOps",
+				terms: {
+					pullRequest: "Pull Request",
+					pullRequests: "Pull Requests",
+					pullRequestPrefix: "!",
+					check: "Policy",
+					checks: "Policies",
+				},
+			};
+			const answer: RepositoryListResponse = {
+				workspaceName: "ws",
+				repositories: [
+					{
+						provider: "github",
+						codeHost: { name: "GitHub", terms: { ...codeHost.terms, pullRequestPrefix: "#" } },
+						repository: "volt-hq/volt",
+						capabilities: { pullRequests: true },
+					},
+					{
+						workingDirectory: "payments",
+						provider: "azure-devops",
+						codeHost,
+						repository: "contoso/payments/api",
+						capabilities: { pullRequests: false },
+					},
+				],
+				truncated: false,
+			};
+			const answers: Array<() => Promise<RepositoryListResponse>> = [
+				async () =>
+					({
+						...answer,
+						repositories: answer.repositories.map((repository) => ({
+							...repository,
+							canonicalId: "github:github.com/volt-hq/volt",
+							remoteUrl: "https://token@github.com/volt-hq/volt.git",
+							capabilities: { ...repository.capabilities, merge: true },
+						})),
+					}) as RepositoryListResponse,
+				async () => ({ ...answer, workspaceName: "other" }),
+				async () => ({
+					...answer,
+					repositories: [{ ...answer.repositories[1]!, workingDirectory: "../escape" }],
+				}),
+				async () => ({
+					...answer,
+					repositories: Array.from({ length: 33 }, (_, index) => ({
+						...answer.repositories[1]!,
+						workingDirectory: `folder-${index}`,
+					})),
+				}),
+				async () => Promise.reject(new Error(`git config failed in ${workspacePath}`)),
+			];
+			const listRepositories = vi.fn<IrohRemotePrReviewRpcBackend["listRepositories"]>(() => {
+				const next = answers.shift();
+				if (!next) throw new Error("No answer left");
+				return next();
+			});
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
+				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listRepositories,
+				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+			}));
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			const phone = await workspaceStream(host, authorizationFor(workspacePath), {
+				kind: "discovery",
+				purpose: "review",
+			});
+
+			const listed = await phone.query("repositories");
+			expect(listed.type === "result" ? listed.data : undefined).toEqual(answer);
+			expect(listRepositories).toHaveBeenCalledWith("ws");
+			for (let failure = 0; failure < 4; failure++) {
+				expect(await phone.query("repositories")).toMatchObject({
+					type: "query_error",
+					reason: { code: "failed", message: "request_failed" },
+				});
+			}
+			const frames = JSON.stringify(phone.frames);
+			for (const leaked of ["git config", "token@", "canonicalId", "remoteUrl", '"merge"']) {
+				expect(frames).not.toContain(leaked);
+			}
+
+			// Only the review purpose lists repositories.
+			for (const scope of [
+				{ kind: "discovery", purpose: "list_sessions" },
+				{ kind: "management", purpose: "list_workspace_directories" },
+			] as const) {
+				const other = await workspaceStream(host, authorizationFor(workspacePath), scope);
+				expect(await other.query("repositories"), scope.purpose).toMatchObject({
+					type: "query_error",
+					reason: { code: "unavailable" },
+				});
+			}
+			expect(answers).toHaveLength(0);
+			expect(listRepositories).toHaveBeenCalledTimes(5);
 		});
 
 		it("prepares a review only when the answer matches the request", async () => {
@@ -1255,6 +1412,7 @@ describe("remote intent services over protocol frames", () => {
 				return {
 					resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 					listPullRequests: () => Promise.reject(new Error("not part of this test")),
+					listRepositories: () => Promise.reject(new Error("not part of this test")),
 					preparePrReview,
 				};
 			});
