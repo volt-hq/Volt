@@ -594,10 +594,11 @@ these messages:
 Only `pull_request_merge_failed` can follow a merge that happened. Once the
 code host is asked, the merge is not cancelled by a closed stream, a revoked
 grant or a stopping daemon; the grant is checked for the last time immediately
-before. Every merge a device asks for is written to the host's audit log as
+before. Every merge the host takes up is written to its audit log as
 `pull_request_merged` with the device, workspace, number, method, head and
-outcome. An invalid input is `rejected{code:"invalid_input"}` and is not
-audited.
+outcome. A device without `code_host.write.v1` is refused before its request
+reaches the merge and leaves no such entry, and an invalid input is
+`rejected{code:"invalid_input"}` and is not audited.
 
 ## Worktree management (`manage_worktrees`, worktrees.v1)
 
