@@ -25,6 +25,21 @@ export const RPC_PULL_REQUEST_LIST_ERROR_CODES = [
 export type PullRequestListErrorCode = (typeof RPC_PULL_REQUEST_LIST_ERROR_CODES)[number];
 
 /**
+ * Why an `issues` query failed, as its `query_error` message:
+ * - `issue_list_unsupported`: the source's remote is not one a code-host provider lists issues for.
+ * - `issue_list_disabled`: the repository has issues turned off.
+ * - `issue_list_not_authenticated`: the host's code-host credentials are missing or rejected.
+ * - `issue_list_failed`: any other failure.
+ */
+export const RPC_ISSUE_LIST_ERROR_CODES = [
+	"issue_list_unsupported",
+	"issue_list_disabled",
+	"issue_list_not_authenticated",
+	"issue_list_failed",
+] as const;
+export type IssueListErrorCode = (typeof RPC_ISSUE_LIST_ERROR_CODES)[number];
+
+/**
  * Why a `merge_pull_request` intent failed, as its rejection message:
  * - `pull_request_merge_head_moved`: the pull request's head is no longer the commit the client named.
  * - `pull_request_merge_not_open`: it is already merged or closed, or the number names no pull request.
@@ -49,6 +64,13 @@ export type PullRequestMergeErrorCode = (typeof RPC_PULL_REQUEST_MERGE_ERROR_COD
 
 /** Most pull requests one `pull_requests` answer carries. */
 export const PULL_REQUEST_LIST_MAX_ITEMS = 50;
+
+/** Most issues one `issues` answer carries: a repository often has more open issues than open pull requests. */
+export const ISSUE_LIST_MAX_ITEMS = 100;
+/** Most labels one listed issue carries. */
+export const ISSUE_LABEL_MAX_ITEMS = 20;
+/** Most assignees one listed issue carries. */
+export const ISSUE_ASSIGNEE_MAX_ITEMS = 10;
 
 /** Most repositories one `repositories` answer carries. */
 export const REPOSITORY_LIST_MAX_ITEMS = 32;
@@ -117,6 +139,12 @@ export const RpcResolvePrReviewResponseSchema = Type.Object(
 	{ workspaceName, pullRequest: RpcPrReviewPullRequestSchema },
 	{ additionalProperties: false },
 );
+/** Written directly before a number, such as `#`. */
+const numberPrefix = Type.String({
+	minLength: 1,
+	maxLength: 4,
+	pattern: "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])",
+});
 /**
  * What a code host calls its things, in title case, so a client labels them as that provider does. A client
  * lowercases a term it writes inside a sentence.
@@ -126,15 +154,16 @@ export const RpcCodeHostTermsSchema = Type.Object(
 		pullRequest: displayText(48),
 		pullRequests: displayText(48),
 		/** Written directly before a pull request number, such as `#`. */
-		pullRequestPrefix: Type.String({
-			minLength: 1,
-			maxLength: 4,
-			pattern: "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])",
-		}),
+		pullRequestPrefix: numberPrefix,
 		check: displayText(48),
 		checks: displayText(48),
 		/** The verb for landing a pull request, such as `Merge`. */
 		merge: displayText(48),
+		/** What it tracks work to be done as, such as `Issue`. */
+		issue: displayText(48),
+		issues: displayText(48),
+		/** Written directly before an issue number, such as `#`. */
+		issuePrefix: numberPrefix,
 	},
 	{ additionalProperties: false },
 );
@@ -238,6 +267,44 @@ export const RpcListPullRequestsResponseSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
+export const RpcIssueListRequestSchema = Type.Object(repositorySource, sourceOptions);
+export const RpcIssueListItemSchema = Type.Object(
+	{
+		number: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+		title: displayText(512),
+		url,
+		/** The author's login on the code host. */
+		author: Type.Optional(displayText(256)),
+		updatedAt: Type.Optional(RpcEpochMillisecondsSchema),
+		/** Its labels' names, as the code host orders them. */
+		labels: Type.Optional(Type.Array(displayText(128), { maxItems: ISSUE_LABEL_MAX_ITEMS })),
+		/** The logins it is assigned to. */
+		assignees: Type.Optional(Type.Array(displayText(256), { maxItems: ISSUE_ASSIGNEE_MAX_ITEMS })),
+		commentCount: Type.Optional(RpcSafeNonNegativeIntegerSchema),
+		/** The viewer wrote it. */
+		viewerIsAuthor: Type.Optional(Type.Boolean()),
+		/** It is assigned to the viewer. */
+		viewerIsAssigned: Type.Optional(Type.Boolean()),
+	},
+	{ additionalProperties: false },
+);
+export const RpcListIssuesResponseSchema = Type.Object(
+	{
+		workspaceName,
+		provider,
+		codeHost: RpcCodeHostSchema,
+		/** The repository, in the display format of `pull_requests`' `repository`. */
+		repository: Type.String({ minLength: 1, maxLength: 256 }),
+		viewer: Type.Optional(RpcCodeHostViewerSchema),
+		/** Most recently updated first. Neither an issue's text nor its comments are listed. */
+		issues: Type.Array(RpcIssueListItemSchema, { maxItems: ISSUE_LIST_MAX_ITEMS }),
+		/** More open issues exist than the list carries. */
+		truncated: Type.Boolean(),
+		/** How many issues the repository has open, when the code host counts them. */
+		openCount: Type.Optional(RpcSafeNonNegativeIntegerSchema),
+	},
+	{ additionalProperties: false },
+);
 /** Merge one open pull request of the source repository, only while `headRefOid` is still its head. */
 export const RpcMergePullRequestRequestSchema = Type.Object(
 	{
@@ -262,14 +329,20 @@ export const RpcMergePullRequestResponseSchema = Type.Object(
 /** A checkout in a workspace whose review remote names a repository on a registered code host. */
 export const RpcWorkspaceRepositorySchema = Type.Object(
 	{
-		/** The checkout's folder under the workspace root, as a `pull_requests` source; absent for the root itself. */
+		/**
+		 * The checkout's folder under the workspace root, as a `pull_requests` or `issues` source; absent for the
+		 * root itself.
+		 */
 		workingDirectory: Type.Optional(workingDirectory),
 		provider,
 		codeHost: RpcCodeHostSchema,
 		/** The repository, in the display format of `pull_requests`' `repository`. */
 		repository: Type.String({ minLength: 1, maxLength: 256 }),
 		/** What the provider serves for it. */
-		capabilities: Type.Object({ pullRequests: Type.Boolean() }, { additionalProperties: false }),
+		capabilities: Type.Object(
+			{ pullRequests: Type.Boolean(), issues: Type.Boolean() },
+			{ additionalProperties: false },
+		),
 	},
 	{ additionalProperties: false },
 );
@@ -307,6 +380,9 @@ export type PullRequestMergeBlocker = (typeof RPC_PULL_REQUEST_MERGE_BLOCKERS)[n
 export type PullRequestMergeMethod = Static<typeof RpcPullRequestMergeMethodSchema>;
 export type PullRequestMergeRequest = Static<typeof RpcMergePullRequestRequestSchema>;
 export type PullRequestMergeResponse = Static<typeof RpcMergePullRequestResponseSchema>;
+export type IssueListRequest = Static<typeof RpcIssueListRequestSchema>;
+export type IssueListItem = Static<typeof RpcIssueListItemSchema>;
+export type IssueListResponse = Static<typeof RpcListIssuesResponseSchema>;
 export type CodeHostDescription = Static<typeof RpcCodeHostSchema>;
 export type WorkspaceRepository = Static<typeof RpcWorkspaceRepositorySchema>;
 export type RepositoryListResponse = Static<typeof RpcListRepositoriesResponseSchema>;

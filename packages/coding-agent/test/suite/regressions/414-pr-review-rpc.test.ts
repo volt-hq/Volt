@@ -108,6 +108,7 @@ function backend() {
 			],
 			truncated: false,
 		})),
+		listIssues: vi.fn<IrohRemotePrReviewRpcBackend["listIssues"]>(),
 		listRepositories: vi.fn<IrohRemotePrReviewRpcBackend["listRepositories"]>(async (workspaceName) => ({
 			workspaceName,
 			repositories: [],

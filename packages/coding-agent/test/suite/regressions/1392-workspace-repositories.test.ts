@@ -18,11 +18,22 @@ const GITHUB = {
 		check: "Check",
 		checks: "Checks",
 		merge: "Merge",
+		issue: "Issue",
+		issues: "Issues",
+		issuePrefix: "#",
 	},
 };
 const AZURE_DEVOPS = {
 	name: "Azure DevOps",
-	terms: { ...GITHUB.terms, pullRequestPrefix: "!", check: "Policy", checks: "Policies", merge: "Complete" },
+	terms: {
+		...GITHUB.terms,
+		pullRequestPrefix: "!",
+		check: "Policy",
+		checks: "Policies",
+		merge: "Complete",
+		issue: "Work Item",
+		issues: "Work Items",
+	},
 };
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -144,21 +155,21 @@ describe("PrReviewCheckoutManager.listRepositories", () => {
 					provider: "github",
 					codeHost: GITHUB,
 					repository: "owner/api",
-					capabilities: { pullRequests: true },
+					capabilities: { pullRequests: true, issues: true },
 				},
 				{
 					workingDirectory: "payments",
 					provider: "azure-devops",
 					codeHost: AZURE_DEVOPS,
 					repository: "contoso/payments/api",
-					capabilities: { pullRequests: false },
+					capabilities: { pullRequests: false, issues: false },
 				},
 				{
 					workingDirectory: "web",
 					provider: "github",
 					codeHost: GITHUB,
 					repository: "owner/web",
-					capabilities: { pullRequests: true },
+					capabilities: { pullRequests: true, issues: true },
 				},
 			],
 			truncated: false,

@@ -10,6 +10,7 @@ import {
 	refreshPullRequestStatusesWithGitHubCli,
 } from "./github-cli-discovery.ts";
 import { mergePullRequestWithGitHubCli } from "./github-cli-merge-pull-request.ts";
+import { listOpenIssuesWithGitHubCli } from "./github-cli-open-issues.ts";
 import { listOpenPullRequestsWithGitHubCli } from "./github-cli-open-pull-requests.ts";
 import { resolveCurrentReviewPullRequest } from "./github-cli-review-target.ts";
 import { githubCodeHostIdentity, parseGitHubPullRequestUrl } from "./github-identity.ts";
@@ -131,5 +132,6 @@ export const githubCliCodeHostProvider: CodeHostProvider = {
 	listPullRequestsForHeadBranch: listPullRequestsForHeadBranchWithGitHubCli,
 	listOpenPullRequests: listOpenPullRequestsWithGitHubCli,
 	mergePullRequest: mergePullRequestWithGitHubCli,
+	listOpenIssues: listOpenIssuesWithGitHubCli,
 	refreshPullRequestStatuses: refreshPullRequestStatusesWithGitHubCli,
 };

@@ -38,6 +38,8 @@ import type { IrohRemoteClientAuthorizationSuccess } from "../src/core/remote/ir
 import { serveIrohRemoteConnection } from "../src/core/remote/iroh/connection.ts";
 import {
 	type IrohRemotePrReviewRpcBackend,
+	IssueListError,
+	type IssueListResponse,
 	PrReviewPreparationError,
 	PullRequestListError,
 	type PullRequestListResponse,
@@ -1089,6 +1091,7 @@ describe("remote intent services over protocol frames", () => {
 				resolvePrReview,
 				listPullRequests: () => Promise.reject(new Error("not part of this test")),
 				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 			}));
@@ -1162,6 +1165,9 @@ describe("remote intent services over protocol frames", () => {
 					check: "Check",
 					checks: "Checks",
 					merge: "Merge",
+					issue: "Issue",
+					issues: "Issues",
+					issuePrefix: "#",
 				},
 			};
 			const answer: PullRequestListResponse = {
@@ -1233,6 +1239,7 @@ describe("remote intent services over protocol frames", () => {
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 				listPullRequests,
 				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 			}));
@@ -1292,6 +1299,159 @@ describe("remote intent services over protocol frames", () => {
 			expect(listPullRequests).toHaveBeenCalledTimes(14);
 		});
 
+		it("lists open issues with display fields only, and failures as stable codes", async () => {
+			const workspacePath = tempDir();
+			const ISSUE_URL = "https://github.com/volt-hq/volt/issues/336";
+			const item: IssueListResponse["issues"][number] = {
+				number: 336,
+				title: "Work shows sessions as Detached",
+				url: ISSUE_URL,
+				author: "octocat",
+				updatedAt: 1_795_168_800_000,
+				labels: ["bug", "area:chat"],
+				assignees: ["octocat", "hubot"],
+				commentCount: 4,
+				viewerIsAuthor: false,
+				viewerIsAssigned: true,
+			};
+			const codeHost = {
+				name: "GitHub",
+				terms: {
+					pullRequest: "Pull Request",
+					pullRequests: "Pull Requests",
+					pullRequestPrefix: "#",
+					check: "Check",
+					checks: "Checks",
+					merge: "Merge",
+					issue: "Issue",
+					issues: "Issues",
+					issuePrefix: "#",
+				},
+			};
+			const answer: IssueListResponse = {
+				workspaceName: "ws",
+				provider: "github",
+				codeHost,
+				repository: "volt-hq/volt",
+				viewer: { login: "octocat" },
+				// The second names an issue and says nothing else of it.
+				issues: [item, { number: 12, title: "Bare", url: `${ISSUE_URL.slice(0, -3)}12` }],
+				truncated: true,
+				openCount: 212,
+			};
+			const answers: Array<() => Promise<IssueListResponse>> = [
+				// A backend answer carries more than display fields; the device gets the display fields.
+				async () =>
+					({
+						...answer,
+						checkoutPath: workspacePath,
+						codeHost: { ...codeHost, canonicalId: "github:github.com/volt-hq/volt" },
+						// What the account may do with pull requests is not part of an issue list.
+						viewer: { ...answer.viewer, canMerge: true, token: "secret" },
+						issues: answer.issues.map((issue) => ({ ...issue, body: "secret", bodyText: "secret" })),
+					}) as IssueListResponse,
+				async () => ({ ...answer, workspaceName: "other" }),
+				async () => ({ ...answer, issues: [{ ...item, url: "http://insecure.example/issue" }] }),
+				async () => ({ ...answer, issues: [{ ...item, title: "bell\u0007" }] }),
+				async () => ({ ...answer, issues: [{ ...item, labels: ["line\nbreak"] }] }),
+				async () => ({
+					...answer,
+					issues: [{ ...item, labels: Array.from({ length: 21 }, (_, index) => `label-${index}`) }],
+				}),
+				async () => ({
+					...answer,
+					issues: [{ ...item, assignees: Array.from({ length: 11 }, (_, index) => `user-${index}`) }],
+				}),
+				async () => ({
+					...answer,
+					issues: Array.from({ length: 101 }, (_, index) => ({ ...item, number: index + 1 })),
+				}),
+				async () => ({ ...answer, issues: null }) as unknown as IssueListResponse,
+				async () => ({ ...answer, openCount: -1 }),
+				async () => ({ ...answer, codeHost: { ...codeHost, terms: { ...codeHost.terms, issuePrefix: "# " } } }),
+				async () => ({ ...answer, codeHost: { ...codeHost, terms: { ...codeHost.terms, issues: "" } } }),
+				async () => ({ ...answer, viewer: { login: "line\nbreak" } }),
+				async () => Promise.reject(new IssueListError("issue_list_not_authenticated")),
+				async () => Promise.reject(new IssueListError("issue_list_unsupported")),
+				async () => Promise.reject(new IssueListError("issue_list_disabled")),
+				async () => Promise.reject(new PullRequestListError("pull_request_list_unsupported")),
+				async () => Promise.reject(new Error(`gh issue list failed in ${workspacePath}`)),
+			];
+			const listIssues = vi.fn<IrohRemotePrReviewRpcBackend["listIssues"]>(() => {
+				const next = answers.shift();
+				if (!next) throw new Error("No answer left");
+				return next();
+			});
+			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
+				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
+				listPullRequests: () => Promise.reject(new Error("not part of this test")),
+				listIssues,
+				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				preparePrReview: () => Promise.reject(new Error("not part of this test")),
+				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
+			}));
+			const host = fakeHost(join(workspacePath, "agent"), { prReviews });
+			// Listing issues is a read: a device that may only observe lists them.
+			const observer = authorizationFor(workspacePath, {
+				grant: { schemaVersion: 1, revision: 1, capabilities: ["conversation.observe.v1"] },
+			});
+			const phone = await workspaceStream(host, observer, { kind: "discovery", purpose: "review" });
+
+			const listed = await phone.query("issues", { workingDirectory: "app" });
+			expect(listed.type === "result" ? listed.data : undefined).toEqual(answer);
+			expect(listIssues).toHaveBeenCalledWith("ws", { workingDirectory: "app" });
+			for (let malformed = 0; malformed < 12; malformed++) {
+				expect(await phone.query("issues"), `answer ${malformed}`).toMatchObject({
+					type: "query_error",
+					reason: { code: "failed", message: "issue_list_failed" },
+				});
+			}
+			// A stream reads only so often: the provider's own failures are asked for on another.
+			const again = await workspaceStream(host, observer, { kind: "discovery", purpose: "review" });
+			for (const expected of [
+				"issue_list_not_authenticated",
+				"issue_list_unsupported",
+				"issue_list_disabled",
+				"issue_list_failed",
+				"issue_list_failed",
+			]) {
+				expect(await again.query("issues")).toMatchObject({
+					type: "query_error",
+					reason: { code: "failed", message: expected },
+				});
+			}
+			const frames = JSON.stringify([...phone.frames, ...again.frames]);
+			for (const leaked of [
+				"gh issue list",
+				"secret",
+				"checkoutPath",
+				"canonicalId",
+				"canMerge",
+				"pull_request_list",
+			]) {
+				expect(frames).not.toContain(leaked);
+			}
+			// A source is one or the other, as for the pull request list.
+			expect(await again.query("issues", { workingDirectory: "app", sourceWorktreeId: "wt" })).toMatchObject({
+				type: "query_error",
+			});
+
+			// Only the review purpose lists issues.
+			for (const scope of [
+				{ kind: "discovery", purpose: "list_sessions" },
+				{ kind: "management", purpose: "manage_worktrees" },
+				{ kind: "management", purpose: "code_host" },
+			] as const) {
+				const other = await workspaceStream(host, authorizationFor(workspacePath), scope);
+				expect(await other.query("issues"), scope.purpose).toMatchObject({
+					type: "query_error",
+					reason: { code: "unavailable" },
+				});
+			}
+			expect(answers).toHaveLength(0);
+			expect(listIssues).toHaveBeenCalledTimes(18);
+		});
+
 		it("lists a workspace's repositories with display fields only, and any failure as one stable code", async () => {
 			const workspacePath = tempDir();
 			const codeHost = {
@@ -1303,6 +1463,9 @@ describe("remote intent services over protocol frames", () => {
 					check: "Policy",
 					checks: "Policies",
 					merge: "Complete",
+					issue: "Work Item",
+					issues: "Work Items",
+					issuePrefix: "#",
 				},
 			};
 			const answer: RepositoryListResponse = {
@@ -1312,14 +1475,14 @@ describe("remote intent services over protocol frames", () => {
 						provider: "github",
 						codeHost: { name: "GitHub", terms: { ...codeHost.terms, pullRequestPrefix: "#" } },
 						repository: "volt-hq/volt",
-						capabilities: { pullRequests: true },
+						capabilities: { pullRequests: true, issues: true },
 					},
 					{
 						workingDirectory: "payments",
 						provider: "azure-devops",
 						codeHost,
 						repository: "contoso/payments/api",
-						capabilities: { pullRequests: false },
+						capabilities: { pullRequests: false, issues: false },
 					},
 				],
 				truncated: false,
@@ -1332,7 +1495,7 @@ describe("remote intent services over protocol frames", () => {
 							...repository,
 							canonicalId: "github:github.com/volt-hq/volt",
 							remoteUrl: "https://token@github.com/volt-hq/volt.git",
-							capabilities: { ...repository.capabilities, issues: true },
+							capabilities: { ...repository.capabilities, releases: true },
 						})),
 					}) as RepositoryListResponse,
 				async () => ({ ...answer, workspaceName: "other" }),
@@ -1358,6 +1521,7 @@ describe("remote intent services over protocol frames", () => {
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 				listPullRequests: () => Promise.reject(new Error("not part of this test")),
 				listRepositories,
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 			}));
@@ -1377,7 +1541,7 @@ describe("remote intent services over protocol frames", () => {
 				});
 			}
 			const frames = JSON.stringify(phone.frames);
-			for (const leaked of ["git config", "token@", "canonicalId", "remoteUrl", '"issues"']) {
+			for (const leaked of ["git config", "token@", "canonicalId", "remoteUrl", '"releases"']) {
 				expect(frames).not.toContain(leaked);
 			}
 
@@ -1434,6 +1598,7 @@ describe("remote intent services over protocol frames", () => {
 					resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 					listPullRequests: () => Promise.reject(new Error("not part of this test")),
 					listRepositories: () => Promise.reject(new Error("not part of this test")),
+					listIssues: () => Promise.reject(new Error("not part of this test")),
 					preparePrReview,
 					mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 				};
@@ -1482,6 +1647,9 @@ describe("remote intent services over protocol frames", () => {
 						check: "Check",
 						checks: "Checks",
 						merge: "Merge",
+						issue: "Issue",
+						issues: "Issues",
+						issuePrefix: "#",
 					},
 				},
 				repository: "volt-hq/volt",
@@ -1504,6 +1672,7 @@ describe("remote intent services over protocol frames", () => {
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 				listPullRequests: async () => listed,
 				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 				mergePullRequest: () => Promise.reject(new Error("not part of this test")),
 			}));
@@ -1557,6 +1726,7 @@ describe("remote intent services over protocol frames", () => {
 					resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 					listPullRequests: () => Promise.reject(new Error("not part of this test")),
 					listRepositories: () => Promise.reject(new Error("not part of this test")),
+					listIssues: () => Promise.reject(new Error("not part of this test")),
 					preparePrReview: () => Promise.reject(new Error("not part of this test")),
 					mergePullRequest,
 				};
@@ -1624,6 +1794,7 @@ describe("remote intent services over protocol frames", () => {
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 				listPullRequests: () => Promise.reject(new Error("not part of this test")),
 				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 				mergePullRequest,
 			}));
@@ -1664,6 +1835,7 @@ describe("remote intent services over protocol frames", () => {
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
 				listPullRequests: () => Promise.reject(new Error("not part of this test")),
 				listRepositories: () => Promise.reject(new Error("not part of this test")),
+				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
 				mergePullRequest,
 			}));
@@ -1686,7 +1858,7 @@ describe("remote intent services over protocol frames", () => {
 				kind: "management",
 				purpose: "code_host",
 			});
-			for (const query of ["pull_requests", "repositories", "worktrees", "sessions"] as const) {
+			for (const query of ["pull_requests", "issues", "repositories", "worktrees", "sessions"] as const) {
 				expect(await phone.query(query), query).toMatchObject({
 					type: "query_error",
 					reason: { code: "unavailable" },
@@ -1772,7 +1944,7 @@ describe("remoteStreamAllows", () => {
 			{
 				scope: { kind: "discovery", purpose: "review" },
 				intents: [],
-				queries: ["pr_review", "pull_requests", "repositories"],
+				queries: ["pr_review", "pull_requests", "issues", "repositories"],
 			},
 			{ scope: { kind: "discovery", purpose: "extensions" }, intents: [], queries: ["extension_inventory"] },
 			{

@@ -33,6 +33,32 @@ export function parseGitHubPullRequestUrl(value: string): GitHubPullRequestLocat
 	}
 }
 
+/** The issue a GitHub web URL names, with the URL normalized and its repository as a pull request URL's is. */
+export function parseGitHubIssueUrl(value: string): Omit<GitHubPullRequestLocator, "hostname"> | undefined {
+	if (value.length > 2_000 || /[\s\\\u0000-\u001f\u007f]/u.test(value)) return undefined;
+	try {
+		const url = new URL(value);
+		const match = /^\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/issues\/([1-9]\d*)$/.exec(url.pathname);
+		if (
+			url.protocol !== "https:" ||
+			url.username ||
+			url.password ||
+			url.search ||
+			url.hash ||
+			!match ||
+			!Number.isSafeInteger(Number(match[3]))
+		)
+			return undefined;
+		return {
+			url: url.href,
+			repository: `${url.host}/${match[1]}/${match[2]}`.toLowerCase(),
+			number: Number(match[3]),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
 function isCanonicalPullRequestCheckout(
 	pullRequest: ResolvedPullRequestCheckout["pullRequest"],
 	repositoryId: string,

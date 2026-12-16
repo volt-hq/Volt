@@ -1,4 +1,7 @@
 import type {
+	IssueListErrorCode,
+	IssueListRequest,
+	IssueListResponse,
 	PrReviewPreparationErrorCode,
 	PrReviewPrepareRequest,
 	PrReviewPrepareResponse,
@@ -14,6 +17,10 @@ import type {
 } from "@hansjm10/volt-protocol";
 
 export type {
+	IssueListErrorCode,
+	IssueListItem,
+	IssueListRequest,
+	IssueListResponse,
 	PrReviewPreparationErrorCode,
 	PrReviewPrepareRequest,
 	PrReviewPrepareResponse,
@@ -35,7 +42,9 @@ export interface IrohRemotePrReviewRpcBackend {
 	resolvePrReview(workspaceName: string, request: PrReviewSourceRequest): Promise<PrReviewResolveResponse>;
 	/** The source repository's open pull requests, to choose one to review; failures throw {@link PullRequestListError}. */
 	listPullRequests(workspaceName: string, request: PullRequestListRequest): Promise<PullRequestListResponse>;
-	/** The workspace's checkouts on a registered code host, each a `listPullRequests` source. */
+	/** The source repository's open issues, to start work from one; failures throw {@link IssueListError}. */
+	listIssues(workspaceName: string, request: IssueListRequest): Promise<IssueListResponse>;
+	/** The workspace's checkouts on a registered code host, each a `listPullRequests` and `listIssues` source. */
 	listRepositories(workspaceName: string): Promise<RepositoryListResponse>;
 	/** The host must synchronously fence the grant at each effect and publication boundary. */
 	preparePrReview(workspaceName: string, request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;
@@ -64,6 +73,17 @@ export class PullRequestMergeError extends Error {
 	constructor(code: PullRequestMergeErrorCode = "pull_request_merge_failed") {
 		super(code);
 		this.name = "PullRequestMergeError";
+		this.code = code;
+	}
+}
+
+/** A failed issue listing, by the stable code a device sees. */
+export class IssueListError extends Error {
+	readonly code: IssueListErrorCode;
+
+	constructor(code: IssueListErrorCode = "issue_list_failed") {
+		super(code);
+		this.name = "IssueListError";
 		this.code = code;
 	}
 }

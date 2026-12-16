@@ -8545,6 +8545,9 @@
 					"$ref": "#/$defs/Frame.query.pull_requests"
 				},
 				{
+					"$ref": "#/$defs/Frame.query.issues"
+				},
+				{
 					"$ref": "#/$defs/Frame.query.repositories"
 				},
 				{
@@ -9022,6 +9025,36 @@
 				},
 				"params": {
 					"$ref": "#/$defs/EmptyInput"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.query.issues": {
+			"type": "object",
+			"required": [
+				"type",
+				"queryId",
+				"query"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "query"
+				},
+				"queryId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"query": {
+					"type": "string",
+					"const": "issues"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"params": {
+					"$ref": "#/$defs/QueryParams.pull_requests"
 				}
 			},
 			"additionalProperties": false
@@ -17708,6 +17741,7 @@
 				"workspace_directories",
 				"pr_review",
 				"pull_requests",
+				"issues",
 				"repositories",
 				"extension_inventory",
 				"mcp.capabilities",
@@ -17867,6 +17901,30 @@
 		},
 		"QueryParams.intents": {
 			"$ref": "#/$defs/EmptyInput"
+		},
+		"QueryParams.issues": {
+			"type": "object",
+			"properties": {
+				"workingDirectory": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 4096,
+					"pattern": "^(?![A-Za-z]:)(?!.*(?:^|/)(?:\\.{1,2}|\\.[gG][iI][tT])(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f]+(?:/[^/\\\\\\u0000-\\u001f\\u007f]+)*$(?![\\s\\S])"
+				},
+				"sourceWorktreeId": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 64,
+					"pattern": "^[a-z0-9][a-z0-9._-]{0,63}$(?![\\s\\S])"
+				}
+			},
+			"additionalProperties": false,
+			"not": {
+				"required": [
+					"workingDirectory",
+					"sourceWorktreeId"
+				]
+			}
 		},
 		"QueryParams.lsp.status": {
 			"$ref": "#/$defs/EmptyInput"
@@ -18526,6 +18584,218 @@
 			},
 			"additionalProperties": false
 		},
+		"QueryResult.issues": {
+			"type": "object",
+			"required": [
+				"workspaceName",
+				"provider",
+				"codeHost",
+				"repository",
+				"issues",
+				"truncated"
+			],
+			"properties": {
+				"workspaceName": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 255,
+					"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+				},
+				"provider": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 64,
+					"pattern": "^[^\\s\\x00-\\x1f\\x7f]+$(?![\\s\\S])"
+				},
+				"codeHost": {
+					"type": "object",
+					"required": [
+						"name",
+						"terms"
+					],
+					"properties": {
+						"name": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 64,
+							"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+						},
+						"terms": {
+							"type": "object",
+							"required": [
+								"pullRequest",
+								"pullRequests",
+								"pullRequestPrefix",
+								"check",
+								"checks",
+								"merge",
+								"issue",
+								"issues",
+								"issuePrefix"
+							],
+							"properties": {
+								"pullRequest": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"pullRequests": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"pullRequestPrefix": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 4,
+									"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"check": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"checks": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"merge": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"issue": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"issues": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"issuePrefix": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 4,
+									"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								}
+							},
+							"additionalProperties": false
+						}
+					},
+					"additionalProperties": false
+				},
+				"repository": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 256
+				},
+				"viewer": {
+					"type": "object",
+					"required": [
+						"login"
+					],
+					"properties": {
+						"login": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 256,
+							"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+						},
+						"canMerge": {
+							"type": "boolean"
+						}
+					},
+					"additionalProperties": false
+				},
+				"issues": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"number",
+							"title",
+							"url"
+						],
+						"properties": {
+							"number": {
+								"type": "integer",
+								"minimum": 1,
+								"maximum": 2147483647
+							},
+							"title": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 512,
+								"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+							},
+							"url": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 2048,
+								"pattern": "^https://[^\\s]+$(?![\\s\\S])"
+							},
+							"author": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 256,
+								"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+							},
+							"updatedAt": {
+								"$ref": "#/$defs/RpcEpochMilliseconds"
+							},
+							"labels": {
+								"type": "array",
+								"items": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 128,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"maxItems": 20
+							},
+							"assignees": {
+								"type": "array",
+								"items": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 256,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"maxItems": 10
+							},
+							"commentCount": {
+								"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+							},
+							"viewerIsAuthor": {
+								"type": "boolean"
+							},
+							"viewerIsAssigned": {
+								"type": "boolean"
+							}
+						},
+						"additionalProperties": false
+					},
+					"maxItems": 100
+				},
+				"truncated": {
+					"type": "boolean"
+				},
+				"openCount": {
+					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+				}
+			},
+			"additionalProperties": false
+		},
 		"QueryResult.lsp.status": {
 			"$ref": "#/$defs/LspStatus"
 		},
@@ -18690,7 +18960,10 @@
 								"pullRequestPrefix",
 								"check",
 								"checks",
-								"merge"
+								"merge",
+								"issue",
+								"issues",
+								"issuePrefix"
 							],
 							"properties": {
 								"pullRequest": {
@@ -18728,6 +19001,24 @@
 									"minLength": 1,
 									"maxLength": 48,
 									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"issue": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"issues": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"issuePrefix": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 4,
+									"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 								}
 							},
 							"additionalProperties": false
@@ -18987,7 +19278,10 @@
 											"pullRequestPrefix",
 											"check",
 											"checks",
-											"merge"
+											"merge",
+											"issue",
+											"issues",
+											"issuePrefix"
 										],
 										"properties": {
 											"pullRequest": {
@@ -19025,6 +19319,24 @@
 												"minLength": 1,
 												"maxLength": 48,
 												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"issue": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"issues": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"issuePrefix": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 4,
+												"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 											}
 										},
 										"additionalProperties": false
@@ -19040,10 +19352,14 @@
 							"capabilities": {
 								"type": "object",
 								"required": [
-									"pullRequests"
+									"pullRequests",
+									"issues"
 								],
 								"properties": {
 									"pullRequests": {
+										"type": "boolean"
+									},
+									"issues": {
 										"type": "boolean"
 									}
 								},
