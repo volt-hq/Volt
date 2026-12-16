@@ -100,7 +100,10 @@ function checkSummary(outcomes: readonly CheckOutcome[]): ReviewPullRequestCheck
 
 /** What a pull request's branch policies say of it. */
 export interface AzureDevOpsPolicyStanding {
-	/** Every enabled policy but the merge strategy one, required or not. */
+	/**
+	 * Every enabled policy, required or not, but the reviewer policies (where the reviews stand, which the review
+	 * decision says) and the merge strategy one.
+	 */
 	checks: ReviewPullRequestCheckSummary;
 	/** A required policy is not met. */
 	blocked: boolean;
@@ -157,10 +160,12 @@ export function azureDevOpsPolicyStanding(evaluations: unknown): AzureDevOpsPoli
 			continue;
 		}
 		const outcome = azureDevOpsPolicyOutcome(evaluation.status);
-		outcomes.push(outcome);
+		const reviewer = REVIEWER_POLICIES.has(type);
+		// Waiting for reviewers is not a check that runs: it would read as one on every unapproved pull request.
+		if (!reviewer) outcomes.push(outcome);
 		if (!required || outcome === "passed" || outcome === "neutral") continue;
 		blocked = true;
-		if (REVIEWER_POLICIES.has(type)) reviewRequired = true;
+		if (reviewer) reviewRequired = true;
 		else if (RUN_POLICIES.has(type)) {
 			// A status that is not understood is in the way without being named as failing or pending.
 			if (outcome === "pending") runPending = true;

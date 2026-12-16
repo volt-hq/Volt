@@ -166,8 +166,9 @@ async function readPolicies(
 
 /**
  * The active pull requests of the repository a numbered review resolves in (its tracking remote, origin, or the
- * only remote), newest first, with what Azure DevOps says of each: its policies as checks, where its reviewers'
- * votes stand, and whether it would complete. A response that names another repository, or is malformed, fails
+ * only remote), newest first, with what Azure DevOps says of each: its policies as checks (but for the reviewer
+ * policies, which the review decision speaks for), where its reviewers' votes stand, and whether it would
+ * complete. A response that names another repository, or is malformed, fails
  * the whole list. A pull request from a fork, or one a review could not check out or show (by its source branch
  * or title), is left out, and so is any detail Azure DevOps did not answer.
  *

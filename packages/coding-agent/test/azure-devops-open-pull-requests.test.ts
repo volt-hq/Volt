@@ -114,7 +114,8 @@ describe("listOpenPullRequestsWithAzureDevOps", () => {
 					createdAt: Date.parse("2026-12-16T15:30:31.665Z"),
 					baseRefName: "main",
 					headRefOid: HEAD,
-					checks: { ...NO_CHECKS, state: "pending", totalCount: 3, passedCount: 2, pendingCount: 1 },
+					// The reviewer policy is the review decision's to say, not a check.
+					checks: { ...NO_CHECKS, state: "pending", totalCount: 2, passedCount: 1, pendingCount: 1 },
 					reviewDecision: "approved",
 					mergeState: "ready",
 					viewerIsAuthor: true,
@@ -191,28 +192,29 @@ describe("listOpenPullRequestsWithAzureDevOps", () => {
 			checks: {},
 		},
 		{
+			// Waiting for reviewers is not a check that is running.
 			name: "too few reviewers",
 			evaluations: [evaluation("minimumReviewers", "queued")],
 			expected: { reviewDecision: "review_required", mergeState: "blocked", mergeBlocker: "review_required" },
-			checks: { state: "pending", totalCount: 1, pendingCount: 1 },
+			checks: {},
 		},
 		{
 			name: "a required reviewer who has not voted",
 			pullRequest: { reviewers: [reviewer(OTHER, 0, { isRequired: true })] },
 			evaluations: [evaluation("requiredReviewers", "rejected")],
 			expected: { reviewDecision: "review_required", mergeState: "blocked", mergeBlocker: "review_required" },
-			checks: { state: "failing", totalCount: 1, failedCount: 1 },
+			checks: {},
 		},
 		{
 			name: "a reviewer who rejected it",
 			pullRequest: { reviewers: [reviewer(OTHER, -10), reviewer(VIEWER, 10)] },
-			evaluations: [evaluation("minimumReviewers", "rejected")],
+			evaluations: [evaluation("minimumReviewers", "rejected"), evaluation("build", "approved")],
 			expected: {
 				reviewDecision: "changes_requested",
 				mergeState: "blocked",
 				mergeBlocker: "changes_requested",
 			},
-			checks: { state: "failing", totalCount: 1, failedCount: 1 },
+			checks: { state: "passing", totalCount: 1, passedCount: 1 },
 		},
 		{
 			// Azure DevOps completes it all the same where no reviewer policy says otherwise.
@@ -280,7 +282,7 @@ describe("listOpenPullRequestsWithAzureDevOps", () => {
 			name: "a reviewer policy unmet beside a failed build",
 			evaluations: [evaluation("build", "rejected"), evaluation("minimumReviewers", "rejected")],
 			expected: { reviewDecision: "review_required", mergeState: "blocked", mergeBlocker: "review_required" },
-			checks: { state: "failing", totalCount: 2, failedCount: 2 },
+			checks: { state: "failing", totalCount: 1, failedCount: 1 },
 		},
 		{
 			name: "a policy status Azure DevOps added since",

@@ -425,7 +425,7 @@ provider leaves out what it cannot say.
 | `updatedAt`, `createdAt` | The last update, and when it was opened, in epoch milliseconds. GitHub answers `updatedAt`; Azure DevOps keeps no last update and answers `createdAt` |
 | `baseRefName` | The branch it merges into |
 | `headRefOid` | The commit it is on, in lowercase hex; a merge names it |
-| `checks` | The head commit's checks counted by outcome; `state` is `failing` over `pending` over `unknown`, `passing` only when none is, and `none` without checks. On Azure DevOps these are the branch's policies, required or not |
+| `checks` | The head commit's checks counted by outcome; `state` is `failing` over `pending` over `unknown`, `passing` only when none is, and `none` without checks. On Azure DevOps these are the branch's policies, required or not, other than its reviewer policies |
 | `reviewDecision` | `approved`, `changes_requested` or `review_required`; absent when no review is required or given |
 | `mergeState` | `ready` when the code host would merge it now (GitHub also merges past a failing check no rule requires), `blocked` otherwise; absent when the code host has not said |
 | `mergeBlocker` | What blocks a `blocked` merge, when the code host names it: `draft`, `conflicts`, `behind`, `checks_failing`, `checks_pending`, `changes_requested`, `review_required`. Treat an unknown value as an unnamed blocker |
@@ -443,8 +443,10 @@ read in time is listed without `checks` and `mergeState`. A required policy
 that is not met blocks; a reviewer policy is named `review_required` or
 `changes_requested`, a build or status policy `checks_failing` or
 `checks_pending`, and any other (unresolved comments, linked work items) has
-no `mergeBlocker`. The policy that requires a merge strategy is not a check:
-it narrows the item's `mergeMethods`. Pull requests from forks are not listed.
+no `mergeBlocker`. Two kinds of policy are not counted in `checks`: a reviewer
+policy, which `reviewDecision` speaks for (it waits rather than runs), and the
+policy that requires a merge strategy, which narrows the item's
+`mergeMethods`. Pull requests from forks are not listed.
 
 A listed item is not a review identity: pass its `number` to `pr_review`, which
 resolves the current head. A failure is `query_error{code:"failed"}` whose
