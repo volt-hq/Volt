@@ -55,6 +55,7 @@ const AZURE_DEVOPS = {
 		pullRequest: "Pull Request",
 		pullRequests: "Pull Requests",
 		pullRequestPrefix: "!",
+		open: "Active",
 		check: "Policy",
 		checks: "Policies",
 		merge: "Complete",

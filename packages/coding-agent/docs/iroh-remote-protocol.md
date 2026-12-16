@@ -392,13 +392,14 @@ but no `number`, and lists the open pull requests of the repository a numbered
 is true when more are open. Listing requires `conversation.observe.v1`.
 
 ```json
-{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"mergeMethods":[{"id":"squash","label":"Squash and Merge"},{"id":"merge","label":"Create a Merge Commit"}],"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
+{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","open":"Open","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"mergeMethods":[{"id":"squash","label":"Squash and Merge"},{"id":"merge","label":"Create a Merge Commit"}],"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
 ```
 
 `codeHost` names the provider and what it calls its things, in title case, so
 a client labels the list as the provider does instead of assuming GitHub:
 `pullRequestPrefix` is written directly before a number (`#414`; Azure DevOps
-writes `!414`), `check`/`checks` name what gates a merge (Azure DevOps:
+writes `!414`), `open` is what a pull request still awaiting its outcome is
+(Azure DevOps: `Active`), `check`/`checks` name what gates a merge (Azure DevOps:
 `Policy`/`Policies`), `merge` is the verb for merging one and `merged` what a
 merged one is (Azure DevOps: `Complete` and `Completed`), and
 `issue`/`issues`/`issuePrefix` name what it tracks work to be
@@ -476,7 +477,7 @@ for a host that is offline or not signed in).
 
 ```json
 {"type":"query","queryId":"repos-1","query":"repositories","params":{}}
-{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/api","capabilities":{"pullRequests":true,"issues":true}}],"truncated":false}}
+{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","open":"Open","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/api","capabilities":{"pullRequests":true,"issues":true}}],"truncated":false}}
 ```
 
 Each entry is a `pull_requests` and `issues` source: pass its
@@ -586,7 +587,7 @@ them. Listing requires `conversation.observe.v1`.
 
 ```json
 {"type":"query","queryId":"issues-1","query":"issues","params":{}}
-{"type":"result","queryId":"issues-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat"},"issues":[{"number":336,"title":"Sessions show Detached after backgrounding","url":"https://github.com/owner/myrepo/issues/336","author":"octocat","updatedAt":1795168800000,"labels":["bug","area:chat"],"assignees":["octocat"],"commentCount":4,"viewerIsAuthor":false,"viewerIsAssigned":true}],"truncated":true,"openCount":212}}
+{"type":"result","queryId":"issues-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","open":"Open","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat"},"issues":[{"number":336,"title":"Sessions show Detached after backgrounding","url":"https://github.com/owner/myrepo/issues/336","author":"octocat","updatedAt":1795168800000,"labels":["bug","area:chat"],"assignees":["octocat"],"commentCount":4,"viewerIsAuthor":false,"viewerIsAssigned":true}],"truncated":true,"openCount":212}}
 ```
 
 An item names an issue; it does not carry what the issue says. The host reads

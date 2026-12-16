@@ -15,6 +15,7 @@ const GITHUB = {
 		pullRequest: "Pull Request",
 		pullRequests: "Pull Requests",
 		pullRequestPrefix: "#",
+		open: "Open",
 		check: "Check",
 		checks: "Checks",
 		merge: "Merge",
@@ -29,6 +30,7 @@ const AZURE_DEVOPS = {
 	terms: {
 		...GITHUB.terms,
 		pullRequestPrefix: "!",
+		open: "Active",
 		check: "Policy",
 		checks: "Policies",
 		merge: "Complete",

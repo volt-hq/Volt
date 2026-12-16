@@ -36,6 +36,7 @@ const GITHUB_TERMS = {
 	pullRequest: "Pull Request",
 	pullRequests: "Pull Requests",
 	pullRequestPrefix: "#",
+	open: "Open",
 	check: "Check",
 	checks: "Checks",
 	merge: "Merge",

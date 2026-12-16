@@ -30,9 +30,11 @@ function isCanonicalPullRequestCheckout(
 export const azureDevOpsCodeHostIdentity: CodeHostIdentity = {
 	id: AZURE_DEVOPS_PROVIDER_ID,
 	displayName: "Azure DevOps",
-	// Azure DevOps writes `!` before a pull request id (`#` names a work item) and gates merges with branch policies.
+	// Azure DevOps writes `!` before a pull request id (`#` names a work item), calls one still awaiting its
+	// outcome active, and gates merges with branch policies.
 	terms: {
 		pullRequestPrefix: "!",
+		open: "Active",
 		check: "Policy",
 		checks: "Policies",
 		merge: "Complete",

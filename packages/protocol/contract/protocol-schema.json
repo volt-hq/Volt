@@ -18626,6 +18626,7 @@
 								"pullRequest",
 								"pullRequests",
 								"pullRequestPrefix",
+								"open",
 								"check",
 								"checks",
 								"merge",
@@ -18652,6 +18653,12 @@
 									"minLength": 1,
 									"maxLength": 4,
 									"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"open": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 								},
 								"check": {
 									"type": "string",
@@ -18965,6 +18972,7 @@
 								"pullRequest",
 								"pullRequests",
 								"pullRequestPrefix",
+								"open",
 								"check",
 								"checks",
 								"merge",
@@ -18991,6 +18999,12 @@
 									"minLength": 1,
 									"maxLength": 4,
 									"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"open": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 								},
 								"check": {
 									"type": "string",
@@ -19319,6 +19333,7 @@
 											"pullRequest",
 											"pullRequests",
 											"pullRequestPrefix",
+											"open",
 											"check",
 											"checks",
 											"merge",
@@ -19345,6 +19360,12 @@
 												"minLength": 1,
 												"maxLength": 4,
 												"pattern": "^[^\\s\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"open": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 											},
 											"check": {
 												"type": "string",

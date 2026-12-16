@@ -520,6 +520,8 @@ export interface CodeHostTerms {
 	pullRequests: string;
 	/** Written directly before a pull request number, such as `#`. */
 	pullRequestPrefix: string;
+	/** What a pull request still awaiting its outcome is, such as `Open`. */
+	open: string;
 	check: string;
 	checks: string;
 	/** The verb for landing a pull request, such as `Merge`. */

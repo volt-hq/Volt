@@ -262,6 +262,7 @@ function codeHostDescription(codeHost: CodeHostDescription): CodeHostDescription
 			pullRequest: codeHost.terms.pullRequest,
 			pullRequests: codeHost.terms.pullRequests,
 			pullRequestPrefix: codeHost.terms.pullRequestPrefix,
+			open: codeHost.terms.open,
 			check: codeHost.terms.check,
 			checks: codeHost.terms.checks,
 			merge: codeHost.terms.merge,

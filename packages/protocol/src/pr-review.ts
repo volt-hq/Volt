@@ -155,6 +155,8 @@ export const RpcCodeHostTermsSchema = Type.Object(
 		pullRequests: displayText(48),
 		/** Written directly before a pull request number, such as `#`. */
 		pullRequestPrefix: numberPrefix,
+		/** What a pull request still awaiting its outcome is, such as `Open`. */
+		open: displayText(48),
 		check: displayText(48),
 		checks: displayText(48),
 		/** The verb for landing a pull request, such as `Merge`. */
