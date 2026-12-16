@@ -392,24 +392,28 @@ but no `number`, and lists the open pull requests of the repository a numbered
 is true when more are open. Listing requires `conversation.observe.v1`.
 
 ```json
-{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"mergeMethods":[{"id":"squash","label":"Squash and Merge"},{"id":"merge","label":"Create a Merge Commit"}],"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
+{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"mergeMethods":[{"id":"squash","label":"Squash and Merge"},{"id":"merge","label":"Create a Merge Commit"}],"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
 ```
 
 `codeHost` names the provider and what it calls its things, in title case, so
 a client labels the list as the provider does instead of assuming GitHub:
 `pullRequestPrefix` is written directly before a number (`#414`; Azure DevOps
 writes `!414`), `check`/`checks` name what gates a merge (Azure DevOps:
-`Policy`/`Policies`), `merge` is the verb for merging one (Azure DevOps:
-`Complete`), and `issue`/`issues`/`issuePrefix` name what it tracks work to be
+`Policy`/`Policies`), `merge` is the verb for merging one and `merged` what a
+merged one is (Azure DevOps: `Complete` and `Completed`), and
+`issue`/`issues`/`issuePrefix` name what it tracks work to be
 done as (Azure DevOps: `Work Item`/`Work Items`). A client lowercases a term
 inside a sentence. `viewer` is
 the account the host is signed in to the code host as; `canMerge` is absent when
 the code host does not say (a GitHub App installation token has no permission
-level). `mergeMethods` lists the ways the repository merges a pull request, the
+level, and Azure DevOps is not asked). `mergeMethods` lists the ways the
+repository merges a pull request, the
 viewer's usual one first, each with a stable `id` and the code host's own
 `label` in title case. It is absent when this device cannot merge there
 through the host (its grant lacks `code_host.write.v1`, or no provider merges
-the repository), and empty when the repository allows no method. See
+the repository), and empty when the repository allows no method. A pull
+request whose branch allows fewer ways carries its own `mergeMethods`, which
+replace the list's for that pull request. See
 [Merging a pull request](#merging-a-pull-request).
 
 Items carry display metadata only, and everything past `isDraft` is optional: a
@@ -417,13 +421,15 @@ provider leaves out what it cannot say.
 
 | Field | Meaning |
 |---|---|
-| `author`, `updatedAt` | The author's login; the last update in epoch milliseconds |
+| `author` | The author's login, or their name on a code host without logins (Azure DevOps) |
+| `updatedAt`, `createdAt` | The last update, and when it was opened, in epoch milliseconds. GitHub answers `updatedAt`; Azure DevOps keeps no last update and answers `createdAt` |
 | `baseRefName` | The branch it merges into |
 | `headRefOid` | The commit it is on, in lowercase hex; a merge names it |
-| `checks` | The head commit's checks counted by outcome; `state` is `failing` over `pending` over `unknown`, `passing` only when none is, and `none` without checks |
+| `checks` | The head commit's checks counted by outcome; `state` is `failing` over `pending` over `unknown`, `passing` only when none is, and `none` without checks. On Azure DevOps these are the branch's policies, required or not |
 | `reviewDecision` | `approved`, `changes_requested` or `review_required`; absent when no review is required or given |
 | `mergeState` | `ready` when the code host would merge it now (GitHub also merges past a failing check no rule requires), `blocked` otherwise; absent when the code host has not said |
 | `mergeBlocker` | What blocks a `blocked` merge, when the code host names it: `draft`, `conflicts`, `behind`, `checks_failing`, `checks_pending`, `changes_requested`, `review_required`. Treat an unknown value as an unnamed blocker |
+| `mergeMethods` | The ways this pull request may merge, where its branch allows fewer than the list's `mergeMethods`; never present without those |
 | `viewerIsAuthor` | The viewer wrote it |
 | `viewerReviewRequested` | The viewer's own review is requested; a request to a team the viewer is in does not count |
 
@@ -431,12 +437,22 @@ GitHub computes whether a pull request can merge on demand, so the host reads
 the list once more after a short wait when the first answer leaves a pull
 request unsettled; `mergeState` is absent for one still unsettled after that.
 
+On Azure DevOps the host reads each listed pull request's policy evaluations,
+a few at a time and within a deadline: a pull request whose policies were not
+read in time is listed without `checks` and `mergeState`. A required policy
+that is not met blocks; a reviewer policy is named `review_required` or
+`changes_requested`, a build or status policy `checks_failing` or
+`checks_pending`, and any other (unresolved comments, linked work items) has
+no `mergeBlocker`. The policy that requires a merge strategy is not a check:
+it narrows the item's `mergeMethods`. Pull requests from forks are not listed.
+
 A listed item is not a review identity: pass its `number` to `pr_review`, which
 resolves the current head. A failure is `query_error{code:"failed"}` whose
 message is `pull_request_list_unsupported` (no remote names a repository a
-provider lists; only GitHub lists pull requests today),
-`pull_request_list_not_authenticated` (the host's GitHub CLI is not signed in),
-or `pull_request_list_failed`.
+provider lists; GitHub and Azure DevOps Services list pull requests today),
+`pull_request_list_not_authenticated` (the host's GitHub CLI is not signed in,
+or the host has no Azure DevOps credentials the organization accepts), or
+`pull_request_list_failed`.
 
 Older hosts that serve the review stream but do not support `pull_requests`
 reply with `unavailable` and no `reason.retryAfterMs`:
@@ -458,15 +474,16 @@ for a host that is offline or not signed in).
 
 ```json
 {"type":"query","queryId":"repos-1","query":"repositories","params":{}}
-{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/api","capabilities":{"pullRequests":true,"issues":true}}],"truncated":false}}
+{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/api","capabilities":{"pullRequests":true,"issues":true}}],"truncated":false}}
 ```
 
 Each entry is a `pull_requests` and `issues` source: pass its
 `workingDirectory`, or none for the entry without one (the workspace root).
 `capabilities.pullRequests` is false for a provider that resolves the
-repository but cannot list its pull requests yet (Azure DevOps today);
+repository but cannot list its pull requests;
 `pull_requests` answers `pull_request_list_unsupported` there.
-`capabilities.issues` says the same of `issues`. A repository checked out more than once
+`capabilities.issues` says the same of `issues` (false on Azure DevOps today:
+work items are not listed). A repository checked out more than once
 is listed once: by the workspace root, else by a main checkout before a linked
 worktree, else by the first folder name. Hidden folders, links, and folders
 below the first level are not examined. At most 64 folders are examined and 32
@@ -491,8 +508,8 @@ no session, conversation, checkout or discussion snapshot.
 ```
 
 `pullRequest.provider` is the id of the code-host provider the host selected
-from the source remote (currently always `github`). Treat it as an open string;
-the URL and repository formats belong to that provider.
+from the source remote (`github` or `azure-devops` today). Treat it as an open
+string; the URL and repository formats belong to that provider.
 
 Then open `workspaceManagement:{"purpose":"manage_worktrees"}` and send the
 `prepare_pr_review` intent with the same source, a caller-generated `sessionId`,
@@ -525,6 +542,12 @@ and matching branch or host-owned PR metadata are reusable. Dirty, busy,
 unreadable, in-progress-operation or conflicting candidates are skipped. New
 checkouts fetch into private Volt refs without changing ordinary branches,
 tracking refs or `FETCH_HEAD`; the parent checkout is never switched or reset.
+
+Azure Repos publishes no ref for a pull request's head, so an Azure DevOps
+review fetches the pull request's source branch and requires it to be at the
+commit Azure DevOps reports as the head: a branch pushed to since is
+`review_preparation_stale`, and resolving again picks up the new head. A pull
+request from a fork has its source branch in the fork and is not prepared.
 
 Keep the session ID and complete request stable for a retry. Changing source,
 PR or expected head requires a new launch intent. Pending placement survives
@@ -561,7 +584,7 @@ them. Listing requires `conversation.observe.v1`.
 
 ```json
 {"type":"query","queryId":"issues-1","query":"issues","params":{}}
-{"type":"result","queryId":"issues-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat"},"issues":[{"number":336,"title":"Sessions show Detached after backgrounding","url":"https://github.com/owner/myrepo/issues/336","author":"octocat","updatedAt":1795168800000,"labels":["bug","area:chat"],"assignees":["octocat"],"commentCount":4,"viewerIsAuthor":false,"viewerIsAssigned":true}],"truncated":true,"openCount":212}}
+{"type":"result","queryId":"issues-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat"},"issues":[{"number":336,"title":"Sessions show Detached after backgrounding","url":"https://github.com/owner/myrepo/issues/336","author":"octocat","updatedAt":1795168800000,"labels":["bug","area:chat"],"assignees":["octocat"],"commentCount":4,"viewerIsAuthor":false,"viewerIsAssigned":true}],"truncated":true,"openCount":212}}
 ```
 
 An item names an issue; it does not carry what the issue says. The host reads
@@ -617,6 +640,18 @@ the code host only: no local branch, checkout or worktree is touched, the head
 branch is not deleted, and the commit message is the code host's default.
 Merge queues and auto-merge are not driven.
 
+On Azure DevOps the merge is the pull request's completion. `method` is one of
+`merge` (no fast-forward), `squash`, `rebase` (rebase and fast-forward) and
+`rebase_merge` (semi-linear), and must be one the target branch's merge
+strategy policy allows. The host completes only when every required policy is
+met and Azure DevOps reports the branches merging without conflicts, and never
+asks to bypass a policy. A completion does nothing but merge: the source
+branch is kept and linked work items are not transitioned. Azure DevOps
+completes in the background, so the host reads the pull request until it is
+completed or refused, for up to about 25 seconds; a completion still unsettled
+then is `pull_request_merge_failed`. Pull requests from forks are not
+completed.
+
 A pull request that was not merged is `rejected{code:"failed"}` with one of
 these messages:
 
@@ -628,7 +663,7 @@ these messages:
 | `pull_request_merge_method_not_allowed` | The repository does not allow `method` |
 | `pull_request_merge_not_permitted` | The host's account may not merge there |
 | `pull_request_merge_not_authenticated` | The host is not signed in to the code host |
-| `pull_request_merge_unsupported` | No provider merges this repository (only GitHub today) |
+| `pull_request_merge_unsupported` | No provider merges this repository (GitHub and Azure DevOps Services do today) |
 | `pull_request_merge_failed` | The outcome is not known: the code host was asked and did not answer, or the answer could not be given. List again before offering it once more |
 
 Only `pull_request_merge_failed` can follow a merge that happened. Once the

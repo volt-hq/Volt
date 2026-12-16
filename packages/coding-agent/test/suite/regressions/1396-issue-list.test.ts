@@ -39,6 +39,7 @@ const GITHUB_TERMS = {
 	check: "Check",
 	checks: "Checks",
 	merge: "Merge",
+	merged: "Merged",
 	issue: "Issue",
 	issues: "Issues",
 	issuePrefix: "#",
@@ -271,7 +272,7 @@ describe("what a repository and its code host say about issues", () => {
 		});
 		const azure = await f.manager.listRepositories(f.workspace, f.authority);
 		expect(azure.repositories.map((repository) => repository.capabilities)).toEqual([
-			{ pullRequests: false, issues: false },
+			{ pullRequests: true, issues: false },
 		]);
 	});
 

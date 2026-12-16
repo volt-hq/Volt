@@ -265,6 +265,7 @@ function codeHostDescription(codeHost: CodeHostDescription): CodeHostDescription
 			check: codeHost.terms.check,
 			checks: codeHost.terms.checks,
 			merge: codeHost.terms.merge,
+			merged: codeHost.terms.merged,
 			issue: codeHost.terms.issue,
 			issues: codeHost.terms.issues,
 			issuePrefix: codeHost.terms.issuePrefix,
@@ -287,7 +288,8 @@ function issueListItem(item: IssueListItem): IssueListItem {
 	};
 }
 
-function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
+/** A listed pull request's display fields; its own merge methods only for a client the list offers methods to. */
+function pullRequestListItem(item: PullRequestListItem, offersMergeMethods: boolean): PullRequestListItem {
 	const checks = item.checks;
 	return {
 		number: item.number,
@@ -297,6 +299,7 @@ function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
 		isDraft: item.isDraft,
 		...(item.author === undefined ? {} : { author: item.author }),
 		...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
+		...(item.createdAt === undefined ? {} : { createdAt: item.createdAt }),
 		...(item.baseRefName === undefined ? {} : { baseRefName: item.baseRefName }),
 		...(item.headRefOid === undefined ? {} : { headRefOid: item.headRefOid }),
 		...(checks === undefined
@@ -315,6 +318,9 @@ function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
 		...(item.reviewDecision === undefined ? {} : { reviewDecision: item.reviewDecision }),
 		...(item.mergeState === undefined ? {} : { mergeState: item.mergeState }),
 		...(item.mergeBlocker === undefined ? {} : { mergeBlocker: item.mergeBlocker }),
+		...(item.mergeMethods === undefined || !offersMergeMethods
+			? {}
+			: { mergeMethods: item.mergeMethods.map((method) => ({ id: method.id, label: method.label })) }),
 		...(item.viewerIsAuthor === undefined ? {} : { viewerIsAuthor: item.viewerIsAuthor }),
 		...(item.viewerReviewRequested === undefined ? {} : { viewerReviewRequested: item.viewerReviewRequested }),
 	};
@@ -594,6 +600,10 @@ export function remoteIntentServices(
 		let answer: PullRequestListResponse;
 		try {
 			const listed = await host.prReviews(authorization, options.signal).listPullRequests(workspaceName, request);
+			// A device learns that it may merge from the list: one that may not is offered no method.
+			const offersMergeMethods =
+				listed.mergeMethods !== undefined &&
+				hasIrohRemoteRpcCapability(authorization.client.rpcGrant, "code_host.write.v1");
 			answer = {
 				workspaceName: listed.workspaceName,
 				provider: listed.provider,
@@ -607,12 +617,10 @@ export function remoteIntentServices(
 								...(listed.viewer.canMerge === undefined ? {} : { canMerge: listed.viewer.canMerge }),
 							},
 						}),
-				// A device learns that it may merge from the list: one that may not is offered no method.
-				...(listed.mergeMethods === undefined ||
-				!hasIrohRemoteRpcCapability(authorization.client.rpcGrant, "code_host.write.v1")
-					? {}
-					: { mergeMethods: listed.mergeMethods.map((method) => ({ id: method.id, label: method.label })) }),
-				pullRequests: listed.pullRequests.map(pullRequestListItem),
+				...(offersMergeMethods && listed.mergeMethods !== undefined
+					? { mergeMethods: listed.mergeMethods.map((method) => ({ id: method.id, label: method.label })) }
+					: {}),
+				pullRequests: listed.pullRequests.map((item) => pullRequestListItem(item, offersMergeMethods)),
 				truncated: listed.truncated,
 			};
 		} catch (error) {

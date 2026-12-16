@@ -281,17 +281,19 @@ export class PrReviewCheckoutManager {
 		authority.assertCurrent();
 		if (!listed) throw new PullRequestListError();
 		if (!listed.ok) throw new PullRequestListError(pullRequestListFailure(listed.reason));
+		// Offered only where a merge through this host can follow.
+		const mergeable = listed.mergeMethods !== undefined && provider.mergePullRequest !== undefined;
 		return {
 			workspaceName: workspace.name,
 			provider: provider.id,
 			codeHost: describeCodeHost(provider),
 			repository: listed.repository,
 			...(listed.viewer === undefined ? {} : { viewer: listed.viewer }),
-			// Offered only where a merge through this host can follow.
-			...(listed.mergeMethods === undefined || !provider.mergePullRequest
-				? {}
-				: { mergeMethods: listed.mergeMethods }),
-			pullRequests: listed.pullRequests,
+			...(mergeable ? { mergeMethods: listed.mergeMethods } : {}),
+			// A pull request's own methods narrow the list's, so they go where the list's do.
+			pullRequests: mergeable
+				? listed.pullRequests
+				: listed.pullRequests.map(({ mergeMethods: _mergeMethods, ...pullRequest }) => pullRequest),
 			truncated: listed.truncated,
 		};
 	}

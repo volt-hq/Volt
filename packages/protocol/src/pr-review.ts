@@ -159,6 +159,8 @@ export const RpcCodeHostTermsSchema = Type.Object(
 		checks: displayText(48),
 		/** The verb for landing a pull request, such as `Merge`. */
 		merge: displayText(48),
+		/** What a pull request that landed is, such as `Merged`. */
+		merged: displayText(48),
 		/** What it tracks work to be done as, such as `Issue`. */
 		issue: displayText(48),
 		issues: displayText(48),
@@ -195,6 +197,8 @@ export const RPC_PULL_REQUEST_MERGE_BLOCKERS = [
 	"changes_requested",
 	"review_required",
 ] as const;
+/** Most merge methods one `pull_requests` answer, or one of its pull requests, carries. */
+export const PULL_REQUEST_MERGE_METHOD_MAX_ITEMS = 8;
 /** One way a repository merges a pull request: the id a `merge_pull_request` names, and the code host's label for it. */
 export const RpcPullRequestMergeMethodSchema = Type.Object(
 	{
@@ -204,8 +208,6 @@ export const RpcPullRequestMergeMethodSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
-/** Most merge methods one `pull_requests` answer carries. */
-export const PULL_REQUEST_MERGE_METHOD_MAX_ITEMS = 8;
 export const RpcPullRequestListRequestSchema = Type.Object(repositorySource, sourceOptions);
 export const RpcPullRequestListItemSchema = Type.Object(
 	{
@@ -214,9 +216,11 @@ export const RpcPullRequestListItemSchema = Type.Object(
 		url,
 		headRefName: displayText(1024),
 		isDraft: Type.Boolean(),
-		/** The author's login on the code host. */
+		/** The author's login on the code host, or their name where the code host has no logins. */
 		author: Type.Optional(displayText(256)),
 		updatedAt: Type.Optional(RpcEpochMillisecondsSchema),
+		/** When it was opened: what a code host that keeps no last update answers instead of `updatedAt`. */
+		createdAt: Type.Optional(RpcEpochMillisecondsSchema),
 		/** The branch it merges into. */
 		baseRefName: Type.Optional(displayText(1024)),
 		/** Its head commit: what a `merge_pull_request` names so that a head that moved since is not merged. */
@@ -228,6 +232,13 @@ export const RpcPullRequestListItemSchema = Type.Object(
 		mergeState: Type.Optional(stringEnum(["ready", "blocked"])),
 		/** What blocks a `blocked` merge, when the code host names it. */
 		mergeBlocker: Type.Optional(openStringEnum(RPC_PULL_REQUEST_MERGE_BLOCKERS)),
+		/**
+		 * The ways this pull request may merge, its default first, where its branch allows fewer than the answer's
+		 * `mergeMethods`. Absent when the answer's apply, and whenever the answer carries none.
+		 */
+		mergeMethods: Type.Optional(
+			Type.Array(RpcPullRequestMergeMethodSchema, { maxItems: PULL_REQUEST_MERGE_METHOD_MAX_ITEMS }),
+		),
 		/** The viewer wrote it. */
 		viewerIsAuthor: Type.Optional(Type.Boolean()),
 		/** The viewer's own review is requested; a request to a team the viewer is in does not count. */
@@ -255,7 +266,7 @@ export const RpcListPullRequestsResponseSchema = Type.Object(
 		/**
 		 * The ways the repository merges a pull request, the code host's default first. Absent when this client
 		 * cannot merge there through the host: its grant lacks `code_host.write.v1`, the provider does not merge
-		 * through the host, or the code host did not say.
+		 * through the host, or the code host did not say. A pull request whose branch allows fewer carries its own.
 		 */
 		mergeMethods: Type.Optional(
 			Type.Array(RpcPullRequestMergeMethodSchema, { maxItems: PULL_REQUEST_MERGE_METHOD_MAX_ITEMS }),

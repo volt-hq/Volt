@@ -8,7 +8,6 @@ import {
 	RPC_PULL_REQUEST_MERGE_ERROR_CODES,
 } from "@hansjm10/volt-protocol";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { azureDevOpsCodeHostProvider } from "../../../src/core/code-host/azure-devops-provider.ts";
 import {
 	type CodeHostProvider,
 	type CodeHostPullRequestMergeFailure,
@@ -181,11 +180,12 @@ describe("PrReviewCheckoutManager.mergePullRequest", () => {
 		expect(await failureCode(none.manager.mergePullRequest(none.workspace, REQUEST, none.authority))).toBe(
 			"pull_request_merge_unsupported",
 		);
-		// Azure DevOps lists nothing and merges nothing yet.
-		const azure = fixture(azureDevOpsCodeHostProvider);
-		expect(await failureCode(azure.manager.mergePullRequest(azure.workspace, REQUEST, azure.authority))).toBe(
-			"pull_request_merge_unsupported",
-		);
+		// A provider that lists and reviews, and does not merge.
+		const { mergePullRequest: _mergePullRequest, ...reading } = githubCliCodeHostProvider;
+		const unmerging = fixture(reading);
+		expect(
+			await failureCode(unmerging.manager.mergePullRequest(unmerging.workspace, REQUEST, unmerging.authority)),
+		).toBe("pull_request_merge_unsupported");
 	});
 
 	it.each([

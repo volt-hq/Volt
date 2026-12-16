@@ -1139,6 +1139,7 @@ describe("remote intent services over protocol frames", () => {
 				isDraft: false,
 				author: "octocat",
 				updatedAt: 1_795_168_800_000,
+				createdAt: 1_795_000_000_000,
 				baseRefName: "main",
 				headRefOid: HEAD_OID,
 				checks: {
@@ -1153,6 +1154,8 @@ describe("remote intent services over protocol frames", () => {
 				reviewDecision: "changes_requested",
 				mergeState: "blocked",
 				mergeBlocker: "changes_requested",
+				// Its branch allows fewer ways than the repository.
+				mergeMethods: [{ id: "squash", label: "Squash and Merge" }],
 				viewerIsAuthor: false,
 				viewerReviewRequested: true,
 			};
@@ -1165,6 +1168,7 @@ describe("remote intent services over protocol frames", () => {
 					check: "Check",
 					checks: "Checks",
 					merge: "Merge",
+					merged: "Merged",
 					issue: "Issue",
 					issues: "Issues",
 					issuePrefix: "#",
@@ -1208,6 +1212,14 @@ describe("remote intent services over protocol frames", () => {
 							...pullRequest,
 							body: "secret",
 							mergeCommitOid: "f".repeat(40),
+							...(pullRequest.mergeMethods === undefined
+								? {}
+								: {
+										mergeMethods: pullRequest.mergeMethods.map((method) => ({
+											...method,
+											setting: "secret",
+										})),
+									}),
 						})),
 					}) as PullRequestListResponse,
 				async () => ({ ...answer, workspaceName: "other" }),
@@ -1323,6 +1335,7 @@ describe("remote intent services over protocol frames", () => {
 					check: "Check",
 					checks: "Checks",
 					merge: "Merge",
+					merged: "Merged",
 					issue: "Issue",
 					issues: "Issues",
 					issuePrefix: "#",
@@ -1463,6 +1476,7 @@ describe("remote intent services over protocol frames", () => {
 					check: "Policy",
 					checks: "Policies",
 					merge: "Complete",
+					merged: "Completed",
 					issue: "Work Item",
 					issues: "Work Items",
 					issuePrefix: "#",
@@ -1647,6 +1661,7 @@ describe("remote intent services over protocol frames", () => {
 						check: "Check",
 						checks: "Checks",
 						merge: "Merge",
+						merged: "Merged",
 						issue: "Issue",
 						issues: "Issues",
 						issuePrefix: "#",
@@ -1664,13 +1679,15 @@ describe("remote intent services over protocol frames", () => {
 						isDraft: false,
 						headRefOid: HEAD_OID,
 						mergeState: "ready",
+						mergeMethods: [{ id: "squash", label: "Squash and Merge" }],
 					},
 				],
 				truncated: false,
 			};
+			let answered = listed;
 			const prReviews = vi.fn<RemoteIntentHost["prReviews"]>(() => ({
 				resolvePrReview: () => Promise.reject(new Error("not part of this test")),
-				listPullRequests: async () => listed,
+				listPullRequests: async () => answered,
 				listRepositories: () => Promise.reject(new Error("not part of this test")),
 				listIssues: () => Promise.reject(new Error("not part of this test")),
 				preparePrReview: () => Promise.reject(new Error("not part of this test")),
@@ -1688,9 +1705,21 @@ describe("remote intent services over protocol frames", () => {
 			};
 
 			expect(await list([...REMOTE_ACCESS_PRESET_CAPABILITIES.coding])).toEqual(listed);
-			// Everything else a reviewing device sees is the same: only the offer to merge is withheld.
-			const { mergeMethods: _mergeMethods, ...withoutMethods } = listed;
-			expect(await list([...REMOTE_ACCESS_PRESET_CAPABILITIES.review])).toEqual(withoutMethods);
+			// Everything else a reviewing device sees is the same: only the offer to merge is withheld, the
+			// repository's and each pull request's own.
+			const withoutMethods = {
+				...listed,
+				mergeMethods: undefined,
+				pullRequests: listed.pullRequests.map((pullRequest) => ({ ...pullRequest, mergeMethods: undefined })),
+			};
+			expect(await list([...REMOTE_ACCESS_PRESET_CAPABILITIES.review])).toEqual(
+				JSON.parse(JSON.stringify(withoutMethods)),
+			);
+			// A pull request's methods narrow the repository's: without those there is nothing to narrow.
+			answered = { ...listed, mergeMethods: undefined };
+			expect(await list([...REMOTE_ACCESS_PRESET_CAPABILITIES.coding])).toEqual(
+				JSON.parse(JSON.stringify(withoutMethods)),
+			);
 		});
 
 		it("merges a pull request on a code host stream, answering and auditing only what a device may see", async () => {

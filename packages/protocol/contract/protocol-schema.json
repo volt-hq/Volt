@@ -18629,6 +18629,7 @@
 								"check",
 								"checks",
 								"merge",
+								"merged",
 								"issue",
 								"issues",
 								"issuePrefix"
@@ -18665,6 +18666,12 @@
 									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 								},
 								"merge": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"merged": {
 									"type": "string",
 									"minLength": 1,
 									"maxLength": 48,
@@ -18961,6 +18968,7 @@
 								"check",
 								"checks",
 								"merge",
+								"merged",
 								"issue",
 								"issues",
 								"issuePrefix"
@@ -18997,6 +19005,12 @@
 									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 								},
 								"merge": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 48,
+									"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+								},
+								"merged": {
 									"type": "string",
 									"minLength": 1,
 									"maxLength": 48,
@@ -19122,6 +19136,9 @@
 							"updatedAt": {
 								"$ref": "#/$defs/RpcEpochMilliseconds"
 							},
+							"createdAt": {
+								"$ref": "#/$defs/RpcEpochMilliseconds"
+							},
 							"baseRefName": {
 								"type": "string",
 								"minLength": 1,
@@ -19203,6 +19220,32 @@
 									"review_required"
 								]
 							},
+							"mergeMethods": {
+								"type": "array",
+								"items": {
+									"type": "object",
+									"required": [
+										"id",
+										"label"
+									],
+									"properties": {
+										"id": {
+											"type": "string",
+											"minLength": 1,
+											"maxLength": 32,
+											"pattern": "^[a-z][a-z0-9_]*$(?![\\s\\S])"
+										},
+										"label": {
+											"type": "string",
+											"minLength": 1,
+											"maxLength": 64,
+											"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+										}
+									},
+									"additionalProperties": false
+								},
+								"maxItems": 8
+							},
 							"viewerIsAuthor": {
 								"type": "boolean"
 							},
@@ -19279,6 +19322,7 @@
 											"check",
 											"checks",
 											"merge",
+											"merged",
 											"issue",
 											"issues",
 											"issuePrefix"
@@ -19315,6 +19359,12 @@
 												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 											},
 											"merge": {
+												"type": "string",
+												"minLength": 1,
+												"maxLength": 48,
+												"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+											},
+											"merged": {
 												"type": "string",
 												"minLength": 1,
 												"maxLength": 48,

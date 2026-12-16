@@ -314,6 +314,11 @@ describe("Azure DevOps code-host provider", () => {
 			evaluations: [
 				{ status: "running", configuration: { isEnabled: true } },
 				{ status: "rejected", configuration: { isEnabled: false } },
+				// "Require a merge strategy" is unmet until a completion names one: how to complete, not a check.
+				{
+					status: "rejected",
+					configuration: { isEnabled: true, type: { id: "FA4E907D-C16B-4A4C-9DFA-4916E5D171AB" } },
+				},
 			],
 			threads: [
 				{
@@ -524,7 +529,7 @@ describe("Azure DevOps code-host provider", () => {
 		});
 	});
 
-	it("verifies the head without a CLI and does not check out yet", async () => {
+	it("verifies the head without a CLI", async () => {
 		const state: FakeAzureDevOps = { pullRequest: pullRequestJson(fixture) };
 		installFakeAzureDevOps(state);
 		const identity = pullRequestIdentity(fixture);
@@ -538,13 +543,130 @@ describe("Azure DevOps code-host provider", () => {
 		await expect(azureDevOpsCodeHostProvider.verifyPullRequestHead(fixture.repository, identity)).rejects.toThrow(
 			"The pull request head moved after this review was captured.",
 		);
+	});
+
+	// Regression: #1399
+	it("resolves a pull request's checkout as its source branch in the repository itself", async () => {
+		const state: FakeAzureDevOps = { pullRequest: pullRequestJson(fixture) };
+		const requests = installFakeAzureDevOps(state);
+		const resolve = (options: { number?: string; expectedUrl?: string } = { number: "5" }) =>
+			azureDevOpsCodeHostProvider.resolvePullRequestCheckout({
+				cwd: fixture.repository,
+				maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
+				...options,
+			});
+		const repository = {
+			providerId: "azure-devops",
+			host: "dev.azure.com",
+			path: "fabrikam/fabrikam fiber/fiber",
+			canonicalId: CANONICAL_ID,
+		};
+
+		const resolved = await resolve({ number: "5", expectedUrl: PULL_REQUEST_URL.toLowerCase() });
+		expect(resolved).toEqual({
+			ok: true,
+			target: {
+				pullRequest: {
+					provider: "azure-devops",
+					// With the casing Azure DevOps reports, not the selection's.
+					url: PULL_REQUEST_URL,
+					number: 5,
+					title: "Change value",
+					repository: repository.path,
+					headRefName: "topic",
+					headRefOid: fixture.headOid,
+				},
+				repository,
+				headRepository: repository,
+				remote: "origin",
+				remoteUrl: fixture.remoteUrl,
+				headRef: "refs/heads/topic",
+			},
+		});
+		if (!resolved.ok) throw new Error(resolved.error);
+		const { target } = resolved;
+		// Azure Repos publishes no ref for a pull request's head: the source branch is what a fetch names.
+		expect(git(fixture.repository, "ls-remote", target.remoteUrl, target.headRef)).toBe(
+			`${fixture.headOid}\trefs/heads/topic`,
+		);
+		expect(requests.map((request) => `${request.method} ${request.url.pathname}${request.url.search}`)).toEqual([
+			"GET /fabrikam/fabrikam%20fiber/_apis/git/repositories/fiber/pullrequests/5?api-version=7.1",
+		]);
+		const { isCanonicalPullRequestCheckout } = azureDevOpsCodeHostProvider;
+		expect(isCanonicalPullRequestCheckout(target.pullRequest, CANONICAL_ID, CANONICAL_ID)).toBe(true);
+		for (const pullRequest of [
+			{ ...target.pullRequest, url: PULL_REQUEST_URL.replace("/5", "/6") },
+			{ ...target.pullRequest, url: `${PULL_REQUEST_URL}?_a=files` },
+			{ ...target.pullRequest, repository: "fabrikam/other/fiber" },
+			{ ...target.pullRequest, provider: "github" },
+		]) {
+			expect(isCanonicalPullRequestCheckout(pullRequest, CANONICAL_ID, CANONICAL_ID), pullRequest.url).toBe(false);
+		}
+		// A head in another repository is a fork's, which is never checked out.
+		const other = "azure-devops:dev.azure.com/fabrikam/fabrikam fiber/fork";
+		expect(isCanonicalPullRequestCheckout(target.pullRequest, CANONICAL_ID, other)).toBe(false);
+		expect(isCanonicalPullRequestCheckout(target.pullRequest, other, other)).toBe(false);
+
+		// The checked-out branch's own pull request, found by its source branch.
+		state.pullRequests = [state.pullRequest];
+		expect(await resolve({})).toEqual(resolved);
+		// Found by the branch, and then read as another branch's: not the checked-out branch's pull request.
+		state.pullRequest = pullRequestJson(fixture, { sourceRefName: "refs/heads/main" });
+		await expect(resolve({})).resolves.toMatchObject({
+			ok: false,
+			error: expect.stringContaining("identity could not be verified"),
+		});
+		state.pullRequest = pullRequestJson(fixture);
+
+		await expect(resolve({ number: "5", expectedUrl: PULL_REQUEST_URL.replace("/5", "/6") })).resolves.toMatchObject({
+			ok: false,
+			error: expect.stringContaining("does not match the resolved checkout target"),
+		});
+		for (const number of ["0", "05", "2147483648", "five"]) {
+			await expect(resolve({ number }), number).resolves.toMatchObject({
+				ok: false,
+				error: "Specify a valid positive PR number within the supported range.",
+			});
+		}
+		for (const [overrides, message] of [
+			[{ forkSource: { repository: { id: "fork" } } }, "forks are not supported yet"],
+			[{ sourceRefName: "refs/pull/5/merge" }, "identity could not be verified"],
+			[{ sourceRefName: "refs/heads/-topic" }, "identity could not be verified"],
+			[{ lastMergeSourceCommit: null }, "identity could not be verified"],
+			[{ title: "Change\nvalue" }, "identity could not be verified"],
+			[{ pullRequestId: 6 }, "identity could not be verified"],
+			[{ repository: { ...repositoryJson, name: "Other" } }, "identity could not be verified"],
+		] as const) {
+			state.pullRequest = pullRequestJson(fixture, overrides);
+			const refused = await resolve();
+			expect(refused, message).toMatchObject({ ok: false, error: expect.stringContaining(message) });
+			// What a remote client is told is what the host is told.
+			if (!refused.ok) expect(refused.remoteError).toBe(refused.error);
+		}
+
+		state.pullRequest = pullRequestJson(fixture);
+		// No personal access token, and an Azure CLI that is not signed in.
+		process.env.VOLT_ADO_PAT = "";
+		process.env.AZURE_DEVOPS_EXT_PAT = "";
+		process.env.PATH = `${installAzureCli(fixture.root, "process.exit(1);")}${delimiter}${process.env.PATH ?? ""}`;
+		await expect(resolve()).resolves.toMatchObject({
+			ok: false,
+			error: expect.stringContaining("Check Azure DevOps credentials"),
+		});
+		const controller = new AbortController();
+		controller.abort();
 		await expect(
 			azureDevOpsCodeHostProvider.resolvePullRequestCheckout({
 				cwd: fixture.repository,
 				number: "5",
 				maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
+				signal: controller.signal,
 			}),
-		).resolves.toMatchObject({ ok: false, error: expect.stringContaining("not supported for Azure DevOps") });
+		).resolves.toEqual({
+			ok: false,
+			error: "Pull request checkout resolution was cancelled.",
+			remoteError: "Pull request checkout resolution was cancelled.",
+		});
 	});
 
 	it("publishes findings and the summary as marked threads, posting only missing ones when published again", async () => {
