@@ -1,6 +1,6 @@
 {
 	"name": "@hansjm10/volt-agent-core",
-	"version": "0.9.3",
+	"version": "0.9.4",
 	"description": "General-purpose agent with transport abstraction, state management, and attachment support",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -28,8 +28,8 @@
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"dependencies": {
-		"@hansjm10/volt-ai": "^0.9.3",
-		"@hansjm10/volt-protocol": "^0.9.3",
+		"@hansjm10/volt-ai": "^0.9.4",
+		"@hansjm10/volt-protocol": "^0.9.4",
 		"typebox": "1.1.38"
 	},
 	"keywords": [

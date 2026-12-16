@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.9.4] - 2026-12-16
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- A paired device can ask a review finding's discussion for a fix without opening it, and a discussion reports that a fix was requested. ([#1388](https://github.com/volt-hq/Volt/issues/1388))
+- The `sessions` and `session_contexts` queries now report whether a daemon worker hosts each session and whether it is running or idle, so a paired phone can tell a conversation that is still working from one that is only kept warm, and check its open conversations without listing every session. ([#466](https://github.com/volt-hq/Volt/issues/466))
+
+### Improvements
+
+- **agent:** Built-in `read`, `write` and `edit` now accept `$VOLT_SCRATCH_DIR` so new sessions can reuse the same prompt without sharing temporary files. ([#1382](https://github.com/volt-hq/Volt/issues/1382))
+- **ai:** Codex, OpenAI Responses, and Claude can reuse the initial mode and tool instructions on the first follow-up. ([#1380](https://github.com/volt-hq/Volt/issues/1380))
+- **codex:** New Codex subscription sessions can reuse cached prompts from the same workspace and ChatGPT account without sharing conversation history.
+
+### Fixes
+
+- **extensions:** Fixed a Windows file lock that could leave sessions.sqlite in use after closing a conversation with an extension review.
+- **jobs:** A bash command started as a background job is no longer killed and marked failed after 300 seconds without output, so watchers and test runs that send their output to a file or through tail keep running.
+  Silence never ends a background job now; its wall-clock `timeout`, a cancellation, or the end of the session does, and `stallTimeout` has no effect on it. Foreground commands are unchanged: they still move to a background job at their silence timeout.
+- **jobs:** The bash tool now tells the model that a command moved to a background job after going silent keeps running until its timeout or a cancel, and the move notice says whether a timeout applies. ([#1376](https://github.com/volt-hq/Volt/issues/1376))
+  The run_code tool also tells the model that a bash command a script runs is killed when it goes silent instead of moving to a background job, and that a script cannot start one.
+- **review:** Commit and branch reviews now ask you to deepen a shallow clone when missing history could produce the wrong diff. ([#1365](https://github.com/volt-hq/Volt/issues/1365))
+- **subagents:** Subagents now start with the model, thinking level, and Fast mode of the conversation that started them instead of the saved defaults or the --model and --thinking flags; an agent definition's model and thinking still apply.
+
 ## [0.9.3] - 2026-12-14
 
 Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
