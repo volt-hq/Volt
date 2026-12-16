@@ -3,8 +3,9 @@ import { existsSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { PULL_REQUEST_LIST_MAX_ITEMS, REPOSITORY_LIST_MAX_ITEMS } from "@hansjm10/volt-protocol";
+import { ISSUE_LIST_MAX_ITEMS, PULL_REQUEST_LIST_MAX_ITEMS, REPOSITORY_LIST_MAX_ITEMS } from "@hansjm10/volt-protocol";
 import {
+	type CodeHostOpenIssueListResult,
 	type CodeHostProvider,
 	type CodeHostPullRequestDiscoveryUnavailableReason,
 	type CodeHostPullRequestMergeFailure,
@@ -18,6 +19,10 @@ import { hasIrohRemoteRpcCapability } from "../core/remote/iroh/access-grant.ts"
 import type { IrohRemoteClientAuthorizationSuccess } from "../core/remote/iroh/authorization.ts";
 import type { IrohRemoteHello } from "../core/remote/iroh/handshake.ts";
 import {
+	IssueListError,
+	type IssueListErrorCode,
+	type IssueListRequest,
+	type IssueListResponse,
 	PrReviewPreparationError,
 	type PrReviewPreparationErrorCode,
 	PullRequestListError,
@@ -90,6 +95,21 @@ function pullRequestListFailure(reason: CodeHostPullRequestDiscoveryUnavailableR
 			return "pull_request_list_unsupported";
 		default:
 			return "pull_request_list_failed";
+	}
+}
+
+/** The device-visible code of a provider's issue listing failure. */
+function issueListFailure(reason: Extract<CodeHostOpenIssueListResult, { ok: false }>["reason"]): IssueListErrorCode {
+	switch (reason) {
+		case "issues_disabled":
+			return "issue_list_disabled";
+		case "not_authenticated":
+			return "issue_list_not_authenticated";
+		case "unsupported_repository":
+		case "repository_ambiguous":
+			return "issue_list_unsupported";
+		default:
+			return "issue_list_failed";
 	}
 }
 
@@ -277,6 +297,51 @@ export class PrReviewCheckoutManager {
 	}
 
 	/**
+	 * The source repository's open issues, through the provider and remote `listPullRequests` lists it with, so both
+	 * lists are of one repository. Failures throw {@link IssueListError}.
+	 */
+	async listIssues(
+		workspace: IrohRemoteWorkspace,
+		request: IssueListRequest,
+		authority: PrReviewPreparationAuthority,
+	): Promise<IssueListResponse> {
+		authority.assertCurrent();
+		const source = await this.source(workspace, request, authority.signal).catch(() => {
+			throw new IssueListError();
+		});
+		let provider = this.options.provider;
+		if (!provider) {
+			const resolved = await resolveCodeHostProvider({
+				cwd: source.cwd,
+				numbered: true,
+				signal: authority.signal,
+			}).catch(() => undefined);
+			if (resolved?.ok) provider = resolved.provider;
+		}
+		if (!provider?.listOpenIssues) throw new IssueListError("issue_list_unsupported");
+		const listed = await provider
+			.listOpenIssues({
+				cwd: source.cwd,
+				limit: ISSUE_LIST_MAX_ITEMS,
+				...(authority.signal === undefined ? {} : { signal: authority.signal }),
+			})
+			.catch(() => undefined);
+		authority.assertCurrent();
+		if (!listed) throw new IssueListError();
+		if (!listed.ok) throw new IssueListError(issueListFailure(listed.reason));
+		return {
+			workspaceName: workspace.name,
+			provider: provider.id,
+			codeHost: describeCodeHost(provider),
+			repository: listed.repository,
+			...(listed.viewer === undefined ? {} : { viewer: { login: listed.viewer.login } }),
+			issues: listed.issues,
+			truncated: listed.truncated,
+			...(listed.openCount === undefined ? {} : { openCount: listed.openCount }),
+		};
+	}
+
+	/**
 	 * Merge an open pull request of the source repository, through the provider `listPullRequests` lists it with
 	 * and as the account the host is signed in as, while it is still on the head the device saw. Failures throw
 	 * {@link PullRequestMergeError}.
@@ -344,7 +409,10 @@ export class PrReviewCheckoutManager {
 				provider: resolved.provider.id,
 				codeHost: describeCodeHost(resolved.provider),
 				repository,
-				capabilities: { pullRequests: resolved.provider.listOpenPullRequests !== undefined },
+				capabilities: {
+					pullRequests: resolved.provider.listOpenPullRequests !== undefined,
+					issues: resolved.provider.listOpenIssues !== undefined,
+				},
 			},
 		};
 	}
@@ -352,7 +420,8 @@ export class PrReviewCheckoutManager {
 	/**
 	 * The workspace's checkouts on a registered code host: its root and its first-level folders, read from Git
 	 * configuration alone. A repository checked out more than once is listed once: by the workspace root, else by a
-	 * main checkout before a linked worktree, else by the first folder name. Each entry is a `listPullRequests` source.
+	 * main checkout before a linked worktree, else by the first folder name. Each entry is a `listPullRequests` and
+	 * `listIssues` source.
 	 */
 	async listRepositories(
 		workspace: IrohRemoteWorkspace,

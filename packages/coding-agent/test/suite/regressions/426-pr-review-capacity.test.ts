@@ -210,6 +210,7 @@ describe("#426 PR review capacity errors", () => {
 		const backend: IrohRemotePrReviewRpcBackend = {
 			resolvePrReview: vi.fn<IrohRemotePrReviewRpcBackend["resolvePrReview"]>(),
 			listPullRequests: vi.fn<IrohRemotePrReviewRpcBackend["listPullRequests"]>(),
+			listIssues: vi.fn<IrohRemotePrReviewRpcBackend["listIssues"]>(),
 			listRepositories: vi.fn<IrohRemotePrReviewRpcBackend["listRepositories"]>(),
 			preparePrReview: vi
 				.fn<IrohRemotePrReviewRpcBackend["preparePrReview"]>()

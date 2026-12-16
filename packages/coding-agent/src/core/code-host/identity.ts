@@ -10,6 +10,9 @@ export const DEFAULT_CODE_HOST_TERMS: Readonly<CodeHostTerms> = Object.freeze({
 	check: "Check",
 	checks: "Checks",
 	merge: "Merge",
+	issue: "Issue",
+	issues: "Issues",
+	issuePrefix: "#",
 });
 
 const TERM_MAX_CHARS = 48;
@@ -30,23 +33,26 @@ export function describeCodeHost(identity: Pick<CodeHostIdentity, "id" | "displa
 	name: string;
 	terms: CodeHostTerms;
 } {
-	const term = (key: Exclude<keyof CodeHostTerms, "pullRequestPrefix">): string => {
+	const term = (key: Exclude<keyof CodeHostTerms, "pullRequestPrefix" | "issuePrefix">): string => {
 		const value = identity.terms?.[key];
 		return isLabel(value, TERM_MAX_CHARS) ? value : DEFAULT_CODE_HOST_TERMS[key];
 	};
-	const prefix = identity.terms?.pullRequestPrefix;
+	const prefix = (key: "pullRequestPrefix" | "issuePrefix"): string => {
+		const value = identity.terms?.[key];
+		return isLabel(value, PREFIX_MAX_CHARS) && !/\s/u.test(value) ? value : DEFAULT_CODE_HOST_TERMS[key];
+	};
 	return {
 		name: isLabel(identity.displayName, NAME_MAX_CHARS) ? identity.displayName : identity.id,
 		terms: {
 			pullRequest: term("pullRequest"),
 			pullRequests: term("pullRequests"),
-			pullRequestPrefix:
-				isLabel(prefix, PREFIX_MAX_CHARS) && !/\s/u.test(prefix)
-					? prefix
-					: DEFAULT_CODE_HOST_TERMS.pullRequestPrefix,
+			pullRequestPrefix: prefix("pullRequestPrefix"),
 			check: term("check"),
 			checks: term("checks"),
 			merge: term("merge"),
+			issue: term("issue"),
+			issues: term("issues"),
+			issuePrefix: prefix("issuePrefix"),
 		},
 	};
 }

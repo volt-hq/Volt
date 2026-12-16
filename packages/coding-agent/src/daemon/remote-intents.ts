@@ -20,6 +20,9 @@ import type {
 	IrohRemoteWorkspaceDiscoveryTarget,
 	IrohRemoteWorkspaceManagementTarget,
 	IrohRemoteWorktreeSummary,
+	IssueListItem,
+	IssueListRequest,
+	IssueListResponse,
 	PrReviewPrepareRequest,
 	PrReviewPrepareResponse,
 	PrReviewPullRequest,
@@ -41,6 +44,7 @@ import {
 	DYNAMIC_INTENT_PATTERN,
 	type RejectionReason,
 	RpcExtensionInventorySchema,
+	RpcListIssuesResponseSchema,
 	RpcListPullRequestsResponseSchema,
 	RpcListRepositoriesResponseSchema,
 	RpcMergePullRequestResponseSchema,
@@ -71,6 +75,7 @@ import type { IrohRemoteClientAuthorizationSuccess } from "../core/remote/iroh/a
 import { uploadIrohRemoteDeviceLog } from "../core/remote/iroh/device-log-rpc.ts";
 import {
 	type IrohRemotePrReviewRpcBackend,
+	IssueListError,
 	PrReviewPreparationError,
 	PullRequestListError,
 	PullRequestMergeError,
@@ -167,7 +172,7 @@ const PURPOSE_FRAMES: Readonly<Record<string, { intents: readonly string[]; quer
 	list_sessions: { intents: [], queries: ["sessions"] },
 	agent_options: { intents: [], queries: ["agent_options"] },
 	session_contexts: { intents: [], queries: ["session_contexts"] },
-	review: { intents: [], queries: ["pr_review", "pull_requests", "repositories"] },
+	review: { intents: [], queries: ["pr_review", "pull_requests", "issues", "repositories"] },
 	extensions: { intents: [], queries: ["extension_inventory"] },
 	unregister_workspace: { intents: ["unregister_workspace"], queries: [] },
 	list_workspace_directories: { intents: [], queries: ["workspace_directories"] },
@@ -260,7 +265,25 @@ function codeHostDescription(codeHost: CodeHostDescription): CodeHostDescription
 			check: codeHost.terms.check,
 			checks: codeHost.terms.checks,
 			merge: codeHost.terms.merge,
+			issue: codeHost.terms.issue,
+			issues: codeHost.terms.issues,
+			issuePrefix: codeHost.terms.issuePrefix,
 		},
+	};
+}
+
+function issueListItem(item: IssueListItem): IssueListItem {
+	return {
+		number: item.number,
+		title: item.title,
+		url: item.url,
+		...(item.author === undefined ? {} : { author: item.author }),
+		...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
+		...(item.labels === undefined ? {} : { labels: [...item.labels] }),
+		...(item.assignees === undefined ? {} : { assignees: [...item.assignees] }),
+		...(item.commentCount === undefined ? {} : { commentCount: item.commentCount }),
+		...(item.viewerIsAuthor === undefined ? {} : { viewerIsAuthor: item.viewerIsAuthor }),
+		...(item.viewerIsAssigned === undefined ? {} : { viewerIsAssigned: item.viewerIsAssigned }),
 	};
 }
 
@@ -299,6 +322,7 @@ function pullRequestListItem(item: PullRequestListItem): PullRequestListItem {
 
 const RESOLVE_RESPONSE = Compile(RpcResolvePrReviewResponseSchema);
 const LIST_RESPONSE = Compile(RpcListPullRequestsResponseSchema);
+const ISSUES_RESPONSE = Compile(RpcListIssuesResponseSchema);
 const REPOSITORIES_RESPONSE = Compile(RpcListRepositoriesResponseSchema);
 const PREPARE_RESPONSE = Compile(RpcPreparePrReviewResponseSchema);
 const MERGE_RESPONSE = Compile(RpcMergePullRequestResponseSchema);
@@ -602,6 +626,29 @@ export function remoteIntentServices(
 		}
 		return answer;
 	};
+	const listIssues: IntentWorkspaceServices["listIssues"] = async (request: IssueListRequest) => {
+		let answer: IssueListResponse;
+		try {
+			const listed = await host.prReviews(authorization, options.signal).listIssues(workspaceName, request);
+			answer = {
+				workspaceName: listed.workspaceName,
+				provider: listed.provider,
+				codeHost: codeHostDescription(listed.codeHost),
+				repository: listed.repository,
+				...(listed.viewer === undefined ? {} : { viewer: { login: listed.viewer.login } }),
+				issues: listed.issues.map(issueListItem),
+				truncated: listed.truncated,
+				...(listed.openCount === undefined ? {} : { openCount: listed.openCount }),
+			};
+		} catch (error) {
+			// The device sees a stable code; what failed stays on the host.
+			throw new WorkspaceIntentError(error instanceof IssueListError ? error.code : "issue_list_failed");
+		}
+		if (!ISSUES_RESPONSE.Check(answer) || answer.workspaceName !== workspaceName) {
+			throw new WorkspaceIntentError("issue_list_failed");
+		}
+		return answer;
+	};
 	const listRepositories: IntentWorkspaceServices["listRepositories"] = async () => {
 		let answer: RepositoryListResponse;
 		try {
@@ -613,7 +660,10 @@ export function remoteIntentServices(
 					provider: repository.provider,
 					codeHost: codeHostDescription(repository.codeHost),
 					repository: repository.repository,
-					capabilities: { pullRequests: repository.capabilities.pullRequests },
+					capabilities: {
+						pullRequests: repository.capabilities.pullRequests,
+						issues: repository.capabilities.issues,
+					},
 				})),
 				truncated: listed.truncated,
 			};
@@ -771,6 +821,7 @@ export function remoteIntentServices(
 					},
 					resolvePrReview,
 					listPullRequests,
+					listIssues,
 					listRepositories,
 					...(extensionInventory === undefined ? {} : { extensionInventory }),
 				},

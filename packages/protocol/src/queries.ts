@@ -41,6 +41,8 @@ import {
 	RpcMcpToolsResponseSchema,
 } from "./mcp.ts";
 import {
+	RpcIssueListRequestSchema,
+	RpcListIssuesResponseSchema,
 	RpcListPullRequestsResponseSchema,
 	RpcListRepositoriesResponseSchema,
 	RpcPrReviewSourceRequestSchema,
@@ -429,8 +431,13 @@ export const QUERY_SCHEMAS = {
 	 */
 	pull_requests: { params: RpcPullRequestListRequestSchema, result: RpcListPullRequestsResponseSchema },
 	/**
+	 * The open issues of the repository `pull_requests` lists for the same source, most recently updated first; a
+	 * failure's message is one of `RPC_ISSUE_LIST_ERROR_CODES`.
+	 */
+	issues: { params: RpcIssueListRequestSchema, result: RpcListIssuesResponseSchema },
+	/**
 	 * The workspace's checkouts on a registered code host: its root and its first-level folders, each repository
-	 * once, from Git configuration alone. Each names a `pull_requests` source.
+	 * once, from Git configuration alone. Each names a `pull_requests` and `issues` source.
 	 */
 	repositories: { params: EmptyInputSchema, result: RpcListRepositoriesResponseSchema },
 	/**

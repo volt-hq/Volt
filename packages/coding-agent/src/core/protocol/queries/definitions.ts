@@ -492,7 +492,16 @@ export const pullRequestsQuery = defineQuery({
 	run: (ctx, params) => workspaceService(ctx, "listPullRequests").operation(params),
 });
 
-/** The workspace's checkouts on a registered code host, each a `pull_requests` source. */
+/** The open issues of the repository `pull_requests` lists for the same source: what names each, not what it says. */
+export const issuesQuery = defineQuery({
+	name: "issues",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	run: (ctx, params) => workspaceService(ctx, "listIssues").operation(params),
+});
+
+/** The workspace's checkouts on a registered code host, each a `pull_requests` and `issues` source. */
 export const repositoriesQuery = defineQuery({
 	name: "repositories",
 	scope: "host",
@@ -701,6 +710,7 @@ export const BUILTIN_QUERIES = {
 	workspace_directories: workspaceDirectoriesQuery,
 	pr_review: prReviewQuery,
 	pull_requests: pullRequestsQuery,
+	issues: issuesQuery,
 	repositories: repositoriesQuery,
 	extension_inventory: extensionInventoryQuery,
 	"mcp.capabilities": mcpCapabilitiesQuery,

@@ -19,6 +19,8 @@ import type {
 	IntentSlashAlias,
 	IntentStateValue,
 	IrohRemoteWorktreeSummary,
+	IssueListRequest,
+	IssueListResponse,
 	KnownRejectionCode,
 	PrReviewPrepareRequest,
 	PrReviewPrepareResponse,
@@ -168,7 +170,9 @@ export interface IntentWorkspaceServices {
 	resolvePrReview?(request: PrReviewSourceRequest): Promise<PrReviewResolveResponse>;
 	/** The source repository's open pull requests, to choose one to review. */
 	listPullRequests?(request: PullRequestListRequest): Promise<PullRequestListResponse>;
-	/** The workspace's checkouts on a registered code host, each a `listPullRequests` source. */
+	/** The source repository's open issues, to start work from one. */
+	listIssues?(request: IssueListRequest): Promise<IssueListResponse>;
+	/** The workspace's checkouts on a registered code host, each a `listPullRequests` and `listIssues` source. */
 	listRepositories?(): Promise<RepositoryListResponse>;
 	/** What a new conversation in the workspace, or its worktree checkout `worktreeId`, would load. */
 	extensionInventory?(worktreeId: string | undefined): Promise<RpcExtensionInventory>;

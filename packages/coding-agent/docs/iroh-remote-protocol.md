@@ -263,7 +263,7 @@ Every stream a paired device opens is served on the remote profile, chosen by th
 
 | Capability | Intents | Queries |
 |---|---|---|
-| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `repositories`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.general`, `review.result`, `review.runs` |
+| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `issues`, `repositories`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.general`, `review.result`, `review.runs` |
 | `conversation.control.v1` | `prompt`, `steer`, `follow_up`, `abort`, `set_fast_mode`, `set_agent_mode`, `plan_execute`, `plan_change`, `plan_discard`, `discard_client_input`, `new_session`, `switch_session`, `cancel_work`, `set_auto_compaction`, `set_compaction_threshold`, `review`, `review_rerun`, `review_open_session`, `open_work`, `resume_work`, `review_acknowledge`, `review_record_finding_outcome`, `review_publish`, `review_start_discussions`, `review_reset_discussion`, and the dynamic `extension.command.*` (only commands registered `remoteSafe: true`), `extension.intent.*` (only intents registered `remote: true`, with the capabilities they `require`), `prompt.template.*`, and `skill.*` intents | `editor_completions` (only completion providers registered `remote: true`) |
 | `model.select.v1` | `set_model`, `set_thinking_level` (the bound session only) | `models`, `agent_options` |
 | `model.select.v1` + `host.manage.v1` | `set_default_model`, `set_default_thinking_level` (host defaults) | |
@@ -300,7 +300,7 @@ A workspace stream (hello `workspaceDiscovery` or `workspaceManagement`) is a pr
 | `workspaceDiscovery: list_sessions` | `sessions` query |
 | `workspaceDiscovery: agent_options` | `agent_options` query (`agent_options.v1`) |
 | `workspaceDiscovery: session_contexts` | `session_contexts{sessionIds}` query |
-| `workspaceDiscovery: review` | `pr_review`, `pull_requests` and `repositories` queries |
+| `workspaceDiscovery: review` | `pr_review`, `pull_requests`, `issues` and `repositories` queries |
 | `workspaceDiscovery: extensions` | `extension_inventory{worktreeId?}` query |
 | `workspaceManagement: unregister_workspace` | `unregister_workspace{workspaceName}` intent |
 | `workspaceManagement: list_workspace_directories` | `workspace_directories{path?}` query |
@@ -392,15 +392,17 @@ but no `number`, and lists the open pull requests of the repository a numbered
 is true when more are open. Listing requires `conversation.observe.v1`.
 
 ```json
-{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"mergeMethods":[{"id":"squash","label":"Squash and Merge"},{"id":"merge","label":"Create a Merge Commit"}],"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
+{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"mergeMethods":[{"id":"squash","label":"Squash and Merge"},{"id":"merge","label":"Create a Merge Commit"}],"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
 ```
 
 `codeHost` names the provider and what it calls its things, in title case, so
 a client labels the list as the provider does instead of assuming GitHub:
 `pullRequestPrefix` is written directly before a number (`#414`; Azure DevOps
 writes `!414`), `check`/`checks` name what gates a merge (Azure DevOps:
-`Policy`/`Policies`), and `merge` is the verb for merging one (Azure DevOps:
-`Complete`). A client lowercases a term inside a sentence. `viewer` is
+`Policy`/`Policies`), `merge` is the verb for merging one (Azure DevOps:
+`Complete`), and `issue`/`issues`/`issuePrefix` name what it tracks work to be
+done as (Azure DevOps: `Work Item`/`Work Items`). A client lowercases a term
+inside a sentence. `viewer` is
 the account the host is signed in to the code host as; `canMerge` is absent when
 the code host does not say (a GitHub App installation token has no permission
 level). `mergeMethods` lists the ways the repository merges a pull request, the
@@ -456,14 +458,15 @@ for a host that is offline or not signed in).
 
 ```json
 {"type":"query","queryId":"repos-1","query":"repositories","params":{}}
-{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge"}},"repository":"owner/api","capabilities":{"pullRequests":true}}],"truncated":false}}
+{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/api","capabilities":{"pullRequests":true,"issues":true}}],"truncated":false}}
 ```
 
-Each entry is a `pull_requests` source: pass its `workingDirectory`, or none
-for the entry without one (the workspace root). `capabilities.pullRequests` is
-false for a provider that resolves the repository but cannot list its pull
-requests yet (Azure DevOps today); `pull_requests` answers
-`pull_request_list_unsupported` there. A repository checked out more than once
+Each entry is a `pull_requests` and `issues` source: pass its
+`workingDirectory`, or none for the entry without one (the workspace root).
+`capabilities.pullRequests` is false for a provider that resolves the
+repository but cannot list its pull requests yet (Azure DevOps today);
+`pull_requests` answers `pull_request_list_unsupported` there.
+`capabilities.issues` says the same of `issues`. A repository checked out more than once
 is listed once: by the workspace root, else by a main checkout before a linked
 worktree, else by the first folder name. Hidden folders, links, and folders
 below the first level are not examined. At most 64 folders are examined and 32
@@ -545,6 +548,43 @@ creation/reset/resume preserve checkout authority. Ordinary fix prompts may
 edit files; reruns do not reset those edits or silently follow a moved PR.
 Prepare a new review when the bound head no longer matches. Portable transcripts
 and imported/forked conversations do not carry this host-only binding.
+
+## Listing open issues
+
+To let the user start work from an issue, run the `issues` query on the same
+`workspaceDiscovery:{"purpose":"review"}` stream. It takes the optional
+`workingDirectory` or `sourceWorktreeId` of `pull_requests` and lists the open
+issues of the repository `pull_requests` lists for that source, most recently
+updated first. At most 100 are listed; `truncated` is true when more are open,
+and `openCount` is how many the repository has open when the code host counts
+them. Listing requires `conversation.observe.v1`.
+
+```json
+{"type":"query","queryId":"issues-1","query":"issues","params":{}}
+{"type":"result","queryId":"issues-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat"},"issues":[{"number":336,"title":"Sessions show Detached after backgrounding","url":"https://github.com/owner/myrepo/issues/336","author":"octocat","updatedAt":1795168800000,"labels":["bug","area:chat"],"assignees":["octocat"],"commentCount":4,"viewerIsAuthor":false,"viewerIsAssigned":true}],"truncated":true,"openCount":212}}
+```
+
+An item names an issue; it does not carry what the issue says. The host reads
+neither an issue's text nor its comments for a listing, so that text never
+passes through a device: a client that starts an agent on an issue gives it
+the `url`, and the agent reads the issue on the host. Everything past `url` is
+optional: a provider leaves out what it cannot say.
+
+| Field | Meaning |
+|---|---|
+| `author`, `updatedAt` | The author's login; the last update in epoch milliseconds |
+| `labels` | Its labels' names, in the code host's order; at most 20 |
+| `assignees` | The logins it is assigned to; at most 10 |
+| `commentCount` | How many comments it has |
+| `viewerIsAuthor`, `viewerIsAssigned` | The viewer wrote it; it is assigned to the viewer |
+
+A failure is `query_error{code:"failed"}` whose message is
+`issue_list_unsupported` (no remote names a repository a provider lists issues
+for; only GitHub lists issues today), `issue_list_disabled` (the repository has
+issues turned off), `issue_list_not_authenticated` (the host's GitHub CLI is
+not signed in), or `issue_list_failed`. A host that predates the query answers
+`unavailable` without `reason.retryAfterMs`, or `unknown_query`, as an older
+host does for `pull_requests`.
 
 ## Merging a pull request
 

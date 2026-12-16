@@ -57,6 +57,7 @@ import {
 import { resolveIrohRemoteWorkspaceProjectTrusted } from "../core/remote/iroh/host-policy.ts";
 import {
 	type IrohRemotePrReviewRpcBackend,
+	IssueListError,
 	PrReviewPreparationError,
 	PullRequestListError,
 	PullRequestMergeError,
@@ -3739,6 +3740,11 @@ class IrohDaemonService {
 				run(
 					(authority) => this.prReviewCheckouts.listPullRequests(authorization.workspace, request, authority),
 					(error) => (error instanceof PullRequestListError ? error : new PullRequestListError()),
+				),
+			listIssues: (_workspaceName, request) =>
+				run(
+					(authority) => this.prReviewCheckouts.listIssues(authorization.workspace, request, authority),
+					(error) => (error instanceof IssueListError ? error : new IssueListError()),
 				),
 			listRepositories: () =>
 				run((authority) => this.prReviewCheckouts.listRepositories(authorization.workspace, authority)),
