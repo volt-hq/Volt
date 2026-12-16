@@ -34,6 +34,10 @@ const listed: CodeHostOpenPullRequestListResult = {
 	ok: true,
 	repository: "owner/project",
 	viewer: { login: "octocat", canMerge: true },
+	mergeMethods: [
+		{ id: "squash", label: "Squash and Merge" },
+		{ id: "merge", label: "Create a Merge Commit" },
+	],
 	pullRequests: [
 		{
 			number: 414,
@@ -44,6 +48,7 @@ const listed: CodeHostOpenPullRequestListResult = {
 			author: "octocat",
 			updatedAt: 1_795_168_800_000,
 			baseRefName: "main",
+			headRefOid: "0123456789abcdef0123456789abcdef01234567",
 			reviewDecision: "approved",
 			mergeState: "ready",
 			viewerIsAuthor: true,
@@ -135,14 +140,27 @@ describe("PrReviewCheckoutManager.listPullRequests", () => {
 					pullRequestPrefix: "#",
 					check: "Check",
 					checks: "Checks",
+					merge: "Merge",
 				},
 			},
 			repository: "owner/project",
 			viewer: { login: "octocat", canMerge: true },
+			mergeMethods: listed.ok ? listed.mergeMethods : [],
 			pullRequests: listed.ok ? listed.pullRequests : [],
 			truncated: true,
 		});
 		expect(listing).toHaveBeenCalledExactlyOnceWith({ cwd: f.source, limit: 50, signal: f.authority.signal });
+	});
+
+	it("offers merge methods only for a provider this host can merge through", async () => {
+		const { mergePullRequest: _mergePullRequest, ...listOnly } = listingProvider(async () => listed);
+		const f = fixture(listOnly);
+
+		const answer = await f.manager.listPullRequests(f.workspace, {}, f.authority);
+
+		expect(answer).not.toHaveProperty("mergeMethods");
+		// The head each pull request is on is still what the provider listed.
+		expect(answer.pullRequests[0]?.headRefOid).toBe("0123456789abcdef0123456789abcdef01234567");
 	});
 
 	it("names the code host in the provider's own terms, and leaves out a viewer the provider does not name", async () => {
@@ -166,6 +184,7 @@ describe("PrReviewCheckoutManager.listPullRequests", () => {
 					pullRequestPrefix: "!",
 					check: "Check",
 					checks: "Checks",
+					merge: "Merge",
 				},
 			},
 			repository: "team/app",

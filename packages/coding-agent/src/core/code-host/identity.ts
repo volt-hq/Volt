@@ -9,6 +9,7 @@ export const DEFAULT_CODE_HOST_TERMS: Readonly<CodeHostTerms> = Object.freeze({
 	pullRequestPrefix: "#",
 	check: "Check",
 	checks: "Checks",
+	merge: "Merge",
 });
 
 const TERM_MAX_CHARS = 48;
@@ -45,6 +46,7 @@ export function describeCodeHost(identity: Pick<CodeHostIdentity, "id" | "displa
 					: DEFAULT_CODE_HOST_TERMS.pullRequestPrefix,
 			check: term("check"),
 			checks: term("checks"),
+			merge: term("merge"),
 		},
 	};
 }

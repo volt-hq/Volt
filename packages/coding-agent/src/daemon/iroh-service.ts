@@ -59,6 +59,7 @@ import {
 	type IrohRemotePrReviewRpcBackend,
 	PrReviewPreparationError,
 	PullRequestListError,
+	PullRequestMergeError,
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import {
 	IROH_REMOTE_ALPN,
@@ -3741,6 +3742,11 @@ class IrohDaemonService {
 				),
 			listRepositories: () =>
 				run((authority) => this.prReviewCheckouts.listRepositories(authorization.workspace, authority)),
+			mergePullRequest: (_workspaceName, request) =>
+				run(
+					(authority) => this.prReviewCheckouts.mergePullRequest(authorization.workspace, request, authority),
+					(error) => (error instanceof PullRequestMergeError ? error : new PullRequestMergeError()),
+				),
 			preparePrReview: (_workspaceName, request) =>
 				run((authority) => this.prReviewCheckouts.prepare(authorization.workspace, request, authority)),
 		};

@@ -141,6 +141,7 @@ export function getIrohRemoteStreamCapability(options: {
 	if (options.purpose === "manage_worktrees") return undefined;
 	if (options.purpose === "list_workspace_directories") return "conversation.observe.v1";
 	if (options.purpose === "unregister_workspace") return "workspace.manage.v1";
+	if (options.purpose === "code_host") return "code_host.write.v1";
 	return undefined;
 }
 

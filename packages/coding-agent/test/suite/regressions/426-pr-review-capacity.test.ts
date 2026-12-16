@@ -214,6 +214,7 @@ describe("#426 PR review capacity errors", () => {
 			preparePrReview: vi
 				.fn<IrohRemotePrReviewRpcBackend["preparePrReview"]>()
 				.mockRejectedValue(new PrReviewPreparationError(code, `${f.root}/secret/checkout git stderr`)),
+			mergePullRequest: vi.fn<IrohRemotePrReviewRpcBackend["mergePullRequest"]>(),
 		};
 		const device = await managementStream(f, backend);
 		const outcome = await device.intent(

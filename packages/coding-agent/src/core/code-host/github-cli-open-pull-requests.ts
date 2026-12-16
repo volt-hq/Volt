@@ -11,6 +11,7 @@ import type {
 	CodeHostOpenPullRequestListResult,
 	CodeHostPullRequestDiscoveryUnavailableReason,
 	CodeHostPullRequestMergeBlocker,
+	CodeHostPullRequestMergeMethod,
 	CodeHostPullRequestReviewDecision,
 	CodeHostViewer,
 	ReviewPullRequestCheckSummary,
@@ -23,18 +24,31 @@ const MAX_LOGIN_CHARS = 256;
 const MAX_REF_CHARS = 1024;
 const MAX_CHECK_COUNT = 1_000_000;
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/u;
+const COMMIT_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 /** GitHub computes mergeability on demand: the first read of a pull request often says it does not know yet. */
-const MERGEABILITY_RETRY_DELAY_MS = 1_200;
+export const MERGEABILITY_RETRY_DELAY_MS = 1_200;
+
+/**
+ * The ways GitHub merges a pull request, in the order its own menu lists them: the id a merge names, the
+ * repository setting that allows it, GitHub's `PullRequestMergeMethod`, and its label.
+ */
+export const GITHUB_MERGE_METHODS = [
+	{ id: "merge", setting: "mergeCommitAllowed", graphql: "MERGE", label: "Create a Merge Commit" },
+	{ id: "squash", setting: "squashMergeAllowed", graphql: "SQUASH", label: "Squash and Merge" },
+	{ id: "rebase", setting: "rebaseMergeAllowed", graphql: "REBASE", label: "Rebase and Merge" },
+] as const;
+/** The repository fields {@link gitHubMergeMethods} reads. */
+export const GITHUB_MERGE_SETTING_FIELDS = "mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed";
 
 // Check counts by state keep the answer small: one node per check would be thousands for a busy repository.
 const OPEN_LIST_QUERY = `query VoltOpenPullRequests($owner: String!, $name: String!, $first: Int!) {
   viewer { login }
   repository(owner: $owner, name: $name) {
-    viewerPermission
+    viewerPermission viewerDefaultMergeMethod ${GITHUB_MERGE_SETTING_FIELDS}
     pullRequests(states: OPEN, first: $first, orderBy: { field: CREATED_AT, direction: DESC }) {
       totalCount
       nodes {
-        number title url isDraft headRefName baseRefName updatedAt
+        number title url isDraft headRefName headRefOid baseRefName updatedAt
         author { login }
         reviewDecision mergeable mergeStateStatus viewerDidAuthor
         reviewRequests(first: 20) {
@@ -104,8 +118,21 @@ function reviewDecision(value: unknown): CodeHostPullRequestReviewDecision | und
 	return value === "REVIEW_REQUIRED" ? "review_required" : undefined;
 }
 
+/**
+ * The merge methods a repository's settings allow, the viewer's default first; undefined when GitHub answered
+ * none of the settings.
+ */
+export function gitHubMergeMethods(repository: Record<string, unknown>): CodeHostPullRequestMergeMethod[] | undefined {
+	if (GITHUB_MERGE_METHODS.every((method) => typeof repository[method.setting] !== "boolean")) return undefined;
+	const allowed = GITHUB_MERGE_METHODS.filter((method) => repository[method.setting] === true);
+	const preferred = allowed.find((method) => method.graphql === repository.viewerDefaultMergeMethod);
+	return [...(preferred ? [preferred] : []), ...allowed.filter((method) => method !== preferred)].map(
+		({ id, label }) => ({ id, label }),
+	);
+}
+
 /** Whether GitHub would merge the pull request now, and what it names as in the way. */
-function mergeStanding(
+export function mergeStanding(
 	item: Record<string, unknown>,
 	decision: CodeHostPullRequestReviewDecision | undefined,
 	checks: ReviewPullRequestCheckSummary | undefined,
@@ -172,6 +199,7 @@ function parseListing(
 	const nodes = connection.nodes;
 	if (!Array.isArray(nodes) || nodes.length > limit || !isCount(connection.totalCount)) return undefined;
 	const viewer = viewerOf(data, repository);
+	const mergeMethods = gitHubMergeMethods(repository);
 	const numbers = new Set<number>();
 	const pullRequests: CodeHostOpenPullRequest[] = [];
 	let mergeabilityPending = false;
@@ -205,6 +233,7 @@ function parseListing(
 		const standing = mergeStanding(item, decision, checks);
 		if (standing.mergeState === undefined) mergeabilityPending = true;
 		const reviewRequested = viewer && isReviewRequestedFrom(viewer.login, item.reviewRequests);
+		const headRefOid = typeof item.headRefOid === "string" ? item.headRefOid.toLowerCase() : "";
 		pullRequests.push({
 			number: locator.number,
 			title: item.title,
@@ -214,6 +243,7 @@ function parseListing(
 			...(isDisplayText(author, MAX_LOGIN_CHARS) ? { author } : {}),
 			...(Number.isSafeInteger(updatedAt) && updatedAt >= 0 ? { updatedAt } : {}),
 			...(isDisplayText(item.baseRefName, MAX_REF_CHARS) ? { baseRefName: item.baseRefName } : {}),
+			...(COMMIT_OID.test(headRefOid) ? { headRefOid } : {}),
 			...(checks === undefined ? {} : { checks }),
 			...(decision === undefined ? {} : { reviewDecision: decision }),
 			...standing,
@@ -226,11 +256,38 @@ function parseListing(
 			ok: true,
 			repository: base.path,
 			...(viewer === undefined ? {} : { viewer }),
+			...(mergeMethods === undefined ? {} : { mergeMethods }),
 			pullRequests,
 			truncated: connection.totalCount > nodes.length,
 		},
 		mergeabilityPending,
 	};
+}
+
+/** The GitHub repository a checkout's numbered reviews resolve in, as a GraphQL query addresses it. */
+export interface GitHubReviewRepository {
+	base: { host: string; path: string };
+	owner: string;
+	name: string;
+	/** The repository's canonical id, as `parseGitHubPullRequestUrl` reports a pull request's. */
+	repository: string;
+}
+
+/**
+ * The repository a numbered review in `cwd` resolves in (its tracking remote, origin, or the only remote), when
+ * that is a GitHub repository; undefined otherwise.
+ */
+export async function resolveGitHubReviewRepository(
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<GitHubReviewRepository | undefined> {
+	const selected = await selectNumberedReviewRemote({ cwd, signal });
+	if (!selected.ok) return undefined;
+	const resolved = await resolveReviewRemoteRepository(selected.remote, { cwd, signal });
+	const base = resolved.ok ? canonicalizeGitHubRemoteUrl(resolved.remoteUrl) : null;
+	const [owner, name, ...rest] = base?.path.split("/") ?? [];
+	if (!resolved.ok || !base || !owner || !name || rest.length > 0 || base.host.startsWith("-")) return undefined;
+	return { base: { host: base.host, path: base.path }, owner, name, repository: resolved.repository };
 }
 
 /**
@@ -247,14 +304,9 @@ export async function listOpenPullRequestsWithGitHubCli(
 		return { ok: false, reason: "provider_error" };
 	}
 	try {
-		const selected = await selectNumberedReviewRemote({ cwd, signal });
-		if (!selected.ok) return { ok: false, reason: "unsupported_repository" };
-		const resolved = await resolveReviewRemoteRepository(selected.remote, { cwd, signal });
-		const base = resolved.ok ? canonicalizeGitHubRemoteUrl(resolved.remoteUrl) : null;
-		const [owner, name, ...rest] = base?.path.split("/") ?? [];
-		if (!resolved.ok || !base || !owner || !name || rest.length > 0 || base.host.startsWith("-")) {
-			return { ok: false, reason: "unsupported_repository" };
-		}
+		const target = await resolveGitHubReviewRepository(cwd, signal);
+		if (!target) return { ok: false, reason: "unsupported_repository" };
+		const { base, owner, name } = target;
 		const input = JSON.stringify({ query: OPEN_LIST_QUERY, variables: { owner, name, first: limit } });
 		const read = async (): Promise<Listing | CodeHostPullRequestDiscoveryUnavailableReason> => {
 			const result: GitHubCliResult = await runGitHubCli(
@@ -285,7 +337,7 @@ export async function listOpenPullRequestsWithGitHubCli(
 					: unavailableReason(result.stderr, result.outputLimited, result.timedOut);
 			}
 			return (
-				parseListing(data, { repository: resolved.repository, path: base.path }, limit, result.ok) ??
+				parseListing(data, { repository: target.repository, path: base.path }, limit, result.ok) ??
 				"invalid_response"
 			);
 		};

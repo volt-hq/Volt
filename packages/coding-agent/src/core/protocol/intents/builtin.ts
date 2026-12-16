@@ -41,6 +41,7 @@ import {
 	mcpLogoutIntent,
 	mcpRefreshIntent,
 	mcpSetEnabledIntent,
+	mergePullRequestIntent,
 	preparePrReviewIntent,
 	registerPushTargetIntent,
 	removeWorktreeIntent,
@@ -173,5 +174,6 @@ export function createBuiltinIntents() {
 		create_worktree: createWorktreeIntent,
 		remove_worktree: removeWorktreeIntent,
 		prepare_pr_review: preparePrReviewIntent,
+		merge_pull_request: mergePullRequestIntent,
 	} as const satisfies { readonly [N in BuiltinIntentName]: IntentDefinition<N, unknown> };
 }

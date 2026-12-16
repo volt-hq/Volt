@@ -84,7 +84,7 @@ Fields:
 | `workspace` | yes | Registered workspace name requested by the client. |
 | `conversation` | one mode required | Conversation stream target: `{ "target": "last" }`, `{ "target": "new", "sessionId": "..." }`, or `{ "target": "session", "sessionId": "..." }`. A `new` target may include a `worktreeId` on `worktrees.v1` hosts and/or `workingDirectory` on `working_directories.v1` hosts. |
 | `workspaceDiscovery` | one mode required | Utility stream target: `{ "purpose": "list_sessions" }`, `{ "purpose": "session_contexts" }`, `{ "purpose": "review" }`, `{ "purpose": "extensions" }`, or, on `agent_options.v1` hosts, `{ "purpose": "agent_options" }`. |
-| `workspaceManagement` | one mode required | Utility stream target. Payloads are `{ "purpose": "unregister_workspace" }`, `{ "purpose": "list_workspace_directories" }`, or, on `worktrees.v1` hosts, `{ "purpose": "manage_worktrees" }`. |
+| `workspaceManagement` | one mode required | Utility stream target. Payloads are `{ "purpose": "unregister_workspace" }`, `{ "purpose": "list_workspace_directories" }`, `{ "purpose": "code_host" }`, or, on `worktrees.v1` hosts, `{ "purpose": "manage_worktrees" }`. |
 | `secret` | no | Pairing secret when completing a pairing ticket. Omitted for already-paired clients. |
 | `clientLabel` | no | Human-readable client label requested during pairing. |
 | `clientNodeId` | no | Client-claimed node ID for diagnostics only. It is not authoritative. |
@@ -272,6 +272,7 @@ Every stream a paired device opens is served on the remote profile, chosen by th
 | `worktrees.manage.v1` | `create_worktree`, `remove_worktree` | |
 | `conversation.control.v1` + `worktrees.manage.v1` | `prepare_pr_review` | |
 | `workspace.manage.v1` | `unregister_workspace` | |
+| `code_host.write.v1` | `merge_pull_request` | |
 | `diagnostics.upload.v1` | `upload_device_logs` | |
 | none | `register_push_target`, `request_relay_access` | |
 
@@ -304,6 +305,7 @@ A workspace stream (hello `workspaceDiscovery` or `workspaceManagement`) is a pr
 | `workspaceManagement: unregister_workspace` | `unregister_workspace{workspaceName}` intent |
 | `workspaceManagement: list_workspace_directories` | `workspace_directories{path?}` query |
 | `workspaceManagement: manage_worktrees` | `create_worktree`, `remove_worktree`, `prepare_pr_review` intents and the `worktrees` query (`worktrees.v1`) |
+| `workspaceManagement: code_host` | `merge_pull_request` intent; the stream itself needs `code_host.write.v1` |
 
 Discovery streams open no conversation and do not update last-session state. Inbound host-local filesystem paths are always rejected; answers carry workspace-relative paths only.
 
@@ -390,17 +392,23 @@ but no `number`, and lists the open pull requests of the repository a numbered
 is true when more are open. Listing requires `conversation.observe.v1`.
 
 ```json
-{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
+{"type":"result","queryId":"list-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge"}},"repository":"owner/myrepo","viewer":{"login":"octocat","canMerge":true},"mergeMethods":[{"id":"squash","label":"Squash and Merge"},{"id":"merge","label":"Create a Merge Commit"}],"pullRequests":[{"number":414,"title":"Fix value","url":"https://github.com/owner/myrepo/pull/414","headRefName":"fix-value","isDraft":false,"author":"hubot","updatedAt":1795168800000,"baseRefName":"main","headRefOid":"0123456789abcdef0123456789abcdef01234567","checks":{"state":"failing","totalCount":6,"passedCount":4,"pendingCount":0,"failedCount":1,"neutralCount":1,"unknownCount":0},"reviewDecision":"review_required","mergeState":"blocked","mergeBlocker":"review_required","viewerIsAuthor":false,"viewerReviewRequested":true}],"truncated":false}}
 ```
 
 `codeHost` names the provider and what it calls its things, in title case, so
 a client labels the list as the provider does instead of assuming GitHub:
 `pullRequestPrefix` is written directly before a number (`#414`; Azure DevOps
-writes `!414`), and `check`/`checks` name what gates a merge (Azure DevOps:
-`Policy`/`Policies`). A client lowercases a term inside a sentence. `viewer` is
+writes `!414`), `check`/`checks` name what gates a merge (Azure DevOps:
+`Policy`/`Policies`), and `merge` is the verb for merging one (Azure DevOps:
+`Complete`). A client lowercases a term inside a sentence. `viewer` is
 the account the host is signed in to the code host as; `canMerge` is absent when
 the code host does not say (a GitHub App installation token has no permission
-level).
+level). `mergeMethods` lists the ways the repository merges a pull request, the
+viewer's usual one first, each with a stable `id` and the code host's own
+`label` in title case. It is absent when this device cannot merge there
+through the host (its grant lacks `code_host.write.v1`, or no provider merges
+the repository), and empty when the repository allows no method. See
+[Merging a pull request](#merging-a-pull-request).
 
 Items carry display metadata only, and everything past `isDraft` is optional: a
 provider leaves out what it cannot say.
@@ -409,6 +417,7 @@ provider leaves out what it cannot say.
 |---|---|
 | `author`, `updatedAt` | The author's login; the last update in epoch milliseconds |
 | `baseRefName` | The branch it merges into |
+| `headRefOid` | The commit it is on, in lowercase hex; a merge names it |
 | `checks` | The head commit's checks counted by outcome; `state` is `failing` over `pending` over `unknown`, `passing` only when none is, and `none` without checks |
 | `reviewDecision` | `approved`, `changes_requested` or `review_required`; absent when no review is required or given |
 | `mergeState` | `ready` when the code host would merge it now (GitHub also merges past a failing check no rule requires), `blocked` otherwise; absent when the code host has not said |
@@ -447,7 +456,7 @@ for a host that is offline or not signed in).
 
 ```json
 {"type":"query","queryId":"repos-1","query":"repositories","params":{}}
-{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks"}},"repository":"owner/api","capabilities":{"pullRequests":true}}],"truncated":false}}
+{"type":"result","queryId":"repos-1","data":{"workspaceName":"projects","repositories":[{"workingDirectory":"api","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","check":"Check","checks":"Checks","merge":"Merge"}},"repository":"owner/api","capabilities":{"pullRequests":true}}],"truncated":false}}
 ```
 
 Each entry is a `pull_requests` source: pass its `workingDirectory`, or none
@@ -537,6 +546,59 @@ edit files; reruns do not reset those edits or silently follow a moved PR.
 Prepare a new review when the bound head no longer matches. Portable transcripts
 and imported/forked conversations do not carry this host-only binding.
 
+## Merging a pull request
+
+A device whose grant holds `code_host.write.v1` merges a listed pull request
+through the host, as the account the host is signed in to the code host as.
+Open `workspaceManagement:{"purpose":"code_host"}` (refused
+`rpc_capability_denied: code_host.write.v1` without the capability) and send
+`merge_pull_request` with the source the list was read from, the item's
+`number` as a canonical decimal string, the `id` of one of the list's
+`mergeMethods`, and the item's `headRefOid`:
+
+```json
+{"type":"merge_pull_request","intentId":"merge-1","input":{"number":"414","method":"squash","headRefOid":"0123456789abcdef0123456789abcdef01234567"}}
+{"type":"accepted","intentId":"merge-1","ordinals":[],"result":{"workspaceName":"myrepo","repository":"owner/myrepo","number":414,"merged":true}}
+```
+
+`workingDirectory` and `sourceWorktreeId` are optional and mutually exclusive,
+as for `pull_requests`. Its descriptor carries `confirm.destructive`: ask the user before
+sending it. Only an item the list reports `mergeState: "ready"` is
+worth offering, and only when `mergeMethods` has an entry and `viewer.canMerge`
+is not false. A device is never told its own grant: the presence of
+`mergeMethods` is how it learns that it may merge.
+
+The host merges only what the code host itself reports ready at that moment:
+open, on the named head, not a draft, without conflicts, and not blocked by a
+rule. GitHub's API would merge past a branch's unmet rules for an account
+allowed to bypass them; this intent never does. The merge names the head again
+to the code host, so a push that lands in between is refused there. It changes
+the code host only: no local branch, checkout or worktree is touched, the head
+branch is not deleted, and the commit message is the code host's default.
+Merge queues and auto-merge are not driven.
+
+A pull request that was not merged is `rejected{code:"failed"}` with one of
+these messages:
+
+| Message | Meaning |
+|---|---|
+| `pull_request_merge_head_moved` | It is on another commit than `headRefOid`; list again and let the user look |
+| `pull_request_merge_not_open` | It is already merged or closed, or the number names none |
+| `pull_request_merge_blocked` | The code host does not report it ready, or refused the merge |
+| `pull_request_merge_method_not_allowed` | The repository does not allow `method` |
+| `pull_request_merge_not_permitted` | The host's account may not merge there |
+| `pull_request_merge_not_authenticated` | The host is not signed in to the code host |
+| `pull_request_merge_unsupported` | No provider merges this repository (only GitHub today) |
+| `pull_request_merge_failed` | The outcome is not known: the code host was asked and did not answer, or the answer could not be given. List again before offering it once more |
+
+Only `pull_request_merge_failed` can follow a merge that happened. Once the
+code host is asked, the merge is not cancelled by a closed stream, a revoked
+grant or a stopping daemon; the grant is checked for the last time immediately
+before. Every merge a device asks for is written to the host's audit log as
+`pull_request_merged` with the device, workspace, number, method, head and
+outcome. An invalid input is `rejected{code:"invalid_input"}` and is not
+audited.
+
 ## Worktree management (`manage_worktrees`, worktrees.v1)
 
 A `manage_worktrees` management stream drives daemon-managed git worktrees for the stream workspace with the `create_worktree` and `remove_worktree` intents and the `worktrees` query. Checkout paths are computed host-side under the agent dir and never cross the wire in either direction; inputs carry ids and git refs only, and summaries never carry a path. If `workingDirectory` is inside a nested git repository or submodule under the registered workspace, the daemon creates the worktree from that nested repository root while keeping the worktree record and sessions under the registered parent workspace.
@@ -612,9 +674,9 @@ Persisted chat/global Fast mode defaults, profile switching, scoped-model editin
 
 Agent tool access and protocol access are separate surfaces. `allowedTools` controls which listed built-in or extension tools the model may invoke in the conversations the client opens; it does not narrow a conversation a desktop TUI opened, which keeps the TUI's full local tools for every client. Every active/revoked client and pending pairing ticket also carries a grant with the strict shape `{"schemaVersion":1,"revision":<integer >= 1>,"capabilities":[...]}`. Missing grants, unknown or duplicate capability IDs, and malformed revisions fail closed; development pairings created before this schema must re-pair.
 
-The exact capability IDs are `conversation.observe.v1`, `conversation.control.v1`, `model.select.v1`, `integrations.manage.v1`, `worktrees.manage.v1`, `host.manage.v1`, `workspace.manage.v1`, and `diagnostics.upload.v1`. An intent or query is served only when its descriptor is remote-safe (a hard ceiling no grant lifts) and the grant holds every capability it requires; a denial is `not_allowed` with `requiredCapability` naming the first missing one. The [remote profile table](#what-the-client-may-do) lists what each capability allows. Configured-agent setup uses the capabilities of each independent operation: `worktrees.manage.v1` for worktree provisioning, conversation control for attach and prompts, and model selection for session-only model and thinking changes.
+The exact capability IDs are `conversation.observe.v1`, `conversation.control.v1`, `model.select.v1`, `integrations.manage.v1`, `worktrees.manage.v1`, `host.manage.v1`, `workspace.manage.v1`, `diagnostics.upload.v1`, and `code_host.write.v1`. An intent or query is served only when its descriptor is remote-safe (a hard ceiling no grant lifts) and the grant holds every capability it requires; a denial is `not_allowed` with `requiredCapability` naming the first missing one. The [remote profile table](#what-the-client-may-do) lists what each capability allows. Configured-agent setup uses the capabilities of each independent operation: `worktrees.manage.v1` for worktree provisioning, conversation control for attach and prompts, and model selection for session-only model and thinking changes.
 
-Pairing snapshots either an explicit agent-tool/capability selection or one immutable preset: `coding` (default), `review`, and `chat` grant observe, control, model selection, and host management, while `full` grants every capability. For conversations the client opens, `coding` and `full` use the canonical default tool list and therefore enable `image_gen` automatically when an OpenAI Codex model is selected; `review` uses `read,grep,find,ls`, and `chat` grants no model tools. These preset tool differences do not constrain conversations a desktop TUI opened, which keep the TUI's full local tools. A fresh re-pair ticket always supplies its newly selected grant. Local control clients may atomically update both access planes with an expected grant revision; successful updates increment the revision and close that device's existing Iroh connections at once (close reason `access_updated`), along with its streams and relays, and close the conversations it opened or was served in, so reconnects use the authoritative grant.
+Pairing snapshots either an explicit agent-tool/capability selection or one immutable preset: `coding` (default), `review`, and `chat` grant observe, control, model selection, and host management, `coding` also grants `code_host.write.v1` (its agents run commands, so the device can already change a code host through one), and `full` grants every capability. A device paired before a capability joined its preset keeps the grant it was given: set its access again (`volt remote access <node-id> set coding`) or pair it again. For conversations the client opens, `coding` and `full` use the canonical default tool list and therefore enable `image_gen` automatically when an OpenAI Codex model is selected; `review` uses `read,grep,find,ls`, and `chat` grants no model tools. These preset tool differences do not constrain conversations a desktop TUI opened, which keep the TUI's full local tools. A fresh re-pair ticket always supplies its newly selected grant. Local control clients may atomically update both access planes with an expected grant revision; successful updates increment the revision and close that device's existing Iroh connections at once (close reason `access_updated`), along with its streams and relays, and close the conversations it opened or was served in, so reconnects use the authoritative grant.
 
 ## Outbound path handling
 

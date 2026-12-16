@@ -24,6 +24,29 @@ export const RPC_PULL_REQUEST_LIST_ERROR_CODES = [
 ] as const;
 export type PullRequestListErrorCode = (typeof RPC_PULL_REQUEST_LIST_ERROR_CODES)[number];
 
+/**
+ * Why a `merge_pull_request` intent failed, as its rejection message:
+ * - `pull_request_merge_head_moved`: the pull request's head is no longer the commit the client named.
+ * - `pull_request_merge_not_open`: it is already merged or closed, or the number names no pull request.
+ * - `pull_request_merge_blocked`: the code host would not merge it now (checks, reviews, conflicts, a merge queue).
+ * - `pull_request_merge_method_not_allowed`: the repository does not merge that way.
+ * - `pull_request_merge_not_permitted`: the account the host is signed in as may not merge there.
+ * - `pull_request_merge_not_authenticated`: the host's code-host credentials are missing or rejected.
+ * - `pull_request_merge_unsupported`: no provider merges pull requests for the source's remote.
+ * - `pull_request_merge_failed`: any other failure; whether it merged is unknown, so list again before retrying.
+ */
+export const RPC_PULL_REQUEST_MERGE_ERROR_CODES = [
+	"pull_request_merge_head_moved",
+	"pull_request_merge_not_open",
+	"pull_request_merge_blocked",
+	"pull_request_merge_method_not_allowed",
+	"pull_request_merge_not_permitted",
+	"pull_request_merge_not_authenticated",
+	"pull_request_merge_unsupported",
+	"pull_request_merge_failed",
+] as const;
+export type PullRequestMergeErrorCode = (typeof RPC_PULL_REQUEST_MERGE_ERROR_CODES)[number];
+
 /** Most pull requests one `pull_requests` answer carries. */
 export const PULL_REQUEST_LIST_MAX_ITEMS = 50;
 
@@ -110,6 +133,8 @@ export const RpcCodeHostTermsSchema = Type.Object(
 		}),
 		check: displayText(48),
 		checks: displayText(48),
+		/** The verb for landing a pull request, such as `Merge`. */
+		merge: displayText(48),
 	},
 	{ additionalProperties: false },
 );
@@ -141,6 +166,17 @@ export const RPC_PULL_REQUEST_MERGE_BLOCKERS = [
 	"changes_requested",
 	"review_required",
 ] as const;
+/** One way a repository merges a pull request: the id a `merge_pull_request` names, and the code host's label for it. */
+export const RpcPullRequestMergeMethodSchema = Type.Object(
+	{
+		id: Type.String({ minLength: 1, maxLength: 32, pattern: "^[a-z][a-z0-9_]*$(?![\\s\\S])" }),
+		/** In title case, such as `Squash and Merge`. */
+		label: displayText(64),
+	},
+	{ additionalProperties: false },
+);
+/** Most merge methods one `pull_requests` answer carries. */
+export const PULL_REQUEST_MERGE_METHOD_MAX_ITEMS = 8;
 export const RpcPullRequestListRequestSchema = Type.Object(repositorySource, sourceOptions);
 export const RpcPullRequestListItemSchema = Type.Object(
 	{
@@ -154,6 +190,8 @@ export const RpcPullRequestListItemSchema = Type.Object(
 		updatedAt: Type.Optional(RpcEpochMillisecondsSchema),
 		/** The branch it merges into. */
 		baseRefName: Type.Optional(displayText(1024)),
+		/** Its head commit: what a `merge_pull_request` names so that a head that moved since is not merged. */
+		headRefOid: Type.Optional(headRefOid),
 		checks: Type.Optional(RpcPullRequestChecksSchema),
 		/** Where the code host's reviews of it stand; absent when no review is required or given. */
 		reviewDecision: Type.Optional(stringEnum(["approved", "changes_requested", "review_required"])),
@@ -185,10 +223,39 @@ export const RpcListPullRequestsResponseSchema = Type.Object(
 		/** The base repository, in the display format of `pr_review`'s `pullRequest.repository`. */
 		repository: Type.String({ minLength: 1, maxLength: 256 }),
 		viewer: Type.Optional(RpcCodeHostViewerSchema),
+		/**
+		 * The ways the repository merges a pull request, the code host's default first. Absent when this client
+		 * cannot merge there through the host: its grant lacks `code_host.write.v1`, the provider does not merge
+		 * through the host, or the code host did not say.
+		 */
+		mergeMethods: Type.Optional(
+			Type.Array(RpcPullRequestMergeMethodSchema, { maxItems: PULL_REQUEST_MERGE_METHOD_MAX_ITEMS }),
+		),
 		/** Newest first, as the code host orders them. */
 		pullRequests: Type.Array(RpcPullRequestListItemSchema, { maxItems: PULL_REQUEST_LIST_MAX_ITEMS }),
 		/** More open pull requests exist than the list carries. */
 		truncated: Type.Boolean(),
+	},
+	{ additionalProperties: false },
+);
+/** Merge one open pull request of the source repository, only while `headRefOid` is still its head. */
+export const RpcMergePullRequestRequestSchema = Type.Object(
+	{
+		...repositorySource,
+		number,
+		/** The `id` of one of the `mergeMethods` a `pull_requests` answer listed. */
+		method: RpcPullRequestMergeMethodSchema.properties.id,
+		headRefOid,
+	},
+	sourceOptions,
+);
+export const RpcMergePullRequestResponseSchema = Type.Object(
+	{
+		workspaceName,
+		/** The base repository, in the display format of `pull_requests`' `repository`. */
+		repository: Type.String({ minLength: 1, maxLength: 256 }),
+		number: Type.Integer({ minimum: 1, maximum: 2147483647 }),
+		merged: Type.Literal(true),
 	},
 	{ additionalProperties: false },
 );
@@ -237,6 +304,9 @@ export type PullRequestListRequest = Static<typeof RpcPullRequestListRequestSche
 export type PullRequestListItem = Static<typeof RpcPullRequestListItemSchema>;
 export type PullRequestListResponse = Static<typeof RpcListPullRequestsResponseSchema>;
 export type PullRequestMergeBlocker = (typeof RPC_PULL_REQUEST_MERGE_BLOCKERS)[number];
+export type PullRequestMergeMethod = Static<typeof RpcPullRequestMergeMethodSchema>;
+export type PullRequestMergeRequest = Static<typeof RpcMergePullRequestRequestSchema>;
+export type PullRequestMergeResponse = Static<typeof RpcMergePullRequestResponseSchema>;
 export type CodeHostDescription = Static<typeof RpcCodeHostSchema>;
 export type WorkspaceRepository = Static<typeof RpcWorkspaceRepositorySchema>;
 export type RepositoryListResponse = Static<typeof RpcListRepositoriesResponseSchema>;

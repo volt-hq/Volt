@@ -22,6 +22,7 @@ export const REMOTE_CAPABILITIES = [
 	"host.manage.v1",
 	"workspace.manage.v1",
 	"diagnostics.upload.v1",
+	"code_host.write.v1",
 ] as const;
 
 export const RemoteCapabilitySchema = stringEnum(REMOTE_CAPABILITIES);
@@ -62,10 +63,16 @@ const STANDARD_CAPABILITIES: readonly RemoteCapability[] = Object.freeze([
 	"host.manage.v1",
 ]);
 
+/** The `coding` preset's: its agents run commands, so the device can already change a code host through one. */
+const CODING_CAPABILITIES: readonly RemoteCapability[] = Object.freeze([
+	...STANDARD_CAPABILITIES,
+	"code_host.write.v1",
+]);
+
 /** The capabilities each preset grants. Presets differ otherwise only in the tools they allow, which the host owns. */
 export const REMOTE_ACCESS_PRESET_CAPABILITIES: Readonly<Record<RemoteAccessPresetName, readonly RemoteCapability[]>> =
 	Object.freeze({
-		coding: STANDARD_CAPABILITIES,
+		coding: CODING_CAPABILITIES,
 		review: STANDARD_CAPABILITIES,
 		chat: STANDARD_CAPABILITIES,
 		full: Object.freeze([...REMOTE_CAPABILITIES]),

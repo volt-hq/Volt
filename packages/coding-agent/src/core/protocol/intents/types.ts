@@ -26,6 +26,8 @@ import type {
 	PrReviewSourceRequest,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	PullRequestMergeRequest,
+	PullRequestMergeResponse,
 	RemoteCapability,
 	RemoteGrant,
 	RepositoryListResponse,
@@ -171,6 +173,8 @@ export interface IntentWorkspaceServices {
 	/** What a new conversation in the workspace, or its worktree checkout `worktreeId`, would load. */
 	extensionInventory?(worktreeId: string | undefined): Promise<RpcExtensionInventory>;
 	preparePrReview?(request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;
+	/** Merge an open pull request of the source repository, as the account the host is signed in as. */
+	mergePullRequest?(request: PullRequestMergeRequest): Promise<PullRequestMergeResponse>;
 	uploadDeviceLogs?(request: { fileName?: string; content: string }): Promise<{ path: string; byteCount: number }>;
 	/** The workspace's sessions, newest first, as the host lists them to its remote clients. */
 	listSessions?(): Promise<Static<typeof RpcSessionListItemSchema>[]>;

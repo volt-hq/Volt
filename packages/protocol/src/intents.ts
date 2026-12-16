@@ -39,7 +39,12 @@ import { opaque, openStringEnum, stringEnum } from "./helpers.ts";
 import { HostSettingsValuesSchema, ProviderAuthMethodSchema, ScopedModelSchema } from "./host-settings.ts";
 import { RpcMcpAuthResponseSchema, RpcMcpServerResponseSchema } from "./mcp.ts";
 import { RpcAgentModeSchema, RpcPlanExecutionStrategySchema } from "./planning.ts";
-import { RpcPreparePrReviewResponseSchema, RpcPrReviewPrepareRequestSchema } from "./pr-review.ts";
+import {
+	RpcMergePullRequestRequestSchema,
+	RpcMergePullRequestResponseSchema,
+	RpcPreparePrReviewResponseSchema,
+	RpcPrReviewPrepareRequestSchema,
+} from "./pr-review.ts";
 import {
 	RpcClientMessageIdSchema,
 	RpcConversationIdentifierSchema,
@@ -897,6 +902,11 @@ export const INTENT_SCHEMAS = {
 	},
 	/** Prepare an isolated worktree session for reviewing a pull request. */
 	prepare_pr_review: { input: RpcPrReviewPrepareRequestSchema, output: RpcPreparePrReviewResponseSchema },
+	/**
+	 * Merge an open pull request through the host's code-host sign-in, only while it is on the head commit the
+	 * client names; a rejection's message is one of `RPC_PULL_REQUEST_MERGE_ERROR_CODES`.
+	 */
+	merge_pull_request: { input: RpcMergePullRequestRequestSchema, output: RpcMergePullRequestResponseSchema },
 } as const satisfies Record<string, IntentSchemas>;
 
 export type BuiltinIntentName = keyof typeof INTENT_SCHEMAS;

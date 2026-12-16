@@ -7,6 +7,7 @@ import { PULL_REQUEST_LIST_MAX_ITEMS, REPOSITORY_LIST_MAX_ITEMS } from "@hansjm1
 import {
 	type CodeHostProvider,
 	type CodeHostPullRequestDiscoveryUnavailableReason,
+	type CodeHostPullRequestMergeFailure,
 	describeCodeHost,
 	findCodeHostProvider,
 	type ResolvedPullRequestCheckout,
@@ -23,6 +24,10 @@ import {
 	type PullRequestListErrorCode,
 	type PullRequestListRequest,
 	type PullRequestListResponse,
+	PullRequestMergeError,
+	type PullRequestMergeErrorCode,
+	type PullRequestMergeRequest,
+	type PullRequestMergeResponse,
 	type RepositoryListResponse,
 	type WorkspaceRepository,
 } from "../core/remote/iroh/pr-review-rpc.ts";
@@ -85,6 +90,26 @@ function pullRequestListFailure(reason: CodeHostPullRequestDiscoveryUnavailableR
 			return "pull_request_list_unsupported";
 		default:
 			return "pull_request_list_failed";
+	}
+}
+
+/**
+ * The device-visible code of a provider's merge failure. A cancelled merge is answered as one whose outcome is
+ * not known: whoever still hears it lists again.
+ */
+function pullRequestMergeFailure(reason: CodeHostPullRequestMergeFailure): PullRequestMergeErrorCode {
+	switch (reason) {
+		case "head_moved":
+		case "not_open":
+		case "blocked":
+		case "method_not_allowed":
+		case "not_permitted":
+		case "not_authenticated":
+			return `pull_request_merge_${reason}`;
+		case "unsupported_repository":
+			return "pull_request_merge_unsupported";
+		default:
+			return "pull_request_merge_failed";
 	}
 }
 
@@ -242,9 +267,55 @@ export class PrReviewCheckoutManager {
 			codeHost: describeCodeHost(provider),
 			repository: listed.repository,
 			...(listed.viewer === undefined ? {} : { viewer: listed.viewer }),
+			// Offered only where a merge through this host can follow.
+			...(listed.mergeMethods === undefined || !provider.mergePullRequest
+				? {}
+				: { mergeMethods: listed.mergeMethods }),
 			pullRequests: listed.pullRequests,
 			truncated: listed.truncated,
 		};
+	}
+
+	/**
+	 * Merge an open pull request of the source repository, through the provider `listPullRequests` lists it with
+	 * and as the account the host is signed in as, while it is still on the head the device saw. Failures throw
+	 * {@link PullRequestMergeError}.
+	 */
+	async mergePullRequest(
+		workspace: IrohRemoteWorkspace,
+		request: PullRequestMergeRequest,
+		authority: PrReviewPreparationAuthority,
+	): Promise<PullRequestMergeResponse> {
+		authority.assertCurrent();
+		const source = await this.source(workspace, request, authority.signal).catch(() => {
+			throw new PullRequestMergeError();
+		});
+		let provider = this.options.provider;
+		if (!provider) {
+			const resolved = await resolveCodeHostProvider({
+				cwd: source.cwd,
+				numbered: true,
+				signal: authority.signal,
+			}).catch(() => undefined);
+			if (resolved?.ok) provider = resolved.provider;
+		}
+		if (!provider?.mergePullRequest) throw new PullRequestMergeError("pull_request_merge_unsupported");
+		const number = Number(request.number);
+		// The last point the grant can stop it: the code host is asked next.
+		authority.assertCurrent();
+		const merged = await provider
+			.mergePullRequest({
+				cwd: source.cwd,
+				number,
+				method: request.method,
+				headRefOid: request.headRefOid.toLowerCase(),
+				...(authority.signal === undefined ? {} : { signal: authority.signal }),
+			})
+			.catch(() => undefined);
+		// Not fenced again: a merge that happened is reported, whatever became of the grant meanwhile.
+		if (!merged) throw new PullRequestMergeError();
+		if (!merged.ok) throw new PullRequestMergeError(pullRequestMergeFailure(merged.reason));
+		return { workspaceName: workspace.name, repository: merged.repository, number, merged: true };
 	}
 
 	/** The checkout rooted at a workspace folder (the root when absent), when its review remote names a repository. */

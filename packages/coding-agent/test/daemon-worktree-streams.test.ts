@@ -547,6 +547,30 @@ describe("read-only workspace directory management stream", () => {
 		},
 	);
 
+	it.each(["review", "chat"] as const)(
+		"denies a merge to %s access, which does not write to the code host",
+		async (preset) => {
+			const stream = serveWorkspaceStream({
+				purpose: "code_host",
+				authorization: createAuthorization(createIrohRemotePresetAccess(preset).rpcGrant),
+			});
+			await stream.phone.hello();
+			expect(
+				await stream.intent("merge_pull_request", {
+					number: "42",
+					method: "squash",
+					headRefOid: "0123456789abcdef0123456789abcdef01234567",
+				}),
+			).toMatchObject({
+				type: "rejected",
+				reason: { code: "not_allowed", requiredCapability: "code_host.write.v1" },
+			});
+			expect(getIrohRemoteStreamCapability({ mode: "workspaceManagement", purpose: "code_host" })).toBe(
+				"code_host.write.v1",
+			);
+		},
+	);
+
 	it("denies folder reads without observation authority", async () => {
 		const stream = serveWorkspaceStream({
 			purpose: "list_workspace_directories",

@@ -17,11 +17,12 @@ const GITHUB = {
 		pullRequestPrefix: "#",
 		check: "Check",
 		checks: "Checks",
+		merge: "Merge",
 	},
 };
 const AZURE_DEVOPS = {
 	name: "Azure DevOps",
-	terms: { ...GITHUB.terms, pullRequestPrefix: "!", check: "Policy", checks: "Policies" },
+	terms: { ...GITHUB.terms, pullRequestPrefix: "!", check: "Policy", checks: "Policies", merge: "Complete" },
 };
 
 const cleanups: Array<() => Promise<void>> = [];

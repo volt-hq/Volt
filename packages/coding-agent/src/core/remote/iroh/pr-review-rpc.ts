@@ -7,6 +7,9 @@ import type {
 	PullRequestListErrorCode,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	PullRequestMergeErrorCode,
+	PullRequestMergeRequest,
+	PullRequestMergeResponse,
 	RepositoryListResponse,
 } from "@hansjm10/volt-protocol";
 
@@ -21,6 +24,9 @@ export type {
 	PullRequestListItem,
 	PullRequestListRequest,
 	PullRequestListResponse,
+	PullRequestMergeErrorCode,
+	PullRequestMergeRequest,
+	PullRequestMergeResponse,
 	RepositoryListResponse,
 	WorkspaceRepository,
 } from "@hansjm10/volt-protocol";
@@ -33,6 +39,12 @@ export interface IrohRemotePrReviewRpcBackend {
 	listRepositories(workspaceName: string): Promise<RepositoryListResponse>;
 	/** The host must synchronously fence the grant at each effect and publication boundary. */
 	preparePrReview(workspaceName: string, request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;
+	/**
+	 * Merge an open pull request of the source repository while it is on the named head; failures throw
+	 * {@link PullRequestMergeError}. The grant is fenced before the code host is asked, not after: a merge that
+	 * happened is reported.
+	 */
+	mergePullRequest(workspaceName: string, request: PullRequestMergeRequest): Promise<PullRequestMergeResponse>;
 }
 
 export class PrReviewPreparationError extends Error {
@@ -41,6 +53,17 @@ export class PrReviewPreparationError extends Error {
 	constructor(code: PrReviewPreparationErrorCode, message: string = code) {
 		super(message);
 		this.name = "PrReviewPreparationError";
+		this.code = code;
+	}
+}
+
+/** A pull request that was not merged, or whose merge is unknown, by the stable code a device sees. */
+export class PullRequestMergeError extends Error {
+	readonly code: PullRequestMergeErrorCode;
+
+	constructor(code: PullRequestMergeErrorCode = "pull_request_merge_failed") {
+		super(code);
+		this.name = "PullRequestMergeError";
 		this.code = code;
 	}
 }

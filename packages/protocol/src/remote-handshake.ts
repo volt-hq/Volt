@@ -167,7 +167,7 @@ export type IrohRemoteWorkspaceDiscoveryTarget = Static<typeof IrohRemoteWorkspa
 
 export const IrohRemoteWorkspaceManagementTargetSchema = Type.Object(
 	{
-		purpose: stringEnum(["unregister_workspace", "manage_worktrees", "list_workspace_directories"], {
+		purpose: stringEnum(["unregister_workspace", "manage_worktrees", "list_workspace_directories", "code_host"], {
 			"x-volt-expected": "be a supported workspaceManagement purpose",
 		}),
 	},
