@@ -3,4 +3,4 @@
 "@hansjm10/volt-protocol": patch
 ---
 
-feature(remote): The `sessions` query now reports whether each session a daemon worker hosts is running or idle (`runtimeActivity`), so a paired phone can tell a detached conversation that is still working from one that is only kept warm. ([#466](https://github.com/volt-hq/Volt/issues/466))
+feature(remote): The `sessions` and `session_contexts` queries now report whether a daemon worker hosts each session and whether it is running or idle, so a paired phone can tell a conversation that is still working from one that is only kept warm, and check its open conversations without listing every session. ([#466](https://github.com/volt-hq/Volt/issues/466))
