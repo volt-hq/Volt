@@ -46,6 +46,7 @@ import type { PlanningState } from "../planning.ts";
 import type { SessionManager } from "../session-manager.ts";
 import { worktreeCallConflict } from "../tools/worktree.ts";
 import type { SessionExtensionServices } from "./extension-services.ts";
+import { boundExtensionToolOutput } from "./extension-tool-output.ts";
 import type { SessionJobs } from "./jobs.ts";
 import { subagentDetailsForAbortedCall } from "./lifecycle.ts";
 import { prefixOverhead, projectProviderPrefix } from "./provider-policy.ts";
@@ -377,7 +378,19 @@ export class SessionTurnPolicy {
 				const owned = cloneCanonicalData(message, "Delivery message");
 				await this.host.emitExtensionEvent({ type: "message_start", message: owned });
 			}
-			return await this.host.emitExtensionEvent({ type: "message_end", message });
+			// Only direct calls to extension tools need this guard. A run_code
+			// script gets the original result and bounds its own output.
+			const extensionResult =
+				origin === "loop" &&
+				message.role === "toolResult" &&
+				this.host.tools().registeredEntry(message.toolName)?.extensionId !== undefined;
+			const replacement = await this.host.emitExtensionEvent({ type: "message_end", message });
+			const final = replacement ?? message;
+			// Save only the text left by tool_result and message_end hooks.
+			if (extensionResult && final.role === "toolResult") {
+				return await boundExtensionToolOutput(final, this.host.tools().outputDirectory);
+			}
+			return replacement;
 		} catch (error) {
 			const fatalError = error instanceof Error ? error : new Error(String(error));
 			if (error instanceof ExtensionMessageRoleMismatchError) {
