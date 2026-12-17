@@ -302,6 +302,8 @@ export interface CodeHostOpenPullRequest {
 	author?: string;
 	/** Epoch milliseconds of the pull request's last update. */
 	updatedAt?: number;
+	/** Epoch milliseconds of when it was opened: what a code host that keeps no last update answers instead. */
+	createdAt?: number;
 	/** The branch it merges into. */
 	baseRefName?: string;
 	/** Its head commit, lowercase: what a merge names so that a head that moved since is not merged. */
@@ -313,6 +315,11 @@ export interface CodeHostOpenPullRequest {
 	mergeState?: "ready" | "blocked";
 	/** What blocks a `blocked` merge, when the code host names it. */
 	mergeBlocker?: CodeHostPullRequestMergeBlocker;
+	/**
+	 * The ways this pull request may merge, its default first, where its branch allows fewer than the list's
+	 * `mergeMethods`; absent when the list's apply.
+	 */
+	mergeMethods?: CodeHostPullRequestMergeMethod[];
 	/** The viewer wrote it. */
 	viewerIsAuthor?: boolean;
 	/** The viewer's own review is requested. */
@@ -513,10 +520,14 @@ export interface CodeHostTerms {
 	pullRequests: string;
 	/** Written directly before a pull request number, such as `#`. */
 	pullRequestPrefix: string;
+	/** What a pull request still awaiting its outcome is, such as `Open`. */
+	open: string;
 	check: string;
 	checks: string;
 	/** The verb for landing a pull request, such as `Merge`. */
 	merge: string;
+	/** What a pull request that landed is, such as `Merged`. */
+	merged: string;
 	/** What it tracks work to be done as, such as `Issue`. */
 	issue: string;
 	issues: string;

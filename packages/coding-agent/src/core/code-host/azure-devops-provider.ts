@@ -1,3 +1,4 @@
+import { resolvePullRequestCheckoutWithAzureDevOps } from "./azure-devops-checkout.ts";
 import {
 	captureAzureDevOpsPullRequestContext,
 	captureAzureDevOpsPullRequestIdentity,
@@ -8,6 +9,8 @@ import {
 	refreshAzureDevOpsPullRequestStatuses,
 } from "./azure-devops-discovery.ts";
 import { azureDevOpsCodeHostIdentity } from "./azure-devops-identity.ts";
+import { mergePullRequestWithAzureDevOps } from "./azure-devops-merge-pull-request.ts";
+import { listOpenPullRequestsWithAzureDevOps } from "./azure-devops-open-pull-requests.ts";
 import { publishAzureDevOpsReview } from "./azure-devops-publish.ts";
 import {
 	AZURE_DEVOPS_PROVIDER_ID,
@@ -62,11 +65,7 @@ export const azureDevOpsCodeHostProvider: CodeHostProvider = {
 	// Call through the module binding so remote canonicalization stays replaceable in tests.
 	canonicalizeRemoteUrl: (url) => canonicalizeAzureDevOpsRemoteUrl(url),
 	probeCurrentPullRequest,
-	async resolvePullRequestCheckout() {
-		const error =
-			"Review worktrees are not supported for Azure DevOps pull requests yet. Review the pull request from its repository instead.";
-		return { ok: false, error, remoteError: error };
-	},
+	resolvePullRequestCheckout: resolvePullRequestCheckoutWithAzureDevOps,
 	capturePullRequestContext: captureAzureDevOpsPullRequestContext,
 	capturePullRequestIdentity: captureAzureDevOpsPullRequestIdentity,
 	verifyPullRequestHead,
@@ -74,5 +73,7 @@ export const azureDevOpsCodeHostProvider: CodeHostProvider = {
 		return publishAzureDevOpsReview(pullRequestLocator(request.pullRequest, request), request);
 	},
 	listPullRequestsForHeadBranch: listAzureDevOpsPullRequestsForHeadBranch,
+	listOpenPullRequests: listOpenPullRequestsWithAzureDevOps,
+	mergePullRequest: mergePullRequestWithAzureDevOps,
 	refreshPullRequestStatuses: refreshAzureDevOpsPullRequestStatuses,
 };

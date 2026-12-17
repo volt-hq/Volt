@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { azureDevOpsPolicyOutcome, isAzureDevOpsMergeStrategyEvaluation } from "./azure-devops-pull-request-state.ts";
 import {
 	AZURE_DEVOPS_HOST,
 	AZURE_DEVOPS_PROVIDER_ID,
@@ -132,23 +133,6 @@ function statusOutcome(state: unknown): CheckOutcome {
 			return "failed";
 		case "notApplicable":
 		case "partiallySucceeded":
-			return "neutral";
-		default:
-			return "unknown";
-	}
-}
-
-function policyOutcome(status: unknown): CheckOutcome {
-	switch (status) {
-		case "approved":
-			return "passed";
-		case "queued":
-		case "running":
-			return "pending";
-		case "rejected":
-		case "broken":
-			return "failed";
-		case "notApplicable":
 			return "neutral";
 		default:
 			return "unknown";
@@ -303,7 +287,9 @@ async function capturePullRequestChecks(
 	for (const evaluation of evaluationValues) {
 		if (!isRecord(evaluation)) return undefined;
 		if (isRecord(evaluation.configuration) && evaluation.configuration.isEnabled === false) continue;
-		outcomes.push(policyOutcome(evaluation.status));
+		// How it may complete, not whether: Azure DevOps reports it unmet until a completion names a strategy.
+		if (isAzureDevOpsMergeStrategyEvaluation(evaluation)) continue;
+		outcomes.push(azureDevOpsPolicyOutcome(evaluation.status));
 	}
 	return checkSummary(outcomes);
 }

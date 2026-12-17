@@ -3,7 +3,6 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { azureDevOpsCodeHostProvider } from "../src/core/code-host/azure-devops-provider.ts";
 import {
 	type CodeHostOpenPullRequestListResult,
 	type CodeHostProvider,
@@ -138,9 +137,11 @@ describe("PrReviewCheckoutManager.listPullRequests", () => {
 					pullRequest: "Pull Request",
 					pullRequests: "Pull Requests",
 					pullRequestPrefix: "#",
+					open: "Open",
 					check: "Check",
 					checks: "Checks",
 					merge: "Merge",
+					merged: "Merged",
 					issue: "Issue",
 					issues: "Issues",
 					issuePrefix: "#",
@@ -185,9 +186,11 @@ describe("PrReviewCheckoutManager.listPullRequests", () => {
 					pullRequest: "Merge Request",
 					pullRequests: "Merge Requests",
 					pullRequestPrefix: "!",
+					open: "Open",
 					check: "Check",
 					checks: "Checks",
 					merge: "Merge",
+					merged: "Merged",
 					issue: "Issue",
 					issues: "Issues",
 					issuePrefix: "#",
@@ -207,7 +210,8 @@ describe("PrReviewCheckoutManager.listPullRequests", () => {
 	});
 
 	it("answers unsupported for a provider that cannot list pull requests", async () => {
-		const f = fixture(azureDevOpsCodeHostProvider);
+		const { listOpenPullRequests: _listOpenPullRequests, ...unlisting } = githubCliCodeHostProvider;
+		const f = fixture(unlisting);
 		expect(await failureCode(f.manager.listPullRequests(f.workspace, {}, f.authority))).toBe(
 			"pull_request_list_unsupported",
 		);
