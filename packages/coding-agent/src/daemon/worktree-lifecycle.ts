@@ -2,11 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import ignore from "ignore";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
 import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
-import { createIgnoreMatcher } from "../utils/ignore-files.ts";
 import { readPrReviewOperationPaths, readPrReviewRepositoryPaths } from "../utils/pr-review-git-paths.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
 import { DEFAULT_REGENERABLE_IGNORED } from "./state.ts";
@@ -28,22 +28,59 @@ export function hasRetainedWorktreeCheckout(record: IrohRemoteWorkspaceWorktree)
 
 /**
  * Classify `git status --porcelain=v1 -z --ignored=matching` output: clean when
- * every entry is ignored content matching a regenerable pattern. Any other
- * entry, a rename's source path included, blocks. `regenerablePaths` are the
- * matched repository-relative paths, directories with a trailing slash.
+ * every entry is ignored content a regenerable pattern covers. A pattern covers
+ * a path it matches itself, or a path inside a directory it matches that holds
+ * none of `trackedPaths`: a tracked folder named like build output covers
+ * nothing. Matching is case-sensitive. Any other entry, a rename's source path
+ * included, blocks. `regenerablePaths` are the covered repository-relative
+ * paths, directories with a trailing slash.
  */
 export function classifyWorktreeStatus(
 	statusOutput: string,
 	regenerablePatterns: readonly string[],
+	trackedPaths: readonly string[],
 ): { clean: boolean; regenerablePaths: string[] } {
-	const matcher = createIgnoreMatcher().add(regenerablePatterns);
+	// `ignore` judges a path through its ancestors first; the trailing `!*/`
+	// re-includes every directory so only the tested path's own match counts.
+	// A directory is tested in file form against patterns without their
+	// directory-only slash, or `!*/` would re-include it too.
+	const files = ignore({ ignoreCase: false }).add([...regenerablePatterns, "!*/"]);
+	const directories = ignore({ ignoreCase: false }).add([
+		...regenerablePatterns.map((pattern) => pattern.replace(/\/\s*$/, "")),
+		"!*/",
+	]);
+	const matches = (path: string) =>
+		path.endsWith("/") ? directories.ignores(path.slice(0, -1)) : files.ignores(path);
+	// Compared without case: on a case-insensitive filesystem the folder on disk
+	// can differ in case from the index. A false match only refuses.
+	let trackedDirectories: Set<string> | undefined;
+	const holdsTrackedFiles = (directory: string) => {
+		if (!trackedDirectories) {
+			trackedDirectories = new Set();
+			for (const tracked of trackedPaths)
+				for (let end = tracked.indexOf("/"); end !== -1; end = tracked.indexOf("/", end + 1))
+					trackedDirectories.add(tracked.slice(0, end + 1).toLowerCase());
+		}
+		return trackedDirectories.has(directory.toLowerCase());
+	};
+	const covered = (path: string) => {
+		if (matches(path)) return true;
+		for (let end = path.lastIndexOf("/", path.length - 2); end > 0; end = path.lastIndexOf("/", end - 1)) {
+			const directory = path.slice(0, end + 1);
+			if (holdsTrackedFiles(directory)) return false;
+			if (matches(directory)) return true;
+		}
+		return false;
+	};
 	const regenerablePaths: string[] = [];
 	for (const entry of statusOutput.split("\0")) {
 		if (entry.length === 0) continue;
 		const path = entry.startsWith("!! ") ? entry.slice(3) : undefined;
 		let regenerable = false;
 		try {
-			regenerable = path !== undefined && matcher.ignores(path);
+			// Git reports raw path bytes and the runner decodes them as UTF-8: a
+			// replacement character may stand for bytes naming a different file.
+			regenerable = path !== undefined && !path.includes("\uFFFD") && covered(path);
 		} catch {
 			// A path the matcher cannot judge (absolute, `..`) is never regenerable.
 		}
@@ -62,7 +99,11 @@ export interface WorktreeLifecycleOptions {
 	isPreparing(workspaceName: string, id: string): boolean;
 	hasActiveSession?: (workspaceName: string, sessionId: string) => boolean;
 	reserveSessions?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
-	storedSessionIds(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): Promise<string[]>;
+	/** Stored sessions whose working directory is in the checkout, with that directory's real path. */
+	storedSessions(
+		workspace: IrohRemoteWorkspace,
+		record: IrohRemoteWorkspaceWorktree,
+	): Promise<Array<{ id: string; cwd: string }>>;
 	runGit?: WorktreeGitRunner;
 	/** Ignored content that does not keep a checkout from being archived (default {@link DEFAULT_REGENERABLE_IGNORED}). */
 	regenerableIgnored?: () => readonly string[];
@@ -155,20 +196,26 @@ export class WorktreeLifecycle {
 		return { source, commonDirectory, head };
 	}
 
-	private async clean(path: string): Promise<void> {
+	/** Throws unless only regenerable ignored content would be lost; returns the tracked paths. */
+	private async clean(path: string): Promise<string[]> {
 		// Explicit flags defeat status.showUntrackedFiles and ignored-file hiding;
 		// only ignored content matching a regenerable pattern may remain.
 		const status = await this.git(
 			["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all"],
 			path,
 		);
-		const regenerable = this.options.regenerableIgnored?.() ?? DEFAULT_REGENERABLE_IGNORED;
-		if (!classifyWorktreeStatus(status, regenerable).clean) throw new Error("dirty");
-		// Conservatively retain sparse/assume-unchanged files and all submodules.
 		const flags = await this.git(["ls-files", "-v", "-z"], path);
+		const tracked = flags
+			.split("\0")
+			.filter((entry) => entry.length > 0)
+			.map((entry) => entry.slice(2));
+		const regenerable = this.options.regenerableIgnored?.() ?? DEFAULT_REGENERABLE_IGNORED;
+		if (!classifyWorktreeStatus(status, regenerable, tracked).clean) throw new Error("dirty");
+		// Conservatively retain sparse/assume-unchanged files and all submodules.
 		if (flags.split("\0").some((entry) => entry && !entry.startsWith("H "))) throw new Error("index_flags");
 		const index = await this.git(["ls-files", "--stage", "-z"], path);
 		if (index.split("\0").some((entry) => entry.startsWith("160000 "))) throw new Error("submodule");
+		return tracked;
 	}
 
 	async archive(workspaceName: string, id: string): Promise<{ removed: true } | { removed: false; reason: string }> {
@@ -205,9 +252,8 @@ export class WorktreeLifecycle {
 					)
 				)
 					throw new Error("busy");
-				const sessionIds = [
-					...new Set([...record.sessionIds, ...(await this.options.storedSessionIds(current.workspace, record))]),
-				];
+				const storedSessions = await this.options.storedSessions(current.workspace, record);
+				const sessionIds = [...new Set([...record.sessionIds, ...storedSessions.map((session) => session.id)])];
 				// The conversation that created the checkout from elsewhere counts as one of its sessions,
 				// but is no binding: its cwd lives elsewhere, so the archived record does not bind it.
 				const holders =
@@ -233,7 +279,21 @@ export class WorktreeLifecycle {
 				removalLock = tryAcquireWorktreeLock(this.options.agentDir, record.path, false);
 				if (!removalLock) throw new Error("busy");
 				const identity = await this.identity(current.workspace, record);
-				await this.clean(record.path);
+				const tracked = await this.clean(record.path);
+				// Restore recreates only directories that hold tracked files. Keep a checkout
+				// rather than lose an existing directory a session works in.
+				for (const session of storedSessions) {
+					const directory = relative(record.path, session.cwd).split(sep).join("/");
+					if (
+						directory !== "" &&
+						directory !== ".." &&
+						!directory.startsWith("../") &&
+						!isAbsolute(directory) &&
+						existsSync(session.cwd) &&
+						!tracked.some((path) => path.startsWith(`${directory}/`))
+					)
+						throw new Error("session_directory");
+				}
 				// Merge state does not matter: the branch and this ref keep the exact commit,
 				// and resume restores the checkout at it.
 				await this.git(
@@ -302,6 +362,7 @@ export class WorktreeLifecycle {
 				"dirty",
 				"index_flags",
 				"submodule",
+				"session_directory",
 				"git_failed",
 			]);
 			const reason = error instanceof Error && allowed.has(error.message) ? error.message : "inspection_failed";

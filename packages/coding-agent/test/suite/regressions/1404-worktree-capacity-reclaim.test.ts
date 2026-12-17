@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { writeIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
 import { IrohRemoteHostStateManager } from "../../../src/core/remote/iroh/state-manager.ts";
+import { getDefaultSessionDirPath, SessionManager } from "../../../src/core/session-manager.ts";
 import { DEFAULT_REGENERABLE_IGNORED } from "../../../src/daemon/state.ts";
 import { classifyWorktreeStatus } from "../../../src/daemon/worktree-lifecycle.ts";
 import { WorktreeManager } from "../../../src/daemon/worktree-manager.ts";
@@ -37,7 +38,11 @@ async function fixture(options: { maxWorktreesPerWorkspace?: number; regenerable
 	const source = join(root, "workspace");
 	seed.copyTo(source, join(root, "remote.git"));
 	writeFileSync(join(source, ".gitignore"), "node_modules/\ndist/\n.env\n");
-	git(source, "add", ".gitignore");
+	mkdirSync(join(source, "build"));
+	writeFileSync(join(source, "build", "release.sh"), "#!/bin/sh\n");
+	mkdirSync(join(source, "packages", "build"), { recursive: true });
+	writeFileSync(join(source, "packages", "build", "package.json"), "{}\n");
+	git(source, "add", ".gitignore", "build", "packages");
 	git(source, "commit", "-m", "ignore generated output");
 	const base = git(source, "rev-parse", "HEAD");
 	const workspace = { name: "project", path: source };
@@ -81,12 +86,19 @@ async function fixture(options: { maxWorktreesPerWorkspace?: number; regenerable
 		await manager.bindSession(workspace.name, id, `session-${id}`);
 		return record;
 	};
-	return { root, source, base, workspace, agentDir, state, manager, create, createInFolder };
+	/** A stored session working in `cwd`, as a conversation opened there leaves it. */
+	const storeSession = async (cwd: string, id: string) => {
+		const session = await SessionManager.create(cwd, getDefaultSessionDirPath(agentDir), { id });
+		await session.logWriter.appendMessage({ role: "user", content: "Retained conversation", timestamp: Date.now() });
+		await session.closePersistence();
+	};
+	return { root, source, base, workspace, agentDir, state, manager, create, createInFolder, storeSession };
 }
 
 describe("#1404 regenerable ignored content", () => {
+	const status = (...entries: string[]) => entries.map((entry) => `${entry}\0`).join("");
 	const classify = (...entries: string[]) =>
-		classifyWorktreeStatus(entries.map((entry) => `${entry}\0`).join(""), DEFAULT_REGENERABLE_IGNORED);
+		classifyWorktreeStatus(status(...entries), DEFAULT_REGENERABLE_IGNORED, []);
 
 	it("treats ignored dependency and build output as clean", () => {
 		expect(classify()).toEqual({ clean: true, regenerablePaths: [] });
@@ -97,6 +109,7 @@ describe("#1404 regenerable ignored content", () => {
 				"!! packages/ai/tsconfig.build.tsbuildinfo",
 				"!! .volt/npm/package.json",
 				"!! build/DerivedData/",
+				"!! build/DerivedData",
 				"!! .husky/_/pre-commit",
 			),
 		).toEqual({
@@ -107,9 +120,44 @@ describe("#1404 regenerable ignored content", () => {
 				"packages/ai/tsconfig.build.tsbuildinfo",
 				".volt/npm/package.json",
 				"build/DerivedData/",
+				"build/DerivedData",
 				".husky/_/pre-commit",
 			],
 		});
+	});
+
+	it("covers a path inside a matching directory only when that directory holds no tracked files", () => {
+		const tracked = ["build/release.sh", "packages/build/package.json", ".husky/pre-commit"];
+		const judge = (...entries: string[]) =>
+			classifyWorktreeStatus(status(...entries), DEFAULT_REGENERABLE_IGNORED, tracked).clean;
+		expect(judge("!! build/.env")).toBe(false);
+		expect(judge("!! build/cache/")).toBe(false);
+		// A pattern that matches the path itself still covers it under a tracked folder.
+		expect(judge("!! build/node_modules/", "!! packages/build/dist/", "!! build/out.tsbuildinfo")).toBe(true);
+		expect(judge("!! .husky/_/pre-commit", "!! packages/build/node_modules/pkg/index.js")).toBe(true);
+		expect(judge("!! dist/.env")).toBe(true);
+		// The folder on a case-insensitive disk can differ in case from the index.
+		expect(
+			classifyWorktreeStatus(status("!! dist/.env"), DEFAULT_REGENERABLE_IGNORED, ["Dist/README.md"]).clean,
+		).toBe(false);
+	});
+
+	it("ignores trailing spaces in a directory pattern as Git does", () => {
+		expect(classifyWorktreeStatus(status("!! dist/", "!! out/a.js"), ["dist/ ", "out/ "], []).clean).toBe(true);
+	});
+
+	it("matches case-sensitively", () => {
+		expect(classifyWorktreeStatus(status("!! out/", "!! a/out/"), ["out/"], []).clean).toBe(true);
+		for (const entry of ["!! OUT/", "!! Out/", "!! a/OUT/x.js"])
+			expect(classifyWorktreeStatus(status(entry), ["out/"], []), entry).toEqual({
+				clean: false,
+				regenerablePaths: [],
+			});
+	});
+
+	it("blocks a path that did not decode as UTF-8", () => {
+		expect(classify("!! x\uFFFD.tsbuildinfo")).toEqual({ clean: false, regenerablePaths: [] });
+		expect(classify("!! node_modules/", "!! \uFFFD/dist/")).toEqual({ clean: false, regenerablePaths: [] });
 	});
 
 	it("blocks on any other entry", () => {
@@ -123,9 +171,10 @@ describe("#1404 regenerable ignored content", () => {
 		]) {
 			expect(classify(...entries)).toEqual({ clean: false, regenerablePaths: [] });
 		}
-		expect(classifyWorktreeStatus("!! node_modules/\0", ["/out/"]), "a configured list replaces the default").toEqual(
-			{ clean: false, regenerablePaths: [] },
-		);
+		expect(
+			classifyWorktreeStatus("!! node_modules/\0", ["/out/"], []),
+			"a configured list replaces the default",
+		).toEqual({ clean: false, regenerablePaths: [] });
 	});
 });
 
@@ -215,6 +264,86 @@ describe("#1404 worktree capacity reclamation", () => {
 		});
 		expect(existsSync(join(record.path, ".env"))).toBe(true);
 		expect(existsSync(join(record.path, "node_modules", "pkg", "index.js"))).toBe(true);
+	});
+
+	it("keeps an ignored file in a tracked folder named like build output", async () => {
+		const f = await fixture();
+		const record = await f.create("scripts");
+		writeFileSync(join(record.path, "build", ".env"), "TOKEN=irreplaceable\n");
+
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "dirty",
+		});
+		expect(await f.manager.remove(f.workspace, record.id)).toEqual({
+			ok: false,
+			error: "worktree_dirty",
+			detail: "dirty",
+		});
+		expect(existsSync(join(record.path, "build", ".env"))).toBe(true);
+		expect(await f.manager.listRecoveryCheckouts()).toEqual([]);
+	});
+
+	it("still reclaims dependency output inside a tracked folder named like build output", async () => {
+		const f = await fixture();
+		const addDependencies = (checkout: string) => {
+			mkdirSync(join(checkout, "packages", "build", "node_modules", "pkg"), { recursive: true });
+			writeFileSync(join(checkout, "packages", "build", "node_modules", "pkg", "index.js"), "\n");
+		};
+		const archived = await f.create("nested");
+		addDependencies(archived.path);
+		expect(await f.manager.archiveDisposable(f.workspace.name, archived.id)).toEqual({ removed: true });
+
+		const removed = await f.create("nested-remove");
+		addDependencies(removed.path);
+		expect(await f.manager.remove(f.workspace, removed.id)).toEqual({ ok: true });
+		const recoveries = await f.manager.listRecoveryCheckouts();
+		expect(recoveries).toHaveLength(1);
+		expect(existsSync(join(recoveries[0], "packages", "build", "package.json"))).toBe(true);
+		expect(existsSync(join(recoveries[0], "packages", "build", "node_modules"))).toBe(false);
+	});
+
+	it("keeps a checkout whose loss would remove a session's working directory", async () => {
+		const f = await fixture();
+		const record = await f.create("subfolder");
+		addGeneratedOutput(record.path);
+		const output = join(record.path, "packages", "a", "dist");
+		await f.storeSession(output, "session-in-output");
+
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		expect(existsSync(join(output, "out.js"))).toBe(true);
+		expect(await f.manager.create(f.workspace, { id: "next" })).toEqual({
+			ok: false,
+			error: "worktree_limit_reached",
+		});
+
+		// An empty folder Git does not report is lost the same way.
+		rmSync(join(record.path, "packages", "a"), { recursive: true });
+		mkdirSync(join(record.path, "scratch"));
+		await f.storeSession(join(record.path, "scratch"), "session-in-scratch");
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		expect(existsSync(join(record.path, "scratch"))).toBe(true);
+	});
+
+	it("reclaims a checkout whose sessions work in folders restore recreates", async () => {
+		const f = await fixture();
+		const record = await f.create("tracked-folder");
+		addGeneratedOutput(record.path);
+		await f.storeSession(record.path, "session-at-root");
+		await f.storeSession(join(record.path, "packages", "build"), "session-in-package");
+		// A folder that is already gone is not lost by reclamation.
+		await f.storeSession(join(record.path, "missing"), "session-in-missing");
+
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({ removed: true });
+		const restored = await f.manager.resolveSessionWorktree(f.workspace.name, "session-in-package");
+		expect(restored?.path).toBe(record.path);
+		expect(existsSync(join(record.path, "packages", "build", "package.json"))).toBe(true);
 	});
 
 	it("protects every ignored file when the configured list is empty", async () => {

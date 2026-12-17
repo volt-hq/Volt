@@ -212,14 +212,24 @@ describe("worktreeCleanup settings (§5.3)", () => {
 			{ retention: { enabled: true, ttlMs: 0 } },
 			{ retention: { enabled: true, ttlMs: -5 } },
 			{ pruneOnStart: "no" },
-			{ regenerableIgnored: "node_modules/" },
-			{ regenerableIgnored: ["node_modules/", 42] },
-			{ regenerableIgnored: ["  "] },
-			{ regenerableIgnored: ["x".repeat(257)] },
-			{ regenerableIgnored: Array.from({ length: 101 }, (_, index) => `dir-${index}/`) },
 		]) {
 			oldFile.settings.worktreeCleanup = bogus;
 			expect(parseVoltdState(JSON.parse(JSON.stringify(oldFile))).settings.worktreeCleanup).toBeUndefined();
+		}
+
+		// An invalid replacement list protects every ignored file instead of restoring the default list.
+		for (const regenerableIgnored of [
+			"node_modules/",
+			null,
+			["/out/", " "],
+			["node_modules/", 42],
+			["x".repeat(257)],
+			Array.from({ length: 101 }, (_, index) => `dir-${index}/`),
+		]) {
+			oldFile.settings.worktreeCleanup = { pruneOnStart: false, regenerableIgnored };
+			const parsed = parseVoltdState(JSON.parse(JSON.stringify(oldFile))).settings;
+			expect(parsed.worktreeCleanup).toEqual({ pruneOnStart: false, regenerableIgnored: [] });
+			expect(resolveWorktreeCleanupPolicy(parsed).regenerableIgnored).toEqual([]);
 		}
 	});
 

@@ -82,7 +82,7 @@ export interface WorktreeCleanupSettings {
 	/**
 	 * Gitignore-style patterns for ignored content that can be regenerated, so
 	 * it does not keep a checkout from being reclaimed or removed. Replaces
-	 * {@link DEFAULT_REGENERABLE_IGNORED} when set.
+	 * {@link DEFAULT_REGENERABLE_IGNORED} when set; an invalid list parses as empty.
 	 */
 	regenerableIgnored?: string[];
 }
@@ -172,17 +172,21 @@ function parseWorktreeCleanupSettings(value: unknown): WorktreeCleanupSettings |
 			? { enabled: retentionRecord.enabled, ttlMs: retentionRecord.ttlMs }
 			: undefined;
 	const pruneOnStart = typeof record.pruneOnStart === "boolean" ? record.pruneOnStart : undefined;
+	// An invalid replacement list protects every ignored file; falling back to
+	// the default list would widen what cleanup deletes.
 	const regenerableIgnored =
-		Array.isArray(record.regenerableIgnored) &&
-		record.regenerableIgnored.length <= MAX_REGENERABLE_IGNORED_PATTERNS &&
-		record.regenerableIgnored.every(
-			(pattern): pattern is string =>
-				typeof pattern === "string" &&
-				pattern.trim().length > 0 &&
-				pattern.length <= MAX_REGENERABLE_IGNORED_PATTERN_LENGTH,
-		)
-			? [...record.regenerableIgnored]
-			: undefined;
+		record.regenerableIgnored === undefined
+			? undefined
+			: Array.isArray(record.regenerableIgnored) &&
+					record.regenerableIgnored.length <= MAX_REGENERABLE_IGNORED_PATTERNS &&
+					record.regenerableIgnored.every(
+						(pattern): pattern is string =>
+							typeof pattern === "string" &&
+							pattern.trim().length > 0 &&
+							pattern.length <= MAX_REGENERABLE_IGNORED_PATTERN_LENGTH,
+					)
+				? [...record.regenerableIgnored]
+				: [];
 	if (retention === undefined && pruneOnStart === undefined && regenerableIgnored === undefined) {
 		return undefined;
 	}

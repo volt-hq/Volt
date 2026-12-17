@@ -410,11 +410,11 @@ export class WorktreeManager {
 				this.reviewSourceReservations.has(`${workspaceName}\0${id}`),
 			hasActiveSession: this.hasActiveRuntimeForSession,
 			reserveSessions: this.reserveSessionsForRemoval,
-			storedSessionIds: async (_workspace, record) => {
+			storedSessions: async (_workspace, record) => {
 				const sessionDir = getDefaultSessionDirPath(this.agentDir);
 				if (!existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))) return [];
 				const sessions = await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true });
-				return sessions.map((session) => session.id);
+				return sessions.map((session) => ({ id: session.id, cwd: session.cwdKey }));
 			},
 			regenerableIgnored: this.getRegenerableIgnoredPatterns,
 			now: this.now,
@@ -1210,6 +1210,29 @@ export class WorktreeManager {
 		return { behind: Number.parseInt(match[1], 10), ahead: Number.parseInt(match[2], 10) };
 	}
 
+	/** Classify the checkout's status for removal without force; undefined when Git cannot report it. */
+	private async classifyCheckoutStatus(
+		checkoutPath: string,
+		sourceRootPath: string,
+	): Promise<ReturnType<typeof classifyWorktreeStatus> | undefined> {
+		const status = await this.runGit(
+			["-C", checkoutPath, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching"],
+			sourceRootPath,
+		);
+		if (!status.ok) return undefined;
+		// Only an ignored entry asks which directories hold tracked files.
+		const tracked =
+			status.stdout.length === 0
+				? undefined
+				: await this.runGit(["-C", checkoutPath, "ls-files", "-z"], sourceRootPath);
+		if (tracked?.ok === false) return undefined;
+		return classifyWorktreeStatus(
+			status.stdout,
+			this.getRegenerableIgnoredPatterns(),
+			tracked?.stdout.split("\0").filter((path) => path.length > 0) ?? [],
+		);
+	}
+
 	private async hasSubmoduleData(
 		checkoutPath: string,
 		sourceRootPath: string,
@@ -1297,21 +1320,8 @@ export class WorktreeManager {
 							};
 						}
 						if (!force) {
-							const status = await this.runGit(
-								[
-									"-C",
-									record.path,
-									"--no-optional-locks",
-									"status",
-									"--porcelain=v1",
-									"-z",
-									"--ignored=matching",
-								],
-								sourceRootPath,
-							);
 							if (
-								!status.ok ||
-								!classifyWorktreeStatus(status.stdout, this.getRegenerableIgnoredPatterns()).clean ||
+								!(await this.classifyCheckoutStatus(record.path, sourceRootPath))?.clean ||
 								(await this.hasSubmoduleData(record.path, sourceRootPath))
 							) {
 								return { result: { ok: false, error: "worktree_dirty", detail: "dirty" } };
@@ -1331,25 +1341,9 @@ export class WorktreeManager {
 									record.id,
 									current.allWorktrees,
 								);
-								const finalStatus = await this.runGit(
-									[
-										"-C",
-										recoveryPath,
-										"--no-optional-locks",
-										"status",
-										"--porcelain=v1",
-										"-z",
-										"--ignored=matching",
-									],
-									sourceRootPath,
-								);
-								const finalClassification = classifyWorktreeStatus(
-									finalStatus.ok ? finalStatus.stdout : "",
-									this.getRegenerableIgnoredPatterns(),
-								);
+								const finalClassification = await this.classifyCheckoutStatus(recoveryPath, sourceRootPath);
 								if (
-									!finalStatus.ok ||
-									!finalClassification.clean ||
+									!finalClassification?.clean ||
 									(await this.hasSubmoduleData(recoveryPath, sourceRootPath))
 								) {
 									preservedRecovery = true;

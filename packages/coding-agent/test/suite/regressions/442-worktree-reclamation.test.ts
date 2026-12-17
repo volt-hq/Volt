@@ -156,7 +156,7 @@ describe("#442 worktree reclamation", () => {
 			sourcePath: async () => f.source,
 			isPreparing: () => false,
 			reserveSessions: () => () => {},
-			storedSessionIds: async () => [],
+			storedSessions: async () => [],
 			runGit: async (args, cwd, options) => {
 				if (args[0] === "worktree" && (args[1] === "move" || args[1] === "remove")) {
 					const lock = tryAcquireWorktreeLock(f.agentDir, record.path, true);
@@ -206,7 +206,7 @@ describe("#442 worktree reclamation", () => {
 				sourcePath: async () => f.source,
 				isPreparing: () => false,
 				reserveSessions: () => () => {},
-				storedSessionIds: async () => [],
+				storedSessions: async () => [],
 				runGit: async (args, cwd, options) => {
 					const result = await runPrReviewGit(args, cwd, options);
 					if (args[0] !== "worktree" || args[1] !== "list") return result;

@@ -173,7 +173,7 @@ function lifecycle(f: Awaited<ReturnType<typeof fixture>>, runGit: WorktreeGitRu
 		isPreparing: () => false,
 		hasActiveSession: () => false,
 		reserveSessions: () => () => {},
-		storedSessionIds: async () => [],
+		storedSessions: async () => [],
 		runGit,
 	});
 }

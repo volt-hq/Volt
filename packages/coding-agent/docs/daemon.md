@@ -799,16 +799,20 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   is merged: reclamation keeps the branch and its exact commit. Before refusing
   a new checkout at the 16-checkout limit, Volt also attempts reclamation
   regardless of the retention timer setting, oldest inactive checkout first.
-- The 16-checkout limit counts checkouts on disk. Archived records and records
-  whose checkout was deleted outside Volt do not count; `pruneOnStart` and
-  `volt remote worktree prune` drop the latter.
+- The 16-checkout limit counts checkouts on disk. Records whose checkout was
+  deleted outside Volt do not count; `pruneOnStart` and
+  `volt remote worktree prune` drop them. An archived record counts only while
+  it is being restored (resume reserves its place before the checkout exists)
+  or while interrupted reclamation left its checkout at the original path or a
+  quarantine path.
 - Automatic reclamation preserves branches, exact commits, session bindings,
   transcripts, and review receipts. Resume recreates the same checkout at the
   recorded commit; a moved branch or changed repository fails explicitly rather
   than redirecting the session or resetting user work. The restored checkout
   holds the tracked files only, so dependencies and build output must be set up
   again (for example `npm install`). Archived records remain listed with
-  `available:false` until restored and do not consume checkout capacity.
+  `available:false` until restored and, outside those restoring and
+  interrupted states, do not consume checkout capacity.
 - Resuming a session checks archive recovery state even when the checkout
   directory already exists. Every Volt process with a session open in a managed
   checkout (a worker, or a print, JSON, or RPC run) holds a lock on that
@@ -821,8 +825,9 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   restoration finishes after disconnect.
 - Conversations open in a worker, pending review launches, conversation
   preparations, locked checkouts, dirty/untracked files, ignored files other
-  than regenerable output, submodules, and ambiguous ownership block
-  reclamation. Adopted checkouts and older agent
+  than regenerable output, submodules, a session working directory that holds
+  no tracked files (restoring the checkout would not recreate it), and
+  ambiguous ownership block reclamation. Adopted checkouts and older agent
   records without disposable provenance are retained. Automatic cleanup never
   forces deletion or deletes branches. Reclamation and skip reasons appear in
   the audit log.
@@ -830,12 +835,17 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   during daemon startup, retaining archived records and their session bindings.
 - `regenerableIgnored`: gitignore-style patterns for ignored content that can
   be regenerated, so it neither blocks reclamation nor makes `worktree remove`
-  refuse. Setting it replaces the default list: `node_modules/`, `dist/`,
+  refuse. Patterns match case-sensitively. A pattern covers an ignored path it
+  matches itself, or one inside a directory it matches that holds no tracked
+  files: an ignored `build/.env` next to tracked build scripts still blocks.
+  Setting it replaces the default list: `node_modules/`, `dist/`,
   `build/`, `coverage/`, `.vitest/`, `.turbo/`, `.next/`, `.nuxt/`,
   `.svelte-kit/`, `.astro/`, `.parcel-cache/`, `*.tsbuildinfo`, `target/`,
   `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.build/`,
   `DerivedData/`, `/.volt/npm/`, `/.volt/git/`, `**/.husky/_/`, and
-  `.DS_Store`. An empty list protects every ignored file. Never list secrets
+  `.DS_Store`. An empty list protects every ignored file, and so does an
+  invalid one (not a list, or a blank, non-string, or over-256-character
+  pattern, or more than 100 patterns). Never list secrets
   such as `.env` or local configuration you cannot recreate.
 
 If every checkout is protected, `worktree_limit_reached` means checkout capacity,
