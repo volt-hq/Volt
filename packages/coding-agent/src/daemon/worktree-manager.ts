@@ -18,7 +18,7 @@ import {
 	SessionManager,
 	type SessionReference,
 } from "../core/session-manager.ts";
-import { SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/index.ts";
+import { acquireSharedSQLiteSessionStore, SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/index.ts";
 import { foldWorkDirectory } from "../core/work-directory.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
@@ -370,12 +370,18 @@ export function isValidGitRefSyntax(ref: string): boolean {
 	return true;
 }
 
-/** Never substitute a same-id session from another store or generation for a cleanup guard. */
-async function worktreeSessionLocation(ref: SessionReference) {
-	const location = await findStoredSessionLocation(ref.sessionDirectory, ref.sessionId);
-	if (!location || location.ref.storeId !== ref.storeId || location.ref.sessionGeneration !== ref.sessionGeneration)
-		throw new Error("session_directory");
-	return location;
+/** Only a miss in the original store confirms deletion. Check the store and row on the same lease. */
+async function worktreeSessionSummary(ref: SessionReference) {
+	if (!existsSync(join(ref.sessionDirectory, SESSION_STORE_DATABASE_FILENAME))) throw new Error("session_directory");
+	const lease = await acquireSharedSQLiteSessionStore(ref.sessionDirectory);
+	try {
+		if (lease.client.info.storeId !== ref.storeId) throw new Error("session_directory");
+		const summary = await lease.client.findSessionSummaryById(ref.sessionId);
+		if (summary && summary.sessionGeneration !== ref.sessionGeneration) throw new Error("session_directory");
+		return summary;
+	} finally {
+		await lease.release();
+	}
 }
 
 export class WorktreeManager {
@@ -422,25 +428,28 @@ export class WorktreeManager {
 			reserveSessions: this.reserveSessionsForRemoval,
 			storedSessions: async (_workspace, record) => {
 				const sessionDir = getDefaultSessionDirPath(this.agentDir);
-				const sessions = existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))
+				const sessions: Array<{ id: string; cwdKey: string }> = existsSync(
+					join(sessionDir, SESSION_STORE_DATABASE_FILENAME),
+				)
 					? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
 					: [];
-				for (const ref of record.customSessionRefs ?? []) sessions.push(await worktreeSessionLocation(ref));
+				for (const ref of record.customSessionRefs ?? []) {
+					const summary = await worktreeSessionSummary(ref);
+					if (!summary) throw new Error("session_directory");
+					sessions.push(summary);
+				}
 				// An unqualified binding might live in a custom store. Only an explicit
 				// default-store binding can be cleared by absence from the default index.
 				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
 				if (record.sessionIds.some((id) => !located.has(id))) throw new Error("session_directory");
 				return sessions.map((session) => ({ id: session.id, cwd: session.cwdKey }));
 			},
-			creatorWorkDirectory: async (sessionId, ref) => {
-				const creator = ref
-					? await worktreeSessionLocation(ref)
-					: await findStoredSessionLocation(getDefaultSessionDirPath(this.agentDir), sessionId);
-				if (!creator) return undefined;
-				const session = await SessionManager.openReadOnly(creator.ref);
+			creatorWorkDirectory: async (ref) => {
+				if (!(await worktreeSessionSummary(ref))) return undefined;
+				const session = await SessionManager.openReadOnly(ref);
 				try {
 					const recorded = foldWorkDirectory(session.getBranch());
-					return recorded?.worktreeRoot ? realpathOrResolve(recorded.path) : undefined;
+					return recorded?.worktreeRoot ? recorded.path : undefined;
 				} finally {
 					await session.closePersistence();
 				}

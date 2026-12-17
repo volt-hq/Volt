@@ -829,20 +829,22 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   no tracked files (restoring the checkout would not recreate it), and
   ambiguous ownership block reclamation. The directory check includes bound
   `--session-dir` conversations and the directory the creator selected with
-  `worktree enter` on its current branch. If a binding's store or session
-  generation cannot be verified, Volt defers reclamation. Adopted checkouts and older agent
-  records without disposable provenance are retained. Automatic cleanup never
-  forces deletion or deletes branches. Reclamation and skip reasons appear in
-  the audit log.
+  `worktree enter` on its current branch, including links in that path.
+  Volt defers reclamation when it cannot verify a binding's or creator's
+  store or session generation. Deleting a default-store TUI session or a
+  creator from its recorded store does not by itself block reclamation.
+  Adopted checkouts and older agent records without disposable provenance
+  are retained. Automatic cleanup never forces deletion or deletes branches.
+  Reclamation and skip reasons appear in the audit log.
 - `pruneOnStart` (default `true`): reconcile worktree records and checkouts
   during daemon startup, retaining archived records and their session bindings.
 - `regenerableIgnored`: gitignore-style patterns for ignored content that can
   be regenerated, so it neither blocks reclamation nor makes `worktree remove`
   refuse. Patterns match case-sensitively. A matching directory covers its
-  contents only if it holds no tracked files, nested Git checkouts, or
-  `sessions.sqlite` databases. Output inside a nested checkout also blocks cleanup. For
-  example, `build/.env` next to tracked build scripts still blocks cleanup,
-  but a separately matched `build/node_modules/` can be removed.
+  contents only if it holds no tracked files. For example, `build/.env` next
+  to tracked build scripts still blocks cleanup, but a separately matched
+  `build/node_modules/` can be removed. Nested Git checkouts and
+  `sessions.sqlite` databases anywhere in the checkout block cleanup.
   Setting it replaces the default list: `node_modules/`, `dist/`,
   `build/`, `coverage/`, `.vitest/`, `.turbo/`, `.next/`, `.nuxt/`,
   `.svelte-kit/`, `.astro/`, `.parcel-cache/`, `*.tsbuildinfo`, `target/`,
@@ -852,8 +854,11 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   invalid one (not a list, more than 100 patterns, or a blank, non-string,
   multiline, negated, or over-256-character pattern). A `!` exception such
   as `!dist/keep.txt` protects **all** ignored files because Git can report
-  the entire directory as one entry. Never list secrets
-  such as `.env` or local configuration you cannot recreate.
+  the entire directory as one entry. The same protection applies to unsupported
+  patterns: bracket expressions, repeated `/`, spaces before `/`, whitespace
+  other than spaces, and backslash escapes except a leading `\!` or `\#`.
+  A list using `?` never authorizes removal of a non-ASCII path. Never list
+  secrets such as `.env` or local configuration you cannot recreate.
 
 If every checkout is protected, `worktree_limit_reached` means checkout capacity,
 not a GitHub-access problem. Finish active sessions, inspect

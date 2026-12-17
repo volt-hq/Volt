@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, readlink, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import ignore from "ignore";
 import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
@@ -43,10 +43,22 @@ export function classifyWorktreeStatus(
 	trackedPaths: readonly string[],
 ): { clean: boolean; regenerablePaths: string[] } {
 	// Git can collapse an ignored directory into one entry, hiding exceptions
-	// below it. Treat a list containing negation as no allowance, never as a
-	// broader positive match. An escaped literal `\!` is still a valid pattern.
-	if (statusOutput && regenerablePatterns.some((pattern) => /^!|[\r\n]/.test(pattern)))
-		return { clean: false, regenerablePaths: [] };
+	// below it. Fail closed on negation and on syntax `ignore` interprets
+	// differently from Git (notably [!x], escapes and trailing whitespace).
+	if (!statusOutput) return { clean: true, regenerablePaths: [] };
+	for (const pattern of regenerablePatterns) {
+		if (
+			pattern.startsWith("!") ||
+			pattern.includes("[") ||
+			pattern.includes("//") ||
+			pattern.includes(" /") ||
+			pattern.replace(/^\\[!#]/, "").includes("\\") ||
+			/[^\S ]|\0/.test(pattern)
+		)
+			return { clean: false, regenerablePaths: [] };
+	}
+	// Git's `?` consumes one byte, not a JavaScript UTF-16 code unit.
+	const singleByteWildcard = regenerablePatterns.some((pattern) => pattern.includes("?"));
 	// `ignore` judges a path through its ancestors first; the trailing `!*/`
 	// re-includes every directory so only the tested path's own match counts.
 	// A directory is tested in file form against patterns without their
@@ -88,7 +100,11 @@ export function classifyWorktreeStatus(
 		try {
 			// Git reports raw path bytes and the runner decodes them as UTF-8: a
 			// replacement character may stand for bytes naming a different file.
-			regenerable = path !== undefined && !path.includes("\uFFFD") && covered(path);
+			regenerable =
+				path !== undefined &&
+				!path.includes("\uFFFD") &&
+				(!singleByteWildcard || Buffer.byteLength(path) === path.length) &&
+				covered(path);
 		} catch {
 			// A path the matcher cannot judge (absolute, `..`) is never regenerable.
 		}
@@ -98,7 +114,7 @@ export function classifyWorktreeStatus(
 	return { clean: true, regenerablePaths };
 }
 
-/** Git may follow a replaced checkout or collapse a nested repository into one ignored directory. */
+/** Inspect the entire checkout, not just the ignored output Git happened to report. */
 export async function checkRegenerableOutput(
 	checkoutPath: string,
 	paths: readonly string[],
@@ -108,41 +124,44 @@ export async function checkRegenerableOutput(
 	try {
 		const original = lstatSync(checkoutPath, { bigint: true });
 		if (!original.isDirectory() || realpathSync.native(checkoutPath) !== checkoutPath) return false;
-		if (paths.length === 0) return true;
 		// Keep inspection and deletion relative to the same directory handle.
 		// Even a parent swapped after lstat cannot route removal outside it.
 		root = new WorkspaceRoot(checkoutPath);
 		const current = lstatSync(checkoutPath, { bigint: true });
 		if (current.dev !== original.dev || current.ino !== original.ino || !current.isDirectory()) return false;
-		const directories: string[] = [];
 		const targets: string[] = [];
 		const parents = new Set<string>();
 		for (const path of paths) {
 			const target = path.replace(/\/$/, "");
 			if (target.split("/").some((part) => part.toLowerCase() === ".git")) return false;
 			if (posix.basename(target).toLowerCase() === SESSION_STORE_DATABASE_FILENAME) return false;
-			// Git can report only the output below a nested checkout whose own
-			// files match the outer index. Check each parent up to the outer root.
+			// A reported path must not cross a link, even one inside the checkout.
 			for (let end = target.indexOf("/"); end !== -1; end = target.indexOf("/", end + 1)) {
 				const parent = target.slice(0, end);
 				if (parents.has(parent)) continue;
 				if ((await root.lstat(parent)).type !== "directory") return false;
-				if ((await root.readDirectory(parent)).some((entry) => entry.name.toLowerCase() === ".git")) return false;
 				parents.add(parent);
 			}
 			const { type } = await root.lstat(target);
 			if (path.endsWith("/") !== (type === "directory")) return false;
-			if (type === "directory") directories.push(target);
 			targets.push(target);
 		}
-		// A linked checkout has a .git file; an independent repository has a
-		// .git directory. Do not descend through dependency links.
+		// Even a status-clean tracked directory can hide independent local history.
+		// Only the outer worktree's .git file is expected. Never follow links.
+		const directories = ["."];
+		const checkout = root;
 		while (directories.length) {
-			const directory = directories.pop()!;
-			for (const entry of await root.readDirectory(directory)) {
-				const name = entry.name.toLowerCase();
-				if (name === ".git" || name === SESSION_STORE_DATABASE_FILENAME) return false;
-				if (entry.type === "directory") directories.push(`${directory}/${entry.name}`);
+			// Bound concurrent native reads without serializing a whole dependency tree.
+			const batch = directories.splice(-8);
+			const listings = await Promise.all(batch.map((directory) => checkout.readDirectory(directory)));
+			for (const [index, entries] of listings.entries()) {
+				const directory = batch[index];
+				for (const entry of entries) {
+					if (directory === "." && entry.name === ".git" && entry.type === "file") continue;
+					const name = entry.name.toLowerCase();
+					if (name === ".git" || name === SESSION_STORE_DATABASE_FILENAME) return false;
+					if (entry.type === "directory") directories.push(posix.join(directory, entry.name));
+				}
 			}
 		}
 		// Validate the entire set before stripping anything from recovery.
@@ -172,10 +191,9 @@ export interface WorktreeLifecycleOptions {
 		workspace: IrohRemoteWorkspace,
 		record: IrohRemoteWorkspaceWorktree,
 	): Promise<Array<{ id: string; cwd: string }>>;
-	/** The creator's active branch can point into the checkout without binding the session to it. */
+	/** The named path on the creator's active branch, even when the session is bound elsewhere. */
 	creatorWorkDirectory?: (
-		sessionId: string,
-		ref: IrohRemoteWorkspaceWorktree["createdBySessionRef"],
+		ref: NonNullable<IrohRemoteWorkspaceWorktree["createdBySessionRef"]>,
 	) => Promise<string | undefined>;
 	runGit?: WorktreeGitRunner;
 	/** Ignored content that does not keep a checkout from being archived (default {@link DEFAULT_REGENERABLE_IGNORED}). */
@@ -284,12 +302,12 @@ export class WorktreeLifecycle {
 			.map((entry) => entry.slice(2));
 		const regenerable = this.options.regenerableIgnored?.() ?? DEFAULT_REGENERABLE_IGNORED;
 		const classification = classifyWorktreeStatus(status, regenerable, tracked);
-		if (!classification.clean || !(await checkRegenerableOutput(path, classification.regenerablePaths)))
-			throw new Error("dirty");
+		if (!classification.clean) throw new Error("dirty");
 		// Conservatively retain sparse/assume-unchanged files and all submodules.
 		if (flags.split("\0").some((entry) => entry && !entry.startsWith("H "))) throw new Error("index_flags");
 		const index = await this.git(["ls-files", "--stage", "-z"], path);
 		if (index.split("\0").some((entry) => entry.startsWith("160000 "))) throw new Error("submodule");
+		if (!(await checkRegenerableOutput(path, classification.regenerablePaths))) throw new Error("dirty");
 		return tracked;
 	}
 
@@ -358,24 +376,37 @@ export class WorktreeLifecycle {
 				// Restore recreates only directories that hold tracked files. Keep a checkout
 				// rather than lose an existing directory a session works in.
 				const directories = new Set(storedSessions.map((session) => session.cwd));
-				if (record.createdBySessionId) {
-					const cwd = await this.options.creatorWorkDirectory?.(
-						record.createdBySessionId,
-						record.createdBySessionRef,
-					);
-					if (cwd) directories.add(cwd);
+				if (record.createdBySessionId !== undefined) {
+					// An ID alone can name a different conversation in the default store.
+					const ref = record.createdBySessionRef;
+					if (!ref || ref.sessionId !== record.createdBySessionId || !this.options.creatorWorkDirectory)
+						throw new Error("session_directory");
+					const cwd = await this.options.creatorWorkDirectory(ref);
+					if (cwd && existsSync(cwd)) {
+						// Resume needs the link it entered as well as its target. A Windows
+						// case-only spelling is the same path; check its on-disk casing once.
+						const target = await realpath(cwd);
+						directories.add(target);
+						if (relative(cwd, target) !== "") directories.add(cwd);
+					}
 				}
 				for (const cwd of directories) {
 					const directory = relative(record.path, cwd).split(sep).join("/");
 					if (
-						directory !== "" &&
-						directory !== ".." &&
-						!directory.startsWith("../") &&
-						!isAbsolute(directory) &&
-						existsSync(cwd) &&
-						!tracked.some((path) => path.startsWith(`${directory}/`))
+						!directory ||
+						directory === ".." ||
+						directory.startsWith("../") ||
+						isAbsolute(directory) ||
+						!existsSync(cwd)
 					)
-						throw new Error("session_directory");
+						continue;
+					if (tracked.some((path) => path.startsWith(`${directory}/`))) continue;
+					// Git also recreates tracked directory symlinks. Check each hop so
+					// a tracked link through an ignored link does not hide a lost path.
+					const link = tracked.find((path) => path === directory || directory.startsWith(`${path}/`));
+					if (!link) throw new Error("session_directory");
+					const path = join(record.path, link);
+					directories.add(resolve(dirname(path), await readlink(path), directory.slice(link.length + 1)));
 				}
 				// Merge state does not matter: the branch and this ref keep the exact commit,
 				// and resume restores the checkout at it.

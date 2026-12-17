@@ -12,6 +12,8 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { openDaemonConversation } from "../../../src/client/daemon-conversation.ts";
+import { ProtocolClient } from "../../../src/client/protocol-client.ts";
 import { IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { writeIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
 import { IrohRemoteHostStateManager } from "../../../src/core/remote/iroh/state-manager.ts";
@@ -25,6 +27,7 @@ import {
 	WorktreeManager,
 } from "../../../src/daemon/worktree-manager.ts";
 import { createIrohRemoteHostStateFixture } from "../../utilities/iroh-host-state.ts";
+import { createDaemonHarness } from "../daemon-harness.ts";
 import { createHarness } from "../harness.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
 
@@ -176,6 +179,19 @@ describe("#1404 regenerable ignored content", () => {
 				regenerablePaths: [],
 			});
 		}
+	});
+
+	it("never broadens Git's byte or escape semantics into cleanup permission", () => {
+		for (const [pattern, path] of [
+			["cache-[!x]/", "cache-x/"],
+			["cache-?/", "cache-é/"],
+			["cache-\\?/", "cache-x/"],
+			["cache/\t", "cache/"],
+			["cache /", "cache/"],
+		]) {
+			expect(classifyWorktreeStatus(status(`!! ${path}`), [pattern], []).clean, pattern).toBe(false);
+		}
+		expect(classifyWorktreeStatus(status("!! !cache/"), ["\\!cache/"], []).clean).toBe(true);
 	});
 
 	it("ignores trailing spaces in a directory pattern as Git does", () => {
@@ -343,6 +359,34 @@ describe("#1404 worktree capacity reclamation", () => {
 		expect(readFileSync(join(nested, "notes"), "utf8")).toBe("uncommitted");
 	});
 
+	it.each([false, true])("keeps nested history in a tracked sibling (generated output: %s)", async (built) => {
+		const f = await fixture();
+		const record = await f.create("sibling");
+		const nested = join(record.path, "packages", "build");
+		git(nested, "init");
+		git(nested, "add", "package.json");
+		git(
+			nested,
+			"-c",
+			"user.name=Test",
+			"-c",
+			"user.email=test@example.test",
+			"commit",
+			"--no-gpg-sign",
+			"-m",
+			"local",
+		);
+		const head = git(nested, "rev-parse", "HEAD");
+		if (built) addGeneratedOutput(record.path);
+		expect(git(record.path, "status", "--porcelain", "--ignored=matching")).not.toContain("packages/build");
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "dirty",
+		});
+		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
+		expect(git(nested, "rev-parse", "HEAD")).toBe(head);
+	});
+
 	it("protects a nested checkout above separately reported output", async () => {
 		const f = await fixture();
 		const record = await f.create("tracked-parent");
@@ -370,6 +414,22 @@ describe("#1404 worktree capacity reclamation", () => {
 		});
 		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
 		expect(readFileSync(join(record.path, "dist", "keep.txt"), "utf8")).toBe("keep");
+	});
+
+	it("does not strip a directory excluded by a negated Git character class", async () => {
+		const f = await fixture({ regenerableIgnored: ["cache-[!x]/"] });
+		writeFileSync(join(f.source, ".git", "info", "exclude"), "cache-x/\n");
+		const record = await f.create("cache");
+		mkdirSync(join(record.path, "cache-x"));
+		const keep = join(record.path, "cache-x", "keep");
+		writeFileSync(keep, "local");
+		expect(git(record.path, "status", "--porcelain", "--ignored=matching")).toBe("!! cache-x/");
+		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "dirty",
+		});
+		expect(readFileSync(keep, "utf8")).toBe("local");
 	});
 
 	it("keeps a checkout whose ignored files are not regenerable", async () => {
@@ -456,6 +516,168 @@ describe("#1404 worktree capacity reclamation", () => {
 		expect(existsSync(join(record.path, "scratch"))).toBe(true);
 	});
 
+	it("reclaims a checkout after deleting a TUI conversation created in the default store", async () => {
+		const daemon = await createDaemonHarness();
+		cleanups.push(() => daemon.dispose());
+		const { agentDir, stateManager, auditLogger } = daemon.services;
+		seed.copyTo(daemon.workspacePath, join(agentDir, "remote.git"));
+		const workspace = { name: daemon.workspaceName, path: daemon.workspacePath };
+		const manager = new WorktreeManager({
+			agentDir,
+			stateManager,
+			auditLogger,
+			reserveSessionsForRemoval: () => () => {},
+		});
+		const created = await manager.create(workspace, { id: "tui" });
+		if (!created.ok) throw new Error(created.error);
+		const { opened, transport } = await openDaemonConversation(await daemon.connect("tui"), {
+			target: { kind: "new" },
+			spawn: { env: {}, config: {}, cwd: created.worktree.path, persist: true, session: {} },
+			clientKey: "worktree-tui",
+		});
+		const client = new ProtocolClient({ followMoves: "reconnect" });
+		await client.connect(transport);
+		await client.stop();
+		await daemon.workers.stopAll();
+		const ref = await SessionManager.findForResume(getDefaultSessionDirPath(agentDir), opened.sessionId);
+		expect(await SessionManager.delete(ref!)).toBe(true);
+		expect(await stateManager.findWorktreeForSession(workspace.name, opened.sessionId)).toMatchObject({
+			defaultSessionIds: [opened.sessionId],
+		});
+		expect(await manager.archiveDisposable(workspace.name, "tui")).toEqual({ removed: true });
+	});
+
+	it("does not infer an ID-only creator's store from either a default miss or a same-ID hit", async () => {
+		const f = await fixture();
+		const creator = await SessionManager.create(f.source, join(f.root, "custom"));
+		const createdBySessionId = creator.getSessionId();
+		const created = await f.manager.create(f.workspace, { id: "unknown", createdBySessionId });
+		if (!created.ok) throw new Error(created.error);
+		const { id, path } = created.worktree;
+		const output = join(path, "dist");
+		mkdirSync(output);
+		await creator.logWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, {
+			managed: true,
+			worktreeRoot: path,
+			worktreeId: id,
+			path: output,
+		});
+		await creator.closePersistence();
+		const blocked = { removed: false, reason: "session_directory" };
+		expect(await f.manager.archiveDisposable(f.workspace.name, id)).toEqual(blocked);
+		await f.storeSession(f.source, createdBySessionId);
+		expect(await f.manager.archiveDisposable(f.workspace.name, id)).toEqual(blocked);
+		expect(existsSync(output)).toBe(true);
+	});
+
+	it.each(["default", "custom"])("frees capacity after confirmed deletion of a %s-store creator", async (store) => {
+		const f = await fixture();
+		const dir = store === "default" ? getDefaultSessionDirPath(f.agentDir) : join(f.root, "custom");
+		const creator = await SessionManager.create(f.source, dir);
+		const ref = creator.getSessionRef()!;
+		await creator.closePersistence();
+		const created = await f.manager.create(f.workspace, {
+			id: "deleted",
+			createdBySessionId: ref.sessionId,
+			createdBySessionRef: ref,
+		});
+		if (!created.ok) throw new Error(created.error);
+		expect(await SessionManager.delete(ref)).toBe(true);
+		expect(await f.manager.create(f.workspace, { id: "next" })).toMatchObject({ ok: true });
+		expect(existsSync(created.worktree.path)).toBe(false);
+	});
+
+	it("does not mistake a missing store, a different store or a replacement creator for deletion", async () => {
+		const f = await fixture();
+		const store = join(f.root, "custom");
+		const creator = await SessionManager.create(f.source, store);
+		const ref = creator.getSessionRef()!;
+		await creator.closePersistence();
+		const created = await f.manager.create(f.workspace, {
+			id: "replaced",
+			createdBySessionId: ref.sessionId,
+			createdBySessionRef: ref,
+		});
+		if (!created.ok) throw new Error(created.error);
+		const blocked = { removed: false, reason: "session_directory" };
+		renameSync(store, `${store}-original`);
+		expect(await f.manager.archiveDisposable(f.workspace.name, "replaced")).toEqual(blocked);
+		expect(existsSync(store)).toBe(false);
+		const other = await SessionManager.create(f.source, store);
+		await other.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, "replaced")).toEqual(blocked);
+		renameSync(store, `${store}-other`);
+		renameSync(`${store}-original`, store);
+		await SessionManager.delete(ref);
+		const replacement = await SessionManager.create(f.source, store, { id: ref.sessionId });
+		await replacement.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, "replaced")).toEqual(blocked);
+		expect(existsSync(created.worktree.path)).toBe(true);
+	});
+
+	it("keeps the creator's ignored link to a tracked package until it enters the package directly", async () => {
+		const f = await fixture();
+		const creator = await SessionManager.create(f.source, getDefaultSessionDirPath(f.agentDir));
+		const ref = creator.getSessionRef()!;
+		const created = await f.manager.create(f.workspace, {
+			id: "link",
+			createdBySessionId: ref.sessionId,
+			createdBySessionRef: ref,
+		});
+		if (!created.ok) throw new Error(created.error);
+		const { id, path } = created.worktree;
+		const named = join(path, "node_modules", "pkg");
+		mkdirSync(join(path, "node_modules"));
+		symlinkSync("../packages/build", named, "dir");
+		const move = { managed: true, worktreeRoot: path, worktreeId: id };
+		await creator.logWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, { ...move, path: named });
+		await creator.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, id)).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		expect(existsSync(join(named, "package.json"))).toBe(true);
+		// A different case spelling on Windows, unlike the link, survives restoration.
+		const target = join(path, process.platform === "win32" ? "PACKAGES" : "packages", "build");
+		expect(realpathSync.native(target)).toBe(realpathSync.native(named));
+		const resumed = await SessionManager.open(ref);
+		await resumed.logWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, { ...move, path: target });
+		await resumed.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, id)).toEqual({ removed: true });
+		const release = await f.manager.acquireLocalSessionWorktree(f.workspace.name, ref, target);
+		release();
+		expect(existsSync(join(target, "package.json"))).toBe(true);
+	});
+
+	it("restores a creator's path through a tracked link to a tracked directory", async () => {
+		const f = await fixture();
+		const creator = await SessionManager.create(f.source, getDefaultSessionDirPath(f.agentDir));
+		const ref = creator.getSessionRef()!;
+		const created = await f.manager.create(f.workspace, {
+			id: "tracked-link",
+			createdBySessionId: ref.sessionId,
+			createdBySessionRef: ref,
+		});
+		if (!created.ok) throw new Error(created.error);
+		const { id, path } = created.worktree;
+		git(path, "config", "core.symlinks", "true");
+		symlinkSync("packages", join(path, "alias"), "dir");
+		git(path, "add", "alias");
+		git(path, "commit", "-m", "track package alias");
+		const named = join(path, "alias", "build");
+		await creator.logWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, {
+			managed: true,
+			worktreeRoot: path,
+			worktreeId: id,
+			path: named,
+		});
+		await creator.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, id)).toEqual({ removed: true });
+		const release = await f.manager.acquireLocalSessionWorktree(f.workspace.name, ref, named);
+		release();
+		expect(existsSync(join(named, "package.json"))).toBe(true);
+	});
+
 	it.each(["default", "custom"])("protects the %s-store creator's active branch without binding it", async (store) => {
 		const f = await fixture();
 		const creator = await SessionManager.create(
@@ -467,7 +689,7 @@ describe("#1404 worktree capacity reclamation", () => {
 		const created = await f.manager.create(f.workspace, {
 			id: "visited",
 			createdBySessionId: ref.sessionId,
-			...(store === "custom" ? { createdBySessionRef: ref } : {}),
+			createdBySessionRef: ref,
 		});
 		if (!created.ok) throw new Error(created.error);
 		const { path, id } = created.worktree;

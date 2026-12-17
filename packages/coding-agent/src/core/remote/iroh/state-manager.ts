@@ -365,6 +365,7 @@ export class IrohRemoteHostStateManager {
 		workspaceName: string,
 		worktreeId: string,
 		session: string | SessionReference,
+		defaultSessionDir?: string,
 	): Promise<void> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
@@ -373,7 +374,14 @@ export class IrohRemoteHostStateManager {
 			);
 			if (!worktree) return;
 			const sessionId = typeof session === "string" ? session : session.sessionId;
-			if (typeof session !== "string") {
+			// A reference can qualify an earlier ID-only binding. A bare ID alone
+			// never establishes which store the conversation came from.
+			if (typeof session === "string") {
+				if (worktree.sessionIds.includes(sessionId)) return;
+			} else if (session.sessionDirectory === defaultSessionDir) {
+				if (worktree.defaultSessionIds?.includes(sessionId)) return;
+				worktree.defaultSessionIds = [...(worktree.defaultSessionIds ?? []), sessionId];
+			} else {
 				const refs = worktree.customSessionRefs ?? [];
 				if (
 					refs.some(
@@ -389,7 +397,7 @@ export class IrohRemoteHostStateManager {
 					...refs.filter((ref) => ref.sessionId !== sessionId || ref.storeId !== session.storeId),
 					session,
 				];
-			} else if (worktree.sessionIds.includes(sessionId)) return;
+			}
 			if (!worktree.sessionIds.includes(sessionId)) worktree.sessionIds.push(sessionId);
 			await this.saveUnlocked(state);
 		});

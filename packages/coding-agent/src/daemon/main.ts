@@ -556,11 +556,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			return true;
 		},
 		bindWorktreeSession: (workspaceName, worktreeId, ref) =>
-			stateManager.bindWorktreeSession(
-				workspaceName,
-				worktreeId,
-				ref.sessionDirectory === workspaceSessions.sessionDir ? ref.sessionId : ref,
-			),
+			stateManager.bindWorktreeSession(workspaceName, worktreeId, ref, workspaceSessions.sessionDir),
 		sendTo: (connectionId, event) => controlServer?.sendTo(connectionId, event) ?? false,
 		audit: (event) => void auditLogger.log(event).catch(() => {}),
 	});
