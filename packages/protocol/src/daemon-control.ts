@@ -33,6 +33,7 @@ import {
 	IrohRemoteHelloSchema,
 	IrohRemoteRelayModeSchema,
 } from "./remote-handshake.ts";
+import { RpcSessionCheckoutContextSchema, RpcSessionWorktreeSchema } from "./session.ts";
 import { RPC_GIT_CONTEXT_OID_PATTERN, RPC_WIRE_MAX_SAFE_INTEGER } from "./wire-limits.ts";
 import { IrohRemoteWorkspaceMetadataSnapshotSchema } from "./workspace.ts";
 
@@ -853,8 +854,10 @@ export const CONTROL_REQUEST_SCHEMAS = {
 			Type.Object(
 				{
 					repository: codePoints(1, 256, SINGLE_LINE),
-					branch: codePoints(1, 1024, SINGLE_LINE),
-					headOid: Type.String({ pattern: RPC_GIT_CONTEXT_OID_PATTERN }),
+					/** Present only while working away from the session's starting directory. */
+					worktree: Type.Optional(RpcSessionWorktreeSchema),
+					branch: RpcSessionCheckoutContextSchema.properties.branch,
+					headOid: Type.Union([Type.String({ pattern: RPC_GIT_CONTEXT_OID_PATTERN }), Type.Null()]),
 					baseRef: Type.Optional(codePoints(0, 1024, SINGLE_LINE)),
 				},
 				closed,

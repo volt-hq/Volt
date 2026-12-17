@@ -1907,6 +1907,7 @@ describe("remote intent services over protocol frames", () => {
 			sessionId,
 			startingGitContext: null,
 			changeContext: null,
+			checkoutContext: null,
 			runtime: null,
 		});
 		const answers: IrohRemoteSessionContext[][] = [

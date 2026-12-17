@@ -1,14 +1,12 @@
 import { Buffer } from "node:buffer";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { realpath, stat } from "node:fs/promises";
 import type { Socket } from "node:net";
-import { join, relative, sep } from "node:path";
+import { join } from "node:path";
 import type { ControlRelayFrame, ControlRelayOutcome, RpcRelayAccessClaim } from "@hansjm10/volt-protocol";
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
-import { discoverGitWorktree } from "../core/git-repository.ts";
 import { ModelRegistry } from "../core/model-registry.ts";
 import { intentRegistry } from "../core/protocol/intents/index.ts";
 import { type IntentContext, IntentRejectedError, WorkspaceIntentError } from "../core/protocol/intents/types.ts";
@@ -96,6 +94,7 @@ import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-
 import { SettingsManager } from "../core/settings-manager.ts";
 import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/runtime.ts";
 import { ProjectTrustStore } from "../core/trust-manager.ts";
+import { type CheckoutPlacement, currentCheckoutReview, resolveCheckoutPlacement } from "./checkout-placement.ts";
 import {
 	type ControlRelayCredentialStatus,
 	type ControlRequest,
@@ -193,7 +192,7 @@ import {
 	WorkerOpenError,
 	type WorkerRegistry,
 } from "./worker-registry.ts";
-import { isPathInside, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
+import type { WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import type { SessionPlacement, WorkspaceSession } from "./workspace-sessions.ts";
 import {
 	getConversationProject,
@@ -1405,27 +1404,12 @@ class IrohDaemonService {
 			connection.send({ type: "error", id: request.id, code: "not_found", message: "session not found" });
 			return;
 		}
-		const sessionCwd = stored.cwd;
-		// The worktree it is bound to, else the one its directory is in.
-		const worktree =
-			state.worktrees.find(
-				(candidate) =>
-					candidate.workspaceName === request.workspaceName && candidate.sessionIds.includes(request.sessionId),
-			) ?? stored.placement.worktree;
-		let runtimeDirectory: WorkspaceDirectoryResolution;
+		let checkout: CheckoutPlacement | null;
 		try {
-			const rootPath = await realpath(worktree?.path ?? workspace.path);
-			const absolutePath = await realpath(sessionCwd);
-			if (!isPathInside(rootPath, absolutePath) || !(await stat(absolutePath)).isDirectory()) {
-				throw new Error("session working directory escaped its workspace");
-			}
-			const relativePath = relative(rootPath, absolutePath).split(sep).join("/");
-			runtimeDirectory = {
-				absolutePath,
-				...(relativePath.length === 0 ? {} : { relativePath }),
-			};
+			checkout = await resolveCheckoutPlacement(stored, request.gitContext.worktree, state.worktrees);
 		} catch {
 			if (await finishIfSuperseded()) return;
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({
 				type: "error",
 				id: request.id,
@@ -1435,8 +1419,8 @@ class IrohDaemonService {
 			return;
 		}
 		if (await finishIfSuperseded()) return;
-		const location = discoverGitWorktree(runtimeDirectory.absolutePath);
-		if (!location) {
+		if (!checkout) {
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "not_git", message: "session is not in Git" });
 			return;
 		}
@@ -1448,28 +1432,40 @@ class IrohDaemonService {
 		const currentGeneration = currentState.workspaceGenerations.find(
 			(candidate) => candidate.workspaceName === request.workspaceName,
 		)?.generation;
-		if (!assertHosted() || !currentWorkspace || currentGeneration !== workspaceGeneration) {
+		const currentWorktree = currentState.worktrees.find(
+			(record) =>
+				record.workspaceName === request.workspaceName &&
+				record.id === checkout.worktree.id &&
+				record.path === checkout.managedPath,
+		);
+		if (
+			!assertHosted() ||
+			!currentWorkspace ||
+			currentGeneration !== workspaceGeneration ||
+			(checkout.worktree.id !== undefined && !currentWorktree)
+		) {
 			await this.retireTuiChangeAuthorityClaim(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "authority_changed", message: "authority changed" });
 			return;
 		}
+		const home = stored.placement.worktree;
+		const review = currentCheckoutReview(stored, workspaceGeneration, currentWorktree, checkout, request.gitContext);
 		void this.services.changes
 			.observe(
 				{
 					workspaceName: request.workspaceName,
 					workspaceGeneration,
 					sessionId: request.sessionId,
-					cwd: runtimeDirectory.absolutePath,
-					commonGitDir: location.commonGitDir,
-					repositoryDisplayName: request.gitContext.repository,
+					cwd: checkout.cwd,
+					commonGitDir: checkout.commonGitDir,
+					repositoryDisplayName: checkout.repositoryDisplayName,
+					worktree: checkout.worktree,
+					...(review === undefined ? {} : { review }),
 					branch: request.gitContext.branch,
 					headOid: request.gitContext.headOid,
 					trusted: resolveIrohRemoteWorkspaceProjectTrusted(currentWorkspace, {
-						resourcesRoot: getConversationProject(
-							currentWorkspace,
-							worktree,
-							worktree?.path ?? currentWorkspace.path,
-						).projectCwd,
+						resourcesRoot: getConversationProject(currentWorkspace, home, home?.path ?? currentWorkspace.path)
+							.projectCwd,
 						trustStore: this.trustStore,
 					}),
 					...(request.gitContext.baseRef === undefined ? {} : { baseBranches: [request.gitContext.baseRef] }),
@@ -3585,6 +3581,14 @@ class IrohDaemonService {
 				authorization.workspaceGeneration === undefined
 					? undefined
 					: this.services.changes.getChangeContext(
+							authorization.workspace.name,
+							authorization.workspaceGeneration,
+							sessionId,
+						),
+			getCheckoutContext: (sessionId) =>
+				authorization.workspaceGeneration === undefined
+					? undefined
+					: this.services.changes.getCheckoutContext(
 							authorization.workspace.name,
 							authorization.workspaceGeneration,
 							sessionId,

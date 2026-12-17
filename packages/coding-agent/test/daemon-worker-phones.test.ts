@@ -56,8 +56,8 @@ async function attach(
 }
 
 /** A stored session of the harness's workspace with a prompt in it, so the `sessions` query lists it. */
-async function listedSession(harness: DaemonHarness): Promise<SessionReference> {
-	const manager = await SessionManager.create(harness.workspacePath, getDefaultSessionDir(harness.agentDir));
+async function listedSession(harness: DaemonHarness, cwd = harness.workspacePath): Promise<SessionReference> {
+	const manager = await SessionManager.create(cwd, getDefaultSessionDir(harness.agentDir));
 	await manager.logWriter.appendMessage({ role: "user", content: "listed", timestamp: Date.now() });
 	const ref = manager.getSessionRef();
 	await manager.closePersistence();
@@ -175,6 +175,44 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		await expect
 			.poll(() => harness.services.workers.runtimeStates(harness.workspaceName))
 			.toEqual(new Map([[ref.sessionId, { runtimeState: "detached", runtimeActivity: "idle" }]]));
+	}, 60_000);
+
+	it("reports the worker's checkout while attached and in the background, then clears it when hosting ends", async () => {
+		const harness = await startHarness();
+		// An unborn repository nested in the registered workspace: no remote or provider is needed.
+		const root = join(harness.workspacePath, "project");
+		mkdirSync(join(root, ".git", "objects"), { recursive: true });
+		mkdirSync(join(root, ".git", "refs", "heads"), { recursive: true });
+		writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/first-branch\n");
+		mkdirSync(join(root, "src"));
+		const { sessionId } = await listedSession(harness, join(root, "src"));
+		const paired = await pair(harness);
+		const { stream } = await attach(paired, sessionId);
+		const discovery = await paired.openWorkspace("workspaceDiscovery", "session_contexts");
+		const phone = discovery.phone!;
+		await phone.hello();
+		const query = () => phone.query("session_contexts", { sessionIds: [sessionId] });
+		const checkoutContext = {
+			workspaceName: harness.workspaceName,
+			repository: "project",
+			worktree: { name: "project" },
+			branch: "first-branch",
+			pullRequest: null,
+		};
+		await expect.poll(query, { timeout: 10_000 }).toMatchObject({
+			type: "result",
+			data: { contexts: [{ sessionId, checkoutContext, runtime: { state: "attached" } }] },
+		});
+		await stream.close();
+		await expect.poll(query, { timeout: 10_000 }).toMatchObject({
+			type: "result",
+			data: { contexts: [{ sessionId, checkoutContext, runtime: { state: "detached" } }] },
+		});
+		await harness.workers.closeConversation(harness.workspaceName, sessionId, "authority");
+		expect(await query()).toMatchObject({
+			type: "result",
+			data: { contexts: [{ sessionId, checkoutContext: null, runtime: null }] },
+		});
 	}, 60_000);
 
 	it("lists whether each session a worker hosts runs, as its worker last reported it", async () => {
@@ -718,7 +756,23 @@ describe("change observation from workers", () => {
 		// The workspace is a Git checkout: its conversations' observations associate with it.
 		mkdirSync(join(harness.workspacePath, ".git"), { recursive: true });
 		writeFileSync(join(harness.workspacePath, ".git", "HEAD"), "ref: refs/heads/main\n");
+		// Keep discovery offline via project trust, including after a managed move.
+		writeFileSync(join(harness.workspacePath, ".mcp.json"), "{}");
 		const ref = await harness.createSession();
+		// The session created this checkout; until it moves, its stored directory is still home.
+		const path = join(harness.workspacePath, "linked");
+		mkdirSync(join(path, ".git"), { recursive: true });
+		writeFileSync(join(path, ".git", "HEAD"), "ref: refs/heads/feature/replacement\n");
+		writeFileSync(join(path, ".git", "commondir"), "../../.git\n");
+		await harness.services.stateManager.upsertWorktree({
+			workspaceName: harness.workspaceName,
+			id: "topic",
+			path,
+			branch: "feature/replacement",
+			createdAt: Date.now(),
+			createdBySessionId: ref.sessionId,
+			sessionIds: [ref.sessionId],
+		});
 		const changes = harness.services.changes;
 		let retirementCount = 0;
 		const retireSession = changes.retireSession.bind(changes);
@@ -728,6 +782,7 @@ describe("change observation from workers", () => {
 		};
 		const branch = (): string | undefined =>
 			changes.getChangeContext(harness.workspaceName, harness.generation(), ref.sessionId)?.branch;
+		const checkout = () => changes.getCheckoutContext(harness.workspaceName, harness.generation(), ref.sessionId);
 
 		let worker: Promise<DaemonClient> | undefined;
 		let launched: LaunchedWorker | undefined;
@@ -740,7 +795,9 @@ describe("change observation from workers", () => {
 		await harness.openWorker(ref);
 		if (!worker) throw new Error("The scripted worker did not launch");
 		const client = await worker;
-		const observe = (gitContext: { branch: string; headOid: string } | null) =>
+		const observe = (
+			gitContext: { branch: string; headOid: string; worktree?: { id: string; name: string } } | null,
+		) =>
 			client.request({
 				type: "change_observe",
 				workspaceName: harness.workspaceName,
@@ -756,21 +813,40 @@ describe("change observation from workers", () => {
 		oldPositiveGate.resolve();
 		await expect(oldPositive).resolves.toMatchObject({ type: "ok" });
 		await expect.poll(branch).toBe("feature/new");
+		await expect.poll(checkout).toEqual({
+			workspaceName: harness.workspaceName,
+			repository: "ws",
+			worktree: { name: "ws" },
+			branch: "feature/new",
+			pullRequest: null,
+		});
 
 		const oldNull = observe(null);
 		void oldNull.catch(() => {});
 		await expect.poll(() => oldNullStarted).toBe(true);
+		expect(checkout()).toBeUndefined();
 		expect(retirementCount).toBe(1);
-		expect(await observe({ branch: "feature/replacement", headOid: "a".repeat(40) })).toMatchObject({ type: "ok" });
+		expect(
+			await observe({
+				branch: "feature/replacement",
+				headOid: "a".repeat(40),
+				worktree: { id: "topic", name: "linked" },
+			}),
+		).toMatchObject({ type: "ok" });
 		await expect.poll(branch).toBe("feature/replacement");
 		oldNullGate.resolve();
 		await expect(oldNull).resolves.toMatchObject({ type: "ok" });
 		expect(retirementCount).toBe(1);
+		await expect.poll(checkout).toMatchObject({
+			branch: "feature/replacement",
+			worktree: { id: "topic", name: "linked" },
+		});
 
 		// The worker exits, its connection with it: its claim retires, and the association stays.
 		await client.close();
 		launched?.kill();
 		await expect.poll(() => retirementCount).toBe(2);
+		expect(checkout()).toBeUndefined();
 		expect(branch()).toBe("feature/replacement");
 		await vi.waitFor(async () => expect((await harness.status()).workers).toEqual([]));
 	}, 60_000);

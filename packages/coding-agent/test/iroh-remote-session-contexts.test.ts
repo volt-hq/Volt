@@ -6,6 +6,7 @@ import {
 	type RemoteCapability,
 	type RpcGitContext,
 	type RpcSessionChangeContext,
+	type RpcSessionCheckoutContext,
 } from "@hansjm10/volt-protocol";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import {
@@ -74,6 +75,14 @@ const changeContext: RpcSessionChangeContext = {
 	resolutionState: "none",
 };
 
+const checkoutContext: RpcSessionCheckoutContext = {
+	workspaceName: "volt",
+	repository: "Volt",
+	worktree: { name: "output-guard", id: "output-guard" },
+	branch: "volt/output-guard",
+	pullRequest: { number: 1403, status: "open" },
+};
+
 function backend(): IrohRemoteSessionContextsRpcBackend {
 	return {
 		getSessionContexts: async (_workspaceName, sessionIds) =>
@@ -81,6 +90,7 @@ function backend(): IrohRemoteSessionContextsRpcBackend {
 				sessionId,
 				startingGitContext: index === 0 ? gitContext : null,
 				changeContext: index === 0 ? changeContext : null,
+				checkoutContext: index === 0 ? checkoutContext : null,
 				runtime: index === 0 ? { state: "detached", activity: "running" } : null,
 			})),
 	};
@@ -167,9 +177,16 @@ describe("session_contexts workspace discovery", () => {
 						sessionId: "session-a",
 						startingGitContext: gitContext,
 						changeContext,
+						checkoutContext,
 						runtime: { state: "detached", activity: "running" },
 					},
-					{ sessionId: "session-b", startingGitContext: null, changeContext: null, runtime: null },
+					{
+						sessionId: "session-b",
+						startingGitContext: null,
+						changeContext: null,
+						checkoutContext: null,
+						runtime: null,
+					},
 				],
 			},
 		});
@@ -204,6 +221,7 @@ describe("session_contexts workspace discovery", () => {
 					sessionId: "session-a",
 					startingGitContext: { ...gitContext, repository: WORKSPACE_PATH },
 					changeContext: { ...changeContext, repository: WORKSPACE_PATH },
+					checkoutContext: null,
 					runtime: null,
 				},
 			],
@@ -227,8 +245,20 @@ describe("session_contexts workspace discovery", () => {
 	test("contains malformed or reordered backend output", async () => {
 		const { device } = await phone({
 			getSessionContexts: async () => [
-				{ sessionId: "session-b", startingGitContext: null, changeContext: null, runtime: null },
-				{ sessionId: "session-a", startingGitContext: null, changeContext: null, runtime: null },
+				{
+					sessionId: "session-b",
+					startingGitContext: null,
+					changeContext: null,
+					checkoutContext: null,
+					runtime: null,
+				},
+				{
+					sessionId: "session-a",
+					startingGitContext: null,
+					changeContext: null,
+					checkoutContext: null,
+					runtime: null,
+				},
 			],
 		});
 		expect(await device.query("session_contexts", { sessionIds: ["session-a", "session-b"] })).toMatchObject({
@@ -237,11 +267,44 @@ describe("session_contexts workspace discovery", () => {
 		});
 	});
 
+	test("rejects paths, provider details and invalid badges in a checkout", async () => {
+		for (const invalid of [
+			{ repository: WORKSPACE_PATH },
+			{ worktree: { name: "C:\\private\\checkout" } },
+			{ worktree: { name: "guard", path: WORKSPACE_PATH } },
+			{ branch: WORKSPACE_PATH },
+			{ pullRequest: { number: 0, status: "open" } },
+			{ pullRequest: { number: 1, status: "open", url: "https://private" } },
+		] as const) {
+			const { device } = await phone({
+				getSessionContexts: async () => [
+					{
+						sessionId: "session-a",
+						startingGitContext: null,
+						changeContext: null,
+						checkoutContext: { ...checkoutContext, ...invalid },
+						runtime: { state: "attached", activity: "running" },
+					},
+				],
+			});
+			expect(await device.query("session_contexts", { sessionIds: ["session-a"] })).toMatchObject({
+				type: "query_error",
+				reason: { code: "failed", message: "request_failed" },
+			});
+		}
+	});
+
 	test("contains a context that omits or malforms its runtime", async () => {
 		for (const runtime of [undefined, { state: "attached" }, { state: "attached", activity: "busy" }]) {
 			const { device } = await phone({
 				getSessionContexts: async () => [
-					{ sessionId: "session-a", startingGitContext: null, changeContext: null, runtime } as never,
+					{
+						sessionId: "session-a",
+						startingGitContext: null,
+						changeContext: null,
+						checkoutContext: null,
+						runtime,
+					} as never,
 				],
 			});
 			expect(
@@ -265,6 +328,7 @@ describe("session_contexts workspace discovery", () => {
 		await foreign.logWriter.recordStartingGitContext(gitContext);
 		const listSpy = vi.spyOn(SessionManager, "list");
 		const workLookups: string[] = [];
+		const getCheckoutContext = vi.fn(() => checkoutContext);
 		const sessionBackend = createIrohRemoteSessionContextsRpcBackend({
 			workspaceName: "volt",
 			sessionDirectory: directory,
@@ -274,6 +338,7 @@ describe("session_contexts workspace discovery", () => {
 				workLookups.push(sessionId);
 				return sessionId === persistedId ? changeContext : undefined;
 			},
+			getCheckoutContext,
 			// A worker hosts the persisted session and, under another workspace, the foreign one.
 			listRuntimes: () =>
 				new Map([
@@ -289,14 +354,28 @@ describe("session_contexts workspace discovery", () => {
 				sessionId: persistedId,
 				startingGitContext: gitContext,
 				changeContext,
+				checkoutContext,
 				runtime: { state: "detached", activity: "running" },
 			},
 			// No worker hosts it: nothing runs in it.
-			{ sessionId: "session-missing", startingGitContext: null, changeContext: null, runtime: null },
+			{
+				sessionId: "session-missing",
+				startingGitContext: null,
+				changeContext: null,
+				checkoutContext: null,
+				runtime: null,
+			},
 			// Another workspace's session tells this one nothing, hosted or not.
-			{ sessionId: "session-foreign", startingGitContext: null, changeContext: null, runtime: null },
+			{
+				sessionId: "session-foreign",
+				startingGitContext: null,
+				changeContext: null,
+				checkoutContext: null,
+				runtime: null,
+			},
 		]);
 		expect(workLookups).toEqual([persistedId, "session-missing"]);
+		expect(getCheckoutContext).toHaveBeenCalledExactlyOnceWith(persistedId);
 		expect(listSpy).not.toHaveBeenCalled();
 	});
 

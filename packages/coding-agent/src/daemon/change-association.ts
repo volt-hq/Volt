@@ -1,4 +1,6 @@
 import { tmpdir } from "node:os";
+import { type RpcSessionCheckoutContext, RpcSessionCheckoutContextSchema } from "@hansjm10/volt-protocol";
+import { Compile } from "typebox/compile";
 import {
 	codeHostPullRequestDiscoveryProvider,
 	listCodeHostPullRequestStatusProviders,
@@ -6,10 +8,12 @@ import {
 import type {
 	CodeHostPullRequestDiscoveryOutcome,
 	CodeHostPullRequestDiscoveryProvider,
+	CodeHostPullRequestDiscoveryRequest,
 	CodeHostPullRequestStatusOutcome,
 	CodeHostPullRequestStatusProvider,
 	CodeHostPullRequestStatusTarget,
 } from "../core/code-host/types.ts";
+import type { PrReviewPlacement } from "../core/pr-review-placement.ts";
 import {
 	type ChangeDiscoveryApplyOutcome,
 	type ChangeDiscoveryFence,
@@ -40,6 +44,7 @@ const CLIENT_ACTIVITY_WINDOW_MS = 3 * 60_000;
 /** Slack past the next poll before a successfully refreshed status reads as stale. */
 const STATUS_STALE_GRACE_MS = 30_000;
 const STATUS_WATCH_LIMIT = 200;
+const checkoutValidator = Compile(RpcSessionCheckoutContextSchema);
 
 export interface ChangeAssociationObservation {
 	workspaceName: string;
@@ -48,23 +53,33 @@ export interface ChangeAssociationObservation {
 	cwd: string;
 	commonGitDir: string;
 	repositoryDisplayName: string;
-	branch: string;
-	headOid: string;
+	worktree: RpcSessionCheckoutContext["worktree"];
+	branch: string | null;
+	headOid: string | null;
+	/** The daemon's verified launch for this review checkout and HEAD. */
+	review?: PrReviewPlacement;
 	trusted: boolean;
 	baseBranches?: readonly string[];
 }
 
 export type ChangeAssociationRevisionGuard = () => boolean;
 
-interface ActiveObservation {
+interface ObservedCheckout {
+	readonly workspaceGeneration: number;
+	readonly context: RpcSessionCheckoutContext;
+	readonly isCurrentRevision: ChangeAssociationRevisionGuard;
+}
+
+interface ActiveObservation extends ObservedCheckout {
 	readonly key: string;
-	readonly cwd: string;
 	readonly trusted: boolean;
 	readonly fence: ChangeDiscoveryFence;
-	readonly change: ChangeRecord;
-	/** The session currently observes the bound change's own repository and branch. */
+	/** Only discovery on the historical change's branch may update the persisted association. */
 	readonly onChangeBranch: boolean;
-	readonly isCurrentRevision: ChangeAssociationRevisionGuard;
+	readonly request: CodeHostPullRequestDiscoveryRequest;
+	readonly discoveryKey: string;
+	/** Scoped to this exact checkout; status polls of the historical PR cannot renew this match. */
+	readonly discovery?: CachedDiscovery;
 }
 
 type StatusPollResult = "succeeded" | "failed" | "idle";
@@ -108,10 +123,6 @@ export function isConfiguredBaseBranch(branch: string, configured: readonly stri
 		[...DEFAULT_BASE_BRANCHES, ...configured].map(normalizedBaseBranch).filter((value) => value.length > 0),
 	);
 	return candidates.has(normalizedBaseBranch(branch));
-}
-
-function discoveryKey(fence: ChangeDiscoveryFence): string {
-	return `${fence.repositoryId}\0${fence.branch}\0${fence.headOid}`;
 }
 
 function toStoreOutcome(outcome: CodeHostPullRequestDiscoveryOutcome): ChangeDiscoveryApplyOutcome {
@@ -180,7 +191,7 @@ export class ChangeAssociationService {
 	private readonly providerConcurrency: number;
 	private readonly cacheMaxEntries: number;
 	private readonly onRefreshError: NonNullable<ChangeAssociationServiceOptions["onRefreshError"]>;
-	private readonly active = new Map<string, ActiveObservation>();
+	private readonly active = new Map<string, ObservedCheckout | ActiveObservation>();
 	private readonly timers = new Map<string, NodeJS.Timeout>();
 	private readonly cache = new Map<string, CachedDiscovery>();
 	private readonly inFlight = new Map<string, Promise<CodeHostPullRequestDiscoveryOutcome>>();
@@ -218,42 +229,93 @@ export class ChangeAssociationService {
 		isCurrentRevision: ChangeAssociationRevisionGuard = () => true,
 	): Promise<void> {
 		if (this.closed || !isCurrentRevision()) return;
+		const { workspaceName, workspaceGeneration, sessionId, worktree, branch, headOid, review } = observation;
+		const key = observationKey(workspaceName, workspaceGeneration, sessionId);
+		const context = {
+			workspaceName,
+			repository: observation.repositoryDisplayName,
+			worktree,
+			branch,
+			pullRequest: null,
+		};
+		const checkout = { workspaceGeneration, context, isCurrentRevision };
+		if (!checkoutValidator.Check(context)) return this.retireSession(workspaceName, workspaceGeneration, sessionId);
+		if (branch === null || headOid === null) {
+			// Detached or unborn: still a checkout, but no branch/head pair to discover.
+			const retired = this.retireSession(workspaceName, workspaceGeneration, sessionId);
+			this.active.set(key, checkout);
+			return retired;
+		}
+		// Supersede the previous checkout before waiting for the store or a provider.
+		const previous = this.active.get(key);
+		this.clearTimer(key);
+		this.active.set(key, checkout);
 		const now = this.now();
 		const binding = await this.store.bindObservation(
 			{
-				workspaceName: observation.workspaceName,
-				workspaceGeneration: observation.workspaceGeneration,
-				sessionId: observation.sessionId,
+				workspaceName,
+				workspaceGeneration,
+				sessionId,
 				commonGitDir: observation.commonGitDir,
 				repositoryDisplayName: observation.repositoryDisplayName,
-				branch: observation.branch,
-				headOid: observation.headOid.toLowerCase(),
-				baseBranch: isConfiguredBaseBranch(observation.branch, observation.baseBranches),
+				branch,
+				headOid: headOid.toLowerCase(),
+				baseBranch: isConfiguredBaseBranch(branch, observation.baseBranches),
 				now,
 			},
-			isCurrentRevision,
+			() => this.active.get(key) === checkout && isCurrentRevision(),
 		);
-		if (!binding || this.closed || !isCurrentRevision()) return;
-		const key = observationKey(observation.workspaceName, observation.workspaceGeneration, observation.sessionId);
-		const previous = this.active.get(key);
-		const active: ActiveObservation = {
-			key,
-			cwd: observation.cwd,
-			trusted: observation.trusted,
-			fence: binding.fence,
-			change: binding.change,
-			onChangeBranch: binding.shouldDiscover,
-			isCurrentRevision,
-		};
-		this.active.set(key, active);
-		this.clearTimer(key);
-		// Leaving a linked PR's branch ends head-branch discovery for it; hand its status to the poller.
-		if (previous?.onChangeBranch && !binding.shouldDiscover && isWatchedChange(binding.change)) {
+		if (!binding || this.active.get(key) !== checkout || !isCurrentRevision()) return;
+		// Leaving a linked PR's branch hands its status to the poller, not to the new checkout.
+		if (
+			previous &&
+			"fence" in previous &&
+			previous.onChangeBranch &&
+			!binding.shouldDiscover &&
+			isWatchedChange(binding.change)
+		) {
 			this.requestStatusPoll();
 		}
-		if (!binding.shouldDiscover) return;
-		if (binding.change.nextRefreshAt > now) {
-			this.schedule(active, binding.change.nextRefreshAt);
+		// Never infer a PR from the name of a generated review branch.
+		if (branch.startsWith("volt/review-") && !review) return;
+		const { fence } = binding;
+		const request: CodeHostPullRequestDiscoveryRequest = {
+			cwd: observation.cwd,
+			branch: review?.pullRequest.headRefName ?? branch,
+			headOid: fence.headOid,
+		};
+		if (review) {
+			request.review = {
+				remote: review.remote,
+				repositoryId: review.repositoryId,
+				headRepositoryId: review.headRepositoryId,
+				number: review.pullRequest.number,
+			};
+		}
+		const discoveryKey = `${fence.repositoryId}\0${branch}\0${fence.headOid}\0${JSON.stringify([worktree.name, worktree.id, request.branch, request.review])}`;
+		const active: ActiveObservation = {
+			...checkout,
+			key,
+			trusted: observation.trusted,
+			fence,
+			onChangeBranch: binding.shouldDiscover,
+			request,
+			discoveryKey,
+			discovery:
+				previous &&
+				"fence" in previous &&
+				previous.discoveryKey === discoveryKey &&
+				previous.trusted === observation.trusted
+					? previous.discovery
+					: undefined,
+		};
+		this.active.set(key, active);
+		const refreshAt = Math.min(
+			active.discovery?.expiresAt ?? 0,
+			active.onChangeBranch ? binding.change.nextRefreshAt : Infinity,
+		);
+		if (refreshAt > now) {
+			this.schedule(active, refreshAt);
 			return;
 		}
 		await this.resolve(active);
@@ -280,7 +342,7 @@ export class ChangeAssociationService {
 		const active = this.active.get(key);
 		this.active.delete(key);
 		this.clearTimer(key);
-		if (active) {
+		if (active && "fence" in active) {
 			const change = this.store.getChange(active.fence.changeId);
 			if (change && isWatchedChange(change)) this.requestStatusPoll();
 		}
@@ -318,14 +380,33 @@ export class ChangeAssociationService {
 	retireWorkspace(workspaceName: string, workspaceGeneration?: number): Promise<void> {
 		for (const [key, active] of this.active) {
 			if (
-				active.fence.workspaceName === workspaceName &&
-				(workspaceGeneration === undefined || active.fence.workspaceGeneration === workspaceGeneration)
+				active.context.workspaceName === workspaceName &&
+				(workspaceGeneration === undefined || active.workspaceGeneration === workspaceGeneration)
 			) {
 				this.active.delete(key);
 				this.clearTimer(key);
 			}
 		}
 		return this.store.flush();
+	}
+
+	/** Current worker observation only. The historical binding is never evidence of a checkout match. */
+	getCheckoutContext(
+		workspaceName: string,
+		workspaceGeneration: number,
+		sessionId: string,
+	): RpcSessionCheckoutContext | undefined {
+		const active = this.active.get(observationKey(workspaceName, workspaceGeneration, sessionId));
+		if (!active?.isCurrentRevision()) return undefined;
+		if (!("fence" in active)) return active.context;
+		const outcome = active.discovery?.outcome;
+		if (outcome?.state !== "resolved" || outcome.pullRequest.matchedHeadOid !== active.fence.headOid)
+			return active.context;
+		// Prefer the status poller's newer status only for the very same PR.
+		const change = this.store.getChange(active.fence.changeId);
+		const { number, status } =
+			change && isSameResolvedPullRequest(change, outcome) ? change.pullRequest! : outcome.pullRequest;
+		return { ...active.context, pullRequest: { number, status } };
 	}
 
 	getChangeContext(
@@ -546,29 +627,33 @@ export class ChangeAssociationService {
 			}
 		}
 		if (!this.isCurrent(active)) return;
-		const latestChange = this.store.getChange(active.fence.changeId);
-		if (!latestChange) return;
-		const refreshSucceeded =
-			latestChange.resolutionState === "resolved"
-				? isSameResolvedPullRequest(latestChange, outcome)
-				: outcome.state !== "unavailable";
-		const nextDelay = refreshSucceeded ? ttlForOutcome(outcome) : backoffMs(latestChange.failureCount);
-		const nextRefreshAt = this.now() + nextDelay;
-		const applied = await this.store.applyDiscovery(active.fence, toStoreOutcome(outcome), {
-			now: this.now(),
-			nextRefreshAt,
-			refreshSucceeded,
-		});
-		if (!applied || !this.isCurrent(active)) return;
-		const change = this.store.getChange(active.fence.changeId);
-		if (!change) return;
-		const next: ActiveObservation = { ...active, change };
+		const now = this.now();
+		const cached = this.cache.get(active.discoveryKey);
+		let expiresAt = cached?.outcome === outcome ? cached.expiresAt : now + ttlForOutcome(outcome);
+		// A sticky binding can belong to another branch or a previous PR on this branch.
+		// Its failed refresh must not delay discovery of a new match for the checkout.
+		const change = active.onChangeBranch ? this.store.getChange(active.fence.changeId) : undefined;
+		if (change) {
+			const refreshSucceeded =
+				change.resolutionState === "resolved"
+					? isSameResolvedPullRequest(change, outcome)
+					: outcome.state !== "unavailable";
+			const nextRefreshAt = refreshSucceeded ? expiresAt : now + backoffMs(change.failureCount);
+			await this.store.applyDiscovery(active.fence, toStoreOutcome(outcome), {
+				now,
+				nextRefreshAt,
+				refreshSucceeded,
+			});
+			if (!this.isCurrent(active)) return;
+			if (outcome.state === "unavailable") expiresAt = nextRefreshAt;
+		}
+		const next = { ...active, discovery: { outcome, expiresAt } };
 		this.active.set(active.key, next);
-		this.schedule(next, change.nextRefreshAt);
+		this.schedule(next, expiresAt);
 	}
 
 	private async discover(active: ActiveObservation): Promise<CodeHostPullRequestDiscoveryOutcome> {
-		const key = discoveryKey(active.fence);
+		const key = active.discoveryKey;
 		const cached = this.cache.get(key);
 		const now = this.now();
 		if (cached && cached.expiresAt > now) {
@@ -582,9 +667,7 @@ export class ChangeAssociationService {
 		const operation = this.withProviderSlot(async () => {
 			if (this.closed) return { state: "unavailable", reason: "cancelled" } as const;
 			return this.discoveryProvider.discoverPullRequest({
-				cwd: active.cwd,
-				branch: active.fence.branch,
-				headOid: active.fence.headOid,
+				...active.request,
 				signal: this.abortController.signal,
 			});
 		});
