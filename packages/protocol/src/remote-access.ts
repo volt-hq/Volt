@@ -63,9 +63,13 @@ const STANDARD_CAPABILITIES: readonly RemoteCapability[] = Object.freeze([
 	"host.manage.v1",
 ]);
 
-/** The `coding` preset's: its agents run commands, so the device can already change a code host through one. */
+/**
+ * The `coding` preset's: its agents run commands, so the device can already create or remove a worktree and
+ * change a code host through one.
+ */
 const CODING_CAPABILITIES: readonly RemoteCapability[] = Object.freeze([
 	...STANDARD_CAPABILITIES,
+	"worktrees.manage.v1",
 	"code_host.write.v1",
 ]);
 

@@ -74,8 +74,8 @@ describe("Iroh remote RPC grants", () => {
 		expect(review.allowedTools).toBe("read,grep,find,ls");
 		expect(chat.allowedTools).toBe("");
 		const standard = ["conversation.observe.v1", "conversation.control.v1", "model.select.v1", "host.manage.v1"];
-		// Coding agents run commands, so the device can already change a code host through one.
-		expect(coding.rpcGrant.capabilities).toEqual([...standard, "code_host.write.v1"]);
+		// Coding agents run commands, so the device can already manage worktrees and change a code host through one.
+		expect(coding.rpcGrant.capabilities).toEqual([...standard, "worktrees.manage.v1", "code_host.write.v1"]);
 		expect(review.rpcGrant.capabilities).toEqual(standard);
 		expect(chat.rpcGrant.capabilities).toEqual(standard);
 		expect(full.rpcGrant.capabilities).toEqual(IROH_REMOTE_RPC_CAPABILITIES);
