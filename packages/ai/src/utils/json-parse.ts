@@ -1,11 +1,9 @@
 import { parse as partialParse } from "partial-json";
 
 const VALID_JSON_ESCAPES = new Set(['"', "\\", "/", "b", "f", "n", "r", "t", "u"]);
-
-function isControlCharacter(char: string): boolean {
-	const codePoint = char.codePointAt(0);
-	return codePoint !== undefined && codePoint >= 0x00 && codePoint <= 0x1f;
-}
+const QUOTE = 0x22;
+const BACKSLASH = 0x5c;
+const LAST_CONTROL_CHARACTER = 0x1f;
 
 function escapeControlCharacter(char: string): string {
 	switch (char) {
@@ -28,58 +26,65 @@ function escapeControlCharacter(char: string): string {
  * Repairs malformed JSON string literals by:
  * - escaping raw control characters inside strings
  * - doubling backslashes before invalid escape characters
+ *
+ * Text that needs no repair is returned as the same string, without being copied. Streamed tool
+ * arguments are parsed again as they grow and almost never need repair, so the common case must
+ * not rebuild the string.
  */
 export function repairJson(json: string): string {
-	let repaired = "";
+	/** The repaired text so far, in pieces; empty until the first repair. */
+	const pieces: string[] = [];
+	let copiedUntil = 0;
 	let inString = false;
+	const replace = (index: number, replacement: string): void => {
+		pieces.push(json.slice(copiedUntil, index), replacement);
+		copiedUntil = index + 1;
+	};
 
 	for (let index = 0; index < json.length; index++) {
-		const char = json[index];
+		const code = json.charCodeAt(index);
 
 		if (!inString) {
-			repaired += char;
-			if (char === '"') {
+			if (code === QUOTE) {
 				inString = true;
 			}
 			continue;
 		}
 
-		if (char === '"') {
-			repaired += char;
+		if (code === QUOTE) {
 			inString = false;
 			continue;
 		}
 
-		if (char === "\\") {
+		if (code === BACKSLASH) {
 			const nextChar = json[index + 1];
 			if (nextChar === undefined) {
-				repaired += "\\\\";
+				replace(index, "\\\\");
 				continue;
 			}
 
-			if (nextChar === "u") {
-				const unicodeDigits = json.slice(index + 2, index + 6);
-				if (/^[0-9a-fA-F]{4}$/.test(unicodeDigits)) {
-					repaired += `\\u${unicodeDigits}`;
-					index += 5;
-					continue;
-				}
+			if (nextChar === "u" && /^[0-9a-fA-F]{4}$/.test(json.slice(index + 2, index + 6))) {
+				index += 5;
+				continue;
 			}
 
 			if (VALID_JSON_ESCAPES.has(nextChar)) {
-				repaired += `\\${nextChar}`;
 				index += 1;
 				continue;
 			}
 
-			repaired += "\\\\";
+			replace(index, "\\\\");
 			continue;
 		}
 
-		repaired += isControlCharacter(char) ? escapeControlCharacter(char) : char;
+		if (code <= LAST_CONTROL_CHARACTER) {
+			replace(index, escapeControlCharacter(json.charAt(index)));
+		}
 	}
 
-	return repaired;
+	if (pieces.length === 0) return json;
+	pieces.push(json.slice(copiedUntil));
+	return pieces.join("");
 }
 
 export function parseJsonWithRepair<T>(json: string): T {
