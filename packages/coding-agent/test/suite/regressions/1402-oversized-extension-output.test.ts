@@ -1,10 +1,11 @@
-import { readFile, stat } from "node:fs/promises";
+import { readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import { boundExtensionToolOutput } from "../../../src/core/session/extension-tool-output.ts";
 import { getScratchDirectoryName, getScratchSessionsDirectory } from "../../../src/core/session-scratch.ts";
+import { createReadToolDefinition } from "../../../src/core/tools/read.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "../../../src/core/tools/truncate.ts";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
@@ -15,6 +16,17 @@ afterEach(async () => {
 });
 
 const probe = { name: "build_sim", label: "Build", description: "Build", parameters: Type.Object({}) };
+
+function toolResult(toolName: string, text: string, isError = false) {
+	return {
+		role: "toolResult" as const,
+		toolName,
+		toolCallId: "call",
+		content: [{ type: "text" as const, text }],
+		isError,
+		timestamp: 1,
+	};
+}
 
 describe("#1402 oversized extension tool output", () => {
 	it("continues after a warning-heavy build without compacting or losing the full log", async () => {
@@ -97,15 +109,59 @@ describe("#1402 oversized extension tool output", () => {
 		expect(await readFile(path!, "utf8")).toBe(`begin${line}\n${line}end`);
 	});
 
+	const lines = Array.from({ length: DEFAULT_MAX_LINES }, (_, i) => `line ${i + 1}`).join("\n");
+	it.each([
+		{ name: "line limit", page: lines, next: DEFAULT_MAX_LINES + 1 },
+		{ name: "explicit limit", page: lines, limit: DEFAULT_MAX_LINES, next: DEFAULT_MAX_LINES + 1 },
+		{ name: "byte limit", page: "x".repeat(DEFAULT_MAX_BYTES), next: 2 },
+	])("delivers the complete page and continuation from a read override ($name)", async ({ page, limit, next }) => {
+		harness = await createHarness({
+			extensionFactories: [(volt) => volt.registerTool(createReadToolDefinition("."))],
+		});
+		const path = join(harness.tempDir, "input.txt");
+		await writeFile(path, `${page}\nlast`);
+		const call = fauxToolCall("read", limit === undefined ? { path } : { path, limit });
+		let received = "";
+		harness.setResponses([
+			fauxAssistantMessage([call], { stopReason: "toolUse" }),
+			(context) => {
+				received = getMessageText(context.messages.at(-1));
+				return fauxAssistantMessage("Done");
+			},
+		]);
+		await harness.session.prompt("Read");
+		expect(received.startsWith(`${page}\n\n[`)).toBe(true);
+		expect(received.endsWith(`Use offset=${next} to continue.]`)).toBe(true);
+		expect(received).not.toContain("Full output:");
+	});
+
+	it.each([
+		[
+			"bash",
+			"[Showing last 50.0KB of line 1 (line is 60.0KB). Full output: build.log]\n\nCommand exited with code 1",
+		],
+		["rg", "[Output truncated: 1 of 2 lines (50.0KB of 60.0KB). Full output saved to: matches.log]"],
+	])("keeps the original %s notice without a second output path", async (toolName, notice) => {
+		const text = `${"x".repeat(DEFAULT_MAX_BYTES)}\n\n${notice}`;
+		const message = toolResult(toolName, text, toolName === "bash");
+		expect(await boundExtensionToolOutput(message, undefined)).toEqual(message);
+	});
+
+	it.each([
+		{ name: "page", text: `${lines}\nextra\n\n[Output truncated]` },
+		{ name: "notice", text: `${"x".repeat(DEFAULT_MAX_BYTES)}\n\n[Output truncated: ${"界".repeat(1500)}]` },
+		{ name: "line report ending in JSON", text: `${lines}\n\n[1,2,3]` },
+		{ name: "byte report ending in JSON", text: `${"x".repeat(DEFAULT_MAX_BYTES)}\n\n[1,2,3]` },
+	])("still bounds an oversized $name despite truncation metadata", async ({ text }) => {
+		const message = { ...toolResult(probe.name, text), details: { truncation: { truncated: true } } };
+		const result = getMessageText(await boundExtensionToolOutput(message, undefined));
+		expect(result).toContain("Full output unavailable");
+		expect(Buffer.byteLength(result)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+		expect(result.split("\n").length).toBeLessThanOrEqual(DEFAULT_MAX_LINES);
+	});
+
 	it("passes through a result at the limit and bounds extra lines even without scratch storage", async () => {
-		const message = {
-			role: "toolResult" as const,
-			toolName: probe.name,
-			toolCallId: "build",
-			content: [{ type: "text" as const, text: "line\n".repeat(DEFAULT_MAX_LINES) }],
-			isError: false,
-			timestamp: 1,
-		};
+		const message = toolResult(probe.name, "line\n".repeat(DEFAULT_MAX_LINES));
 		expect(await boundExtensionToolOutput(message, undefined)).toEqual(message);
 		message.content[0].text += "Final status\n";
 		const result = await boundExtensionToolOutput(message, undefined);

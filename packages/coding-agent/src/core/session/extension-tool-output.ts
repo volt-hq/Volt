@@ -5,6 +5,12 @@ import { writePrivateNewFile } from "../../utils/private-files.ts";
 import { extractVisibleTextContent } from "../messages.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead, truncateTail } from "../tools/truncate.ts";
 
+const MAX_NOTICE_BYTES = 4 * 1024;
+// Match read continuations, bash log pointers and the documented extension
+// notice, not arbitrary bracketed output such as a final JSON array.
+const OUTPUT_NOTICE =
+	/\n\n\[(?:Showing (?:lines|last) |\d+ more lines in file\.|Output truncated\b)[^\n]*\](?:\n\nCommand [^\n]+)?\n?$/;
+
 /**
  * A registered tool can return an entire log. The latest call and its results
  * have to survive compaction together, so bound the text before it commits.
@@ -16,7 +22,11 @@ export async function boundExtensionToolOutput(
 	outputDirectory: string | undefined,
 ): Promise<ToolResultMessage> {
 	const text = extractVisibleTextContent(message.content);
-	if (!truncateHead(text).truncated) return message;
+	// Tools append the notice (and possibly a failure status) after limiting
+	// the page. Check the page itself since hooks can leave stale details.
+	const notice = OUTPUT_NOTICE.exec(text);
+	const page = notice && Buffer.byteLength(notice[0]) <= MAX_NOTICE_BYTES ? text.slice(0, notice.index) : text;
+	if (!truncateHead(page).truncated) return message;
 
 	let marker = "\n[Output truncated. Full output unavailable.]\n";
 	if (outputDirectory) {
