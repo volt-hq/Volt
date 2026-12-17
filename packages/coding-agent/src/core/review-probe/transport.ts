@@ -20,8 +20,11 @@ export interface ProbeTransportEvents {
 
 /** One helper. The adapter drives liveness independently of request backpressure. */
 export interface ProbeTransport {
-	/** Resolve when ready for the next chunk; reject on failure or request closure. */
-	writeRequest(chunk: Uint8Array): Promise<void>;
+	/**
+	 * Immediately before each physical write, call beforeSlice with whether it ends this chunk.
+	 * Reject without writing if it returns false. Resolve only when ready for the next chunk.
+	 */
+	writeRequest(chunk: Uint8Array, beforeSlice?: (last: boolean) => boolean): Promise<void>;
 	/** Immediately interrupt outstanding writes. Both closes are idempotent and leave results readable. */
 	closeRequest(): void;
 	closeLiveness(): void;

@@ -227,10 +227,13 @@ class HelperPair implements ProbePair {
 
 	private async write(chunks: readonly Uint8Array[]) {
 		for (const [index, chunk] of chunks.entries()) {
-			this.check();
-			if (this.aborted) return;
-			this.submitted = index === chunks.length - 1;
-			await this.transport.writeRequest(chunk);
+			await this.transport.writeRequest(chunk, (last) => {
+				this.check();
+				if (this.aborted) return false;
+				// A reply can race the final write callback, but never the submission itself.
+				this.submitted = last && index === chunks.length - 1;
+				return true;
+			});
 		}
 	}
 

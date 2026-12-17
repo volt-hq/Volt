@@ -69,8 +69,8 @@ export class FakeProbeHelper implements ProbeTransport {
 		return this.requests[index];
 	}
 
-	async writeRequest(chunk: Uint8Array) {
-		if (this.requestClosed || this.disposed) throw new Error("Request closed");
+	async writeRequest(chunk: Uint8Array, beforeSlice?: (last: boolean) => boolean) {
+		if (this.requestClosed || this.disposed || beforeSlice?.(true) === false) throw new Error("Request closed");
 		if (++this.writes === this.stallWrite) {
 			this.blocked = Promise.withResolvers<void>();
 			await this.blocked.promise;
