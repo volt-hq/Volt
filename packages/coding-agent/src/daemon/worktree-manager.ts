@@ -26,9 +26,15 @@ import { ensurePrivateDirectorySync } from "../utils/private-files.ts";
 import type { ControlRequest, ControlWorktreeStatus } from "./control-protocol.ts";
 import { type ControlConnection, retainControlConnectionResource } from "./control-server.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
+import { resolveWorktreeCleanupPolicy } from "./state.ts";
 import { resolveWorkspaceDirectory, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import { findStoredSessionLocation, type SessionPlacement, WorkspacePlacementIndex } from "./workspace-sessions.ts";
-import { hasRetainedWorktreeCheckout, WorktreeLifecycle, WorktreeRestorePreflightError } from "./worktree-lifecycle.ts";
+import {
+	classifyWorktreeStatus,
+	hasRetainedWorktreeCheckout,
+	WorktreeLifecycle,
+	WorktreeRestorePreflightError,
+} from "./worktree-lifecycle.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
 
 /** join(agentDir, "worktrees") — sibling of sessions/, daemon/, trust.json. */
@@ -265,6 +271,12 @@ export interface WorktreeManagerOptions {
 	reserveSessionsForRemoval?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
 	/** Durable-write seam (VoltdStateStore.flush); records must survive a crash the moment they exist. */
 	flushState?: () => Promise<void>;
+	/**
+	 * Gitignore-style patterns for ignored content that does not keep a checkout
+	 * from being archived or removed; read on each use so settings apply live.
+	 * Defaults to the default cleanup policy's patterns.
+	 */
+	getRegenerableIgnoredPatterns?: () => readonly string[];
 	now?: () => number;
 }
 
@@ -367,6 +379,7 @@ export class WorktreeManager {
 		| ((workspaceName: string, sessionIds: string[]) => (() => void) | undefined)
 		| undefined;
 	private readonly flushState: (() => Promise<void>) | undefined;
+	private readonly getRegenerableIgnoredPatterns: () => readonly string[];
 	private readonly now: () => number;
 	private readonly runtimePreparations = new Map<string, symbol>();
 	private readonly localRuntimeReservations = new Map<string, number>();
@@ -382,6 +395,8 @@ export class WorktreeManager {
 		this.hasActiveRuntimeForSession = options.hasActiveRuntimeForSession;
 		this.reserveSessionsForRemoval = options.reserveSessionsForRemoval;
 		this.flushState = options.flushState;
+		this.getRegenerableIgnoredPatterns =
+			options.getRegenerableIgnoredPatterns ?? (() => resolveWorktreeCleanupPolicy({}).regenerableIgnored);
 		this.now = options.now ?? Date.now;
 		this.lifecycle = new WorktreeLifecycle({
 			agentDir: this.agentDir,
@@ -401,6 +416,7 @@ export class WorktreeManager {
 				const sessions = await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true });
 				return sessions.map((session) => session.id);
 			},
+			regenerableIgnored: this.getRegenerableIgnoredPatterns,
 			now: this.now,
 		});
 	}
@@ -476,6 +492,7 @@ export class WorktreeManager {
 				)
 					throw new Error(`Worktree ${id} is unavailable for runtime preparation`);
 				if (
+					record.checkoutArchive &&
 					!hasRetainedWorktreeCheckout(record) &&
 					current.worktrees.filter(hasRetainedWorktreeCheckout).length >= this.maxWorktreesPerWorkspace
 				)
@@ -1281,12 +1298,20 @@ export class WorktreeManager {
 						}
 						if (!force) {
 							const status = await this.runGit(
-								["-C", record.path, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
+								[
+									"-C",
+									record.path,
+									"--no-optional-locks",
+									"status",
+									"--porcelain=v1",
+									"-z",
+									"--ignored=matching",
+								],
 								sourceRootPath,
 							);
 							if (
 								!status.ok ||
-								status.stdout.trim().length > 0 ||
+								!classifyWorktreeStatus(status.stdout, this.getRegenerableIgnoredPatterns()).clean ||
 								(await this.hasSubmoduleData(record.path, sourceRootPath))
 							) {
 								return { result: { ok: false, error: "worktree_dirty", detail: "dirty" } };
@@ -1307,12 +1332,24 @@ export class WorktreeManager {
 									current.allWorktrees,
 								);
 								const finalStatus = await this.runGit(
-									["-C", recoveryPath, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
+									[
+										"-C",
+										recoveryPath,
+										"--no-optional-locks",
+										"status",
+										"--porcelain=v1",
+										"-z",
+										"--ignored=matching",
+									],
 									sourceRootPath,
+								);
+								const finalClassification = classifyWorktreeStatus(
+									finalStatus.ok ? finalStatus.stdout : "",
+									this.getRegenerableIgnoredPatterns(),
 								);
 								if (
 									!finalStatus.ok ||
-									finalStatus.stdout.trim().length > 0 ||
+									!finalClassification.clean ||
 									(await this.hasSubmoduleData(recoveryPath, sourceRootPath))
 								) {
 									preservedRecovery = true;
@@ -1326,6 +1363,12 @@ export class WorktreeManager {
 									};
 								}
 								cleanRecoveryPath = recoveryPath;
+								// Keep the tracked files as a safety net, not regenerable dependency or build output.
+								for (const regenerablePath of finalClassification.regenerablePaths) {
+									const target = resolve(recoveryPath, regenerablePath);
+									if (target === resolve(recoveryPath) || !isPathContained(recoveryPath, target)) continue;
+									await rm(target, { recursive: true, force: true }).catch(() => undefined);
+								}
 							} catch (error) {
 								return {
 									result: {

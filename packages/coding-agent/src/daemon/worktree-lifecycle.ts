@@ -6,18 +6,51 @@ import type { IrohRemoteAuditLogger } from "../core/remote/iroh/audit.ts";
 import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
+import { createIgnoreMatcher } from "../utils/ignore-files.ts";
 import { readPrReviewOperationPaths, readPrReviewRepositoryPaths } from "../utils/pr-review-git-paths.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
+import { DEFAULT_REGENERABLE_IGNORED } from "./state.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
 import type { WorktreeGitRunner } from "./worktree-manager.ts";
 
+/**
+ * Whether the record holds a checkout on disk, the unit of worktree capacity.
+ * A checkout deleted out of band no longer counts; prune drops its record.
+ */
 export function hasRetainedWorktreeCheckout(record: IrohRemoteWorkspaceWorktree): boolean {
+	if (!record.checkoutArchive) return existsSync(record.path);
 	return (
-		!record.checkoutArchive ||
 		record.checkoutArchive.restoring === true ||
 		existsSync(record.path) ||
 		existsSync(record.checkoutArchive.quarantinePath)
 	);
+}
+
+/**
+ * Classify `git status --porcelain=v1 -z --ignored=matching` output: clean when
+ * every entry is ignored content matching a regenerable pattern. Any other
+ * entry, a rename's source path included, blocks. `regenerablePaths` are the
+ * matched repository-relative paths, directories with a trailing slash.
+ */
+export function classifyWorktreeStatus(
+	statusOutput: string,
+	regenerablePatterns: readonly string[],
+): { clean: boolean; regenerablePaths: string[] } {
+	const matcher = createIgnoreMatcher().add(regenerablePatterns);
+	const regenerablePaths: string[] = [];
+	for (const entry of statusOutput.split("\0")) {
+		if (entry.length === 0) continue;
+		const path = entry.startsWith("!! ") ? entry.slice(3) : undefined;
+		let regenerable = false;
+		try {
+			regenerable = path !== undefined && matcher.ignores(path);
+		} catch {
+			// A path the matcher cannot judge (absolute, `..`) is never regenerable.
+		}
+		if (!regenerable || path === undefined) return { clean: false, regenerablePaths: [] };
+		regenerablePaths.push(path);
+	}
+	return { clean: true, regenerablePaths };
 }
 
 export interface WorktreeLifecycleOptions {
@@ -31,6 +64,8 @@ export interface WorktreeLifecycleOptions {
 	reserveSessions?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
 	storedSessionIds(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): Promise<string[]>;
 	runGit?: WorktreeGitRunner;
+	/** Ignored content that does not keep a checkout from being archived (default {@link DEFAULT_REGENERABLE_IGNORED}). */
+	regenerableIgnored?: () => readonly string[];
 	now?: () => number;
 }
 
@@ -55,12 +90,29 @@ export class WorktreeLifecycle {
 		return result.stdout;
 	}
 
-	private quarantinePath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): string {
+	/**
+	 * The record's checkout path when the daemon manages it: today's layout, or
+	 * an older per-workspace folder name, `<worktrees root>/<folder>/<id>`;
+	 * undefined when the daemon does not own that path.
+	 */
+	private ownedCheckoutPath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): string | undefined {
 		const expected = this.options.checkoutPath(workspace, record.id);
+		if (record.path === expected) return expected;
+		const folder = dirname(record.path);
+		return basename(record.path) === record.id &&
+			dirname(folder) === dirname(dirname(expected)) &&
+			basename(folder) !== "recovery"
+			? record.path
+			: undefined;
+	}
+
+	private quarantinePath(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree): string {
+		const owned = this.ownedCheckoutPath(workspace, record);
 		const path = record.checkoutArchive?.quarantinePath;
 		if (
+			!owned ||
 			!path ||
-			dirname(path) !== dirname(expected) ||
+			dirname(path) !== dirname(owned) ||
 			!basename(path).startsWith(`.${record.id}.reclaim-`) ||
 			!/^[0-9a-f-]{36}$/.test(basename(path).slice(`.${record.id}.reclaim-`.length))
 		)
@@ -69,10 +121,10 @@ export class WorktreeLifecycle {
 	}
 
 	private async identity(workspace: IrohRemoteWorkspace, record: IrohRemoteWorkspaceWorktree, path = record.path) {
-		const expected = this.options.checkoutPath(workspace, record.id);
+		const owned = this.ownedCheckoutPath(workspace, record);
 		if (
-			record.path !== expected ||
-			(path !== expected && path !== this.quarantinePath(workspace, record)) ||
+			!owned ||
+			(path !== owned && path !== this.quarantinePath(workspace, record)) ||
 			(await realpath(path)) !== path
 		)
 			throw new Error("ownership_changed");
@@ -104,21 +156,14 @@ export class WorktreeLifecycle {
 	}
 
 	private async clean(path: string): Promise<void> {
-		// Explicit flags defeat status.showUntrackedFiles and ignored-file hiding.
-		if (
-			await this.git(
-				[
-					"status",
-					"--porcelain=v1",
-					"-z",
-					"--untracked-files=all",
-					"--ignored=matching",
-					"--ignore-submodules=all",
-				],
-				path,
-			)
-		)
-			throw new Error("dirty");
+		// Explicit flags defeat status.showUntrackedFiles and ignored-file hiding;
+		// only ignored content matching a regenerable pattern may remain.
+		const status = await this.git(
+			["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=all"],
+			path,
+		);
+		const regenerable = this.options.regenerableIgnored?.() ?? DEFAULT_REGENERABLE_IGNORED;
+		if (!classifyWorktreeStatus(status, regenerable).clean) throw new Error("dirty");
 		// Conservatively retain sparse/assume-unchanged files and all submodules.
 		const flags = await this.git(["ls-files", "-v", "-z"], path);
 		if (flags.split("\0").some((entry) => entry && !entry.startsWith("H "))) throw new Error("index_flags");
@@ -189,20 +234,8 @@ export class WorktreeLifecycle {
 				if (!removalLock) throw new Error("busy");
 				const identity = await this.identity(current.workspace, record);
 				await this.clean(record.path);
-				const snapshot = record.prReviewLaunches?.some(
-					(launch) =>
-						launch.placement.cwd === record.path &&
-						launch.placement.commonDirectory === identity.commonDirectory &&
-						launch.placement.pullRequest.headRefOid === identity.head,
-				);
-				if (!snapshot) {
-					if (!record.baseRef) throw new Error("unmerged");
-					const merged = await this.runGit(
-						["merge-base", "--is-ancestor", identity.head, record.baseRef],
-						identity.source,
-					);
-					if (!merged.ok) throw new Error("unmerged");
-				}
+				// Merge state does not matter: the branch and this ref keep the exact commit,
+				// and resume restores the checkout at it.
 				await this.git(
 					[
 						"update-ref",
@@ -269,7 +302,6 @@ export class WorktreeLifecycle {
 				"dirty",
 				"index_flags",
 				"submodule",
-				"unmerged",
 				"git_failed",
 			]);
 			const reason = error instanceof Error && allowed.has(error.message) ? error.message : "inspection_failed";
@@ -294,10 +326,11 @@ export class WorktreeLifecycle {
 		let source: string;
 		let quarantinePath: string;
 		try {
-			const expected = this.options.checkoutPath(workspace, record.id);
+			const owned = this.ownedCheckoutPath(workspace, record);
+			if (!owned) throw new Error("Archived worktree ownership changed; inspect the checkout before resuming.");
 			quarantinePath = this.quarantinePath(workspace, record);
 			const selectedSource = await this.options.sourcePath(workspace, record);
-			if (!selectedSource || record.path !== expected || (await realpath(dirname(expected))) !== dirname(expected))
+			if (!selectedSource || (await realpath(dirname(owned))) !== dirname(owned))
 				throw new Error("Archived worktree ownership changed; inspect the checkout before resuming.");
 			source = selectedSource;
 			const paths = await readPrReviewRepositoryPaths((args) => this.git(args, source));

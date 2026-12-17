@@ -466,6 +466,8 @@ describe("worktree manager (fake git)", () => {
 	it("enforces the per-workspace limit", async () => {
 		const manager = createManager(okGit().runGit, { maxWorktreesPerWorkspace: 1 });
 		expect((await manager.create(workspace, { id: "one" })).ok).toBe(true);
+		// Capacity counts checkouts on disk; the fake git creates none.
+		mkdirSync(getWorktreeCheckoutPath(agentDir, workspaceDir, "one"), { recursive: true });
 		expect(await manager.create(workspace, { id: "two" })).toEqual({ ok: false, error: "worktree_limit_reached" });
 	});
 
@@ -576,7 +578,7 @@ describe("worktree manager (fake git)", () => {
 	});
 
 	it("preserves ignored files during non-force removal", async () => {
-		const git = createFakeGit((args) => (args.includes("status") ? { ok: true, stdout: "!! .env\n" } : { ok: true }));
+		const git = createFakeGit((args) => (args.includes("status") ? { ok: true, stdout: "!! .env\0" } : { ok: true }));
 		const manager = createManager(git.runGit);
 		await manager.create(workspace, { id: "ignored" });
 		const checkout = getWorktreeCheckoutPath(agentDir, workspaceDir, "ignored");
@@ -588,7 +590,7 @@ describe("worktree manager (fake git)", () => {
 			detail: "dirty",
 		});
 		expect(git.calls).toContainEqual({
-			args: ["-C", checkout, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
+			args: ["-C", checkout, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching"],
 			cwd: realpathSync(workspaceDir),
 		});
 		expect(git.calls.some(({ args }) => args[0] === "worktree" && args[1] === "remove")).toBe(false);
@@ -651,7 +653,7 @@ describe("worktree manager (fake git)", () => {
 			if (args.includes("submodule")) return { ok: true, stdout: "" };
 			if (!args.includes("status")) return { ok: true };
 			statusCalls += 1;
-			return { ok: true, stdout: statusCalls === 1 ? "" : "!! .env\n" };
+			return { ok: true, stdout: statusCalls === 1 ? "" : "!! .env\0" };
 		});
 		const manager = createManager(git.runGit);
 		await manager.create(workspace, { id: "raced-ignored" });
@@ -778,7 +780,7 @@ describe("worktree manager (fake git)", () => {
 			if (!args.includes("status")) return { ok: true };
 			statusCalls += 1;
 			// Changes during the first removal, clean again for the retry.
-			return { ok: true, stdout: statusCalls === 2 ? "!! .env\n" : "" };
+			return { ok: true, stdout: statusCalls === 2 ? "!! .env\0" : "" };
 		});
 		const manager = createManager(git.runGit);
 		await manager.create(workspace, { id: "retried" });

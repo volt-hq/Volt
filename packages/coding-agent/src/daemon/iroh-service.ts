@@ -1207,6 +1207,8 @@ class IrohDaemonService {
 			reserveSessionsForRemoval: (workspaceName, sessionIds) =>
 				this.reserveSessionsForWorktreeRemoval(workspaceName, sessionIds),
 			flushState: () => services.state.flush(),
+			getRegenerableIgnoredPatterns: () =>
+				resolveWorktreeCleanupPolicy(services.state.state.settings).regenerableIgnored,
 		});
 		this.prReviewCheckouts = new PrReviewCheckoutManager({
 			agentDir: services.agentDir,

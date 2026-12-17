@@ -79,14 +79,55 @@ export interface WorktreeCleanupSettings {
 	retention?: { enabled: boolean; ttlMs: number };
 	/** Reconcile worktree records/checkouts during daemon startup (default true). */
 	pruneOnStart?: boolean;
+	/**
+	 * Gitignore-style patterns for ignored content that can be regenerated, so
+	 * it does not keep a checkout from being reclaimed or removed. Replaces
+	 * {@link DEFAULT_REGENERABLE_IGNORED} when set.
+	 */
+	regenerableIgnored?: string[];
 }
+
+/**
+ * Ignored dependency and build output that a checkout can regenerate. Never
+ * list secrets (`.env`), credentials, or editor and user state here.
+ */
+export const DEFAULT_REGENERABLE_IGNORED: readonly string[] = [
+	"node_modules/",
+	"dist/",
+	"build/",
+	"coverage/",
+	".vitest/",
+	".turbo/",
+	".next/",
+	".nuxt/",
+	".svelte-kit/",
+	".astro/",
+	".parcel-cache/",
+	"*.tsbuildinfo",
+	"target/",
+	"__pycache__/",
+	".pytest_cache/",
+	".mypy_cache/",
+	".ruff_cache/",
+	".build/",
+	"DerivedData/",
+	"/.volt/npm/",
+	"/.volt/git/",
+	// Hook shims husky writes when it installs Git hooks.
+	"**/.husky/_/",
+	".DS_Store",
+];
+
+const MAX_REGENERABLE_IGNORED_PATTERNS = 100;
+const MAX_REGENERABLE_IGNORED_PATTERN_LENGTH = 256;
 
 export interface ResolvedWorktreeCleanupPolicy {
 	retention: { enabled: boolean; ttlMs: number } | undefined;
 	pruneOnStart: boolean;
+	regenerableIgnored: readonly string[];
 }
 
-/** Apply defaults: one-hour retention and startup reconciliation. */
+/** Apply defaults: one-hour retention, startup reconciliation, and the default regenerable patterns. */
 export function resolveWorktreeCleanupPolicy(
 	settings: Pick<VoltdStateFileV1["settings"], "worktreeCleanup">,
 ): ResolvedWorktreeCleanupPolicy {
@@ -98,7 +139,11 @@ export function resolveWorktreeCleanupPolicy(
 					enabled: true,
 					ttlMs: cleanup?.retention?.ttlMs && cleanup.retention.ttlMs > 0 ? cleanup.retention.ttlMs : 3_600_000,
 				};
-	return { retention, pruneOnStart: cleanup?.pruneOnStart !== false };
+	return {
+		retention,
+		pruneOnStart: cleanup?.pruneOnStart !== false,
+		regenerableIgnored: cleanup?.regenerableIgnored ?? DEFAULT_REGENERABLE_IGNORED,
+	};
 }
 
 function parseRelayCredentialAppEndpoints(value: unknown): IrohManagedRelayAppEndpoint[] | undefined {
@@ -127,12 +172,24 @@ function parseWorktreeCleanupSettings(value: unknown): WorktreeCleanupSettings |
 			? { enabled: retentionRecord.enabled, ttlMs: retentionRecord.ttlMs }
 			: undefined;
 	const pruneOnStart = typeof record.pruneOnStart === "boolean" ? record.pruneOnStart : undefined;
-	if (retention === undefined && pruneOnStart === undefined) {
+	const regenerableIgnored =
+		Array.isArray(record.regenerableIgnored) &&
+		record.regenerableIgnored.length <= MAX_REGENERABLE_IGNORED_PATTERNS &&
+		record.regenerableIgnored.every(
+			(pattern): pattern is string =>
+				typeof pattern === "string" &&
+				pattern.trim().length > 0 &&
+				pattern.length <= MAX_REGENERABLE_IGNORED_PATTERN_LENGTH,
+		)
+			? [...record.regenerableIgnored]
+			: undefined;
+	if (retention === undefined && pruneOnStart === undefined && regenerableIgnored === undefined) {
 		return undefined;
 	}
 	return {
 		...(retention === undefined ? {} : { retention }),
 		...(pruneOnStart === undefined ? {} : { pruneOnStart }),
+		...(regenerableIgnored === undefined ? {} : { regenerableIgnored }),
 	};
 }
 

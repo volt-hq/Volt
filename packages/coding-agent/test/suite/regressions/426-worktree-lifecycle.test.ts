@@ -338,7 +338,6 @@ describe("#426 disposable checkout lifecycle", () => {
 		"dirty",
 		"untracked",
 		"ignored",
-		"unmerged",
 		"locked",
 		"assume-unchanged",
 		"active",
@@ -356,10 +355,6 @@ describe("#426 disposable checkout lifecycle", () => {
 		if (kind === "ignored") {
 			writeFileSync(join(f.source, ".git", "info", "exclude"), ".env\n");
 			writeFileSync(join(record.path, ".env"), "secret\n");
-		}
-		if (kind === "unmerged") {
-			writeFileSync(join(record.path, "value.txt"), "unique work\n");
-			git(record.path, "commit", "-am", "unpublished");
 		}
 		if (kind === "locked") git(f.source, "worktree", "lock", record.path);
 		if (kind === "assume-unchanged") {

@@ -69,7 +69,7 @@ import {
 	isWindowsNamedPipePath,
 } from "./paths.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
-import { VoltdStateStore } from "./state.ts";
+import { resolveWorktreeCleanupPolicy, VoltdStateStore } from "./state.ts";
 import { TuiConversations } from "./tui-conversations.ts";
 import { waitForWorkerGate } from "./worker-gate.ts";
 import type { WorkerLauncher } from "./worker-launcher.ts";
@@ -715,6 +715,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			stateManager,
 			auditLogger,
 			flushState: () => state.flush(),
+			getRegenerableIgnoredPatterns: () => resolveWorktreeCleanupPolicy(state.state.settings).regenerableIgnored,
 		});
 		return fallbackWorktreeManager;
 	};

@@ -16,6 +16,7 @@ import {
 import { IrohRemoteHostStateManager } from "../src/core/remote/iroh/state-manager.ts";
 import {
 	createEmptyVoltdState,
+	DEFAULT_REGENERABLE_IGNORED,
 	hostStateToVoltdState,
 	parseVoltdState,
 	resolveWorktreeCleanupPolicy,
@@ -183,12 +184,17 @@ describe("worktreeCleanup settings (§5.3)", () => {
 	it("parseVoltdState round-trips worktreeCleanup and drops malformed shapes", () => {
 		const settings = {
 			...createEmptyVoltdState().settings,
-			worktreeCleanup: { retention: { enabled: true, ttlMs: 3_600_000 }, pruneOnStart: false },
+			worktreeCleanup: {
+				retention: { enabled: true, ttlMs: 3_600_000 },
+				pruneOnStart: false,
+				regenerableIgnored: ["node_modules/", "/out/"],
+			},
 		};
 		const file = JSON.parse(JSON.stringify(hostStateToVoltdState(createHostStateWithWorktrees(), settings)));
 		expect(parseVoltdState(file).settings.worktreeCleanup).toEqual({
 			retention: { enabled: true, ttlMs: 3_600_000 },
 			pruneOnStart: false,
+			regenerableIgnored: ["node_modules/", "/out/"],
 		});
 
 		// Old files without the key parse to undefined (defaults apply at read).
@@ -206,32 +212,51 @@ describe("worktreeCleanup settings (§5.3)", () => {
 			{ retention: { enabled: true, ttlMs: 0 } },
 			{ retention: { enabled: true, ttlMs: -5 } },
 			{ pruneOnStart: "no" },
+			{ regenerableIgnored: "node_modules/" },
+			{ regenerableIgnored: ["node_modules/", 42] },
+			{ regenerableIgnored: ["  "] },
+			{ regenerableIgnored: ["x".repeat(257)] },
+			{ regenerableIgnored: Array.from({ length: 101 }, (_, index) => `dir-${index}/`) },
 		]) {
 			oldFile.settings.worktreeCleanup = bogus;
 			expect(parseVoltdState(JSON.parse(JSON.stringify(oldFile))).settings.worktreeCleanup).toBeUndefined();
 		}
 	});
 
-	it("resolveWorktreeCleanupPolicy defaults to one-hour retention and startup reconciliation", () => {
+	it("resolveWorktreeCleanupPolicy defaults to one-hour retention, startup reconciliation, and regenerable output", () => {
+		const regenerableIgnored = DEFAULT_REGENERABLE_IGNORED;
 		expect(resolveWorktreeCleanupPolicy({})).toEqual({
 			retention: { enabled: true, ttlMs: 3_600_000 },
 			pruneOnStart: true,
+			regenerableIgnored,
 		});
 		expect(resolveWorktreeCleanupPolicy({ worktreeCleanup: {} })).toEqual({
 			retention: { enabled: true, ttlMs: 3_600_000 },
 			pruneOnStart: true,
+			regenerableIgnored,
 		});
 		expect(resolveWorktreeCleanupPolicy({ worktreeCleanup: { pruneOnStart: false } })).toEqual({
 			retention: { enabled: true, ttlMs: 3_600_000 },
 			pruneOnStart: false,
+			regenerableIgnored,
 		});
 		expect(resolveWorktreeCleanupPolicy({ worktreeCleanup: { retention: { enabled: true, ttlMs: 1000 } } })).toEqual({
 			retention: { enabled: true, ttlMs: 1000 },
 			pruneOnStart: true,
+			regenerableIgnored,
 		});
 		expect(resolveWorktreeCleanupPolicy({ worktreeCleanup: { retention: { enabled: false, ttlMs: 1000 } } })).toEqual(
-			{ retention: undefined, pruneOnStart: true },
+			{ retention: undefined, pruneOnStart: true, regenerableIgnored },
 		);
+		// A configured list replaces the default, including an empty list that protects every ignored file.
+		expect(resolveWorktreeCleanupPolicy({ worktreeCleanup: { regenerableIgnored: [] } }).regenerableIgnored).toEqual(
+			[],
+		);
+		expect(
+			resolveWorktreeCleanupPolicy({ worktreeCleanup: { regenerableIgnored: ["/out/"] } }).regenerableIgnored,
+		).toEqual(["/out/"]);
+		expect(regenerableIgnored).toContain("node_modules/");
+		expect(regenerableIgnored.some((pattern) => pattern.includes(".env"))).toBe(false);
 	});
 });
 
