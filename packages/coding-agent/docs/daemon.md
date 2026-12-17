@@ -662,8 +662,9 @@ nor prompt delivery needs a launch receipt or transaction store.
 Select the repository and PR before creating a review conversation. The app
 resolves the PR without starting an agent, then asks the daemon to prepare its
 exact reviewed commit. This requires `conversation.observe.v1` for discovery
-and both `conversation.control.v1` and `worktrees.manage.v1` for preparation;
-ordinary coding/review/chat presets do not grant worktree management.
+and both `conversation.control.v1` and `worktrees.manage.v1` for preparation.
+The `coding` and `full` presets grant worktree management; `review` and `chat`
+do not.
 
 The daemon reuses only a clean, idle, registered worktree with the correct
 repository, PR branch and commit (or matching host-owned PR metadata).

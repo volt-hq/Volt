@@ -405,14 +405,37 @@ describe("manage_worktrees management stream", () => {
 	});
 
 	it("denies worktree intents without the required capability", async () => {
+		for (const access of ["review", "chat"] as const) {
+			const stream = await worktreeStream({
+				authorization: createAuthorization(createIrohRemotePresetAccess(access).rpcGrant),
+			});
+			expect(await stream.intent("create_worktree", {}), access).toMatchObject({
+				type: "rejected",
+				reason: { code: "not_allowed", requiredCapability: "worktrees.manage.v1" },
+			});
+			expect(await stream.intent("remove_worktree", { worktreeId: "fix-login" }), access).toMatchObject({
+				type: "rejected",
+				reason: { code: "not_allowed", requiredCapability: "worktrees.manage.v1" },
+			});
+			expect(stream.backend.createWorktree).not.toHaveBeenCalled();
+			expect(stream.backend.removeWorktree).not.toHaveBeenCalled();
+		}
+	});
+
+	it("creates and removes a worktree for a device with coding access", async () => {
 		const stream = await worktreeStream({
 			authorization: createAuthorization(createIrohRemotePresetAccess("coding").rpcGrant),
 		});
 		expect(await stream.intent("create_worktree", {})).toMatchObject({
-			type: "rejected",
-			reason: { code: "not_allowed", requiredCapability: "worktrees.manage.v1" },
+			type: "accepted",
+			result: { worktree: { id: "fix-login" } },
 		});
-		expect(stream.backend.createWorktree).not.toHaveBeenCalled();
+		expect(stream.backend.createWorktree).toHaveBeenCalledTimes(1);
+		expect(await stream.intent("remove_worktree", { worktreeId: "fix-login" })).toMatchObject({
+			type: "accepted",
+			result: { worktreeId: "fix-login", removed: true },
+		});
+		expect(stream.backend.removeWorktree).toHaveBeenCalledTimes(1);
 	});
 
 	it("never puts filesystem paths on the wire", async () => {
