@@ -322,6 +322,11 @@ export class SessionToolRuntime {
 		this.syncPlanningRuntime();
 	}
 
+	/** Session-owned output files live alongside those of bash and code mode. */
+	get outputDirectory(): string | undefined {
+		return this.host.scratch()?.outputDirectory;
+	}
+
 	/** Current effective system prompt (includes any per-turn extension modifications) */
 	get systemPrompt(): string {
 		return this.effectiveSystemPrompt;
