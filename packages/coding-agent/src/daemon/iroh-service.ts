@@ -5660,7 +5660,12 @@ class IrohDaemonService {
 					...(request.branch === undefined ? {} : { branch: request.branch }),
 					...(request.baseRef === undefined ? {} : { baseRef: request.baseRef }),
 					...(request.reuseBranch === true ? { reuseBranch: true } : {}),
-					...(request.sessionId === undefined ? {} : { createdBySessionId: request.sessionId }),
+					...(request.sessionId === undefined
+						? {}
+						: {
+								createdBySessionId: request.sessionId,
+								createdBySessionRef: this.workers.sessionRefOf(workerId, request.sessionId),
+							}),
 				});
 				if (!created.ok) return refuse(created.error, created.detail ?? created.error);
 				connection.send({

@@ -827,7 +827,10 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   preparations, locked checkouts, dirty/untracked files, ignored files other
   than regenerable output, submodules, a session working directory that holds
   no tracked files (restoring the checkout would not recreate it), and
-  ambiguous ownership block reclamation. Adopted checkouts and older agent
+  ambiguous ownership block reclamation. The directory check includes bound
+  `--session-dir` conversations and the directory the creator selected with
+  `worktree enter` on its current branch. If a binding's store or session
+  generation cannot be verified, Volt defers reclamation. Adopted checkouts and older agent
   records without disposable provenance are retained. Automatic cleanup never
   forces deletion or deletes branches. Reclamation and skip reasons appear in
   the audit log.
@@ -835,17 +838,21 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   during daemon startup, retaining archived records and their session bindings.
 - `regenerableIgnored`: gitignore-style patterns for ignored content that can
   be regenerated, so it neither blocks reclamation nor makes `worktree remove`
-  refuse. Patterns match case-sensitively. A pattern covers an ignored path it
-  matches itself, or one inside a directory it matches that holds no tracked
-  files: an ignored `build/.env` next to tracked build scripts still blocks.
+  refuse. Patterns match case-sensitively. A matching directory covers its
+  contents only if it holds no tracked files, nested Git checkouts, or
+  `sessions.sqlite` databases. Output inside a nested checkout also blocks cleanup. For
+  example, `build/.env` next to tracked build scripts still blocks cleanup,
+  but a separately matched `build/node_modules/` can be removed.
   Setting it replaces the default list: `node_modules/`, `dist/`,
   `build/`, `coverage/`, `.vitest/`, `.turbo/`, `.next/`, `.nuxt/`,
   `.svelte-kit/`, `.astro/`, `.parcel-cache/`, `*.tsbuildinfo`, `target/`,
   `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.build/`,
   `DerivedData/`, `/.volt/npm/`, `/.volt/git/`, `**/.husky/_/`, and
   `.DS_Store`. An empty list protects every ignored file, and so does an
-  invalid one (not a list, or a blank, non-string, or over-256-character
-  pattern, or more than 100 patterns). Never list secrets
+  invalid one (not a list, more than 100 patterns, or a blank, non-string,
+  multiline, negated, or over-256-character pattern). A `!` exception such
+  as `!dist/keep.txt` protects **all** ignored files because Git can report
+  the entire directory as one entry. Never list secrets
   such as `.env` or local configuration you cannot recreate.
 
 If every checkout is protected, `worktree_limit_reached` means checkout capacity,

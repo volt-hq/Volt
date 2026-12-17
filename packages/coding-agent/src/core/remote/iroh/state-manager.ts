@@ -1,6 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 import lockfile from "proper-lockfile";
+import type { SessionReference } from "../../session-manager.ts";
 import { cloneIrohRemoteRpcGrant, type IrohRemoteRpcGrant } from "./access-grant.ts";
 import {
 	type AuthorizeIrohRemoteClientOptions,
@@ -360,16 +361,36 @@ export class IrohRemoteHostStateManager {
 		});
 	}
 
-	async bindWorktreeSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void> {
+	async bindWorktreeSession(
+		workspaceName: string,
+		worktreeId: string,
+		session: string | SessionReference,
+	): Promise<void> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
 			const worktree = state.worktrees.find(
 				(entry) => entry.workspaceName === workspaceName && entry.id === worktreeId,
 			);
-			if (!worktree || worktree.sessionIds.includes(sessionId)) {
-				return;
-			}
-			worktree.sessionIds = [...worktree.sessionIds, sessionId];
+			if (!worktree) return;
+			const sessionId = typeof session === "string" ? session : session.sessionId;
+			if (typeof session !== "string") {
+				const refs = worktree.customSessionRefs ?? [];
+				if (
+					refs.some(
+						(ref) =>
+							ref.sessionId === sessionId &&
+							ref.storeId === session.storeId &&
+							ref.sessionGeneration === session.sessionGeneration &&
+							ref.sessionDirectory === session.sessionDirectory,
+					)
+				)
+					return;
+				worktree.customSessionRefs = [
+					...refs.filter((ref) => ref.sessionId !== sessionId || ref.storeId !== session.storeId),
+					session,
+				];
+			} else if (worktree.sessionIds.includes(sessionId)) return;
+			if (!worktree.sessionIds.includes(sessionId)) worktree.sessionIds.push(sessionId);
 			await this.saveUnlocked(state);
 		});
 	}

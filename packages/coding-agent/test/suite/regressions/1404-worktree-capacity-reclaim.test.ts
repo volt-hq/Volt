@@ -1,14 +1,29 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { writeIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
 import { IrohRemoteHostStateManager } from "../../../src/core/remote/iroh/state-manager.ts";
 import { getDefaultSessionDirPath, SessionManager } from "../../../src/core/session-manager.ts";
+import { WORK_DIRECTORY_ENTRY_TYPE } from "../../../src/core/work-directory.ts";
 import { DEFAULT_REGENERABLE_IGNORED } from "../../../src/daemon/state.ts";
 import { classifyWorktreeStatus } from "../../../src/daemon/worktree-lifecycle.ts";
-import { WorktreeManager } from "../../../src/daemon/worktree-manager.ts";
+import {
+	createDefaultWorktreeGitRunner,
+	type WorktreeGitRunner,
+	WorktreeManager,
+} from "../../../src/daemon/worktree-manager.ts";
 import { createIrohRemoteHostStateFixture } from "../../utilities/iroh-host-state.ts";
 import { createHarness } from "../harness.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
@@ -31,7 +46,9 @@ function git(cwd: string, ...args: string[]): string {
 	}).trim();
 }
 
-async function fixture(options: { maxWorktreesPerWorkspace?: number; regenerableIgnored?: string[] } = {}) {
+async function fixture(
+	options: { maxWorktreesPerWorkspace?: number; regenerableIgnored?: string[]; runGit?: WorktreeGitRunner } = {},
+) {
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
 	cleanups.push(() => harness.cleanup());
 	const root = realpathSync(harness.tempDir);
@@ -53,6 +70,7 @@ async function fixture(options: { maxWorktreesPerWorkspace?: number; regenerable
 	const manager = new WorktreeManager({
 		agentDir,
 		stateManager: state,
+		runGit: options.runGit,
 		auditLogger: new IrohRemoteAuditLogger({ sink: { write: () => {} } }),
 		maxWorktreesPerWorkspace: options.maxWorktreesPerWorkspace ?? 1,
 		hasActiveRuntimeForSession: () => false,
@@ -140,6 +158,24 @@ describe("#1404 regenerable ignored content", () => {
 		expect(
 			classifyWorktreeStatus(status("!! dist/.env"), DEFAULT_REGENERABLE_IGNORED, ["Dist/README.md"]).clean,
 		).toBe(false);
+	});
+
+	it("protects tracked descendants of a collapsed ignored directory, including case aliases", () => {
+		for (const tracked of ["dist/README.md", "Dist/nested/README.md"]) {
+			expect(classifyWorktreeStatus(status("!! dist/"), ["dist/"], [tracked])).toEqual({
+				clean: false,
+				regenerablePaths: [],
+			});
+		}
+	});
+
+	it("never widens a directory allowance past a negated exception", () => {
+		for (const entry of ["!! dist/keep.txt", "!! dist/"]) {
+			expect(classifyWorktreeStatus(status(entry), ["dist/", "!dist/keep.txt"], [])).toEqual({
+				clean: false,
+				regenerablePaths: [],
+			});
+		}
 	});
 
 	it("ignores trailing spaces in a directory pattern as Git does", () => {
@@ -247,6 +283,95 @@ describe("#1404 worktree capacity reclamation", () => {
 		expect(readdirSync(join(recoveries[0], "packages", "a"))).toEqual([]);
 	});
 
+	it("refuses a checkout replaced by a link to another clean repository", async () => {
+		const f = await fixture();
+		const record = await f.create("replaced");
+		renameSync(record.path, join(f.root, "original"));
+		addGeneratedOutput(f.source);
+		symlinkSync(f.source, record.path, "junction");
+		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
+		expect(existsSync(join(f.source, "node_modules", "pkg", "index.js"))).toBe(true);
+		expect(await f.manager.listRecoveryCheckouts()).toEqual([]);
+	});
+
+	it("preserves recovery if a reported output's parent becomes a link after inspection", async () => {
+		const gitRunner = createDefaultWorktreeGitRunner();
+		let outside: string;
+		let swapped = false;
+		const f = await fixture({
+			runGit: async (args, cwd, options) => {
+				const result = await gitRunner(args, cwd, options);
+				if (args.includes("submodule") && args[1].includes("recovery")) {
+					const parent = join(args[1], "packages", "a");
+					renameSync(parent, `${parent}-original`);
+					symlinkSync(outside, parent, "junction");
+					swapped = true;
+				}
+				return result;
+			},
+		});
+		outside = join(f.root, "outside");
+		mkdirSync(join(outside, "dist"), { recursive: true });
+		writeFileSync(join(outside, "dist", "keep"), "private");
+		const record = await f.create("changed");
+		addGeneratedOutput(record.path);
+		const result = await f.manager.remove(f.workspace, record.id);
+		expect(swapped).toBe(true);
+		expect(readFileSync(join(outside, "dist", "keep"), "utf8")).toBe("private");
+		expect(result).toMatchObject({ ok: false, error: "worktree_dirty" });
+		const [recovery] = await f.manager.listRecoveryCheckouts();
+		expect((await f.manager.findWorktree(f.workspace.name, record.id))?.path).toBe(recovery);
+		expect(existsSync(join(recovery, "node_modules"))).toBe(true);
+	});
+
+	it.each(["worktree", "repository"])("protects a nested Git %s inside ignored output", async (kind) => {
+		const f = await fixture();
+		const record = await f.create("outer");
+		const nested = join(record.path, "dist", "subproject");
+		if (kind === "worktree") {
+			git(f.source, "worktree", "add", "--detach", nested, "HEAD");
+			git(f.source, "worktree", "lock", nested);
+		} else {
+			git(f.source, "init", nested);
+		}
+		writeFileSync(join(nested, "notes"), "uncommitted");
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "dirty",
+		});
+		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
+		expect(readFileSync(join(nested, "notes"), "utf8")).toBe("uncommitted");
+	});
+
+	it("protects a nested checkout above separately reported output", async () => {
+		const f = await fixture();
+		const record = await f.create("tracked-parent");
+		const parent = join(record.path, "packages", "build");
+		git(parent, "init");
+		mkdirSync(join(parent, "dist"));
+		const draft = join(parent, "dist", "draft");
+		writeFileSync(draft, "local work");
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "dirty",
+		});
+		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
+		expect(readFileSync(draft, "utf8")).toBe("local work");
+	});
+
+	it("keeps an exception inside a collapsed ignored directory for both cleanup paths", async () => {
+		const f = await fixture({ regenerableIgnored: ["dist/", "!dist/keep.txt"] });
+		const record = await f.create("excluded");
+		mkdirSync(join(record.path, "dist"));
+		writeFileSync(join(record.path, "dist", "keep.txt"), "keep");
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "dirty",
+		});
+		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
+		expect(readFileSync(join(record.path, "dist", "keep.txt"), "utf8")).toBe("keep");
+	});
+
 	it("keeps a checkout whose ignored files are not regenerable", async () => {
 		const f = await fixture();
 		const record = await f.create("secret");
@@ -329,6 +454,108 @@ describe("#1404 worktree capacity reclamation", () => {
 			reason: "session_directory",
 		});
 		expect(existsSync(join(record.path, "scratch"))).toBe(true);
+	});
+
+	it.each(["default", "custom"])("protects the %s-store creator's active branch without binding it", async (store) => {
+		const f = await fixture();
+		const creator = await SessionManager.create(
+			f.source,
+			store === "custom" ? join(f.root, "custom-sessions") : getDefaultSessionDirPath(f.agentDir),
+		);
+		const ref = creator.getSessionRef()!;
+		if (store === "custom") await f.storeSession(f.source, ref.sessionId);
+		const created = await f.manager.create(f.workspace, {
+			id: "visited",
+			createdBySessionId: ref.sessionId,
+			...(store === "custom" ? { createdBySessionRef: ref } : {}),
+		});
+		if (!created.ok) throw new Error(created.error);
+		const { path, id } = created.worktree;
+		addGeneratedOutput(path);
+		const output = join(path, "packages", "a", "dist");
+		await creator.logWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, {
+			managed: true,
+			worktreeRoot: path,
+			worktreeId: id,
+			path: output,
+		});
+		await creator.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, id)).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		expect(existsSync(output)).toBe(true);
+		const resumed = await SessionManager.open(ref);
+		await resumed.logWriter.appendCustomEntry(WORK_DIRECTORY_ENTRY_TYPE, { managed: false, path: f.source });
+		await resumed.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, id)).toEqual({ removed: true });
+		expect(await f.state.findWorktreeForSession(f.workspace.name, ref.sessionId)).toBeUndefined();
+	});
+
+	it.each(["dist", "build"])("checks the bound custom-store cwd in %s without a default store", async (name) => {
+		const f = await fixture();
+		const record = await f.create("custom");
+		const cwd = join(record.path, name);
+		mkdirSync(cwd, { recursive: true });
+		const session = await SessionManager.create(cwd, join(f.root, "custom-sessions"));
+		const ref = session.getSessionRef()!;
+		await session.closePersistence();
+		await f.state.bindWorktreeSession(f.workspace.name, record.id, ref);
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual(
+			name === "dist" ? { removed: false, reason: "session_directory" } : { removed: true },
+		);
+		const release = await f.manager.acquireLocalSessionWorktree(f.workspace.name, ref, cwd);
+		release();
+		expect(existsSync(cwd)).toBe(true);
+	});
+
+	it("defers an unlocated binding until it can verify the session directory", async () => {
+		const f = await fixture();
+		const record = await f.create("unlocated");
+		addGeneratedOutput(record.path);
+		const session = await SessionManager.create(join(record.path, "build"), join(f.root, "custom"));
+		const ref = session.getSessionRef()!;
+		await session.closePersistence();
+		await f.state.bindWorktreeSession(f.workspace.name, record.id, ref.sessionId);
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		await f.state.bindWorktreeSession(f.workspace.name, record.id, ref);
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({ removed: true });
+	});
+
+	it("never treats a session database in ignored output as regenerable", async () => {
+		const f = await fixture();
+		const record = await f.create("store-inside");
+		const session = await SessionManager.create(join(record.path, "build"), join(record.path, "dist", "sessions"));
+		const ref = session.getSessionRef()!;
+		await session.closePersistence();
+		await f.state.bindWorktreeSession(f.workspace.name, record.id, ref);
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toMatchObject({ removed: false });
+		expect(await f.manager.remove(f.workspace, record.id)).toMatchObject({ ok: false, error: "worktree_dirty" });
+		const reopened = await SessionManager.openReadOnly(ref);
+		await reopened.closePersistence();
+	});
+
+	it("does not trust a replacement session of the same id to establish a custom cwd", async () => {
+		const f = await fixture();
+		const record = await f.create("reused");
+		const store = join(f.root, "custom");
+		const output = join(record.path, "dist");
+		mkdirSync(output);
+		const original = await SessionManager.create(output, store);
+		const ref = original.getSessionRef()!;
+		await original.closePersistence();
+		await f.state.bindWorktreeSession(f.workspace.name, record.id, ref);
+		await SessionManager.delete(ref);
+		const replacement = await SessionManager.create(record.path, store, { id: ref.sessionId });
+		await replacement.closePersistence();
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		expect(existsSync(output)).toBe(true);
 	});
 
 	it("reclaims a checkout whose sessions work in folders restore recreates", async () => {

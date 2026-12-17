@@ -947,14 +947,13 @@ export class WorkerRegistry {
 		const spec = record.spec;
 		const connectionId = record.connectionId;
 		if (!spec || connectionId === undefined) throw new Error("A live worker has no spawn or connection");
-		const session = record.conversations.get(sessionId)?.spec?.session;
 		return {
 			workerId: record.workerId,
 			origin: record.origin,
 			workspaceName: record.workspaceName,
 			workspaceGeneration: record.workspaceGeneration,
 			sessionId,
-			sessionRef: session !== undefined && "sessionDirectory" in session ? session : undefined,
+			sessionRef: this.sessionRefOf(record.workerId, sessionId),
 			connectionId,
 			spec,
 			compatibilityKey: record.compatibilityKey,
@@ -1680,6 +1679,12 @@ export class WorkerRegistry {
 		return record && hosted && record.workspaceName === workspaceName
 			? { workerId: record.workerId, origin: record.origin, kind: hosted.kind }
 			: undefined;
+	}
+
+	/** The exact store and generation of a worker's persisted top-level conversation. */
+	sessionRefOf(workerId: string, sessionId: string): SessionReference | undefined {
+		const session = this.workers.get(workerId)?.conversations.get(sessionId)?.spec?.session;
+		return session !== undefined && "sessionDirectory" in session ? session : undefined;
 	}
 
 	/** Whether the worker `workerId` hosts `sessionId`. */

@@ -19,6 +19,7 @@ import {
 	type SessionReference,
 } from "../core/session-manager.ts";
 import { SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/index.ts";
+import { foldWorkDirectory } from "../core/work-directory.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
 import { writeDurableAtomicFile } from "../utils/durable-atomic-write.ts";
@@ -30,6 +31,7 @@ import { resolveWorktreeCleanupPolicy } from "./state.ts";
 import { resolveWorkspaceDirectory, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import { findStoredSessionLocation, type SessionPlacement, WorkspacePlacementIndex } from "./workspace-sessions.ts";
 import {
+	checkRegenerableOutput,
 	classifyWorktreeStatus,
 	hasRetainedWorktreeCheckout,
 	WorktreeLifecycle,
@@ -368,6 +370,14 @@ export function isValidGitRefSyntax(ref: string): boolean {
 	return true;
 }
 
+/** Never substitute a same-id session from another store or generation for a cleanup guard. */
+async function worktreeSessionLocation(ref: SessionReference) {
+	const location = await findStoredSessionLocation(ref.sessionDirectory, ref.sessionId);
+	if (!location || location.ref.storeId !== ref.storeId || location.ref.sessionGeneration !== ref.sessionGeneration)
+		throw new Error("session_directory");
+	return location;
+}
+
 export class WorktreeManager {
 	private readonly agentDir: string;
 	private readonly stateManager: IrohRemoteHostStateManager;
@@ -412,9 +422,28 @@ export class WorktreeManager {
 			reserveSessions: this.reserveSessionsForRemoval,
 			storedSessions: async (_workspace, record) => {
 				const sessionDir = getDefaultSessionDirPath(this.agentDir);
-				if (!existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))) return [];
-				const sessions = await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true });
+				const sessions = existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))
+					? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
+					: [];
+				for (const ref of record.customSessionRefs ?? []) sessions.push(await worktreeSessionLocation(ref));
+				// An unqualified binding might live in a custom store. Only an explicit
+				// default-store binding can be cleared by absence from the default index.
+				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
+				if (record.sessionIds.some((id) => !located.has(id))) throw new Error("session_directory");
 				return sessions.map((session) => ({ id: session.id, cwd: session.cwdKey }));
+			},
+			creatorWorkDirectory: async (sessionId, ref) => {
+				const creator = ref
+					? await worktreeSessionLocation(ref)
+					: await findStoredSessionLocation(getDefaultSessionDirPath(this.agentDir), sessionId);
+				if (!creator) return undefined;
+				const session = await SessionManager.openReadOnly(creator.ref);
+				try {
+					const recorded = foldWorkDirectory(session.getBranch());
+					return recorded?.worktreeRoot ? realpathOrResolve(recorded.path) : undefined;
+				} finally {
+					await session.closePersistence();
+				}
 			},
 			regenerableIgnored: this.getRegenerableIgnoredPatterns,
 			now: this.now,
@@ -555,6 +584,7 @@ export class WorktreeManager {
 	): Promise<string> {
 		const recoveryRoot = join(getWorktreesRoot(this.agentDir), "recovery");
 		ensurePrivateDirectorySync(recoveryRoot);
+		if (realpathSync.native(recoveryRoot) !== recoveryRoot) throw new Error("Invalid worktree recovery directory");
 		// A checkout already under recovery/ only gets a new name there, so it needs no room.
 		const excess = isSamePath(dirname(checkoutPath), recoveryRoot)
 			? 0
@@ -587,7 +617,7 @@ export class WorktreeManager {
 
 	async listRecoveryCheckouts(): Promise<string[]> {
 		const recoveryRoot = join(getWorktreesRoot(this.agentDir), "recovery");
-		if (!existsSync(recoveryRoot)) return [];
+		if (!existsSync(recoveryRoot) || realpathSync.native(recoveryRoot) !== recoveryRoot) return [];
 		return (await readdir(recoveryRoot, { withFileTypes: true }))
 			.filter((entry) => entry.isDirectory())
 			.map((entry) => join(recoveryRoot, entry.name))
@@ -631,6 +661,7 @@ export class WorktreeManager {
 			reuseBranch?: boolean;
 			/** The conversation creating the worktree for itself, recorded as its creator. */
 			createdBySessionId?: string;
+			createdBySessionRef?: SessionReference;
 		} = {},
 	): Promise<WorktreeResult<{ worktree: IrohRemoteWorkspaceWorktree }>> {
 		const runGit = options.prReviewLaunch ? runPrReviewGit : this.runGit;
@@ -747,6 +778,9 @@ export class WorktreeManager {
 					disposable: true,
 					sessionIds: [],
 					...(options.createdBySessionId === undefined ? {} : { createdBySessionId: options.createdBySessionId }),
+					...(options.createdBySessionRef === undefined
+						? {}
+						: { createdBySessionRef: options.createdBySessionRef }),
 					...(options.prReviewLaunch ? { prReviewLaunches: [structuredClone(options.prReviewLaunch)] } : {}),
 				};
 				return { result: { ok: true, worktree }, worktree };
@@ -1320,8 +1354,10 @@ export class WorktreeManager {
 							};
 						}
 						if (!force) {
+							const classification = await this.classifyCheckoutStatus(record.path, sourceRootPath);
 							if (
-								!(await this.classifyCheckoutStatus(record.path, sourceRootPath))?.clean ||
+								!classification?.clean ||
+								!(await checkRegenerableOutput(record.path, classification.regenerablePaths)) ||
 								(await this.hasSubmoduleData(record.path, sourceRootPath))
 							) {
 								return { result: { ok: false, error: "worktree_dirty", detail: "dirty" } };
@@ -1344,7 +1380,10 @@ export class WorktreeManager {
 								const finalClassification = await this.classifyCheckoutStatus(recoveryPath, sourceRootPath);
 								if (
 									!finalClassification?.clean ||
-									(await this.hasSubmoduleData(recoveryPath, sourceRootPath))
+									(await this.hasSubmoduleData(recoveryPath, sourceRootPath)) ||
+									!(await checkRegenerableOutput(recoveryPath, finalClassification.regenerablePaths, {
+										remove: true,
+									}))
 								) {
 									preservedRecovery = true;
 									return {
@@ -1357,12 +1396,6 @@ export class WorktreeManager {
 									};
 								}
 								cleanRecoveryPath = recoveryPath;
-								// Keep the tracked files as a safety net, not regenerable dependency or build output.
-								for (const regenerablePath of finalClassification.regenerablePaths) {
-									const target = resolve(recoveryPath, regenerablePath);
-									if (target === resolve(recoveryPath) || !isPathContained(recoveryPath, target)) continue;
-									await rm(target, { recursive: true, force: true }).catch(() => undefined);
-								}
 							} catch (error) {
 								return {
 									result: {
@@ -1748,7 +1781,13 @@ export class WorktreeManager {
 		};
 	}
 
-	async bindSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void> {
+	/** Phone opens and indexed cwd repairs use the default store; an ID-only control request names no store. */
+	async bindSession(
+		workspaceName: string,
+		worktreeId: string,
+		sessionId: string,
+		store: "default" | "unknown" = "default",
+	): Promise<void> {
 		await this.stateManager.runWorkspaceWorktreeLifecycle(workspaceName, async (current) => {
 			const record = current.worktrees.find((entry) => entry.id === worktreeId);
 			if (
@@ -1762,6 +1801,9 @@ export class WorktreeManager {
 			}
 			const bound = structuredClone(record);
 			if (!bound.sessionIds.includes(sessionId)) bound.sessionIds.push(sessionId);
+			if (store === "default" && !bound.defaultSessionIds?.includes(sessionId)) {
+				bound.defaultSessionIds = [...(bound.defaultSessionIds ?? []), sessionId];
+			}
 			return { result: undefined, worktree: bound };
 		});
 		await this.flushState?.();
@@ -2293,7 +2335,7 @@ export async function handleWorktreeControlRequest(
 			});
 			return;
 		}
-		await hooks.manager.bindSession(request.workspaceName, request.worktreeId, request.sessionId);
+		await hooks.manager.bindSession(request.workspaceName, request.worktreeId, request.sessionId, "unknown");
 		connection.send({ type: "ok", id: request.id });
 		return;
 	}

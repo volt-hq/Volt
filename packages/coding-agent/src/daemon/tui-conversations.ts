@@ -133,7 +133,7 @@ export interface TuiConversationsOptions {
 	 */
 	registerWorkspace(name: string, path: string, localOnly: boolean): Promise<boolean>;
 	/** Bind a session created in a managed worktree to it, so it stays there across restarts. */
-	bindWorktreeSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void>;
+	bindWorktreeSession(workspaceName: string, worktreeId: string, ref: SessionReference): Promise<void>;
 	sendTo(connectionId: string, event: ControlEvent): boolean;
 	audit(event: IrohRemoteAuditEventInput): void;
 }
@@ -273,8 +273,19 @@ export class TuiConversations {
 			);
 			// A session created in a managed worktree stays bound to it across daemon restarts (#83).
 			const worktree = resolved.placement.worktree;
-			if (resolved.createdAfterTrust === true && opened.outcome !== "attached" && worktree !== undefined) {
-				await this.options.bindWorktreeSession(workspaceName, worktree.id, resolved.sessionId);
+			if (worktree !== undefined) {
+				const ref = opened.sessionRef;
+				// Resume can supply the missing store of an ID-only binding. Do not
+				// turn an unbound session (or a cwd override) into a binding.
+				const qualify =
+					resolved.selection === "resumed" &&
+					ref !== undefined &&
+					ref.sessionDirectory !== this.options.sessions.sessionDir &&
+					worktree.sessionIds.includes(ref.sessionId);
+				if ((resolved.createdAfterTrust === true && opened.outcome !== "attached") || qualify) {
+					if (!ref) throw new Error("The conversation's log has no reference");
+					await this.options.bindWorktreeSession(workspaceName, worktree.id, ref);
+				}
 			}
 			return {
 				type: "conversation_opened",
@@ -740,7 +751,7 @@ export class TuiConversations {
 		if (ref === undefined || ref.sessionId !== sessionId) throw new Error("The conversation's log has no reference");
 		// A session created in a managed worktree stays bound to it across daemon restarts (#83).
 		if (placement.worktree !== undefined) {
-			await this.options.bindWorktreeSession(placement.workspace.name, placement.worktree.id, sessionId);
+			await this.options.bindWorktreeSession(placement.workspace.name, placement.worktree.id, ref);
 		}
 		return this.spec(placement, generation, ref, cwd, request);
 	}
