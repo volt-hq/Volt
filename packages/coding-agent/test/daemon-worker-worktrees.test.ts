@@ -16,7 +16,7 @@ import { createDaemonClient, type DaemonClient } from "../src/daemon/control-cli
 import type { WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
 import { createIrohDaemonService } from "../src/daemon/iroh-service.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher, WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
-import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
+import { getWorktreesRoot, WorktreeManager } from "../src/daemon/worktree-manager.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -89,7 +89,7 @@ class ScriptedWorkerLauncher implements WorkerLauncher {
 }
 
 /** A daemon whose workspace is a Git checkout on `main`, and a worker the test plays serving a conversation of it. */
-async function fixture(): Promise<{ harness: DaemonHarness; worker: DaemonClient; sessionId: string }> {
+async function fixture(inMemory = false): Promise<{ harness: DaemonHarness; worker: DaemonClient; sessionId: string }> {
 	const launcher = new ScriptedWorkerLauncher();
 	const harness = await createDaemonHarness({
 		workerLauncher: launcher,
@@ -97,11 +97,24 @@ async function fixture(): Promise<{ harness: DaemonHarness; worker: DaemonClient
 	});
 	cleanups.push(() => harness.dispose());
 	commitRepository(harness.workspacePath);
-	const ref = await harness.createSession();
-	await harness.openWorker(ref);
+	let sessionId: string;
+	if (inMemory) {
+		const opened = await (await harness.connect("tui")).request({
+			type: "conversation_open",
+			target: { kind: "new" },
+			spawn: { env: {}, config: {}, cwd: harness.workspacePath, persist: false, session: {} },
+			clientKey: "no-session",
+		});
+		if (opened.type !== "conversation_opened") throw new Error(`Unexpected ${opened.type}`);
+		sessionId = opened.sessionId;
+	} else {
+		const ref = await harness.createSession();
+		await harness.openWorker(ref);
+		sessionId = ref.sessionId;
+	}
 	const [worker] = launcher.clients;
 	if (!worker) throw new Error("The scripted worker did not launch");
-	return { harness, worker: await worker, sessionId: ref.sessionId };
+	return { harness, worker: await worker, sessionId };
 }
 
 describe("a worker's managed worktrees", () => {
@@ -481,6 +494,55 @@ describe("a worker's managed worktrees", () => {
 		).toMatchObject({ type: "error", code: "not_hosted" });
 		expect(git(cwd, "branch", "--list", "volt/stranger")).toBe("");
 	}, 60_000);
+
+	it.each(["child", "sibling", "moved", "in-memory"] as const)(
+		"reclaims the %s creator's checkout after its worker closes",
+		async (kind) => {
+			const { harness, worker, sessionId } = await fixture(kind === "in-memory");
+			const cwd = harness.workspacePath;
+			writeFileSync(join(cwd, ".git", "info", "exclude"), "dist/\n");
+			let creator = null;
+			if (kind !== "in-memory") {
+				creator = await harness.createSession();
+				expect(
+					await worker.request({
+						type: "worker_hosts",
+						kind,
+						sessionId: creator.sessionId,
+						parentSessionId: sessionId,
+					}),
+				).toMatchObject({ type: "ok" });
+			}
+			const created = await worker.request({
+				type: "worker_worktree_create",
+				cwd,
+				worktreeName: "owned",
+				sessionId: creator?.sessionId ?? sessionId,
+			});
+			if (created.type !== "worktree_result") throw new Error(`Unexpected ${created.type}`);
+			const { path } = created.worktree;
+			mkdirSync(join(path, "dist"));
+			writeFileSync(join(path, "dist", "out.js"), "output");
+			const manager = new WorktreeManager({
+				agentDir: harness.agentDir,
+				stateManager: harness.services.stateManager,
+				auditLogger: harness.services.auditLogger,
+				hasActiveRuntimeForSession: (workspace, id) => harness.workers.hosts(workspace, id),
+				reserveSessionsForRemoval: () => () => {},
+			});
+			expect(await manager.archiveDisposable(harness.workspaceName, "owned")).toEqual({
+				removed: false,
+				reason: "busy",
+			});
+			await harness.workers.stopAll();
+			expect(await manager.archiveDisposable(harness.workspaceName, "owned")).toEqual({ removed: true });
+			expect(existsSync(path)).toBe(false);
+			expect(await manager.findWorktree(harness.workspaceName, "owned")).toMatchObject({
+				createdBySessionRef: creator,
+				sessionIds: [],
+			});
+		},
+	);
 
 	it("serves the requests only to a worker", async () => {
 		const { harness } = await fixture();

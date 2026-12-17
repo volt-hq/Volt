@@ -18,6 +18,7 @@ import { IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { writeIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
 import { IrohRemoteHostStateManager } from "../../../src/core/remote/iroh/state-manager.ts";
 import { getDefaultSessionDirPath, SessionManager } from "../../../src/core/session-manager.ts";
+import { acquireSharedSQLiteSessionStore } from "../../../src/core/session-store/index.ts";
 import { WORK_DIRECTORY_ENTRY_TYPE } from "../../../src/core/work-directory.ts";
 import { DEFAULT_REGENERABLE_IGNORED } from "../../../src/daemon/state.ts";
 import { classifyWorktreeStatus } from "../../../src/daemon/worktree-lifecycle.ts";
@@ -516,7 +517,7 @@ describe("#1404 worktree capacity reclamation", () => {
 		expect(existsSync(join(record.path, "scratch"))).toBe(true);
 	});
 
-	it("reclaims a checkout after deleting a TUI conversation created in the default store", async () => {
+	it.each(["default", "custom"])("reclaims a checkout after deleting a %s-store TUI conversation", async (store) => {
 		const daemon = await createDaemonHarness();
 		cleanups.push(() => daemon.dispose());
 		const { agentDir, stateManager, auditLogger } = daemon.services;
@@ -530,8 +531,9 @@ describe("#1404 worktree capacity reclamation", () => {
 		});
 		const created = await manager.create(workspace, { id: "tui" });
 		if (!created.ok) throw new Error(created.error);
+		const sessionDir = store === "custom" ? join(agentDir, "custom") : undefined;
 		const { opened, transport } = await openDaemonConversation(await daemon.connect("tui"), {
-			target: { kind: "new" },
+			target: { kind: "new", sessionDir },
 			spawn: { env: {}, config: {}, cwd: created.worktree.path, persist: true, session: {} },
 			clientKey: "worktree-tui",
 		});
@@ -539,12 +541,40 @@ describe("#1404 worktree capacity reclamation", () => {
 		await client.connect(transport);
 		await client.stop();
 		await daemon.workers.stopAll();
-		const ref = await SessionManager.findForResume(getDefaultSessionDirPath(agentDir), opened.sessionId);
+		const ref = await SessionManager.findForResume(
+			sessionDir ?? getDefaultSessionDirPath(agentDir),
+			opened.sessionId,
+		);
 		expect(await SessionManager.delete(ref!)).toBe(true);
-		expect(await stateManager.findWorktreeForSession(workspace.name, opened.sessionId)).toMatchObject({
-			defaultSessionIds: [opened.sessionId],
-		});
+		expect(await stateManager.findWorktreeForSession(workspace.name, opened.sessionId)).toMatchObject(
+			store === "custom" ? { customSessionRefs: [ref] } : { defaultSessionIds: [opened.sessionId] },
+		);
 		expect(await manager.archiveDisposable(workspace.name, "tui")).toEqual({ removed: true });
+		expect(existsSync(created.worktree.path)).toBe(false);
+	});
+
+	it("reclaims an ID-only creator's checkout when Git can restore every directory", async () => {
+		const f = await fixture();
+		const created = await f.manager.create(f.workspace, { id: "clean", createdBySessionId: "unknown" });
+		if (!created.ok) throw new Error(created.error);
+		const scratch = join(created.worktree.path, "scratch");
+		mkdirSync(scratch);
+		expect(await f.manager.archiveDisposable(f.workspace.name, "clean")).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		rmSync(scratch, { recursive: true });
+		writeFileSync(join(f.source, ".git", "info", "exclude"), "*.tsbuildinfo\n");
+		const output = join(created.worktree.path, "build", "out.tsbuildinfo");
+		symlinkSync("../packages", output, "dir");
+		expect(await f.manager.archiveDisposable(f.workspace.name, "clean")).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		rmSync(output);
+		writeFileSync(output, "generated");
+		expect(await f.manager.create(f.workspace, { id: "next" })).toMatchObject({ ok: true });
+		expect(existsSync(created.worktree.path)).toBe(false);
 	});
 
 	it("does not infer an ID-only creator's store from either a default miss or a same-ID hit", async () => {
@@ -759,6 +789,37 @@ describe("#1404 worktree capacity reclamation", () => {
 		const reopened = await SessionManager.openReadOnly(ref);
 		await reopened.closePersistence();
 	});
+
+	// Windows cannot rename a directory containing an open SQLite database.
+	it.skipIf(process.platform === "win32")(
+		"checks the current custom store even with a lease on the old one",
+		async () => {
+			const f = await fixture();
+			const record = await f.create("swapped");
+			const store = join(f.root, "custom");
+			const original = await SessionManager.create(record.path, store);
+			const ref = original.getSessionRef()!;
+			await original.closePersistence();
+			await f.state.bindWorktreeSession(f.workspace.name, record.id, ref);
+			const cwd = join(record.path, "dist");
+			mkdirSync(cwd);
+			const replacement = await SessionManager.create(cwd, `${store}-new`, { id: ref.sessionId });
+			await replacement.closePersistence();
+			const held = await acquireSharedSQLiteSessionStore(store);
+			try {
+				expect(await SessionManager.delete(ref)).toBe(true);
+				renameSync(store, `${store}-old`);
+				renameSync(`${store}-new`, store);
+				expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+					removed: false,
+					reason: "session_directory",
+				});
+				expect(existsSync(cwd)).toBe(true);
+			} finally {
+				await held.release();
+			}
+		},
+	);
 
 	it("does not trust a replacement session of the same id to establish a custom cwd", async () => {
 		const f = await fixture();

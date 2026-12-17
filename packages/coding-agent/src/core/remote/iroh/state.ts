@@ -64,8 +64,8 @@ export interface IrohRemoteWorkspaceWorktree {
 	 * is. Reclamation and restoration treat it as one of the worktree's sessions.
 	 */
 	createdBySessionId?: string;
-	/** The creator's log when known; its active branch records moves into subdirectories. */
-	createdBySessionRef?: SessionReference;
+	/** The creator's log, null for an in-memory conversation, absent when its store is unknown. */
+	createdBySessionRef?: SessionReference | null;
 	/** Host-only PR preparation receipts; at most 64 per checkout. */
 	prReviewLaunches?: PrReviewLaunch[];
 }
@@ -377,7 +377,10 @@ export function parseIrohRemoteWorkspaceWorktree(value: unknown): IrohRemoteWork
 				}),
 		...(worktree.createdBySessionRef === undefined
 			? {}
-			: { createdBySessionRef: parseSessionReference(worktree.createdBySessionRef) }),
+			: {
+					createdBySessionRef:
+						worktree.createdBySessionRef === null ? null : parseSessionReference(worktree.createdBySessionRef),
+				}),
 		...(worktree.createdBySessionId === undefined
 			? {}
 			: { createdBySessionId: expectString(worktree.createdBySessionId, "worktree creator session id") }),

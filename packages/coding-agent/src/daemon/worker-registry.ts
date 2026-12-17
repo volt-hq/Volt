@@ -210,12 +210,16 @@ export interface WorkerRegistryOptions {
 	/** The daemon's `detachedRuntimeTtlMs` state setting, read whenever a detached idle group arms its timer. */
 	detachedRuntimeTtlMs(): number;
 	/**
-	 * Whether `sessionId` is a stored session `workspaceName` owns, found in
+	 * The log of `sessionId` when `workspaceName` owns it, found in
 	 * the session directory of the claiming group's top-level conversation (a
 	 * custom store) or the default store: a worker claims only its own
 	 * workspace's sessions.
 	 */
-	sessionInWorkspace(workspaceName: string, sessionId: string, sessionDirectory?: string): Promise<boolean>;
+	sessionInWorkspace(
+		workspaceName: string,
+		sessionId: string,
+		sessionDirectory?: string,
+	): Promise<SessionReference | undefined>;
 	audit(event: WorkerRegistryAuditEvent): void;
 	log?(level: "info" | "warn" | "error", message: string, details?: Record<string, unknown>): void;
 }
@@ -224,6 +228,8 @@ interface HostedSession {
 	/** `conversation`: a top-level conversation, heading its group. */
 	readonly kind: "conversation" | WorkerHostKind;
 	readonly parentSessionId?: string;
+	/** The log verified at claim time, or null for a claim in memory. Top-level sessions use their spec. */
+	readonly claimedRef?: SessionReference | null;
 	/** The top-level conversation whose group it is in (itself for one). */
 	readonly top: string;
 }
@@ -953,7 +959,9 @@ export class WorkerRegistry {
 			workspaceName: record.workspaceName,
 			workspaceGeneration: record.workspaceGeneration,
 			sessionId,
-			sessionRef: this.sessionRefOf(record.workerId, sessionId),
+			sessionRef: record.conversations.has(sessionId)
+				? (this.sessionRefOf(record.workerId, sessionId) ?? undefined)
+				: undefined,
 			connectionId,
 			spec,
 			compatibilityKey: record.compatibilityKey,
@@ -1159,21 +1167,22 @@ export class WorkerRegistry {
 				// conversations in its memory, which only its client reaches.
 				const parentTop = this.topOf(record, request.parentSessionId);
 				const session = parentTop?.conversation.spec?.session;
-				const owned =
-					request.inMemory === true
-						? record.exclusiveTo !== undefined
-						: await this.options
-								.sessionInWorkspace(
-									record.workspaceName,
-									request.sessionId,
-									session !== undefined && "sessionDirectory" in session
-										? session.sessionDirectory
-										: undefined,
-								)
-								.catch(() => false);
-				const refused = owned
-					? this.claim(record, request.sessionId, request.kind, request.parentSessionId)
-					: { code: "not_found", message: "no such session in the worker's workspace" };
+				let ref: SessionReference | null | undefined;
+				if (request.inMemory === true) {
+					if (record.exclusiveTo !== undefined) ref = null;
+				} else {
+					ref = await this.options
+						.sessionInWorkspace(
+							record.workspaceName,
+							request.sessionId,
+							session !== undefined && "sessionDirectory" in session ? session.sessionDirectory : undefined,
+						)
+						.catch(() => undefined);
+				}
+				const refused =
+					ref === undefined
+						? { code: "not_found", message: "no such session in the worker's workspace" }
+						: this.claim(record, request.sessionId, request.kind, request.parentSessionId, ref);
 				const repeated = refused !== undefined && record.refusedClaims.has(request.sessionId);
 				if (refused !== undefined && record.refusedClaims.size < MAX_WORKER_HOSTED_SESSIONS) {
 					record.refusedClaims.add(request.sessionId);
@@ -1306,6 +1315,7 @@ export class WorkerRegistry {
 		sessionId: string,
 		kind: WorkerHostKind,
 		parentSessionId: string,
+		claimedRef: SessionReference | null,
 	): { code: string; message: string } | undefined {
 		if (record.state !== "live" || record.forced || record.connectionId === undefined) {
 			return { code: "not_live", message: "the worker is not live" };
@@ -1344,7 +1354,7 @@ export class WorkerRegistry {
 		if (record.hosts.size >= MAX_WORKER_HOSTED_SESSIONS) {
 			return { code: "too_many", message: "the worker hosts too many conversations" };
 		}
-		record.hosts.set(sessionId, { kind, parentSessionId, top: parent.id });
+		record.hosts.set(sessionId, { kind, parentSessionId, top: parent.id, claimedRef });
 		this.hostsChanged(record.workspaceName, sessionId, true);
 		return undefined;
 	}
@@ -1681,10 +1691,13 @@ export class WorkerRegistry {
 			: undefined;
 	}
 
-	/** The exact store and generation of a worker's persisted top-level conversation. */
-	sessionRefOf(workerId: string, sessionId: string): SessionReference | undefined {
-		const session = this.workers.get(workerId)?.conversations.get(sessionId)?.spec?.session;
-		return session !== undefined && "sessionDirectory" in session ? session : undefined;
+	/** The hosted conversation's exact log, null for in-memory, undefined when not yet known. */
+	sessionRefOf(workerId: string, sessionId: string): SessionReference | null | undefined {
+		const record = this.workers.get(workerId);
+		const session = record?.conversations.get(sessionId)?.spec?.session;
+		if (session === undefined) return record?.hosts.get(sessionId)?.claimedRef;
+		if ("inMemory" in session) return null;
+		return "sessionDirectory" in session ? session : undefined;
 	}
 
 	/** Whether the worker `workerId` hosts `sessionId`. */

@@ -69,7 +69,7 @@ function setup(options: { ttlMs?: number } = {}) {
 		detachedRuntimeTtlMs: () => options.ttlMs ?? 60_000,
 		// Sessions s1-s9 are the workspace's; "ws2" is registered at the same path, sharing its store.
 		sessionInWorkspace: async (workspaceName, sessionId) =>
-			(workspaceName === "ws" || workspaceName === "ws2") && /^s\d$/.test(sessionId),
+			(workspaceName === "ws" || workspaceName === "ws2") && /^s\d$/.test(sessionId) ? ref(sessionId) : undefined,
 		audit: (event) => audits.push(event),
 	});
 
@@ -696,6 +696,9 @@ describe("worker registry", () => {
 				...(inMemory ? { inMemory: true } : {}),
 			});
 		expect(await claim(exclusive, "m2", true, "m1")).toMatchObject({ type: "ok" });
+		expect(registry.sessionRefOf(opened.worker.workerId, "m2")).toBeNull();
+		expect(await claim(exclusive, "s2", false, "m1")).toMatchObject({ type: "ok" });
+		expect(registry.sessionRefOf(opened.worker.workerId, "s2")).toEqual(ref("s2"));
 		// Only a --no-session worker holds conversations in memory; its stored claims are its workspace's.
 		expect(await claim(other, "m3", true, "s9")).toMatchObject({ code: "not_found" });
 		expect(await claim(exclusive, "other-workspace", false, "m1")).toMatchObject({ code: "not_found" });

@@ -288,7 +288,7 @@ export class WorktreeLifecycle {
 	}
 
 	/** Throws unless only regenerable ignored content would be lost; returns the tracked paths. */
-	private async clean(path: string): Promise<string[]> {
+	private async clean(path: string, unknownCreator = false): Promise<string[]> {
 		// Explicit flags defeat status.showUntrackedFiles and ignored-file hiding;
 		// only ignored content matching a regenerable pattern may remain.
 		const status = await this.git(
@@ -308,6 +308,17 @@ export class WorktreeLifecycle {
 		const index = await this.git(["ls-files", "--stage", "-z"], path);
 		if (index.split("\0").some((entry) => entry.startsWith("160000 "))) throw new Error("submodule");
 		if (!(await checkRegenerableOutput(path, classification.regenerablePaths))) throw new Error("dirty");
+		if (unknownCreator) {
+			// An ID alone cannot locate the creator's cwd. Git must restore every directory
+			// and link, including ignored ones. --directory also reports empty directories.
+			const others = await this.git(["ls-files", "--others", "--directory", "-z"], path);
+			const output = new Set(classification.regenerablePaths);
+			for (const entry of others.split("\0")) {
+				if (!entry) continue;
+				if (entry.endsWith("/") || !output.has(entry) || !(await lstat(join(path, entry))).isFile())
+					throw new Error("session_directory");
+			}
+		}
 		return tracked;
 	}
 
@@ -372,14 +383,14 @@ export class WorktreeLifecycle {
 				removalLock = tryAcquireWorktreeLock(this.options.agentDir, record.path, false);
 				if (!removalLock) throw new Error("busy");
 				const identity = await this.identity(current.workspace, record);
-				const tracked = await this.clean(record.path);
+				const ref = record.createdBySessionRef;
+				const unknownCreator = record.createdBySessionId !== undefined && ref === undefined;
+				const tracked = await this.clean(record.path, unknownCreator);
 				// Restore recreates only directories that hold tracked files. Keep a checkout
 				// rather than lose an existing directory a session works in.
 				const directories = new Set(storedSessions.map((session) => session.cwd));
-				if (record.createdBySessionId !== undefined) {
-					// An ID alone can name a different conversation in the default store.
-					const ref = record.createdBySessionRef;
-					if (!ref || ref.sessionId !== record.createdBySessionId || !this.options.creatorWorkDirectory)
+				if (ref) {
+					if (ref.sessionId !== record.createdBySessionId || !this.options.creatorWorkDirectory)
 						throw new Error("session_directory");
 					const cwd = await this.options.creatorWorkDirectory(ref);
 					if (cwd && existsSync(cwd)) {
@@ -444,7 +455,7 @@ export class WorktreeLifecycle {
 								final.source !== identity.source
 							)
 								throw new Error("ownership_changed");
-							await this.clean(quarantinePath);
+							await this.clean(quarantinePath, unknownCreator);
 							await this.git(["worktree", "remove", quarantinePath], identity.source);
 						} catch {
 							// Keep the intent even if Git lost its exit status or a raced edit

@@ -297,7 +297,7 @@ async function fixture(grant = capabilities) {
 			sendTo: () => false,
 			currentGeneration: () => 1,
 			detachedRuntimeTtlMs: () => 60_000,
-			sessionInWorkspace: async () => false,
+			sessionInWorkspace: async () => undefined,
 			audit() {},
 		}),
 		workspaceSessions: new WorkspaceSessions({

@@ -18,7 +18,7 @@ import {
 	SessionManager,
 	type SessionReference,
 } from "../core/session-manager.ts";
-import { acquireSharedSQLiteSessionStore, SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/index.ts";
+import { SESSION_STORE_DATABASE_FILENAME, SQLiteSessionStoreClient } from "../core/session-store/index.ts";
 import { foldWorkDirectory } from "../core/work-directory.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
@@ -370,17 +370,18 @@ export function isValidGitRefSyntax(ref: string): boolean {
 	return true;
 }
 
-/** Only a miss in the original store confirms deletion. Check the store and row on the same lease. */
+/** Only a miss in the original store confirms deletion. */
 async function worktreeSessionSummary(ref: SessionReference) {
 	if (!existsSync(join(ref.sessionDirectory, SESSION_STORE_DATABASE_FILENAME))) throw new Error("session_directory");
-	const lease = await acquireSharedSQLiteSessionStore(ref.sessionDirectory);
+	// A shared lease can still point to the old database after replacement at this path.
+	const client = await SQLiteSessionStoreClient.open(ref.sessionDirectory);
 	try {
-		if (lease.client.info.storeId !== ref.storeId) throw new Error("session_directory");
-		const summary = await lease.client.findSessionSummaryById(ref.sessionId);
+		if (client.info.storeId !== ref.storeId) throw new Error("session_directory");
+		const summary = await client.findSessionSummaryById(ref.sessionId);
 		if (summary && summary.sessionGeneration !== ref.sessionGeneration) throw new Error("session_directory");
 		return summary;
 	} finally {
-		await lease.release();
+		await client.close();
 	}
 }
 
@@ -433,14 +434,13 @@ export class WorktreeManager {
 				)
 					? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
 					: [];
+				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
 				for (const ref of record.customSessionRefs ?? []) {
 					const summary = await worktreeSessionSummary(ref);
-					if (!summary) throw new Error("session_directory");
-					sessions.push(summary);
+					// A confirmed deletion accounts for the binding but leaves no cwd to protect.
+					located.add(ref.sessionId);
+					if (summary) sessions.push(summary);
 				}
-				// An unqualified binding might live in a custom store. Only an explicit
-				// default-store binding can be cleared by absence from the default index.
-				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
 				if (record.sessionIds.some((id) => !located.has(id))) throw new Error("session_directory");
 				return sessions.map((session) => ({ id: session.id, cwd: session.cwdKey }));
 			},
@@ -670,7 +670,7 @@ export class WorktreeManager {
 			reuseBranch?: boolean;
 			/** The conversation creating the worktree for itself, recorded as its creator. */
 			createdBySessionId?: string;
-			createdBySessionRef?: SessionReference;
+			createdBySessionRef?: SessionReference | null;
 		} = {},
 	): Promise<WorktreeResult<{ worktree: IrohRemoteWorkspaceWorktree }>> {
 		const runGit = options.prReviewLaunch ? runPrReviewGit : this.runGit;
