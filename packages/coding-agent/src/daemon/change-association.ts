@@ -419,14 +419,17 @@ export class ChangeAssociationService {
 		return this.store.flush();
 	}
 
-	/** Current worker observation only. The historical binding is never evidence of a checkout match. */
+	/**
+	 * The worker's latest observation, until a newer one replaces it or the session retires; a newer
+	 * one still being validated does not hide it. The historical binding is never evidence of a match.
+	 */
 	getCheckoutContext(
 		workspaceName: string,
 		workspaceGeneration: number,
 		sessionId: string,
 	): RpcSessionCheckoutContext | undefined {
 		const active = this.active.get(observationKey(workspaceName, workspaceGeneration, sessionId));
-		if (!active?.isCurrentRevision()) return undefined;
+		if (!active) return undefined;
 		const shown = "fence" in active ? active : active.repeated;
 		const outcome = shown?.discovery?.outcome;
 		if (!shown || outcome?.state !== "resolved" || outcome.pullRequest.matchedHeadOid !== shown.fence.headOid)

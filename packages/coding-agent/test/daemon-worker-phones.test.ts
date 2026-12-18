@@ -850,4 +850,85 @@ describe("change observation from workers", () => {
 		expect(branch()).toBe("feature/replacement");
 		await vi.waitFor(async () => expect((await harness.status()).workers).toEqual([]));
 	}, 60_000);
+
+	it("keeps a checkout shown while a newer observation validates, and retires it when that one fails", async () => {
+		const repeatGate = Promise.withResolvers<void>();
+		let failValidation = false;
+		let holdRepeat = false;
+		let repeatStarted = false;
+		const launcher = new TestWorkerLauncher();
+		const harness = await createDaemonHarness({
+			workerLauncher: launcher,
+			extensions: [
+				createIrohDaemonService(
+					{ relayMode: "disabled" },
+					{
+						beforeTuiChangeObservationValidation: async () => {
+							if (failValidation) throw new Error("validation failed");
+							if (!holdRepeat) return;
+							repeatStarted = true;
+							await repeatGate.promise;
+						},
+					},
+				),
+			],
+		});
+		cleanups.push(() => harness.dispose());
+		cleanups.push(async () => repeatGate.resolve());
+		mkdirSync(join(harness.workspacePath, ".git"), { recursive: true });
+		writeFileSync(join(harness.workspacePath, ".git", "HEAD"), "ref: refs/heads/main\n");
+		// Keep discovery offline via project trust.
+		writeFileSync(join(harness.workspacePath, ".mcp.json"), "{}");
+		const ref = await harness.createSession();
+		const checkout = () =>
+			harness.services.changes.getCheckoutContext(harness.workspaceName, harness.generation(), ref.sessionId);
+
+		let worker: Promise<DaemonClient> | undefined;
+		launcher.script((request) => {
+			const scripted = scriptedWorker(request);
+			worker = scripted.client;
+			return scripted.worker;
+		});
+		await harness.openWorker(ref);
+		if (!worker) throw new Error("The scripted worker did not launch");
+		const client = await worker;
+		const observe = () =>
+			client.request({
+				type: "change_observe",
+				workspaceName: harness.workspaceName,
+				sessionId: ref.sessionId,
+				gitContext: { repository: "Volt", branch: "feature/work", headOid: "a".repeat(40) },
+			});
+		const shown = {
+			workspaceName: harness.workspaceName,
+			repository: "ws",
+			worktree: { name: "ws" },
+			branch: "feature/work",
+			pullRequest: null,
+		};
+		expect(await observe()).toMatchObject({ type: "ok" });
+		await expect.poll(checkout).toEqual(shown);
+
+		holdRepeat = true;
+		const repeat = observe();
+		await expect.poll(() => repeatStarted).toBe(true);
+		expect(checkout()).toEqual(shown);
+		holdRepeat = false;
+		repeatGate.resolve();
+		expect(await repeat).toMatchObject({ type: "ok" });
+		expect(checkout()).toEqual(shown);
+
+		const sessions = harness.services.workspaceSessions;
+		const find = sessions.find.bind(sessions);
+		sessions.find = async () => undefined;
+		expect(await observe()).toMatchObject({ type: "error", code: "not_found" });
+		sessions.find = find;
+		expect(checkout()).toBeUndefined();
+
+		expect(await observe()).toMatchObject({ type: "ok" });
+		await expect.poll(checkout).toEqual(shown);
+		failValidation = true;
+		expect(await observe()).toMatchObject({ type: "error" });
+		expect(checkout()).toBeUndefined();
+	}, 60_000);
 });

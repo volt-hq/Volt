@@ -1354,6 +1354,24 @@ class IrohDaemonService {
 		}
 		const key = this.tuiChangeKey(request.workspaceName, request.sessionId);
 		const claim = this.claimTuiChangeAuthority(request.workspaceName, request.sessionId, connection.connectionId);
+		try {
+			await this.settleChangeObservation(connection, request, key, claim, assertHosted, notHosted);
+		} catch (error) {
+			// Failing like a request that yields no checkout, it retires the previous one.
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
+			throw error;
+		}
+	}
+
+	/** Validate a claimed observation, then observe it or retire the previous one. */
+	private async settleChangeObservation(
+		connection: ControlConnection,
+		request: Extract<ControlRequest, { type: "change_observe" }>,
+		key: string,
+		claim: TuiChangeAuthorityClaim,
+		assertHosted: () => boolean,
+		notHosted: () => void,
+	): Promise<void> {
 		const isCurrentRevision = (): boolean => this.isCurrentTuiChangeAuthority(key, claim);
 		const initialRetirement =
 			request.gitContext === null
@@ -1374,7 +1392,9 @@ class IrohDaemonService {
 		const workspaceGeneration = state.workspaceGenerations.find(
 			(candidate) => candidate.workspaceName === request.workspaceName,
 		)?.generation;
+		// A newer observation that yields no checkout retires the previous one: it stays shown until then.
 		if (!workspace || workspaceGeneration === undefined) {
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "not_found", message: "workspace not found" });
 			return;
 		}
@@ -1401,6 +1421,7 @@ class IrohDaemonService {
 		}
 		if (await finishIfSuperseded()) return;
 		if (stored === undefined) {
+			await this.retireCurrentTuiChangeObservation(key, request.workspaceName, request.sessionId, claim);
 			connection.send({ type: "error", id: request.id, code: "not_found", message: "session not found" });
 			return;
 		}

@@ -853,6 +853,9 @@ describe("ChangeAssociationService", () => {
 		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
 		await observe(observation());
 		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		// A newer observation still being validated does not hide the current one.
+		revision++;
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
 
 		const write = createDeferred();
 		writeGate = write.promise;
