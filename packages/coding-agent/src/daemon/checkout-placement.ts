@@ -58,6 +58,26 @@ export async function resolveCheckoutPlacement(
 	};
 }
 
+/**
+ * Whether the review service generated `branch` for a review checkout in this workspace. Its name identifies no
+ * pull request. A worktree the user names `review-...` shares the `volt/review-` prefix, so only the record counts.
+ */
+export function isGeneratedReviewBranch(
+	worktrees: readonly IrohRemoteWorkspaceWorktree[],
+	workspaceName: string,
+	branch: string | null,
+): boolean {
+	return worktrees.some(
+		(record) =>
+			record.workspaceName === workspaceName &&
+			record.branch === branch &&
+			branch === `volt/${record.id}` &&
+			(record.prReviewLaunches ?? []).some(
+				(launch) => launch.disposition === "created" && launch.placement.worktreeId === record.id,
+			),
+	);
+}
+
 /** Only the completed launch of this exact session can identify a review on a generated local branch. */
 export function currentCheckoutReview(
 	stored: Pick<WorkspaceSession, "ref" | "cwd" | "placement">,

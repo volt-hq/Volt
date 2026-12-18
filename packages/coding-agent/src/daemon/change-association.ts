@@ -59,6 +59,8 @@ export interface ChangeAssociationObservation {
 	headOid: string | null;
 	/** The daemon's verified launch for this review checkout and HEAD. */
 	review?: PrReviewPlacement;
+	/** The branch is one the daemon generated for a review checkout: only `review` can identify its PR. */
+	generatedReviewBranch?: boolean;
 	trusted: boolean;
 	baseBranches?: readonly string[];
 }
@@ -280,7 +282,12 @@ export class ChangeAssociationService {
 		}
 		// The discovery key without its repository id, which the binding assigns from the common Git directory.
 		const checkoutKey = `${branch}\0${request.headOid}\0${JSON.stringify([worktree.name, worktree.id, request.branch, request.review])}`;
-		const identity = JSON.stringify([observation.commonGitDir, observation.trusted, checkoutKey]);
+		const identity = JSON.stringify([
+			observation.commonGitDir,
+			observation.trusted,
+			observation.generatedReviewBranch === true,
+			checkoutKey,
+		]);
 		// Supersede the previous checkout before waiting for the store or a provider.
 		// Only a repeat of the same checkout keeps showing its match meanwhile.
 		const previous = this.active.get(key);
@@ -327,7 +334,7 @@ export class ChangeAssociationService {
 			this.requestStatusPoll();
 		}
 		// Never infer a PR from the name of a generated review branch.
-		if (branch.startsWith("volt/review-") && !review) return;
+		if (observation.generatedReviewBranch && !review) return;
 		const { fence } = binding;
 		const discoveryKey = `${fence.repositoryId}\0${checkoutKey}`;
 		const active: ActiveObservation = {

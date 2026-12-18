@@ -4,7 +4,11 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { PrReviewLaunch, PrReviewPlacement } from "../src/core/pr-review-placement.ts";
 import type { IrohRemoteWorkspaceWorktree } from "../src/core/remote/iroh/state.ts";
-import { currentCheckoutReview, resolveCheckoutPlacement } from "../src/daemon/checkout-placement.ts";
+import {
+	currentCheckoutReview,
+	isGeneratedReviewBranch,
+	resolveCheckoutPlacement,
+} from "../src/daemon/checkout-placement.ts";
 
 describe("worker checkout placement", () => {
 	it("uses the stored home and accepts managed moves only in its repository", async ({ onTestFinished }) => {
@@ -129,5 +133,70 @@ describe("worker checkout placement", () => {
 		}
 		expect(currentCheckoutReview(stored, 2, managed, checkout, { ...git, branch: "topic" })).toBeUndefined();
 		expect(currentCheckoutReview(stored, 2, managed, checkout, { ...git, headOid: "c".repeat(40) })).toBeUndefined();
+	});
+
+	it("recognizes a generated review branch by the review service's record, not its name", () => {
+		const id = "review-0123456789abcdef01234567";
+		const launch = (worktreeId: string, disposition: PrReviewLaunch["disposition"]): PrReviewLaunch => ({
+			sessionId: "s",
+			requestFingerprint: "b".repeat(64),
+			disposition,
+			placement: {
+				workspaceName: "ws",
+				workspaceGeneration: 1,
+				worktreeId,
+				cwd: `/checkouts/${worktreeId}`,
+				sourceCwd: "/repo",
+				commonDirectory: "/repo/.git",
+				repositoryId: "github:example/repo",
+				headRepositoryId: "github:example/repo",
+				remote: "origin",
+				pullRequest: {
+					provider: "github",
+					url: "https://github.com/example/repo/pull/42",
+					number: 42,
+					title: "Review",
+					repository: "example/repo",
+					headRefName: "volt/review-auth",
+					headRefOid: "a".repeat(40),
+				},
+			},
+		});
+		const record = (
+			worktreeId: string,
+			launches?: PrReviewLaunch[],
+			branch = `volt/${worktreeId}`,
+		): IrohRemoteWorkspaceWorktree => ({
+			workspaceName: "ws",
+			id: worktreeId,
+			path: `/checkouts/${worktreeId}`,
+			branch,
+			createdAt: 1,
+			sessionIds: [],
+			...(launches === undefined ? {} : { prReviewLaunches: launches }),
+		});
+		const generated = record(id, [launch(id, "created")]);
+		expect(isGeneratedReviewBranch([generated], "ws", `volt/${id}`)).toBe(true);
+		// Archiving removes the checkout but keeps the branch and its record.
+		const checkoutArchive = {
+			head: "a".repeat(40),
+			commonDirectory: "/repo/.git",
+			archivedAt: 2,
+			quarantinePath: "/checkouts/.reclaim",
+		};
+		expect(isGeneratedReviewBranch([{ ...generated, checkoutArchive }], "ws", `volt/${id}`)).toBe(true);
+		expect(isGeneratedReviewBranch([generated], "other", `volt/${id}`)).toBe(false);
+		expect(isGeneratedReviewBranch([generated], "ws", "topic")).toBe(false);
+		expect(isGeneratedReviewBranch([generated], "ws", null)).toBe(false);
+		// User-named worktrees share the prefix, with or without a branch passed explicitly.
+		expect(isGeneratedReviewBranch([record("review-auth")], "ws", "volt/review-auth")).toBe(false);
+		expect(isGeneratedReviewBranch([record(id)], "ws", `volt/${id}`)).toBe(false);
+		expect(isGeneratedReviewBranch([record("topic", undefined, `volt/${id}`)], "ws", `volt/${id}`)).toBe(false);
+		// A user's worktree the review service reused keeps its own branch, which can be the PR's head.
+		expect(
+			isGeneratedReviewBranch([record("review-auth", [launch("review-auth", "reused")])], "ws", "volt/review-auth"),
+		).toBe(false);
+		// A launch created elsewhere does not make this checkout's branch generated.
+		expect(isGeneratedReviewBranch([record(id, [launch("other", "created")])], "ws", `volt/${id}`)).toBe(false);
 	});
 });

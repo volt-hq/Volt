@@ -929,7 +929,7 @@ describe("ChangeAssociationService", () => {
 	it("uses only the verified review head on a generated branch and drops the badge when the launch no longer applies", async () => {
 		const { service, discovery } = await statusFixture("checkout-review");
 		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
-		const observed = observation({ branch: "volt/review-123" });
+		const observed = { ...observation({ branch: "volt/review-123" }), generatedReviewBranch: true };
 		await service.observe(observed);
 		expect(discovery.requests).toHaveLength(0);
 		expect(checkout()?.pullRequest).toBeNull();
@@ -971,6 +971,26 @@ describe("ChangeAssociationService", () => {
 		expect(checkout()).toMatchObject({ branch: observed.branch, pullRequest: { number: 42, status: "open" } });
 		await service.observe({ ...observed, headOid: OID_B });
 		expect(checkout()?.pullRequest).toBeNull();
+		expect(discovery.requests).toHaveLength(1);
+		await service.close();
+	});
+
+	it("discovers and links a PR on a branch that only shares the generated review prefix", async () => {
+		const { service, discovery } = await statusFixture("checkout-review-prefix");
+		await service.observe(observation({ branch: "volt/review-auth" }));
+		expect(discovery.requests).toMatchObject([{ branch: "volt/review-auth", headOid: OID_A }]);
+		expect(discovery.requests[0]).not.toHaveProperty("review");
+		expect(service.getCheckoutContext("volt", 1, "session-a")).toMatchObject({
+			branch: "volt/review-auth",
+			pullRequest: { number: 42, status: "open" },
+		});
+		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({
+			branch: "volt/review-auth",
+			pullRequest: { number: 42 },
+		});
+		// The same checkout classified as generated no longer carries the name-based match.
+		await service.observe({ ...observation({ branch: "volt/review-auth" }), generatedReviewBranch: true });
+		expect(service.getCheckoutContext("volt", 1, "session-a")?.pullRequest).toBeNull();
 		expect(discovery.requests).toHaveLength(1);
 		await service.close();
 	});
