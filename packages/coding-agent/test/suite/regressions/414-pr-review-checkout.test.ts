@@ -303,6 +303,33 @@ describe("#414 prepared PR checkouts", () => {
 		).rejects.toMatchObject({ code: "review_preparation_conflict" });
 	});
 
+	it("identifies a branch it created by its head ref, after removal and from any workspace", async () => {
+		const f = await fixture();
+		expect((await f.manager.prepare(f.workspace, f.request, f.authority)).disposition).toBe("created");
+		const [record] = await f.state.listWorktrees();
+		const commonDirectory = realpathSync(join(f.source, ".git"));
+		// With no records, as for another workspace on the same repository.
+		const unrelated = new PrReviewCheckoutManager({
+			...f.options,
+			stateManager: new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() }),
+		});
+		for (const manager of [f.manager, unrelated]) {
+			expect(await manager.isGeneratedBranch(commonDirectory, record.branch)).toBe(true);
+		}
+		expect((await f.worktrees.remove(f.workspace, record.id, { force: true })).ok).toBe(true);
+		expect(await f.state.listWorktrees()).toEqual([]);
+		expect(git(f.source, "branch", "--list", record.branch)).toContain(record.branch);
+		expect(await f.manager.isGeneratedBranch(commonDirectory, record.branch)).toBe(true);
+		expect(await f.manager.isGeneratedBranch(join(f.root, "missing"), record.branch)).toBe(false);
+
+		// User branches share the prefix, one even the generated shape, but have no head ref.
+		const shaped = `volt/review-${"0".repeat(24)}`;
+		for (const branch of ["volt/review-auth", shaped]) git(f.source, "branch", branch);
+		for (const branch of ["volt/review-auth", shaped, "main", null]) {
+			expect(await f.manager.isGeneratedBranch(commonDirectory, branch)).toBe(false);
+		}
+	});
+
 	it.each(["before", "during"] as const)(
 		"protects a reused pending launch prepared %s the retention sweep",
 		async (timing) => {

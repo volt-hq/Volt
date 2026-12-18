@@ -144,6 +144,13 @@ interface Source {
 const REPOSITORY_SCAN_MAX_FOLDERS = 64;
 const REPOSITORY_SCAN_CONCURRENCY = 8;
 const REPOSITORY_NAME_MAX_CHARS = 256;
+/** The branch a created review checkout gets: `volt/<id>`, its id `review-` and 24 hex digits. */
+const GENERATED_BRANCH_PATTERN = /^volt\/(review-[0-9a-f]{24})$/;
+
+/** Where a created review checkout's PR head is fetched, before its branch exists. It is never removed. */
+function reviewHeadRef(id: string): string {
+	return `refs/volt/reviews/${id}/head`;
+}
 
 /** A workspace checkout on a code host, with what decides which checkout lists a repository found more than once. */
 interface RepositoryCandidate {
@@ -165,6 +172,22 @@ export class PrReviewCheckoutManager {
 	private readonly lanes = new Map<string, Promise<unknown>>();
 	constructor(options: PrReviewCheckoutManager["options"]) {
 		this.options = options;
+	}
+
+	/**
+	 * Whether this manager created `branch` for a review checkout of the repository at `commonDirectory`. The
+	 * checkout's head ref stays after the checkout and its record are removed, and every workspace on the repository
+	 * shares it; a user's `volt/review-...` branch has none. A Git failure answers false.
+	 */
+	async isGeneratedBranch(commonDirectory: string, branch: string | null): Promise<boolean> {
+		const id = branch === null ? undefined : GENERATED_BRANCH_PATTERN.exec(branch)?.[1];
+		if (id === undefined) return false;
+		try {
+			const args = ["show-ref", "--verify", "--quiet", reviewHeadRef(id)];
+			return (await (this.options.runGit ?? runPrReviewGit)(args, commonDirectory)).ok;
+		} catch {
+			return false;
+		}
 	}
 
 	private async git(args: string[], cwd: string, signal?: AbortSignal, trimOutput = true): Promise<string> {
@@ -660,7 +683,7 @@ export class PrReviewCheckoutManager {
 		});
 		if (reused) return this.response(reused);
 		const id = `review-${createHash("sha256").update(request.sessionId).digest("hex").slice(0, 24)}`;
-		const headRef = `refs/volt/reviews/${id}/head`;
+		const headRef = reviewHeadRef(id);
 		authority.assertCurrent();
 		await this.git(
 			[

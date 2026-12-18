@@ -94,12 +94,7 @@ import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-
 import { SettingsManager } from "../core/settings-manager.ts";
 import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/runtime.ts";
 import { ProjectTrustStore } from "../core/trust-manager.ts";
-import {
-	type CheckoutPlacement,
-	currentCheckoutReview,
-	isGeneratedReviewBranch,
-	resolveCheckoutPlacement,
-} from "./checkout-placement.ts";
+import { type CheckoutPlacement, currentCheckoutReview, resolveCheckoutPlacement } from "./checkout-placement.ts";
 import {
 	type ControlRelayCredentialStatus,
 	type ControlRequest,
@@ -1450,6 +1445,10 @@ class IrohDaemonService {
 			connection.send({ type: "error", id: request.id, code: "not_git", message: "session is not in Git" });
 			return;
 		}
+		const generatedReviewBranch = await this.prReviewCheckouts.isGeneratedBranch(
+			checkout.commonGitDir,
+			request.gitContext.branch,
+		);
 		const currentState = await this.stateManager.getState();
 		if (await finishIfSuperseded()) return;
 		const currentWorkspace = currentState.workspaces.find(
@@ -1487,11 +1486,7 @@ class IrohDaemonService {
 					repositoryDisplayName: checkout.repositoryDisplayName,
 					worktree: checkout.worktree,
 					...(review === undefined ? {} : { review }),
-					generatedReviewBranch: isGeneratedReviewBranch(
-						currentState.worktrees,
-						request.workspaceName,
-						request.gitContext.branch,
-					),
+					generatedReviewBranch,
 					branch: request.gitContext.branch,
 					headOid: request.gitContext.headOid,
 					trusted: resolveIrohRemoteWorkspaceProjectTrusted(currentWorkspace, {
