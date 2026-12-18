@@ -1,5 +1,6 @@
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import lockfile from "proper-lockfile";
 import type { SessionReference } from "../../session-manager.ts";
 import { cloneIrohRemoteRpcGrant, type IrohRemoteRpcGrant } from "./access-grant.ts";
@@ -12,6 +13,7 @@ import {
 import type { IrohRemoteHello } from "./handshake.ts";
 import { canonicalizePersistedIrohRemoteAllowTools } from "./protocol.ts";
 import {
+	bindIrohRemoteWorktreeSessionReference,
 	createEmptyIrohRemoteHostState,
 	type IrohRemoteClient,
 	type IrohRemoteHostState,
@@ -373,32 +375,16 @@ export class IrohRemoteHostStateManager {
 				(entry) => entry.workspaceName === workspaceName && entry.id === worktreeId,
 			);
 			if (!worktree) return;
-			const sessionId = typeof session === "string" ? session : session.sessionId;
 			// A reference can qualify an earlier ID-only binding. A bare ID alone
 			// never establishes which store the conversation came from.
 			if (typeof session === "string") {
-				if (worktree.sessionIds.includes(sessionId)) return;
-			} else if (session.sessionDirectory === defaultSessionDir) {
-				if (worktree.defaultSessionIds?.includes(sessionId)) return;
-				worktree.defaultSessionIds = [...(worktree.defaultSessionIds ?? []), sessionId];
+				if (worktree.sessionIds.includes(session)) return;
+				worktree.sessionIds.push(session);
 			} else {
-				const refs = worktree.customSessionRefs ?? [];
-				if (
-					refs.some(
-						(ref) =>
-							ref.sessionId === sessionId &&
-							ref.storeId === session.storeId &&
-							ref.sessionGeneration === session.sessionGeneration &&
-							ref.sessionDirectory === session.sessionDirectory,
-					)
-				)
-					return;
-				worktree.customSessionRefs = [
-					...refs.filter((ref) => ref.sessionId !== sessionId || ref.storeId !== session.storeId),
-					session,
-				];
+				const bound = bindIrohRemoteWorktreeSessionReference(worktree, session, defaultSessionDir);
+				if (isDeepStrictEqual(bound, worktree)) return;
+				state.worktrees[state.worktrees.indexOf(worktree)] = bound;
 			}
-			if (!worktree.sessionIds.includes(sessionId)) worktree.sessionIds.push(sessionId);
 			await this.saveUnlocked(state);
 		});
 	}

@@ -186,11 +186,14 @@ export interface WorktreeLifecycleOptions {
 	isPreparing(workspaceName: string, id: string): boolean;
 	hasActiveSession?: (workspaceName: string, sessionId: string) => boolean;
 	reserveSessions?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
-	/** Stored sessions whose working directory is in the checkout, with that directory's real path. */
+	/**
+	 * Stored sessions whose working directory is in the checkout, with that
+	 * directory's real path and the store that holds them.
+	 */
 	storedSessions(
 		workspace: IrohRemoteWorkspace,
 		record: IrohRemoteWorkspaceWorktree,
-	): Promise<Array<{ id: string; cwd: string }>>;
+	): Promise<Array<{ id: string; cwd: string; store: "default" | "custom" }>>;
 	/** The named path on the creator's active branch, even when the session is bound elsewhere. */
 	creatorWorkDirectory?: (
 		ref: NonNullable<IrohRemoteWorkspaceWorktree["createdBySessionRef"]>,
@@ -358,6 +361,12 @@ export class WorktreeLifecycle {
 					throw new Error("busy");
 				const storedSessions = await this.options.storedSessions(current.workspace, record);
 				const sessionIds = [...new Set([...record.sessionIds, ...storedSessions.map((session) => session.id)])];
+				// The archived record binds the default store's unbound sessions here. Record that
+				// store, as binding there would, so deleting one later still accounts for it.
+				// An existing ID-only binding keeps its unknown store.
+				const adopted = storedSessions
+					.filter((session) => session.store === "default" && !record.sessionIds.includes(session.id))
+					.map((session) => session.id);
 				// The conversation that created the checkout from elsewhere counts as one of its sessions,
 				// but is no binding: its cwd lives elsewhere, so the archived record does not bind it.
 				const holders =
@@ -433,6 +442,9 @@ export class WorktreeLifecycle {
 				const archived = {
 					...record,
 					sessionIds,
+					...(adopted.length === 0
+						? {}
+						: { defaultSessionIds: [...new Set([...(record.defaultSessionIds ?? []), ...adopted])] }),
 					checkoutArchive: {
 						head: identity.head,
 						commonDirectory: identity.commonDirectory,

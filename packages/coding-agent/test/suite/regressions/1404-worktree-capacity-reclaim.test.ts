@@ -553,6 +553,46 @@ describe("#1404 worktree capacity reclamation", () => {
 		expect(existsSync(created.worktree.path)).toBe(false);
 	});
 
+	it("reclaims a checkout again after deleting an unbound conversation an earlier archive kept", async () => {
+		const f = await fixture();
+		const record = await f.create("adopted");
+		// A resumed TUI conversation works in the checkout without a binding.
+		await f.storeSession(record.path, "session-unbound");
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({ removed: true });
+		// Resuming that conversation restores the checkout it worked in.
+		expect(await f.manager.resolveSessionWorktree(f.workspace.name, "session-unbound")).toMatchObject({
+			path: record.path,
+		});
+		expect(existsSync(record.path)).toBe(true);
+
+		const ref = await SessionManager.findForResume(getDefaultSessionDirPath(f.agentDir), "session-unbound");
+		expect(await SessionManager.delete(ref!)).toBe(true);
+		expect(await f.manager.create(f.workspace, { id: "next" })).toMatchObject({ ok: true });
+		expect(existsSync(record.path)).toBe(false);
+	});
+
+	it("does not infer an ID-only binding's store from a same-ID default conversation an archive found", async () => {
+		const f = await fixture();
+		const record = await f.create("id-only");
+		const custom = await SessionManager.create(record.path, join(f.root, "custom"));
+		const sessionId = custom.getSessionId();
+		await custom.closePersistence();
+		await f.state.bindWorktreeSession(f.workspace.name, record.id, sessionId);
+		await f.storeSession(record.path, sessionId);
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({ removed: true });
+		expect(await f.manager.resolveSessionWorktree(f.workspace.name, "session-id-only")).toMatchObject({
+			path: record.path,
+		});
+
+		const ref = await SessionManager.findForResume(getDefaultSessionDirPath(f.agentDir), sessionId);
+		expect(await SessionManager.delete(ref!)).toBe(true);
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({
+			removed: false,
+			reason: "session_directory",
+		});
+		expect(existsSync(record.path)).toBe(true);
+	});
+
 	it("reclaims an ID-only creator's checkout when Git can restore every directory", async () => {
 		const f = await fixture();
 		const created = await f.manager.create(f.workspace, { id: "clean", createdBySessionId: "unknown" });

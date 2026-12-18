@@ -429,20 +429,20 @@ export class WorktreeManager {
 			reserveSessions: this.reserveSessionsForRemoval,
 			storedSessions: async (_workspace, record) => {
 				const sessionDir = getDefaultSessionDirPath(this.agentDir);
-				const sessions: Array<{ id: string; cwdKey: string }> = existsSync(
-					join(sessionDir, SESSION_STORE_DATABASE_FILENAME),
-				)
-					? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
-					: [];
+				const sessions: Array<{ id: string; cwd: string; store: "default" | "custom" }> = (
+					existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))
+						? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
+						: []
+				).map((session) => ({ id: session.id, cwd: session.cwdKey, store: "default" }));
 				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
 				for (const ref of record.customSessionRefs ?? []) {
 					const summary = await worktreeSessionSummary(ref);
 					// A confirmed deletion accounts for the binding but leaves no cwd to protect.
 					located.add(ref.sessionId);
-					if (summary) sessions.push(summary);
+					if (summary) sessions.push({ id: summary.id, cwd: summary.cwdKey, store: "custom" });
 				}
 				if (record.sessionIds.some((id) => !located.has(id))) throw new Error("session_directory");
-				return sessions.map((session) => ({ id: session.id, cwd: session.cwdKey }));
+				return sessions;
 			},
 			creatorWorkDirectory: async (ref) => {
 				if (!(await worktreeSessionSummary(ref))) return undefined;

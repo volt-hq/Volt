@@ -387,6 +387,44 @@ export function parseIrohRemoteWorkspaceWorktree(value: unknown): IrohRemoteWork
 	};
 }
 
+/**
+ * `worktree` with `session` bound and qualified by the store that holds it, so
+ * the binding stays accounted for once that store deletes the conversation.
+ */
+export function bindIrohRemoteWorktreeSessionReference(
+	worktree: IrohRemoteWorkspaceWorktree,
+	session: SessionReference,
+	defaultSessionDir: string | undefined,
+): IrohRemoteWorkspaceWorktree {
+	const { sessionId } = session;
+	const bound = {
+		...worktree,
+		sessionIds: worktree.sessionIds.includes(sessionId)
+			? [...worktree.sessionIds]
+			: [...worktree.sessionIds, sessionId],
+	};
+	if (session.sessionDirectory === defaultSessionDir) {
+		if (!worktree.defaultSessionIds?.includes(sessionId))
+			bound.defaultSessionIds = [...(worktree.defaultSessionIds ?? []), sessionId];
+	} else if (
+		!worktree.customSessionRefs?.some(
+			(ref) =>
+				ref.sessionId === sessionId &&
+				ref.storeId === session.storeId &&
+				ref.sessionGeneration === session.sessionGeneration &&
+				ref.sessionDirectory === session.sessionDirectory,
+		)
+	) {
+		bound.customSessionRefs = [
+			...(worktree.customSessionRefs ?? []).filter(
+				(ref) => ref.sessionId !== sessionId || ref.storeId !== session.storeId,
+			),
+			session,
+		];
+	}
+	return bound;
+}
+
 function expectWorktreeId(value: unknown): string {
 	if (!isIrohRemoteWorktreeId(value)) {
 		throw new Error("worktree id must match lowercase worktree id syntax");
