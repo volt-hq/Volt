@@ -1,6 +1,7 @@
 import {
 	type RpcGitContext,
 	type RpcSessionChangeContext,
+	type RpcSessionCheckoutContext,
 	RpcSessionContextSchema,
 	type RpcSessionRuntime,
 } from "@hansjm10/volt-protocol";
@@ -11,6 +12,7 @@ export interface IrohRemoteSessionContext {
 	sessionId: string;
 	startingGitContext: RpcGitContext | null;
 	changeContext: RpcSessionChangeContext | null;
+	checkoutContext: RpcSessionCheckoutContext | null;
 	/** The worker hosting the session; null when none hosts it. */
 	runtime: RpcSessionRuntime | null;
 }
@@ -25,6 +27,7 @@ export function createIrohRemoteSessionContextsRpcBackend(options: {
 	/** Which of `sessionIds` the workspace owns in `sessionDirectory`: only those get contexts. */
 	ownedSessionIds(sessionIds: readonly string[]): Promise<ReadonlySet<string>>;
 	getChangeContext(sessionId: string): RpcSessionChangeContext | undefined;
+	getCheckoutContext(sessionId: string): RpcSessionCheckoutContext | undefined;
 	/** The worker hosting each session of the workspace a worker hosts, read once per answer. */
 	listRuntimes(): ReadonlyMap<string, RpcSessionRuntime>;
 }): IrohRemoteSessionContextsRpcBackend {
@@ -44,6 +47,9 @@ export function createIrohRemoteSessionContextsRpcBackend(options: {
 				sessionId,
 				startingGitContext: startingContexts.get(sessionId) ?? null,
 				changeContext: (owned.has(sessionId) ? options.getChangeContext(sessionId) : undefined) ?? null,
+				checkoutContext:
+					(owned.has(sessionId) && runtimes.has(sessionId) ? options.getCheckoutContext(sessionId) : undefined) ??
+					null,
 				runtime: (owned.has(sessionId) ? runtimes.get(sessionId) : undefined) ?? null,
 			}));
 		},

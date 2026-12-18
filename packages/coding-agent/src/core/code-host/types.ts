@@ -240,6 +240,8 @@ export interface CodeHostPullRequestDiscoveryRequest {
 	cwd: string;
 	branch: string;
 	headOid: string;
+	/** Prepared review: the recorded PR's head branch is not the local branch, and its fork may have no remote. */
+	review?: { remote: string; repositoryId: string; headRepositoryId: string; number: number };
 	signal?: AbortSignal;
 }
 

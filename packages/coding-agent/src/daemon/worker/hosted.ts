@@ -16,7 +16,9 @@
  * credentials are watched for changes other processes write (D12).
  */
 
-import type { RpcGitContext } from "@hansjm10/volt-protocol/git-context";
+import { basename } from "node:path";
+import { RpcSessionWorktreeSchema } from "@hansjm10/volt-protocol";
+import { Compile } from "typebox/compile";
 import { GitContextObservationBinding } from "../../core/git-context-provider.ts";
 import type { ConversationHost } from "../../core/host/conversation-host.ts";
 import type { HostedConversation } from "../../core/host/hosted-conversation.ts";
@@ -26,7 +28,7 @@ import { HostReviewDiscussionService, type ReviewDiscussionService } from "../..
 import { ReviewSourceUnavailableError } from "../../core/review-links.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
 import type { SubagentRuntimeRegistration } from "../../core/subagents/index.ts";
-import type { WorkerHostKind, WorkerSpawnSpec } from "../control-protocol.ts";
+import type { ControlRequest, WorkerHostKind, WorkerSpawnSpec } from "../control-protocol.ts";
 import type { DaemonLogger } from "../log.ts";
 import { observeCompactionFailures } from "./compaction-failure-log.ts";
 import type { IrohRemoteAgentRuntime, IrohRemoteSubagentRuntimeCreatedEvent } from "./conversation-factory.ts";
@@ -49,19 +51,52 @@ export interface WorkerConversation {
 	readonly top: string;
 }
 
-/** The branch Git state the daemon associates changes with; null when there is none to associate. */
-function branchContext(gitContext: RpcGitContext | null | undefined): {
-	repository: string;
-	branch: string;
-	headOid: string;
-	baseRef?: string;
-} | null {
-	if (!gitContext || gitContext.stale || gitContext.head.kind !== "branch") return null;
-	return {
-		repository: gitContext.repository,
-		branch: gitContext.head.name,
-		headOid: gitContext.head.oid,
-		...(gitContext.base === null ? {} : { baseRef: gitContext.base.ref }),
+const worktreeValidator = Compile(RpcSessionWorktreeSchema);
+
+/** Observe the checkout even with no clients. At home the daemon knows the session's placement. */
+export function observeSessionCheckout(
+	session: HostedConversation["session"],
+	report: (checkout: Extract<ControlRequest, { type: "change_observe" }>["gitContext"]) => void,
+): () => void {
+	const binding = new GitContextObservationBinding(
+		({ status, gitContext }) => {
+			if (status !== "definitive") return;
+			if (!gitContext || gitContext.stale) return report(null);
+			const state = session.workDirectoryState;
+			const worktree =
+				state?.worktreeRoot === undefined
+					? undefined
+					: {
+							name: basename(state.worktreeRoot),
+							...(state.worktreeId === undefined ? {} : { id: state.worktreeId }),
+						};
+			if (worktree && !worktreeValidator.Check(worktree)) return report(null);
+			report({
+				repository: gitContext.repository,
+				...(worktree ? { worktree } : {}),
+				branch: gitContext.head.kind === "detached" ? null : gitContext.head.name,
+				headOid: gitContext.head.kind === "unborn" ? null : gitContext.head.oid,
+				...(gitContext.base === null ? {} : { baseRef: gitContext.base.ref }),
+			});
+		},
+		{ monitor: true },
+	);
+	// Invalidate before the new provider scans, even if that scan never succeeds.
+	const stopWatchingMoves = session.subscribe(
+		(event) => {
+			if (
+				event.type === "work_directory_changed" ||
+				(event.type === "git_context_changed" && event.gitContext?.stale)
+			) {
+				report(null);
+			}
+		},
+		{ monitorGitContext: false },
+	);
+	binding.bind(session.gitContext);
+	return () => {
+		stopWatchingMoves();
+		binding.dispose();
 	};
 }
 
@@ -86,7 +121,6 @@ export class WorkerConversations {
 	private readonly trust = new Map<string, (cwd: string) => boolean>();
 	/** Settles once a hosted conversation closed and was released, by its id. */
 	private readonly releases = new Map<string, Promise<void>>();
-	private readonly observations = new Map<string, GitContextObservationBinding>();
 	/** Sessions claimed and not yet open here: released if they never open. */
 	private readonly pendingClaims = new Set<string>();
 	private readonly reviews: HostReviewDiscussionService;
@@ -288,22 +322,14 @@ export class WorkerConversations {
 		});
 		this.pendingClaims.delete(sessionId);
 		this.hosted.set(sessionId, hosted);
-		const binding = new GitContextObservationBinding(
-			(observation) => {
-				if (observation.status !== "definitive" || this.observations.get(sessionId) !== binding) return;
-				void this.client
-					.changeObserve(this.workspaceName, sessionId, branchContext(observation.gitContext))
-					.catch(() => undefined);
-			},
-			{ monitor: true },
-		);
-		this.observations.set(sessionId, binding);
-		binding.bind(hosted.conversation.session.gitContext);
+		const stopObserving = observeSessionCheckout(hosted.conversation.session, (checkout) => {
+			if (this.hosted.get(sessionId) !== hosted) return;
+			void this.client.changeObserve(this.workspaceName, sessionId, checkout).catch(() => undefined);
+		});
 		const released = hosted.conversation.whenClosed().then(async () => {
 			stopCompactionLog();
 			stopWatching();
-			binding.dispose();
-			if (this.observations.get(sessionId) === binding) this.observations.delete(sessionId);
+			stopObserving();
 			if (this.hosted.get(sessionId) !== hosted) return;
 			if (hosted.kind === "conversation") {
 				// The group closes with its head, what it claimed released first.

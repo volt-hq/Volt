@@ -351,11 +351,11 @@ export class WorkerDaemonClient {
 		}
 	}
 
-	/** Report a hosted conversation's branch Git state (null: none to associate). */
+	/** Report a hosted conversation's checkout (null: stop observing the previous checkout). */
 	changeObserve(
 		workspaceName: string,
 		sessionId: string,
-		gitContext: { repository: string; branch: string; headOid: string; baseRef?: string } | null,
+		gitContext: Extract<ControlRequest, { type: "change_observe" }>["gitContext"],
 	): Promise<ControlResponse> {
 		return this.request({ type: "change_observe", workspaceName, sessionId, gitContext });
 	}

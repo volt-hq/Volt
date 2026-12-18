@@ -132,6 +132,45 @@ describe("provider-agnostic pull request discovery", () => {
 		expect(beta).not.toHaveBeenCalled();
 	});
 
+	it("matches a recorded review by base remote, number and exact fork head without a fork remote", async () => {
+		git("remote", "remove", "origin");
+		const list = vi.fn<ListHook>(async () => ({
+			ok: true,
+			pullRequests: [pullRequest(), pullRequest({ number: 8 })],
+		}));
+		register(provider("alpha", "alpha.example.test", list));
+		const review = {
+			remote: "parent",
+			repositoryId: "alpha:alpha.example.test/acme/widgets",
+			headRepositoryId: "alpha:alpha.example.test/acme/fork",
+			number: 7,
+		};
+		const request = { cwd, branch: BRANCH, headOid, review };
+		expect(await codeHostPullRequestDiscoveryProvider.discoverPullRequest(request)).toMatchObject({
+			state: "resolved",
+			pullRequest: { number: 7, headRepository: { canonicalId: review.headRepositoryId } },
+		});
+		expect(list).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({
+				branch: BRANCH,
+				repository: repository("alpha", "alpha.example.test", "acme/widgets"),
+			}),
+		);
+		for (const mismatch of [{ number: 9 }, { headRepositoryId: review.repositoryId }]) {
+			expect(
+				await codeHostPullRequestDiscoveryProvider.discoverPullRequest({
+					...request,
+					review: { ...review, ...mismatch },
+				}),
+			).toEqual({ state: "none" });
+		}
+		git("remote", "set-url", "parent", remoteUrl("alpha.example.test", "acme/other"));
+		expect(await codeHostPullRequestDiscoveryProvider.discoverPullRequest(request)).toMatchObject({
+			state: "unavailable",
+		});
+		expect(list).toHaveBeenCalledTimes(3);
+	});
+
 	it("reports a head repository whose provider cannot list pull requests as unsupported", async () => {
 		const alpha = vi.fn<ListHook>(async () => ({ ok: true, pullRequests: [pullRequest()] }));
 		register(provider("alpha", "alpha.example.test", alpha), provider("beta", "beta.example.test"));

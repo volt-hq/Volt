@@ -11,6 +11,7 @@ import { type Static, Type } from "typebox";
 import { RpcGitContextSchema } from "./git-context.ts";
 import { opaque, stringEnum } from "./helpers.ts";
 import { RpcEpochMillisecondsSchema, RpcThinkingLevelSchema } from "./primitives.ts";
+import { IrohRemoteWorktreeIdSchema } from "./remote-handshake.ts";
 import { RpcReviewDiscussionLinkSchema } from "./review-discussions.ts";
 import {
 	RPC_CHANGE_BRANCH_MAX_CHARS,
@@ -19,6 +20,7 @@ import {
 	RPC_CHANGE_PULL_REQUEST_TITLE_MAX_CHARS,
 	RPC_CHANGE_REPOSITORY_MAX_CHARS,
 } from "./wire-limits.ts";
+import { IrohRemoteWorkspaceNameSchema } from "./workspace.ts";
 
 export const RpcSessionChangePullRequestSchema = Type.Object(
 	{
@@ -72,11 +74,54 @@ export const RpcSessionRuntimeSchema = Type.Object(
 );
 export type RpcSessionRuntime = Static<typeof RpcSessionRuntimeSchema>;
 
+const checkoutName = Type.String({
+	maxLength: RPC_CHANGE_REPOSITORY_MAX_CHARS,
+	pattern: String.raw`^[^/\\\u0000-\u001f\u007f]{1,${RPC_CHANGE_REPOSITORY_MAX_CHARS}}$`,
+});
+
+/** Display name of the checkout root, plus the host's worktree id for managed checkouts. */
+export const RpcSessionWorktreeSchema = Type.Object(
+	{ name: checkoutName, id: Type.Optional(IrohRemoteWorktreeIdSchema) },
+	{ additionalProperties: false },
+);
+
+/** The worker's current checkout, independent of the starting snapshot and historical change. */
+export const RpcSessionCheckoutContextSchema = Type.Object(
+	{
+		workspaceName: IrohRemoteWorkspaceNameSchema,
+		repository: checkoutName,
+		worktree: RpcSessionWorktreeSchema,
+		/** Null for detached HEAD. An unborn branch has a name but cannot match a PR. */
+		branch: Type.Union([
+			Type.String({
+				maxLength: RPC_CHANGE_BRANCH_MAX_CHARS,
+				pattern: String.raw`^(?!/)[^:\\\u0000-\u001f\u007f]{1,${RPC_CHANGE_BRANCH_MAX_CHARS}}$`,
+			}),
+			Type.Null(),
+		]),
+		/** Only a confirmed match for this checkout and HEAD, never a previous association. */
+		pullRequest: Type.Union([
+			Type.Object(
+				{
+					number: RpcSessionChangePullRequestSchema.properties.number,
+					status: RpcSessionChangePullRequestSchema.properties.status,
+				},
+				{ additionalProperties: false },
+			),
+			Type.Null(),
+		]),
+	},
+	{ additionalProperties: false },
+);
+export type RpcSessionCheckoutContext = Static<typeof RpcSessionCheckoutContextSchema>;
+
 export const RpcSessionContextSchema = Type.Object(
 	{
 		sessionId: Type.String({ minLength: 1, maxLength: 128 }),
 		startingGitContext: Type.Union([RpcGitContextSchema, Type.Null()]),
 		changeContext: Type.Union([RpcSessionChangeContextSchema, Type.Null()]),
+		/** Null when no worker currently observes a Git checkout for this session. */
+		checkoutContext: Type.Union([RpcSessionCheckoutContextSchema, Type.Null()]),
 		/** The worker hosting the session (daemon hosts only); null when none hosts it, so nothing runs in it. */
 		runtime: Type.Union([RpcSessionRuntimeSchema, Type.Null()]),
 	},

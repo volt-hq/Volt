@@ -69,6 +69,7 @@ function observation(branch: string, headOid: string): ChangeAssociationObservat
 		cwd: harness.tempDir,
 		commonGitDir: join(harness.tempDir, ".git"),
 		repositoryDisplayName: "volt-app",
+		worktree: { name: "volt-app" },
 		branch,
 		headOid,
 		trusted: true,
@@ -124,6 +125,10 @@ describe("#468 Work PR status refresh", () => {
 		now += 20_000;
 		await service.observe(observation("main", MAIN_OID));
 		await waitFor(() => pullRequestStatus(service) === "merged");
+		expect(service.getCheckoutContext("volt-app", 1, "session-340")).toMatchObject({
+			branch: "main",
+			pullRequest: null,
+		});
 		expect(service.getChangeContext("volt-app", 1, "session-340")).toMatchObject({
 			branch: "fix/work-running-orange",
 			pullRequest: { number: 340, status: "merged", stale: false },
