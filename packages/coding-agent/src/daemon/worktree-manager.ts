@@ -18,7 +18,8 @@ import {
 	SessionManager,
 	type SessionReference,
 } from "../core/session-manager.ts";
-import { SESSION_STORE_DATABASE_FILENAME } from "../core/session-store/index.ts";
+import { SESSION_STORE_DATABASE_FILENAME, SQLiteSessionStoreClient } from "../core/session-store/index.ts";
+import { foldWorkDirectory } from "../core/work-directory.ts";
 import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
 import { writeDurableAtomicFile } from "../utils/durable-atomic-write.ts";
@@ -26,9 +27,16 @@ import { ensurePrivateDirectorySync } from "../utils/private-files.ts";
 import type { ControlRequest, ControlWorktreeStatus } from "./control-protocol.ts";
 import { type ControlConnection, retainControlConnectionResource } from "./control-server.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
+import { resolveWorktreeCleanupPolicy } from "./state.ts";
 import { resolveWorkspaceDirectory, type WorkspaceDirectoryResolution } from "./workspace-directory.ts";
 import { findStoredSessionLocation, type SessionPlacement, WorkspacePlacementIndex } from "./workspace-sessions.ts";
-import { hasRetainedWorktreeCheckout, WorktreeLifecycle, WorktreeRestorePreflightError } from "./worktree-lifecycle.ts";
+import {
+	checkRegenerableOutput,
+	classifyWorktreeStatus,
+	hasRetainedWorktreeCheckout,
+	WorktreeLifecycle,
+	WorktreeRestorePreflightError,
+} from "./worktree-lifecycle.ts";
 import { tryAcquireWorktreeLock } from "./worktree-lock.ts";
 
 /** join(agentDir, "worktrees") — sibling of sessions/, daemon/, trust.json. */
@@ -265,6 +273,12 @@ export interface WorktreeManagerOptions {
 	reserveSessionsForRemoval?: (workspaceName: string, sessionIds: string[]) => (() => void) | undefined;
 	/** Durable-write seam (VoltdStateStore.flush); records must survive a crash the moment they exist. */
 	flushState?: () => Promise<void>;
+	/**
+	 * Gitignore-style patterns for ignored content that does not keep a checkout
+	 * from being archived or removed; read on each use so settings apply live.
+	 * Defaults to the default cleanup policy's patterns.
+	 */
+	getRegenerableIgnoredPatterns?: () => readonly string[];
 	now?: () => number;
 }
 
@@ -356,6 +370,21 @@ export function isValidGitRefSyntax(ref: string): boolean {
 	return true;
 }
 
+/** Only a miss in the original store confirms deletion. */
+async function worktreeSessionSummary(ref: SessionReference) {
+	if (!existsSync(join(ref.sessionDirectory, SESSION_STORE_DATABASE_FILENAME))) throw new Error("session_directory");
+	// A shared lease can still point to the old database after replacement at this path.
+	const client = await SQLiteSessionStoreClient.open(ref.sessionDirectory);
+	try {
+		if (client.info.storeId !== ref.storeId) throw new Error("session_directory");
+		const summary = await client.findSessionSummaryById(ref.sessionId);
+		if (summary && summary.sessionGeneration !== ref.sessionGeneration) throw new Error("session_directory");
+		return summary;
+	} finally {
+		await client.close();
+	}
+}
+
 export class WorktreeManager {
 	private readonly agentDir: string;
 	private readonly stateManager: IrohRemoteHostStateManager;
@@ -367,6 +396,7 @@ export class WorktreeManager {
 		| ((workspaceName: string, sessionIds: string[]) => (() => void) | undefined)
 		| undefined;
 	private readonly flushState: (() => Promise<void>) | undefined;
+	private readonly getRegenerableIgnoredPatterns: () => readonly string[];
 	private readonly now: () => number;
 	private readonly runtimePreparations = new Map<string, symbol>();
 	private readonly localRuntimeReservations = new Map<string, number>();
@@ -382,6 +412,8 @@ export class WorktreeManager {
 		this.hasActiveRuntimeForSession = options.hasActiveRuntimeForSession;
 		this.reserveSessionsForRemoval = options.reserveSessionsForRemoval;
 		this.flushState = options.flushState;
+		this.getRegenerableIgnoredPatterns =
+			options.getRegenerableIgnoredPatterns ?? (() => resolveWorktreeCleanupPolicy({}).regenerableIgnored);
 		this.now = options.now ?? Date.now;
 		this.lifecycle = new WorktreeLifecycle({
 			agentDir: this.agentDir,
@@ -395,12 +427,34 @@ export class WorktreeManager {
 				this.reviewSourceReservations.has(`${workspaceName}\0${id}`),
 			hasActiveSession: this.hasActiveRuntimeForSession,
 			reserveSessions: this.reserveSessionsForRemoval,
-			storedSessionIds: async (_workspace, record) => {
+			storedSessions: async (_workspace, record) => {
 				const sessionDir = getDefaultSessionDirPath(this.agentDir);
-				if (!existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))) return [];
-				const sessions = await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true });
-				return sessions.map((session) => session.id);
+				const sessions: Array<{ id: string; cwd: string; store: "default" | "custom" }> = (
+					existsSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME))
+						? await listSessionLocations(sessionDir, [record.path], { includeMessageFreeDurable: true })
+						: []
+				).map((session) => ({ id: session.id, cwd: session.cwdKey, store: "default" }));
+				const located = new Set([...(record.defaultSessionIds ?? []), ...sessions.map((session) => session.id)]);
+				for (const ref of record.customSessionRefs ?? []) {
+					const summary = await worktreeSessionSummary(ref);
+					// A confirmed deletion accounts for the binding but leaves no cwd to protect.
+					located.add(ref.sessionId);
+					if (summary) sessions.push({ id: summary.id, cwd: summary.cwdKey, store: "custom" });
+				}
+				if (record.sessionIds.some((id) => !located.has(id))) throw new Error("session_directory");
+				return sessions;
 			},
+			creatorWorkDirectory: async (ref) => {
+				if (!(await worktreeSessionSummary(ref))) return undefined;
+				const session = await SessionManager.openReadOnly(ref);
+				try {
+					const recorded = foldWorkDirectory(session.getBranch());
+					return recorded?.worktreeRoot ? recorded.path : undefined;
+				} finally {
+					await session.closePersistence();
+				}
+			},
+			regenerableIgnored: this.getRegenerableIgnoredPatterns,
 			now: this.now,
 		});
 	}
@@ -476,6 +530,7 @@ export class WorktreeManager {
 				)
 					throw new Error(`Worktree ${id} is unavailable for runtime preparation`);
 				if (
+					record.checkoutArchive &&
 					!hasRetainedWorktreeCheckout(record) &&
 					current.worktrees.filter(hasRetainedWorktreeCheckout).length >= this.maxWorktreesPerWorkspace
 				)
@@ -538,6 +593,7 @@ export class WorktreeManager {
 	): Promise<string> {
 		const recoveryRoot = join(getWorktreesRoot(this.agentDir), "recovery");
 		ensurePrivateDirectorySync(recoveryRoot);
+		if (realpathSync.native(recoveryRoot) !== recoveryRoot) throw new Error("Invalid worktree recovery directory");
 		// A checkout already under recovery/ only gets a new name there, so it needs no room.
 		const excess = isSamePath(dirname(checkoutPath), recoveryRoot)
 			? 0
@@ -570,7 +626,7 @@ export class WorktreeManager {
 
 	async listRecoveryCheckouts(): Promise<string[]> {
 		const recoveryRoot = join(getWorktreesRoot(this.agentDir), "recovery");
-		if (!existsSync(recoveryRoot)) return [];
+		if (!existsSync(recoveryRoot) || realpathSync.native(recoveryRoot) !== recoveryRoot) return [];
 		return (await readdir(recoveryRoot, { withFileTypes: true }))
 			.filter((entry) => entry.isDirectory())
 			.map((entry) => join(recoveryRoot, entry.name))
@@ -614,6 +670,7 @@ export class WorktreeManager {
 			reuseBranch?: boolean;
 			/** The conversation creating the worktree for itself, recorded as its creator. */
 			createdBySessionId?: string;
+			createdBySessionRef?: SessionReference | null;
 		} = {},
 	): Promise<WorktreeResult<{ worktree: IrohRemoteWorkspaceWorktree }>> {
 		const runGit = options.prReviewLaunch ? runPrReviewGit : this.runGit;
@@ -730,6 +787,9 @@ export class WorktreeManager {
 					disposable: true,
 					sessionIds: [],
 					...(options.createdBySessionId === undefined ? {} : { createdBySessionId: options.createdBySessionId }),
+					...(options.createdBySessionRef === undefined
+						? {}
+						: { createdBySessionRef: options.createdBySessionRef }),
 					...(options.prReviewLaunch ? { prReviewLaunches: [structuredClone(options.prReviewLaunch)] } : {}),
 				};
 				return { result: { ok: true, worktree }, worktree };
@@ -1193,6 +1253,29 @@ export class WorktreeManager {
 		return { behind: Number.parseInt(match[1], 10), ahead: Number.parseInt(match[2], 10) };
 	}
 
+	/** Classify the checkout's status for removal without force; undefined when Git cannot report it. */
+	private async classifyCheckoutStatus(
+		checkoutPath: string,
+		sourceRootPath: string,
+	): Promise<ReturnType<typeof classifyWorktreeStatus> | undefined> {
+		const status = await this.runGit(
+			["-C", checkoutPath, "--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching"],
+			sourceRootPath,
+		);
+		if (!status.ok) return undefined;
+		// Only an ignored entry asks which directories hold tracked files.
+		const tracked =
+			status.stdout.length === 0
+				? undefined
+				: await this.runGit(["-C", checkoutPath, "ls-files", "-z"], sourceRootPath);
+		if (tracked?.ok === false) return undefined;
+		return classifyWorktreeStatus(
+			status.stdout,
+			this.getRegenerableIgnoredPatterns(),
+			tracked?.stdout.split("\0").filter((path) => path.length > 0) ?? [],
+		);
+	}
+
 	private async hasSubmoduleData(
 		checkoutPath: string,
 		sourceRootPath: string,
@@ -1280,13 +1363,10 @@ export class WorktreeManager {
 							};
 						}
 						if (!force) {
-							const status = await this.runGit(
-								["-C", record.path, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
-								sourceRootPath,
-							);
+							const classification = await this.classifyCheckoutStatus(record.path, sourceRootPath);
 							if (
-								!status.ok ||
-								status.stdout.trim().length > 0 ||
+								!classification?.clean ||
+								!(await checkRegenerableOutput(record.path, classification.regenerablePaths)) ||
 								(await this.hasSubmoduleData(record.path, sourceRootPath))
 							) {
 								return { result: { ok: false, error: "worktree_dirty", detail: "dirty" } };
@@ -1306,14 +1386,13 @@ export class WorktreeManager {
 									record.id,
 									current.allWorktrees,
 								);
-								const finalStatus = await this.runGit(
-									["-C", recoveryPath, "--no-optional-locks", "status", "--porcelain", "--ignored=matching"],
-									sourceRootPath,
-								);
+								const finalClassification = await this.classifyCheckoutStatus(recoveryPath, sourceRootPath);
 								if (
-									!finalStatus.ok ||
-									finalStatus.stdout.trim().length > 0 ||
-									(await this.hasSubmoduleData(recoveryPath, sourceRootPath))
+									!finalClassification?.clean ||
+									(await this.hasSubmoduleData(recoveryPath, sourceRootPath)) ||
+									!(await checkRegenerableOutput(recoveryPath, finalClassification.regenerablePaths, {
+										remove: true,
+									}))
 								) {
 									preservedRecovery = true;
 									return {
@@ -1711,7 +1790,13 @@ export class WorktreeManager {
 		};
 	}
 
-	async bindSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void> {
+	/** Phone opens and indexed cwd repairs use the default store; an ID-only control request names no store. */
+	async bindSession(
+		workspaceName: string,
+		worktreeId: string,
+		sessionId: string,
+		store: "default" | "unknown" = "default",
+	): Promise<void> {
 		await this.stateManager.runWorkspaceWorktreeLifecycle(workspaceName, async (current) => {
 			const record = current.worktrees.find((entry) => entry.id === worktreeId);
 			if (
@@ -1725,6 +1810,9 @@ export class WorktreeManager {
 			}
 			const bound = structuredClone(record);
 			if (!bound.sessionIds.includes(sessionId)) bound.sessionIds.push(sessionId);
+			if (store === "default" && !bound.defaultSessionIds?.includes(sessionId)) {
+				bound.defaultSessionIds = [...(bound.defaultSessionIds ?? []), sessionId];
+			}
 			return { result: undefined, worktree: bound };
 		});
 		await this.flushState?.();
@@ -2256,7 +2344,7 @@ export async function handleWorktreeControlRequest(
 			});
 			return;
 		}
-		await hooks.manager.bindSession(request.workspaceName, request.worktreeId, request.sessionId);
+		await hooks.manager.bindSession(request.workspaceName, request.worktreeId, request.sessionId, "unknown");
 		connection.send({ type: "ok", id: request.id });
 		return;
 	}

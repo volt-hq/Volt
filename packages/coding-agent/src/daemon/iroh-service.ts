@@ -1206,6 +1206,8 @@ class IrohDaemonService {
 			reserveSessionsForRemoval: (workspaceName, sessionIds) =>
 				this.reserveSessionsForWorktreeRemoval(workspaceName, sessionIds),
 			flushState: () => services.state.flush(),
+			getRegenerableIgnoredPatterns: () =>
+				resolveWorktreeCleanupPolicy(services.state.state.settings).regenerableIgnored,
 		});
 		this.prReviewCheckouts = new PrReviewCheckoutManager({
 			agentDir: services.agentDir,
@@ -5688,7 +5690,12 @@ class IrohDaemonService {
 					...(request.branch === undefined ? {} : { branch: request.branch }),
 					...(request.baseRef === undefined ? {} : { baseRef: request.baseRef }),
 					...(request.reuseBranch === true ? { reuseBranch: true } : {}),
-					...(request.sessionId === undefined ? {} : { createdBySessionId: request.sessionId }),
+					...(request.sessionId === undefined
+						? {}
+						: {
+								createdBySessionId: request.sessionId,
+								createdBySessionRef: this.workers.sessionRefOf(workerId, request.sessionId),
+							}),
 				});
 				if (!created.ok) return refuse(created.error, created.detail ?? created.error);
 				connection.send({

@@ -69,7 +69,7 @@ import {
 	isWindowsNamedPipePath,
 } from "./paths.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
-import { VoltdStateStore } from "./state.ts";
+import { resolveWorktreeCleanupPolicy, VoltdStateStore } from "./state.ts";
 import { TuiConversations } from "./tui-conversations.ts";
 import { waitForWorkerGate } from "./worker-gate.ts";
 import type { WorkerLauncher } from "./worker-launcher.ts";
@@ -515,7 +515,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		},
 		detachedRuntimeTtlMs: () => state.state.settings.detachedRuntimeTtlMs,
 		sessionInWorkspace: async (workspaceName, sessionId, sessionDirectory) =>
-			(await workspaceSessions.find(workspaceName, sessionId, sessionDirectory)) !== undefined,
+			(await workspaceSessions.find(workspaceName, sessionId, sessionDirectory))?.ref,
 		audit: (event) => void auditLogger.log(event).catch(() => {}),
 		log: (level, message, details) => logger.log(level, "workers", message, details),
 	});
@@ -555,8 +555,8 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				.catch(() => {});
 			return true;
 		},
-		bindWorktreeSession: (workspaceName, worktreeId, sessionId) =>
-			stateManager.bindWorktreeSession(workspaceName, worktreeId, sessionId),
+		bindWorktreeSession: (workspaceName, worktreeId, ref) =>
+			stateManager.bindWorktreeSession(workspaceName, worktreeId, ref, workspaceSessions.sessionDir),
 		sendTo: (connectionId, event) => controlServer?.sendTo(connectionId, event) ?? false,
 		audit: (event) => void auditLogger.log(event).catch(() => {}),
 	});
@@ -715,6 +715,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 			stateManager,
 			auditLogger,
 			flushState: () => state.flush(),
+			getRegenerableIgnoredPatterns: () => resolveWorktreeCleanupPolicy(state.state.settings).regenerableIgnored,
 		});
 		return fallbackWorktreeManager;
 	};

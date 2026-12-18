@@ -771,11 +771,13 @@ Key behaviors:
   checkout.
 - **Removal safety.** `worktree remove` refuses dirty worktrees, and worktrees
   with a conversation open in a worker, without `--force`; force closes those
-  conversations first. `worktree prune` reconciles records against the
+  conversations first. Ignored dependency and build output that matches
+  `regenerableIgnored` (see Cleanup policies) does not make a worktree dirty. `worktree prune` reconciles records against the
   filesystem and quarantines unrecognized directories by renaming (never
   deleting) them. Removal without `--force` moves the checkout to
   `~/.volt/agent/worktrees/recovery/` first; `--force` deletes it, including
-  uncommitted changes. Up to 32 checkouts stay there: once the
+  uncommitted changes. The recovery copy keeps tracked files but not the
+  regenerable output. Up to 32 checkouts stay there: once the
   folder is full, the oldest ones that were clean when removed are deleted to
   make room, and `worktree prune --purge-recovery` deletes a workspace's clean
   ones at once. A checkout that changed during removal stays until you delete
@@ -783,7 +785,7 @@ Key behaviors:
   fails.
 - **Fresh checkouts are fresh.** Worktrees share git objects but not
   untracked files: `node_modules`, virtualenvs, and build caches must be
-  reinstalled per worktree.
+  reinstalled per worktree, and again after a reclaimed checkout is restored.
 
 Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
 
@@ -793,15 +795,24 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
 
 - `retention` (on by default, one hour): reclaim inactive, disposable checkouts
   after their conversation closes. Deadlines survive daemon restarts, and skipped
-  checkouts are retried. Clean review snapshots at their recorded PR head and
-  clean agent branches fully merged into their recorded base are eligible.
-  Before refusing a new checkout at the 16-checkout limit, Volt also attempts
-  reclamation regardless of the retention timer setting.
+  checkouts are retried. A clean checkout is eligible whether or not its branch
+  is merged: reclamation keeps the branch and its exact commit. Before refusing
+  a new checkout at the 16-checkout limit, Volt also attempts reclamation
+  regardless of the retention timer setting, oldest inactive checkout first.
+- The 16-checkout limit counts checkouts on disk. Records whose checkout was
+  deleted outside Volt do not count; `pruneOnStart` and
+  `volt remote worktree prune` drop them. An archived record counts only while
+  it is being restored (resume reserves its place before the checkout exists)
+  or while interrupted reclamation left its checkout at the original path or a
+  quarantine path.
 - Automatic reclamation preserves branches, exact commits, session bindings,
   transcripts, and review receipts. Resume recreates the same checkout at the
   recorded commit; a moved branch or changed repository fails explicitly rather
-  than redirecting the session or resetting user work. Archived records remain
-  listed with `available:false` until restored and do not consume checkout capacity.
+  than redirecting the session or resetting user work. The restored checkout
+  holds the tracked files only, so dependencies and build output must be set up
+  again (for example `npm install`). Archived records remain listed with
+  `available:false` until restored and, outside those restoring and
+  interrupted states, do not consume checkout capacity.
 - Resuming a session checks archive recovery state even when the checkout
   directory already exists. Every Volt process with a session open in a managed
   checkout (a worker, or a print, JSON, or RPC run) holds a lock on that
@@ -813,13 +824,41 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   before reporting success. Closing the connection releases it, including when
   restoration finishes after disconnect.
 - Conversations open in a worker, pending review launches, conversation
-  preparations, locked checkouts, dirty/untracked/ignored files, submodules,
-  and ambiguous ownership block reclamation. Adopted checkouts and older agent
-  records without disposable provenance are retained. Automatic cleanup never
-  forces deletion or deletes branches. Reclamation and skip reasons appear in
-  the audit log.
+  preparations, locked checkouts, dirty/untracked files, ignored files other
+  than regenerable output, submodules, a session working directory that holds
+  no tracked files (restoring the checkout would not recreate it), and
+  ambiguous ownership block reclamation. The directory check includes bound
+  `--session-dir` conversations and the directory the creator selected with
+  `worktree enter` on its current branch, including links in that path.
+  Volt defers reclamation when it cannot verify a binding's or creator's
+  store or session generation. Deleting a default-store TUI session or a
+  creator from its recorded store does not by itself block reclamation.
+  Adopted checkouts and older agent records without disposable provenance
+  are retained. Automatic cleanup never forces deletion or deletes branches.
+  Reclamation and skip reasons appear in the audit log.
 - `pruneOnStart` (default `true`): reconcile worktree records and checkouts
   during daemon startup, retaining archived records and their session bindings.
+- `regenerableIgnored`: gitignore-style patterns for ignored content that can
+  be regenerated, so it neither blocks reclamation nor makes `worktree remove`
+  refuse. Patterns match case-sensitively. A matching directory covers its
+  contents only if it holds no tracked files. For example, `build/.env` next
+  to tracked build scripts still blocks cleanup, but a separately matched
+  `build/node_modules/` can be removed. Nested Git checkouts and
+  `sessions.sqlite` databases anywhere in the checkout block cleanup.
+  Setting it replaces the default list: `node_modules/`, `dist/`,
+  `build/`, `coverage/`, `.vitest/`, `.turbo/`, `.next/`, `.nuxt/`,
+  `.svelte-kit/`, `.astro/`, `.parcel-cache/`, `*.tsbuildinfo`, `target/`,
+  `__pycache__/`, `.pytest_cache/`, `.mypy_cache/`, `.ruff_cache/`, `.build/`,
+  `DerivedData/`, `/.volt/npm/`, `/.volt/git/`, `**/.husky/_/`, and
+  `.DS_Store`. An empty list protects every ignored file, and so does an
+  invalid one (not a list, more than 100 patterns, or a blank, non-string,
+  multiline, negated, or over-256-character pattern). A `!` exception such
+  as `!dist/keep.txt` protects **all** ignored files because Git can report
+  the entire directory as one entry. The same protection applies to unsupported
+  patterns: bracket expressions, repeated `/`, spaces before `/`, whitespace
+  other than spaces, and backslash escapes except a leading `\!` or `\#`.
+  A list using `?` never authorizes removal of a non-ASCII path. Never list
+  secrets such as `.env` or local configuration you cannot recreate.
 
 If every checkout is protected, `worktree_limit_reached` means checkout capacity,
 not a GitHub-access problem. Finish active sessions, inspect
@@ -880,7 +919,8 @@ lands in the starting checkout instead of the worktree says so in its result.
 The daemon records which conversation created each managed worktree.
 `worktree exit` removes the managed worktrees this conversation created: the
 one it leaves, and any it moved away from earlier (entering another worktree
-removes nothing). Each goes only when it has no changes, nothing the
+removes nothing). Each goes only when it has no changes (regenerable ignored
+output such as `node_modules` does not count), nothing the
 conversation started there is still running, and the agent did not pass
 `keep: true`. A worktree with changes or running commands, one another
 conversation (a fork of this one included) or the user created, and one Volt
@@ -889,8 +929,8 @@ the branch.
 
 A worktree the conversation created and never removed is not kept forever:
 once the conversation is idle, `retention` (see Cleanup policies above)
-reclaims it like any disposable checkout, when it is clean and its branch is
-merged into its base. The branch and its commits stay.
+reclaims it like any disposable checkout, when it is clean. The branch and its
+commits stay, and resuming the conversation restores the checkout.
 
 The move is recorded in the session, so resuming it, or navigating the session
 tree, works in the worktree the branch recorded. The daemon restores the

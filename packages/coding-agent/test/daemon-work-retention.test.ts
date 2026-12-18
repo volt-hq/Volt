@@ -30,7 +30,7 @@ async function liveWorker() {
 		},
 		currentGeneration: () => 1,
 		detachedRuntimeTtlMs: () => TTL_MS,
-		sessionInWorkspace: async () => true,
+		sessionInWorkspace: async () => undefined,
 		audit: () => {},
 	});
 	let requestId = 0;

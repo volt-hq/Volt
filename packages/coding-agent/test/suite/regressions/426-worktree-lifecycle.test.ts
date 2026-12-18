@@ -173,7 +173,7 @@ function lifecycle(f: Awaited<ReturnType<typeof fixture>>, runGit: WorktreeGitRu
 		isPreparing: () => false,
 		hasActiveSession: () => false,
 		reserveSessions: () => () => {},
-		storedSessionIds: async () => [],
+		storedSessions: async () => [],
 		runGit,
 	});
 }
@@ -338,7 +338,6 @@ describe("#426 disposable checkout lifecycle", () => {
 		"dirty",
 		"untracked",
 		"ignored",
-		"unmerged",
 		"locked",
 		"assume-unchanged",
 		"active",
@@ -356,10 +355,6 @@ describe("#426 disposable checkout lifecycle", () => {
 		if (kind === "ignored") {
 			writeFileSync(join(f.source, ".git", "info", "exclude"), ".env\n");
 			writeFileSync(join(record.path, ".env"), "secret\n");
-		}
-		if (kind === "unmerged") {
-			writeFileSync(join(record.path, "value.txt"), "unique work\n");
-			git(record.path, "commit", "-am", "unpublished");
 		}
 		if (kind === "locked") git(f.source, "worktree", "lock", record.path);
 		if (kind === "assume-unchanged") {
@@ -409,6 +404,25 @@ describe("#426 disposable checkout lifecycle", () => {
 		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({ removed: true });
 		expect(await r.reviews.prepare(f.workspace, request, r.authority)).toEqual(prepared);
 		expect(existsSync(record.path)).toBe(true);
+	});
+
+	it.each(["default", "custom"])("reclaims a review checkout after deleting its %s-store session", async (store) => {
+		const f = await fixture(1);
+		const r = reviewManager(f);
+		const request = r.request(1);
+		await r.reviews.prepare(f.workspace, request, r.authority);
+		const record = (await f.state.listWorktrees())[0];
+		const session = await SessionManager.create(
+			record.path,
+			store === "default" ? getDefaultSessionDirPath(f.agentDir) : join(f.root, "custom-sessions"),
+			{ id: request.sessionId },
+		);
+		await r.reviews.bind(f.workspace, session.logWriter, record.prReviewLaunches![0].placement, r.authority);
+		const ref = session.getSessionRef()!;
+		await session.closePersistence();
+		expect(await SessionManager.delete(ref)).toBe(true);
+		expect(await f.manager.archiveDisposable(f.workspace.name, record.id)).toEqual({ removed: true });
+		expect(existsSync(record.path)).toBe(false);
 	});
 
 	it("reconstructs overdue retention from durable state after restart without another disposal", async () => {

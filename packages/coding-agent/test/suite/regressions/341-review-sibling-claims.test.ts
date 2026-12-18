@@ -109,9 +109,7 @@ async function fixture() {
 	const exits: Array<(exit: WorkerExit) => void> = [];
 	/** What the registry sent its workers, by control connection. */
 	const events: Array<{ readonly connectionId: string; readonly event: ControlEvent }> = [];
-	const registryOptions: WorkerRegistryOptions & {
-		sessionInWorkspace(workspaceName: string, sessionId: string): Promise<boolean>;
-	} = {
+	const registryOptions: WorkerRegistryOptions = {
 		launcher: {
 			launch(request: WorkerLaunchRequest): LaunchedWorker {
 				const exited = Promise.withResolvers<WorkerExit>();
@@ -129,7 +127,7 @@ async function fixture() {
 		currentGeneration: (workspaceName: string) => generations.get(workspaceName),
 		detachedRuntimeTtlMs: () => 60_000,
 		// Every claim here names a session of the workspace's store.
-		sessionInWorkspace: async () => true,
+		sessionInWorkspace: (_workspace, sessionId) => SessionManager.findForResume(sessionDir, sessionId),
 		audit: () => {},
 	};
 	const registry = new WorkerRegistry(registryOptions);

@@ -1,6 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { writeDurableAtomicFile } from "../../../utils/durable-atomic-write.ts";
 import { type PrReviewLaunch, parsePrReviewLaunches } from "../../pr-review-placement.ts";
+import { parseSessionReference } from "../../session-entry-codec.ts";
+import type { SessionReference } from "../../session-manager.ts";
 import { cloneIrohRemoteRpcGrant, type IrohRemoteRpcGrant, parseIrohRemoteRpcGrant } from "./access-grant.ts";
 import {
 	canonicalizePersistedIrohRemoteAllowTools,
@@ -52,12 +54,18 @@ export interface IrohRemoteWorkspaceWorktree {
 	};
 	/** Sessions bound to this worktree (usually exactly one): their stored cwd is in its checkout. */
 	sessionIds: string[];
+	/** Bindings known to use the default store, including sessions since deleted there. */
+	defaultSessionIds?: string[];
+	/** Host-only bindings outside the default session index. IDs alone cannot locate their cwds. */
+	customSessionRefs?: SessionReference[];
 	/**
 	 * The conversation that created the worktree from elsewhere (its `worktree`
 	 * tool) and may work in it. Not a binding: the session's cwd stays where it
 	 * is. Reclamation and restoration treat it as one of the worktree's sessions.
 	 */
 	createdBySessionId?: string;
+	/** The creator's log, null for an in-memory conversation, absent when its store is unknown. */
+	createdBySessionRef?: SessionReference | null;
 	/** Host-only PR preparation receipts; at most 64 per checkout. */
 	prReviewLaunches?: PrReviewLaunch[];
 }
@@ -351,10 +359,70 @@ export function parseIrohRemoteWorkspaceWorktree(value: unknown): IrohRemoteWork
 		sessionIds: parseArray(worktree.sessionIds, "worktree sessionIds", (entry) =>
 			expectString(entry, "worktree session id"),
 		),
+		...(worktree.defaultSessionIds === undefined
+			? {}
+			: {
+					defaultSessionIds: parseArray(worktree.defaultSessionIds, "worktree default sessions", (id) =>
+						expectString(id, "default session id"),
+					),
+				}),
+		...(worktree.customSessionRefs === undefined
+			? {}
+			: {
+					customSessionRefs: parseArray(
+						worktree.customSessionRefs,
+						"worktree custom session references",
+						parseSessionReference,
+					),
+				}),
+		...(worktree.createdBySessionRef === undefined
+			? {}
+			: {
+					createdBySessionRef:
+						worktree.createdBySessionRef === null ? null : parseSessionReference(worktree.createdBySessionRef),
+				}),
 		...(worktree.createdBySessionId === undefined
 			? {}
 			: { createdBySessionId: expectString(worktree.createdBySessionId, "worktree creator session id") }),
 	};
+}
+
+/**
+ * `worktree` with `session` bound and qualified by the store that holds it, so
+ * the binding stays accounted for once that store deletes the conversation.
+ */
+export function bindIrohRemoteWorktreeSessionReference(
+	worktree: IrohRemoteWorkspaceWorktree,
+	session: SessionReference,
+	defaultSessionDir: string | undefined,
+): IrohRemoteWorkspaceWorktree {
+	const { sessionId } = session;
+	const bound = {
+		...worktree,
+		sessionIds: worktree.sessionIds.includes(sessionId)
+			? [...worktree.sessionIds]
+			: [...worktree.sessionIds, sessionId],
+	};
+	if (session.sessionDirectory === defaultSessionDir) {
+		if (!worktree.defaultSessionIds?.includes(sessionId))
+			bound.defaultSessionIds = [...(worktree.defaultSessionIds ?? []), sessionId];
+	} else if (
+		!worktree.customSessionRefs?.some(
+			(ref) =>
+				ref.sessionId === sessionId &&
+				ref.storeId === session.storeId &&
+				ref.sessionGeneration === session.sessionGeneration &&
+				ref.sessionDirectory === session.sessionDirectory,
+		)
+	) {
+		bound.customSessionRefs = [
+			...(worktree.customSessionRefs ?? []).filter(
+				(ref) => ref.sessionId !== sessionId || ref.storeId !== session.storeId,
+			),
+			session,
+		];
+	}
+	return bound;
 }
 
 function expectWorktreeId(value: unknown): string {

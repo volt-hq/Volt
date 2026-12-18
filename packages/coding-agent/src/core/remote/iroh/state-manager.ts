@@ -1,6 +1,8 @@
 import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import lockfile from "proper-lockfile";
+import type { SessionReference } from "../../session-manager.ts";
 import { cloneIrohRemoteRpcGrant, type IrohRemoteRpcGrant } from "./access-grant.ts";
 import {
 	type AuthorizeIrohRemoteClientOptions,
@@ -11,6 +13,7 @@ import {
 import type { IrohRemoteHello } from "./handshake.ts";
 import { canonicalizePersistedIrohRemoteAllowTools } from "./protocol.ts";
 import {
+	bindIrohRemoteWorktreeSessionReference,
 	createEmptyIrohRemoteHostState,
 	type IrohRemoteClient,
 	type IrohRemoteHostState,
@@ -360,16 +363,28 @@ export class IrohRemoteHostStateManager {
 		});
 	}
 
-	async bindWorktreeSession(workspaceName: string, worktreeId: string, sessionId: string): Promise<void> {
+	async bindWorktreeSession(
+		workspaceName: string,
+		worktreeId: string,
+		session: string | SessionReference,
+		defaultSessionDir?: string,
+	): Promise<void> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
 			const worktree = state.worktrees.find(
 				(entry) => entry.workspaceName === workspaceName && entry.id === worktreeId,
 			);
-			if (!worktree || worktree.sessionIds.includes(sessionId)) {
-				return;
+			if (!worktree) return;
+			// A reference can qualify an earlier ID-only binding. A bare ID alone
+			// never establishes which store the conversation came from.
+			if (typeof session === "string") {
+				if (worktree.sessionIds.includes(session)) return;
+				worktree.sessionIds.push(session);
+			} else {
+				const bound = bindIrohRemoteWorktreeSessionReference(worktree, session, defaultSessionDir);
+				if (isDeepStrictEqual(bound, worktree)) return;
+				state.worktrees[state.worktrees.indexOf(worktree)] = bound;
 			}
-			worktree.sessionIds = [...worktree.sessionIds, sessionId];
 			await this.saveUnlocked(state);
 		});
 	}

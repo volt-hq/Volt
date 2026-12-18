@@ -37,7 +37,11 @@ import {
 	type WorkspaceRepository,
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import { isIrohRemoteWorkingDirectory } from "../core/remote/iroh/protocol.ts";
-import type { IrohRemoteWorkspace, IrohRemoteWorkspaceWorktree } from "../core/remote/iroh/state.ts";
+import {
+	bindIrohRemoteWorktreeSessionReference,
+	type IrohRemoteWorkspace,
+	type IrohRemoteWorkspaceWorktree,
+} from "../core/remote/iroh/state.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
 import { getDefaultSessionDirPath, SessionManager } from "../core/session-manager.ts";
 import type { SessionWriter } from "../core/session-writer.ts";
@@ -872,8 +876,7 @@ export class PrReviewCheckoutManager {
 			return {
 				result: undefined,
 				worktree: {
-					...record,
-					sessionIds: [...new Set([...record.sessionIds, ref.sessionId])],
+					...bindIrohRemoteWorktreeSessionReference(record, ref, getDefaultSessionDirPath(this.options.agentDir)),
 					prReviewLaunches: record.prReviewLaunches!.map((entry) =>
 						entry === launch
 							? { ...entry, sessionGeneration: ref.sessionGeneration, storeId: ref.storeId }

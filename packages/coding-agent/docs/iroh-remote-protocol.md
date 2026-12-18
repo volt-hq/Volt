@@ -699,7 +699,7 @@ A `manage_worktrees` management stream drives daemon-managed git worktrees for t
 
 Failures are rejected `failed` with reasons such as `not_a_git_repository`, `worktree_exists`, `worktree_branch_conflict`, `worktree_limit_reached`, `invalid_worktree_id`, `invalid_working_directory`, or `git_failed`. The wire `workingDirectory` remains registered-workspace-relative for both root and nested-repo worktrees; host-local nested repo roots and checkout paths are never exposed.
 
-The 16-worktree limit counts retained checkouts, not archived provenance records.
+The 16-worktree limit counts checkouts present on disk, not records whose checkout was deleted. An archived provenance record counts only while it is being restored (resume reserves its place before the checkout exists) or while interrupted reclamation left its checkout at the original or a quarantine path.
 The host attempts safe reclamation before returning `worktree_limit_reached`.
 Inactive disposable checkouts may be archived while their branches, exact commits,
 session bindings and review receipts remain durable. Archived records report
