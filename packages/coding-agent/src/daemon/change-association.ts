@@ -15,6 +15,7 @@ import type {
 } from "../core/code-host/types.ts";
 import type { PrReviewPlacement } from "../core/pr-review-placement.ts";
 import {
+	type ChangeBindingMutationResult,
 	type ChangeDiscoveryApplyOutcome,
 	type ChangeDiscoveryFence,
 	type ChangePullRequestStatusUpdate,
@@ -70,8 +71,16 @@ interface ObservedCheckout {
 	readonly isCurrentRevision: ChangeAssociationRevisionGuard;
 }
 
+/** A checkout without a binding of its own: detached, unborn, an unverified review branch, or still binding. */
+interface UnboundCheckout extends ObservedCheckout {
+	/** The same checkout's previous binding, still shown until this observation's binding replaces it. */
+	readonly repeated?: ActiveObservation;
+}
+
 interface ActiveObservation extends ObservedCheckout {
 	readonly key: string;
+	/** Everything the checkout's match depends on, known before the store binds it. */
+	readonly identity: string;
 	readonly trusted: boolean;
 	readonly fence: ChangeDiscoveryFence;
 	/** Only discovery on the historical change's branch may update the persisted association. */
@@ -79,7 +88,7 @@ interface ActiveObservation extends ObservedCheckout {
 	readonly request: CodeHostPullRequestDiscoveryRequest;
 	readonly discoveryKey: string;
 	/** Scoped to this exact checkout; status polls of the historical PR cannot renew this match. */
-	readonly discovery?: CachedDiscovery;
+	readonly discovery?: CheckoutDiscovery;
 }
 
 type StatusPollResult = "succeeded" | "failed" | "idle";
@@ -87,6 +96,11 @@ type StatusPollResult = "succeeded" | "failed" | "idle";
 interface CachedDiscovery {
 	readonly outcome: CodeHostPullRequestDiscoveryOutcome;
 	readonly expiresAt: number;
+}
+
+interface CheckoutDiscovery extends CachedDiscovery {
+	/** Consecutive `unavailable` outcomes for this checkout, which back off its refresh. */
+	readonly failureCount: number;
 }
 
 export type ChangeAssociationRefreshFailurePhase = "discovery" | "scheduled_refresh" | "status_refresh";
@@ -169,6 +183,11 @@ function backoffMs(failureCount: number): number {
 	);
 }
 
+/** When an observation's discovery is due: its result's expiry, or the change's refresh on its branch. */
+function refreshDueAt(active: ActiveObservation, change: ChangeRecord | undefined): number {
+	return Math.min(active.discovery?.expiresAt ?? 0, active.onChangeBranch ? (change?.nextRefreshAt ?? 0) : Infinity);
+}
+
 function ttlForOutcome(outcome: CodeHostPullRequestDiscoveryOutcome): number {
 	switch (outcome.state) {
 		case "resolved":
@@ -191,7 +210,7 @@ export class ChangeAssociationService {
 	private readonly providerConcurrency: number;
 	private readonly cacheMaxEntries: number;
 	private readonly onRefreshError: NonNullable<ChangeAssociationServiceOptions["onRefreshError"]>;
-	private readonly active = new Map<string, ObservedCheckout | ActiveObservation>();
+	private readonly active = new Map<string, UnboundCheckout | ActiveObservation>();
 	private readonly timers = new Map<string, NodeJS.Timeout>();
 	private readonly cache = new Map<string, CachedDiscovery>();
 	private readonly inFlight = new Map<string, Promise<CodeHostPullRequestDiscoveryOutcome>>();
@@ -246,26 +265,57 @@ export class ChangeAssociationService {
 			this.active.set(key, checkout);
 			return retired;
 		}
+		const request: CodeHostPullRequestDiscoveryRequest = {
+			cwd: observation.cwd,
+			branch: review?.pullRequest.headRefName ?? branch,
+			headOid: headOid.toLowerCase(),
+		};
+		if (review) {
+			request.review = {
+				remote: review.remote,
+				repositoryId: review.repositoryId,
+				headRepositoryId: review.headRepositoryId,
+				number: review.pullRequest.number,
+			};
+		}
+		// The discovery key without its repository id, which the binding assigns from the common Git directory.
+		const checkoutKey = `${branch}\0${request.headOid}\0${JSON.stringify([worktree.name, worktree.id, request.branch, request.review])}`;
+		const identity = JSON.stringify([observation.commonGitDir, observation.trusted, checkoutKey]);
 		// Supersede the previous checkout before waiting for the store or a provider.
+		// Only a repeat of the same checkout keeps showing its match meanwhile.
 		const previous = this.active.get(key);
+		const prior = previous && ("fence" in previous ? previous : previous.repeated);
+		const repeated = prior?.identity === identity ? prior : undefined;
+		const pending: UnboundCheckout = repeated ? { ...checkout, repeated } : checkout;
 		this.clearTimer(key);
-		this.active.set(key, checkout);
+		this.active.set(key, pending);
 		const now = this.now();
-		const binding = await this.store.bindObservation(
-			{
-				workspaceName,
-				workspaceGeneration,
-				sessionId,
-				commonGitDir: observation.commonGitDir,
-				repositoryDisplayName: observation.repositoryDisplayName,
-				branch,
-				headOid: headOid.toLowerCase(),
-				baseBranch: isConfiguredBaseBranch(branch, observation.baseBranches),
-				now,
-			},
-			() => this.active.get(key) === checkout && isCurrentRevision(),
-		);
-		if (!binding || this.active.get(key) !== checkout || !isCurrentRevision()) return;
+		let binding: ChangeBindingMutationResult | undefined;
+		try {
+			binding = await this.store.bindObservation(
+				{
+					workspaceName,
+					workspaceGeneration,
+					sessionId,
+					commonGitDir: observation.commonGitDir,
+					repositoryDisplayName: observation.repositoryDisplayName,
+					branch,
+					headOid: request.headOid,
+					baseBranch: isConfiguredBaseBranch(branch, observation.baseBranches),
+					now,
+				},
+				() => this.active.get(key) === pending && isCurrentRevision(),
+			);
+		} catch (error) {
+			// A failed write leaves the store as it was: a repeat keeps its binding and refresh.
+			if (repeated && this.active.get(key) === pending && isCurrentRevision()) {
+				const restored = { ...repeated, isCurrentRevision };
+				this.active.set(key, restored);
+				this.schedule(restored, refreshDueAt(restored, this.store.getChange(restored.fence.changeId)));
+			}
+			throw error;
+		}
+		if (!binding || this.active.get(key) !== pending || !isCurrentRevision()) return;
 		// Leaving a linked PR's branch hands its status to the poller, not to the new checkout.
 		if (
 			previous &&
@@ -279,41 +329,20 @@ export class ChangeAssociationService {
 		// Never infer a PR from the name of a generated review branch.
 		if (branch.startsWith("volt/review-") && !review) return;
 		const { fence } = binding;
-		const request: CodeHostPullRequestDiscoveryRequest = {
-			cwd: observation.cwd,
-			branch: review?.pullRequest.headRefName ?? branch,
-			headOid: fence.headOid,
-		};
-		if (review) {
-			request.review = {
-				remote: review.remote,
-				repositoryId: review.repositoryId,
-				headRepositoryId: review.headRepositoryId,
-				number: review.pullRequest.number,
-			};
-		}
-		const discoveryKey = `${fence.repositoryId}\0${branch}\0${fence.headOid}\0${JSON.stringify([worktree.name, worktree.id, request.branch, request.review])}`;
+		const discoveryKey = `${fence.repositoryId}\0${checkoutKey}`;
 		const active: ActiveObservation = {
 			...checkout,
 			key,
+			identity,
 			trusted: observation.trusted,
 			fence,
 			onChangeBranch: binding.shouldDiscover,
 			request,
 			discoveryKey,
-			discovery:
-				previous &&
-				"fence" in previous &&
-				previous.discoveryKey === discoveryKey &&
-				previous.trusted === observation.trusted
-					? previous.discovery
-					: undefined,
+			discovery: repeated?.discoveryKey === discoveryKey ? repeated.discovery : undefined,
 		};
 		this.active.set(key, active);
-		const refreshAt = Math.min(
-			active.discovery?.expiresAt ?? 0,
-			active.onChangeBranch ? binding.change.nextRefreshAt : Infinity,
-		);
+		const refreshAt = refreshDueAt(active, binding.change);
 		if (refreshAt > now) {
 			this.schedule(active, refreshAt);
 			return;
@@ -398,12 +427,12 @@ export class ChangeAssociationService {
 	): RpcSessionCheckoutContext | undefined {
 		const active = this.active.get(observationKey(workspaceName, workspaceGeneration, sessionId));
 		if (!active?.isCurrentRevision()) return undefined;
-		if (!("fence" in active)) return active.context;
-		const outcome = active.discovery?.outcome;
-		if (outcome?.state !== "resolved" || outcome.pullRequest.matchedHeadOid !== active.fence.headOid)
+		const shown = "fence" in active ? active : active.repeated;
+		const outcome = shown?.discovery?.outcome;
+		if (!shown || outcome?.state !== "resolved" || outcome.pullRequest.matchedHeadOid !== shown.fence.headOid)
 			return active.context;
 		// Prefer the status poller's newer status only for the very same PR.
-		const change = this.store.getChange(active.fence.changeId);
+		const change = this.store.getChange(shown.fence.changeId);
 		const { number, status } =
 			change && isSameResolvedPullRequest(change, outcome) ? change.pullRequest! : outcome.pullRequest;
 		return { ...active.context, pullRequest: { number, status } };
@@ -629,7 +658,14 @@ export class ChangeAssociationService {
 		if (!this.isCurrent(active)) return;
 		const now = this.now();
 		const cached = this.cache.get(active.discoveryKey);
-		let expiresAt = cached?.outcome === outcome ? cached.expiresAt : now + ttlForOutcome(outcome);
+		// Off the change's branch, only this count backs off a failing provider.
+		const failures = active.discovery?.failureCount ?? 0;
+		let expiresAt =
+			outcome.state === "unavailable"
+				? now + backoffMs(failures)
+				: cached?.outcome === outcome
+					? cached.expiresAt
+					: now + ttlForOutcome(outcome);
 		// A sticky binding can belong to another branch or a previous PR on this branch.
 		// Its failed refresh must not delay discovery of a new match for the checkout.
 		const change = active.onChangeBranch ? this.store.getChange(active.fence.changeId) : undefined;
@@ -647,7 +683,8 @@ export class ChangeAssociationService {
 			if (!this.isCurrent(active)) return;
 			if (outcome.state === "unavailable") expiresAt = nextRefreshAt;
 		}
-		const next = { ...active, discovery: { outcome, expiresAt } };
+		const failureCount = outcome.state === "unavailable" ? failures + 1 : 0;
+		const next = { ...active, discovery: { outcome, expiresAt, failureCount } };
 		this.active.set(active.key, next);
 		this.schedule(next, expiresAt);
 	}

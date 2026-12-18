@@ -829,6 +829,100 @@ describe("ChangeAssociationService", () => {
 		await service.close();
 	});
 
+	it("keeps an unchanged checkout's PR while a repeat binds, and its refresh when that write fails", async () => {
+		vi.useFakeTimers({ now: 1000 });
+		let writeGate: Promise<void> | undefined;
+		let failWrites = false;
+		const store = new ChangeStore({
+			path: statePath("checkout-repeat"),
+			writeStateFile: async () => {
+				await writeGate;
+				if (failWrites) throw new Error("write failed");
+			},
+		});
+		await store.load();
+		const discovery = new FakeDiscoveryProvider();
+		discovery.outcome = resolved(42);
+		const service = new ChangeAssociationService({ store, discoveryProvider: discovery });
+		// Like the daemon, each observation supersedes the previous one's revision.
+		let revision = 0;
+		const observe = (observed: ReturnType<typeof observation>) => {
+			const current = ++revision;
+			return service.observe(observed, () => revision === current);
+		};
+		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
+		await observe(observation());
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+
+		const write = createDeferred();
+		writeGate = write.promise;
+		const repeat = observe(observation());
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		write.resolve();
+		await repeat;
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		expect(discovery.requests).toHaveLength(1);
+
+		// A new HEAD on the same branch is another checkout: its old match is gone at once.
+		const advance = createDeferred();
+		writeGate = advance.promise;
+		discovery.outcome = { state: "none" };
+		const advancing = observe(observation({ headOid: OID_B }));
+		expect(checkout()?.pullRequest).toBeNull();
+		advance.resolve();
+		await advancing;
+		expect(checkout()?.pullRequest).toBeNull();
+
+		discovery.outcome = resolved(42);
+		discovery.outcome.pullRequest.matchedHeadOid = OID_B;
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		expect(discovery.requests).toHaveLength(3);
+
+		failWrites = true;
+		await expect(observe(observation({ headOid: OID_B }))).rejects.toThrow("write failed");
+		failWrites = false;
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "open" });
+		discovery.outcome = resolved(42, "draft");
+		discovery.outcome.pullRequest.matchedHeadOid = OID_B;
+		await vi.advanceTimersByTimeAsync(5 * 60_000);
+		expect(discovery.requests).toHaveLength(4);
+		expect(checkout()?.pullRequest).toEqual({ number: 42, status: "draft" });
+		await service.close();
+	});
+
+	it("backs off failing discovery for a checkout off its linked change's branch", async () => {
+		vi.useFakeTimers({ now: 1000 });
+		const { service, discovery } = await statusFixture("checkout-backoff");
+		await service.observe(observation());
+		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({ pullRequest: { number: 42 } });
+		const moved = observation({ branch: "fix/other", headOid: OID_B });
+		discovery.outcome = { state: "unavailable", reason: "provider_error" };
+		await service.observe(moved);
+		expect(discovery.requests).toHaveLength(2);
+		const requestsAfter = async (ms: number): Promise<number> => {
+			await vi.advanceTimersByTimeAsync(ms);
+			return discovery.requests.length;
+		};
+		expect(await requestsAfter(30_000)).toBe(3);
+		expect(await requestsAfter(59_999)).toBe(3);
+		expect(await requestsAfter(1)).toBe(4);
+		// Repeats of the unchanged checkout keep the backoff.
+		await service.observe(moved);
+		expect(await requestsAfter(119_999)).toBe(4);
+		expect(await requestsAfter(1)).toBe(5);
+		expect(await requestsAfter(240_000)).toBe(6);
+
+		// Any answer resets it.
+		discovery.outcome = { state: "none" };
+		expect(await requestsAfter(480_000)).toBe(7);
+		discovery.outcome = { state: "unavailable", reason: "provider_error" };
+		expect(await requestsAfter(60_000)).toBe(8);
+		expect(await requestsAfter(30_000)).toBe(9);
+		expect(service.getChangeContext("volt", 1, "session-a")).toMatchObject({ pullRequest: { number: 42 } });
+		await service.close();
+	});
+
 	it("uses only the verified review head on a generated branch and drops the badge when the launch no longer applies", async () => {
 		const { service, discovery } = await statusFixture("checkout-review");
 		const checkout = () => service.getCheckoutContext("volt", 1, "session-a");
