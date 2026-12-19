@@ -70,6 +70,10 @@ export const bashJobsTimeoutParameter = Type.Optional(
 	}),
 );
 
+/** What the `description` parameter is for, whether or not every call must give one. */
+const DESCRIPTION_PARAMETER_TEXT =
+	'User-facing description of what the command does, in at most 10 words (e.g. "Check daemon status and the installed volt version"). Shown as the call\'s one-line title above the command.';
+
 const bashSchema = Type.Object({
 	command: Type.String({ description: "Bash command to execute" }),
 	timeout: Type.Optional(
@@ -84,11 +88,25 @@ const bashSchema = Type.Object({
 	),
 	description: Type.Optional(
 		Type.String({
-			description:
-				'User-facing description of what the command does, in at most 10 words (e.g. "Check daemon status and the installed volt version"). Shown as the call\'s one-line title above the command. Omit it for commands whose purpose is obvious, such as ls or cat.',
+			description: `${DESCRIPTION_PARAMETER_TEXT} Omit it for commands whose purpose is obvious, such as ls or cat.`,
 		}),
 	),
 });
+
+/**
+ * The bash parameters when every call must say what it does: the same
+ * properties, with a JSON Schema that requires `description`. Arguments keep
+ * the optional type, which a validated call only narrows.
+ */
+const bashSchemaRequiringDescription: typeof bashSchema = {
+	...bashSchema,
+	properties: {
+		...bashSchema.properties,
+		description: Type.Optional(Type.String({ description: DESCRIPTION_PARAMETER_TEXT })),
+	},
+	// The type lists the keys its properties require; the schema requires one more.
+	required: [...bashSchema.required, "description"] as unknown as typeof bashSchema.required,
+};
 
 export type BashToolInput = Static<typeof bashSchema>;
 
@@ -307,13 +325,19 @@ export interface BashToolOptions {
 	spawnHook?: BashSpawnHook;
 	/** The session's scratch directories; without them commands keep the system temp directory. */
 	scratch?: BashScratchDirectories;
+	/** Whether every call must give a `description`, which titles its card. Default: true */
+	requireDescription?: boolean;
 }
 
 const BASH_UPDATE_THROTTLE_MS = 100;
 
-const BASH_GUIDELINES = [
-	"Give bash a short description when the command's purpose is not obvious from the command alone (pipelines, multi-line scripts, builds, tests, git operations); the user sees it as the call's title above the command.",
-];
+/** How bash asks for a description: of every call, or of calls whose command does not say what they do. */
+const BASH_DESCRIPTION_GUIDELINES = {
+	required:
+		"Give every bash call a short description of what the command does; the user sees it as the call's title above the command.",
+	optional:
+		"Give bash a short description when the command's purpose is not obvious from the command alone (pipelines, multi-line scripts, builds, tests, git operations); the user sees it as the call's title above the command.",
+};
 
 /** For an MSYS shell, which silently rewrites a remote path such as `/tmp/x` into a local Windows path. */
 const MSYS_PATH_CONVERSION_GUIDELINE =
@@ -327,6 +351,8 @@ export function createBashToolDefinition(
 	const commandPrefix = options?.commandPrefix;
 	const spawnHook = options?.spawnHook;
 	const scratch = options?.scratch;
+	const requireDescription = options?.requireDescription ?? true;
+	const guidelines = [BASH_DESCRIPTION_GUIDELINES[requireDescription ? "required" : "optional"]];
 	// Only the local shell's kind is known; probing it runs only on Windows, once per shell path and process.
 	const msysShell = options?.operations === undefined && getShellPathMapping(options?.shellPath)?.kind === "msys";
 	return {
@@ -334,8 +360,8 @@ export function createBashToolDefinition(
 		label: "bash",
 		description: `${BASH_OUTPUT_DESCRIPTION} A command the call waits for is killed as hung after ${DEFAULT_STALL_TIMEOUT_SECONDS}s without output, so it does not need a large timeout to be safe.`,
 		promptSnippet: "Execute bash commands (ls, grep, find, etc.)",
-		promptGuidelines: msysShell ? [...BASH_GUIDELINES, MSYS_PATH_CONVERSION_GUIDELINE] : [...BASH_GUIDELINES],
-		parameters: bashSchema,
+		promptGuidelines: msysShell ? [...guidelines, MSYS_PATH_CONVERSION_GUIDELINE] : guidelines,
+		parameters: requireDescription ? bashSchemaRequiringDescription : bashSchema,
 		async execute(
 			_toolCallId,
 			{ command, timeout, stallTimeout }: { command: string; timeout?: number; stallTimeout?: number },

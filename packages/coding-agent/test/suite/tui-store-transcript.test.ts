@@ -30,7 +30,14 @@ type ModeAccess = {
 	handleFatalRuntimeError(prefix: string, error: unknown, options?: { unsentDraft?: string }): Promise<void>;
 };
 
-const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
+// Faux bash calls give no description, so their cards keep the `$ command` title.
+const SETTINGS = {
+	theme: "dark",
+	quietStartup: true,
+	lsp: { enabled: false },
+	compaction: { enabled: false },
+	requireBashDescription: false,
+};
 
 const USAGE: Usage = {
 	input: 1,

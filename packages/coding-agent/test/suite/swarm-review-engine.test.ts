@@ -404,14 +404,20 @@ describe("the swarm review as an engine", () => {
 				{ stopReason: "toolUse" },
 			),
 			// The first verifier checks with a command, leaving a file behind, before it reports.
-			fauxAssistantMessage(fauxToolCall("bash", { command: "pwd;   printf x > left-by-first" }), {
-				stopReason: "toolUse",
-			}),
+			fauxAssistantMessage(
+				fauxToolCall("bash", { command: "pwd;   printf x > left-by-first", description: "Leave a file behind" }),
+				{
+					stopReason: "toolUse",
+				},
+			),
 			afterCommand(2),
 			// The second works in the same checkout, reset: the file is gone, or the command fails.
-			fauxAssistantMessage(fauxToolCall("bash", { command: "pwd; test ! -e left-by-first" }), {
-				stopReason: "toolUse",
-			}),
+			fauxAssistantMessage(
+				fauxToolCall("bash", { command: "pwd; test ! -e left-by-first", description: "Check the file is gone" }),
+				{
+					stopReason: "toolUse",
+				},
+			),
 			afterCommand(2),
 		]);
 

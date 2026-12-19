@@ -96,9 +96,9 @@ Native `bash` and `subagent` spawning calls accept `background: true`. Volt retu
 { "command": "./run-checks.sh", "background": true, "description": "Run the repository checks" }
 ```
 
-The optional `description` is a short label for the job. Job lists, the work status, `jobs` cards, and completion notices show it instead of the raw command or task. Without one, the job is labeled by its command or task.
+The `description` is a short label for the job. Job lists, the work status, `jobs` cards, and completion notices show it instead of the raw command or task. Without one, the job is labeled by its command or task.
 
-`bash` accepts `description` on every call, not only background ones. A foreground call's card shows it as the title, with the command beneath it so you can always see what actually runs. For `subagent`, `description` applies only to background calls.
+`bash` requires `description` on every call, not only background ones, unless the `requireBashDescription` [setting](settings.md#shell) is `false`; then it is optional. A foreground call's card shows it as the title, with the command beneath it so you can always see what actually runs. For `subagent`, `description` is optional and applies only to background calls.
 
 A foreground `bash` command that produces no output for its silence timeout (`stallTimeout`, 300 seconds by default) is not killed while `jobs` is active. It keeps running as a background job, and the call returns only the handoff status and job ID, without partial output or its details. Use `jobs wait` to collect the final output after the original tool's result hooks have run. A moved command is not killed for further silence, but its wall-clock `timeout` still applies. Without `jobs`, or while the conversation already runs 8 jobs, the command is killed as hung.
 

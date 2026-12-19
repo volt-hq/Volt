@@ -73,6 +73,8 @@ describe("#393 subagent policy stops fence background wakes", () => {
 					lsp: { enabled: false },
 					retry: { enabled: false },
 					compaction: { enabled: false },
+					// The child's faux bash calls give no description.
+					requireBashDescription: false,
 				});
 				const created = await createAgentSessionFromServices({
 					services,

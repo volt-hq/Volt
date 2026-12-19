@@ -159,19 +159,22 @@ describe("code mode call dispatch in a session", () => {
 
 	it("rejects a nested call an extension hook blocks, without running it", async () => {
 		const call = scriptCalls(await createSession("build"));
-		const blocked = await rejection(call("bash", { command: "echo forbidden" }));
+		const blocked = await rejection(call("bash", { command: "echo forbidden", description: "Print a blocked word" }));
 		expect(blocked).toMatchObject({ kind: "blocked", message: "forbidden command" });
 		expect(seen.map((event) => event.type)).toStrictEqual(["tool_call"]);
 	});
 
 	it("rejects background jobs and kills a silent nested command instead of moving it to the background", async () => {
 		const call = scriptCalls(await createSession("build"));
-		expect(await rejection(call("bash", { command: "echo hi", background: true }))).toMatchObject({
+		const background = { command: "echo hi", background: true, description: "Print a greeting" };
+		expect(await rejection(call("bash", background))).toMatchObject({
 			kind: "invalid_arguments",
 			message: "Scripts cannot start background jobs",
 		});
 		// With jobs active, a model-issued call would move this command to a job after a second of silence.
-		const silent = await rejection(call("bash", { command: "sleep 5", stallTimeout: 1 }));
+		const silent = await rejection(
+			call("bash", { command: "sleep 5", stallTimeout: 1, description: "Wait silently" }),
+		);
 		expect(silent.kind).toBe("failed");
 		expect(silent.message).toMatch(/killed as hung/);
 	}, 20_000);

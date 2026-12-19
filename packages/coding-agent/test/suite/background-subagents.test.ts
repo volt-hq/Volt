@@ -99,7 +99,12 @@ async function setup(
 			},
 		});
 		services.modelRegistry.client.registerProvider(child.faux);
-		services.settingsManager.applyOverrides({ lsp: { enabled: false }, retry: { enabled: false } });
+		// The child's faux bash calls give no description; their jobs are labeled by their commands.
+		services.settingsManager.applyOverrides({
+			lsp: { enabled: false },
+			retry: { enabled: false },
+			requireBashDescription: false,
+		});
 		const created = await createAgentSessionFromServices({
 			services,
 			sessionManager,
