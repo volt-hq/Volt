@@ -36,7 +36,11 @@ describe("regression #536: cooperative cancellation retains tool output", () => 
 			cleanups.push(() => finishCleanup.resolve());
 			harness.setResponses([
 				fauxAssistantMessage(
-					fauxToolCall("bash", { command: "controlled command", stallTimeout: cause === "stall" ? 0.01 : 0 }),
+					fauxToolCall("bash", {
+						command: "controlled command",
+						stallTimeout: cause === "stall" ? 0.01 : 0,
+						description: "Run the controlled command",
+					}),
 					{ stopReason: "toolUse" },
 				),
 			]);
