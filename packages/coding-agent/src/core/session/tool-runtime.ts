@@ -1191,6 +1191,7 @@ export class SessionToolRuntime {
 					bash: {
 						commandPrefix: shellCommandPrefix,
 						shellPath,
+						requireDescription: this.host.settingsManager.getRequireBashDescription(),
 						...(scratch === undefined ? {} : { scratch }),
 					},
 					edit: {

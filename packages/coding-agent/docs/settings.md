@@ -343,6 +343,7 @@ Add `"maxDurationMs": 1800000` to opt into a 30-minute total preparation cap per
 |---------|------|---------|-------------|
 | `shellPath` | string | - | Custom shell path (e.g., for Cygwin on Windows) |
 | `shellCommandPrefix` | string | - | Prefix for every bash command (e.g., `"shopt -s expand_aliases"`) |
+| `requireBashDescription` | boolean | `true` | Every `bash` call must give a short `description`, which titles its card in the TUI and on paired devices. A call without one is rejected before it runs, with an error that tells the model. Set `false` to let the model leave out the description when the command says what it does. Applies to conversations started, resumed, or reloaded (`/reload`) after the change |
 | `npmCommand` | string[] | - | Command argv used for npm package lookup/install operations (e.g., `["mise", "exec", "node@20", "--", "npm"]`) |
 
 ```json

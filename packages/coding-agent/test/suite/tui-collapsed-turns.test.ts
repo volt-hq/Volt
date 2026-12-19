@@ -31,7 +31,14 @@ import { createTuiHarness, type TuiHarness, type TuiModeFixture } from "./tui-ha
 
 type ModeAccess = { renderer: { readonly mode: "regular" | "fullscreen" } };
 
-const SETTINGS = { theme: "dark", quietStartup: true, lsp: { enabled: false }, compaction: { enabled: false } };
+// Faux bash calls give no description, so their cards keep the `$ command` title.
+const SETTINGS = {
+	theme: "dark",
+	quietStartup: true,
+	lsp: { enabled: false },
+	compaction: { enabled: false },
+	requireBashDescription: false,
+};
 const ESC = "\x1b";
 const EXPAND_TURNS = "\x1bo";
 

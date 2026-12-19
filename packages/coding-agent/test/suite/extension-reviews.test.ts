@@ -576,7 +576,7 @@ describe("ctx.reviews", () => {
 		const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
 			fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
 		faux.setResponses([
-			call("bash", { command: "cat setup-marker" }),
+			call("bash", { command: "cat setup-marker", description: "Read the setup marker" }),
 			(context) => {
 				seen.push(JSON.stringify(context.messages.at(-1)));
 				return call("review_probe", {});

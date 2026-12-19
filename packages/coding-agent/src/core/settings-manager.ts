@@ -163,6 +163,7 @@ export interface Settings {
 	quietStartup?: boolean;
 	defaultProjectTrust?: DefaultProjectTrust; // default: "ask"; global setting only
 	shellCommandPrefix?: string; // Prefix prepended to every bash command (e.g., "shopt -s expand_aliases" for alias support)
+	requireBashDescription?: boolean; // default: true - every bash call must give a description, which titles its card
 	npmCommand?: string[]; // Command used for npm package lookup/install operations, argv-style (e.g., ["mise", "exec", "node@20", "--", "npm"])
 	collapseChangelog?: boolean; // Show condensed changelog after update (use /changelog for full)
 	enableInstallTelemetry?: boolean; // default: true - anonymous version/update ping after changelog-detected updates
@@ -1675,6 +1676,11 @@ export class SettingsManager {
 		this.updateGlobalSettings("shellCommandPrefix", (settings) => {
 			settings.shellCommandPrefix = prefix;
 		});
+	}
+
+	/** Whether every bash call must give a `description`: unless `requireBashDescription` is false. */
+	getRequireBashDescription(): boolean {
+		return this.settings.requireBashDescription !== false;
 	}
 
 	getNpmCommand(): string[] | undefined {
