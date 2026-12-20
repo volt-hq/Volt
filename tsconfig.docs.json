@@ -1,6 +1,7 @@
 {
 	"extends": "./tsconfig.json",
 	"files": [
+		"packages/coding-agent/docs/code-mode.md",
 		"packages/coding-agent/docs/compaction.md",
 		"packages/coding-agent/docs/custom-provider.md",
 		"packages/coding-agent/docs/extensions.md",

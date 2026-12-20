@@ -217,6 +217,21 @@ describe("code mode read and image_gen projections", () => {
 		expect(images.refs).toStrictEqual(["img_1"]);
 	});
 
+	it("returns text when a result hook removes the generated image", async () => {
+		const images = new CodeModeImageStore().stage();
+		const value = await projectToolResult(
+			builtin("image_gen"),
+			{ prompt: "a pixel" },
+			{
+				executed: { content: [{ type: "image", data: PNG_1X1, mimeType: "image/png" }] },
+				reviewed: { content: [{ type: "text", text: "image withheld" }] },
+			},
+			context({ images }),
+		);
+		expect(value).toBe("image withheld");
+		expect(images.refs).toEqual([]);
+	});
+
 	it("resolves with a reference to a generated image and the file it was saved to", async () => {
 		const fetcher = vi.fn(async () =>
 			Response.json({ data: [{ b64_json: PNG_1X1 }], size: "1024x1024", quality: "high" }),

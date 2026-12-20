@@ -8,6 +8,7 @@ import { resolveReadPathAsync } from "../tools/path-utils.ts";
 import { encodeBridgeValue, encodedPrefix, encodedStringBytes, encodedSuffix } from "./codec.ts";
 import type { CodeModeCallImages, CodeModeImageInput } from "./images.ts";
 import { CodeModeCallError } from "./runtime.ts";
+import type { CodeModeBashResult, CodeModeMcpResult, CodeModeToolValue } from "./script-api.ts";
 
 /**
  * Script values of nested calls (section 5.9 of docs/code-mode-design.md). A projection turns a tool's result
@@ -58,7 +59,7 @@ export async function projectToolResult(
 	args: Record<string, unknown>,
 	results: CodeModeToolResults,
 	context: CodeModeProjectionContext,
-): Promise<unknown> {
+): Promise<CodeModeToolValue> {
 	if (tool.trustedBuiltin && tool.name === "bash") return projectBash(results, context);
 	const result = results.reviewed ?? results.executed;
 	if (result.isError) throw failedCall(textOf(result.content));
@@ -81,7 +82,7 @@ export async function projectToolResult(
  * `images` holds references to its image blocks. Dispatch rejects an error result with the text the tool-result
  * policy reviewed, so it never reaches this projection.
  */
-export function projectMcpResult(result: CallToolResult, context: CodeModeProjectionContext): unknown {
+export function projectMcpResult(result: CallToolResult, context: CodeModeProjectionContext): CodeModeMcpResult {
 	const parts: unknown[] = Array.isArray(result.content) ? result.content : [];
 	const images: CodeModeImageInput[] = [];
 	const texts: string[] = [];
@@ -147,7 +148,10 @@ interface BoundedOutput {
  * not fit the value's limit keeps its head and tail around a marker. `truncated` says whether `output` is
  * incomplete.
  */
-async function projectBash(results: CodeModeToolResults, context: CodeModeProjectionContext): Promise<unknown> {
+async function projectBash(
+	results: CodeModeToolResults,
+	context: CodeModeProjectionContext,
+): Promise<CodeModeBashResult> {
 	const reviewed = results.reviewed !== undefined;
 	const result = results.reviewed ?? results.executed;
 	const details = recordOf(result.details);

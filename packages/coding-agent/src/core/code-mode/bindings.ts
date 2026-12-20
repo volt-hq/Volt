@@ -39,6 +39,10 @@ const BUILTIN_TOOL_ELIGIBILITY = {
 	worktree: "never",
 } as const satisfies Record<ToolName, "bindable" | "never">;
 
+export type BindableBuiltinToolName = {
+	[Name in ToolName]: (typeof BUILTIN_TOOL_ELIGIBILITY)[Name] extends "bindable" ? Name : never;
+}[ToolName];
+
 /** Built-in tools scripts may call. Any other built-in is not bindable. */
 export const BINDABLE_BUILTIN_TOOL_NAMES: ReadonlySet<string> = new Set(
 	Object.entries(BUILTIN_TOOL_ELIGIBILITY)
