@@ -121,6 +121,26 @@ test("binds the ai client, model and context only in the requested ai context", 
 	assert.equal(result.output.match(/error TS/g)?.length, 3, result.output);
 });
 
+test("binds the tui and editor only in the tui_editor context, beside an example's own TUI import", (t) => {
+	const result = check(t, [
+		"```ts check tui_editor",
+		'import { type TUI, Text } from "@hansjm10/volt-tui";',
+		"const same: TUI = tui;",
+		"same.addChild(new Text(editor.getText()));",
+		"tui.setFocus(editor);",
+		"editor.setText(1);",
+		"```",
+		"```ts check",
+		"tui.setFocus(editor);",
+		"```",
+	].join("\n"));
+	assert.notEqual(result.status, 0);
+	assert.match(result.output, /example\.md\(6,16\): error TS2345:.*number/);
+	assert.match(result.output, /example\.md\(9,1\): error TS2304:.*tui/);
+	assert.match(result.output, /example\.md\(9,14\): error TS2304:.*editor/);
+	assert.equal(result.output.match(/error TS/g)?.length, 3, result.output);
+});
+
 test("checks run_code bodies with the script globals and allows top-level return", (t) => {
 	const result = check(t, [
 		"```typescript check run_code",
