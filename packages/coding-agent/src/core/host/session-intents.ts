@@ -50,6 +50,8 @@ export interface NewSessionIntentOptions {
 	replaceReviewGeneral?: boolean;
 	/** Writes a review run's source log for `replaceReviewGeneral`; by default through this host or by opening it. */
 	reviewSourceWriter?: ReviewSourceWriter;
+	/** The new session's id; minted when omitted. */
+	id?: string;
 	/** Override the new session's cwd (e.g. a daemon-managed worktree checkout). */
 	cwd?: string;
 	/** Override the session dir (e.g. the parent workspace's default dir for worktree sessions). */
@@ -68,6 +70,11 @@ export interface NewSessionIntentOptions {
 	 */
 	beforeMove?: (source: HostedConversation) => Promise<void>;
 	withSession?: (ctx: ReplacedSessionContext) => Promise<void>;
+	/**
+	 * The intent's last durable step, with the new session's log: before a redirected client is redirected, which a
+	 * failure keeps where it was, and after an in-place client moved.
+	 */
+	publish?: (target: SessionManager) => Promise<void>;
 	/** A caller's own lease on the conversation, revalidated wherever the intent checks it is current. */
 	assertConversationGenerationCurrent?: () => void;
 }
@@ -401,6 +408,7 @@ export async function openNewSession(
 	const sourceManager = source.conversation.session.sessionManager;
 	const cwd = options?.cwd ?? source.conversation.cwd;
 	let generalReplacement: Awaited<ReturnType<typeof prepareReviewGeneralReplacement>> | undefined;
+	const publish = options?.publish;
 	return toIntentResult(
 		await moveClient(
 			host,
@@ -409,6 +417,7 @@ export async function openNewSession(
 			{
 				kind: "new",
 				cwd,
+				...(options?.id === undefined ? {} : { id: options.id }),
 				...(options?.sessionDir === undefined ? {} : { sessionDir: options.sessionDir }),
 				...(options?.parentSessionRef === undefined ? {} : { parentSessionRef: options.parentSessionRef }),
 				...(options?.workspaceName === undefined ? {} : { workspaceName: options.workspaceName }),
@@ -440,11 +449,14 @@ export async function openNewSession(
 				...(options?.origin === undefined ? {} : { origin: options.origin }),
 				...(options?.beforeMove === undefined ? {} : { beforeMove: options.beforeMove }),
 				...(options?.withSession === undefined ? {} : { withSession: options.withSession }),
-				...(options?.replaceReviewGeneral
+				...(options?.replaceReviewGeneral || publish !== undefined
 					? {
 							publish: async (target: SessionManager) => {
-								if (!generalReplacement) throw new Error("Review General replacement was not prepared");
-								await generalReplacement.commit(target);
+								if (options?.replaceReviewGeneral) {
+									if (!generalReplacement) throw new Error("Review General replacement was not prepared");
+									await generalReplacement.commit(target);
+								}
+								await publish?.(target);
 							},
 						}
 					: {}),

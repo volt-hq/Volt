@@ -13,8 +13,8 @@
  * position, and are rejected `stale` once the branch switched after it.
  *
  * Structural intents (`new_session`, `switch_session`, `fork`, `clone`,
- * `import_session`, `review_open_session`, and `open_work` when it moves the
- * client) answer
+ * `import_session`, `review_open_session`, `review_open_findings_chat`, and
+ * `open_work` when it moves the client) answer
  * `accepted{conversation}` when they moved the client, followed by
  * `ended{moved, target}` on its subscription; their result is present only
  * when they were cancelled.
@@ -113,6 +113,18 @@ export const EmptyInputSchema = Type.Object({}, closed);
 export const IntentCancelledSchema = Type.Object(
 	{ cancelled: Type.Literal(true) },
 	{ ...closed, description: "The intent was cancelled; the client stays where it is." },
+);
+
+/**
+ * The output of `review_open_findings_chat` when the device's findings chat for the review was deleted or is out of
+ * its reach: the client stays where it is, and the host never replaces the chat on its own.
+ */
+export const ReviewFindingsChatUnavailableSchema = Type.Object(
+	{ unavailable: Type.Literal(true), conversation: LogSessionIdSchema },
+	{
+		...closed,
+		description: "The device's findings chat for the review is unavailable; the client stays where it is.",
+	},
 );
 
 /** The output of an intent that started a review: its `review` work item, whose id is the review's run id. */
@@ -608,6 +620,18 @@ export const INTENT_SCHEMAS = {
 			closed,
 		),
 		output: IntentCancelledSchema,
+	},
+	/**
+	 * Open the paired device's one chat with all of a durable review's findings, creating it the first time. Every
+	 * later call, with any intent id and after a host restart, moves the client to that same conversation without
+	 * seeding it again or starting a turn. The chat belongs to the device's pairing, its workspace, and the review's
+	 * canonical run; the run's General and its finding discussions stay apart from it. A chat that was deleted or is
+	 * out of reach answers `{unavailable: true, conversation}` and is never replaced: `review_open_session` opens a
+	 * fresh session instead. Only paired devices have findings chats.
+	 */
+	review_open_findings_chat: {
+		input: Type.Object({ runId }, closed),
+		output: Type.Union([IntentCancelledSchema, ReviewFindingsChatUnavailableSchema]),
 	},
 	review_acknowledge: { input: Type.Object({ runId }, closed), output: RpcReviewAcknowledgmentResponseSchema },
 	review_record_finding_outcome: {

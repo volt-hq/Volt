@@ -18,7 +18,7 @@
  */
 
 import { type Static, type TSchema, type TString, Type } from "typebox";
-import { LogSessionIdSchema, SessionReferenceSchema } from "./entries.ts";
+import { LogEntryIdSchema, LogSessionIdSchema, SessionReferenceSchema } from "./entries.ts";
 import { AcceptedFrameSchema, QueryErrorFrameSchema, RejectedFrameSchema, ResultFrameSchema } from "./frames.ts";
 import { openStringEnum, stringEnum } from "./helpers.ts";
 import { type BuiltinIntentName, INTENT_FRAME_SCHEMAS, type IntentFrameEnvelope, type IntentInput } from "./intents.ts";
@@ -1061,6 +1061,26 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	/** Worker: whether a relay's client still holds the authority it was relayed with (before each frame acts). */
 	worker_authority: withId("worker_authority", { relayId: Type.String() }),
 	/**
+	 * Worker: open a relayed phone's findings chat for review run `runId`, whose canonical source is the
+	 * conversation `source`: the chat the daemon linked for the phone's pairing and workspace, or a reservation of
+	 * the conversation id the worker creates the chat as. The reservation is the worker's until
+	 * `worker_findings_chat_commit`, `worker_findings_chat_release`, or the end of its connection, and outlives
+	 * them all: a later open takes it over. Refused `busy` while another open holds it. Answered by
+	 * `worker_findings_chat`.
+	 */
+	worker_findings_chat_open: withId("worker_findings_chat_open", {
+		relayId: Type.String(),
+		runId: codePoints(1, 256),
+		source: Type.Object({ sessionId: LogSessionIdSchema, sessionGeneration: LogEntryIdSchema }, closed),
+	}),
+	/** Worker: the chat a reservation named was created as log `sessionGeneration`: link it, and end the reservation. */
+	worker_findings_chat_commit: withId("worker_findings_chat_commit", {
+		leaseId: Type.String({ maxLength: 64 }),
+		sessionGeneration: LogEntryIdSchema,
+	}),
+	/** Worker: give up a reservation without linking it; a later open takes it over. */
+	worker_findings_chat_release: withId("worker_findings_chat_release", { leaseId: Type.String({ maxLength: 64 }) }),
+	/**
 	 * Worker: the pull request the daemon linked a conversation it hosts to, while the conversation is on that
 	 * change's own repository and branch. Answered by `worker_change_pull_request_result`.
 	 */
@@ -1150,6 +1170,9 @@ export const WORKER_REQUEST_TYPES = [
 	"worker_last_session",
 	"worker_session_owned",
 	"worker_authority",
+	"worker_findings_chat_open",
+	"worker_findings_chat_commit",
+	"worker_findings_chat_release",
 	"worker_change_pull_request",
 	"worker_stop_result",
 	"worker_close_result",
@@ -1202,6 +1225,9 @@ export const ControlRequestSchema = Type.Union([
 	CONTROL_REQUEST_SCHEMAS.worker_last_session,
 	CONTROL_REQUEST_SCHEMAS.worker_session_owned,
 	CONTROL_REQUEST_SCHEMAS.worker_authority,
+	CONTROL_REQUEST_SCHEMAS.worker_findings_chat_open,
+	CONTROL_REQUEST_SCHEMAS.worker_findings_chat_commit,
+	CONTROL_REQUEST_SCHEMAS.worker_findings_chat_release,
 	CONTROL_REQUEST_SCHEMAS.worker_change_pull_request,
 	CONTROL_REQUEST_SCHEMAS.worker_stop_result,
 	CONTROL_REQUEST_SCHEMAS.worker_close_result,
@@ -1316,6 +1342,26 @@ export const CONTROL_RESPONSE_SCHEMAS = {
 	worker_host_response: withId("worker_host_response", { response: Type.Optional(HostResponseSchema) }),
 	worker_forward_result: withId("worker_forward_result", { frame: ControlRelayOutcomeSchema }),
 	worker_authority_result: withId("worker_authority_result", { authority: WorkerRelayAuthoritySchema }),
+	/**
+	 * A relayed phone's findings chat for a review run: `linked` to the chat's exact log, or `reserved` for the
+	 * worker, which creates the chat as `sessionId` and commits or releases `leaseId`.
+	 */
+	worker_findings_chat: withId("worker_findings_chat", {
+		chat: Type.Union([
+			Type.Object(
+				{ state: Type.Literal("linked"), sessionId: LogSessionIdSchema, sessionGeneration: LogEntryIdSchema },
+				closed,
+			),
+			Type.Object(
+				{
+					state: Type.Literal("reserved"),
+					sessionId: LogSessionIdSchema,
+					leaseId: Type.String({ maxLength: 64 }),
+				},
+				closed,
+			),
+		]),
+	}),
 	/** The conversation's linked pull request; none when it has none, or is not on that change's branch. */
 	worker_change_pull_request_result: withId("worker_change_pull_request_result", {
 		pullRequest: Type.Optional(
@@ -1368,6 +1414,7 @@ export const ControlResponseSchema = Type.Union([
 	CONTROL_RESPONSE_SCHEMAS.worker_host_response,
 	CONTROL_RESPONSE_SCHEMAS.worker_forward_result,
 	CONTROL_RESPONSE_SCHEMAS.worker_authority_result,
+	CONTROL_RESPONSE_SCHEMAS.worker_findings_chat,
 	CONTROL_RESPONSE_SCHEMAS.worker_change_pull_request_result,
 	CONTROL_RESPONSE_SCHEMAS.worker_exit_result,
 	CONTROL_RESPONSE_SCHEMAS.worker_worktree_pinned,

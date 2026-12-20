@@ -866,6 +866,7 @@ const WORK_INTENTS: ReadonlySet<string> = new Set([
 	"review",
 	"review_rerun",
 	"review_open_session",
+	"review_open_findings_chat",
 	"review_start_discussions",
 	"review_reset_discussion",
 	"open_work",

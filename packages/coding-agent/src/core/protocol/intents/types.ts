@@ -50,6 +50,7 @@ import type { CodeHostLinkedPullRequest } from "../../code-host/types.ts";
 import type { InputSource } from "../../extensions/types.ts";
 import type { ConversationHost } from "../../host/conversation-host.ts";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
+import type { ReviewFindingsChatService } from "../../host/review-handoff.ts";
 import type { HostClient } from "../../host/targets.ts";
 import type { PlanningState } from "../../planning.ts";
 import type { ReviewRunControls, ReviewTarget, ReviewWorkflowResult } from "../../review.ts";
@@ -210,6 +211,8 @@ export interface IntentServices {
 	 */
 	readonly changePullRequest?: () => Promise<CodeHostLinkedPullRequest | undefined>;
 	readonly reviewDiscussions?: ReviewDiscussionService;
+	/** A paired device's findings chats, which the daemon keeps for its pairing and workspace. */
+	readonly reviewFindingsChats?: ReviewFindingsChatService;
 	readonly subagents?: IntentSubagentServices;
 	readonly subscriptionUsage?: SubscriptionUsageService;
 	readonly keepAwake?: IntentKeepAwakeService;

@@ -237,6 +237,20 @@ const REQUESTS: ByType<ControlRequest> = {
 	worker_last_session: { type: "worker_last_session", id: "38", relayId: "rl-1", sessionId: "s-2" },
 	worker_session_owned: { type: "worker_session_owned", id: "45", relayId: "rl-1", sessionId: "s-2" },
 	worker_authority: { type: "worker_authority", id: "39", relayId: "rl-1" },
+	worker_findings_chat_open: {
+		type: "worker_findings_chat_open",
+		id: "46",
+		relayId: "rl-1",
+		runId: "review:one",
+		source: { sessionId: "s-1", sessionGeneration: "gen-1" },
+	},
+	worker_findings_chat_commit: {
+		type: "worker_findings_chat_commit",
+		id: "47",
+		leaseId: "lease-1",
+		sessionGeneration: "gen-2",
+	},
+	worker_findings_chat_release: { type: "worker_findings_chat_release", id: "48", leaseId: "lease-1" },
 	worker_change_pull_request: { type: "worker_change_pull_request", id: "40", sessionId: "s-1" },
 };
 
@@ -389,6 +403,15 @@ const INVALID_REQUESTS: { [K in ControlRequest["type"]]?: Array<Record<string, u
 	],
 	worker_moved: [{ to: undefined }],
 	worker_last_session: [{ sessionId: undefined }],
+	worker_findings_chat_open: [
+		{ runId: "" },
+		{ runId: "r".repeat(257) },
+		{ source: { sessionId: "s-1" } },
+		{ source: { sessionId: "s 1", sessionGeneration: "gen-1" } },
+		{ relayId: undefined },
+	],
+	worker_findings_chat_commit: [{ leaseId: "l".repeat(65) }, { sessionGeneration: "" }],
+	worker_findings_chat_release: [{ leaseId: undefined }],
 	worker_session_owned: [{ sessionId: undefined }, { relayId: undefined }],
 	worker_authority: [{ relayId: undefined }],
 	worker_change_pull_request: [
@@ -520,6 +543,11 @@ const RESPONSES: ByType<ControlResponse> = {
 		frame: { type: "accepted", intentId: "i-2", ordinals: [], result: { registered: true } },
 	},
 	worker_authority_result: { type: "worker_authority_result", id: "18", authority: "current" },
+	worker_findings_chat: {
+		type: "worker_findings_chat",
+		id: "23",
+		chat: { state: "reserved", sessionId: "s-3", leaseId: "lease-1" },
+	},
 	worker_change_pull_request_result: {
 		type: "worker_change_pull_request_result",
 		id: "22",
@@ -597,6 +625,11 @@ const INVALID_RESPONSES: { [K in ControlResponse["type"]]?: Array<Record<string,
 	],
 	worker_exit_result: [{ descendantsEnded: "yes" }, { descendantsEnded: undefined }],
 	worker_worktree_pinned: [{ pinId: undefined }],
+	worker_findings_chat: [
+		{ chat: { state: "reserved", sessionId: "s-3" } },
+		{ chat: { state: "linked", sessionId: "s-3", leaseId: "lease-1" } },
+		{ chat: { state: "pending", sessionId: "s-3", sessionGeneration: "gen-3" } },
+	],
 };
 
 const EVENTS: ByType<ControlEvent> = {

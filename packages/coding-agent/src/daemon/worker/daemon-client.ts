@@ -9,6 +9,7 @@ import type { Duplex } from "node:stream";
 import type { ControlRelayFrame, ControlRelayOutcome, HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { VERSION } from "../../config.ts";
 import type { CodeHostLinkedPullRequest } from "../../core/code-host/types.ts";
+import type { ReviewFindingsChatRun, ReviewFindingsChatSlot } from "../../core/host/review-handoff.ts";
 import type { IrohRemoteHostHandshakeFailureOutcome } from "../../core/remote/iroh/protocol.ts";
 import type {
 	IrohRemotePushNotificationDeliveryStatus,
@@ -322,6 +323,44 @@ export class WorkerDaemonClient {
 		} catch {
 			return "revoked";
 		}
+	}
+
+	/**
+	 * The relay's phone's findings chat for review run `run`: the chat the daemon linked, a reservation this
+	 * worker creates the chat under and commits or releases, or `busy` while another open holds the reservation.
+	 */
+	async openFindingsChat(relayId: string, run: ReviewFindingsChatRun): Promise<ReviewFindingsChatSlot> {
+		let response: ControlResponse;
+		try {
+			response = await this.request({
+				type: "worker_findings_chat_open",
+				relayId,
+				runId: run.runId,
+				source: { sessionId: run.source.sessionId, sessionGeneration: run.source.sessionGeneration },
+			});
+		} catch (error) {
+			if (error instanceof WorkerRequestError && error.code === "busy") return { state: "busy" };
+			throw error;
+		}
+		if (response.type !== "worker_findings_chat") throw new Error(`Unexpected ${response.type}`);
+		const chat = response.chat;
+		if (chat.state === "linked") {
+			return {
+				state: "linked",
+				chat: { sessionId: chat.sessionId, sessionGeneration: chat.sessionGeneration },
+			};
+		}
+		const leaseId = chat.leaseId;
+		return {
+			state: "reserved",
+			sessionId: chat.sessionId,
+			commit: async (sessionGeneration) => {
+				await this.request({ type: "worker_findings_chat_commit", leaseId, sessionGeneration });
+			},
+			release: async () => {
+				await this.request({ type: "worker_findings_chat_release", leaseId });
+			},
+		};
 	}
 
 	/** The pull request the daemon linked `sessionId` to while it is on that change's branch; none when it cannot say. */

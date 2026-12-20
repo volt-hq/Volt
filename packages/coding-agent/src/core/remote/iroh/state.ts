@@ -85,6 +85,25 @@ export interface IrohRemotePushTarget {
 	updatedAt: number;
 }
 
+/**
+ * A paired device's chat with all of a review run's findings, in one workspace registration: reserved as the
+ * conversation id it is created as, then linked to that conversation's exact log. Kept on the device's client
+ * record, so it ends with the pairing.
+ */
+export interface IrohRemoteReviewFindingsChat {
+	workspace: string;
+	workspaceGeneration: number;
+	runId: string;
+	/** The conversation whose log anchors the run. */
+	sourceSessionId: string;
+	sourceSessionGeneration: string;
+	/** The chat's conversation id. */
+	sessionId: string;
+	/** The chat's log, once it was created and linked; absent while it is only reserved. */
+	sessionGeneration?: string;
+	createdAt: number;
+}
+
 export interface IrohRemoteClient {
 	nodeId: string;
 	label: string;
@@ -96,6 +115,8 @@ export interface IrohRemoteClient {
 	lastSeenAt: number;
 	lastSessionIdByWorkspace?: Record<string, string>;
 	pushTargets?: IrohRemotePushTarget[];
+	/** The device's findings chats, oldest first. */
+	reviewFindingsChats?: IrohRemoteReviewFindingsChat[];
 }
 
 export interface IrohRemoteRevokedClient {
@@ -248,6 +269,9 @@ function serializeIrohRemoteHostState(state: IrohRemoteHostState): IrohRemoteHos
 				? { lastSessionIdByWorkspace: { ...client.lastSessionIdByWorkspace } }
 				: {}),
 			...(client.pushTargets ? { pushTargets: client.pushTargets.map((target) => ({ ...target })) } : {}),
+			...(client.reviewFindingsChats
+				? { reviewFindingsChats: client.reviewFindingsChats.map((chat) => ({ ...chat })) }
+				: {}),
 		})),
 		revokedClients: state.revokedClients.map((client) => ({
 			...client,
@@ -465,6 +489,36 @@ export function parseIrohRemoteClient(value: unknown, options?: IrohRemoteStateP
 			"client last session id",
 		),
 		...parseOptionalPushTargetsProperty(client.pushTargets, "client pushTargets"),
+		...(client.reviewFindingsChats === undefined
+			? {}
+			: {
+					reviewFindingsChats: parseArray(
+						client.reviewFindingsChats,
+						"client reviewFindingsChats",
+						parseIrohRemoteReviewFindingsChat,
+					),
+				}),
+	};
+}
+
+function parseIrohRemoteReviewFindingsChat(value: unknown): IrohRemoteReviewFindingsChat {
+	const chat = expectRecord(value, "review findings chat");
+	const sessionGeneration = expectOptionalString(chat.sessionGeneration, "review findings chat sessionGeneration");
+	return {
+		workspace: expectString(chat.workspace, "review findings chat workspace"),
+		workspaceGeneration: expectPositiveSafeInteger(
+			chat.workspaceGeneration,
+			"review findings chat workspaceGeneration",
+		),
+		runId: expectString(chat.runId, "review findings chat runId"),
+		sourceSessionId: expectString(chat.sourceSessionId, "review findings chat sourceSessionId"),
+		sourceSessionGeneration: expectString(
+			chat.sourceSessionGeneration,
+			"review findings chat sourceSessionGeneration",
+		),
+		sessionId: expectString(chat.sessionId, "review findings chat sessionId"),
+		...(sessionGeneration === undefined ? {} : { sessionGeneration }),
+		createdAt: expectNonNegativeSafeInteger(chat.createdAt, "review findings chat createdAt"),
 	};
 }
 
