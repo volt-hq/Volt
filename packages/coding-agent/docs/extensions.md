@@ -76,8 +76,8 @@ See [examples/extensions/](../examples/extensions/) for working implementations.
 
 Create `~/.volt/agent/extensions/my-extension.ts`:
 
-```typescript
-import { defineManifest, type ExtensionAPI } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { defineManifest, type ExtensionAPI, isToolCallEventType } from "@hansjm10/volt-coding-agent";
 import { Type } from "typebox";
 
 export const manifest = defineManifest({ id: "my-extension", displayName: "My Extension" });
@@ -89,7 +89,7 @@ export default function (volt: ExtensionAPI) {
   });
 
   volt.on("tool_call", async (event, ctx) => {
-    if (event.toolName === "bash" && event.input.command?.includes("rm -rf")) {
+    if (isToolCallEventType("bash", event) && event.input.command.includes("rm -rf")) {
       const ok = await ctx.ui.confirm("Dangerous!", "Allow rm -rf?");
       if (!ok) return { block: true, reason: "Blocked by user" };
     }
@@ -176,27 +176,24 @@ Node.js built-ins (`node:fs`, `node:path`, etc.) are also available.
 
 An extension declares a [manifest](#manifest) and exports a default factory function that receives `ExtensionAPI`. The factory can be synchronous or asynchronous:
 
-```typescript
+```typescript check
 import { defineManifest, type ExtensionAPI } from "@hansjm10/volt-coding-agent";
 
 export const manifest = defineManifest({ id: "my-extension", displayName: "My Extension" });
 
 export default function (volt: ExtensionAPI) {
   // Subscribe to events
-  volt.on("event_name", async (event, ctx) => {
+  volt.on("session_start", async (event, ctx) => {
     // ctx.ui for user interaction
     const ok = await ctx.ui.confirm("Title", "Are you sure?");
+    if (!ok) return;
     ctx.ui.notify("Done!", "info");
     ctx.ui.setStatus("my-ext", "Processing...");  // Status item (the TUI's footer)
     ctx.ui.setPanel("my-ext", { node: { type: "text", text: "Line 1\nLine 2" } });  // Panel above the editor
   });
 
-  // Register tools, commands, intents, shortcuts, flags
-  volt.registerTool({ ... });
-  volt.registerCommand("name", { ... });
-  const intent = volt.registerIntent("name", { ... });
-  volt.registerShortcut("ctrl+shift+x", { intent });
-  volt.registerFlag("my-flag", { ... });
+  // Register commands, tools, intents, shortcuts, and flags here.
+  volt.registerFlag("my-flag", { type: "boolean", description: "Enable the extra checks" });
 }
 ```
 
@@ -227,7 +224,7 @@ An SDK host passes each extension with its manifest: `extensionFactories: [{ man
 
 `settings` declares what users configure, as a flat object of string, string enum, boolean, and integer settings with `title`, `description`, and `default`. Volt renders it as a form in `/extensions` and `volt config`, and remote clients render the same form. TypeBox output works as written; a union of string literals is a string enum:
 
-```typescript
+```typescript check
 import { defineManifest, type ExtensionAPI, type ExtensionSettingsOf } from "@hansjm10/volt-coding-agent";
 
 export const manifest = defineManifest({
@@ -286,7 +283,7 @@ Permissions are advisory: extensions run in your process and can reach Node's ow
 
 Use an async factory for one-time startup work such as fetching remote configuration or dynamically discovering available models.
 
-```typescript
+```typescript check
 import type { ExtensionAPI } from "@hansjm10/volt-coding-agent";
 
 export default async function (volt: ExtensionAPI) {
@@ -490,7 +487,7 @@ An interactive TUI's sessions run in the [daemon's conversation workers](daemon.
 
 Fired before volt decides whether to trust a project with dynamic configs (`.volt` or `.agents/skills`). It runs during startup and when a session change (for example `/clear` or `/resume`) enters a cwd whose trust has not been resolved in the current session. An interactive session's conversations run in the [daemon](daemon.md)'s conversation workers, so the handler runs there, and its dialogs show in the TUI that opened the conversation. Only user/global extensions and CLI `-e` extensions participate; project-local extensions are not loaded until after trust is resolved.
 
-```typescript
+```typescript check extension
 volt.on("project_trust", async (event, ctx) => {
   // event.cwd - current working directory
   // ctx has a limited trust context: cwd, mode, hasUI, and select/confirm/input/notify UI helpers
@@ -510,7 +507,7 @@ A `project_trust` handler must return `{ trusted: "yes" | "no" | "undecided" }`.
 Fired after `session_start` so extensions can contribute additional skill, prompt, and theme paths.
 The startup path uses `reason: "startup"`. Reload uses `reason: "reload"`.
 
-```typescript
+```typescript check extension
 volt.on("resources_discover", async (event, _ctx) => {
   // event.cwd - current working directory
   // event.reason - "startup" | "reload"
@@ -541,7 +538,7 @@ Obtain references from `ctx.sessionManager.getSessionRef()` or indexed `SessionM
 
 Fired when a session is started, loaded, or reloaded. It fires once per session, when the first client attaches to it: further clients of the same session (another terminal or a phone on a session a daemon worker hosts, a second RPC client) attach without another `session_start`. See [Clients](#clients).
 
-```typescript
+```typescript check extension
 volt.on("session_start", async (event, ctx) => {
   // event.reason - "startup" | "reload" | "new" | "resume" | "fork"
   // event.previousSessionRef - previous persisted session, when one exists (in the interactive TUI, of the same workspace)
@@ -554,7 +551,7 @@ volt.on("session_start", async (event, ctx) => {
 
 Fired before starting a new session (`/clear`) or switching sessions (`/resume`).
 
-```typescript
+```typescript check extension
 volt.on("session_before_switch", async (event, ctx) => {
   // event.reason - "new" or "resume"
   // event.targetSessionRef - destination reference (only for "resume")
@@ -578,12 +575,11 @@ Do cleanup work in `session_shutdown`, then reestablish any in-memory state in `
 
 Fired when forking via `/fork` or cloning via `/clone`.
 
-```typescript
+```typescript check extension
 volt.on("session_before_fork", async (event, ctx) => {
   // event.entryId - ID of the selected entry
   // event.position - "before" for /fork, "at" for /clone
-  return { cancel: true }; // Cancel fork/clone
-  // OR
+  if (event.position === "before") return { cancel: true }; // Cancel the fork
   return { skipConversationRestore: true }; // Reserved for future conversation restore control
 });
 ```
@@ -595,15 +591,14 @@ Do cleanup work in `session_shutdown`, then reestablish any in-memory state in `
 
 Fired on compaction. See [compaction.md](compaction.md) for details.
 
-```typescript
+```typescript check extension
 volt.on("session_before_compact", async (event, ctx) => {
   const { preparation, branchEntries, customInstructions, reason, willRetry, signal } = event;
 
   // reason - "manual" (/compact), "threshold", or "overflow"
   // willRetry - whether the interrupted turn resumes after compaction
 
-  // Cancel:
-  return { cancel: true };
+  if (signal.aborted) return { cancel: true };
 
   // Custom summary:
   return {
@@ -629,12 +624,11 @@ Custom compaction and tree-summary results are validated and owned before Volt m
 
 Fired on `/tree` navigation. See [Sessions](sessions.md) for tree navigation concepts.
 
-```typescript
+```typescript check extension
 volt.on("session_before_tree", async (event, ctx) => {
   const { preparation, signal } = event;
-  return { cancel: true };
-  // OR provide custom summary:
-  return { summary: { summary: "...", details: {} } };
+  if (signal.aborted) return { cancel: true };
+  if (preparation.userWantsSummary) return { summary: { summary: "...", details: {} } };
 });
 
 volt.on("session_tree", async (event, ctx) => {
@@ -648,7 +642,7 @@ Each `session_compact` and `session_tree` handler receives its own copy of the e
 
 `activate` reaches an extension when it starts running in a conversation, before its `session_start`: `reason` is `"startup"` (the session started), `"enable"` (it was enabled while the session runs), or `"reload"`. `deactivate` reaches it after its `session_shutdown` when it stops: `"disable"` or `"reload"`. Each reaches only the extension starting or stopping. After `deactivate`, everything the extension contributed is removed (see [Enabling and disabling](#enabling-and-disabling)).
 
-```typescript
+```typescript check extension
 volt.on("activate", (event) => {
   // event.reason - "startup" | "enable" | "reload"
 });
@@ -665,7 +659,7 @@ A session in a daemon worker (every session of the interactive TUI, and every se
 
 Session writes from this handler (`volt.appendEntry()`, `volt.setLabel()`, `volt.setSessionName()`) commit like any other: the session is disposed only after the handlers finish. They throw once the session has lost its log because a write could not be confirmed as saved; nothing can be saved after that. Save durable state when it changes rather than only at shutdown, and rebuild in-memory state in `session_start`.
 
-```typescript
+```typescript check extension
 volt.on("session_shutdown", async (event, ctx) => {
   // event.reason - "quit" | "reload" | "new" | "resume" | "fork"
   // event.targetSessionRef - the session the client moved to, for "new" | "resume" | "fork"
@@ -681,7 +675,7 @@ Every `agent_start`, `agent_end`, `turn_start`, `turn_end`, `message_start`, `me
 
 Fired after user submits prompt, before agent loop. Can inject a message and/or modify the system prompt.
 
-```typescript
+```typescript check extension
 volt.on("before_agent_start", async (event, ctx) => {
   // event.prompt - user's prompt text
   // event.images - attached images (if any)
@@ -718,7 +712,7 @@ Inside `before_agent_start`, `event.systemPrompt` and `ctx.getSystemPrompt()` bo
 
 Fired once per user prompt.
 
-```typescript
+```typescript check extension
 volt.on("agent_start", async (_event, ctx) => {});
 
 volt.on("agent_end", async (event, ctx) => {
@@ -730,7 +724,7 @@ volt.on("agent_end", async (event, ctx) => {
 
 Fired for each turn (one LLM response + tool calls).
 
-```typescript
+```typescript check extension
 volt.on("turn_start", async (event, ctx) => {
   // event.turnIndex, event.timestamp
 });
@@ -748,7 +742,7 @@ Fired for message lifecycle updates.
 - `message_update` fires for assistant streaming updates. A handler slower than the stream receives fewer updates: the deltas that queued for one block while it ran arrive combined in one `assistantMessageEvent`.
 - `message_end` handlers can return `{ message }` to replace the finalized message. The replacement must keep the same `role` and satisfy the [JSON data boundary](#json-data-boundary). An invalid replacement fails message preparation before it commits. A custom message's replacement cannot change its `customType` to one of the host's message types (`work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, or `volt-plan-execution`), and the host's own messages commit as the host sent them: a handler can pass one through unchanged, but Volt refuses any other replacement. Volt reports the handler's error and keeps the message as it was.
 
-```typescript
+```typescript check extension
 volt.on("message_start", async (event, ctx) => {
   // event.message
 });
@@ -786,7 +780,7 @@ In parallel tool mode:
 - `tool_execution_end` is emitted in tool completion order after each tool is finalized
 - final `toolResult` message events are still emitted later in assistant source order
 
-```typescript
+```typescript check extension
 volt.on("tool_execution_start", async (event, ctx) => {
   // event.toolCallId, event.toolName, event.args
 });
@@ -806,10 +800,10 @@ Fired before each LLM call. Modify messages non-destructively. See [Session Form
 
 The hook shapes a request's view of the conversation; it is not a redaction boundary. Compaction's native request passes through it, but its chunked fallback, user-message record and file lists are built from the saved session (see [Summary Format](compaction.md#summary-format)).
 
-```typescript
+```typescript check extension
 volt.on("context", async (event, ctx) => {
   // event.messages - deep copy, safe to modify
-  const filtered = event.messages.filter(m => !shouldPrune(m));
+  const filtered = event.messages.filter(m => m.role !== "custom" || m.customType !== "debug");
   return { messages: filtered };
 });
 ```
@@ -820,7 +814,7 @@ Fired after the provider-specific payload is built, right before the request is 
 
 This hook can rewrite provider-level system instructions or remove them entirely. Those payload-level changes are not reflected by `ctx.getSystemPrompt()`, which reports Volt's system prompt string rather than the final serialized provider payload.
 
-```typescript
+```typescript check extension
 volt.on("before_provider_request", (event, ctx) => {
   console.log(JSON.stringify(event.payload, null, 2));
 
@@ -835,7 +829,7 @@ This is mainly useful for debugging provider serialization and cache behavior.
 
 Fired after an HTTP response is received and before its stream body is consumed. Handlers run in extension load order.
 
-```typescript
+```typescript check extension
 volt.on("after_provider_response", (event, ctx) => {
   // event.status - HTTP status code
   // event.headers - normalized response headers
@@ -853,7 +847,7 @@ Header availability depends on provider and transport. Providers that abstract H
 
 Fired when the model changes via `/model` command, model cycling (`Ctrl+P`), or session restore.
 
-```typescript
+```typescript check extension
 volt.on("model_select", async (event, ctx) => {
   // event.model - newly selected model
   // event.previousModel - previous model (undefined if first selection)
@@ -874,7 +868,7 @@ Use this to update UI (status items, panels) or perform model-specific initializ
 
 Fired when the thinking level changes. This is notification-only; handler return values are ignored.
 
-```typescript
+```typescript check extension
 volt.on("thinking_level_select", async (event, ctx) => {
   // event.level - newly selected thinking level
   // event.previousLevel - previous thinking level
@@ -905,7 +899,7 @@ Behavior guarantees:
 - No re-validation is performed after your mutation
 - Return values from `tool_call` only control blocking via `{ block: true, reason?: string }`
 
-```typescript
+```typescript check extension
 import { isToolCallEventType } from "@hansjm10/volt-coding-agent";
 
 volt.on("tool_call", async (event, ctx) => {
@@ -934,7 +928,7 @@ volt.on("tool_call", async (event, ctx) => {
 
 `volt.on("tool_call", handler)` and `volt.on("tool_result", handler)` return a host-owned `PolicyRegistration` handle. Call the handle to remove that registration, `handle.update(nextHandler)` to replace its callback without changing order, or `handle.invalidate()` after changing state captured by its callback:
 
-```typescript
+```typescript check extension
 let denyReads = false;
 const policy = volt.on("tool_call", (event) => {
   if (denyReads && event.toolName === "read") return { block: true };
@@ -952,18 +946,14 @@ These revisions protect managed reads and optional context, not arbitrary Node a
 
 #### Typing custom tool input
 
-Custom tools should export their input type:
+Export the input type derived from the tool's schema. Pass it to `isToolCallEventType` explicitly. Other extensions can import that type instead of redefining the schema:
 
-```typescript
-// my-extension.ts
-export type MyToolInput = Static<typeof myToolSchema>;
-```
-
-Use `isToolCallEventType` with explicit type parameters:
-
-```typescript
+```typescript check extension
 import { isToolCallEventType } from "@hansjm10/volt-coding-agent";
-import type { MyToolInput } from "my-extension";
+import { type Static, Type } from "typebox";
+
+const myToolSchema = Type.Object({ action: Type.String() });
+export type MyToolInput = Static<typeof myToolSchema>;
 
 volt.on("tool_call", (event) => {
   if (isToolCallEventType<"my_tool", MyToolInput>("my_tool", event)) {
@@ -987,7 +977,7 @@ In parallel tool mode, `tool_result` and `tool_execution_end` may interleave in 
 
 Use `ctx.signal` for nested async work inside the handler. This lets Esc cancel model calls, `fetch()`, and other abort-aware operations started by the extension.
 
-```typescript
+```typescript check extension
 import { isBashToolResult } from "@hansjm10/volt-coding-agent";
 
 volt.on("tool_result", async (event, ctx) => {
@@ -1005,7 +995,7 @@ volt.on("tool_result", async (event, ctx) => {
   });
 
   // Modify result:
-  return { content: [...], details: {...}, isError: false };
+  if (response.ok) return { content: [{ type: "text", text: await response.text() }] };
 });
 ```
 
@@ -1015,7 +1005,7 @@ volt.on("tool_result", async (event, ctx) => {
 
 Fired when the user runs a shell command with `!` or `!!`: the TUI's `!` and `!!`, and an RPC client's `bash` intent. It runs in the host, for every client alike (paired devices cannot run shell commands). **Can intercept:** return the result to record it as given, or the operations the command runs with; otherwise it runs in the local shell, and the live `bash` value shows it to clients until its entry commits.
 
-```typescript
+```typescript check extension
 import { createLocalBashOperations } from "@hansjm10/volt-coding-agent";
 
 volt.on("user_bash", (event, ctx) => {
@@ -1024,7 +1014,7 @@ volt.on("user_bash", (event, ctx) => {
   // event.cwd - working directory
 
   // Option 1: Provide custom operations (e.g., SSH)
-  return { operations: remoteBashOps };
+  // return { operations: remoteBashOps };
 
   // Option 2: Wrap volt's built-in local bash backend
   const local = createLocalBashOperations();
@@ -1037,7 +1027,7 @@ volt.on("user_bash", (event, ctx) => {
   };
 
   // Option 3: Full replacement - return result directly
-  return { result: { output: "...", exitCode: 0, cancelled: false, truncated: false } };
+  // return { result: { output: "...", exitCode: 0, cancelled: false, truncated: false } };
 });
 ```
 
@@ -1054,7 +1044,7 @@ Fired when user input is received, after extension commands are checked but befo
 4. If not handled: prompt templates (`/template`) expanded to template content
 5. Agent processing begins (`before_agent_start`, etc.)
 
-```typescript
+```typescript check extension
 volt.on("input", async (event, ctx) => {
   // event.text - raw input (before skill/template expansion)
   // event.images - a copy of the attached images, if any; only a transform result changes them
@@ -1124,12 +1114,14 @@ A read-only view of the session's log. It holds committed entries only: an entry
 
 For `tool_call`, the view includes the assistant message that requested the tool. In parallel tool execution mode it is still not guaranteed to include sibling tool results from the same assistant message.
 
-```typescript
+```typescript check context
 ctx.sessionManager.getEntries()       // All entries
 ctx.sessionManager.getBranch()        // Current branch
-ctx.sessionManager.getLeafId()        // Current leaf entry ID
-ctx.sessionManager.getEntry(id)       // One entry
-ctx.sessionManager.getLabel(id)       // An entry's label
+const id = ctx.sessionManager.getLeafId(); // Current leaf entry ID
+if (id) {
+  ctx.sessionManager.getEntry(id)     // One entry
+  ctx.sessionManager.getLabel(id)     // An entry's label
+}
 ctx.sessionManager.getTree()          // The session tree
 ctx.sessionManager.getSessionName()   // The session's display name
 ctx.sessionManager.getSessionRef()    // Persisted reference, or undefined in memory
@@ -1141,8 +1133,9 @@ The view also has `getCwd()`, `getSessionDir()`, `getSessionId()`, `getLeafEntry
 
 Access to models and API keys. Make model calls through `ctx.modelRegistry.client`, which resolves each request's credentials:
 
-```typescript
-const response = await ctx.modelRegistry.client.complete(ctx.model!, {
+```typescript check context
+if (!ctx.model) throw new Error("No active model");
+const response = await ctx.modelRegistry.client.complete(ctx.model, {
   messages: [{ role: "user", content: "Summarize this", timestamp: Date.now() }],
 }, { signal: ctx.signal });
 ```
@@ -1161,7 +1154,7 @@ It is usually `undefined` in idle or non-turn contexts such as session events an
 
 Command handlers get a different, always-defined signal tied to the session rather than the agent turn. See [ExtensionCommandContext](#extensioncommandcontext).
 
-```typescript
+```typescript check extension
 volt.on("tool_result", async (event, ctx) => {
   const response = await fetch("https://example.com/api", {
     method: "POST",
@@ -1169,8 +1162,7 @@ volt.on("tool_result", async (event, ctx) => {
     signal: ctx.signal,
   });
 
-  const data = await response.json();
-  return { details: data };
+  return { details: { status: response.status } };
 });
 ```
 
@@ -1189,11 +1181,11 @@ Request a graceful shutdown of the client the call runs for: the client whose co
 
 Available in all contexts (event handlers, tools, commands, shortcuts).
 
-```typescript
-volt.on("tool_call", (event, ctx) => {
-  if (isFatal(event.input)) {
+```typescript check extension
+volt.registerCommand("quit-client", {
+  handler: async (_args, ctx) => {
     ctx.shutdown();
-  }
+  },
 });
 ```
 
@@ -1201,9 +1193,9 @@ volt.on("tool_call", (event, ctx) => {
 
 Returns current context usage for the active model. Uses last assistant usage when available, then estimates tokens for trailing messages.
 
-```typescript
+```typescript check context
 const usage = ctx.getContextUsage();
-if (usage && usage.tokens > 100_000) {
+if (usage?.tokens != null && usage.tokens > 100_000) {
   // ...
 }
 ```
@@ -1212,7 +1204,7 @@ if (usage && usage.tokens > 100_000) {
 
 Trigger compaction without awaiting completion. Use `onComplete` and `onError` for follow-up actions.
 
-```typescript
+```typescript check context
 ctx.compact({
   customInstructions: "Focus on recent changes",
   onComplete: (result) => {
@@ -1233,7 +1225,7 @@ Returns Volt's current system prompt string.
 - It does not include `before_provider_request` payload rewrites.
 - If later-loaded extensions run after yours, they can still change what is ultimately sent.
 
-```typescript
+```typescript check extension
 volt.on("before_agent_start", (event, ctx) => {
   const prompt = ctx.getSystemPrompt();
   console.log(`System prompt length: ${prompt.length}`);
@@ -1248,13 +1240,13 @@ Starts background work of a kind the extension registered with [`volt.registerWo
 
 Runs agents as work of the conversation: each run is a `subagent` item every client shows in its work list and subagent tree, with the child's conversation to open. Starting one needs the [`exec` permission](#permissions), since the child runs the conversation's tools; it runs under the conversation's tool policy, never a wider one.
 
-```typescript
+```typescript check extension
 volt.registerCommand("fix-issue", {
   handler: async (args, ctx) => {
     const run = await ctx.subagents.start({
       agent: "general",
       task: `Fix issue #${args} and open a pull request.`,
-      cwd: checkoutPath, // optional
+      cwd: ctx.cwd, // optional; defaults to the current directory
       limits: { maxTurns: 60, maxTotalCostUsd: 5, maxDurationMs: 3_600_000 },
     });
     const result = await run.ended; // { status, output?, error?, usage: { tokens, cost } }
@@ -1276,7 +1268,7 @@ A panel or work detail of the extension may open or cancel the runs it started (
 
 The [managed worktrees](daemon.md#git-worktrees) of the repository the conversation works in, so that each subagent can work in a checkout of its own. That is the Git repository holding the conversation's working directory, or, for a conversation in a managed worktree, the one the worktree was created from: in a workspace that holds several repositories, a conversation sees only its own repository's worktrees. Available in a conversation the daemon hosts (every interactive Volt conversation); elsewhere (`volt -p`, `--mode rpc`, the SDK) both methods reject.
 
-```typescript
+```typescript check context
 const existing = (await ctx.worktrees.list()).find((worktree) => worktree.id === "issue-12");
 if (existing && !existing.available) {
   throw new Error("issue-12 is archived; resume its session to restore it, or choose a new worktree name.");
@@ -1300,7 +1292,8 @@ The daemon's retention and removal rules apply to these worktrees as to any othe
 
 Runs reviews as `/review` does: each is the conversation's `review` work, on the standard review or an engine the conversation's extensions [registered](#voltregisterreviewenginename-engine), and ends with the same run record, which `/work` and the findings conversation open. Starting, posting, and recording outcomes need the `exec` permission. An extension acts only on the reviews it started: it cancels them, posts them, and records what became of their findings; disabling or reloading it cancels the ones still starting or running. A finding discussion starts no reviews: what a review records there belongs to the source review, so `start` rejects.
 
-```typescript
+```typescript check context
+const previous = await ctx.reviews.result("previous-run-id"); // optional, for a follow-up review
 const review = await ctx.reviews.start({
   target: { kind: "pr", number: 123 }, // or uncommitted, branch, branch_uncommitted, commit
   engine: "standard",                  // or an id from ctx.reviews.engines()
@@ -1336,9 +1329,14 @@ Command handlers receive `ExtensionCommandContext`, which extends `ExtensionCont
 
 Who invoked the command (`CommandInvoker`): `"local"` for a client in the host's trust domain (the TUI, a stdio RPC client, the SDK, a print run), `"remote"` for a paired remote device, or for an invoking client the host no longer knows. A command run from text the model wrote, such as a subagent's task, is not one a user typed: it reads `"remote"` when a client's turn started it, and `"local"` when a run of the host's own did (a print run, the SDK, or queued input the host replays). Gate what only a user at the host may do on `"local"` and a confirmation the user answers (`ctx.hasUI` and `ctx.ui.confirm`). A command that gives a model a shell should do so only this way (a [review engine](#voltregisterreviewenginename-engine) uses a `localOnly` parameter instead):
 
-```typescript
-if (ctx.invokedBy !== "local") return ctx.ui.notify("Running commands is only available from a local client.", "error");
-if (!ctx.hasUI || !(await ctx.ui.confirm("Allow commands?", "Verifiers will run commands.", { signal: ctx.signal }))) return;
+```typescript check extension
+volt.registerCommand("verify", {
+  handler: async (_args, ctx) => {
+    if (ctx.invokedBy !== "local") return ctx.ui.notify("Running commands is only available from a local client.", "error");
+    if (!ctx.hasUI || !(await ctx.ui.confirm("Allow commands?", "Verifiers will run commands.", { signal: ctx.signal }))) return;
+    // Start verification only after local confirmation.
+  },
+});
 ```
 
 ### ctx.signal (commands)
@@ -1347,7 +1345,7 @@ In a command handler, `ctx.signal` is always defined. It is aborted when the com
 
 After the session loses its log, volt stops waiting for the command, cancels the session's other work, and ends the session (`session_shutdown` with reason `"quit"`); the user reopens it with `/resume`. Nothing the command does afterwards can be saved. Pass the signal to long-running work and dialogs so the command ends promptly:
 
-```typescript
+```typescript check extension
 volt.registerCommand("deploy", {
   handler: async (args, ctx) => {
     const target = await ctx.ui.select("Deploy to", ["staging", "production"], { signal: ctx.signal });
@@ -1363,7 +1361,7 @@ After `ctx.newSession()`, `ctx.fork()`, or `ctx.switchSession()`, use the signal
 
 Returns the base inputs Volt currently uses to build the system prompt.
 
-```typescript
+```typescript check command
 const options = ctx.getSystemPromptOptions();
 const contextPaths = options.contextFiles?.map((file) => file.path) ?? [];
 ```
@@ -1376,7 +1374,7 @@ This reports the current base prompt inputs. It does not include per-turn `befor
 
 Wait for the agent to finish streaming:
 
-```typescript
+```typescript check extension
 volt.registerCommand("my-cmd", {
   handler: async (args, ctx) => {
     await ctx.waitForIdle();
@@ -1389,7 +1387,7 @@ volt.registerCommand("my-cmd", {
 
 Create a new session and move the client whose command called it there (see [Session changes: lifecycle and footguns](#session-changes-lifecycle-and-footguns)). The result carries the new session's id:
 
-```typescript
+```typescript check command
 const parentSessionRef = ctx.sessionManager.getSessionRef();
 const kickoff = "Continue in the new session";
 
@@ -1434,7 +1432,7 @@ Result (`SessionIntentResult`), the same for `fork()` and `switchSession()`:
 
 Fork from a specific entry, creating a new persisted session:
 
-```typescript
+```typescript check command
 const result = await ctx.fork("entry-id-123", {
   withSession: async (ctx) => {
     // Use only the forked session's ctx here.
@@ -1462,7 +1460,7 @@ Options:
 
 Navigate to a different point in the session tree:
 
-```typescript
+```typescript check command
 const result = await ctx.navigateTree("entry-id-456", {
   summarize: true,
   customInstructions: "Focus on error handling changes",
@@ -1483,8 +1481,11 @@ Navigating to a user message moves to before it; its text goes into the invoking
 
 Switch to a persisted session by `SessionReference`:
 
-```typescript
-// Obtain sessionRef from SessionManager.list(), search(), or getSessionRef().
+```typescript check command
+import { SessionManager } from "@hansjm10/volt-coding-agent";
+
+const sessionRef = (await SessionManager.list(ctx.cwd)).find(s => s.id !== ctx.sessionManager.getSessionId())?.ref;
+if (!sessionRef) throw new Error("No other saved session");
 const result = await ctx.switchSession(sessionRef, {
   withSession: async (ctx) => {
     await ctx.sendUserMessage("Resume work in this session");
@@ -1502,7 +1503,7 @@ When the session's working directory no longer exists, the invoking client is as
 
 `SessionManager.list()` and `listAll()` read materialized SQLite summaries; `search()` scans extracted searchable text one session at a time. All return `SessionInfo` objects whose `ref` field can be passed directly to `ctx.switchSession()`:
 
-```typescript
+```typescript check extension
 import { SessionManager } from "@hansjm10/volt-coding-agent";
 
 volt.registerCommand("switch", {
@@ -1555,7 +1556,7 @@ Lifecycle and footguns:
 
 Safe pattern:
 
-```typescript
+```typescript check extension
 volt.registerCommand("handoff", {
   handler: async (_args, ctx) => {
     const kickoff = "Continue from the new session";
@@ -1570,7 +1571,7 @@ volt.registerCommand("handoff", {
 
 Unsafe pattern:
 
-```typescript
+```typescript check extension
 volt.registerCommand("handoff", {
   handler: async (_args, ctx) => {
     const oldSessionManager = ctx.sessionManager;
@@ -1589,7 +1590,7 @@ volt.registerCommand("handoff", {
 
 Run the same reload flow as `/reload`.
 
-```typescript
+```typescript check extension
 volt.registerCommand("reload-runtime", {
   description: "Reload extensions, skills, prompts, and themes",
   handler: async (_args, ctx) => {
@@ -1613,7 +1614,7 @@ Tools run with `ExtensionContext`, so they cannot call `ctx.reload()` directly. 
 
 Example tool the LLM can call to trigger reload:
 
-```typescript
+```typescript check
 import type { ExtensionAPI } from "@hansjm10/volt-coding-agent";
 import { Type } from "typebox";
 
@@ -1661,7 +1662,7 @@ Use `promptSnippet` to opt a custom tool into a one-line entry in `Available too
 
 See [dynamic-tools.ts](../examples/extensions/dynamic-tools.ts) for a full example.
 
-```typescript
+```typescript check extension
 import { Type } from "typebox";
 import { StringEnum } from "@hansjm10/volt-ai";
 
@@ -1675,12 +1676,7 @@ volt.registerTool({
     action: StringEnum(["list", "add"] as const),
     text: Type.Optional(Type.String()),
   }),
-  prepareArguments(args) {
-    // Optional compatibility shim. Runs before schema validation.
-    // Return the current schema shape, for example to fold legacy fields
-    // into the modern parameter object.
-    return args;
-  },
+  // Optional: prepareArguments can normalize input before schema validation (see Tool Definition).
 
   async execute(toolCallId, params, signal, onUpdate, ctx) {
     // Stream progress
@@ -1703,12 +1699,12 @@ volt.registerTool({
 
 Inject a custom message into the session. `details` must satisfy the [JSON data boundary](#json-data-boundary). Invalid data is rejected before the message enters agent state, persistence, or publication.
 
-```typescript
+```typescript check extension
 volt.sendMessage({
   customType: "my-extension",
   content: "Message text",
   display: true,
-  details: { ... },
+  details: { source: "example" },
 }, {
   triggerTurn: true,
   deliverAs: "steer",
@@ -1728,14 +1724,16 @@ A message queued with `"steer"` or `"followUp"` while the agent streams, or sent
 
 Send a user message to the agent. Unlike `sendMessage()` which sends custom messages, this sends an actual user message that appears as if typed by the user. Always triggers a turn.
 
-```typescript
+```typescript check extension
+import { readFile } from "node:fs/promises";
+
 // Simple text message
 volt.sendUserMessage("What is 2+2?");
 
 // With content array (text + images)
 volt.sendUserMessage([
   { type: "text", text: "Describe this image:" },
-  { type: "image", source: { type: "base64", mediaType: "image/png", data: "..." } },
+  { type: "image", data: await readFile("image.png", "base64"), mimeType: "image/png" },
 ]);
 
 // During streaming - must specify delivery mode
@@ -1756,7 +1754,7 @@ See [send-user-message.ts](../examples/extensions/send-user-message.ts) for a co
 
 Persist extension state (does NOT participate in LLM context). Resolves after the entry commits. The host keeps the `volt.review.` types for its own review records (`volt.review.run` and its siblings): `appendEntry` rejects them, and so does the writer `ctx.newSession({ setup })` gives you. Use a type of your own.
 
-```typescript
+```typescript check extension
 await volt.appendEntry("my-state", { count: 42 }); // Plain JSON data; omit absent properties
 
 // Restore on reload
@@ -1773,7 +1771,7 @@ volt.on("session_start", async (_event, ctx) => {
 
 Set the session display name (shown in session selector instead of first message). Resolves after the name commits.
 
-```typescript
+```typescript check extension
 await volt.setSessionName("Refactor auth module");
 ```
 
@@ -1781,7 +1779,7 @@ await volt.setSessionName("Refactor auth module");
 
 Get the current session name, if set.
 
-```typescript
+```typescript check extension
 const name = volt.getSessionName();
 if (name) {
   console.log(`Session: ${name}`);
@@ -1792,7 +1790,10 @@ if (name) {
 
 Set or clear a label on an entry. Labels are user-defined markers for bookmarking and navigation (shown in `/tree` selector). Resolves after the label commits.
 
-```typescript
+```typescript check context
+const entryId = ctx.sessionManager.getLeafId();
+if (!entryId) throw new Error("Empty session");
+
 // Set a label
 await volt.setLabel(entryId, "checkpoint-before-refactor");
 
@@ -1813,7 +1814,7 @@ Clients invoke the command as the intent `extension.command.<id>.<name>`, where 
 
 Commands are local-only by default. Set `remoteSafe: true` only after auditing the handler and its argument-completion callback for invocation by a paired remote client:
 
-```typescript
+```typescript check extension
 volt.registerCommand("status", {
   description: "Show sanitized project status",
   remoteSafe: true,
@@ -1829,7 +1830,7 @@ The user can also make a command remote-safe that its extension did not mark, in
 
 If multiple extensions register the same command name, volt keeps them all: the first in load order is `/review`, and each later one is `/<id>:review` under its extension's manifest id.
 
-```typescript
+```typescript check extension
 volt.registerCommand("stats", {
   description: "Show session statistics",
   handler: async (args, ctx) => {
@@ -1841,7 +1842,7 @@ volt.registerCommand("stats", {
 
 Optional: add argument auto-completion for `/command ...`. `getArgumentCompletions` returns items `{ value, label?, description? }` (`ExtensionCompletionItem`), or `null` for none, and may be async:
 
-```typescript
+```typescript check extension
 volt.registerCommand("deploy", {
   description: "Deploy to an environment",
   getArgumentCompletions: (prefix) => {
@@ -1872,7 +1873,7 @@ For an operation with typed input that UI actions, forms, and shortcuts invoke, 
 Get the slash commands available for invocation via `prompt` in the current session. Includes extension commands, prompt templates, and skill commands.
 The list has the order of the dynamic intents the `intents` query lists: extensions first, then templates, then skills.
 
-```typescript
+```typescript check extension
 const commands = volt.getCommands();
 const bySource = commands.filter((command) => command.source === "extension");
 const userScoped = commands.filter((command) => command.sourceInfo.scope === "user");
@@ -1905,23 +1906,25 @@ mode and would not execute if sent via `prompt`.
 
 Register a kind of background work. Its work is recorded in the conversation log, so every client (the TUI, RPC, and paired devices) sees it with its title, progress, and outcome, and can cancel it. Start work with [`ctx.startWork()`](#ctxstartworkkind-options-run):
 
-```typescript
-volt.registerWorkKind("scan", { delivery: "message" });
+```typescript check extension
+function registerScan(scan: (signal: AbortSignal) => Promise<string[]>) {
+  volt.registerWorkKind("scan", { delivery: "message" });
 
-volt.registerCommand("scan", {
-  handler: async (_args, ctx) => {
-    await ctx.startWork("scan", { title: "Scan dependencies", input: { root: "." } }, async (work) => {
-      work.checkpoint({ text: "Resolving", steps: [{ key: "resolve", label: "Resolve", status: "active" }] });
-      const found = await scan(work.signal); // stop when the signal aborts
-      work.output(found.join("\n"));
-      return {
-        outcome: "completed",
-        result: { summary: `${found.length} outdated packages` },
-        notice: `Outdated packages:\n${found.join("\n")}`,
-      };
-    });
-  },
-});
+  volt.registerCommand("scan", {
+    handler: async (_args, ctx) => {
+      await ctx.startWork("scan", { title: "Scan dependencies", input: { root: "." } }, async (work) => {
+        work.checkpoint({ text: "Resolving", steps: [{ key: "resolve", label: "Resolve", status: "active" }] });
+        const found = await scan(work.signal); // stop when the signal aborts
+        work.output(found.join("\n"));
+        return {
+          outcome: "completed",
+          result: { summary: `${found.length} outdated packages` },
+          notice: `Outdated packages:\n${found.join("\n")}`,
+        };
+      });
+    },
+  });
+}
 ```
 
 The kind's id is `ext:<id>/<name>`, where `<id>` is the extension's manifest id. `name` is at most 64 lowercase letters, digits, `-`, and `_`, starting with a letter or digit. An extension registers at most 16 kinds.
@@ -1949,28 +1952,32 @@ Reloading the extensions removes their kinds: `/reload` is refused while work ru
 
 Register a review engine: `/review` can run a review on it. The host resolves what is reviewed (a snapshot of the uncommitted changes, a branch, a pull request's code, or a commit) and starts the review as `review` work, so it shows in the job list and `/work` like any review. Your `run(ctx)` reviews the snapshot with passes of its own and submits a result; the host validates it, builds the findings, and writes the run's record. The review opens into the same findings conversation (acknowledge, fix, discuss, publish a pull request review) as the built-in pipeline's.
 
-```typescript
-volt.registerReviewEngine("swarm", {
-  label: "Swarm",
-  description: "Many reviewers, clustered, each cluster verified twice.",
-  cost: "Much slower and costlier than the standard review.",
-  targets: ["uncommitted", "branch", "branch_uncommitted", "commit", "pr"],
-  parameters: {
-    type: "object",
-    properties: {
-      workers: { type: "integer", minimum: 1, maximum: 32, default: 30 },
-      exec: { type: "boolean", default: false, description: "Let verifiers run commands." },
+```typescript check extension
+import type { ReviewEngineResult } from "@hansjm10/volt-coding-agent";
+
+function registerSwarm(review: (diff: string, signal: AbortSignal) => Promise<ReviewEngineResult>) {
+  volt.registerReviewEngine("swarm", {
+    label: "Swarm",
+    description: "Many reviewers, clustered, each cluster verified twice.",
+    cost: "Much slower and costlier than the standard review.",
+    targets: ["uncommitted", "branch", "branch_uncommitted", "commit", "pr"],
+    parameters: {
+      type: "object",
+      properties: {
+        workers: { type: "integer", minimum: 1, maximum: 32, default: 30 },
+        exec: { type: "boolean", default: false, description: "Let verifiers run commands." },
+      },
     },
-  },
-  localOnly: ["exec"],
-  async run(ctx) {
-    const files = ctx.changedFiles(); // paths, hunk ids and sizes; no patch text
-    const pass = ctx.pass(); // one per independent pass
-    const diff = pass.diff(files.flatMap((file) => file.hunks.map((hunk) => hunk.id)), 200_000);
-    // ... give diff.text (or pass.tools()) to your reviewers, then:
-    await ctx.submit({ candidates: { summary, candidates, limitations: [] }, verification });
-  },
-});
+    localOnly: ["exec"],
+    async run(ctx) {
+      const files = ctx.changedFiles(); // paths, hunk ids and sizes; no patch text
+      const pass = ctx.pass(); // one per independent pass
+      const diff = pass.diff(files.flatMap((file) => file.hunks.map((hunk) => hunk.id)), 200_000);
+      // Pass the diff to your reviewers and submit their candidates and verification.
+      await ctx.submit(await review(diff.text, ctx.signal));
+    },
+  });
+}
 ```
 
 Register engines in the factory. A paired device can learn which engines a workspace offers before it opens a conversation there ([daemon.md](daemon.md#extension-inventories)), but only those registered as the factory runs: an engine registered later, such as in `session_start`, is offered to it only once a conversation is open.
@@ -2026,7 +2033,7 @@ References are repository-relative. Empty, dot, parent, NUL, encoded slash, malf
 
 The package exports `ReviewPath`, `reviewPathFromBytes`, `reviewPathBytes`, `reviewPathFromUtf8`, `reviewPathToUtf8`, `normalizeReviewPath`, and `formatReviewPath`:
 
-```typescript
+```typescript check
 import { formatReviewPath, reviewPathFromUtf8, reviewPathToUtf8 } from "@hansjm10/volt-coding-agent";
 
 const reference = reviewPathFromUtf8("src/100%.ts"); // src/100%25.ts
@@ -2046,15 +2053,15 @@ Register how custom messages of `customType` look on every client: a pure, synch
 
 Register an intent: an operation every client can invoke by name, from a panel's actions and forms, a shortcut, or a protocol frame. `name` is a letter or digit, then at most 63 letters, digits, `_`, and `-`; the call returns the intent's full name, `extension.intent.<manifest id>.<name>`. An extension registers at most 64 intents.
 
-```typescript
+```typescript check extension
 import { Type } from "typebox";
 
 const deploy = volt.registerIntent("deploy", {
   label: "Deploy",
   description: "Deploy the current branch",
-  input: Type.Object({ target: Type.String(), dryRun: Type.Optional(Type.Boolean()) }),
+  input: Type.Object({ target: Type.Optional(Type.String()), dryRun: Type.Optional(Type.Boolean()) }),
   handler: async (input, ctx) => {
-    ctx.ui.notify(`Deploying to ${input.target}`);
+    ctx.ui.notify(`Deploying to ${input.target ?? "staging"}`);
   },
 });
 ```
@@ -2065,8 +2072,8 @@ The host checks the input against `input` (an object schema; no fields when omit
 
 Map a key to one of the extension's intents or commands: a name `registerIntent` returned, an `extension.command.<manifest id>.<name>`, or the bare name of one of its intents. Pressing the key invokes the intent with no input. See [keybindings.md](keybindings.md) for the key format.
 
-```typescript
-volt.registerShortcut("ctrl+shift+f", { description: "Deploy", intent: deploy });
+```typescript check extension
+volt.registerShortcut("ctrl+shift+f", { description: "Deploy", intent: "deploy" });
 ```
 
 The key is a default: the TUI adds an entry named after the intent to its keybinding table, so users rebind it in `keybindings.json` (`"extension.intent.my-ext.deploy": "ctrl+alt+d"`). A key reserved by a built-in action is skipped with a warning.
@@ -2075,21 +2082,23 @@ The key is a default: the TUI adds an entry named after the intent to its keybin
 
 Complete editor tokens that start with `trigger` (1 to 8 characters without whitespace). Every client asks for completions with the `editor_completions` query; the first provider whose trigger starts the token before the cursor and answers with items wins. The host waits at most one second for the providers, keeps at most 50 items, and removes terminal controls from their text. Providers are local-only by default; `remote: true` lets paired devices ask. An extension registers at most 8.
 
-```typescript
-volt.registerCompletionProvider("issues", {
-  trigger: "#",
-  complete: async ({ query, signal }) => {
-    const issues = await searchIssues(query, signal);
-    return issues.map((issue) => ({ value: `#${issue.number}`, description: issue.title }));
-  },
-});
+```typescript check extension
+function registerIssues(searchIssues: (query: string, signal: AbortSignal) => Promise<{ number: number; title: string }[]>) {
+  volt.registerCompletionProvider("issues", {
+    trigger: "#",
+    complete: async ({ query, signal }) => {
+      const issues = await searchIssues(query, signal);
+      return issues.map((issue) => ({ value: `#${issue.number}`, description: issue.title }));
+    },
+  });
+}
 ```
 
 ### volt.registerFlag(name, options)
 
 Register a CLI flag.
 
-```typescript
+```typescript check extension
 volt.registerFlag("focus-mode", {
   description: "Start in focus mode",
   type: "boolean",
@@ -2108,8 +2117,8 @@ An interactive TUI passes its flag values to the daemon worker that runs its ses
 
 Execute a shell command. Needs the `exec` [permission](#permissions).
 
-```typescript
-const result = await volt.exec("git", ["status"], { signal, timeout: 5000 });
+```typescript check context
+const result = await volt.exec("git", ["status"], { signal: ctx.signal, timeout: 5000 });
 // result.stdout, result.stderr, result.code, result.killed
 ```
 
@@ -2119,7 +2128,7 @@ Each of `stdout` and `stderr` keeps at most `maxOutputBytes` bytes (default 10 M
 
 Manage active tools. This works for both built-in tools and dynamically registered tools. `volt.getActiveTools()` returns the active tool names as `string[]`; `volt.getAllTools()` returns metadata for all configured tools.
 
-```typescript
+```typescript check extension
 const active = volt.getActiveTools(); // ["read", "bash", ...]
 const all = volt.getAllTools();
 // all = [{
@@ -2132,7 +2141,7 @@ const all = volt.getAllTools();
 const builtinTools = all.filter((t) => t.sourceInfo.source === "builtin");
 const extensionTools = all.filter((t) => t.sourceInfo.source !== "builtin" && t.sourceInfo.source !== "sdk");
 volt.setActiveTools([...new Set([...active, "my_custom_tool"])]); // Keep current tools and enable my_custom_tool
-volt.setActiveTools(["read", "bash"]); // Switch to read-only
+volt.setActiveTools(["read", "grep"]); // Switch to read-only
 ```
 
 `volt.getAllTools()` returns `name`, `description`, `parameters`, `promptGuidelines`, and `sourceInfo`. Each `parameters`, `promptGuidelines`, and `sourceInfo` is a copy: changing it does not change the session, the schema the model is offered and arguments are validated against, the system prompt, or which tools the session treats as built-in.
@@ -2146,7 +2155,7 @@ Typical `sourceInfo.source` values:
 
 Set the current model. Returns `false` if no API key is available for the model. See [models.md](models.md) for configuring custom models.
 
-```typescript
+```typescript check context
 const model = ctx.modelRegistry.find("anthropic", "claude-sonnet-5-5");
 if (model) {
   const success = await volt.setModel(model);
@@ -2160,7 +2169,7 @@ if (model) {
 
 Get or set the thinking level. Level is clamped to model capabilities (non-reasoning models always use "off"). Changes emit `thinking_level_select`.
 
-```typescript
+```typescript check extension
 const current = volt.getThinkingLevel();  // "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
 volt.setThinkingLevel("high");
 ```
@@ -2169,9 +2178,9 @@ volt.setThinkingLevel("high");
 
 Shared event bus for communication between extensions:
 
-```typescript
-volt.events.on("my:event", (data) => { ... });
-volt.events.emit("my:event", { ... });
+```typescript check extension
+volt.events.on("my:event", (data) => console.log(data));
+volt.events.emit("my:event", { status: "done" });
 ```
 
 ### volt.registerProvider(name, config)
@@ -2182,7 +2191,7 @@ Calls made during the extension factory function are queued and applied once the
 
 If you need to discover models from a remote endpoint, prefer an async extension factory over deferring the fetch to `session_start`. volt waits for the factory before startup continues, so the registered models are available immediately, including to `volt --list-models`.
 
-```typescript
+```typescript check extension
 // Register a new provider with custom models
 volt.registerProvider("my-proxy", {
   name: "My Proxy",
@@ -2206,32 +2215,21 @@ volt.registerProvider("my-proxy", {
 volt.registerProvider("anthropic", {
   baseUrl: "https://proxy.example.com"
 });
+```
 
-// Register provider with OAuth support for /login
-volt.registerProvider("corporate-ai", {
-  baseUrl: "https://ai.corp.com",
-  api: "openai-responses",
-  models: [...],
-  oauth: {
-    name: "Corporate AI (SSO)",
-    async login(callbacks) {
-      // Custom OAuth flow
-      callbacks.onAuth({ url: "https://sso.corp.com/..." });
-      const code = await callbacks.onPrompt({ message: "Enter code:" });
-      return { refresh: code, access: code, expires: Date.now() + 3600000 };
-    },
-    async refreshToken(credentials) {
-      // Refresh logic
-      return credentials;
-    },
-    getApiKey(credentials) {
-      return credentials.access;
-    },
-    async fetchSubscriptionUsage(credentials, options) {
-      return fetchCorporateUsage(credentials.access, options?.signal);
-    }
-  }
-});
+For OAuth, pass the models and the login, refresh, and usage callbacks your service implements (see [OAuth support](custom-provider.md#oauth-support)):
+
+```typescript check extension
+import type { ProviderConfig, ProviderModelConfig } from "@hansjm10/volt-coding-agent";
+
+function registerCorporateAI(models: ProviderModelConfig[], sso: NonNullable<ProviderConfig["oauth"]>) {
+  volt.registerProvider("corporate-ai", {
+    baseUrl: "https://ai.corp.com",
+    api: "openai-responses",
+    models,
+    oauth: sso,
+  });
+}
 ```
 
 **Config options:**
@@ -2253,7 +2251,7 @@ Remove a previously registered provider and its models. Built-in models that wer
 
 Like `registerProvider`, this takes effect immediately when called after the initial load phase, so a `/reload` is not required.
 
-```typescript
+```typescript check extension
 volt.registerCommand("my-setup-teardown", {
   description: "Remove the custom proxy provider",
   handler: async (_args, _ctx) => {
@@ -2274,7 +2272,7 @@ Extensions can prepare optional repository context without running another agent
 
 Queued messages start no preparation until delivered. Accepted steering cancels current preparation; queued follow-ups do not cancel it until delivery. Tasks are revoked on abort, foreground settlement, tree navigation, reload, a session change, and when the session ends because a write could not be confirmed as saved. Retries/tool turns share a scope. Compaction and tree-summary inference do not collect preparation context. Completion never wakes the model or queues a message.
 
-```typescript
+```typescript check extension
 // Illustrative API use, not a built-in extension or default behavior.
 volt.on("request_boundary", (event, ctx) => {
   if (!event.first || !ctx.services) return;
@@ -2352,7 +2350,10 @@ Maintainer contracts: [foundation design](https://github.com/volt-hq/Volt/blob/m
 
 Extensions with state should store it in tool result `details` for proper branching support:
 
-```typescript
+```typescript check
+import type { ExtensionAPI } from "@hansjm10/volt-coding-agent";
+import { Type } from "typebox";
+
 export default function (volt: ExtensionAPI) {
   let items: string[] = [];
 
@@ -2362,7 +2363,10 @@ export default function (volt: ExtensionAPI) {
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type === "message" && entry.message.role === "toolResult") {
         if (entry.message.toolName === "my_tool") {
-          items = entry.message.details?.items ?? [];
+          const details = entry.message.details;
+          if (details && typeof details === "object" && "items" in details && Array.isArray(details.items)) {
+            items = details.items.filter(item => typeof item === "string");
+          }
         }
       }
     }
@@ -2370,7 +2374,9 @@ export default function (volt: ExtensionAPI) {
 
   volt.registerTool({
     name: "my_tool",
-    // ...
+    label: "Add item",
+    description: "Add an item to the list",
+    parameters: Type.Object({}),
     async execute(toolCallId, params, signal, onUpdate, ctx) {
       items.push("new item");
       return {
@@ -2402,33 +2408,46 @@ Pass the real target file path to `withFileMutationQueue()`, not the raw user ar
 
 Queue the entire mutation window on that target path. That includes read-modify-write logic, not just the final write.
 
-```typescript
+```typescript check extension
 import { withFileMutationQueue } from "@hansjm10/volt-coding-agent";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { Type } from "typebox";
 
-async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-  const absolutePath = resolve(ctx.cwd, params.path);
+volt.registerTool({
+  name: "replace_text",
+  label: "Replace text",
+  description: "Replace text in an existing file",
+  parameters: Type.Object({ path: Type.String(), oldText: Type.String(), newText: Type.String() }),
+  async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+    const absolutePath = resolve(ctx.cwd, params.path);
 
-  return withFileMutationQueue(absolutePath, async () => {
-    await mkdir(dirname(absolutePath), { recursive: true });
-    const current = await readFile(absolutePath, "utf8");
-    const next = current.replace(params.oldText, params.newText);
-    await writeFile(absolutePath, next, "utf8");
+    return withFileMutationQueue(absolutePath, async () => {
+      await mkdir(dirname(absolutePath), { recursive: true });
+      const current = await readFile(absolutePath, "utf8");
+      const next = current.replace(params.oldText, params.newText);
+      await writeFile(absolutePath, next, "utf8");
 
-    return {
-      content: [{ type: "text", text: `Updated ${params.path}` }],
-      details: {},
-    };
-  });
-}
+      return {
+        content: [{ type: "text", text: `Updated ${params.path}` }],
+        details: {},
+      };
+    });
+  },
+});
 ```
 
 ### Tool Definition
 
-```typescript
+```typescript check extension
 import { Type } from "typebox";
+import { Value } from "typebox/value";
 import { StringEnum } from "@hansjm10/volt-ai";
+
+const parameters = Type.Object({
+  action: StringEnum(["list", "add"] as const),  // Use StringEnum for Google compatibility
+  text: Type.Optional(Type.String()),
+});
 
 volt.registerTool({
   name: "my_tool",
@@ -2438,16 +2457,13 @@ volt.registerTool({
   promptGuidelines: [
     "Use my_tool for todo planning instead of direct file edits when the user asks for a task list."
   ],
-  parameters: Type.Object({
-    action: StringEnum(["list", "add"] as const),  // Use StringEnum for Google compatibility
-    text: Type.Optional(Type.String()),
-  }),
+  parameters,
   prepareArguments(args) {
-    if (!args || typeof args !== "object") return args;
-    const input = args as { action?: string; oldAction?: string };
-    if (typeof input.oldAction === "string" && input.action === undefined) {
-      return { ...input, action: input.oldAction };
+    if (args && typeof args === "object" && "oldAction" in args && !("action" in args)) {
+      const { oldAction, ...rest } = args;
+      args = { ...rest, action: oldAction };
     }
+    if (!Value.Check(parameters, args)) throw new Error("Expected action 'list' or 'add' and optional text");
     return args;
   },
 
@@ -2477,7 +2493,7 @@ volt.registerTool({
   },
 
   // Optional: how a call looks on every client (see Tool Presentation)
-  present({ args, state, result }) { ... },
+  present({ args }) { return { title: `Todo: ${args.action ?? "…"}` }; },
 });
 ```
 
@@ -2485,14 +2501,14 @@ volt.registerTool({
 
 **Rejecting a call the agent can correct:** Throw `ToolRejectionError` (from `@hansjm10/volt-coding-agent`) when `execute` refuses the call as the agent wrote it and nothing happened: an argument out of bounds, a stale revision, steps out of order. Write the message for the agent, saying what to change. The agent receives it as the call's error result (`isError: true`) and tries again, so clients do not show the rejected call: its presentation is hidden in the TUI, on paired devices, and in HTML exports. The result's `details` are `{ rejection: { consecutive } }`, the number of calls in a row the tool has now rejected, and a call is shown again from the third in a row, when the agent is not correcting itself. A call that returns a result starts the count again. Keep ordinary errors for failures the agent cannot fix by rewriting the call (a network error, a file that could not be saved); those always show.
 
-```typescript
+```typescript check
 import { ToolRejectionError } from "@hansjm10/volt-coding-agent";
 
-async execute(toolCallId, params) {
-  if (params.title.length > 80) {
-    throw new ToolRejectionError(`title must be at most 80 characters; this one has ${params.title.length}. Shorten it.`);
+// Call this from execute() before making changes.
+function validateTitle(title: string) {
+  if (title.length > 80) {
+    throw new ToolRejectionError(`title must be at most 80 characters; this one has ${title.length}. Shorten it.`);
   }
-  // ...
 }
 ```
 
@@ -2500,17 +2516,27 @@ async execute(toolCallId, params) {
 
 **Tool disposition:** Return `disposition: "stop"` from `execute()` to skip the automatic follow-up LLM call when every finalized result in the batch requests it. Return `disposition: "final_response"` to authorize one additional tool-free response; a successful final-response result takes precedence over other batch results. See [examples/extensions/structured-output.ts](../examples/extensions/structured-output.ts) for a minimal stop-disposition example.
 
-```typescript
-async execute(toolCallId, params) {
-  const result = await callProtocol(params.input);
-  if (!result.ok) {
-    return {
-      content: [{ type: "text", text: result.message }],
-      details: result,
-      isError: true,
-    };
-  }
-  return { content: [{ type: "text", text: "OK" }], details: result };
+```typescript check extension
+import { Type } from "typebox";
+
+function registerLookup(callProtocol: (input: string) => Promise<{ ok: boolean; message: string }>) {
+  volt.registerTool({
+    name: "lookup",
+    label: "Lookup",
+    description: "Look up an item by name",
+    parameters: Type.Object({ input: Type.String() }),
+    async execute(toolCallId, params) {
+      const result = await callProtocol(params.input);
+      if (!result.ok) {
+        return {
+          content: [{ type: "text", text: result.message }],
+          details: result,
+          isError: true,
+        };
+      }
+      return { content: [{ type: "text", text: "OK" }], details: result };
+    },
+  });
 }
 ```
 
@@ -2520,38 +2546,27 @@ async execute(toolCallId, params) {
 
 Example: an older session may contain an `edit` tool call with top-level `oldText` and `newText`, while the current schema only accepts `edits: [{ oldText, newText }]`.
 
-```typescript
+```typescript check extension
+import { Type } from "typebox";
+import { Value } from "typebox/value";
+
+const edit = Type.Object({ oldText: Type.String(), newText: Type.String() });
+const parameters = Type.Object({ path: Type.String(), edits: Type.Array(edit) });
+
 volt.registerTool({
   name: "edit",
   label: "Edit",
   description: "Edit a single file using exact text replacement",
-  parameters: Type.Object({
-    path: Type.String(),
-    edits: Type.Array(
-      Type.Object({
-        oldText: Type.String(),
-        newText: Type.String(),
-      }),
-    ),
-  }),
+  parameters,
   prepareArguments(args) {
-    if (!args || typeof args !== "object") return args;
-
-    const input = args as {
-      path?: string;
-      edits?: Array<{ oldText: string; newText: string }>;
-      oldText?: unknown;
-      newText?: unknown;
-    };
-
-    if (typeof input.oldText !== "string" || typeof input.newText !== "string") {
-      return args;
+    if (Value.Check(edit, args)) {
+      const { oldText, newText, ...rest } = args;
+      const edits = "edits" in rest ? rest.edits : [];
+      if (!Value.Check(parameters.properties.edits, edits)) throw new Error("Expected an array of edits");
+      args = { ...rest, edits: [...edits, { oldText, newText }] };
     }
-
-    return {
-      ...input,
-      edits: [...(input.edits ?? []), { oldText: input.oldText, newText: input.newText }],
-    };
+    if (!Value.Check(parameters, args)) throw new Error("Expected a path and an array of edits");
+    return args;
   },
   async execute(toolCallId, params, signal, onUpdate, ctx) {
     // params now matches the current schema
@@ -2599,29 +2614,21 @@ Built-in tool implementations:
 
 Built-in tools support pluggable operations for delegating to remote systems (SSH, containers, etc.):
 
-```typescript
-import { createReadTool, createBashTool, type ReadOperations } from "@hansjm10/volt-coding-agent";
+```typescript check extension
+import { createReadTool, type ReadOperations } from "@hansjm10/volt-coding-agent";
 
-// Create tool with custom operations
-const remoteRead = createReadTool(cwd, {
-  operations: {
-    readFile: (path) => sshExec(remote, `cat ${path}`),
-    access: (path) => sshExec(remote, `test -r ${path}`).then(() => {}),
-  }
-});
-
-// Register, checking flag at execution time
-volt.registerTool({
-  ...remoteRead,
-  async execute(id, params, signal, onUpdate, _ctx) {
-    const ssh = getSshConfig();
-    if (ssh) {
-      const tool = createReadTool(cwd, { operations: createRemoteOps(ssh) });
+// Provide your transport's read operations when connected, otherwise use local I/O.
+function registerRead(cwd: string, remoteOperations: () => ReadOperations | undefined) {
+  const localRead = createReadTool(cwd);
+  volt.registerTool({
+    ...localRead,
+    async execute(id, params, signal, onUpdate, ctx) {
+      const operations = remoteOperations();
+      const tool = operations ? createReadTool(cwd, { operations }) : localRead;
       return tool.execute(id, params, signal, onUpdate);
-    }
-    return localRead.execute(id, params, signal, onUpdate);
-  },
-});
+    },
+  });
+}
 ```
 
 **Operations interfaces:** `ReadOperations`, `WriteOperations`, `EditOperations`, `BashOperations`, `LsOperations`, `GrepOperations`, `FindOperations`
@@ -2630,10 +2637,10 @@ For `user_bash`, extensions can reuse volt's local shell backend via `createLoca
 
 The bash tool also supports a spawn hook to adjust the command, cwd, or env before execution:
 
-```typescript
+```typescript check
 import { createBashTool } from "@hansjm10/volt-coding-agent";
 
-const bashTool = createBashTool(cwd, {
+const bashTool = createBashTool(process.cwd(), {
   spawnHook: ({ command, cwd, env }) => ({
     command: `source ~/.profile\n${command}`,
     cwd: `/mnt/sandbox${cwd}`,
@@ -2653,7 +2660,7 @@ See [examples/extensions/ssh.ts](../examples/extensions/ssh.ts) for a complete S
 
 The built-in limit is **50KB** (~10k tokens) and **2000 lines**, whichever is hit first. Use the exported truncation utilities:
 
-```typescript
+```typescript check
 import {
   truncateHead,      // Keep first N lines/bytes (good for file reads, search results)
   truncateTail,      // Keep last N lines/bytes (good for logs, command output)
@@ -2663,9 +2670,7 @@ import {
   DEFAULT_MAX_LINES, // 2000
 } from "@hansjm10/volt-coding-agent";
 
-async execute(toolCallId, params, signal, onUpdate, ctx) {
-  const output = await runCommand();
-
+function formatOutput(output: string, writeTempFile: (text: string) => string) {
   // Apply truncation
   const truncation = truncateHead(output, {
     maxLines: DEFAULT_MAX_LINES,
@@ -2684,7 +2689,7 @@ async execute(toolCallId, params, signal, onUpdate, ctx) {
     result += ` Full output saved to: ${tempFile}]`;
   }
 
-  return { content: [{ type: "text", text: result }] };
+  return { content: [{ type: "text" as const, text: result }] };
 }
 ```
 
@@ -2700,17 +2705,44 @@ See [examples/extensions/truncated-tool.ts](../examples/extensions/truncated-too
 
 One extension can register multiple tools with shared state:
 
-```typescript
+```typescript check
+import { DatabaseSync } from "node:sqlite";
+import type { ExtensionAPI } from "@hansjm10/volt-coding-agent";
+import { Type } from "typebox";
+
 export default function (volt: ExtensionAPI) {
-  let connection = null;
+  let connection: DatabaseSync | undefined;
 
-  volt.registerTool({ name: "db_connect", ... });
-  volt.registerTool({ name: "db_query", ... });
-  volt.registerTool({ name: "db_close", ... });
-
-  volt.on("session_shutdown", async () => {
+  function close() {
     connection?.close();
-  });
+    connection = undefined;
+    return "Closed";
+  }
+
+  const operations = {
+    db_connect() {
+      connection ??= new DatabaseSync(":memory:");
+      return "Connected";
+    },
+    db_query() {
+      if (!connection) throw new Error("Run db_connect first");
+      return JSON.stringify(connection.prepare("SELECT sqlite_version() AS version").get());
+    },
+    db_close: close,
+  };
+
+  for (const [name, run] of Object.entries(operations)) {
+    volt.registerTool({
+      name,
+      label: name,
+      description: `Run ${name} on the shared in-memory database`,
+      parameters: Type.Object({}),
+      async execute() {
+        return { content: [{ type: "text", text: run() }] };
+      },
+    });
+  }
+  volt.on("session_shutdown", () => { close(); });
 }
 ```
 
@@ -2718,7 +2750,7 @@ export default function (volt: ExtensionAPI) {
 
 How a tool call looks is data: the tool's `present(input)` returns a `ToolPresentation`, which every client (the TUI, RPC clients, paired phones, and the HTML export) renders the same way. The host runs it; clients never run extension code.
 
-```typescript
+```typescript check extension
 import { StringEnum } from "@hansjm10/volt-ai";
 import type { UiNode, UiNodeStyledText } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
@@ -2823,7 +2855,7 @@ How each client renders the data:
 
 Text an extension shows (notifications, status items, titles of presentations and panels, and most text in nodes) is styled text: a string, or an array of spans `{ text, token?, bold?, italic?, underline?, code? }`. The type is `UiNodeStyledText` from `@hansjm10/volt-protocol`. Tokens are semantic, and each client maps them to its theme: `text`, `muted`, `accent`, `success`, `warning`, `error`, and `info`.
 
-```typescript
+```typescript check context
 ctx.ui.notify([{ text: "Deployed", token: "success", bold: true }, { text: " in 3s", token: "muted" }]);
 ```
 
@@ -2831,7 +2863,7 @@ Clients never receive ANSI. The host converts ANSI styling in a string to tokens
 
 ### Notifications
 
-```typescript
+```typescript check context
 ctx.ui.notify("Done!");             // "info" by default
 ctx.ui.notify("Disk almost full", "warning");
 ctx.ui.notify([{ text: "Build failed", token: "error" }], "error");
@@ -2841,7 +2873,7 @@ A notification holds at most 16 KB of JSON; longer plain text is cut. It leaves 
 
 ### Dialogs and Forms
 
-```typescript
+```typescript check context
 // Select from options
 const choice = await ctx.ui.select("Pick one:", ["A", "B", "C"]);
 
@@ -2886,7 +2918,7 @@ See [questionnaire.ts](../examples/extensions/questionnaire.ts) for a form a too
 
 Dialogs other than `editor()` take a `timeout` option that dismisses them with a live countdown:
 
-```typescript
+```typescript check context
 // Dialog shows "Title (5s)" → "Title (4s)" → ... → auto-dismisses at 0
 const confirmed = await ctx.ui.confirm(
   "Timed Confirmation",
@@ -2909,7 +2941,7 @@ Volt dismisses pending dialogs when it tears down extension UI: when the extensi
 
 For more control (e.g., to distinguish timeout from user cancel), use `AbortSignal`:
 
-```typescript
+```typescript check context
 const controller = new AbortController();
 const timeoutId = setTimeout(() => controller.abort(), 5000);
 
@@ -2934,7 +2966,7 @@ See [examples/extensions/timed-confirm.ts](../examples/extensions/timed-confirm.
 
 ### Status Items
 
-```typescript
+```typescript check context
 ctx.ui.setStatus("my-ext", "Processing...");
 ctx.ui.setStatus("my-ext", [{ text: "3 ", token: "accent" }, { text: "jobs" }]);
 ctx.ui.setStatus("my-ext", undefined);  // Clear
@@ -2946,7 +2978,7 @@ A status item persists until the extension clears it, stops, or reloads. Its key
 
 A panel is one named `UiNode` the extension shows beside the conversation:
 
-```typescript
+```typescript check context
 ctx.ui.setPanel("build", {
   title: "Build",
   placement: "belowEditor",  // "aboveEditor" (default) | "belowEditor" | "sidebar"
@@ -2957,7 +2989,7 @@ ctx.ui.setPanel("build", undefined);  // Remove
 
 An interactive panel binds actions to the extension's intents:
 
-```typescript
+```typescript check context
 const rerun = volt.registerIntent("rerun", {
   label: "Rerun CI",
   handler: async (_input, ctx) => {
@@ -3003,7 +3035,7 @@ The host leaves out every other action, and a form whose `submit` it may not sen
 
 ### Title, Editor Text, and Themes
 
-```typescript
+```typescript check context
 // Window title: one line, at most 256 characters
 ctx.ui.setTitle("volt - my-project");
 
@@ -3040,7 +3072,7 @@ See [preset.ts](../examples/extensions/preset.ts) for an intent with a shortcut 
 
 `volt.registerMessagePresenter(customType, present)` decides how the custom messages of a type, sent with [`volt.sendMessage()`](#voltsendmessagemessage-options), look on every client:
 
-```typescript
+```typescript check extension
 volt.registerMessagePresenter<{ level: string }>("status-update", (message) => {
   const token = message.details?.level === "error" ? "error" : "success";
   const text = typeof message.content === "string" ? message.content : "";
@@ -3063,7 +3095,7 @@ The presenter receives `{ customType, content, details? }` and returns `{ title?
 
 A work kind may declare `detail`, a presenter of the UI data every client shows with each running item of the kind (in the TUI, in `/work` and under the tool call that started it):
 
-```typescript
+```typescript check extension
 volt.registerWorkKind("scan", {
   delivery: "message",
   detail: (work) => ({

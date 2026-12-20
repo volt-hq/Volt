@@ -568,20 +568,19 @@ The imported session gets a new ID unless `options.id` (`--session-id` with `--f
 
 Parse JSONL only when consuming an explicitly exported snapshot. Do not read `sessions.sqlite` directly or treat arbitrary JSONL as session state.
 
-```typescript
+```typescript check
 import { readFileSync } from "node:fs";
+import { assertCurrentSessionSnapshot, parseSessionEntries } from "@hansjm10/volt-coding-agent";
 
-const lines = readFileSync("session-snapshot.jsonl", "utf8").trim().split("\n");
+// parseSessionEntries skips malformed lines. Use SessionManager.importFromJsonl for strict import.
+const entries = parseSessionEntries(readFileSync("session-snapshot.jsonl", "utf8"));
+const header = assertCurrentSessionSnapshot(entries);
+console.log(`Session v${header.version}, snapshot v${header.snapshotVersion}: ${header.id}`);
 
-for (const line of lines) {
-  const entry = JSON.parse(line);
-
+for (const entry of entries) {
   switch (entry.type) {
-    case "session":
-      console.log(`Session v${entry.version}, snapshot v${entry.snapshotVersion}: ${entry.id}`);
-      break;
     case "message":
-      console.log(`[${entry.ordinal}] ${entry.message.role}: ${JSON.stringify(entry.message.content)}`);
+      console.log(`[${entry.ordinal}] ${entry.message.role}: ${JSON.stringify(entry.message)}`);
       break;
     case "compaction":
       console.log(`[${entry.ordinal}] Compaction: ${entry.tokensBefore} tokens summarized`);

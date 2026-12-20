@@ -375,7 +375,7 @@ A client that reconnects says hello again and subscribes with `after: 7, session
 
 TypeScript clients use `ProtocolClient` from `@hansjm10/volt-coding-agent`. It says hello, subscribes, keeps the client fold and the live fold, follows moves, resubscribes on a live gap, and resumes on `connect` after a disconnect:
 
-```typescript
+```typescript check
 import { spawnRpcClient } from "@hansjm10/volt-coding-agent";
 
 const client = await spawnRpcClient({ args: ["--no-session"], hostRequests: ["confirm"] });
@@ -385,9 +385,12 @@ client.onFrame((frame) => {
 		if (item.type === "assistant_delta" && item.event.type === "text_delta") process.stdout.write(item.event.delta);
 	}
 });
-await client.promptAndWait("List the files here");
-console.log(client.state.entries.length, client.phase?.busy);
-await client.stop();
+try {
+	await client.promptAndWait("List the files here");
+	console.log(client.state.entries.length, client.phase?.busy);
+} finally {
+	await client.stop();
+}
 ```
 
 `client.sessionGeneration` (and `ConversationObservation.sessionGeneration`) names the log the client fold belongs to; it is undefined before a snapshot. The client carries it on reconnects and live-gap resubscriptions. `client.intent(name, input)` and `client.query(name, params)` send any intent or query; `client.answer(requestId, response)` answers a host request; `client.waitForIdle()` resolves once no operation runs and no input is pending. [`test/rpc-example.ts`](../test/rpc-example.ts) is an interactive example, and [`examples/rpc-extension-ui.ts`](../examples/rpc-extension-ui.ts), with the [`examples/extensions/rpc-demo.ts`](../examples/extensions/rpc-demo.ts) extension, shows a raw-frame client that answers extension dialogs.

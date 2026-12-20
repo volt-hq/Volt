@@ -127,6 +127,24 @@ node ../../node_modules/vitest/dist/cli.js --run test/skills.test.ts
 
 Only run the full non-e2e suite with root `./test.sh` when explicitly requested. Do not run an unfiltered Vitest command: provider e2e tests can activate when credentials or endpoint settings are present. See [CONTRIBUTING.md](../../../CONTRIBUTING.md) for the validation policy and worker limits.
 
+### Type-checking Markdown examples
+
+Run `npm run check:docs` to type-check the marked examples against the workspace exports. `npm run check` runs it too. Add new pages to [tsconfig.docs.json](../../../tsconfig.docs.json). Each listed page needs at least one checked example.
+
+Start a standalone block with ` ```typescript check ` (or ` ```ts check `). Each block is a separate module: include its imports and don't rely on variables from another example. Leave reference shapes, export lists, and pseudocode unmarked.
+
+For a fragment, append one [context](../../../scripts/docs-content-mapper/contexts.mjs) to the opening fence, for example ` ```ts check command `. The mapper supplies only the indicated bindings, typed from the SDK:
+
+| Context | Names available in the example |
+| --- | --- |
+| `extension` | `volt: ExtensionAPI` |
+| `context` | `volt: ExtensionAPI`, `ctx: ExtensionContext` |
+| `command` | `volt: ExtensionAPI`, `ctx: ExtensionCommandContext` |
+| `session` | `session: AgentSession` |
+| `host` | `host: ConversationHost`, `conversation: HostedConversation` |
+
+Only the docs compiler and its integration tests pass `--runExternalCode` to start the repository's [Markdown mapper](../../../scripts/docs-content-mapper/server.mjs). TypeScript reports errors at the original Markdown lines without running the examples.
+
 ## Session discovery benchmark
 
 Run the observational SQLite listing/open/search benchmark from the repository root:

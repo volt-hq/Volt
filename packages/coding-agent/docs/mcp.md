@@ -422,6 +422,7 @@ describe
 call
 connect
 disconnect
+set_enabled
 list_tools
 list_resources
 read_resource
@@ -433,7 +434,7 @@ read_cache
 ### Input shape
 
 ```ts
-interface McpGatewayInput {
+interface McpGatewayToolInput {
   action:
     | "status"
     | "list_servers"
@@ -442,6 +443,7 @@ interface McpGatewayInput {
     | "call"
     | "connect"
     | "disconnect"
+    | "set_enabled"
     | "list_tools"
     | "list_resources"
     | "read_resource"
@@ -451,6 +453,7 @@ interface McpGatewayInput {
   server?: string;
   query?: string;
   tool?: string;
+  enabled?: boolean;
   arguments?: Record<string, unknown>;
   argumentsJson?: string;
   resourceUri?: string;
@@ -466,6 +469,14 @@ interface McpGatewayInput {
 ```
 
 `arguments` is preferred. `argumentsJson` exists for provider compatibility if a model struggles with nested arbitrary JSON.
+
+Use the SDK's `McpGatewayToolInput` type when constructing tool inputs. For example, `set_enabled` needs both a server ID and a boolean:
+
+```ts check
+import type { McpGatewayToolInput } from "@hansjm10/volt-coding-agent";
+
+const request = { action: "set_enabled", server: "github", enabled: false } satisfies McpGatewayToolInput;
+```
 
 ### Search result
 
@@ -674,11 +685,14 @@ interface McpServerSummary {
     | "disabled"
     | "untrusted"
     | "cold"
+    | "discovering"
     | "connecting"
     | "connected"
     | "ready"
     | "needs_auth"
+    | "authenticating"
     | "error"
+    | "disconnecting"
     | "disconnected";
   authState: "none" | "required" | "pending" | "authenticated" | "failed";
   toolCounts: { cached: number; live?: number; enabled?: number };

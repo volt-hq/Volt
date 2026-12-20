@@ -383,7 +383,7 @@ Extensions can intercept and customize both compaction and branch summarization.
 
 Fired before auto-compaction or `/compact`. Can cancel or provide custom summary. See `SessionBeforeCompactEvent` and `CompactionPreparation` in the types file. Volt appends its user-message record and file lists for the custom summary's boundary, replacing any such blocks the summary already ends with, as it does for a built-in checkpoint (see [Summary Format](#summary-format)). The result passes the same [admission](#admission) as a built-in one: if its rebuilt context would not fit, nothing is committed. Its `firstKeptEntryId` must be a valid boundary: an entry on the branch, no earlier than the messages the previous compaction kept, whose first kept context message is not a tool result (entries that add no context, such as model changes, may precede that message). `preparation.firstKeptEntryId` always qualifies. Any other boundary fails the compaction without committing: `Extension compaction boundary "<id>" ...; original context was kept`. The `compact()` and `generateSummary()` helpers return only the generated text, leaving the host-owned blocks to Volt; they bound it to about 80% of the `reserveTokens` you pass, at four characters per token, and regenerate an oversized summary shorter.
 
-```typescript
+```typescript check extension
 volt.on("session_before_compact", async (event, ctx) => {
   const { preparation, branchEntries, customInstructions, reason, willRetry, signal } = event;
 
@@ -400,8 +400,8 @@ volt.on("session_before_compact", async (event, ctx) => {
   // willRetry - whether the interrupted turn resumes after compaction
   // signal - AbortSignal (pass to LLM calls)
 
-  // Cancel:
-  return { cancel: true };
+  // Cancel if the request was aborted:
+  if (signal.aborted) return { cancel: true };
 
   // Custom summary:
   return {
@@ -421,7 +421,7 @@ Both `session_before_compact` and `session_compact` carry `reason` and `willRetr
 
 To generate a summary with your own model, convert messages to text using `serializeConversation`:
 
-```typescript
+```typescript check extension
 import { convertToLlm, serializeConversation } from "@hansjm10/volt-coding-agent";
 
 volt.on("session_before_compact", async (event, ctx) => {
@@ -438,9 +438,16 @@ volt.on("session_before_compact", async (event, ctx) => {
   // [Assistant tool calls]: read(path="..."); bash(command="...")
   // [Tool result]: output text
 
-  // Now send to your model for summarization
-  const summary = await myModel.summarize(conversationText);
-  
+  // Use the configured model, falling back to built-in compaction if unavailable.
+  if (!ctx.model) return;
+  const response = await ctx.modelRegistry.client.complete(ctx.model, {
+    systemPrompt: "Summarize the conversation, preserving decisions and outstanding work.",
+    messages: [{ role: "user", content: conversationText, timestamp: Date.now() }],
+  }, { signal: event.signal });
+  if (response.stopReason !== "stop") return;
+  const summary = response.content.filter(part => part.type === "text").map(part => part.text).join("\n");
+  if (!summary.trim()) return;
+
   return {
     compaction: {
       summary,
@@ -457,7 +464,7 @@ See [custom-compaction.ts](../examples/extensions/custom-compaction.ts) for a co
 
 Fired before `/tree` navigation. Always fires regardless of whether user chose to summarize. Can cancel navigation or provide custom summary. Volt records the files of the branch left behind on a custom summary's entry, as it does for its own (see [Cumulative File Tracking](#cumulative-file-tracking)); it does not change the summary text.
 
-```typescript
+```typescript check extension
 volt.on("session_before_tree", async (event, ctx) => {
   const { preparation, signal } = event;
 
@@ -468,7 +475,7 @@ volt.on("session_before_tree", async (event, ctx) => {
   // preparation.userWantsSummary - whether user chose to summarize
 
   // Cancel navigation entirely:
-  return { cancel: true };
+  if (signal.aborted) return { cancel: true };
 
   // Provide custom summary (only used if userWantsSummary is true):
   if (preparation.userWantsSummary) {
