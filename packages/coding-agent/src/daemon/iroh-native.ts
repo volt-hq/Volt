@@ -31,6 +31,7 @@ export interface IrohEndpointLike {
 	insertRelay?(config: IrohRelayConfigLike): Promise<void>;
 	reconnectRelay?(config: IrohRelayConfigLike): Promise<void>;
 	removeRelay?(url: string): Promise<boolean>;
+	watchAddr?(callback: () => void): IrohWatchHandleLike;
 	watchHomeRelay?(callback: IrohHomeRelayWatchCallback): IrohWatchHandleLike;
 	acceptNext(): Promise<IrohIncomingLike | null | undefined>;
 	secretKey(): IrohSecretKeyLike;

@@ -35,6 +35,8 @@ export default defineConfig({
 			VOLT_CODING_AGENT_DIR: testAgentDir,
 			VOLT_CODING_AGENT_SESSION_DIR: "",
 			VOLT_TEST_PACKAGE_DIR: testPackageDir,
+			// Isolated daemon fixtures must never announce themselves to nearby devices.
+			VOLT_DISABLE_LAN_DISCOVERY: "1",
 			// Reviews keep private diagnostics by default; tests that check them opt in.
 			VOLT_REVIEW_PRIVATE_DIAGNOSTICS: "0",
 		},

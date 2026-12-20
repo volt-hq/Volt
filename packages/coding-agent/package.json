@@ -68,6 +68,7 @@
 		"@hansjm10/volt-iroh": "1.1.1-volt.7",
 		"@hansjm10/volt-protocol": "^0.9.4",
 		"@hansjm10/volt-tui": "^0.9.4",
+		"@homebridge/ciao": "1.4.2",
 		"@jimp/core": "1.7.0",
 		"@jimp/js-bmp": "1.7.0",
 		"@jimp/js-gif": "1.7.0",

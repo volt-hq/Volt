@@ -106,6 +106,7 @@ import type { IntegratedConversationSessionSelection } from "./handshake-respons
 import { getHostDisplayName } from "./host-display-name.ts";
 import { IrohConnectionSupervisor } from "./iroh-connection-supervisor.ts";
 import { createIrohEndpointTicket } from "./iroh-endpoint-ticket.ts";
+import { IrohLanDiscovery, type LanDiscoveryDependencies } from "./iroh-lan-discovery.ts";
 import {
 	formatIrohLoadError,
 	type IrohBoundEndpointLike,
@@ -325,6 +326,7 @@ export interface IrohDaemonServiceConfig {
 }
 
 export interface IrohDaemonServiceDependencies {
+	lanDiscovery?: LanDiscoveryDependencies;
 	/** Override native module loading for deterministic missing-binding tests. */
 	loadIrohModule?: typeof loadIrohModule;
 	/** Decorate a freshly bound endpoint (used to exercise native lifecycle failures). */
@@ -895,6 +897,7 @@ export function createIrohDaemonService(
 			onConnectionClosed: (connection) => service.onControlConnectionClosed(connection),
 			onThemeChanged: () => service.onThemeChanged(),
 			onKeepAwakeChanged: () => service.onKeepAwakeChanged(),
+			onLanDiscoveryChanged: () => service.onLanDiscoveryChanged(),
 			statusExtras: () => service.statusExtras(),
 			admitRelay: (relayId, proof, binding, socket, bufferedRemainder) =>
 				service.admitRelay(relayId, proof, binding, socket, bufferedRemainder),
@@ -909,6 +912,7 @@ class IrohDaemonService {
 	private readonly iroh: IrohModuleLike | undefined;
 	private readonly services: VoltdRuntimeServices;
 	private readonly dependencies: IrohDaemonServiceDependencies;
+	private lanDiscovery?: IrohLanDiscovery;
 	private readonly relayMode: IrohRelayMode;
 	private readonly relayUrls: string[];
 	private readonly relayWatchApiSafe: boolean;
@@ -1001,7 +1005,6 @@ class IrohDaemonService {
 	private endpoint: IrohEndpointLike | undefined;
 	private engine: IrohRemoteHostEngine | undefined;
 	private hostNodeId: string | undefined;
-	private endpointTicket: string | undefined;
 	private readonly ready: { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void };
 
 	constructor(
@@ -2769,7 +2772,7 @@ class IrohDaemonService {
 			if (pinnedBindFailed) {
 				this.log(
 					"warn",
-					"could not reuse the saved Iroh direct port; relay-disabled phone pairings made before this start must pair again",
+					"could not reuse the saved Iroh direct port; if LAN discovery and other routes are unavailable, use a fresh pairing code",
 					{
 						savedPort: savedBindPort,
 						...(directPort === undefined ? {} : { directPort }),
@@ -2875,11 +2878,6 @@ class IrohDaemonService {
 				this.ready.reject(new Error("iroh service shut down during endpoint startup"));
 				return;
 			}
-			const endpointTicket = createIrohEndpointTicket(
-				iroh,
-				endpoint.addr(),
-				this.relayMode === "production" ? this.relayUrls : [],
-			);
 			const engine = new IrohRemoteHostEngine({
 				auditLogger: this.services.auditLogger,
 				authorizeRelayCredentialPairing: (claimId, remoteNodeId) =>
@@ -2897,7 +2895,6 @@ class IrohDaemonService {
 			this.endpoint = endpoint;
 			this.startupEndpoint = undefined;
 			this.hostNodeId = hostNodeId;
-			this.endpointTicket = endpointTicket;
 			this.engine = engine;
 			this.ensureRelayRecoveryMonitor();
 			this.startManagedRelayCredentialExchange();
@@ -2918,6 +2915,13 @@ class IrohDaemonService {
 				state: "ready",
 				...(this.wrapperVersion === undefined ? {} : { wrapperVersion: this.wrapperVersion }),
 			};
+			this.lanDiscovery = new IrohLanDiscovery(
+				boundEndpoint,
+				() => ipv4PortFromBoundSockets(boundEndpoint.boundSockets()),
+				this.dependencies.lanDiscovery ?? {},
+				() => this.log("warn", "LAN discovery unavailable; existing routes are unchanged"),
+			);
+			this.onLanDiscoveryChanged();
 			this.ready.resolve();
 			this.log("info", `iroh endpoint online`, {
 				hostNodeId: this.hostNodeId,
@@ -2926,6 +2930,7 @@ class IrohDaemonService {
 				...(this.relayMode === "production" ? { relayUrls: this.relayUrls } : {}),
 			});
 			this.acceptLoopTask = this.acceptLoop(endpoint).catch((error) => {
+				this.stopLanDiscovery();
 				this.remoteTransport = {
 					state: "unavailable",
 					reasonCode: "endpoint_start_failed",
@@ -2936,6 +2941,7 @@ class IrohDaemonService {
 			});
 			endpoint = undefined;
 		} catch (error) {
+			this.stopLanDiscovery();
 			if (endpoint) {
 				this.retireEndpoint(endpoint, "iroh endpoint disposal after startup failure failed");
 			}
@@ -4848,7 +4854,8 @@ class IrohDaemonService {
 		}
 		const engine = this.requireEngine();
 		const endpoint = this.endpoint;
-		if (!endpoint || !this.endpointTicket || !isRemoteTransportPairingAvailable(this.remoteTransport)) {
+		const iroh = this.iroh;
+		if (!endpoint || !iroh || !isRemoteTransportPairingAvailable(this.remoteTransport)) {
 			connection.send({
 				type: "error",
 				id: request.id,
@@ -4904,6 +4911,14 @@ class IrohDaemonService {
 			if (relayAccessUnavailable !== undefined) {
 				this.log("warn", "pairing ticket issued without managed relay access", { reason: relayAccessUnavailable });
 			}
+			// Enrollment can outlive a network change or endpoint retirement.
+			if (
+				!this.admission.isOpen ||
+				this.endpoint !== endpoint ||
+				!isRemoteTransportPairingAvailable(this.remoteTransport)
+			) {
+				throw new Error("Phone transport changed during pairing. Retry pairing.");
+			}
 			const pairing = await engine.pair({
 				allowTools: access.allowedTools,
 				...(relayCredentialClaim?.expiresAt === undefined
@@ -4915,7 +4930,11 @@ class IrohDaemonService {
 							),
 						}),
 				rpcGrant: access.rpcGrant,
-				irohTicket: this.endpointTicket,
+				irohTicket: createIrohEndpointTicket(
+					iroh,
+					endpoint.addr(),
+					this.relayMode === "production" ? this.relayUrls : [],
+				),
 				nodeId: this.hostNodeId,
 				relayMode: this.relayMode,
 				...(this.relayMode === "production" ? { relayUrls: this.relayUrls } : {}),
@@ -5871,11 +5890,22 @@ class IrohDaemonService {
 		};
 	}
 
+	onLanDiscoveryChanged(): void {
+		this.lanDiscovery?.setEnabled(this.services.lanDiscoveryActive);
+	}
+
+	private stopLanDiscovery(): void {
+		if (!this.lanDiscovery) return;
+		this.trackNativeLifecycleTask(this.lanDiscovery.stop());
+		this.lanDiscovery = undefined;
+	}
+
 	async quiesce(): Promise<void> {
 		// Close the service-wide epoch before any snapshot or await. New streams,
 		// ownership commits, relay offers, and turn-starting commands now fail
 		// closed against the same state.
 		this.admission.close();
+		this.stopLanDiscovery();
 		const changeRetirements: Promise<void>[] = [];
 		for (const [key, claim] of this.tuiChangeAuthorities) {
 			const separator = key.indexOf("\0");
@@ -5978,6 +6008,7 @@ class IrohDaemonService {
 	}
 
 	async dispose(): Promise<void> {
+		this.stopLanDiscovery();
 		await this.stopRelayRecoveryMonitor();
 		const endpoints = new Set(
 			[this.endpoint, this.startupEndpoint].filter(

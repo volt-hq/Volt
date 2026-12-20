@@ -244,6 +244,8 @@ export interface RemoteSettings {
 	allowTools?: string[];
 	/** Discover exact pull-request associations for trusted Work sessions. Default: true. */
 	pullRequestDiscovery?: boolean;
+	/** Advertise a paired host on private IPv4 networks. Global only, default true. */
+	lanDiscovery?: boolean;
 }
 
 /** Deep merge records: overrides take precedence, nested objects merge recursively, arrays replace. */

@@ -28,6 +28,7 @@ Next time, select the saved computer in the app. Back at your desk, run `volt -r
 ## If the phone cannot connect
 
 - **The computer is missing or offline.** Check that it is awake. In the terminal, open `/remote` and check phone transport separately from **Relay access**. The [daemon troubleshooting guide](daemon.md#troubleshooting) covers transport errors.
+- **The computer changed address.** Allow Local Network access for Volt on your phone and check that both devices share a private IPv4 subnet. A paired computer advertises a Volt service unless you turn off `remote.lanDiscovery` in [global settings](settings.md#remote-access-daemon). Guest networks may block multicast DNS or direct connections.
 - **It works on Wi-Fi but not away from home.** Try switching the phone to cellular while you can still see the computer. Direct connections can work without Volt Pro. If a direct route is unavailable, check [relay access](daemon.md#manage-remote-access-from-the-tui) before pairing again. The Volt-managed relay requires Volt Pro.
 - **The conversation is missing.** Check the workspace and project directory. In the original terminal, `/remote` shows the worker hosting the conversation and its attached clients.
 

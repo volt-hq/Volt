@@ -31,7 +31,7 @@ import {
 	VOLT_PRODUCTION_RELAY_URLS,
 } from "../src/daemon/relay-deployments.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
-import { createEmptyVoltdState, type VoltdStateFileV1 } from "../src/daemon/state.ts";
+import { createEmptyVoltdState, type VoltdStateFileV1, VoltdStateStore } from "../src/daemon/state.ts";
 import { main } from "../src/main.ts";
 
 const HOST = "a".repeat(64);
@@ -89,6 +89,10 @@ function fakeIroh() {
 	const boundTokens: IrohRelayConfigLike[] = [];
 	let removeFailure = false;
 	let binds = 0;
+	let port = 47000;
+	let sockets: string[] = ["192.168.1.7:47000"];
+	let addressChanged: (() => void) | undefined;
+	const stopWatch = vi.fn(async () => {});
 	const module: IrohModuleLike = {
 		bindingCapabilities: () => ({ connectedHomeRelayWatch: true, reconnectRelay: true }),
 		Endpoint: {
@@ -101,11 +105,15 @@ function fakeIroh() {
 					binds++;
 					return {
 						id: () => ({ toString: () => HOST }),
-						boundSockets: () => ["0.0.0.0:47000"],
+						boundSockets: () => [`0.0.0.0:${port}`],
+						watchAddr(callback) {
+							addressChanged = callback;
+							return { stop: stopWatch };
+						},
 						addr: () => ({
 							id: () => ({ toString: () => HOST }),
 							relayUrl: () => null,
-							directAddresses: () => [],
+							directAddresses: () => sockets,
 						}),
 						secretKey: () => ({ toBytes: () => Array<number>(32).fill(7) }),
 						async online() {},
@@ -144,7 +152,11 @@ function fakeIroh() {
 				this.directAddresses = () => addresses;
 			}
 		},
-		EndpointTicket: { fromAddr: () => ({ toString: () => "fake-native-ticket" }) },
+		EndpointTicket: {
+			fromAddr: (addr) => ({
+				toString: () => [addr.id().toString(), addr.relayUrl(), ...addr.directAddresses()].join("|"),
+			}),
+		},
 		RelayMap: {
 			empty: () => ({
 				insert: (config) => {
@@ -159,6 +171,15 @@ function fakeIroh() {
 	};
 	return {
 		module,
+		stopWatch,
+		endAcceptLoop: () => incoming.resolve(undefined),
+		set port(value: number) {
+			port = value;
+		},
+		set sockets(value: string[]) {
+			sockets = value;
+			addressChanged?.();
+		},
 		observeHomeRelays(urls: string[]) {
 			watcher?.(null, urls);
 		},
@@ -244,6 +265,7 @@ async function startFixture(
 		config?: IrohDaemonServiceConfig;
 		dependencies?: Omit<IrohDaemonServiceDependencies, "loadIrohModule">;
 		missingNative?: boolean;
+		lanDiscovery?: boolean;
 	} = {},
 ) {
 	const agentDir = mkdtempSync(join(tmpdir(), "volt-relay-recovery-"));
@@ -253,6 +275,12 @@ async function startFixture(
 	state.irohSecretKey = Array<number>(32).fill(7);
 	state.settings.worktreeCleanup = { pruneOnStart: false };
 	writeFileSync(paths.statePath, JSON.stringify(state));
+	if (options.lanDiscovery !== undefined) {
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			JSON.stringify({ remote: { lanDiscovery: options.lanDiscovery } }),
+		);
+	}
 	const native = fakeIroh();
 	const daemon = runVoltDaemon({ agentDir, foreground: false }, [
 		createIrohDaemonService(options.config, {
@@ -375,7 +403,153 @@ afterEach(() => {
 	vi.unstubAllEnvs();
 });
 
+describe("paired LAN discovery", () => {
+	function advertiser() {
+		vi.stubEnv("VOLT_DISABLE_LAN_DISCOVERY", undefined);
+		const stop = vi.fn(async () => {});
+		const announce = vi.fn(() => ({ ready: Promise.resolve(), stop }));
+		const interfaces = () => ({
+			en0: ["192.168.1.7", "192.168.1.15"].map((address) => ({ address, internal: false })),
+		});
+		return { stop, announce, dependencies: { lanDiscovery: { interfaces, announce } } };
+	}
+
+	function pairedState() {
+		const state = createEmptyVoltdState();
+		const access = createIrohRemotePresetAccess("review");
+		state.clients.push({
+			nodeId: OLD_PHONE,
+			label: "Phone",
+			allowedWorkspaces: ["*"],
+			pairedAt: 1,
+			lastSeenAt: 2,
+			allowedTools: access.allowedTools,
+			rpcGrant: access.rpcGrant,
+		});
+		return state;
+	}
+
+	it.each([{ lanDiscovery: false }, { missingNative: true }])("stays silent with %o", async (options) => {
+		const ad = advertiser();
+		const fixture = await startFixture({ ...options, state: pairedState(), dependencies: ad.dependencies });
+		await fixture.close();
+		expect(ad.announce).not.toHaveBeenCalled();
+	});
+
+	it("only publishes after durable pairing and withdraws after the last revoke", async () => {
+		const ad = advertiser();
+		const fixture = await startFixture({ dependencies: ad.dependencies });
+		try {
+			await registerPairingWorkspace(fixture);
+			for (const [index, phone] of [OLD_PHONE, NEW_PHONE].entries()) {
+				await fixture.control.request({ type: "pair_request", workspaceName: "repo" });
+				const { ticket } = await pairingTicketEvent(fixture.events, index);
+				expect(ad.announce).toHaveBeenCalledTimes(index);
+				expect(await fixture.native.pair(ticket, phone)).toMatchObject({ success: true });
+			}
+			expect(ad.announce).toHaveBeenCalledTimes(1);
+			await fixture.control.request({ type: "client_revoke", clientNodeId: OLD_PHONE });
+			expect(ad.stop).not.toHaveBeenCalled();
+			await fixture.control.request({ type: "client_revoke", clientNodeId: NEW_PHONE });
+			expect(ad.stop).toHaveBeenCalledTimes(1);
+			expect(fixture.native.stopWatch).toHaveBeenCalledTimes(1);
+			fixture.native.sockets = ["192.168.1.15:47000"];
+		} finally {
+			await fixture.close();
+		}
+		expect(ad.announce).toHaveBeenCalledTimes(1);
+	});
+
+	it("does not publish when the first pairing cannot be saved", async () => {
+		const ad = advertiser();
+		const fixture = await startFixture({ dependencies: ad.dependencies });
+		try {
+			await registerPairingWorkspace(fixture);
+			await fixture.control.request({ type: "pair_request", workspaceName: "repo" });
+			const { ticket } = await pairingTicketEvent(fixture.events, 0);
+			vi.spyOn(VoltdStateStore.prototype, "persistHostState").mockRejectedValueOnce(new Error("write failed"));
+			expect(await fixture.native.pair(ticket, NEW_PHONE)).toMatchObject({ success: false });
+			expect(fixture.readState().clients).toHaveLength(0);
+			expect(ad.announce).not.toHaveBeenCalled();
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	it("resumes on restart, replaces changed sockets and stops on transport loss", async () => {
+		const ad = advertiser();
+		const fixture = await startFixture({ state: pairedState(), dependencies: ad.dependencies });
+		try {
+			await vi.waitFor(() =>
+				expect(ad.announce).toHaveBeenCalledWith(HOST, { addresses: ["192.168.1.7"], port: 47000 }),
+			);
+			fixture.native.sockets = [];
+			await vi.waitFor(() => expect(ad.stop).toHaveBeenCalledTimes(1));
+			fixture.native.port = 47001;
+			fixture.native.sockets = ["192.168.1.15:47001"];
+			await vi.waitFor(() =>
+				expect(ad.announce).toHaveBeenLastCalledWith(HOST, { addresses: ["192.168.1.15"], port: 47001 }),
+			);
+			fixture.native.endAcceptLoop();
+			await vi.waitFor(() => expect(ad.stop).toHaveBeenCalledTimes(2));
+		} finally {
+			await fixture.close();
+		}
+	});
+
+	it("keeps serving after mDNS failure and shuts down even with probing pending", async () => {
+		const ad = advertiser();
+		const probe = deferred<void>();
+		ad.announce
+			.mockImplementationOnce(() => {
+				throw new Error("mDNS unavailable");
+			})
+			.mockReturnValueOnce({ ready: probe.promise, stop: ad.stop });
+		const fixture = await startFixture({ state: pairedState(), dependencies: ad.dependencies });
+		try {
+			await vi.waitFor(() => expect(ad.announce).toHaveBeenCalledTimes(1));
+			expect((await status(fixture.control)).remoteTransport?.state).toBe("ready");
+			fixture.native.sockets = ["192.168.1.15:47000"];
+			await vi.waitFor(() => expect(ad.announce).toHaveBeenCalledTimes(2));
+		} finally {
+			await fixture.close();
+		}
+		probe.resolve();
+		fixture.native.sockets = ["192.168.1.7:47000"];
+		await new Promise((resolve) => setImmediate(resolve));
+		expect(ad.stop).toHaveBeenCalledTimes(1);
+		expect(ad.announce).toHaveBeenCalledTimes(2);
+	});
+});
+
 describe("managed relay credential recovery", () => {
+	it("issues each QR with current sockets after enrollment and an independent one-use secret", async () => {
+		const fixture = await startFixture();
+		try {
+			await registerPairingWorkspace(fixture);
+			const request = { type: "pair_request", workspaceName: "repo" } as const;
+			fixture.native.sockets = ["192.168.1.7:47000"];
+			expect((await fixture.control.request(request)).type).toBe("pair_started");
+			const first = decodeIrohRemoteTicketPayload((await pairingTicketEvent(fixture.events, 0)).ticket);
+			vi.mocked(fetch).mockImplementationOnce(async () => {
+				fixture.native.sockets = ["192.168.1.15:47000", "[fd00::2]:47100"];
+				return jsonResponse({}, 503);
+			});
+			expect((await fixture.control.request(request)).type).toBe("pair_started");
+			const { ticket } = await pairingTicketEvent(fixture.events, 1);
+			const second = decodeIrohRemoteTicketPayload(ticket);
+			const prefix = [HOST, VOLT_PRODUCTION_RELAY_URLS[0]].join("|");
+			expect(first.irohTicket).toBe(`${prefix}|192.168.1.7:47000`);
+			expect(second.irohTicket).toBe(`${prefix}|192.168.1.15:47000|[fd00::2]:47100`);
+			expect(fixture.native.binds).toBe(1);
+			expect(second.secret).not.toBe(first.secret);
+			expect(await fixture.native.pair(ticket, NEW_PHONE)).toMatchObject({ success: true, hostNodeId: HOST });
+			expect(await fixture.native.pair(ticket, OLD_PHONE)).toMatchObject({ success: false });
+		} finally {
+			await fixture.close();
+		}
+	});
+
 	it("validates credential status without requiring it for non-managed relays", () => {
 		const base = {
 			type: "status_result",
