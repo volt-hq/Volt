@@ -20,15 +20,18 @@ function metadata(path: string): Record<string, unknown> | undefined {
 	}
 }
 
-/** Opt in outside the manifest. The worker also validates the manifest, real entry path and version. */
+/** A TS entry is a candidate only. Compilation and admission belong to the conversation host. */
 function threadPackage(root: string): boolean {
 	const pkg = metadata(join(root, "package.json"));
 	const manifest = pkg?.volt as { entry?: unknown } | undefined;
-	return (
-		pkg?.voltExtensionHost === "worker-thread" &&
-		typeof manifest?.entry === "string" &&
-		/\.[cm]?js$/.test(manifest.entry)
-	);
+	if (typeof manifest?.entry === "string") {
+		return (
+			(pkg?.voltExtensionHost === "worker-thread" && /\.[cm]?js$/.test(manifest.entry)) ||
+			((pkg?.voltExtensionHost === undefined || pkg.voltExtensionHost === "worker-thread") &&
+				manifest.entry.endsWith(".ts"))
+		);
+	}
+	return false;
 }
 
 /**
@@ -63,7 +66,10 @@ export function extensionPlacement(base: string): ExtensionPlacement {
 		let placement: ExtensionPlacement = "empty";
 		for (const entry of entries) {
 			if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
-			if (!entry.isDirectory() || !threadPackage(join(dir, entry.name))) return "process";
+			if (entry.isDirectory()) {
+				const path = join(dir, entry.name);
+				if (!threadPackage(path) && !readdirSync(path).includes("index.ts")) return "process";
+			} else if (!entry.isFile() || !entry.name.endsWith(".ts")) return "process";
 			placement = "thread";
 		}
 		return placement;
