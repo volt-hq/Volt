@@ -30,6 +30,7 @@
   - `packages/coding-agent/src/daemon/iroh-service.ts` loads workspace protocol handling, forwarded frame dispatch, and agent model discovery on their first respective requests.
   - `packages/coding-agent/src/client/protocol-client.ts` loads the loopback server only when an SDK client opens an in-process connection.
   - `packages/coding-agent/src/sea/register-bedrock.ts` loads the Bedrock provider (the AWS SDK) on its first request.
+  - `packages/coding-agent/src/core/review.ts` loads the SDK when a review pass starts and replay only for streamlined reviews so phone streams can share the review definitions without initializing either.
   - `packages/coding-agent/src/core/extensions/loader.ts` loads Jiti, Babel and the host module map with the first extension file. Source and unbundled SDK hosts also load their public SDK namespace there.
   - `packages/coding-agent/src/core/extensions/virtual-modules.ts` resolves `InteractiveMode` synchronously on first access for extensions using either imports or `require()`. The standalone build uses a literal bundled `require` and the npm build uses `createRequire` on its sibling entry.
 
