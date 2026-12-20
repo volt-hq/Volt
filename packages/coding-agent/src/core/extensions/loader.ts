@@ -53,7 +53,12 @@ import {
 import { ExtensionPermissionError, extensionFingerprint, requirePermission } from "./permissions.ts";
 import { type ExtensionHandlerFn, ExtensionHandlerRegistry } from "./policy-registration.ts";
 import { ExtensionSettingsRuntime } from "./settings.ts";
-import { retireThreadInstances, startThreadExtension, threadDeclaration } from "./thread-host.ts";
+import {
+	retireThreadInstances,
+	startThreadExtension,
+	type ThreadDeclaration,
+	threadDeclaration,
+} from "./thread-host.ts";
 import {
 	EXTENSION_EVENT_NAMES,
 	type Extension,
@@ -771,7 +776,7 @@ type Candidate = {
 	| { readonly factory: () => Promise<ExtensionFactory> }
 	| {
 			readonly owner: NonNullable<ExtensionSource["owner"]>;
-			readonly declared: ReturnType<typeof threadDeclaration>;
+			readonly declared: ThreadDeclaration;
 	  }
 );
 
@@ -800,18 +805,18 @@ function definitionCandidate(definition: ExtensionDefinition, label: string, sco
 }
 
 /** Read what `source` declares: a package's manifest without running its code, or a trusted module's export. */
-async function prepareExtension(source: ExtensionSource, cwd: string): Promise<Candidate> {
+async function prepareExtension(source: ExtensionSource, cwd: string, runtime?: ExtensionRuntime): Promise<Candidate> {
 	const scope = source.scope ?? "temporary";
 	if (source.definition !== undefined) return definitionCandidate(source.definition, source.path, scope);
 	const resolvedPath = resolvePath(source.path, cwd, { normalizeUnicodeSpaces: true });
 	const base = { path: source.path, resolvedPath, scope, packageSource: source.packageSource };
 	if (source.owner) {
-		const declared = threadDeclaration(resolvedPath, source.owner);
+		const declared = await threadDeclaration(resolvedPath, source.owner, source.installed, runtime);
 		return {
 			...base,
 			manifest: declared.manifest,
 			version: declared.version,
-			baseDir: resolvedPath,
+			baseDir: declared.source.pkg ? resolvedPath : path.dirname(resolvedPath),
 			owner: source.owner,
 			declared,
 		};
@@ -1024,6 +1029,7 @@ function settleIds(
 	const taken = new Map(loaded.map((extension) => [extension.id, extension.path]));
 	const owners = new Map<string, Candidate>();
 	const reject = (candidate: Candidate, ownerPath: string): void => {
+		if ("declared" in candidate) candidate.declared.discard?.();
 		errors.push({
 			path: candidate.path,
 			error: `Extension id "${candidate.manifest.id}" is already used by ${ownerPath}; ${candidate.path} is not loaded`,
@@ -1088,7 +1094,7 @@ export async function loadExtensions(
 	for (const entry of sources) {
 		const source = typeof entry === "string" ? { path: entry } : entry;
 		try {
-			candidates.push(await prepareExtension(source, resolvedCwd));
+			candidates.push(await prepareExtension(source, resolvedCwd, resolvedRuntime));
 		} catch (error) {
 			errors.push({ path: source.path, error: loadError(error) });
 		}
@@ -1135,7 +1141,7 @@ export async function declareExtensions(
 	const candidates: Candidate[] = [];
 	for (const source of sources) {
 		try {
-			candidates.push(await prepareExtension(source, resolvedCwd));
+			candidates.push(await prepareExtension(source, resolvedCwd, runtime));
 		} catch (error) {
 			errors.push({ path: source.path, error: loadError(error) });
 		}

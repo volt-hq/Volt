@@ -1,9 +1,8 @@
-import { pathToFileURL } from "node:url";
 import { MessageChannel, Worker } from "node:worker_threads";
-import { isBundledCli, isStandaloneBinary } from "../../config.ts";
 import { bindConversationEnvironment, type terminalEnvironment } from "../../utils/conversation-environment.ts";
-import { type PackageExtension, readPackageManifest } from "./manifest.ts";
-import { ThreadPort, type ThreadRegistration, type ThreadUpdate } from "./thread-port.ts";
+import { LOCAL_EXTENSION_VERSION, type PackageExtension, readModuleManifest } from "./manifest.ts";
+import { THREAD_EVENTS, ThreadPort, type ThreadRegistration, type ThreadUpdate } from "./thread-port.ts";
+import { extensionWorkerUrl, inspectThreadSource, type ThreadSource } from "./thread-source.ts";
 import type { Extension, ExtensionAPI, ExtensionContext, ExtensionRuntime, ToolDefinition } from "./types.ts";
 
 type Owner = NonNullable<ReturnType<typeof terminalEnvironment>>;
@@ -14,8 +13,12 @@ interface Group {
 export const processRequired = new WeakSet<Owner>();
 const groups = new WeakMap<Owner, Group>();
 const instances = new WeakMap<ExtensionRuntime, Set<Extension>>();
+const declarations = new WeakMap<ExtensionRuntime, Set<() => void>>();
+let nextModule = 0;
 
 export function retireThreadInstances(runtime: ExtensionRuntime): void {
+	for (const dispose of declarations.get(runtime) ?? []) dispose();
+	declarations.delete(runtime);
 	for (const extension of instances.get(runtime) ?? []) extension.lifetime.retire("Extension runtime stopped");
 }
 
@@ -28,13 +31,7 @@ export function closeExtensionGroup(owner: Owner): void {
 }
 
 function startGroup(owner: Owner): Group {
-	const moduleUrl: string | undefined = import.meta.url;
-	const url = isStandaloneBinary
-		? new URL("./extension-worker.cjs", pathToFileURL(process.execPath))
-		: isBundledCli
-			? new URL("./extension-worker.js", moduleUrl)
-			: new URL(moduleUrl?.endsWith(".ts") ? "./thread-worker.ts" : "./thread-worker.js", moduleUrl);
-	const worker = new Worker(url, { env: { ...process.env, ...owner }, execArgv: [] });
+	const worker = new Worker(extensionWorkerUrl("worker"), { env: { ...process.env, ...owner }, execArgv: [] });
 	const group: Group = { worker, ports: new Set() };
 	groups.set(owner, group);
 	const stopped = () => {
@@ -47,63 +44,112 @@ function startGroup(owner: Owner): Group {
 	return group;
 }
 
-const EVENTS = new Set([
-	"activate",
-	"deactivate",
-	"session_start",
-	"session_shutdown",
-	"settings_changed",
-	"input",
-	"before_agent_start",
-	"agent_start",
-	"agent_end",
-	"turn_start",
-	"turn_end",
-	"message_start",
-	"message_end",
-	"tool_execution_start",
-	"tool_execution_end",
-	"model_select",
-	"thinking_level_select",
-]);
-
 export function requireProcess(owner: Owner): never {
 	processRequired.add(owner);
 	throw new Error("Extension change pending. This session needs to reconnect to a separate process when idle.");
 }
 
-export function threadDeclaration(path: string, owner: Owner): PackageExtension {
-	const declared = readPackageManifest(path);
-	if (!declared?.thread || !/\.[cm]?js$/.test(declared.entryPath)) {
-		return requireProcess(owner);
+export async function threadSource(path: string, owner: Owner, installed = false): Promise<ThreadSource> {
+	try {
+		const source = await inspectThreadSource(path, installed);
+		if (source) return source;
+	} catch {
+		// The ordinary loader owns path and manifest diagnostics.
 	}
-	return declared;
+	return requireProcess(owner);
+}
+
+function connect(owner: Owner, receive: ConstructorParameters<typeof ThreadPort>[1], typescript: boolean) {
+	const group = groups.get(owner) ?? startGroup(owner);
+	const { port1, port2 } = new MessageChannel();
+	const port = new ThreadPort(port1, receive, typescript);
+	group.ports.add(port);
+	group.worker.postMessage({ port: port2, typescript }, [port2]);
+	port1.unref();
+	return {
+		port,
+		dispose() {
+			port.close();
+			group.ports.delete(port);
+			if (!group.ports.size && groups.get(owner) === group) closeExtensionGroup(owner);
+		},
+	};
+}
+
+export interface ThreadDeclaration extends PackageExtension {
+	readonly source: ThreadSource;
+	readonly moduleId?: number;
+	readonly discard?: () => void;
+}
+
+/** A loose file is evaluated once at declaration, even if disabled. Keep its factory in the
+ * group's isolate until the owning runtime retires. A package stays unevaluated until enabled. */
+export async function threadDeclaration(
+	path: string,
+	owner: Owner,
+	installed = false,
+	runtime?: ExtensionRuntime,
+): Promise<ThreadDeclaration> {
+	const source = await threadSource(path, owner, installed);
+	if (source.pkg) return { ...source.pkg, source };
+	const { entryPath, compiled } = source;
+	if (!compiled) return requireProcess(owner);
+	const moduleId = ++nextModule;
+	const { port, dispose } = connect(
+		owner,
+		async () => {
+			throw new Error("Unexpected declaration request");
+		},
+		true,
+	);
+	let discard: (() => void) | undefined;
+	try {
+		const manifest = await port.call<unknown>(
+			{ kind: "declare", entry: entryPath, compiled, moduleId },
+			AbortSignal.timeout(30000),
+		);
+		const checked = readModuleManifest({ manifest });
+		if (runtime) {
+			runtime.assertActive();
+			const owned = declarations.get(runtime) ?? new Set<() => void>();
+			declarations.set(runtime, owned);
+			discard = () => {
+				owned.delete(dispose);
+				dispose();
+			};
+			owned.add(dispose);
+		}
+		return { manifest: checked, entryPath, version: LOCAL_EXTENSION_VERSION, source, moduleId, discard };
+	} finally {
+		if (!discard) dispose();
+	}
 }
 
 /** The instance owns its channel. Only its captured, permission-checked API can answer calls. */
 export async function startThreadExtension(
 	owner: Owner,
-	declared: PackageExtension,
+	declared: ThreadDeclaration,
 	extension: Extension,
 	api: ExtensionAPI,
 	runtime: ExtensionRuntime,
 ): Promise<void> {
-	const current = threadDeclaration(extension.resolvedPath, owner);
+	runtime.assertActive();
+	const current = await threadSource(extension.resolvedPath, owner);
 	if (
 		current.entryPath !== declared.entryPath ||
-		current.version !== declared.version ||
-		JSON.stringify(current.manifest) !== JSON.stringify(declared.manifest)
+		current.id !== declared.source.id ||
+		current.pkg?.version !== declared.source.pkg?.version ||
+		JSON.stringify(current.pkg?.manifest) !== JSON.stringify(declared.source.pkg?.manifest)
 	) {
 		throw new Error("Extension changed before activation. Reload to apply the change.");
 	}
-	const group = groups.get(owner) ?? startGroup(owner);
-	const { port1, port2 } = new MessageChannel();
 	const active = () => {
 		runtime.assertActive();
 		extension.lifetime.assertActive();
 	};
-	const port = new ThreadPort(
-		port1,
+	active();
+	const { port, dispose } = connect(
+		owner,
 		bindConversationEnvironment(async (request, signal) => {
 			active();
 			if (request.kind !== "exec") throw new Error("Unexpected host request");
@@ -112,21 +158,23 @@ export async function startThreadExtension(
 			active();
 			return result;
 		}),
+		!!current.compiled,
 	);
-	group.ports.add(port);
 	const owned = instances.get(runtime) ?? new Set<Extension>();
 	instances.set(runtime, owned);
 	owned.add(extension);
 	extension.lifetime.onRetire(() => {
 		owned.delete(extension);
-		port.close();
-		group.ports.delete(port);
-		if (!group.ports.size && groups.get(owner) === group) closeExtensionGroup(owner);
+		dispose();
 	});
-	group.worker.postMessage(port2, [port2]);
-	port1.unref();
 	const registrations = await port.call<ThreadRegistration[]>(
-		{ kind: "start", entry: declared.entryPath, settings: api.settings },
+		{
+			kind: "start",
+			entry: declared.entryPath,
+			settings: api.settings,
+			moduleId: declared.moduleId,
+			compiled: current.pkg ? current.compiled : undefined,
+		},
 		AbortSignal.timeout(30000),
 	);
 	active();
@@ -143,6 +191,9 @@ export async function startThreadExtension(
 			const update = (event: ThreadUpdate) => {
 				active();
 				if (event.kind === "notify") ctx.ui.notify(...event.args);
+				else if (event.kind === "panel") ctx.ui.setPanel(...event.args);
+				else if (event.kind === "status") ctx.ui.setStatus(...event.args);
+				else if (event.kind === "title") ctx.ui.setTitle(...event.args);
 				else progress?.(event.result);
 			};
 			const result = await port.call<T>(
@@ -168,7 +219,7 @@ export async function startThreadExtension(
 				break;
 			}
 			case "event": {
-				if (!EVENTS.has(registration.name))
+				if (!THREAD_EVENTS.has(registration.name))
 					throw new Error(`Unsupported extension thread event: ${registration.name}`);
 				const on = api.on as (
 					name: string,

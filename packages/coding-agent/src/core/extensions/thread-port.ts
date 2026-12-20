@@ -1,8 +1,34 @@
 /** Private to one extension instance. No message can select a conversation or an environment. */
-import { serialize } from "node:v8";
+import { deserialize, serialize } from "node:v8";
 import type { MessagePort } from "node:worker_threads";
 import type { ExecOptions } from "../exec.ts";
 import type { ExtensionContext, RegisteredCommand, ToolDefinition } from "./types.ts";
+
+export const THREAD_BUILTINS = new Set(["node:fs", "node:fs/promises", "node:path", "node:os", "node:child_process"]);
+export const THREAD_EVENTS = new Set([
+	"activate",
+	"deactivate",
+	"session_start",
+	"session_shutdown",
+	"settings_changed",
+	"input",
+	"before_agent_start",
+	"agent_start",
+	"agent_end",
+	"turn_start",
+	"turn_end",
+	"message_start",
+	"message_end",
+	"tool_execution_start",
+	"tool_execution_end",
+	"model_select",
+	"thinking_level_select",
+]);
+
+export interface ThreadCode {
+	readonly code: string;
+	readonly types: boolean;
+}
 
 export type ThreadRegistration =
 	| { kind: "event"; name: string; callback: number }
@@ -10,7 +36,8 @@ export type ThreadRegistration =
 	| { kind: "tool"; options: Omit<ToolDefinition, "execute">; callback: number };
 
 export type ThreadRequest =
-	| { kind: "start"; entry: string; settings: unknown }
+	| { kind: "declare"; entry: string; compiled: ThreadCode; moduleId: number }
+	| { kind: "start"; entry: string; settings: unknown; compiled?: ThreadCode; moduleId?: number }
 	| {
 			kind: "invoke";
 			callback: number;
@@ -22,6 +49,9 @@ export type ThreadRequest =
 	| { kind: "exec"; command: string; args: string[]; options: Omit<ExecOptions, "signal"> };
 
 export type ThreadUpdate =
+	| { kind: "panel"; args: Parameters<ExtensionContext["ui"]["setPanel"]> }
+	| { kind: "status"; args: Parameters<ExtensionContext["ui"]["setStatus"]> }
+	| { kind: "title"; args: Parameters<ExtensionContext["ui"]["setTitle"]> }
 	| { kind: "notify"; args: Parameters<ExtensionContext["ui"]["notify"]> }
 	| { kind: "progress"; result: Parameters<NonNullable<Parameters<ToolDefinition["execute"]>[3]>>[0] };
 
@@ -39,9 +69,12 @@ type Receiver = (
 
 const MAX_PENDING = 128;
 const MAX_BYTES = 4 * 1024 * 1024;
+// Allow the default 10 MiB per output stream plus envelope overhead for existing TS extensions.
+const MAX_TRANSFER = 32 * 1024 * 1024;
 
 export class ThreadPort {
 	private readonly port: MessagePort;
+	private readonly largeTransfers: boolean;
 	private next = 0;
 	private closed = false;
 	private readonly incoming = new Map<number, AbortController>();
@@ -54,12 +87,22 @@ export class ThreadPort {
 		}
 	>();
 
-	constructor(port: MessagePort, receive: Receiver) {
+	constructor(port: MessagePort, receive: Receiver, largeTransfers = false) {
+		this.largeTransfers = largeTransfers;
 		this.port = port;
 		port.on("close", () => this.close());
 		port.on("messageerror", () => this.close());
-		port.on("message", (frame: Frame) => {
+		port.on("message", (message: Frame | Uint8Array) => {
 			if (this.closed) return;
+			let frame: Frame;
+			if (message instanceof Uint8Array) {
+				if (!this.largeTransfers || message.byteLength > MAX_TRANSFER) return this.close();
+				try {
+					frame = deserialize(message);
+				} catch {
+					return this.close();
+				}
+			} else frame = message;
 			const { id } = frame;
 			switch (frame.type) {
 				case "cancel":
@@ -90,7 +133,14 @@ export class ThreadPort {
 
 	private send(frame: Frame): void {
 		if (this.closed) return;
-		if (serialize(frame).byteLength > MAX_BYTES) throw new Error("Extension thread message exceeds 4 MiB");
+		const encoded = serialize(frame);
+		if (encoded.byteLength > MAX_BYTES) {
+			if (!this.largeTransfers) throw new Error("Extension thread message exceeds 4 MiB");
+			if (encoded.byteLength > MAX_TRANSFER) throw new Error("Extension thread message exceeds 32 MiB");
+			// Transfer one bounded backing store instead of cloning a second large payload.
+			this.port.postMessage(encoded, [encoded.buffer as ArrayBuffer]);
+			return;
+		}
 		this.port.postMessage(frame);
 	}
 

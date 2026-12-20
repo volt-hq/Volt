@@ -134,6 +134,7 @@ async function build() {
 		{ in: join(codingAgentRoot, "dist", "utils", "image-resize-worker.js"), out: "image-resize-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "session-store", "worker.js"), out: "session-store-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "extensions", "thread-worker.js"), out: "extension-worker" },
+		{ in: join(codingAgentRoot, "dist", "core", "extensions", "thread-compiler.js"), out: "extension-compiler" },
 		{ in: join(codingAgentRoot, "dist", "core", "code-mode", "worker.js"), out: "code-mode-worker" },
 		{ in: join(repoRoot, "packages", "ai", "dist", "providers", "amazon-bedrock.js"), out: "amazon-bedrock" },
 	];

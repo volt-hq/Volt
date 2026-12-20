@@ -625,6 +625,7 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 			"image-resize-worker": join(codingAgentRoot, "src", "utils", "image-resize-worker.ts"),
 			"session-store-worker": join(codingAgentRoot, "src", "core", "session-store", "worker.ts"),
 			"extension-worker": join(codingAgentRoot, "src", "core", "extensions", "thread-worker.ts"),
+			"extension-compiler": join(codingAgentRoot, "src", "core", "extensions", "thread-compiler.ts"),
 			"code-mode-worker": join(codingAgentRoot, "src", "core", "code-mode", "worker.ts"),
 		},
 		outdir: scratchDirectory,
@@ -654,6 +655,7 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 	copyFileSync(join(scratchDirectory, "image-resize-worker.cjs"), join(stageDirectory, "image-resize-worker.cjs"));
 	copyFileSync(join(scratchDirectory, "session-store-worker.cjs"), join(stageDirectory, "session-store-worker.cjs"));
 	copyFileSync(join(scratchDirectory, "extension-worker.cjs"), join(stageDirectory, "extension-worker.cjs"));
+	copyFileSync(join(scratchDirectory, "extension-compiler.cjs"), join(stageDirectory, "extension-compiler.cjs"));
 	copyFileSync(join(scratchDirectory, "code-mode-worker.cjs"), join(stageDirectory, "code-mode-worker.cjs"));
 
 	const licenseDirectory = join(stageDirectory, "LICENSES");
