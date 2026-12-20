@@ -10,7 +10,7 @@ import { hardenPrivateRegularFileSync, PRIVATE_DIRECTORY_MODE, PRIVATE_FILE_MODE
 import type { ToolDefinition } from "../extensions/types.ts";
 import type { SessionEntry, SessionManager } from "../session-manager.ts";
 import { assertCurrentSessionSnapshot, isHostOnlySessionEntry, loadEntriesFromFile } from "../session-manager.ts";
-import { getResolvedThemeColors, getThemeExportColors } from "../theme/runtime.ts";
+import { getResolvedThemeColors, getThemeExportColors } from "../theme/state.ts";
 import { BUILTIN_PRESENTERS } from "../tools/presenters.ts";
 import { type PresenterSet, presentCustomMessage, presentToolCall } from "../ui/presentation.ts";
 import { messagePresentationHtml, type PresentedHtml, toolPresentationHtml } from "./ui-node-html.ts";

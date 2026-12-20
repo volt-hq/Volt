@@ -7,7 +7,7 @@
  */
 
 import type { ToolPresentation, UiNode, UiNodeStyledText, UiNodeToken } from "@hansjm10/volt-protocol";
-import { getLanguageFromPath } from "../theme/runtime.ts";
+import { getLanguageFromPath } from "../theme/state.ts";
 import type { UiStyledLine } from "../ui/ansi-tokens.ts";
 import { outputLines, resultText, type ToolPresentInput } from "../ui/presentation.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "./truncate.ts";

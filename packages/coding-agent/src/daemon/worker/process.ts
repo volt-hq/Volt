@@ -18,9 +18,9 @@
  */
 
 import { SettingsManager } from "../../core/settings-manager.ts";
-import { initTheme } from "../../core/theme/runtime.ts";
+import { initTheme } from "../../core/theme/state.ts";
 import { killTrackedDetachedChildren } from "../../utils/shell.ts";
-import { exitOnUncaughtError, killOwnDescendants } from "../process-tree.ts";
+import { endOwnDescendants, exitOnUncaughtError, killOwnDescendants } from "../process-tree.ts";
 import { markConversationWorkerProcess } from "../session-worktree.ts";
 import { WORKER_EXIT_CODES, type WorkerBootstrap, type WorkerExitReason } from "../worker-launcher.ts";
 import { runWorker } from "./host.ts";
@@ -87,8 +87,16 @@ function exitCode(reason: WorkerExitReason): number {
 	return reason === "crashed" ? 1 : WORKER_EXIT_CODES[reason];
 }
 
+/** The daemon starts this command once per conversation worker. */
+export async function runWorkerCommand(agentDir: string): Promise<never> {
+	const code = await runWorkerProcess(agentDir);
+	// End anything started since the daemon's worker_exit sweep, or everything if it could not sweep.
+	await endOwnDescendants();
+	process.exit(code);
+}
+
 /** Run the worker the daemon's launch describes; resolves with the process' exit code. */
-export async function runWorkerProcess(agentDir: string): Promise<number> {
+async function runWorkerProcess(agentDir: string): Promise<number> {
 	process.title = "volt-worker";
 	exitOnUncaughtError("volt worker");
 	markConversationWorkerProcess();
