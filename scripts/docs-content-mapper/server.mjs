@@ -1,8 +1,19 @@
 import { contexts } from "./contexts.mjs";
 
 // TypeScript 7.1 content mapper protocol: typescript/schemas/contentmapper.schema.json.
-// Treat each opted-in fence as an independent ES module. Never load or run its code.
-function transform(content) {
+// Map synthetic wrappers to the fences (or file boundaries) and the body verbatim.
+function mappedModule(body, { prefix = "", suffix = "", opening = 0, start = 0 }, closingLength = 0) {
+	const mappings = [];
+	if (prefix) mappings.push([0, prefix.length, opening, start - opening, 1]);
+	mappings.push([prefix.length, body.length, start, body.length, 0]);
+	if (suffix) mappings.push([prefix.length + body.length, suffix.length, start + body.length, closingLength, 1]);
+	return { extension: ".ts", text: prefix + body + suffix, mappings };
+}
+
+// Each script or opted-in fence is an independent ES module. Never load or run its code.
+function transform(fileName, content) {
+	if (fileName.endsWith(".voltcode")) return mappedModule(content, contexts.get("run_code"));
+
 	const modules = [];
 	let fence;
 	// Track unmarked fences too: a Markdown example can itself contain a checked fence.
@@ -18,14 +29,7 @@ function transform(content) {
 		}
 		if (!marker.startsWith(fence.marker) || info.trim()) continue;
 		if (fence.checked) {
-			const { start, opening, prefix = "", suffix = "" } = fence;
-			const body = content.slice(start, match.index);
-			// Map synthetic wrappers to the fences (atoms), and the body verbatim.
-			const mappings = [];
-			if (prefix) mappings.push([0, prefix.length, opening, start - opening, 1]);
-			mappings.push([prefix.length, body.length, start, body.length, 0]);
-			if (suffix) mappings.push([prefix.length + body.length, suffix.length, match.index, match[0].length, 1]);
-			modules.push({ extension: ".ts", text: prefix + body + suffix, mappings });
+			modules.push(mappedModule(content.slice(fence.start, match.index), fence, match[0].length));
 		}
 		fence = undefined;
 	}
@@ -46,7 +50,7 @@ function handle(method, params) {
 		case "openProject":
 			return {};
 		case "transform":
-			return transform(params.content);
+			return transform(params.fileName, params.content);
 		case "closeProject":
 			return null;
 		default:

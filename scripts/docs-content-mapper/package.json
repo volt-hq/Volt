@@ -4,7 +4,7 @@
 	"typescript": {
 		"contentMapper": {
 			"exec": ["node", "server.mjs"],
-			"extensions": [".md"],
+			"extensions": [".md", ".voltcode"],
 			"compilerOptions": []
 		}
 	}

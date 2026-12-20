@@ -1,0 +1,6 @@
+const cursor = load("cursor");
+if (!cursor || typeof cursor !== "object" || !("page" in cursor) || typeof cursor.page !== "number") {
+	throw new Error("Expected a stored cursor with a page number");
+}
+store("cursor", { ...cursor, page: cursor.page + 1 });
+return cursor.page;

@@ -12,5 +12,5 @@ export const contexts = new Map([
 	["command", { prefix: `${extension}declare const ctx: SDK.ExtensionCommandContext;\n` }],
 	["session", { prefix: `${sdk}declare const session: SDK.AgentSession;\n` }],
 	["host", { prefix: `${sdk}declare const host: SDK.ConversationHost;\ndeclare const conversation: SDK.HostedConversation;\n` }],
-	["run_code", { prefix: runCode, suffix: "});\n" }],
+	["run_code", { prefix: runCode, suffix: "\n});\n" }],
 ]);

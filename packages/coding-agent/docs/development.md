@@ -146,7 +146,13 @@ For a fragment, append one [context](../../../scripts/docs-content-mapper/contex
 
 Use ` ```ts check run_code ` for a [Code Mode](code-mode.md) script body. The mapper wraps it in an async function so `await` and `return` work. The [script types](../src/core/code-mode/script-api.ts) cover bindable built-ins and the common MCP result shape, not a session's active tools, permissions, or a server's schemas. The docs compiler is not a sandbox: Node globals in its type environment are not available in Code Mode.
 
-Only the docs compiler and its integration tests pass `--runExternalCode` to start the repository's [Markdown mapper](../../../scripts/docs-content-mapper/server.mjs). TypeScript reports errors at the original Markdown lines without running the examples.
+Only the docs compiler and its integration tests pass `--runExternalCode` to start the repository's [content mapper](../../../scripts/docs-content-mapper/server.mjs). TypeScript reports errors at the original source lines without running the examples.
+
+### Code Mode test fixtures
+
+Put standalone `run_code` bodies in [test/code-mode/scripts/](../test/code-mode/scripts/) with a `.voltcode` extension. Write the script as the model would submit it, without a fence, imports or a function wrapper. `npm run check:docs` picks up these files automatically and checks them with the same `run_code` context as the guide.
+
+In [test/suite/run-code.test.ts](../test/suite/run-code.test.ts), `runFixture("combine-files")` sends the contents of `combine-files.voltcode` unchanged through the session harness. Keep intentionally invalid scripts and cases that interpolate test-specific values inline.
 
 ## Session discovery benchmark
 
