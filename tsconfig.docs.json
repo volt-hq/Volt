@@ -10,6 +10,6 @@
 		"packages/coding-agent/docs/sdk.md",
 		"packages/coding-agent/docs/session-format.md"
 	],
-	"include": ["packages/coding-agent/src/**/*.d.ts"],
+	"include": ["packages/coding-agent/src/**/*.d.ts", "packages/coding-agent/test/code-mode/scripts/**/*.voltcode"],
 	"contentMappers": [{ "package": "./scripts/docs-content-mapper" }]
 }
