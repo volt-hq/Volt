@@ -303,6 +303,9 @@ describe("createAgentSession session manager defaults", () => {
 				disableMcp: true,
 			});
 			sessions.push(session);
+			// An unnamed session titles itself with a second request. That one ignores the SSE setting, so it
+			// tries a real WebSocket first and reaches this fetch only if the connection fails in time.
+			await session.setSessionName("routing");
 			await session.prompt("hello");
 			expect(requests).toHaveLength(1);
 			const { headers, key } = requests.pop()!;
