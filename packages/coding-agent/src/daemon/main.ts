@@ -191,6 +191,8 @@ export interface VoltdRuntimeServices {
 	logger: DaemonLogger;
 	state: VoltdStateStore;
 	stateManager: IrohRemoteHostStateManager;
+	/** Global policy and the last durably saved active client set. */
+	readonly lanDiscoveryActive: boolean;
 	changes: ChangeAssociationService;
 	auditLogger: IrohRemoteAuditLogger;
 	controlServer: ControlServer;
@@ -227,6 +229,7 @@ export interface VoltdServiceExtensionInstance {
 	onThemeChanged?(): void;
 	/** Keep-awake status changed (control toggle, phone RPC toggle, or degradation). */
 	onKeepAwakeChanged?(): void;
+	onLanDiscoveryChanged?(): void;
 	statusExtras?(): {
 		phoneConnections?: number;
 		relayCount?: number;
@@ -413,6 +416,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		log("error", "invalid remote.pullRequestDiscovery setting: expected a boolean");
 		return finishBeforeServing(1);
 	}
+	if (remoteSettings.lanDiscovery !== undefined && typeof remoteSettings.lanDiscovery !== "boolean") {
+		log("error", "invalid remote.lanDiscovery setting: expected a boolean");
+		return finishBeforeServing(1);
+	}
+	const lanDiscoveryEnabled = remoteSettings.lanDiscovery !== false && process.env.VOLT_DISABLE_LAN_DISCOVERY !== "1";
+	let paired = state.state.clients.length > 0;
 	const allowTools =
 		configuredAllowTools === undefined
 			? null
@@ -437,6 +446,17 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				// State-manager mutations are security-sensitive: callers must not
 				// expose tickets or acknowledge pairing/revocation before durability.
 				await state.persistHostState(hostState);
+				const nowPaired = hostState.clients.length > 0;
+				if (paired !== nowPaired) {
+					paired = nowPaired;
+					for (const extension of extensionInstances) {
+						try {
+							extension.onLanDiscoveryChanged?.();
+						} catch {
+							log("warn", "LAN discovery update failed");
+						}
+					}
+				}
 			},
 		},
 	});
@@ -1235,6 +1255,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		logger,
 		state,
 		stateManager,
+		get lanDiscoveryActive() {
+			return lanDiscoveryEnabled && paired;
+		},
 		changes,
 		auditLogger,
 		controlServer,

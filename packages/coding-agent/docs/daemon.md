@@ -280,8 +280,8 @@ Each worker watches the global and project `settings.json`, `auth.json`, and
 `models.json`. A change written by any process, such as `/settings` or
 `/login` in another terminal, reaches the conversations of every live worker:
 their settings reload (extensions see `settings_changed`) and their
-credentials and model lists refresh. The daemon reads `remote.allowTools` and
-`remote.pullRequestDiscovery` from the global settings when it starts.
+credentials and model lists refresh. The daemon reads `remote.allowTools`,
+`remote.lanDiscovery` and `remote.pullRequestDiscovery` from the global settings when it starts.
 
 ### Crashes, restarts, and stopping
 

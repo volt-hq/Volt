@@ -274,6 +274,7 @@ async function fixture(grant = capabilities) {
 		agentDir,
 		state,
 		stateManager,
+		lanDiscoveryActive: false,
 		paths: getDaemonPaths(agentDir),
 		logger: { log, child: () => log },
 		auditLogger: new IrohRemoteAuditLogger(),
