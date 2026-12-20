@@ -1,7 +1,7 @@
 {
 	"name": "@hansjm10/volt-agent-core",
 	"version": "0.9.4",
-	"description": "General-purpose agent with transport abstraction, state management, and attachment support",
+	"description": "Product-agnostic conversation kernel over an append-only log, and the stateless agent loop it runs",
 	"type": "module",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
