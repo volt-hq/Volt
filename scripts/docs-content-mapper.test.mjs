@@ -141,6 +141,24 @@ test("binds the tui and editor only in the tui_editor context, beside an example
 	assert.equal(result.output.match(/error TS/g)?.length, 3, result.output);
 });
 
+test("binds the agent tool, client and model only in the requested agent context", (t) => {
+	const result = check(t, [
+		"```ts check agent_loop",
+		"const name: string = readFileTool.name;",
+		"client.streamSimple(model, { messages: [] });",
+		"```",
+		"```ts check agent_tool",
+		"const name: number = readFileTool.name;",
+		"client.streamSimple(model, { messages: [] });",
+		"```",
+	].join("\n"));
+	assert.notEqual(result.status, 0);
+	assert.match(result.output, /example\.md\(6,7\): error TS2322:.*number/);
+	assert.match(result.output, /example\.md\(7,1\): error TS2304:.*client/);
+	assert.match(result.output, /example\.md\(7,21\): error TS2304:.*model/);
+	assert.equal(result.output.match(/error TS/g)?.length, 3, result.output);
+});
+
 test("checks run_code bodies with the script globals and allows top-level return", (t) => {
 	const result = check(t, [
 		"```typescript check run_code",

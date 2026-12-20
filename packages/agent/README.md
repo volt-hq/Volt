@@ -22,7 +22,7 @@ The design is described in the [architecture rewrite RFC](https://github.com/vol
 
 ## Quick start
 
-```typescript
+```typescript check agent_tool
 import { Conversation, InMemoryConversationLog } from "@hansjm10/volt-agent-core";
 import { builtInModels, builtInProviders, createAiClient } from "@hansjm10/volt-ai";
 
@@ -134,7 +134,7 @@ Steering and follow-up queues drain `"one-at-a-time"` by default; change them wi
 Durable settings are log entries:
 
 - `setModel(model)`, `setThinkingLevel(level)`, `setFastMode(enabled)`, `setPlanning(snapshot)`, `setName(name)`, `setLabel(targetId, label?)`;
-- `append(entries)` commits host entries in one batch: registered product types, or core `custom`, `custom_message`, `message`, and `subagent_spawn`;
+- `append(entries)` commits host entries in one batch: registered product types, or core `custom`, `custom_message`, and `message`;
 - `runHostOperation(operation)` runs exclusive host work that may append entries;
 - `beginActivity(kind)` counts non-exclusive host work (`bash`, `extension_command`, `background`) toward `busy` until the returned release runs.
 
@@ -160,23 +160,25 @@ The kernel converts messages with `convertToLlm` unless `ConversationOptions.con
 
 ## Tools
 
-```typescript
+```typescript check
 import { readFile } from "node:fs/promises";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import { Type } from "typebox";
+
+const readFileSchema = Type.Object({ path: Type.String() });
 
 const readFileTool = {
   name: "read_file",
   label: "Read file",
   description: "Read a UTF-8 file",
-  parameters: Type.Object({ path: Type.String() }),
+  parameters: readFileSchema,
   executionMode: "sequential",
   async execute(_toolCallId, params, signal, onUpdate) {
     onUpdate?.({ content: [{ type: "text", text: "Reading..." }], details: {} });
     const text = await readFile(params.path, { encoding: "utf8", signal });
     return { content: [{ type: "text", text }], details: { path: params.path } };
   },
-} satisfies AgentTool;
+} satisfies AgentTool<typeof readFileSchema>;
 ```
 
 `setTools(tools)` replaces the tool list; names must be unique. Thrown tool errors become failed tool results. Return `isError: true` to keep structured failure details. A result may request `disposition: "stop"` or one tool-free `disposition: "final_response"`.
@@ -199,7 +201,7 @@ With `promptCacheRefresh` (an `AiClient` implements it), `refreshPromptCache(sig
 
 ## Low-level loop
 
-```typescript
+```typescript check agent_loop
 import { agentLoop, convertToLlm } from "@hansjm10/volt-agent-core";
 
 const stream = agentLoop(
