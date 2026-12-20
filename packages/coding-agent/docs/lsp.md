@@ -107,6 +107,28 @@ npm install -g typescript@7.1.2 --ignore-scripts --include=optional
 
 This replaces the global TypeScript compiler. Lifecycle scripts are disabled; optional native dependencies are required. To avoid a global replacement, install a compatible native compiler yourself and set `lsp.servers.typescript.command` to its explicit executable path plus `--lsp`, `--stdio`. Custom and explicit commands are not automatically repaired.
 
+#### Content-mapped files
+
+TypeScript 7.1 [content mappers](https://www.typescriptlang.org/docs/handbook/content-mappers/introduction.html) let the compiler check files that embed TypeScript, such as `.vue`, `.astro`, `.svelte`, `.mdx`, or Markdown examples. The built-in server does not receive those files by default. For diagnostics and navigation in them, route their extensions to the server and allow it to start the mappers:
+
+```json
+{
+  "lsp": {
+    "servers": {
+      "typescript": {
+        "fileExtensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue"],
+        "initializationOptions": { "runExternalCode": true }
+      }
+    }
+  }
+}
+```
+
+- `fileExtensions` replaces the default list: repeat the defaults and add each mapped extension.
+- `runExternalCode` is the language server's counterpart of `tsc --runExternalCode`, as accepted by TypeScript 7.1.2. A content mapper is an executable that the project's `tsconfig.json` names, and the server runs it with your permissions. Set it in global settings, or in the `.volt/settings.json` of a project you trust.
+- Without `runExternalCode`, the server reports TS18068 on `tsconfig.json` and returns nothing for mapped files, so Volt reports no diagnostics in them. That is not a clean check.
+- The mapper must be registered in the `tsconfig.json` or `jsconfig.json` the server loads for the file. A mapper registered only in another config, such as a `tsconfig.docs.json` that a separate `tsc -p` run uses, is not applied.
+
 ### Swift
 
 The built-in Swift server resolves `sourcekit-lsp` from inherited PATH first. On macOS only, if that unchanged built-in bare command is missing, Volt may use `xcrun --find sourcekit-lsp` to find SourceKit-LSP in the selected developer toolchain. There is no `xcrun` fallback for custom commands or explicit paths, and no automatic Swift/Xcode installation.
