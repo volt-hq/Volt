@@ -8,7 +8,6 @@ import type { ExtensionDefinition } from "../core/extensions/types.ts";
 import type { SettingsManager } from "../core/settings-manager.ts";
 import { normalizePath } from "../utils/paths.ts";
 import type { Args } from "./args.ts";
-import { processFileArguments } from "./file-processor.ts";
 import { buildInitialMessage } from "./initial-message.ts";
 
 export interface StartupContext {
@@ -73,6 +72,8 @@ export async function prepareInitialMessage(
 		return buildInitialMessage({ parsed, stdinContent });
 	}
 
+	// Only @file arguments need the image codecs.
+	const { processFileArguments } = await import("./file-processor.ts");
 	const { text, images } = await processFileArguments(parsed.fileArgs, { autoResizeImages });
 	return buildInitialMessage({
 		parsed,

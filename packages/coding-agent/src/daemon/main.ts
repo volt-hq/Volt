@@ -22,14 +22,14 @@ import {
 import { sweepScratchDirectories } from "../core/session-scratch.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
 import {
+	applyTheme,
 	getCurrentThemeName,
 	getResolvedThemeColors,
-	getThemeByName,
-	initTheme,
+	initThemeSelection,
+	notifyThemeChange,
 	onThemeChange,
-	setTheme,
-} from "../core/theme/state.ts";
-import { BRAVE_SEARCH_AUTH_PROVIDER } from "../core/tools/web-search.ts";
+} from "../core/theme/active.ts";
+import { BRAVE_SEARCH_AUTH_PROVIDER } from "../core/tools/web-search-auth.ts";
 import { ChangeAssociationService } from "./change-association.ts";
 import { ChangeStore } from "./changes-store.ts";
 import type {
@@ -398,7 +398,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 
 	// The daemon's theme instance: persisted name from voltd state, no hot-reload
 	// watcher (that is the rendering TUI's job).
-	initTheme(state.state.settings.themeName, false);
+	initThemeSelection(state.state.settings.themeName, "truecolor");
 	const stateManager = new IrohRemoteHostStateManager({
 		store: {
 			read: () => state.getHostState(),
@@ -961,9 +961,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				return;
 			}
 			case "theme_set": {
-				// Validate before applying: runtime setTheme falls back to dark on
-				// failure, which must not clobber the active theme on a bad request.
-				if (!getThemeByName(request.theme)) {
+				try {
+					applyTheme(request.theme, "truecolor");
+				} catch {
 					connection.send({
 						type: "error",
 						id: request.id,
@@ -972,16 +972,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					});
 					return;
 				}
-				const result = setTheme(request.theme, false);
-				if (!result.success) {
-					connection.send({
-						type: "error",
-						id: request.id,
-						code: "invalid_theme",
-						message: result.error ?? `unknown theme: ${request.theme}`,
-					});
-					return;
-				}
+				notifyThemeChange();
 				state.updateSettings({ themeName: request.theme });
 				connection.send({ type: "ok", id: request.id });
 				return;

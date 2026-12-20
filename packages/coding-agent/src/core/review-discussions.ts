@@ -16,7 +16,6 @@ import type {
 	RpcListReviewDiscussions,
 	RpcResetReviewDiscussion,
 	RpcReviewDiscussion,
-	RpcReviewDiscussionLink,
 	RpcStartReviewDiscussions,
 } from "@hansjm10/volt-protocol";
 import { canonicalizePath, resolvePath } from "../utils/paths.ts";
@@ -119,17 +118,6 @@ function canonicalCwd(cwd: string): string {
 	return canonicalizePath(resolvePath(cwd));
 }
 
-/** Discussion child `sessionId`'s link as clients see it. */
-export function projectReviewDiscussionLink(link: ReviewDiscussionLink, sessionId: string): RpcReviewDiscussionLink {
-	return {
-		discussionId: link.discussionId,
-		runId: link.runId,
-		findingId: link.findingId,
-		sourceSessionId: link.source.sessionId,
-		sessionId,
-	};
-}
-
 /**
  * Immutable finding context is restored even when a device opens a reset child
  * before any turn. Writes through the manager's log writer, before the
@@ -180,30 +168,6 @@ export async function seedReviewDiscussionSession(manager: SessionManager): Prom
 		].join("\n"),
 		false,
 	);
-}
-
-/**
- * The discussion link of stored session `ref`, when its discussion's source
- * records it as a child: read from the store's derived index, without
- * loading either log.
- */
-export async function getReviewDiscussionLink(ref: SessionReference): Promise<RpcReviewDiscussionLink | undefined> {
-	const lease = await acquireSharedSQLiteSessionStore(ref.sessionDirectory);
-	try {
-		if (lease.client.info.storeId !== ref.storeId) throw new Error("Review store identity changed");
-		const child = await lease.client.findReviewDiscussionChild(identityOf(ref));
-		return child
-			? {
-					discussionId: child.discussionId,
-					runId: child.runId,
-					findingId: child.findingId,
-					sourceSessionId: child.source.sessionId,
-					sessionId: child.child.sessionId,
-				}
-			: undefined;
-	} finally {
-		await lease.release();
-	}
 }
 
 /**

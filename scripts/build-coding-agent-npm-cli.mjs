@@ -62,34 +62,43 @@ function assertBundleMetafile(metafile) {
 }
 
 // Check the emitted chunks, since splitting can put code from another role in a shared chunk.
-function assertWorkerIsolation({ outputs }) {
+function assertProcessIsolation({ outputs }) {
 	const entries = new Map(Object.entries(outputs).map(([path, output]) => [output.entryPoint, path]));
-	const chunks = new Set();
-	function include(entry) {
-		const path = entries.get(`packages/coding-agent/dist/${entry}.js`);
-		if (!path) throw new Error(`Missing lazy CLI entry: ${entry}`);
-		chunks.add(path);
+	function check(role, selected, excluded, excludeTui = false) {
+		const chunks = new Set();
+		for (const entry of ["cli", "cli-main", ...selected]) {
+			const path = entries.get(`packages/coding-agent/dist/${entry}.js`);
+			if (!path) throw new Error(`Missing lazy CLI entry: ${entry}`);
+			chunks.add(path);
+		}
 		for (const chunk of chunks) {
 			for (const dependency of outputs[chunk].imports) {
-				if (!dependency.external && dependency.kind !== "dynamic-import") chunks.add(dependency.path);
+				if (dependency.kind === "dynamic-import") continue;
+				if (!dependency.external) chunks.add(dependency.path);
+				else if (excludeTui && /^@hansjm10\/volt-tui(?:\/|$)/.test(dependency.path)) {
+					throw new Error(`${role} unexpectedly loads ${dependency.path} through ${chunk}`);
+				}
 			}
-		}
-	}
-	function exclude(modules) {
-		for (const chunk of chunks) {
-			for (const name of modules) {
+			for (const name of excluded) {
 				if (outputs[chunk].inputs[`packages/coding-agent/dist/${name}.js`]?.bytesInOutput) {
-					throw new Error(`Worker unexpectedly loads ${name} through ${chunk}`);
+					throw new Error(`${role} unexpectedly loads ${name} through ${chunk}`);
 				}
 			}
 		}
 	}
-	include("cli");
-	include("cli-main");
-	include("daemon/worker/process");
-	exclude(["daemon/main", "daemon/iroh-service", "daemon/worker/extension-inventory-process", "core/extensions/virtual-modules", "sdk-exports"]);
-	include("core/extensions/virtual-modules");
-	exclude(["index", "modes/interactive/interactive-mode", "utils/syntax-highlight"]);
+	const server = ["daemon/main", "daemon/iroh-service"];
+	const worker = "daemon/worker/process";
+	const inventory = "daemon/worker/extension-inventory-process";
+	const extensions = "core/extensions/virtual-modules";
+	check("Worker", [worker], [...server, inventory, extensions, "sdk-exports"]);
+	check("Worker with extensions", [worker, extensions], ["index", "modes/interactive/interactive-mode", "utils/syntax-highlight"]);
+	check("Daemon control", ["daemon/cli"], [...server, worker, inventory], true);
+	check("Extension inventory", ["daemon/cli", inventory], [...server, worker]);
+	check("Daemon", ["daemon/cli", "daemon/foreground"], [
+		worker, inventory, extensions, "sdk-exports", "core/extensions/loader", "core/host/conversation-host",
+		"core/sdk", "core/protocol/server/connection", "core/review", "core/review-discussions", "core/mcp/manager",
+		"core/lsp/manager", "core/model-registry", "core/tools/web-search", "utils/image-codec", "utils/syntax-highlight",
+	], true);
 }
 
 function smokeTestCli() {
@@ -147,7 +156,7 @@ async function build() {
 		external: allowedExternalPackages,
 	});
 	assertBundleMetafile(result.metafile);
-	assertWorkerIsolation(result.metafile);
+	assertProcessIsolation(result.metafile);
 	assertRequiredFile(cliOutputPath);
 	chmodSync(cliOutputPath, 0o755);
 	smokeTestCli();

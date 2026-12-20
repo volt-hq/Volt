@@ -4,14 +4,9 @@ import { createInterface } from "node:readline";
 import { getAgentDir, VERSION } from "../config.ts";
 import { createDaemonClient } from "./control-client.ts";
 import type { ControlKeepAwakeStatus, ControlResponse, RemoteTransportHealth } from "./control-protocol.ts";
-import { createIrohDaemonService } from "./iroh-service.ts";
-import {
-	type DaemonEnvironmentBase,
-	type DaemonEnvironmentStatus,
-	resolveDaemonEnvironment,
-} from "./login-environment.ts";
-import { DAEMON_IDLE_EXIT_MS, type PidfileContents, readPidfile, runVoltDaemon } from "./main.ts";
+import type { DaemonEnvironmentBase, DaemonEnvironmentStatus } from "./login-environment.ts";
 import { getDaemonPaths } from "./paths.ts";
+import { type PidfileContents, readPidfile } from "./pidfile.ts";
 import { runDaemonPrintEnv } from "./print-env.ts";
 import { verifyPidfileProcess } from "./process-identity.ts";
 import { endOwnDescendants } from "./process-tree.ts";
@@ -27,8 +22,6 @@ import {
 	waitForDaemonExit,
 } from "./spawn.ts";
 import { inspectVoltdStateFiles, regenerateInvalidVoltdState } from "./state.ts";
-import { runExtensionInventoryProcess } from "./worker/extension-inventory-process.ts";
-import { ProcessWorkerLauncher } from "./worker-launcher.ts";
 
 const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS; // 60s drain cap + margin
 const STOP_SIGNAL_GRACE_TIMEOUT_MS = 5_000;
@@ -642,18 +635,9 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 				process.exitCode = 1;
 				return true;
 			}
-			const serviceStart = rest.includes("--service");
-			const code = await runVoltDaemon(
-				{
-					agentDir,
-					foreground: true,
-					prepareEnvironment: () => resolveDaemonEnvironment({ serviceStart }),
-					workerLauncher: new ProcessWorkerLauncher(),
-					// The login service keeps its daemon; one started on demand exits once nothing needs it (D8).
-					...(serviceStart ? {} : { idleExitMs: DAEMON_IDLE_EXIT_MS }),
-				},
-				[createIrohDaemonService()],
-			);
+			// Control commands and inventory probes never host the daemon.
+			const { runForegroundDaemon } = await import("./foreground.ts");
+			const code = await runForegroundDaemon(agentDir, rest.includes("--service"));
 			// The run loop resolves after durable quiescing and bounded native disposal, but
 			// the native iroh handle can keep the event loop alive afterwards (notably
 			// on Windows), leaving a zombie that clients still probe as "draining".
@@ -668,6 +652,7 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 			return true;
 		case "extension-inventory": {
 			// Internal and unlisted: the daemon starts one per extension inventory it evaluates.
+			const { runExtensionInventoryProcess } = await import("./worker/extension-inventory-process.ts");
 			const code = await runExtensionInventoryProcess(agentDir);
 			// Answered and stopped, or failed: whatever is still descended from it ends with it; extension factories
 			// may leave handles open.

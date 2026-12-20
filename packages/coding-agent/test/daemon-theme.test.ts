@@ -5,11 +5,12 @@
  * clobbering the active theme.
  */
 
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getCurrentThemeName } from "../src/core/theme/runtime.ts";
+import { getCurrentThemeName } from "../src/core/theme/active.ts";
+import { loadThemeJson } from "../src/core/theme/discovery.ts";
 import { createDaemonClient } from "../src/daemon/control-client.ts";
 import type { ControlEvent } from "../src/daemon/control-protocol.ts";
 import { runVoltDaemon } from "../src/daemon/main.ts";
@@ -21,9 +22,11 @@ describe("voltd theme_set + theme_snapshot", () => {
 
 	beforeEach(() => {
 		agentDir = mkdtempSync(join(tmpdir(), "voltd-theme-"));
+		vi.stubEnv("VOLT_CODING_AGENT_DIR", agentDir);
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		rmSync(agentDir, { recursive: true, force: true });
 	});
 
@@ -59,6 +62,37 @@ describe("voltd theme_set + theme_snapshot", () => {
 		expect((rejected as { code?: string }).code).toBe("invalid_theme");
 		expect(getCurrentThemeName()).toBe(themeBefore);
 		expect(events.filter((event) => event.type === "theme_snapshot")).toHaveLength(0);
+
+		// Custom themes publish resolved tokens even when no terminal provides a color mode.
+		const dark = loadThemeJson("dark");
+		const themes = join(agentDir, "themes");
+		mkdirSync(themes, { recursive: true });
+		for (const [name, accent] of [
+			["custom", 24],
+			["broken", "missing-variable"],
+		] as const) {
+			writeFileSync(
+				join(themes, `${name}.json`),
+				JSON.stringify({ ...dark, name, colors: { ...dark.colors, accent } }),
+			);
+		}
+		expect(await client.request({ type: "theme_set", theme: "custom" })).toMatchObject({ type: "ok" });
+		await vi.waitFor(() => {
+			expect(events).toContainEqual(
+				expect.objectContaining({
+					type: "theme_snapshot",
+					themeName: "custom",
+					tokens: expect.objectContaining({ accent: "#005f87" }),
+				}),
+			);
+		});
+		expect(await client.request({ type: "theme_set", theme: "broken" })).toMatchObject({
+			type: "error",
+			code: "invalid_theme",
+		});
+		expect(getCurrentThemeName()).toBe("custom");
+		expect(events.filter((event) => event.type === "theme_snapshot")).toHaveLength(1);
+		events.length = 0;
 
 		// Valid theme: ok + theme_snapshot with resolved hex tokens.
 		const accepted = await client.request({ type: "theme_set", theme: "light" });

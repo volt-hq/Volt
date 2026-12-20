@@ -88,7 +88,7 @@ function getCustomThemeInfos(customThemesDir: string): ThemeInfo[] {
 		}
 		const themePath = path.join(customThemesDir, file);
 		try {
-			const customTheme = loadThemeFromPath(themePath);
+			const customTheme = loadThemeFromPath(themePath, "truecolor");
 			if (customTheme.name) {
 				result.push({ name: customTheme.name, path: themePath });
 			}
@@ -126,7 +126,7 @@ export function loadThemeJson(
 	return parseThemeJsonContent(name, content);
 }
 
-export function loadThemeFromPath(themePath: string, mode?: ColorMode): Theme {
+export function loadThemeFromPath(themePath: string, mode: ColorMode): Theme {
 	const content = fs.readFileSync(themePath, "utf-8");
 	const themeJson = parseThemeJsonContent(themePath, content);
 	return createThemeFromJson(themeJson, mode, themePath);
@@ -134,7 +134,7 @@ export function loadThemeFromPath(themePath: string, mode?: ColorMode): Theme {
 
 export function loadTheme(
 	name: string,
-	mode?: ColorMode,
+	mode: ColorMode,
 	registeredThemes: ReadonlyMap<string, Theme> = NO_REGISTERED_THEMES,
 	dirs?: ThemeDiscoveryDirs,
 ): Theme {

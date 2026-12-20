@@ -25,6 +25,9 @@
 - **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only. Exceptions, each a literal specifier with a comment saying why, so esbuild keeps it a lazy initializer in the standalone binary and a chunk in the npm bundle:
   - `packages/coding-agent/src/cli.ts` loads the app with one `import()` so `--version`, `daemon print-env`, and the compile cache run before the app evaluates.
   - `packages/coding-agent/src/main.ts` loads the selected CLI command, conversation worker, interactive terminal, or in-process runtime so each process initializes only its own entry point.
+  - `packages/coding-agent/src/cli/startup.ts` loads file processing and image codecs only for file arguments.
+  - `packages/coding-agent/src/daemon/cli.ts` loads the foreground daemon or the extension inventory process only for its own command.
+  - `packages/coding-agent/src/daemon/iroh-service.ts` loads workspace protocol handling, forwarded frame dispatch, and agent model discovery on their first respective requests.
   - `packages/coding-agent/src/client/protocol-client.ts` loads the loopback server only when an SDK client opens an in-process connection.
   - `packages/coding-agent/src/sea/register-bedrock.ts` loads the Bedrock provider (the AWS SDK) on its first request.
   - `packages/coding-agent/src/core/extensions/loader.ts` loads Jiti, Babel and the host module map with the first extension file. Source and unbundled SDK hosts also load their public SDK namespace there.
