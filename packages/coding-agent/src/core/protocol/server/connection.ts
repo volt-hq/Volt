@@ -126,6 +126,7 @@ const STRUCTURAL_INTENTS: ReadonlySet<string> = new Set([
 	"clone",
 	"import_session",
 	"review_open_session",
+	"review_open_findings_chat",
 	"open_work",
 ]);
 
@@ -383,6 +384,7 @@ const CODED_REJECTIONS: Readonly<Record<string, KnownRejectionCode>> = {
 	client_input_recovery_blocked: "unavailable",
 	conversation_locked: "locked",
 	review_discussions_unavailable: "unavailable",
+	review_findings_chat_busy: "busy",
 	review_source_unavailable: "unavailable",
 };
 

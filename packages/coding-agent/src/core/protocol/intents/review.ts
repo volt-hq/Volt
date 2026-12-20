@@ -8,7 +8,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import type { IntentOption } from "@hansjm10/volt-protocol";
 import { parseCodeHostPullRequestUrl } from "../../code-host/identity.ts";
-import { openReviewFindings } from "../../host/review-handoff.ts";
+import { openReviewFindings, openReviewFindingsChat } from "../../host/review-handoff.ts";
 import {
 	type CurrentBranchPullRequest,
 	linkedCurrentBranchPullRequest,
@@ -513,6 +513,43 @@ export const reviewOpenSessionIntent = defineIntent({
 	},
 	accept: (opened) =>
 		opened.cancelled ? { result: { cancelled: true as const } } : { conversation: opened.sessionId },
+});
+
+export const reviewOpenFindingsChatIntent = defineIntent({
+	name: "review_open_findings_chat",
+	label: "Discuss all findings",
+	description:
+		"Open this device's chat with every finding of a durable review, creating it the first time; later opens return to the same chat.",
+	category: "review",
+	scope: "conversation",
+	fence: "branch",
+	remote: "safe",
+	requires: control,
+	whileBusy: "reject",
+	presentation: { kind: "detail", group: "Review", priority: 65 },
+	// The run's General and its finding discussions stay apart from the findings chat.
+	sourceOwned: true,
+	available: (view) =>
+		view.services.reviewFindingsChats
+			? INTENT_ENABLED
+			: { enabled: false, reason: "Findings chats belong to paired devices", code: "unavailable" },
+	async run(ctx, input) {
+		const { host, client, session } = targetOf(ctx);
+		const chats = ctx.services.reviewFindingsChats;
+		if (!chats) throw new IntentRejectedError("unavailable", "Findings chats belong to paired devices");
+		return await openReviewFindingsChat(
+			{ host, client, sessionManager: session.sessionManager },
+			input.runId,
+			chats,
+			ctx.assertCurrent,
+		);
+	},
+	accept: (opened) =>
+		opened.kind === "cancelled"
+			? { result: { cancelled: true as const } }
+			: opened.kind === "unavailable"
+				? { result: { unavailable: true as const, conversation: opened.sessionId } }
+				: { conversation: opened.sessionId },
 });
 
 export const reviewAcknowledgeIntent = defineIntent({

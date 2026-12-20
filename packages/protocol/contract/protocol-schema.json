@@ -233,6 +233,7 @@
 				"review",
 				"review_rerun",
 				"review_open_session",
+				"review_open_findings_chat",
 				"review_acknowledge",
 				"review_record_finding_outcome",
 				"review_publish",
@@ -2033,6 +2034,15 @@
 					"$ref": "#/$defs/Control.Request.worker_authority"
 				},
 				{
+					"$ref": "#/$defs/Control.Request.worker_findings_chat_open"
+				},
+				{
+					"$ref": "#/$defs/Control.Request.worker_findings_chat_commit"
+				},
+				{
+					"$ref": "#/$defs/Control.Request.worker_findings_chat_release"
+				},
+				{
 					"$ref": "#/$defs/Control.Request.worker_change_pull_request"
 				},
 				{
@@ -2736,6 +2746,106 @@
 					"type": "string",
 					"maxLength": 1024,
 					"pattern": "^[\\s\\S]{0,1024}$"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Control.Request.worker_findings_chat_commit": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"leaseId",
+				"sessionGeneration"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "worker_findings_chat_commit"
+				},
+				"id": {
+					"type": "string"
+				},
+				"leaseId": {
+					"type": "string",
+					"maxLength": 64
+				},
+				"sessionGeneration": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 512,
+					"pattern": "^[^\\u0000]+$"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Control.Request.worker_findings_chat_open": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"relayId",
+				"runId",
+				"source"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "worker_findings_chat_open"
+				},
+				"id": {
+					"type": "string"
+				},
+				"relayId": {
+					"type": "string"
+				},
+				"runId": {
+					"type": "string",
+					"maxLength": 256,
+					"pattern": "^[\\s\\S]{1,256}$"
+				},
+				"source": {
+					"type": "object",
+					"required": [
+						"sessionId",
+						"sessionGeneration"
+					],
+					"properties": {
+						"sessionId": {
+							"type": "string",
+							"maxLength": 512,
+							"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+						},
+						"sessionGeneration": {
+							"type": "string",
+							"minLength": 1,
+							"maxLength": 512,
+							"pattern": "^[^\\u0000]+$"
+						}
+					},
+					"additionalProperties": false
+				}
+			},
+			"additionalProperties": false
+		},
+		"Control.Request.worker_findings_chat_release": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"leaseId"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "worker_findings_chat_release"
+				},
+				"id": {
+					"type": "string"
+				},
+				"leaseId": {
+					"type": "string",
+					"maxLength": 64
 				}
 			},
 			"additionalProperties": false
@@ -3570,6 +3680,9 @@
 					"$ref": "#/$defs/Control.Response.worker_authority_result"
 				},
 				{
+					"$ref": "#/$defs/Control.Response.worker_findings_chat"
+				},
+				{
 					"$ref": "#/$defs/Control.Response.worker_change_pull_request_result"
 				},
 				{
@@ -4031,6 +4144,78 @@
 				},
 				"descendantsEnded": {
 					"type": "boolean"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Control.Response.worker_findings_chat": {
+			"type": "object",
+			"required": [
+				"type",
+				"id",
+				"chat"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "worker_findings_chat"
+				},
+				"id": {
+					"type": "string"
+				},
+				"chat": {
+					"anyOf": [
+						{
+							"type": "object",
+							"required": [
+								"state",
+								"sessionId",
+								"sessionGeneration"
+							],
+							"properties": {
+								"state": {
+									"type": "string",
+									"const": "linked"
+								},
+								"sessionId": {
+									"type": "string",
+									"maxLength": 512,
+									"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+								},
+								"sessionGeneration": {
+									"type": "string",
+									"minLength": 1,
+									"maxLength": 512,
+									"pattern": "^[^\\u0000]+$"
+								}
+							},
+							"additionalProperties": false
+						},
+						{
+							"type": "object",
+							"required": [
+								"state",
+								"sessionId",
+								"leaseId"
+							],
+							"properties": {
+								"state": {
+									"type": "string",
+									"const": "reserved"
+								},
+								"sessionId": {
+									"type": "string",
+									"maxLength": 512,
+									"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+								},
+								"leaseId": {
+									"type": "string",
+									"maxLength": 64
+								}
+							},
+							"additionalProperties": false
+						}
+					]
 				}
 			},
 			"additionalProperties": false
@@ -5984,6 +6169,9 @@
 					"$ref": "#/$defs/Frame.intent.review_open_session"
 				},
 				{
+					"$ref": "#/$defs/Frame.intent.review_open_findings_chat"
+				},
+				{
 					"$ref": "#/$defs/Frame.intent.review_acknowledge"
 				},
 				{
@@ -7494,6 +7682,35 @@
 				},
 				"input": {
 					"$ref": "#/$defs/IntentInput.review_export_feedback"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.intent.review_open_findings_chat": {
+			"type": "object",
+			"required": [
+				"type",
+				"intentId",
+				"input"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "review_open_findings_chat"
+				},
+				"intentId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"expectedOrdinal": {
+					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+				},
+				"input": {
+					"$ref": "#/$defs/IntentInput.review_open_findings_chat"
 				}
 			},
 			"additionalProperties": false
@@ -12037,6 +12254,18 @@
 			},
 			"additionalProperties": false
 		},
+		"IntentInput.review_open_findings_chat": {
+			"type": "object",
+			"required": [
+				"runId"
+			],
+			"properties": {
+				"runId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				}
+			},
+			"additionalProperties": false
+		},
 		"IntentInput.review_open_session": {
 			"type": "object",
 			"required": [
@@ -13128,6 +13357,16 @@
 				}
 			},
 			"additionalProperties": false
+		},
+		"IntentOutput.review_open_findings_chat": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/IntentCancelled"
+				},
+				{
+					"$ref": "#/$defs/ReviewFindingsChatUnavailable"
+				}
+			]
 		},
 		"IntentOutput.review_open_session": {
 			"$ref": "#/$defs/IntentCancelled"
@@ -20978,6 +21217,26 @@
 				}
 			},
 			"additionalProperties": false
+		},
+		"ReviewFindingsChatUnavailable": {
+			"type": "object",
+			"required": [
+				"unavailable",
+				"conversation"
+			],
+			"properties": {
+				"unavailable": {
+					"type": "boolean",
+					"const": true
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				}
+			},
+			"additionalProperties": false,
+			"description": "The device's findings chat for the review is unavailable; the client stays where it is."
 		},
 		"ReviewStarted": {
 			"type": "object",

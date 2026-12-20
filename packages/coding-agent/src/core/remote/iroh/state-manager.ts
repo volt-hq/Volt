@@ -20,6 +20,7 @@ import {
 	type IrohRemotePairingSecretTombstone,
 	type IrohRemotePendingPairingTicket,
 	type IrohRemotePushTarget,
+	type IrohRemoteReviewFindingsChat,
 	type IrohRemoteRevokedClient,
 	type IrohRemoteWorkspace,
 	type IrohRemoteWorkspaceWorktree,
@@ -76,6 +77,20 @@ export type IrohRemoteClientAccessUpdateResult =
 			reason: "not_found" | "revision_conflict" | "revision_exhausted";
 			currentRevision?: number;
 	  };
+
+/** Most findings chats a paired device keeps; past it, the oldest are forgotten. */
+export const IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX = 256;
+
+/** A review run as a device's findings chat is keyed: its id and the conversation whose log anchors it. */
+export interface IrohRemoteReviewFindingsChatRun {
+	readonly runId: string;
+	readonly sourceSessionId: string;
+	readonly sourceSessionGeneration: string;
+}
+
+export type IrohRemoteReviewFindingsChatOpenResult =
+	| { ok: true; chat: IrohRemoteReviewFindingsChat }
+	| { ok: false; reason: "authorization_changed" };
 
 export type IrohRemoteAuthorizedSessionSelectionResult =
 	| { ok: true; client: IrohRemoteClient; previousSessionId: string | undefined }
@@ -652,6 +667,82 @@ export class IrohRemoteHostStateManager {
 		});
 	}
 
+	/**
+	 * The authorized device's findings chat of review run `run` in its workspace registration: the one it has, or
+	 * else a reservation of the conversation id `sessionId`, durable before it resolves. The device's chats of the
+	 * workspace's earlier registrations are dropped, and past {@link IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX} its
+	 * oldest are forgotten. Fails when the authorization is no longer current, or the device was paired again.
+	 */
+	async openReviewFindingsChat(
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		run: IrohRemoteReviewFindingsChatRun,
+		sessionId: string,
+		now = Date.now(),
+	): Promise<IrohRemoteReviewFindingsChatOpenResult> {
+		return this.runExclusive(async () => {
+			const state = await this.loadUnlocked();
+			const client = findingsChatClient(state, authorization);
+			if (!client || authorization.workspaceGeneration === undefined) {
+				return { ok: false, reason: "authorization_changed" };
+			}
+			const existing = client.reviewFindingsChats?.find((chat) => isFindingsChatOf(chat, authorization, run));
+			if (existing) return { ok: true, chat: { ...existing } };
+			const previousState = cloneHostState(state);
+			const chat: IrohRemoteReviewFindingsChat = {
+				workspace: authorization.workspace.name,
+				workspaceGeneration: authorization.workspaceGeneration,
+				runId: run.runId,
+				sourceSessionId: run.sourceSessionId,
+				sourceSessionGeneration: run.sourceSessionGeneration,
+				sessionId,
+				createdAt: now,
+			};
+			const kept = (client.reviewFindingsChats ?? []).filter((entry) =>
+				state.workspaceGenerations.some(
+					(record) => record.workspaceName === entry.workspace && record.generation === entry.workspaceGeneration,
+				),
+			);
+			client.reviewFindingsChats = [...kept, chat].slice(-IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX);
+			try {
+				await this.saveUnlocked(state);
+			} catch (error) {
+				await this.restoreAfterFailedPersistence(previousState);
+				throw error;
+			}
+			return { ok: true, chat: { ...chat } };
+		});
+	}
+
+	/**
+	 * Link the authorized device's findings chat of `run`, reserved as `sessionId`, to that conversation's log
+	 * `sessionGeneration`, durably. False, changing nothing, when the authorization is no longer current, or the
+	 * chat is gone or reserved as another conversation; true again for the same link.
+	 */
+	async linkReviewFindingsChat(
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		run: IrohRemoteReviewFindingsChatRun,
+		sessionId: string,
+		sessionGeneration: string,
+	): Promise<boolean> {
+		return this.runExclusive(async () => {
+			const state = await this.loadUnlocked();
+			const chat = findingsChatClient(state, authorization)?.reviewFindingsChats?.find((entry) =>
+				isFindingsChatOf(entry, authorization, run),
+			);
+			if (chat?.sessionId !== sessionId) return false;
+			if (chat.sessionGeneration !== undefined) return chat.sessionGeneration === sessionGeneration;
+			const previousState = cloneHostState(state);
+			chat.sessionGeneration = sessionGeneration;
+			try {
+				await this.saveUnlocked(state);
+			} catch (error) {
+				await this.restoreAfterFailedPersistence(previousState);
+				throw error;
+			}
+			return true;
+		});
+	}
+
 	/** Persist one conversation selection for every attached client in one state write. */
 	async setClientsLastSessionId(
 		nodeIds: readonly string[],
@@ -910,6 +1001,30 @@ export function getIrohRemoteAuthorizationLoss(
 	return "revoked";
 }
 
+/** The client record an authorization's findings chats are kept on: its pairing's, while the authorization is current. */
+function findingsChatClient(
+	state: IrohRemoteHostState,
+	authorization: IrohRemoteClientAuthorizationSuccess,
+): IrohRemoteClient | undefined {
+	if (!isAuthorizationCurrentInState(state, authorization)) return undefined;
+	const client = state.clients.find((entry) => entry.nodeId === authorization.client.nodeId);
+	return client?.pairedAt === authorization.client.pairedAt ? client : undefined;
+}
+
+function isFindingsChatOf(
+	chat: IrohRemoteReviewFindingsChat,
+	authorization: IrohRemoteClientAuthorizationSuccess,
+	run: IrohRemoteReviewFindingsChatRun,
+): boolean {
+	return (
+		chat.workspace === authorization.workspace.name &&
+		chat.workspaceGeneration === authorization.workspaceGeneration &&
+		chat.runId === run.runId &&
+		chat.sourceSessionId === run.sourceSessionId &&
+		chat.sourceSessionGeneration === run.sourceSessionGeneration
+	);
+}
+
 function isAuthorizationCurrentInState(
 	state: IrohRemoteHostState,
 	authorization: IrohRemoteClientAuthorizationSuccess,
@@ -962,6 +1077,9 @@ function cloneClient(client: IrohRemoteClient): IrohRemoteClient {
 		rpcGrant: cloneIrohRemoteRpcGrant(client.rpcGrant),
 		...(client.lastSessionIdByWorkspace ? { lastSessionIdByWorkspace: { ...client.lastSessionIdByWorkspace } } : {}),
 		...(client.pushTargets ? { pushTargets: client.pushTargets.map((target) => clonePushTarget(target)) } : {}),
+		...(client.reviewFindingsChats
+			? { reviewFindingsChats: client.reviewFindingsChats.map((chat) => ({ ...chat })) }
+			: {}),
 	};
 }
 

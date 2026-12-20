@@ -181,6 +181,7 @@ import {
 	IntentSourceSchema,
 	IntentStateValueSchema,
 	IntentWhileBusySchema,
+	ReviewFindingsChatUnavailableSchema,
 	ReviewStartedSchema,
 	RpcBashResultSchema,
 	RpcCompactionResultSchema,
@@ -731,6 +732,7 @@ const PROTOCOL_SCHEMAS: Record<string, TSchema> = {
 	// Intents
 	EmptyInput: EmptyInputSchema,
 	IntentCancelled: IntentCancelledSchema,
+	ReviewFindingsChatUnavailable: ReviewFindingsChatUnavailableSchema,
 	ReviewStarted: ReviewStartedSchema,
 	WithdrawnInput: WithdrawnInputSchema,
 	WithdrawnQueue: WithdrawnQueueSchema,

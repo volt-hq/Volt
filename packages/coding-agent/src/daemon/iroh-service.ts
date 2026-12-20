@@ -184,6 +184,7 @@ import {
 	toRemoteKeepAwakeStatus,
 	workspaceStreamRedaction,
 } from "./remote-intents.ts";
+import { ReviewFindingsChats } from "./review-findings-chats.ts";
 import { resolveWorktreeCleanupPolicy } from "./state.ts";
 import { sanitizeHostThemeTokens } from "./theme-push.ts";
 import {
@@ -1001,6 +1002,8 @@ class IrohDaemonService {
 	>();
 	/** Sessions of worktrees being removed or reclaimed, by `conversationKey`: no phone opens them meanwhile. */
 	private readonly worktreeRemovalReservations = new Set<string>();
+	/** The paired devices' findings chats, whose reservations workers lease while they create them. */
+	private readonly findingsChats: ReviewFindingsChats;
 	private readonly tuiChangeAuthorities = new Map<string, TuiChangeAuthorityClaim>();
 	private readonly tuiChangeRetirementTasks = new Set<Promise<void>>();
 	private tuiChangeReceiptRevision = 0n;
@@ -1147,6 +1150,7 @@ class IrohDaemonService {
 		}
 		this.log = services.logger.child("iroh");
 		this.stateManager = services.stateManager;
+		this.findingsChats = new ReviewFindingsChats(services.stateManager);
 		this.trustStore = new ProjectTrustStore(services.agentDir);
 		this.pushRelayClient = createDaemonPushRelayClient(config, () => this.relayCredentialState.active?.accessToken);
 		this.workers = services.workers;
@@ -5022,6 +5026,9 @@ class IrohDaemonService {
 			case "worker_last_session":
 			case "worker_session_owned":
 			case "worker_authority":
+			case "worker_findings_chat_open":
+			case "worker_findings_chat_commit":
+			case "worker_findings_chat_release":
 			case "worker_change_pull_request":
 			case "worker_worktree_restore":
 			case "worker_worktree_release":
@@ -5417,6 +5424,9 @@ class IrohDaemonService {
 					| "worker_last_session"
 					| "worker_session_owned"
 					| "worker_authority"
+					| "worker_findings_chat_open"
+					| "worker_findings_chat_commit"
+					| "worker_findings_chat_release"
 					| "worker_change_pull_request"
 					| "worker_worktree_restore"
 					| "worker_worktree_release"
@@ -5524,6 +5534,52 @@ class IrohDaemonService {
 					success: true,
 					details: { reason: "conversation_moved", previousSessionId, sessionId: request.sessionId },
 				});
+				connection.send({ type: "ok", id: request.id });
+				return;
+			}
+			case "worker_findings_chat_open": {
+				const relay = this.workerRelayOf(connection, request.relayId);
+				if (!relay.ok) return refuse(relay.code, relay.message);
+				const authorization = relay.entry.authorization;
+				if (getIrohRemoteAuthorizationLoss(this.services.state.getHostState(), authorization)) {
+					return refuse("revoked", "the relay's authority changed");
+				}
+				// Only a source of the relay's workspace: the chat is keyed by it.
+				if (!(await this.isStoredSession(relay.entry.relay.workspaceName, request.source.sessionId))) {
+					return refuse("invalid_session", "not a stored session of the relay's workspace");
+				}
+				let opened: Awaited<ReturnType<ReviewFindingsChats["open"]>>;
+				try {
+					opened = await this.findingsChats.open(connection.connectionId, authorization, {
+						runId: request.runId,
+						sourceSessionId: request.source.sessionId,
+						sourceSessionGeneration: request.source.sessionGeneration,
+					});
+				} catch {
+					return refuse("failed", "the findings chat could not be recorded");
+				}
+				if (!opened.ok) return refuse(opened.code, `the findings chat is ${opened.code}`);
+				connection.send({ type: "worker_findings_chat", id: request.id, chat: opened.value });
+				return;
+			}
+			case "worker_findings_chat_commit": {
+				let committed: Awaited<ReturnType<ReviewFindingsChats["commit"]>>;
+				try {
+					committed = await this.findingsChats.commit(
+						connection.connectionId,
+						request.leaseId,
+						request.sessionGeneration,
+					);
+				} catch {
+					return refuse("failed", "the findings chat could not be linked");
+				}
+				if (!committed.ok) return refuse(committed.code, `the findings chat is ${committed.code}`);
+				connection.send({ type: "ok", id: request.id });
+				return;
+			}
+			case "worker_findings_chat_release": {
+				const released = this.findingsChats.release(connection.connectionId, request.leaseId);
+				if (!released.ok) return refuse(released.code, "the worker holds no such lease");
 				connection.send({ type: "ok", id: request.id });
 				return;
 			}
@@ -5765,6 +5821,7 @@ class IrohDaemonService {
 	}
 
 	onControlConnectionClosed(connection: ControlConnection): void {
+		this.findingsChats.releaseOwner(connection.connectionId);
 		for (const [pinId, pin] of this.workerWorktreePins) {
 			if (pin.connectionId !== connection.connectionId) continue;
 			this.workerWorktreePins.delete(pinId);
