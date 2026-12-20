@@ -131,7 +131,7 @@ import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanSt
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
-import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "../../core/review.ts";
+import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "../../core/review-tool-policy.ts";
 import { planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";

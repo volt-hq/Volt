@@ -53,10 +53,7 @@ import {
 import { VERSION } from "../config.ts";
 import type { ConversationHost } from "../core/host/conversation-host.ts";
 import type { HostedConversation } from "../core/host/hosted-conversation.ts";
-import { localProfile } from "../core/protocol/profiles.ts";
-import { serveConnection } from "../core/protocol/server/connection.ts";
 import { attachJsonlLineReader, serializeJsonLine } from "../core/protocol/transport/jsonl.ts";
-import { createLoopbackRpcTransportPair } from "../core/protocol/transport/loopback-transport.ts";
 import type { RpcTransport } from "../core/protocol/transport/transport.ts";
 
 type AcceptedFrame = Extract<HostFrame, { type: "accepted" }>;
@@ -1059,15 +1056,12 @@ export async function createLoopbackClient(
 	conversation: HostedConversation,
 	options: LoopbackClientOptions = {},
 ): Promise<LoopbackClient> {
-	const pair = createLoopbackRpcTransportPair();
-	const connection = serveConnection(pair.server, localProfile, {
-		host,
-		conversation,
-		...(options.anchor === undefined ? {} : { anchor: options.anchor }),
-	});
+	// Only SDK loopback clients serve a connection. Keep the host out of the daemon-backed terminal.
+	const { openLoopbackConnection } = await import("./loopback-connection.ts");
+	const { transport, connection } = openLoopbackConnection(host, conversation, options.anchor);
 	const client = new LoopbackClient(options, connection.closed);
 	try {
-		await client.connect(pair.client);
+		await client.connect(transport);
 		await connection.ready;
 	} catch (error) {
 		await client.stop();
