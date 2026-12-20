@@ -48,7 +48,6 @@ import {
 	probeResidualRisk,
 } from "./review-probe/tool.ts";
 import { ProbeVerification } from "./review-probe/verification.ts";
-import { createReviewReplay } from "./review-replay.ts";
 import {
 	buildParsedReview,
 	buildReviewFollowUps,
@@ -117,7 +116,6 @@ import {
 } from "./review-tools.ts";
 import { type ReviewUsageAttempt, ReviewUsageCollector } from "./review-usage.ts";
 import type { ReviewWorkData } from "./review-work.ts";
-import { createAgentSession } from "./sdk.ts";
 import { SessionManager } from "./session-manager.ts";
 import type { SessionUsageProjection, SessionUsageTotals } from "./session-usage.ts";
 import type { SessionWriter } from "./session-writer.ts";
@@ -1435,6 +1433,9 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 	} catch {
 		// Pass observers are passive and cannot fail an isolated review pass.
 	}
+	// Phone streams share the review definitions, but only a review pass needs the SDK.
+	const { createAgentSession } = await import("./sdk.ts");
+	if (options.signal?.aborted) throw new Error("Review aborted");
 	const sessionManager = SessionManager.inMemory(options.cwd);
 	await sessionManager.logWriter.appendSessionInfo(`Review ${options.name} ${options.identity.passId}`);
 	let currentAttempt = 1;
@@ -1649,6 +1650,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 			}
 		}
 		const contextFiles = await loadReviewContextFiles(snapshot, options.cwd, options.agentDir);
+		// Only streamlined verification needs the replay tool and its code mode runtime.
+		const replayModule = streamlined ? await import("./review-replay.ts") : undefined;
 		const onSessionEvent = (phase: ReviewPass, event: DeepReadonly<AgentSessionEvent>, nativeProbe = false): void => {
 			options.onSessionEvent?.(event);
 			if (event.type === "tool_execution_start") {
@@ -1851,11 +1854,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 				// Probe binding reads this pass's own paging, so the snapshot tools, replay and coverage share its tracker.
 				const roundVerificationTracker = probeVerification?.tracker ?? new ReviewCoverageTracker();
 				const verificationTools = createReviewSnapshotTools(snapshot, roundVerificationTracker);
-				const replay = streamlined
-					? createReviewReplay(snapshot, inScopeHunkIds, roundVerificationTracker, () =>
-							options.settingsManager.isProjectTrusted(),
-						)
-					: undefined;
+				const replay = replayModule?.createReviewReplay(snapshot, inScopeHunkIds, roundVerificationTracker, () =>
+					options.settingsManager.isProjectTrusted(),
+				);
 				const verificationPass = await runReviewPass({
 					name: "verification",
 					accounting,

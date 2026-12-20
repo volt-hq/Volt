@@ -94,11 +94,20 @@ function assertProcessIsolation({ outputs }) {
 	check("Worker with extensions", [worker, extensions], ["index", "modes/interactive/interactive-mode", "utils/syntax-highlight"]);
 	check("Daemon control", ["daemon/cli"], [...server, worker, inventory], true);
 	check("Extension inventory", ["daemon/cli", inventory], [...server, worker]);
-	check("Daemon", ["daemon/cli", "daemon/foreground"], [
-		worker, inventory, extensions, "sdk-exports", "core/extensions/loader", "core/host/conversation-host",
-		"core/sdk", "core/protocol/server/connection", "core/review", "core/review-discussions", "core/mcp/manager",
-		"core/lsp/manager", "core/model-registry", "core/tools/web-search", "utils/image-codec", "utils/syntax-highlight",
+	const foreground = ["daemon/cli", "daemon/foreground"];
+	const conversationRuntime = [
+		worker, inventory, extensions, "sdk-exports", "core/sdk", "core/agent-session", "core/review-replay",
+		"core/tools/run-code", "core/mcp/manager", "core/lsp/manager", "core/subagents/manager", "core/tools/web-search",
+		"utils/image-codec", "utils/syntax-highlight",
+	];
+	check("Daemon", foreground, [
+		...conversationRuntime, "core/extensions/loader", "core/host/conversation-host", "core/protocol/server/connection",
+		"core/review", "core/review-discussions", "core/model-registry",
 	], true);
+	// The union covers either phone path opening first and both staying loaded together.
+	const phone = [...foreground, "core/remote/iroh/connection", "daemon/relay-frame"];
+	check("Daemon phone streams", phone, [...conversationRuntime, "core/model-registry"], true);
+	check("Daemon agent options", [...phone, "core/model-registry", "core/remote/iroh/agent-options"], conversationRuntime, true);
 }
 
 function smokeTestCli() {
