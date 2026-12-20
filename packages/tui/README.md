@@ -21,7 +21,7 @@ under the MIT License.
 
 ## Quick Start
 
-```typescript
+```typescript check
 import { type TUI, Text, Editor, ProcessTerminal, TuiMainScreen, matchesKey } from "@hansjm10/volt-tui";
 
 // Create terminal
@@ -89,7 +89,7 @@ tui.addInputListener(handleApplicationShortcut);
 
 `TuiAltScreen` can render an explicit terminal-height layout. `VStack` and `HStack` allocate constrained regions, while `ScrollView` owns scrolling for one region. These constrained semantics apply only when a layout root is mounted on `TuiAltScreen`; `TuiMainScreen` renders the ordinary unbounded component document and leaves scrolling to the terminal.
 
-```typescript
+```typescript check tui_editor
 import {
   Container,
   isViewportTUI,
@@ -189,7 +189,7 @@ const handle = tui.showOverlay(component, {
   margin: { top: 1, right: 2, bottom: 1, left: 2 },
 
   // Responsive visibility
-  visible: (termWidth, termHeight) => termWidth >= 100  // Hide on narrow terminals
+  visible: (termWidth, termHeight) => termWidth >= 100, // Hide on narrow terminals
 
   // Focus behavior
   nonCapturing: true       // Don't auto-focus when shown
@@ -244,7 +244,7 @@ interface RenderFrame {
 interface Component {
   render(width: number): RenderFrame;
   handleInput?(data: string): void;
-  invalidate?(): void;
+  invalidate(): void;
 }
 ```
 
@@ -252,7 +252,7 @@ interface Component {
 |--------|-------------|
 | `render(width)` | Returns all rendered lines and explicit image placements. Each line **must not exceed `width`** or the TUI renderer will error. Use `truncateToWidth()` or manual wrapping to ensure this. |
 | `handleInput?(data)` | Called when the component has focus and receives keyboard input. The `data` string contains raw terminal input (may include ANSI escape sequences). |
-| `invalidate?()` | Called to clear any cached render state. Components should re-render from scratch on the next `render()` call. |
+| `invalidate()` | Called to clear any cached render state. Components should re-render from scratch on the next `render()` call. |
 
 Text-only components return `createRenderFrame(lines)`. Components that combine children must use frame helpers such as `concatRenderFrames()`, `sliceRenderFrame()`, `spliceRenderFrameRows()`, `prefixRenderFrame()`, and `mapRenderFrameLines()` so image placements are translated or clipped with the lines. Reading `child.render(width).lines` is appropriate only at a true text-only boundary such as HTML export, not while composing another component.
 
@@ -279,6 +279,8 @@ class MyInput implements Component, Focusable {
     // Emit marker right before the fake cursor
     return createRenderFrame([`> ${beforeCursor}${marker}\x1b[7m${atCursor}\x1b[27m${afterCursor}`]);
   }
+
+  invalidate(): void {}
 }
 ```
 
@@ -292,7 +294,7 @@ The cursor remains hidden by default. This keeps the fake cursor rendering, whil
 
 **Container components with embedded inputs:** When a container component (dialog, selector, etc.) contains an `Input` or `Editor` child, the container must implement `Focusable` and propagate the focus state to the child:
 
-```typescript
+```typescript check
 import { Container, type Focusable, Input } from "@hansjm10/volt-tui";
 
 class SearchDialog extends Container implements Focusable {
@@ -361,7 +363,9 @@ text.setCustomBgFn((text) => chalk.bgBlue(text));
 
 Single-line text that truncates to fit viewport width. Useful for status lines and headers.
 
-```typescript
+```typescript check
+import { TruncatedText } from "@hansjm10/volt-tui";
+
 const truncated = new TruncatedText(
   "This is a very long line that will be truncated...",
   0,  // paddingX (default: 0)
@@ -373,7 +377,9 @@ const truncated = new TruncatedText(
 
 Single-line text input with horizontal scrolling.
 
-```typescript
+```typescript check
+import { Input } from "@hansjm10/volt-tui";
+
 const input = new Input();
 input.onSubmit = (value) => console.log(value);
 input.setValue("initial");
@@ -606,7 +612,9 @@ settings.updateValue("theme", "light");
 
 Empty lines for vertical spacing.
 
-```typescript
+```typescript check
+import { Spacer } from "@hansjm10/volt-tui";
+
 const spacer = new Spacer(2); // 2 empty lines (default: 1)
 ```
 
@@ -648,7 +656,7 @@ Sixel is disabled inside tmux and GNU screen because these sessions do not relia
 
 Supports both slash commands and file paths.
 
-```typescript
+```typescript check tui_editor
 import { CombinedAutocompleteProvider } from "@hansjm10/volt-tui";
 
 const provider = new CombinedAutocompleteProvider(
@@ -715,15 +723,21 @@ The TUI works with any object implementing the `Terminal` interface:
 interface Terminal {
   start(onInput: (data: string) => void, onResize: () => void): void;
   stop(): void;
+  drainInput(maxMs?: number, idleMs?: number): Promise<void>;
   write(data: string): void;
   get columns(): number;
   get rows(): number;
+  get kittyProtocolActive(): boolean;
   moveBy(lines: number): void;
   hideCursor(): void;
   showCursor(): void;
   clearLine(): void;
   clearFromCursor(): void;
   clearScreen(): void;
+  setTitle(title: string): void;
+  alert(): void;
+  notify(title: string, body: string): void;
+  get focusState(): TerminalFocusState;
 }
 ```
 
@@ -733,7 +747,7 @@ interface Terminal {
 
 ## Utilities
 
-```typescript
+```typescript check
 import { visibleWidth, truncateToWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
 
 // Get visible width of string (ignoring ANSI codes)
@@ -758,7 +772,7 @@ When creating custom components, **each line in the returned frame must not exce
 
 Use `matchesKey()` with the `Key` helper for keyboard input:
 
-```typescript
+```typescript check
 import {
   createRenderFrame,
   matchesKey,
@@ -793,6 +807,8 @@ class MyInteractiveComponent implements Component {
       return truncateToWidth(prefix + item, width);
     }));
   }
+
+  invalidate(): void {}
 }
 ```
 
@@ -800,7 +816,7 @@ class MyInteractiveComponent implements Component {
 
 Use the provided utilities to ensure lines fit:
 
-```typescript
+```typescript check
 import {
   createRenderFrame,
   visibleWidth,
@@ -829,6 +845,8 @@ class MyComponent implements Component {
     // Pad to exact width (optional, for backgrounds)
     return createRenderFrame([line + " ".repeat(width - visible)]);
   }
+
+  invalidate(): void {}
 }
 ```
 
@@ -839,8 +857,9 @@ Both `visibleWidth()` and `truncateToWidth()` correctly handle ANSI escape codes
 - `visibleWidth()` ignores ANSI codes when calculating width
 - `truncateToWidth()` preserves ANSI codes and properly closes them when truncating
 
-```typescript
+```typescript check
 import chalk from "chalk";
+import { visibleWidth, truncateToWidth } from "@hansjm10/volt-tui";
 
 const styled = chalk.red("Hello") + " " + chalk.blue("World");
 const width = visibleWidth(styled); // 11 (not counting ANSI codes)
@@ -851,9 +870,11 @@ const truncated = truncateToWidth(styled, 8); // Red "Hello" + " W..." with prop
 
 For performance, components should cache their rendered output and only re-render when necessary:
 
-```typescript
+```typescript check
+import { createRenderFrame, truncateToWidth, type Component, type RenderFrame } from "@hansjm10/volt-tui";
+
 class CachedComponent implements Component {
-  private text: string;
+  private text = "Hello World";
   private cachedWidth?: number;
   private cachedFrame?: RenderFrame;
 

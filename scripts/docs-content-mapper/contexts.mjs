@@ -8,6 +8,8 @@ declare const { tools, console, text, image, store, load, ToolCallError }: CodeM
 const ai = 'import type * as AI from "@hansjm10/volt-ai";\ndeclare const client: AI.AiClient;\n';
 const aiModel = "declare const model: AI.Model<AI.Api>;\n";
 const aiContext = "declare const context: AI.Context;\n";
+// Not `TUI`: examples import that type by name.
+const tui = 'import type * as Tui from "@hansjm10/volt-tui";\n';
 
 export const contexts = new Map([
 	["extension", { prefix: extension }],
@@ -21,4 +23,5 @@ export const contexts = new Map([
 	["ai_context", { prefix: `${ai}${aiContext}` }],
 	["ai_request", { prefix: `${ai}${aiModel}${aiContext}` }],
 	["ai_images", { prefix: `${ai}declare const model: AI.ImagesModel<AI.ImagesApi>;\n` }],
+	["tui_editor", { prefix: `${tui}declare const tui: Tui.TUI;\ndeclare const editor: Tui.Editor;\n` }],
 ]);
