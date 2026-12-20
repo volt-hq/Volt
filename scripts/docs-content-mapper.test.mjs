@@ -17,7 +17,7 @@ function check(t, markdown) {
 		join(cwd, "tsconfig.json"),
 		JSON.stringify({
 			extends: join(root, "tsconfig.docs.json"),
-			compilerOptions: { types: [] },
+			compilerOptions: { typeRoots: [join(root, "node_modules/@types")] },
 			files: ["example.md"],
 		}),
 	);
@@ -67,10 +67,33 @@ test("maps both primary and supplemental errors to Markdown after Unicode and CR
 	assert.match(result.output, /example\.md\(7,16\): error TS2304:/);
 });
 
-test("fails if no examples are checked or a checked fence is unclosed", (t) => {
+test("binds real SDK types only in the requested context and keeps Markdown positions", (t) => {
+	const result = check(t, [
+		"# Résumé \u{1d49c}",
+		"```ts check extension",
+		'volt.on("session_start", (_event, ctx) => ctx.ui.notify("Ready"));',
+		"```",
+		"```ts check command",
+		"await ctx.waitForIdle();",
+		"```",
+		"```ts check context",
+		"await ctx.waitForIdle();",
+		"```",
+		"```ts check",
+		"volt.getCommands();",
+		"```",
+	].join("\r\n"));
+	assert.notEqual(result.status, 0);
+	assert.match(result.output, /example\.md\(9,11\): error TS2339:.*ExtensionContext/);
+	assert.match(result.output, /example\.md\(12,1\): error TS2304:.*volt/);
+	assert.equal(result.output.match(/error TS/g)?.length, 2, result.output);
+});
+
+test("reports missing examples, unclosed fences and unknown contexts", (t) => {
 	for (const [markdown, error] of [
 		["# Just prose", /No checked TypeScript examples/],
 		["```typescript check\nconst unfinished = 1;", /Unclosed checked TypeScript fence/],
+		["```ts check\nconst ok = 1;\n```\n```ts check typo\nfoo();\n```", /example\.md\(4,1\).*Unknown example context: typo/],
 	]) {
 		const result = check(t, markdown);
 		assert.notEqual(result.status, 0);

@@ -158,11 +158,14 @@ Always await `setAgentMode()` before reading `planningState`, `agentMode`, or ac
 
 An `AgentSession` serves one log for its whole life. New-session, resume, fork, clone, and import open another conversation in a `ConversationHost` and move the client that asked there (see below). Approving a ready plan also goes through the host, since a `new_session` execution moves the client:
 
-```typescript
-import { executePlan } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { type ConversationHost, executePlan, type HostClient } from "@hansjm10/volt-coding-agent";
+import type { PlanState } from "@hansjm10/volt-protocol";
 
-await executePlan(host, client, plan.id, plan.revision, "retain_context");
-await executePlan(host, client, plan.id, plan.revision, "new_session");
+// Pass the plan revision the user approved, not a newer one from the host.
+function runApprovedPlan(host: ConversationHost, client: HostClient, plan: PlanState, newSession: boolean) {
+  return executePlan(host, client, plan.id, plan.revision, newSession ? "new_session" : "retain_context");
+}
 ```
 
 All user plan actions are fenced by the exact plan ID and revision. Repeating an already-approved execution request is idempotent.
@@ -338,19 +341,27 @@ A manager passed to a session as `subagentToolManager` belongs to that conversat
 
 To expose the built-in `subagent` tool in an SDK-created parent session, pass the manager as `subagentToolManager`. It is active by default when no explicit tool allowlist is provided:
 
-```typescript
-const { session } = await createAgentSession({
-  subagentToolManager: subagents,
-});
+```typescript check
+import { createAgentSession, type SubagentManager } from "@hansjm10/volt-coding-agent";
+
+function openParent(subagents: SubagentManager) {
+  return createAgentSession({
+    subagentToolManager: subagents,
+  });
+}
 ```
 
 If you pass `tools`, the allowlist remains strict and must include `subagent` when delegation should stay available:
 
-```typescript
-const { session } = await createAgentSession({
-  tools: ["subagent", "read", "grep", "find", "ls"],
-  subagentToolManager: subagents,
-});
+```typescript check
+import { createAgentSession, type SubagentManager } from "@hansjm10/volt-coding-agent";
+
+function openParent(subagents: SubagentManager) {
+  return createAgentSession({
+    tools: ["subagent", "read", "grep", "find", "ls"],
+    subagentToolManager: subagents,
+  });
+}
 ```
 
 Root sessions retain compatibility support for single `{ agent: string, task: string }`, parallel `{ tasks: Array<{ agent: string, task: string }> }`, chain `{ chain: Array<{ agent: string, task: string }> }`, list `{ list: true, cursor?: number }`, and follow `{ follow: string }` calls on `subagent`. In a runtime whose `SubagentManager` has a `SubagentRuntimeContext`, `subagent` is spawn-only and the child-only `subagent_registry` tool owns list and follow. It remains registered when depth, child-count, or child-name policy leaves no spawnable definitions. List mode returns up to 50 session-wide registry records per page, newest first by immutable registration sequence, within the aggregate output byte limit; when more records remain it reports a `nextCursor` registration-sequence cursor, so pages stay exact while records change state. Follow mode reuses an existing run by id, waits when it is still running, and prefixes the returned output with an untrusted-data notice because followed runs were prompted elsewhere in the tree.
@@ -363,22 +374,23 @@ Parallel mode accepts up to 8 tasks per call with max concurrency 4, rejects exa
 
 For example, an SDK host can customize the staged turn limits and opt into other finite tree-wide consumption budgets:
 
-```typescript
-const budgetedSubagents = new SubagentManager({
-  createRuntime,
-  cwd,
-  agentDir,
-  resourceLoader: parentServices.resourceLoader,
-  turnLimits: {
-    warnAtTurns: 200,
-    maxTurns: 250,
-  },
-  delegationLimits: {
-    maxTotalTokens: 2_000_000,
-    maxTotalCostUsd: 25,
-    maxDurationMs: 30 * 60 * 1000,
-  },
-});
+```typescript check
+import { SubagentManager, type SubagentManagerOptions } from "@hansjm10/volt-coding-agent";
+
+function createBudgetedSubagents(options: SubagentManagerOptions) {
+  return new SubagentManager({
+    ...options,
+    turnLimits: {
+      warnAtTurns: 200,
+      maxTurns: 250,
+    },
+    delegationLimits: {
+      maxTotalTokens: 2_000_000,
+      maxTotalCostUsd: 25,
+      maxDurationMs: 30 * 60 * 1000,
+    },
+  });
+}
 ```
 
 Crossing a configured token, cost, or deadline budget aborts that delegation tree and its active descendants. Each child's turn budget instead requests its final report at `maxTurns`; refusing that report by requesting another tool aborts only that child.
@@ -462,7 +474,7 @@ await session.prompt("After you're done, also check X", { streamingBehavior: "fo
 
 For explicit queueing during streaming:
 
-```typescript
+```typescript check session
 // Queue a steering message for delivery after the current assistant turn finishes its tool calls
 await session.steer("New instruction");
 
@@ -486,7 +498,9 @@ The admission callback finishes before provider dispatch. Observer promises are 
 
 `AgentSession` exposes an owned, read-only runtime snapshot through `session.state`. The model, thinking level, Fast mode, and plan come from the session log: `setModel()`, `setThinkingLevel()`, and `setFastModeEnabled()` commit an entry and resolve after it commits. Read the current values from the session instead of keeping your own copy. Mutate the session only through its explicit methods.
 
-```typescript
+```typescript check session
+import { getModel } from "@hansjm10/volt-ai";
+
 // Access current state
 const state = session.state;
 
@@ -499,7 +513,8 @@ const state = session.state;
 // state.errorMessage?: string - latest assistant error
 
 // Change the model and thinking level; each commits an entry to the session log
-await session.setModel(model);
+const model = getModel("openai", "gpt-5.4");
+if (model) await session.setModel(model);
 await session.setThinkingLevel("high");
 await session.setFastModeEnabled(true);
 
@@ -518,7 +533,7 @@ Subscribe to events to receive streaming output and lifecycle notifications. Vol
 
 The source event is validated and owned even when there are no listeners. Public custom-message inputs, finalized messages, and tool final/update results are validated before acceptance, so invalid producer data fails explicitly instead of silently dropping an event. Accepted event and persisted values are limited to `null`, booleans, strings, finite numbers other than negative zero, dense arrays, and ordinary plain objects with enumerable string-keyed data properties. Omit absent optional properties. `undefined`, cycles, sparse/accessor/symbol-keyed objects, custom prototypes, `Map`, `Set`, `Date`, typed arrays, buffers, `ArrayBuffer`, `SharedArrayBuffer`, and other rich objects are rejected; convert them to plain JSON representations first.
 
-```typescript
+```typescript check session
 session.subscribe((event) => {
   switch (event.type) {
     // Streaming text from assistant
@@ -1346,7 +1361,7 @@ Full TUI interactive mode with editor, chat history, and all built-in commands. 
 
 The `volt` CLI builds it over its own daemon connector: its conversations run in the [daemon's conversation workers](daemon.md#conversation-workers), outlive the TUI, and are shared with other terminals and paired phones. That connector is not exported, and `main(args, { extensionFactories })` refuses to start interactive mode, since extension factories run in the calling process. To run the TUI over conversations of your own process, use `InProcessConnector`: it serves the TUI's client a `ConversationHost` of the same process over a loopback connection on the local profile, with no daemon, no phones, and nothing outliving the host. `/remote` and `/worktree` need the daemon and report that it is unavailable. The client follows its moves by reconnecting: a structural intent (`/clear`, `/resume`, `/fork`, ...) opens the target in the host, ends the client's connection, and the client opens the target through the connector again, subscribing from a snapshot. The conversation the client leaves closes once the target started, and quitting closes the host's conversations.
 
-```typescript
+```typescript check host
 import { InProcessConnector, InteractiveMode } from "@hansjm10/volt-coding-agent";
 
 const connector = InProcessConnector.start({ host, conversation, modelScopePatterns: ["claude-*"] });
@@ -1373,7 +1388,7 @@ await mode.run();
 
 Single-shot mode: send prompts, output result, close the conversation it ends on, exit (host `extensionMode: "print"` or `"json"`):
 
-```typescript
+```typescript check host
 import { runPrintMode } from "@hansjm10/volt-coding-agent";
 
 await runPrintMode(host, conversation, {
@@ -1388,7 +1403,7 @@ await runPrintMode(host, conversation, {
 
 RPC mode serves one protocol client on stdio, on the local profile (host `extensionMode: "rpc"`). The client anchors its conversation: the conversation closes when the connection ends, and the mode ends when its conversation loses its log.
 
-```typescript
+```typescript check host
 import { runRpcMode } from "@hansjm10/volt-coding-agent";
 
 await runRpcMode(host, conversation);
@@ -1404,7 +1419,7 @@ See [RPC mode](rpc.md) for the protocol.
 
 For a conversation of an in-process host, `createLoopbackClient` serves the conversation to a new client over an in-memory transport, on the local profile:
 
-```typescript
+```typescript check host
 import { createLoopbackClient } from "@hansjm10/volt-coding-agent";
 
 const client = await createLoopbackClient(host, conversation, { hostRequests: ["confirm"] });

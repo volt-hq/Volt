@@ -1,3 +1,5 @@
+import { contexts } from "./contexts.mjs";
+
 // TypeScript 7.1 content mapper protocol: typescript/schemas/contentmapper.schema.json.
 // Treat each opted-in fence as an independent ES module. Never load or run its code.
 function transform(content) {
@@ -8,32 +10,32 @@ function transform(content) {
 		const [, marker, info] = match;
 		if (!fence) {
 			if (marker[0] === "`" && info.includes("`")) continue;
-			fence = {
-				marker,
-				checked: /^(?:ts|typescript)\s+check$/.test(info.trim()),
-				start: match.index + match[0].length,
-			};
+			const check = /^(?:ts|typescript)\s+check(?:\s+(.+))?$/.exec(info.trim());
+			const prefix = check?.[1] ? contexts.get(check[1]) : "";
+			if (prefix === undefined) return failure(`Unknown example context: ${check[1]}`, match.index);
+			fence = { marker, checked: Boolean(check), prefix, opening: match.index, start: match.index + match[0].length };
 			continue;
 		}
 		if (!marker.startsWith(fence.marker) || info.trim()) continue;
 		if (fence.checked) {
-			const { start } = fence;
-			const text = content.slice(start, match.index);
-			// A verbatim segment maps UTF-16 offsets directly back into the Markdown.
-			modules.push({ extension: ".ts", text, mappings: [[0, text.length, start, text.length, 0]] });
+			const { start, opening, prefix } = fence;
+			const body = content.slice(start, match.index);
+			// Map the synthetic context to the opening fence (atom), then the body verbatim.
+			const mappings = [];
+			if (prefix) mappings.push([0, prefix.length, opening, start - opening, 1]);
+			mappings.push([prefix.length, body.length, start, body.length, 0]);
+			modules.push({ extension: ".ts", text: prefix + body, mappings });
 		}
 		fence = undefined;
 	}
-	if (fence?.checked || !modules.length) {
-		const messageText = fence?.checked ? "Unclosed checked TypeScript fence" : "No checked TypeScript examples";
-		return {
-			extension: ".ts",
-			text: "",
-			diagnostics: [{ code: 1, messageText, start: fence?.start ?? 0, length: 0 }],
-		};
-	}
+	if (fence?.checked) return failure("Unclosed checked TypeScript fence", fence.opening);
+	if (!modules.length) return failure("No checked TypeScript examples", 0);
 	const [primary, ...supplemental] = modules;
 	return { ...primary, supplemental };
+}
+
+function failure(messageText, start) {
+	return { extension: ".ts", text: "", diagnostics: [{ code: 1, messageText, start, length: 0 }] };
 }
 
 function handle(method, params) {
