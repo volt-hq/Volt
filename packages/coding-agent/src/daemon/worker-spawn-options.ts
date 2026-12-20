@@ -15,15 +15,15 @@
  * tool policy, its project trust, and its profile. A TUI-opened worker
  * without an override decides each conversation's project trust on its own
  * (P7-8b), never from another TUI's conversations.
- * Identical means identical: no other variable of the environment is left out
- * (`PWD`, `SHLVL`, a terminal's session variables), so two terminals rarely
- * share a worker while one terminal's own opens do. The environment enters
- * only the hash: it is never logged, and never kept beyond the spawn.
+ * With extensions disabled, terminal session IDs can travel with each
+ * conversation. All other variables (including PWD and SHLVL) must match.
+ * Never log the environment, a terminal ID, or the key.
  */
 
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { WORKER_SPAWN_ONLY_OPTIONS } from "@hansjm10/volt-protocol/daemon-control";
+import { ENV_AGENT_DIR } from "../config.ts";
 import { isLocalPath } from "../utils/paths.ts";
 import { UNCARRIED_ENVIRONMENT } from "../utils/uncarried-environment.ts";
 import type {
@@ -133,6 +133,37 @@ export type WorkerCompatibility =
 	  }
 	| { readonly origin: "tui"; readonly config: WorkerAgentConfig };
 
+const TERMINAL_IDS = ["WT_SESSION", "TERM_SESSION_ID", "ITERM_SESSION_ID"] as const;
+
+/**
+ * Only built-in tools can be relied on to use the conversation's environment.
+ * Explicit -e sources still load with --no-extensions. Preloads and noncanonical
+ * Windows aliases must also keep the process environment intact.
+ */
+export function splitWorkerEnvironment(config: WorkerAgentConfig, env: Readonly<Record<string, string>>) {
+	const base = withoutWorkerExclusions(env);
+	// The launcher always supplies the daemon's agent directory.
+	delete base[ENV_AGENT_DIR];
+	const terminal: NonNullable<Extract<WorkerSpawnSpec, { origin: "tui" }>["terminalEnv"]> = {};
+	if (
+		config.noExtensions &&
+		!config.extensions?.length &&
+		!Object.keys(base).some((name) => {
+			const upper = name.toUpperCase();
+			return upper === "NODE_OPTIONS" || (name !== upper && TERMINAL_IDS.some((id) => id === upper));
+		})
+	) {
+		for (const name of TERMINAL_IDS) {
+			const value = base[name];
+			if (value && value.length <= 256 && !/[\0\r\n]/.test(value)) {
+				terminal[name] = value;
+				delete base[name];
+			}
+		}
+	}
+	return { base, terminal: Object.keys(terminal).length ? terminal : undefined };
+}
+
 /**
  * The compatibility key of a worker for `spec` (an open's compatibility, or
  * a spawn spec) in the environment `env` (a TUI's; a phone-opened worker
@@ -153,7 +184,11 @@ export function workerCompatibilityKey(
 					projectTrusted: spec.projectTrusted,
 					profile: spec.profile ?? null,
 				}
-			: { origin: "tui", config: normalizeWorkerAgentConfig(spec.config), env: withoutWorkerExclusions(env ?? {}) };
+			: {
+					origin: "tui",
+					config: normalizeWorkerAgentConfig(spec.config),
+					env: env === undefined ? null : splitWorkerEnvironment(spec.config, env).base,
+				};
 	return createHash("sha256").update(canonicalJson(input)).digest("hex");
 }
 

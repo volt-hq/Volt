@@ -4961,6 +4961,27 @@
 							},
 							"additionalProperties": false
 						},
+						"terminalEnv": {
+							"type": "object",
+							"properties": {
+								"WT_SESSION": {
+									"type": "string",
+									"maxLength": 256,
+									"pattern": "^[^\\u0000\\r\\n]{1,256}$"
+								},
+								"TERM_SESSION_ID": {
+									"type": "string",
+									"maxLength": 256,
+									"pattern": "^[^\\u0000\\r\\n]{1,256}$"
+								},
+								"ITERM_SESSION_ID": {
+									"type": "string",
+									"maxLength": 256,
+									"pattern": "^[^\\u0000\\r\\n]{1,256}$"
+								}
+							},
+							"additionalProperties": false
+						},
 						"config": {
 							"$ref": "#/$defs/Control.WorkerAgentConfig"
 						},

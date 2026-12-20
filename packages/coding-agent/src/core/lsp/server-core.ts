@@ -13,6 +13,7 @@ import type { ChildProcess } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawnProcess, spawnProcessSync } from "../../utils/child-process.ts";
+import { conversationEnvironment } from "../../utils/conversation-environment.ts";
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
 import type { HostActions } from "../session/host-actions.ts";
 import type { WorkExecution } from "../work/registry.ts";
@@ -255,7 +256,7 @@ export function runDefaultLspInstallCommand(
 		let settled = false;
 		const child = spawnProcess(command[0], [...command.slice(1)], {
 			cwd: options.cwd,
-			env: process.env,
+			env: conversationEnvironment(),
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 
@@ -446,6 +447,7 @@ export class LspServerCore {
 		const locator = server.usesBuiltInCommand ? toolchainLocatorFor(server.command[0]) : undefined;
 		const launch = resolveLspLaunch(server.command, {
 			projectCwd: this.projectCwd,
+			environment: conversationEnvironment(),
 			...(locator ? { toolchain: { locator: this.cachedToolchainLocator(key, locator), root } } : {}),
 		});
 		this.launches.set(key, launch);

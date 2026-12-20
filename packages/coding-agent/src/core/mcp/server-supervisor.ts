@@ -9,6 +9,7 @@ import type {
 	Resource,
 	Tool as SdkTool,
 } from "@modelcontextprotocol/sdk/types.js";
+import { conversationEnvironment } from "../../utils/conversation-environment.ts";
 import { omitUndefined } from "../../utils/json.ts";
 import { getMcpServerAuthState } from "./auth.ts";
 import {
@@ -95,6 +96,7 @@ function uniqueByName<T extends { name: string }>(items: T[]): T[] {
 }
 
 export class McpServerSupervisor {
+	private readonly environment = conversationEnvironment();
 	readonly server: McpResolvedServerConfig;
 	private settings: McpSettings;
 	private clientFactory: McpClientFactory;
@@ -121,7 +123,7 @@ export class McpServerSupervisor {
 		this.metadataCache = options.metadataCache;
 		this.oauthStore = options.oauthStore;
 		this.onStateChanged = options.onStateChanged;
-		this.authStateValue = getMcpServerAuthState(this.server, process.env, this.oauthStore);
+		this.authStateValue = getMcpServerAuthState(this.server, this.environment, this.oauthStore);
 		this.statusValue = this.server.enabled ? "cold" : "disabled";
 	}
 
@@ -169,7 +171,7 @@ export class McpServerSupervisor {
 	}
 
 	refreshAuthState(): McpAuthState {
-		const authState = getMcpServerAuthState(this.server, process.env, this.oauthStore);
+		const authState = getMcpServerAuthState(this.server, this.environment, this.oauthStore);
 		let status = this.statusValue;
 		if (authState === "required" && this.server.enabled) {
 			status = "needs_auth";
@@ -191,7 +193,7 @@ export class McpServerSupervisor {
 		if (this.connecting) {
 			return this.connecting;
 		}
-		const preConnectAuthState = getMcpServerAuthState(this.server, process.env, this.oauthStore);
+		const preConnectAuthState = getMcpServerAuthState(this.server, this.environment, this.oauthStore);
 		if (preConnectAuthState === "required") {
 			this.setState({ status: "needs_auth", authState: preConnectAuthState });
 			throw new McpServerAuthRequiredError(this.server.id, this.server.auth?.type === "oauth");
@@ -244,7 +246,10 @@ export class McpServerSupervisor {
 			return;
 		}
 		this.lastErrorValue = undefined;
-		this.setState({ status: "cold", authState: getMcpServerAuthState(this.server, process.env, this.oauthStore) });
+		this.setState({
+			status: "cold",
+			authState: getMcpServerAuthState(this.server, this.environment, this.oauthStore),
+		});
 	}
 
 	async disconnect(): Promise<void> {

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { delimiter } from "node:path";
 import { spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
+import { conversationEnvironment } from "./conversation-environment.ts";
 import { descendantsIn, type ProcessTable, readProcessTableSync } from "./process-table.ts";
 
 export interface ShellConfig {
@@ -119,7 +120,7 @@ export function getShellEnv(): NodeJS.ProcessEnv {
 	const updatedPath = hasBinDir ? currentPath : [binDir, currentPath].filter(Boolean).join(delimiter);
 
 	return {
-		...process.env,
+		...conversationEnvironment(),
 		[pathKey]: updatedPath,
 	};
 }

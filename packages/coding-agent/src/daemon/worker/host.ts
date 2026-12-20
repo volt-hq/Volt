@@ -83,6 +83,7 @@ import {
 	isIrohRemoteHostHandshakeFailureOutcome,
 } from "../../core/remote/iroh/protocol.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
+import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
 import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
@@ -592,7 +593,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	const openTop = (spec: WorkerSpawnSpec): Promise<unknown> => {
 		const sessionId = spec.session.sessionId;
 		const abort = new AbortController();
-		const task = (async () => {
+		const task = withConversationEnvironment(spec, async () => {
 			const hosted = conversations;
 			if (stopping || !hosted || !first || opening.has(sessionId) || hosted.get(sessionId) !== undefined) {
 				await client.openFailed(sessionId, "The worker cannot open the conversation now").catch(() => undefined);
@@ -636,7 +637,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			}
 			hosted.adoptTop(spec, opened);
 			await client.ready(sessionId, createdRef(spec, opened)).catch(() => undefined);
-		})();
+		});
 		opening.set(sessionId, task);
 		openAborts.set(sessionId, abort);
 		void task.finally(() => {
@@ -655,7 +656,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		const hosted = conversations;
 		const relayId = offer.relayId;
 		const conversation = target.conversation;
-		const task = (async () => {
+		const task = withConversationEnvironment(spec, async () => {
 			let relay: Awaited<ReturnType<WorkerDaemonClient["openRelay"]>>;
 			try {
 				relay = await client.openRelay(offer);
@@ -738,7 +739,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				changePullRequest: (sessionId) => client.changePullRequest(sessionId),
 				onConnection,
 			});
-		})().finally(() => losses.delete(relayId));
+		}).finally(() => losses.delete(relayId));
 		serving.add(task);
 		void task.finally(() => serving.delete(task));
 	};
@@ -809,7 +810,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	const hosted = conversations;
 	let failure: unknown;
 	let sessionRef: SessionReference | undefined;
-	const opened = (async () => {
+	const opened = withConversationEnvironment(first, async () => {
 		try {
 			const result = await openConversation(
 				first,
@@ -830,7 +831,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			failure = error;
 			return false;
 		}
-	})();
+	});
 	opening.set(first.session.sessionId, opened);
 	const ready = await opened;
 	opening.delete(first.session.sessionId);

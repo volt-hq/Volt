@@ -160,6 +160,57 @@ function changedCatalogs(client: ProtocolClient): string[] {
 }
 
 describe("conversations TUIs open in workers", () => {
+	it("isolates commands in six simultaneous terminal sessions and keeps the opener's environment on reattach", async () => {
+		const harness = await startHarness();
+		const ids = Array.from({ length: 6 }, (_, i) => `terminal-${i}`);
+		const open = async (id: string, sessionId?: string) =>
+			openTui(await harness.connect("tui"), {
+				target: sessionId ? { kind: "session", sessionId } : { kind: "new" },
+				spawn: spawnOptions(harness.workspacePath, {
+					env: { WT_SESSION: id, TERM_SESSION_ID: `mac-${id}`, ITERM_SESSION_ID: `it-${id}` },
+					config: { noExtensions: true },
+				}),
+				clientKey: id,
+			});
+		const clients = await Promise.all(ids.map((id) => open(id)));
+		expect((await harness.status()).workers).toHaveLength(1);
+		expect(clients.filter((x) => x.opened.spawned)).toHaveLength(1);
+		const run = async (client: ProtocolClient, id: string) => {
+			const result = await client.intent("bash", {
+				command: 'printf "%s|%s|%s" "$WT_SESSION" "$TERM_SESSION_ID" "$ITERM_SESSION_ID"',
+			});
+			expect(result.result).toMatchObject({ exitCode: 0, output: `${id}|mac-${id}|it-${id}` });
+		};
+		await Promise.all(clients.map(({ client }, i) => run(client, ids[i]!)));
+		const attached = await open("different", clients[0]!.opened.sessionId);
+		await run(attached.client, ids[0]!);
+		const running = clients[0]!.client.intent("bash", { command: "sleep 5" });
+		await vi.waitFor(() => expect(clients[0]!.client.live.values.has("bash")).toBe(true));
+		await Promise.all([clients[0]!.client.intent("abort_bash", {}), run(clients[1]!.client, ids[1]!)]);
+		expect((await running).result?.cancelled).toBe(true);
+	}, 30000);
+
+	it("keeps six concurrent faux-provider turns on their own logs in one worker", async () => {
+		const harness = await startHarness();
+		const inputs = Array.from({ length: 6 }, (_, i) => `isolated-turn-${i}`);
+		harness.faux.setResponses(inputs.map(() => fauxAssistantMessage("done")));
+		const opened = await Promise.all(
+			inputs.map(async (clientKey) =>
+				openTui(await harness.connect("tui"), {
+					clientKey,
+					target: { kind: "new" },
+					spawn: spawnOptions(harness.workspacePath),
+				}),
+			),
+		);
+		expect((await harness.status()).workers).toHaveLength(1);
+		await Promise.all(opened.map(({ client }, i) => client.promptAndWait(inputs[i]!)));
+		for (const [i, { client }] of opened.entries()) {
+			expect(assistantTexts(client)).toEqual(["done"]);
+			expect(inputs.filter((input) => JSON.stringify(client.state.entries).includes(input))).toEqual([inputs[i]]);
+		}
+	}, 30000);
+
 	it("serves a TUI's new conversation from the worker its open spawned, on the local profile", async () => {
 		const harness = await startHarness();
 		harness.faux.setResponses([fauxAssistantMessage("hello from the TUI's worker")]);

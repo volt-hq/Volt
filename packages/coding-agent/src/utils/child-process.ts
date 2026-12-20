@@ -12,8 +12,15 @@ import {
 } from "node:child_process";
 import type { Readable } from "node:stream";
 import crossSpawn from "cross-spawn";
+import { conversationEnvironment, terminalEnvironment } from "./conversation-environment.ts";
 
 const EXIT_STDIO_GRACE_MS = 100;
+
+/** Preserve explicit environments, including intentionally restricted ones. */
+function backgroundOptions<T extends { env?: NodeJS.ProcessEnv }>(options: T) {
+	const inherit = (options.env === undefined || options.env === process.env) && terminalEnvironment();
+	return { ...options, ...(inherit && { env: conversationEnvironment() }), windowsHide: true };
+}
 
 export function spawnProcess(
 	command: string,
@@ -22,10 +29,8 @@ export function spawnProcess(
 ): ChildProcessByStdio<null, Readable, Readable>;
 export function spawnProcess(command: string, args: string[], options: SpawnOptions): ChildProcess;
 export function spawnProcess(command: string, args: string[], options: SpawnOptions): ChildProcess {
-	const backgroundOptions = { ...options, windowsHide: true };
-	return process.platform === "win32"
-		? crossSpawn(command, args, backgroundOptions)
-		: nodeSpawn(command, args, backgroundOptions);
+	const launch = backgroundOptions(options);
+	return process.platform === "win32" ? crossSpawn(command, args, launch) : nodeSpawn(command, args, launch);
 }
 
 export function spawnProcessSync(
@@ -33,10 +38,8 @@ export function spawnProcessSync(
 	args: string[],
 	options: SpawnSyncOptionsWithStringEncoding,
 ): SpawnSyncReturns<string> {
-	const backgroundOptions = { ...options, windowsHide: true };
-	return process.platform === "win32"
-		? crossSpawn.sync(command, args, backgroundOptions)
-		: nodeSpawnSync(command, args, backgroundOptions);
+	const launch = backgroundOptions(options);
+	return process.platform === "win32" ? crossSpawn.sync(command, args, launch) : nodeSpawnSync(command, args, launch);
 }
 
 /**

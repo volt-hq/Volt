@@ -13,6 +13,7 @@ import type {
 } from "@modelcontextprotocol/sdk/types.js";
 import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import { VERSION } from "../../config.ts";
+import { conversationEnvironment } from "../../utils/conversation-environment.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { buildMcpAuthorizationHeaders, resolveMcpStringRecordTemplates } from "./auth.ts";
 import { createSafeMcpOAuthFetch } from "./oauth-flow.ts";
@@ -196,7 +197,7 @@ export class DefaultMcpClientFactory implements McpClientFactory {
 		this.cwd = resolvePath(options.cwd);
 		this.clientName = options.clientName ?? "volt";
 		this.clientVersion = options.clientVersion ?? VERSION;
-		this.env = options.env ?? process.env;
+		this.env = options.env ?? conversationEnvironment();
 		this.oauthStore = options.oauthStore;
 	}
 

@@ -8,6 +8,7 @@ import {
 	WORKER_FORCED_CLOSE_TIMEOUT_MS,
 	WORKER_FORCED_STOP_TIMEOUT_MS,
 	WORKER_READY_TIMEOUT_MS,
+	WORKER_SHARE_WAIT_MS,
 	WorkerOpenError,
 	type WorkerOpenOutcome,
 	WorkerRegistry,
@@ -228,6 +229,155 @@ describe("a worker's exit", () => {
 });
 
 describe("worker registry", () => {
+	it("keeps environment values and keys out of placement diagnostics", async () => {
+		const { registry, launched, start, audits } = setup();
+		const request = (id: string, secret: string) => {
+			const config = { noExtensions: true };
+			return registry.open(
+				{ workspaceName: "ws", workspaceGeneration: 1, sessionId: id },
+				{
+					compatibility: { origin: "tui", config },
+					env: { WT_SESSION: "terminal-private-id", CUSTOM: secret },
+					prepare: async () => ({
+						origin: "tui",
+						workspace: { name: "ws", path: "/ws", generation: 1 },
+						session: ref(id),
+						cwd: "/ws",
+						root: "/ws",
+						projectCwd: "/ws",
+						config,
+						sessionOptions: {},
+						clientKey: id,
+					}),
+					attach: (worker) => worker.compatibilityKey,
+				},
+			);
+		};
+		const first = request("s1", "private-value");
+		await start(0);
+		const key = await first;
+		expect(launched[0]!.request.env).toEqual({ CUSTOM: "private-value" });
+		const second = request("s2", "different-value");
+		await start(1);
+		await second;
+		expect(audits.filter((x) => x.type === "worker_spawned")[1]?.details).toMatchObject({
+			reason: "environment",
+			workspaceOccupancy: { workers: 2, conversations: 2, detachedIdle: 1 },
+		});
+		for (const value of ["private-value", "different-value", "terminal-private-id", key])
+			expect(JSON.stringify(audits)).not.toContain(value);
+	});
+
+	it.each([1, 6, 7, 12])("places %i simultaneous distinct opens without overbooking a startup", async (count) => {
+		const { open, registry, start, ready, opensOf, audits } = setup();
+		const requests = Array.from({ length: count }, (_, i) => open(`s${i + 1}`, "local", "ws", "same"));
+		const duplicate = open(`s${count}`, "remote", "ws", "other");
+		const expected = Math.ceil(count / MAX_WORKER_CONVERSATIONS);
+		expect(registry.size).toBe(expected);
+		const workers = await Promise.all(Array.from({ length: expected }, (_, i) => start(i)));
+		await waitUntil(() => workers.flatMap(opensOf).length === count);
+		for (const worker of workers) {
+			expect(opensOf(worker).length).toBeLessThanOrEqual(MAX_WORKER_CONVERSATIONS);
+			for (const spec of opensOf(worker).slice(1)) await ready(worker, spec.session.sessionId);
+		}
+		const results = await Promise.all(requests);
+		expect(new Set(results.map((r) => r.worker.workerId)).size).toBe(expected);
+		expect(await duplicate).toMatchObject({
+			outcome: "attached",
+			worker: { workerId: results.at(-1)?.worker.workerId },
+		});
+		expect(audits.filter((a) => a.type === "worker_spawned").map((a) => a.details.reason)).toEqual(
+			expected === 1 ? ["first_worker"] : ["first_worker", "capacity"],
+		);
+		expect(audits.filter((a) => a.type === "worker_open" && a.details.reason === "shared_startup")).toHaveLength(
+			count - expected,
+		);
+	});
+
+	it("lets a different session retry after a failed startup while same-ID opens fail together", async () => {
+		const { open, launched, start, hello, send } = setup();
+		const first = open("s1", "local", "ws", "same");
+		const duplicate = open("s1", "local", "ws", "same");
+		const next = open("s2", "local", "ws", "same");
+		const failed = Promise.allSettled([first, duplicate]);
+		await waitUntil(() => launched.length === 1);
+		const worker = launched[0]!;
+		expect(hello(worker)).toBe(true);
+		await send(worker, { type: "worker_open_failed", sessionId: "s1", message: "busy" });
+		await start(1);
+		expect((await next).outcome).toBe("spawned");
+		worker.exit({ reason: "failed", error: "busy" });
+		expect((await failed).every((r) => r.status === "rejected")).toBe(true);
+	});
+
+	it("rechecks generation and releases cancelled startup waiters before preparing a log", async () => {
+		const { open, registry, spawnInput, launched, generations } = setup();
+		const first = open("s1", "local", "ws", "same").catch((e: unknown) => e);
+		const controller = new AbortController();
+		const input = spawnInput("s2", 1, "ws", "same");
+		const prepare = vi.fn(async () => input);
+		const second = registry.open(
+			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s2" },
+			{ compatibility: input, signal: controller.signal, prepare, attach: () => undefined },
+		);
+		controller.abort();
+		await expect(second).rejects.toMatchObject({ name: "AbortError" });
+		const retry = open("s2", "local", "ws", "same");
+		generations.set("ws", 2);
+		const fence = registry.fenceWorkspace("ws");
+		launched[0]!.exit();
+		await fence;
+		await expect(retry).rejects.toMatchObject({ outcome: "workspace_authorization_removed" });
+		expect(await first).toBeInstanceOf(WorkerOpenError);
+		expect(prepare).not.toHaveBeenCalled();
+		expect(launched).toHaveLength(1);
+	});
+
+	it("limits the wait for a slow startup to one short budget", async () => {
+		const { open, launched, audits, start } = setup();
+		vi.useFakeTimers();
+		try {
+			const first = open("s1", "local", "ws", "same");
+			const next = open("s2", "local", "ws", "same");
+			await vi.advanceTimersByTimeAsync(WORKER_SHARE_WAIT_MS - 1);
+			expect(launched).toHaveLength(1);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(launched).toHaveLength(2);
+			expect(audits.at(-1)?.details.reason).toBe("startup_timeout");
+			await start(1);
+			await start(0);
+			await Promise.all([first, next]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("releases unrelated opens the moment the first worker asks a question", async () => {
+		const { registry, spawnInput, open, send, hello, start, launched, audits } = setup();
+		const input = spawnInput("s1", 1, "ws", "same");
+		const answer = Promise.withResolvers<undefined>();
+		const first = registry.open(
+			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" },
+			{ compatibility: input, prepare: async () => input, attach: () => undefined, ask: () => answer.promise },
+		);
+		const next = open("s2", "local", "ws", "same");
+		await waitUntil(() => launched.length === 1);
+		const worker = launched[0]!;
+		hello(worker);
+		const question = send(worker, {
+			type: "worker_host_request",
+			sessionId: "s1",
+			request: { kind: "input", title: "Name?" },
+		});
+		await start(1);
+		expect((await next).outcome).toBe("spawned");
+		expect(audits.filter((x) => x.type === "worker_spawned").at(-1)?.details.reason).toBe("startup_prompt");
+		answer.resolve(undefined);
+		await question;
+		await send(worker, { type: "worker_ready", sessionId: "s1" });
+		await first;
+	});
+
 	it("coalesces concurrent opens into one spawn and attaches both to the live worker", async () => {
 		const { registry, open, launched, start, audits } = setup();
 		const first = open("s1", "remote");

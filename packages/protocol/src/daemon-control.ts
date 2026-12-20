@@ -496,7 +496,7 @@ const workerSpawnSpecCommon = {
  * policy; the worker only opens the log (stored, or for a TUI's `--no-session`
  * in memory) and holds its lock. A phone's open fixes the worker's tool
  * policy; a TUI's carries its spawn-only and session-level options (its
- * environment is the worker process's own). Every top-level conversation of
+ * process environment is shared, terminal session IDs can be scoped to the conversation). Every top-level conversation of
  * one worker has the same compatibility key: the same opener kind and tool
  * policy, trust, and profile (a phone's), or environment and spawn-only
  * options (a TUI's).
@@ -540,6 +540,17 @@ export const WorkerSpawnSpecSchema = Type.Union([
 			]),
 			/** A decision the opener's `project_trust_preflight` made: it applies to the opener's conversations of that project. */
 			projectTrust: Type.Optional(ProjectTrustDecisionSchema),
+			/** Only on the local daemon-to-worker socket. Never forward a general environment or log these values. */
+			terminalEnv: Type.Optional(
+				Type.Object(
+					{
+						WT_SESSION: Type.Optional(codePoints(1, 256, SINGLE_LINE)),
+						TERM_SESSION_ID: Type.Optional(codePoints(1, 256, SINGLE_LINE)),
+						ITERM_SESSION_ID: Type.Optional(codePoints(1, 256, SINGLE_LINE)),
+					},
+					closed,
+				),
+			),
 			config: WorkerAgentConfigSchema,
 			sessionOptions: WorkerSessionOptionsSchema,
 			modelScopePatterns: Type.Optional(Type.Array(Type.String())),

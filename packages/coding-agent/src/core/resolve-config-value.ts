@@ -4,10 +4,12 @@
  */
 
 import { execSync, spawnSync } from "child_process";
+import { conversationEnvironment, terminalEnvironment } from "../utils/conversation-environment.ts";
 import { getShellConfig } from "../utils/shell.ts";
 
 // Cache for shell command results (persists for process lifetime)
 const commandResultCache = new Map<string, string | undefined>();
+let terminalCommandCaches = new WeakMap<object, Map<string, string | undefined>>();
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENV_VAR_NAME_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*/;
 
@@ -86,7 +88,10 @@ function parseConfigValueReference(config: string): ConfigValueReference {
 }
 
 function resolveEnvConfigValue(name: string, env?: Record<string, string>): string | undefined {
-	return env?.[name] || process.env[name] || undefined;
+	const ids: NodeJS.ProcessEnv | undefined = terminalEnvironment();
+	return (
+		env?.[name] || ids?.[process.platform === "win32" ? name.toUpperCase() : name] || process.env[name] || undefined
+	);
 }
 
 function getTemplateEnvVarNames(parts: TemplatePart[]): string[] {
@@ -148,6 +153,7 @@ function executeWithConfiguredShell(command: string): { executed: boolean; value
 	try {
 		const { shell, args } = getShellConfig();
 		const result = spawnSync(shell, [...args, command], {
+			env: conversationEnvironment(),
 			encoding: "utf-8",
 			timeout: 10000,
 			stdio: ["ignore", "pipe", "ignore"],
@@ -177,6 +183,7 @@ function executeWithConfiguredShell(command: string): { executed: boolean; value
 function executeWithDefaultShell(command: string): string | undefined {
 	try {
 		const output = execSync(command, {
+			env: conversationEnvironment(),
 			encoding: "utf-8",
 			timeout: 10000,
 			stdio: ["ignore", "pipe", "ignore"],
@@ -199,12 +206,16 @@ function executeCommandUncached(commandConfig: string): string | undefined {
 }
 
 function executeCommand(commandConfig: string): string | undefined {
-	if (commandResultCache.has(commandConfig)) {
-		return commandResultCache.get(commandConfig);
+	const ids = terminalEnvironment();
+	let cache = commandResultCache;
+	if (ids) {
+		cache = terminalCommandCaches.get(ids) ?? new Map<string, string | undefined>();
+		terminalCommandCaches.set(ids, cache);
 	}
+	if (cache.has(commandConfig)) return cache.get(commandConfig);
 
 	const result = executeCommandUncached(commandConfig);
-	commandResultCache.set(commandConfig, result);
+	cache.set(commandConfig, result);
 	return result;
 }
 
@@ -259,4 +270,5 @@ export function resolveHeadersOrThrow(
 /** Clear the config value command cache. Exported for testing. */
 export function clearConfigValueCache(): void {
 	commandResultCache.clear();
+	terminalCommandCaches = new WeakMap();
 }

@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createWorkerSpawnOptions } from "../src/cli/agent-options.ts";
 import { parseArgs } from "../src/cli/args.ts";
 import { projectTrustPath, resolveConversationProjectTrust } from "../src/core/project-trust.ts";
+import { resolveConfigValue } from "../src/core/resolve-config-value.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import type { WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
 import { sensitiveDirectoryReason } from "../src/daemon/sensitive-directory.ts";
@@ -19,8 +20,12 @@ import {
 	checkWorkerSpawnOptions,
 	differingSpawnOnlyOptions,
 	normalizeWorkerAgentConfig,
+	splitWorkerEnvironment,
 	workerCompatibilityKey,
 } from "../src/daemon/worker-spawn-options.ts";
+import { spawnProcessSync } from "../src/utils/child-process.ts";
+import { withConversationEnvironment } from "../src/utils/conversation-environment.ts";
+import { getShellEnv } from "../src/utils/shell.ts";
 
 const cleanups: Array<() => void> = [];
 
@@ -57,6 +62,44 @@ function tuiSpec(
 }
 
 describe("TUI spawn options", () => {
+	it("only splits explicit terminal IDs from a worker that cannot load extensions", () => {
+		const config = { noExtensions: true };
+		const plain = tuiSpec({ config });
+		const a = { WT_SESSION: "first", TERM_SESSION_ID: "a", ITERM_SESSION_ID: "one", PATH: "/bin" };
+		const b = { WT_SESSION: "second", PATH: "/bin" };
+		const key = workerCompatibilityKey(plain, a);
+		expect(splitWorkerEnvironment(config, a)).toEqual({
+			base: { PATH: "/bin" },
+			terminal: { WT_SESSION: "first", TERM_SESSION_ID: "a", ITERM_SESSION_ID: "one" },
+		});
+		expect(workerCompatibilityKey(plain, b)).toBe(key);
+		expect(workerCompatibilityKey(plain, { ...b, VOLT_CODING_AGENT_DIR: "/overridden" })).toBe(key);
+		for (const variable of ["PATH", "PWD", "SHLVL", "OPENAI_API_KEY", "CUSTOM", "wt_session"]) {
+			expect(workerCompatibilityKey(plain, { ...b, [variable]: "different" })).not.toBe(key);
+		}
+		for (const options of [{}, { noExtensions: true, extensions: ["/ext"] }]) {
+			const spec = tuiSpec({ config: options });
+			expect(workerCompatibilityKey(spec, a)).not.toBe(workerCompatibilityKey(spec, b));
+		}
+		expect(splitWorkerEnvironment(config, { ...b, NODE_OPTIONS: "--require preload" }).terminal).toBeUndefined();
+	});
+
+	it("isolates terminal-sensitive configuration commands across asynchronous conversations", async () => {
+		const previous = process.env.WT_SESSION;
+		const run = (id: string) =>
+			withConversationEnvironment(tuiSpec({ terminalEnv: { WT_SESSION: id } }), async () => {
+				await Promise.resolve();
+				expect(process.env.WT_SESSION).toBe(previous);
+				expect(getShellEnv().WT_SESSION).toBe(id);
+				const args = ["-p", "process.env.WT_SESSION ?? 'unset'"];
+				expect(spawnProcessSync(process.execPath, args, { encoding: "utf8" }).stdout.trim()).toBe(id);
+				expect(spawnProcessSync(process.execPath, args, { encoding: "utf8", env: {} }).stdout.trim()).toBe("unset");
+				expect(resolveConfigValue("$WT_SESSION")).toBe(id);
+				expect(resolveConfigValue('!printf "%s" "$WT_SESSION"')).toBe(id);
+			});
+		await Promise.all([run("first"), run("second")]);
+		expect(getShellEnv().WT_SESSION).toBe(previous);
+	});
 	it("maps the CLI's arguments onto the closed schema, with local paths made absolute", () => {
 		const args = parseArgs([
 			"-e",

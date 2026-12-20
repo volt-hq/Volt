@@ -219,6 +219,19 @@ CanRoute(c, w) ==
     /\ wKey[w] = wantKey[c]
     /\ Cardinality(tops[w]) < Cap
 
+\* A pending open keeps its request but takes no log or slot from a starting
+\* process. The general spec admits a spawn at any point (the short deadline
+\* elapsed, a prompt blocked the opener, or the spare slots were spoken for).
+\* WorkerRegistryStartup.cfg checks the stricter schedule where the two opens
+\* fit and no deadline or prompt interrupts startup.
+AwaitStartup(c) == FALSE
+CanAwaitStartup(c) ==
+    \E w \in Workers :
+        /\ wState[w] = "starting"
+        /\ wGen[w] = gen
+        /\ wKey[w] = wantKey[c]
+        /\ Cardinality(tops[w]) < Cap
+
 \* A group the retention TTL applies to: its top is open, nothing is offered
 \* to or attached to any member, no open of a member is being routed, and no
 \* member is active.
@@ -308,6 +321,7 @@ RequestOpen(c, s, k) ==
 Spawn(c) ==
     /\ Admitting
     /\ Waiting(c)
+    /\ ~AwaitStartup(c)
     /\ HostOf(want[c]) = {}
     /\ ~\E v \in Workers : CanRoute(c, v)
     /\ \E w \in Workers : wState[w] = "unused"
@@ -339,6 +353,7 @@ RouteShared(c, w) ==
 SpawnUnavailable(c) ==
     /\ Admitting
     /\ Waiting(c)
+    /\ ~AwaitStartup(c)
     /\ HostOf(want[c]) = {}
     /\ ~\E v \in Workers : CanRoute(c, v)
     /\ \A w \in Workers : wState[w] # "unused"
@@ -853,6 +868,15 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 \* and closing groups are waited for, claims are refused.
 OneHost ==
     \A s \in Sessions : Cardinality(HostOf(s)) <= 1
+
+\* Waiting for readiness never sends a second conversation before the first opens.
+StartupOwnsOne ==
+    \A w \in Workers : wState[w] = "starting" => Cardinality(hosts[w]) = 1
+
+\* For the uninterrupted two-open schedule, there is one startup per key at most.
+OneStartupPerKey ==
+    \A k \in Keys :
+        Cardinality({w \in Workers : wState[w] = "starting" /\ wGen[w] = gen /\ wKey[w] = k}) <= 1
 
 \* Per session at most one live process has its log open: the OS lock, also
 \* across daemon epochs (an orphan and its replacement).
