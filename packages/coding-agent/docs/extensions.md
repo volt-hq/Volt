@@ -36,6 +36,7 @@ See [examples/extensions/](../examples/extensions/) for working implementations.
   - [Permissions](#permissions)
   - [Enabling and disabling](#enabling-and-disabling)
   - [Extension Styles](#extension-styles)
+  - [Worker threads](#worker-threads)
 - [JSON Data Boundary](#json-data-boundary)
 - [Events](#events)
   - [Lifecycle Overview](#lifecycle-overview)
@@ -374,6 +375,45 @@ In the daemon, a process you start ends when the worker or inventory process tha
 A package declares one extension. Its version is the package's `version`.
 
 Run `npm install` in the extension directory, then imports from `node_modules/` work automatically.
+
+### Worker threads
+
+A JavaScript package in an automatically discovered extension directory can opt into a smaller runtime. Put `voltExtensionHost` beside the manifest in `package.json`.
+
+```json
+{
+  "name": "terminal-example",
+  "voltExtensionHost": "worker-thread",
+  "volt": {
+    "id": "terminal-example",
+    "displayName": "Terminal example",
+    "entry": "index.js"
+  }
+}
+```
+
+```js
+// index.js
+module.exports = (volt) => {
+  volt.registerCommand("where", {
+    description: "Show the conversation directory",
+    async handler(_args, ctx) {
+      ctx.ui.notify(ctx.cwd);
+    }
+  });
+};
+```
+
+When every discovered extension opts in, compatible terminals can share a conversation host. Each top-level conversation gets its own thread when the first extension starts. Its subagents share that thread and have separate extension instances. The thread inherits the opener's environment. It shares the process's working directory and failure modes. The usual [extension trust and permission rules](#permissions) apply.
+
+Only opt in if the package can run with all of these constraints.
+
+- Use a JavaScript entry Node can load with `require`, including its dependencies. Avoid TypeScript, top-level await, SDK imports, native integrations and process-wide state.
+- Register commands without completions, tools with plain schemas and asynchronous handlers, and event handlers during the factory. Tools can send progress updates. Available events are `activate`, `deactivate`, `session_start`, `session_shutdown`, `settings_changed`, `input`, `before_agent_start`, `agent_start`, `agent_end`, `turn_start`, `turn_end`, `message_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `model_select` and `thinking_level_select`.
+- The thread receives a snapshot of `volt.settings` on startup and each callback. It can use `volt.exec` with the declared `exec` permission. Context includes `cwd`, `mode`, `hasUI`, `signal`, `ui.notify` and, for commands, `invokedBy`. Use plain data and keep each request, update and reply under 4 MiB.
+- Leave the field out for other APIs, including providers, synchronous presenters and project trust hooks. An opted-in factory that fails reports a load error. Volt never retries it in a different process.
+
+Single files, explicit extension paths, configured package sources and unresolved project trust can keep terminals in separate processes. If a reload or rescan discovers an incompatible extension, Volt keeps the current extensions running until it can reopen the session with its original environment. Local terminals reconnect automatically. Finish active work and detach remote clients first. A fresh trust decision may require reopening the session yourself.
 
 ## JSON Data Boundary
 

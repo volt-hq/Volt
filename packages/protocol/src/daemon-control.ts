@@ -1022,6 +1022,8 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	 * waiting for it fail with this outcome. A worker whose first one failed exits.
 	 */
 	worker_open_failed: withId("worker_open_failed", {
+		/** Admission refused before opening a log, executing extensions or asking the opener. */
+		requiresProcess: Type.Optional(Type.Literal(true)),
 		sessionId: LogSessionIdSchema,
 		/** A phone handshake outcome, such as conversation_locked or session_unavailable. */
 		outcome: Type.Optional(stringEnum(IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES)),
@@ -1029,6 +1031,8 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	}),
 	/** Worker: the conversations it hosts that are active now (a turn, running work, or a hold). */
 	worker_activity: withId("worker_activity", {
+		/** Top-level groups waiting for an idle handoff to their opener's process environment. */
+		processRequired: Type.Optional(Type.Array(LogSessionIdSchema, { maxItems: 256 })),
 		activeSessionIds: Type.Array(LogSessionIdSchema, { maxItems: 256 }),
 	}),
 	/** Worker: claim a conversation before opening it. Refused (`claimed`) when another worker hosts it. */

@@ -187,6 +187,8 @@ export class WorkerOpenError extends Error {
 	}
 }
 
+class ProcessRequired extends WorkerOpenError {}
+
 export interface WorkerRegistryAuditEvent {
 	readonly type:
 		| "worker_spawned"
@@ -248,6 +250,10 @@ interface CloseRequest {
 
 /** A top-level conversation of a worker, and its group's retention. */
 interface TopLevelConversation {
+	processRequired?: boolean;
+	/** Waiters must let the original opener reserve its one retry after an admission refusal. */
+	admission?: PromiseWithResolvers<void>;
+	handoff?: CloseRequest;
 	state: "opening" | "open" | "closing";
 	/** Whether the worker reported it open. */
 	opened: boolean;
@@ -284,6 +290,8 @@ interface StopRequest {
 }
 
 interface WorkerRecord {
+	/** Retained only for isolated hosts, to move a group without adopting the reconnecting client's environment. */
+	isolatedEnv?: Readonly<Record<string, string>>;
 	readonly workerId: string;
 	readonly token: Buffer;
 	tokenUsed: boolean;
@@ -407,14 +415,16 @@ export class WorkerRegistry {
 		if (options.exclusive === true && options.client === undefined) {
 			throw new WorkerOpenError("An exclusive worker needs its client's key", "invalid_conversation_target");
 		}
-		const compatibilityKey = workerCompatibilityKey(options.compatibility, options.env);
+		let compatibility = options.compatibility;
+		let compatibilityKey = workerCompatibilityKey(compatibility, options.env);
 		const deadline = Date.now() + WORKER_SHARE_WAIT_MS;
 		let waited = false;
 		let prepared: Promise<WorkerSpawnInput> | undefined;
 		// A conversation is prepared once (a new one's log is created then), whichever worker opens it.
 		const prepare = (): Promise<WorkerSpawnInput> => {
 			prepared ??= options.prepare();
-			return prepared;
+			const isolated = compatibility.origin === "tui" && compatibility.terminalEnv !== undefined;
+			return prepared.then((input) => (input.origin === "tui" && isolated ? { ...input, terminalEnv: {} } : input));
 		};
 		let reserved: { readonly record: WorkerRecord; readonly outcome: "spawned" | "routed" } | undefined;
 		for (;;) {
@@ -437,7 +447,7 @@ export class WorkerRegistry {
 				}
 				const placement = options.exclusive
 					? { reason: "exclusive" }
-					: this.placement(key, options.compatibility, compatibilityKey, deadline);
+					: this.placement(key, compatibility, compatibilityKey, deadline);
 				if (placement.starting) {
 					const { starting } = placement;
 					const wake = Promise.withResolvers<void>();
@@ -465,12 +475,21 @@ export class WorkerRegistry {
 					: record.conversations.get(key.sessionId);
 				if (!conversation) throw new Error("A reserved worker has no conversation");
 				conversation.ask = options.ask;
+				if (compatibility.origin === "tui" && compatibility.terminalEnv)
+					conversation.admission = Promise.withResolvers<void>();
 				reserved = { record, outcome: shared ? "routed" : "spawned" };
 				conversation.routing++;
 				try {
 					if (shared) await this.openIn(shared, key.sessionId, conversation, prepare, options.env, waited);
 					else await this.launch(record, prepare, options.env, placement.reason, waited);
+				} catch (error) {
+					if (!(error instanceof ProcessRequired) || compatibility.origin !== "tui" || !compatibility.terminalEnv)
+						throw error;
+					// Only the reserving open retries. Reuse even a prepared fork exactly once.
+					compatibility = { origin: "tui", config: compatibility.config };
+					compatibilityKey = workerCompatibilityKey(compatibility, options.env);
 				} finally {
+					conversation.admission?.resolve();
 					conversation.routing--;
 					// Armed for a later turn; the attach below, in this turn, cancels it again.
 					this.updateRetention(record);
@@ -506,6 +525,9 @@ export class WorkerRegistry {
 			if (conversation) conversation.routing++;
 			try {
 				await this.waitFor(opening ? conversation.ready.promise : host.changed.promise, options.signal);
+			} catch (error) {
+				if (!(error instanceof ProcessRequired)) throw error;
+				if (conversation?.admission) await this.waitFor(conversation.admission.promise, options.signal);
 			} finally {
 				if (conversation) conversation.routing--;
 				this.updateRetention(host);
@@ -783,8 +805,9 @@ export class WorkerRegistry {
 		}
 		const split =
 			input.origin === "tui" && env !== undefined && !record.preflight && record.exclusiveTo === undefined
-				? splitWorkerEnvironment(input.config, env)
+				? splitWorkerEnvironment(input.config, env, input.terminalEnv !== undefined)
 				: undefined;
+		if (input.origin === "tui" && input.terminalEnv && split) record.isolatedEnv = split.base;
 		record.spec = { ...input, workerId: record.workerId, ...(split?.terminal && { terminalEnv: split.terminal }) };
 		const conversation = record.conversations.get(record.primarySessionId);
 		if (conversation) conversation.spec = record.spec;
@@ -870,7 +893,9 @@ export class WorkerRegistry {
 			throw error;
 		}
 		const terminal =
-			input.origin === "tui" && env !== undefined ? splitWorkerEnvironment(input.config, env).terminal : undefined;
+			input.origin === "tui" && env !== undefined
+				? splitWorkerEnvironment(input.config, env, input.terminalEnv !== undefined).terminal
+				: undefined;
 		const spec: WorkerSpawnSpec = { ...input, workerId: record.workerId, ...(terminal && { terminalEnv: terminal }) };
 		conversation.spec = spec;
 		this.options.audit({
@@ -1227,7 +1252,9 @@ export class WorkerRegistry {
 			}
 			case "worker_open_failed": {
 				const conversation = record.conversations.get(request.sessionId);
-				const failure = new WorkerOpenError(request.message, request.outcome);
+				const failure = request.requiresProcess
+					? new ProcessRequired(request.message)
+					: new WorkerOpenError(request.message, request.outcome);
 				if (record.state === "starting") {
 					if (request.sessionId !== record.primarySessionId) {
 						return refuse("invalid_sessions", "the worker reported a conversation it was not spawned for");
@@ -1252,6 +1279,9 @@ export class WorkerRegistry {
 			}
 			case "worker_activity": {
 				record.active = new Set(request.activeSessionIds.filter((sessionId) => record.hosts.has(sessionId)));
+				for (const [id, conversation] of record.conversations) {
+					conversation.processRequired = request.processRequired?.includes(id) ?? false;
+				}
 				this.updateRetention(record);
 				return ok;
 			}
@@ -1330,6 +1360,38 @@ export class WorkerRegistry {
 					},
 				});
 				this.removeConversation(record, request.sessionId, conversation);
+				const spec = conversation.spec;
+				if (
+					conversation.handoff &&
+					conversation.close === conversation.handoff &&
+					this.isServing(record.workerId) &&
+					record.isolatedEnv &&
+					spec?.origin === "tui" &&
+					spec.terminalEnv &&
+					"sessionDirectory" in spec.session
+				) {
+					// Reserve synchronously after writer release, before any reconnect can claim the session.
+					// This is a resume, even if the original open created a new log or fork.
+					const { workerId: _worker, sessionStart: _cause, terminalEnv, ...resume } = spec;
+					void this.open(
+						{
+							workspaceName: record.workspaceName,
+							workspaceGeneration: record.workspaceGeneration,
+							sessionId: request.sessionId,
+						},
+						{
+							compatibility: { origin: "tui", config: spec.config },
+							client: spec.clientKey,
+							env: { ...record.isolatedEnv, ...terminalEnv },
+							prepare: async () => resume,
+							attach: () => undefined,
+						},
+					).catch(() =>
+						this.options.log?.("warn", "extension handoff could not reopen conversation", {
+							sessionId: request.sessionId,
+						}),
+					);
+				}
 				this.notifyChanged(record);
 				this.retireIfEmpty(record);
 				return ok;
@@ -1508,6 +1570,23 @@ export class WorkerRegistry {
 	/** Arm the retention TTL of every detached idle group of `record`; cancel the others'. */
 	private updateRetention(record: WorkerRecord): void {
 		for (const [top, conversation] of record.conversations) {
+			if (
+				conversation.processRequired &&
+				record.isolatedEnv &&
+				this.isServing(record.workerId) &&
+				conversation.state === "open" &&
+				conversation.routing === 0 &&
+				!conversation.close &&
+				!this.groupActive(record, top) &&
+				this.groupOf(record, top).length === 1 &&
+				![...record.attachments.values()].some((a) => a.sessionId === top && a.kind === "remote")
+			) {
+				// A local TUI reconnects on stream loss. Leave phones, child sessions and active work alone.
+				clearTimeout(conversation.retention);
+				conversation.retention = undefined;
+				conversation.handoff = this.sendClose(record, top, conversation, "retention", false);
+				continue;
+			}
 			if (!this.detachedIdle(record, top, conversation)) {
 				clearTimeout(conversation.retention);
 				conversation.retention = undefined;

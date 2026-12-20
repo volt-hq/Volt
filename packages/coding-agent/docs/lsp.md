@@ -126,8 +126,11 @@ TypeScript 7.1 [content mappers](https://www.typescriptlang.org/docs/handbook/co
 
 - `fileExtensions` replaces the default list: repeat the defaults and add each mapped extension.
 - `runExternalCode` is the language server's counterpart of `tsc --runExternalCode`, as accepted by TypeScript 7.1.2. A content mapper is an executable that the project's `tsconfig.json` names, and the server runs it with your permissions. Set it in global settings, or in the `.volt/settings.json` of a project you trust.
-- Without `runExternalCode`, the server reports TS18068 on `tsconfig.json` and returns nothing for mapped files, so Volt reports no diagnostics in them. That is not a clean check.
 - The mapper must be registered in the `tsconfig.json` or `jsconfig.json` the server loads for the file. A mapper registered only in another config, such as a `tsconfig.docs.json` that a separate `tsc -p` run uses, is not applied.
+
+TypeScript can return an empty report even when it skipped a file. For non-native extensions, Volt reports `unavailable` with freshness `unknown` unless the server returns findings or, with `runExternalCode` enabled, returns a document symbol confirming the mapping. A valid file with no symbols can therefore remain unverified. Use the project's check to confirm it.
+
+Volt never enables mapper execution automatically. If the server publishes a recognized mapper error on the root config (such as TS18068 for disabled execution), Volt can include it as context, not as a finding on the edited file. An unavailable check does not fail a successful `edit` or `write`.
 
 ### Swift
 

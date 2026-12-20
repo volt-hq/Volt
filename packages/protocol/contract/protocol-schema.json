@@ -2635,6 +2635,15 @@
 				"id": {
 					"type": "string"
 				},
+				"processRequired": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"maxLength": 512,
+						"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+					},
+					"maxItems": 256
+				},
 				"activeSessionIds": {
 					"type": "array",
 					"items": {
@@ -3041,6 +3050,10 @@
 				},
 				"id": {
 					"type": "string"
+				},
+				"requiresProcess": {
+					"type": "boolean",
+					"const": true
 				},
 				"sessionId": {
 					"type": "string",

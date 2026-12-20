@@ -1352,6 +1352,8 @@ export class SessionExtensionBinding {
 	}
 
 	private async reloadRuntime(): Promise<void> {
+		await this.host.resourceLoader.checkExtensionPlacement?.();
+		this.host.assertActive();
 		// The dialogs the extensions asked end with them; the reloaded extensions ask again.
 		for (const request of this.extensionRequests.keys()) request.abort();
 		this.host.extensionServices().invalidate();

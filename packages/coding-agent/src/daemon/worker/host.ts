@@ -76,13 +76,18 @@
 import { realpath } from "node:fs/promises";
 import { ConversationLockedError } from "../../core/conversation-log/conversation-lock.ts";
 import type { ProjectTrustContext } from "../../core/extensions/index.ts";
+import { closeExtensionGroup, processRequired } from "../../core/extensions/thread-host.ts";
 import { hostRequestTrustContext } from "../../core/host/trust-prompts.ts";
+import { resolveConversationProject } from "../../core/project-trust.ts";
 import type { AuthorityLoss, ProtocolConnection } from "../../core/protocol/server/connection.ts";
 import {
 	type IrohRemoteHostHandshakeFailureOutcome,
 	isIrohRemoteHostHandshakeFailureOutcome,
 } from "../../core/remote/iroh/protocol.ts";
+import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
+import { SettingsManager } from "../../core/settings-manager.ts";
+import { hasTrustRequiringProjectResources } from "../../core/trust-manager.ts";
 import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
 import { createDaemonLogger } from "../log.ts";
@@ -281,6 +286,8 @@ async function preflightTrust(
 	});
 }
 
+class AdmissionDeclined extends Error {}
+
 /**
  * Open a top-level conversation in a host of its own: a stored log, for a TUI's `--no-session` one in memory, or
  * for a TUI's new one a log created once its project trust is decided.
@@ -296,6 +303,31 @@ async function openConversation(
 	/** The project trust decided for each TUI's conversations here, by client key, then project. */
 	trustSessions: Map<string, Map<string, boolean>>,
 ): Promise<IrohRemoteAgentRuntime> {
+	if (spec.origin === "tui" && spec.terminalEnv && !spec.config.noExtensions) {
+		// This is the only retryable point. Nothing has opened a writer, run a factory or prompted.
+		try {
+			const opener = resolveConversationProject(agentDir, spec.cwd);
+			for (const cwd of new Set([spec.cwd, spec.projectCwd ?? spec.cwd])) {
+				const { projectCwd, trustPath } = cwd === spec.cwd ? opener : resolveConversationProject(agentDir, cwd);
+				const known = trustPath !== undefined && trustPath === opener.trustPath ? spec.config.trust : undefined;
+				if (known === undefined && hasTrustRequiringProjectResources(projectCwd)) {
+					throw new AdmissionDeclined();
+				}
+				const settingsManager = SettingsManager.create(projectCwd, agentDir, {
+					profile: spec.config.profile,
+					projectTrusted: known ?? true,
+				});
+				await new DefaultResourceLoader({
+					cwd: projectCwd,
+					agentDir,
+					settingsManager,
+					additionalExtensionPaths: spec.config.extensions,
+				}).checkExtensionPlacement();
+			}
+		} catch {
+			throw new AdmissionDeclined("Extensions require the original process environment");
+		}
+	}
 	const workspace = { name: spec.workspace.name, path: spec.workspace.path };
 	const primary = spec.session;
 	if ("trustPreflight" in primary) throw new Error("A trust preflight opens no conversation");
@@ -625,8 +657,11 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 					trustSessions,
 				);
 			} catch (error) {
+				if (spec.origin === "tui" && spec.terminalEnv) closeExtensionGroup(spec.terminalEnv);
 				if (!stopping) {
-					await client.openFailed(sessionId, errorMessage(error), failureOutcome(error)).catch(() => undefined);
+					await client
+						.openFailed(sessionId, errorMessage(error), failureOutcome(error), error instanceof AdmissionDeclined)
+						.catch(() => undefined);
 				}
 				return;
 			}
@@ -839,7 +874,12 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	if (stopping) return exit.promise;
 	if (!ready) {
 		await client
-			.openFailed(first.session.sessionId, errorMessage(failure), failureOutcome(failure))
+			.openFailed(
+				first.session.sessionId,
+				errorMessage(failure),
+				failureOutcome(failure),
+				failure instanceof AdmissionDeclined,
+			)
 			.catch(() => undefined);
 		return leave({ reason: "failed", error: errorMessage(failure) });
 	}
@@ -853,10 +893,25 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	sampler = setInterval(() => {
 		if (stopping) return;
 		const now = (conversations?.activeIds() ?? []).sort();
-		const key = now.join("\n");
+		const pending = hosted
+			.list()
+			.flatMap(({ conversation, kind }) => {
+				if (kind !== "conversation") return [];
+				const spec = hosted.specOf(conversation);
+				if (spec?.origin !== "tui" || !spec.terminalEnv || !processRequired.has(spec.terminalEnv)) return [];
+				// An unattended handoff cannot answer a fresh trust question.
+				if (
+					spec.config.trust === undefined &&
+					hasTrustRequiringProjectResources(resolveConversationProject(request.agentDir, spec.cwd).projectCwd)
+				)
+					return [];
+				return [conversation.id];
+			})
+			.sort();
+		const key = JSON.stringify([now, pending]);
 		if (key === reportedActive) return;
 		reportedActive = key;
-		void client.activity(now).catch(() => undefined);
+		void client.activity(now, pending).catch(() => undefined);
 	}, ACTIVITY_SAMPLE_MS);
 	sampler.unref?.();
 
