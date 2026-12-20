@@ -11,20 +11,21 @@ function transform(content) {
 		if (!fence) {
 			if (marker[0] === "`" && info.includes("`")) continue;
 			const check = /^(?:ts|typescript)\s+check(?:\s+(.+))?$/.exec(info.trim());
-			const prefix = check?.[1] ? contexts.get(check[1]) : "";
-			if (prefix === undefined) return failure(`Unknown example context: ${check[1]}`, match.index);
-			fence = { marker, checked: Boolean(check), prefix, opening: match.index, start: match.index + match[0].length };
+			const context = check?.[1] ? contexts.get(check[1]) : {};
+			if (!context) return failure(`Unknown example context: ${check[1]}`, match.index);
+			fence = { marker, checked: Boolean(check), ...context, opening: match.index, start: match.index + match[0].length };
 			continue;
 		}
 		if (!marker.startsWith(fence.marker) || info.trim()) continue;
 		if (fence.checked) {
-			const { start, opening, prefix } = fence;
+			const { start, opening, prefix = "", suffix = "" } = fence;
 			const body = content.slice(start, match.index);
-			// Map the synthetic context to the opening fence (atom), then the body verbatim.
+			// Map synthetic wrappers to the fences (atoms), and the body verbatim.
 			const mappings = [];
 			if (prefix) mappings.push([0, prefix.length, opening, start - opening, 1]);
 			mappings.push([prefix.length, body.length, start, body.length, 0]);
-			modules.push({ extension: ".ts", text: prefix + body, mappings });
+			if (suffix) mappings.push([prefix.length + body.length, suffix.length, match.index, match[0].length, 1]);
+			modules.push({ extension: ".ts", text: prefix + body + suffix, mappings });
 		}
 		fence = undefined;
 	}

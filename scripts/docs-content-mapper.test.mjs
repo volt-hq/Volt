@@ -89,6 +89,69 @@ test("binds real SDK types only in the requested context and keeps Markdown posi
 	assert.equal(result.output.match(/error TS/g)?.length, 2, result.output);
 });
 
+test("checks run_code bodies with the script globals and allows top-level return", (t) => {
+	const result = check(t, [
+		"```typescript check run_code",
+		"try {",
+		'  const file = await tools.read({ path: "notes.txt" });',
+		'  if (typeof file !== "string") return image(file);',
+		'  await tools.write({ path: "copy.txt", content: file });',
+		'  store("files", await tools.ls());',
+		'  text(load("files"));',
+		"} catch (error) {",
+		"  if (error instanceof ToolCallError) console.warn(error.tool, error.kind);",
+		"}",
+		"```",
+		"```ts check run_code",
+		'const file = await tools.mcp["my-server"].get_file({ id: 1 });',
+		"for (const ref of file.images) image(ref);",
+		"return file.text.trim();",
+		"```",
+	].join("\n"));
+	assert.equal(result.status, 0, result.output);
+});
+
+test("reports invalid script calls and projected values at their Markdown locations", (t) => {
+	const result = check(t, [
+		"```ts check run_code",
+		'await tools.read({ file: "x" });',
+		'await tools.jobs({ action: "list" });',
+		'await tools.bash({ command: "ls", background: true });',
+		'const result = await tools.bash({ command: "ls" });',
+		"return result.stdout;",
+		"```",
+		"```ts check run_code",
+		'const file = await tools.read({ path: "x" });',
+		"return file.trim();",
+		"```",
+		"```ts check run_code",
+		"const page = await tools.mcp.github.list();",
+		"return page.structured.items;",
+		"```",
+		"```ts check",
+		"tools.ls();",
+		"```",
+		"```ts check run_code",
+		"await tools.read();",
+		'await tools.mcp({ action: "describe" });',
+		'const generated = await tools.image_gen({ prompt: "a pixel" });',
+		"image(generated);",
+		"```",
+	].join("\r\n"));
+	assert.notEqual(result.status, 0);
+	assert.match(result.output, /example\.md\(2,20\): error TS2353:.*file/);
+	assert.match(result.output, /example\.md\(3,13\): error TS2339:.*jobs/);
+	assert.match(result.output, /example\.md\(4,35\): error TS2322:.*true/);
+	assert.match(result.output, /example\.md\(6,15\): error TS2339:.*stdout/);
+	assert.match(result.output, /example\.md\(10,13\): error TS2339:.*trim/);
+	assert.match(result.output, /example\.md\(14,8\): error TS18046:.*unknown/);
+	assert.match(result.output, /example\.md\(17,1\): error TS2304:.*tools/);
+	assert.match(result.output, /example\.md\(20,13\): error TS2554:/);
+	assert.match(result.output, /example\.md\(21,13\): error TS2349:/);
+	assert.match(result.output, /example\.md\(23,7\): error TS2345:.*CodeModeImageRef/);
+	assert.equal(result.output.match(/error TS/g)?.length, 10, result.output);
+});
+
 test("reports missing examples, unclosed fences and unknown contexts", (t) => {
 	for (const [markdown, error] of [
 		["# Just prose", /No checked TypeScript examples/],
