@@ -1,4 +1,3 @@
-import { getCapabilities } from "@hansjm10/volt-tui";
 import chalk from "chalk";
 import { type Static, Type } from "typebox";
 import { Compile } from "typebox/compile";
@@ -295,12 +294,7 @@ export function parseThemeJsonContent(label: string, content: string): ThemeJson
 	return parseThemeJson(label, json);
 }
 
-export function getDefaultColorMode(): ColorMode {
-	return getCapabilities().trueColor ? "truecolor" : "256color";
-}
-
-export function createThemeFromJson(themeJson: ThemeJson, mode?: ColorMode, sourcePath?: string): Theme {
-	const colorMode = mode ?? getDefaultColorMode();
+export function createThemeFromJson(themeJson: ThemeJson, colorMode: ColorMode, sourcePath?: string): Theme {
 	const resolvedColors = resolveThemeColors(withThemeColorFallbacks(themeJson.colors), themeJson.vars);
 	const fgColors: Record<ThemeColor, string | number> = {} as Record<ThemeColor, string | number>;
 	const bgColors: Record<ThemeBg, string | number> = {} as Record<ThemeBg, string | number>;

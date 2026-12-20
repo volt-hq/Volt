@@ -88,7 +88,7 @@ import {
 } from "../core/remote/iroh/session-contexts.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
 import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
-import { getReviewDiscussionLink } from "../core/review-discussions.ts";
+import { getReviewDiscussionLink } from "../core/review-discussion-link.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { KeepAwakeStatus } from "./keep-awake.ts";
 import { listWorkspaceDirectories } from "./workspace-directory.ts";

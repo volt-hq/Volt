@@ -7,16 +7,8 @@ import type { ControlRelayFrame, ControlRelayOutcome, RpcRelayAccessClaim } from
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
-import { ModelRegistry } from "../core/model-registry.ts";
-import { intentRegistry } from "../core/protocol/intents/index.ts";
 import { type IntentContext, IntentRejectedError, WorkspaceIntentError } from "../core/protocol/intents/types.ts";
-import { queryRegistry } from "../core/protocol/queries/index.ts";
-import {
-	type AuthorityLoss,
-	type ProtocolConnection,
-	queryErrorReason,
-	rejectionReason,
-} from "../core/protocol/server/connection.ts";
+import type { AuthorityLoss, ProtocolConnection } from "../core/protocol/server/connection.ts";
 import type { IrohBiStreamLike } from "../core/protocol/transport/iroh-transport.ts";
 import {
 	createIrohRemoteExplicitAccess,
@@ -28,14 +20,9 @@ import {
 } from "../core/remote/iroh/access-grant.ts";
 import type { IrohRemoteActiveStreamEntry } from "../core/remote/iroh/active-stream-registry.ts";
 import { IrohRemoteActiveStreamRegistry } from "../core/remote/iroh/active-stream-registry.ts";
-import {
-	createIrohRemoteAgentOptions,
-	type IrohRemoteAgentOptions,
-	type IrohRemoteAgentOptionsRpcBackend,
-} from "../core/remote/iroh/agent-options.ts";
+import type { IrohRemoteAgentOptions, IrohRemoteAgentOptionsRpcBackend } from "../core/remote/iroh/agent-options.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../core/remote/iroh/authorization.ts";
 import { hashIrohRemotePairingSecret } from "../core/remote/iroh/authorization.ts";
-import { serveIrohRemoteConnection } from "../core/remote/iroh/connection.ts";
 import {
 	DEFAULT_IROH_REMOTE_PAIRING_TICKET_TTL_MS,
 	IrohRemoteHostEngine,
@@ -92,7 +79,7 @@ import {
 } from "../core/remote/iroh/workspace.ts";
 import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
-import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/state.ts";
+import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/active.ts";
 import { ProjectTrustStore } from "../core/trust-manager.ts";
 import { type CheckoutPlacement, currentCheckoutReview, resolveCheckoutPlacement } from "./checkout-placement.ts";
 import {
@@ -3545,6 +3532,8 @@ class IrohDaemonService {
 	): Promise<void> {
 		const authorization = handshake.authorization;
 		await writeIrohRemoteHandshakeResponse(stream.send, handshake.response);
+		// Only workspace streams need the protocol server here. Load it before rechecking authority.
+		const { serveIrohRemoteConnection } = await import("../core/remote/iroh/connection.ts");
 		await this.dependencies.beforeAuthorizedStreamPublication?.(
 			scope.kind === "discovery"
 				? "workspace_discovery"
@@ -3664,6 +3653,12 @@ class IrohDaemonService {
 		workspace: IrohRemoteWorkspace,
 		signal?: AbortSignal,
 	): Promise<IrohRemoteAgentOptions> {
+		// Only agent-options requests need model discovery and provider configuration.
+		const [{ ModelRegistry }, { createIrohRemoteAgentOptions }] = await Promise.all([
+			import("../core/model-registry.ts"),
+			import("../core/remote/iroh/agent-options.ts"),
+		]);
+		signal?.throwIfAborted();
 		const projectTrusted = resolveIrohRemoteWorkspaceProjectTrusted(workspace, { trustStore: this.trustStore });
 		const settingsManager = SettingsManager.create(workspace.path, this.services.agentDir, {
 			profile: this.profile,
@@ -5344,6 +5339,8 @@ class IrohDaemonService {
 	): Promise<{ ok: true; frame: ControlRelayOutcome } | { ok: false; code: string; message: string }> {
 		// The daemon's own relays are phones'; a TUI's local relays forward nothing.
 		if (relay.preamble.kind !== "phone") return { ok: false, code: "not_found", message: "not a phone's relay" };
+		// Load the intent and query registries before reading the phone's current grant.
+		const { dispatchRelayFrame } = await import("./relay-frame.ts");
 		const metadata = relay.preamble.authorization;
 		const current = await this.currentRelayAuthorization({
 			clientNodeId: relay.clientNodeId,
@@ -5364,31 +5361,7 @@ class IrohDaemonService {
 			),
 			profile: { name: "remote", grant: parseIrohRemoteRpcGrant(authorization.client.rpcGrant, "client rpcGrant") },
 		};
-		if (frame.type === "query") {
-			try {
-				const data = await queryRegistry.runFrame(ctx, frame.query, frame.params);
-				return { ok: true, frame: { type: "result", queryId: frame.queryId, data } };
-			} catch (error) {
-				return {
-					ok: true,
-					frame: { type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) },
-				};
-			}
-		}
-		try {
-			const invocation = await intentRegistry.invokeFrame(ctx, frame.type, frame.input);
-			return {
-				ok: true,
-				frame: {
-					type: "accepted",
-					intentId: frame.intentId,
-					ordinals: invocation.ordinals,
-					...(invocation.result === undefined ? {} : { result: invocation.result }),
-				},
-			};
-		} catch (error) {
-			return { ok: true, frame: { type: "rejected", intentId: frame.intentId, reason: rejectionReason(error) } };
-		}
+		return { ok: true, frame: await dispatchRelayFrame(ctx, frame) };
 	}
 
 	/**
