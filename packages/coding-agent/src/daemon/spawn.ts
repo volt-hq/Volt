@@ -5,8 +5,8 @@ import { ENV_AGENT_DIR, getAgentDir, getPackageDir, isStandaloneBinary, VERSION 
 import { withoutSessionScratchEnv } from "../core/session-scratch.ts";
 import { type ControlSocketProbe, probeControlSocket } from "./control-server.ts";
 import { readDaemonLockOwner } from "./daemon-lock.ts";
-import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./main.ts";
 import { type DaemonPaths, ensureDaemonDirs, getDaemonPaths } from "./paths.ts";
+import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./pidfile.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
 import { type InvalidVoltdStateFile, inspectVoltdStateFiles } from "./state.ts";
 

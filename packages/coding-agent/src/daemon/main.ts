@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import type { Socket } from "node:net";
 import { join } from "node:path";
@@ -68,6 +68,7 @@ import {
 	getWorkerLogDirectory,
 	isWindowsNamedPipePath,
 } from "./paths.ts";
+import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./pidfile.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
 import { resolveWorktreeCleanupPolicy, VoltdStateStore } from "./state.ts";
 import { TuiConversations } from "./tui-conversations.ts";
@@ -114,43 +115,11 @@ export interface VoltdProcessLifecycle {
 	forceExit(code: number): void;
 }
 
-export interface PidfileContents {
-	pid: number;
-	version: string;
-	startedAtMs: number;
-	socketPath: string;
-	/** Per-daemon instance token. */
-	token: string;
-}
-
-export function readPidfile(pidfilePath: string): PidfileContents | undefined {
-	try {
-		const parsed = JSON.parse(readFileSync(pidfilePath, "utf8")) as Partial<PidfileContents>;
-		if (
-			typeof parsed.pid !== "number" ||
-			typeof parsed.version !== "string" ||
-			typeof parsed.startedAtMs !== "number" ||
-			typeof parsed.socketPath !== "string" ||
-			typeof parsed.token !== "string"
-		) {
-			return undefined;
-		}
-		return {
-			pid: parsed.pid,
-			version: parsed.version,
-			startedAtMs: parsed.startedAtMs,
-			socketPath: parsed.socketPath,
-			token: parsed.token,
-		};
-	} catch {
-		return undefined;
-	}
-}
+export { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED };
 
 export const VOLTD_EXIT_ALREADY_RUNNING = 3;
 export const VOLTD_EXIT_BIND_FAILED = 4;
 export const VOLTD_EXIT_INCOMPATIBLE_RUNNING = 5;
-export const VOLTD_EXIT_STARTUP_CONTENDED = 6;
 /** Workers of a previous daemon did not exit in time; the daemon did not start. */
 export const VOLTD_EXIT_WORKERS_RUNNING = 7;
 

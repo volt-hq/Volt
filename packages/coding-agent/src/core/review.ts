@@ -106,6 +106,7 @@ import {
 	reconcileFindingIdentities,
 	settlePreviousFindings,
 } from "./review-state.ts";
+import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "./review-tool-policy.ts";
 import {
 	createReviewSnapshotTools,
 	mergeObservedCoverage,
@@ -126,6 +127,7 @@ import type { WorkContext, WorkExecution, WorkRegistry } from "./work/registry.t
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 export { createReviewSeedMessage } from "./review-presentation.ts";
+export { MUTABLE_WORKSPACE_REVIEW_TOOLS };
 export type { ParsedReview, ReviewCoverage, ReviewFinding, ReviewTarget };
 export type ResolvedReview = ReviewSnapshot;
 
@@ -173,15 +175,6 @@ export const MAX_PULL_REQUEST_NUMBER = 2_147_483_647;
 
 const CURRENT_PR_PROBE_TIMEOUT_MS = 1_500;
 const CURRENT_PR_TITLE_MAX_BYTES = 160;
-/** Tools a review never uses: they read or change the live workspace, not the review's immutable snapshot. */
-export const MUTABLE_WORKSPACE_REVIEW_TOOLS: ReadonlySet<string> = new Set([
-	"read",
-	"grep",
-	"find",
-	"ls",
-	"edit",
-	"write",
-]);
 
 interface CommandResult {
 	ok: boolean;
