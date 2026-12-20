@@ -1,0 +1,9 @@
+async function readText(path: string): Promise<string> {
+	const file = await tools.read({ path });
+	if (typeof file !== "string") throw new Error(`Expected text in ${path}`);
+	return file;
+}
+
+const a = await readText("a.txt");
+const b = await readText("b.txt");
+return `${a}+${b}`;

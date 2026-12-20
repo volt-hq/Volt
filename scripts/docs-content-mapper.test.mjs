@@ -8,17 +8,19 @@ import test from "node:test";
 const root = join(import.meta.dirname, "..");
 const tsc = join(root, "node_modules/typescript/bin/tsc");
 
-function check(t, markdown) {
+function check(t, content, fileName = "example.md") {
 	const cwd = mkdtempSync(join(tmpdir(), "volt-docs-mapper-"));
 	t.after(() => rmSync(cwd, { recursive: true, force: true }));
 	writeFileSync(join(cwd, "package.json"), JSON.stringify({ type: "module" }));
-	writeFileSync(join(cwd, "example.md"), markdown);
+	writeFileSync(join(cwd, fileName), content);
 	writeFileSync(
 		join(cwd, "tsconfig.json"),
 		JSON.stringify({
 			extends: join(root, "tsconfig.docs.json"),
 			compilerOptions: { typeRoots: [join(root, "node_modules/@types")] },
-			files: ["example.md"],
+			files: [fileName],
+			// Keep the ambient declarations but don't pull real session fixtures into every test.
+			exclude: [join(root, "packages/coding-agent/test")],
 		}),
 	);
 	const result = spawnSync(process.execPath, [tsc, "--runExternalCode", "--pretty", "false", "-p", "."], {
@@ -180,6 +182,28 @@ test("reports invalid script calls and projected values at their Markdown locati
 	assert.match(result.output, /example\.md\(21,13\): error TS2349:/);
 	assert.match(result.output, /example\.md\(23,7\): error TS2345:.*CodeModeImageRef/);
 	assert.equal(result.output.match(/error TS/g)?.length, 10, result.output);
+});
+
+test("checks a whole .voltcode body, including a final line comment without a newline", (t) => {
+	const script = [
+		'const path: string = "notes.txt";',
+		"const file = await tools.read({ path });",
+		'if (typeof file !== "string") return image(file);',
+		"return file.trim(); // end of script",
+	].join("\n");
+	const result = check(t, script, "example.voltcode");
+	assert.equal(result.status, 0, result.output);
+});
+
+test("reports .voltcode contract errors at the original script positions", (t) => {
+	const script = [
+		'const file = await tools.read({ path: "Résumé \u{1d49c}.txt" });',
+		"return file.trim();",
+	].join("\r\n");
+	const result = check(t, script, "example.voltcode");
+	assert.notEqual(result.status, 0);
+	assert.match(result.output, /example\.voltcode\(2,13\): error TS2339:.*trim/);
+	assert.equal(result.output.match(/error TS/g)?.length, 1, result.output);
 });
 
 test("reports missing examples, unclosed fences and unknown contexts", (t) => {

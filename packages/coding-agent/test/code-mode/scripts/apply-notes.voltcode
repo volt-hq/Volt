@@ -1,0 +1,3 @@
+const notes = await tools.read({ path: "notes.txt" });
+if (typeof notes !== "string") throw new Error("Expected text in notes.txt");
+await tools.edit({ path: "src.ts", edits: [{ oldText: "a = 1", newText: notes }] });
