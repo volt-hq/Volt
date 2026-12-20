@@ -217,7 +217,7 @@ describe("built-in TypeScript compatibility and consent", () => {
 		vi.stubEnv("VOLT_FAKE_TS_VERSION", version);
 		const requestAction = vi.fn<Approver>(async () => ({ decision: consent }));
 		const installRunner = vi.fn(async () => {
-			vi.stubEnv("VOLT_FAKE_TS_VERSION", "7.0.2");
+			vi.stubEnv("VOLT_FAKE_TS_VERSION", "7.1.2");
 			return { exitCode: 0, output: "" };
 		});
 		const value = new LspManager({
@@ -247,7 +247,7 @@ describe("built-in TypeScript compatibility and consent", () => {
 		expect(await value.hover(path, "symbol")).toMatchObject({ outcome: "success" });
 		expect(requestAction.mock.calls[0]).toBeDefined();
 		expect(installRunner).toHaveBeenCalledWith(
-			["npm", "install", "-g", "typescript@7.0.2", "--ignore-scripts", "--include=optional"],
+			["npm", "install", "-g", "typescript@7.1.2", "--ignore-scripts", "--include=optional"],
 			expect.anything(),
 		);
 	});

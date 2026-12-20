@@ -102,7 +102,7 @@ The built-in `tsc --lsp --stdio` command requires TypeScript >=7 and does not us
 For a missing built-in compiler or a confirmed pre-7 compiler, an eligible host may ask permission for exactly:
 
 ```bash
-npm install -g typescript@7.0.2 --ignore-scripts --include=optional
+npm install -g typescript@7.1.2 --ignore-scripts --include=optional
 ```
 
 This replaces the global TypeScript compiler. Lifecycle scripts are disabled; optional native dependencies are required. To avoid a global replacement, install a compatible native compiler yourself and set `lsp.servers.typescript.command` to its explicit executable path plus `--lsp`, `--stdio`. Custom and explicit commands are not automatically repaired.
@@ -130,7 +130,7 @@ SourceKit may finish `initialize` before loading the SwiftPM manifest. Early nav
 
 | Name | Command | Extensions | Root markers | Install |
 |------|---------|------------|--------------|---------|
-| `typescript` | `tsc --lsp --stdio` | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs` | `tsconfig.json`, `jsconfig.json`, `package.json` | `npm install -g typescript@7.0.2 --ignore-scripts --include=optional` |
+| `typescript` | `tsc --lsp --stdio` | `.ts` `.tsx` `.mts` `.cts` `.js` `.jsx` `.mjs` `.cjs` | `tsconfig.json`, `jsconfig.json`, `package.json` | `npm install -g typescript@7.1.2 --ignore-scripts --include=optional` |
 | `swift` | `sourcekit-lsp` | `.swift` | `buildServer.json`, `Package.swift` | Install Swift/Xcode manually |
 | `python` | `pyright-langserver --stdio` | `.py` `.pyi` | `pyrightconfig.json`, `pyproject.toml`, `setup.py`, `requirements.txt` | `npm install -g pyright` |
 | `go` | `gopls` | `.go` | `go.mod`, `go.work` | `go install golang.org/x/tools/gopls@latest` |
