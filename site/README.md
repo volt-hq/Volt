@@ -29,7 +29,10 @@ the MIT License.
 npm install --ignore-scripts
 npm run dev        # syncs docs, then serves at localhost:4321
 npm run build      # syncs docs, builds to dist/, then checks spacing and doc links
+npm run check      # syncs docs, generates Astro's types, then type-checks src/
 ```
+
+`npm run check` type-checks the `.astro` components and TypeScript under `src/` with `tsc`. TypeScript 7.1 reads `.astro` files through the [`@astrojs/ts-content-mapper`](https://www.npmjs.com/package/@astrojs/ts-content-mapper) content mapper registered in `tsconfig.json`. A content mapper runs code from `node_modules` during compilation, so the script passes `--runExternalCode`; without that flag `tsc` reports TS18068. The build does not type-check, and no CI job runs this yet.
 
 The spacing regression checks run against the production HTML, where whitespace
 compression can remove separators around inline links and code. After a build,
