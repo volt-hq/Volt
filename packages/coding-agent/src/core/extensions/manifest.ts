@@ -121,7 +121,9 @@ export function validateManifest(value: unknown, options: { readonly package: bo
 }
 
 /** The `volt` field of `root/package.json`; undefined when there is none or the file cannot be read. */
-function readVoltField(root: string): { readonly volt: unknown; readonly version: unknown } | undefined {
+function readVoltField(
+	root: string,
+): { readonly volt: unknown; readonly version: unknown; readonly voltExtensionHost?: unknown } | undefined {
 	const packageJsonPath = join(root, "package.json");
 	if (!existsSync(packageJsonPath)) return undefined;
 	let pkg: unknown;
@@ -131,7 +133,7 @@ function readVoltField(root: string): { readonly volt: unknown; readonly version
 		return undefined;
 	}
 	if (!isRecord(pkg) || pkg.volt === undefined) return undefined;
-	return { volt: pkg.volt, version: pkg.version };
+	return { volt: pkg.volt, version: pkg.version, voltExtensionHost: pkg.voltExtensionHost };
 }
 
 /**
@@ -148,6 +150,7 @@ export function declaresPackageExtension(root: string): boolean {
 
 /** A package's extension: its manifest, version, and entry module. */
 export interface PackageExtension {
+	readonly thread?: true;
 	readonly manifest: ExtensionManifest;
 	/** The package version, or `local` when package.json has none. */
 	readonly version: string;
@@ -224,7 +227,12 @@ export function readPackageManifest(root: string): PackageExtension | undefined 
 	const manifest = readVoltFieldManifest(field.volt);
 	if (manifest === undefined) return undefined;
 	const entryPath = resolvePackageEntry(root, manifest.entry ?? "");
-	return { manifest, version: packageVersion(field.version), entryPath };
+	return {
+		manifest,
+		version: packageVersion(field.version),
+		entryPath,
+		...(field.voltExtensionHost === "worker-thread" && { thread: true as const }),
+	};
 }
 
 /**

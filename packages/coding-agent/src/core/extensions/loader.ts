@@ -29,6 +29,7 @@ import type { KeyId } from "@hansjm10/volt-tui";
 import { type TObject, Type } from "typebox";
 import { Compile } from "typebox/compile";
 import { CONFIG_DIR_NAME, getAgentDir, isBundledCli, isStandaloneBinary } from "../../config.ts";
+import { bindConversationEnvironment, type terminalEnvironment } from "../../utils/conversation-environment.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
@@ -52,6 +53,7 @@ import {
 import { ExtensionPermissionError, extensionFingerprint, requirePermission } from "./permissions.ts";
 import { type ExtensionHandlerFn, ExtensionHandlerRegistry } from "./policy-registration.ts";
 import { ExtensionSettingsRuntime } from "./settings.ts";
+import { retireThreadInstances, startThreadExtension, threadDeclaration } from "./thread-host.ts";
 import {
 	EXTENSION_EVENT_NAMES,
 	type Extension,
@@ -379,6 +381,7 @@ export function createExtensionRuntime(settings = new ExtensionSettingsRuntime()
 		pendingProviderRegistrations: [],
 		assertActive,
 		invalidate: (message) => {
+			retireThreadInstances(runtime);
 			state.staleMessage ??=
 				message ??
 				"This extension ctx is stale after session replacement or reload. Do not use a captured volt or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
@@ -418,6 +421,7 @@ function createExtensionAPI(
 		runtime.assertActive();
 		extension.lifetime.assertRunning();
 	};
+	const execute = bindConversationEnvironment(execCommand);
 	const api = {
 		get settings() {
 			assertActive();
@@ -621,7 +625,7 @@ function createExtensionAPI(
 			if (!extension.manifest.permissions?.includes("exec")) {
 				return Promise.reject(new ExtensionPermissionError(extension.id, "exec", "volt.exec"));
 			}
-			return execCommand(command, args, options?.cwd ?? cwd, options);
+			return execute(command, args, options?.cwd ?? cwd, options);
 		},
 
 		getActiveTools(): string[] {
@@ -734,6 +738,8 @@ class MissingFactoryError extends Error {}
 
 /** Something to load an extension from, and where it was found. */
 export interface ExtensionSource {
+	/** Captured once by the group's loader, including for rescans initiated outside its scope. */
+	readonly owner?: ReturnType<typeof terminalEnvironment>;
 	/** A module, a directory, or a package root; for an SDK extension, its label (`<inline:1>`). */
 	readonly path: string;
 	/**
@@ -753,7 +759,7 @@ export interface ExtensionSource {
 }
 
 /** An extension whose manifest was read, before its factory runs. */
-interface Candidate {
+type Candidate = {
 	readonly path: string;
 	readonly resolvedPath: string;
 	readonly scope: SourceScope;
@@ -761,9 +767,13 @@ interface Candidate {
 	readonly version: string;
 	readonly baseDir: string | undefined;
 	readonly packageSource: string | undefined;
-	/** The factory; a package's entry module is imported only once the package owns its id. */
-	readonly factory: () => Promise<ExtensionFactory>;
-}
+} & (
+	| { readonly factory: () => Promise<ExtensionFactory> }
+	| {
+			readonly owner: NonNullable<ExtensionSource["owner"]>;
+			readonly declared: ReturnType<typeof threadDeclaration>;
+	  }
+);
 
 function isDirectory(target: string): boolean {
 	try {
@@ -795,6 +805,17 @@ async function prepareExtension(source: ExtensionSource, cwd: string): Promise<C
 	if (source.definition !== undefined) return definitionCandidate(source.definition, source.path, scope);
 	const resolvedPath = resolvePath(source.path, cwd, { normalizeUnicodeSpaces: true });
 	const base = { path: source.path, resolvedPath, scope, packageSource: source.packageSource };
+	if (source.owner) {
+		const declared = threadDeclaration(resolvedPath, source.owner);
+		return {
+			...base,
+			manifest: declared.manifest,
+			version: declared.version,
+			baseDir: resolvedPath,
+			owner: source.owner,
+			declared,
+		};
+	}
 	if (isDirectory(resolvedPath) && declaresPackageExtension(resolvedPath)) {
 		const declared = readPackageManifest(resolvedPath);
 		if (declared === undefined) throw new ExtensionManifestError("package.json declares no extension");
@@ -939,11 +960,26 @@ async function runCandidate(
 	runtime: ExtensionRuntime,
 	sourceInfo?: SourceInfo,
 ): Promise<Extension> {
-	const factory = await candidate.factory();
 	const extension = createExtension(candidate);
 	if (sourceInfo !== undefined) extension.sourceInfo = sourceInfo;
 	try {
-		await factory(createExtensionAPI(extension, runtime, cwd, eventBus));
+		if ("owner" in candidate) {
+			const start = bindConversationEnvironment(
+				() =>
+					startThreadExtension(
+						candidate.owner,
+						candidate.declared,
+						extension,
+						createExtensionAPI(extension, runtime, cwd, eventBus),
+						runtime,
+					),
+				candidate.owner,
+			);
+			await start();
+		} else {
+			const factory = await candidate.factory();
+			await factory(createExtensionAPI(extension, runtime, cwd, eventBus));
+		}
 	} catch (error) {
 		retireFailed(extension, runtime);
 		throw error;
