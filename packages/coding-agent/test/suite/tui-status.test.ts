@@ -944,6 +944,8 @@ describe("the TUI's working directory (OSC 7)", () => {
 			await waitForScreenWithout(tui, "worktree of");
 			expect(titles.at(-1)).toMatch(/ repo$/);
 		} finally {
+			// The session still runs in `home`. Close it first: Windows cannot remove a directory in use.
+			for (const harness of harnesses.splice(0)) await harness.cleanup();
 			rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 		}
 	});

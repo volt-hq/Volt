@@ -65,6 +65,7 @@ import { isIrohRemoteWorkspaceName } from "../core/remote/iroh/handshake.ts";
 import type { IrohRemoteWorkspace } from "../core/remote/iroh/state.ts";
 import { getIrohRemoteWorkspaceNameAlias } from "../core/remote/iroh/workspace.ts";
 import { SessionManager, type SessionReference } from "../core/session-manager.ts";
+import { extensionPlacement } from "../utils/extension-placement.ts";
 import type {
 	ControlEvent,
 	ControlRequest,
@@ -100,6 +101,7 @@ import {
 	checkWorkerSpawnOptions,
 	differingSpawnOnlyOptions,
 	normalizeWorkerAgentConfig,
+	splitWorkerEnvironment,
 } from "./worker-spawn-options.ts";
 import { findStoredSessionLocation, type SessionPlacement, type WorkspaceSessions } from "./workspace-sessions.ts";
 
@@ -259,10 +261,18 @@ export class TuiConversations {
 			const workspaceName = resolved.placement.workspace.name;
 			const generation = this.options.currentGeneration(workspaceName);
 			if (generation === undefined) throw new TuiOpenError("workspace_unavailable", "The workspace is unregistered");
+			const { config, env } = request.spawn;
+			// Even an empty object distinguishes an isolated opener with no terminal IDs
+			// from a process that may have evaluated arbitrary extensions.
+			const isolated =
+				!resolved.inMemory &&
+				!config.noExtensions &&
+				splitWorkerEnvironment(config, env, true).terminal !== undefined &&
+				extensionPlacement(this.options.agentDir) !== "process";
 			const opened = await this.options.workers.open(
 				{ workspaceName, workspaceGeneration: generation, sessionId: resolved.sessionId },
 				{
-					compatibility: { origin: "tui", config: request.spawn.config },
+					compatibility: { origin: "tui", config, ...(isolated && { terminalEnv: {} }) },
 					client: request.clientKey,
 					exclusive: resolved.inMemory,
 					env: request.spawn.env,

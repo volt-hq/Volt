@@ -28,6 +28,7 @@ async function fixture(
 	pull = false,
 	requestTimeoutMs = 100,
 	resolveTrackedDocumentPath?: LspClientOptions["resolveTrackedDocumentPath"],
+	typescript = false,
 ) {
 	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
 	const root = mkdtempSync(join(tmpdir(), "volt-lsp-epoch-"));
@@ -65,7 +66,13 @@ async function fixture(
 		messages.push(message);
 		sent.emit("message");
 		if (message.method === "initialize") {
-			send({ id: message.id, result: { capabilities: pull ? { diagnosticProvider: {} } : {} } });
+			send({
+				id: message.id,
+				result: {
+					serverInfo: typescript ? { name: "typescript" } : undefined,
+					capabilities: pull ? { diagnosticProvider: {}, documentSymbolProvider: true } : {},
+				},
+			});
 		}
 	});
 	function waitForMessage(method: string, index = 0): Promise<Message> {
@@ -84,6 +91,7 @@ async function fixture(
 		serverName: "fixture",
 		rootDir: root,
 		command: ["fixture"],
+		initializationOptions: typescript ? { runExternalCode: true } : undefined,
 		requestTimeoutMs,
 		resolveTrackedDocumentPath,
 		serverSpawner: () => child as unknown as ChildProcess,
@@ -216,6 +224,56 @@ describe("published diagnostics distinguish unknown from clean", () => {
 		writeFileSync(f.a, "source\n");
 		await f.client.openDocument(f.a, "source\n");
 		expect(f.client.getPublishedDiagnostics(f.a)).toBeUndefined();
+	});
+});
+
+describe("TypeScript mapper evidence", () => {
+	it("does not use empty publications as clean baselines, even on a cache hit", async () => {
+		const f = await fixture(false, 100, undefined, true);
+		const { pending } = await f.begin();
+		f.publish(f.a, []);
+		expect(await pending).toMatchObject({ outcome: "unavailable", source: "push", freshness: "unknown" });
+		expect(f.client.getContentPublication(f.a, "source\n")).toBeUndefined();
+		expect(f.client.getPublicationSnapshot(f.a)).toBeUndefined();
+		expect(await f.client.getDiagnostics(f.a, "source\n", 0)).toMatchObject({
+			outcome: "unavailable",
+			source: "cache",
+		});
+		f.publish(f.a);
+		expect(f.client.getPublishedDiagnostics(f.a)).toEqual([diagnostic]);
+	});
+
+	it("reports a config error arriving after the empty file pull without counting it as a finding", async () => {
+		const f = await fixture(true, 100, undefined, true);
+		const { pending } = await f.begin();
+		f.send({ id: (await f.waitForMessage("textDocument/diagnostic")).id, result: { kind: "full", items: [] } });
+		f.send({ id: (await f.waitForMessage("textDocument/documentSymbol")).id, result: [] });
+		await setImmediate();
+		f.publish(
+			join(dirname(f.a), "jsconfig.json"),
+			[{ ...diagnostic, source: "ts", code: 18099, message: "Mapper failed to start" }],
+			null,
+		);
+		expect(await pending).toMatchObject({
+			outcome: "unavailable",
+			reason: "content-mapper-error",
+			freshness: "unknown",
+			diagnosticCount: 0,
+			text: expect.stringContaining("jsconfig.json (TS18099): Mapper failed to start"),
+		});
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it("does not accept symbol evidence after another document sync", async () => {
+		const f = await fixture(true, 100, undefined, true);
+		const { pending } = await f.begin();
+		f.send({ id: (await f.waitForMessage("textDocument/diagnostic")).id, result: { kind: "full", items: [] } });
+		const symbols = await f.waitForMessage("textDocument/documentSymbol");
+		await f.client.openDocument(f.b, "changed\n");
+		f.send({ id: symbols.id, result: [{ name: "greeting", range: diagnostic.range }] });
+		const current = await f.waitForMessage("textDocument/diagnostic", 1);
+		f.send({ id: current.id, result: { kind: "full", items: [diagnostic] } });
+		expect(await pending).toMatchObject({ outcome: "success", freshness: "fresh", diagnostics: [diagnostic] });
 	});
 });
 

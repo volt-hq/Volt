@@ -8,12 +8,20 @@ type TerminalEnvironment = NonNullable<Extract<WorkerSpawnSpec, { origin: "tui" 
 const terminal = new AsyncLocalStorage<TerminalEnvironment | undefined>();
 
 export function withConversationEnvironment<T>(spec: WorkerSpawnSpec, run: () => T): T {
-	return terminal.run(spec.origin === "tui" ? spec.terminalEnv : undefined, run);
+	return terminal.run(spec.origin === "tui" && spec.terminalEnv ? Object.freeze(spec.terminalEnv) : undefined, run);
 }
 
 /** Stable identity for the group's lifetime, including across relay changes. */
 export function terminalEnvironment(): TerminalEnvironment | undefined {
 	return terminal.getStore();
+}
+
+/** Capture only terminal ownership, never the invoking client's authority or cancellation scope. */
+export function bindConversationEnvironment<Args extends unknown[], Result>(
+	callback: (...args: Args) => Result,
+	owner = terminal.getStore(),
+): (...args: Args) => Result {
+	return (...args) => terminal.run(owner, callback, ...args);
 }
 
 /** A subprocess may inherit the IDs of this conversation only. Never mutate process.env. */

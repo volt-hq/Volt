@@ -68,6 +68,7 @@ import {
 	type SubagentRuntimeRegistration,
 } from "../../core/subagents/index.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
+import { bindConversationEnvironment } from "../../utils/conversation-environment.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import type { ProjectTrustDecision, WorkerAgentConfig, WorkerSessionOptions } from "../control-protocol.ts";
 import {
@@ -492,7 +493,8 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 		managerTransferred = true;
 		// Phones attach as clients; the daemon closes each conversation itself.
 		const host = new ConversationHost({
-			factory: createRuntime,
+			// A resumed subagent or move can originate outside the opener's relay.
+			factory: bindConversationEnvironment(createRuntime),
 			agentDir,
 			extensionMode: "rpc",
 			whenUnattached: "keep",
