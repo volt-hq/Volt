@@ -91,6 +91,36 @@ test("binds real SDK types only in the requested context and keeps Markdown posi
 	assert.equal(result.output.match(/error TS/g)?.length, 2, result.output);
 });
 
+test("binds the ai client, model and context only in the requested ai context", (t) => {
+	const result = check(t, [
+		"```ts check ai_request",
+		"context.messages.push(await client.complete(model, context));",
+		"```",
+		"```ts check ai_context",
+		"const model = client.getModels()[0];",
+		"await client.complete(model, context);",
+		"```",
+		"```ts check ai_model",
+		"const context = { messages: [] };",
+		"await client.complete(model, context);",
+		"```",
+		"```ts check ai_images",
+		"await client.generateImages(model, { input: [] });",
+		"```",
+		"```ts check ai",
+		"await client.complete(model, context);",
+		"```",
+		"```ts check ai_model",
+		"await client.generateImages(model, { input: [] });",
+		"```",
+	].join("\n"));
+	assert.notEqual(result.status, 0);
+	assert.match(result.output, /example\.md\(16,23\): error TS2304:.*model/);
+	assert.match(result.output, /example\.md\(16,30\): error TS2304:.*context/);
+	assert.match(result.output, /example\.md\(19,29\): error TS2741:.*ImagesModel/);
+	assert.equal(result.output.match(/error TS/g)?.length, 3, result.output);
+});
+
 test("checks run_code bodies with the script globals and allows top-level return", (t) => {
 	const result = check(t, [
 		"```typescript check run_code",
