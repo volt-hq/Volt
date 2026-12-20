@@ -12,7 +12,9 @@
  * of every finding, created once per canonical review run: its keeper (the
  * daemon, for the device's pairing and workspace) reserves the conversation
  * id before the chat is written and links the chat before the client hears
- * of it, and every later open moves the client to the linked chat.
+ * of it, and every later open moves the client to the linked chat. A chat an
+ * earlier open wrote but never linked is written again, unless a client has
+ * since prompted in it: that chat is linked as it is.
  */
 
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
@@ -204,31 +206,61 @@ async function isFindingsChatAvailable(store: SessionReference, source: SessionR
 }
 
 /**
- * Delete what an earlier open left of reserved chat `sessionId` in `store`: a log it wrote, whole or in part, and
- * never linked, so the device never heard of it. One a client has since prompted in is kept, and the open fails
- * rather than lose it.
+ * What an earlier open left of reserved chat `sessionId` in `store`: a log it wrote, whole or in part, and never
+ * linked, so the device never heard of it. One a client has since prompted in is the chat, kept and returned for the
+ * caller to link; any other is deleted, and none is returned.
  */
-async function discardUnlinkedFindingsChat(store: SessionReference, sessionId: string): Promise<void> {
+async function settleUnlinkedFindingsChat(
+	store: SessionReference,
+	sessionId: string,
+): Promise<SessionReference | undefined> {
 	const lease = await acquireSharedSQLiteSessionStore(store.sessionDirectory);
-	let left: SessionReference | undefined;
-	let lastOrdinal = 0;
+	let left: SessionReference;
+	let lastOrdinal: number;
 	try {
 		if (lease.client.info.storeId !== store.storeId) throw new ReviewSourceUnavailableError("Review store changed");
 		const summary = await lease.client.findSessionSummaryById(sessionId);
-		if (!summary) return;
+		if (!summary) return undefined;
+		left = { ...store, sessionId, sessionGeneration: summary.sessionGeneration };
 		const snapshot = await lease.client.loadSession(sessionId, summary.sessionGeneration);
 		if (
 			snapshot &&
 			(snapshot.clientInputs.length > 0 || snapshot.entries.some((entry) => entry.type === "message"))
 		) {
-			throw new Error("The findings chat was used before it was linked; open it from the session list");
+			return left;
 		}
-		left = { ...store, sessionId, sessionGeneration: summary.sessionGeneration };
 		lastOrdinal = snapshot?.session.lastOrdinal ?? summary.lastOrdinal;
 	} finally {
 		await lease.release();
 	}
-	if (left) await SessionManager.delete(left, lastOrdinal);
+	await SessionManager.delete(left, lastOrdinal);
+	return undefined;
+}
+
+/**
+ * Move the client to findings chat `chat`, a log of `store` linked for the run whose canonical source is `source`,
+ * or keep it there when it is on it; unavailable when the chat was deleted or is no longer a log of the source's
+ * directory.
+ */
+async function openLinkedFindingsChat(
+	target: { readonly host: ConversationHost; readonly client: HostClient },
+	store: SessionReference,
+	source: SessionReference,
+	chat: SessionReference,
+	assertCurrent: (() => void) | undefined,
+): Promise<ReviewFindingsChatOpened> {
+	if (!(await isFindingsChatAvailable(store, source, chat))) return { kind: "unavailable", sessionId: chat.sessionId };
+	assertCurrent?.();
+	if (chat.sessionId === store.sessionId && chat.sessionGeneration === store.sessionGeneration) {
+		return { kind: "opened", sessionId: chat.sessionId };
+	}
+	const opened = await openStoredSession(
+		target.host,
+		target.client,
+		chat,
+		assertCurrent === undefined ? {} : { assertConversationGenerationCurrent: assertCurrent },
+	);
+	return opened.cancelled ? { kind: "cancelled" } : { kind: "opened", sessionId: opened.sessionId };
 }
 
 /**
@@ -237,7 +269,8 @@ async function discardUnlinkedFindingsChat(store: SessionReference, sessionId: s
  * `chats` linked, or create the chat as a review fix of every finding under the reservation `chats` gives, link it,
  * and move the client there. A linked chat is reopened as it is: never seeded again, and no turn starts. One that was
  * deleted, or is no longer a log of the source's directory, is unavailable and is never replaced. What an earlier
- * open that never linked its chat left behind is discarded before the chat is written again.
+ * open that never linked its chat left behind is discarded before the chat is written again, unless a client has
+ * since prompted in it: that log is linked as the chat and opened as a linked one.
  */
 export async function openReviewFindingsChat(
 	target: { readonly host: ConversationHost; readonly client: HostClient; readonly sessionManager: SessionManager },
@@ -264,22 +297,18 @@ export async function openReviewFindingsChat(
 		{ runId, source: { sessionId: source.sessionId, sessionGeneration: source.sessionGeneration } },
 		assertCurrent,
 	);
-	const withLease = assertCurrent === undefined ? {} : { assertConversationGenerationCurrent: assertCurrent };
 	if (slot.state === "linked") {
-		const chat: SessionReference = { ...store, ...slot.chat };
-		if (!(await isFindingsChatAvailable(store, source, chat)))
-			return { kind: "unavailable", sessionId: chat.sessionId };
-		assertCurrent?.();
-		if (chat.sessionId === store.sessionId && chat.sessionGeneration === store.sessionGeneration) {
-			return { kind: "opened", sessionId: chat.sessionId };
-		}
-		const opened = await openStoredSession(host, client, chat, withLease);
-		return opened.cancelled ? { kind: "cancelled" } : { kind: "opened", sessionId: opened.sessionId };
+		return await openLinkedFindingsChat(target, store, source, { ...store, ...slot.chat }, assertCurrent);
 	}
 	let linked = false;
 	try {
-		await discardUnlinkedFindingsChat(store, slot.sessionId);
+		const kept = await settleUnlinkedFindingsChat(store, slot.sessionId);
 		assertCurrent?.();
+		if (kept) {
+			await slot.commit(kept.sessionGeneration);
+			linked = true;
+			return await openLinkedFindingsChat(target, store, source, kept, assertCurrent);
+		}
 		const handoff = createReviewFixHandoff(record, undefined);
 		const opened = await openNewSession(host, client, {
 			id: slot.sessionId,
@@ -291,7 +320,7 @@ export async function openReviewFindingsChat(
 				await slot.commit(ref.sessionGeneration);
 				linked = true;
 			},
-			...withLease,
+			...(assertCurrent === undefined ? {} : { assertConversationGenerationCurrent: assertCurrent }),
 		});
 		return opened.cancelled ? { kind: "cancelled" } : { kind: "opened", sessionId: opened.sessionId };
 	} finally {

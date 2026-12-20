@@ -269,6 +269,52 @@ describe("regression #1317: a paired device's whole-review findings chat is open
 		expect(harness.faux.state.callCount).toBe(0);
 	});
 
+	it("links an unlinked chat a client has prompted in as it is, from the chat itself and from the source", async () => {
+		const { harness, source, keeper, stored, seeds, conversationOf, openChat, phoneOn } = await setup();
+		const live = keeper.service(await keeper.authorization());
+		const crashing: ReviewFindingsChatService = {
+			async open(run) {
+				const slot = await live.open(run);
+				if (slot.state !== "reserved") return slot;
+				return {
+					...slot,
+					commit: async () => {
+						throw new Error("daemon connection lost");
+					},
+					release: async () => {},
+				};
+			},
+		};
+		const failed = await (await phoneOn(source, crashing)).intent("review_open_findings_chat", { runId: RUN_ID });
+		expect(failed).toMatchObject({ type: "rejected", reason: { code: "failed" } });
+		const chatId = (await keeper.manager.getState()).clients[0]!.reviewFindingsChats![0]!.sessionId;
+
+		// The user finds the unlinked chat in the session list and prompts in it.
+		const chat = await conversationOf(chatId);
+		await chat.session.prompt("Fix the guard");
+		const used = (await stored(chatId))!;
+		expect(await seeds(chatId)).toMatchObject({ review: 1, messages: 2 });
+
+		// From the chat itself, the device stays where it is, and the chat is linked as it is.
+		keeper.restart();
+		const fromChat = await openChat(chat);
+		expect(fromChat.outcome.conversation).toBe(chatId);
+		expect(fromChat.phone.frames.some((frame) => frame.type === "ended")).toBe(false);
+		expect((await keeper.manager.getState()).clients[0]?.reviewFindingsChats).toEqual([
+			expect.objectContaining({ sessionId: chatId, sessionGeneration: used.sessionGeneration }),
+		]);
+
+		// From the source, the device moves to it.
+		keeper.restart();
+		const fromSource = await openChat(source);
+		expect(fromSource.outcome.conversation).toBe(chatId);
+		await fromSource.phone.ended;
+		expect(await stored(chatId)).toEqual(used);
+		expect(await seeds(chatId)).toMatchObject({ review: 1, messages: 2 });
+		expect(harness.faux.state.callCount).toBe(1);
+		expect(harness.host.list().map((conversation) => conversation.id)).toEqual([source.id, chatId]);
+	});
+
 	it("keeps another run's chat apart, and answers a deleted chat as unavailable without replacing it", async () => {
 		const { harness, source, store, stored, openChat, phoneOn } = await setup();
 		const chatId = (await openChat(source)).outcome.conversation!;
