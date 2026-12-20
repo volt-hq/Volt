@@ -1,5 +1,7 @@
 {
   "extends": "astro/tsconfigs/strict",
-  "include": [".astro/types.d.ts", "**/*"],
-  "exclude": ["dist"]
+  // Only src: astro.config.mjs imports Starlight's TypeScript source, which does not type-check on its own.
+  "include": [".astro/types.d.ts", "src/**/*"],
+  "exclude": ["dist"],
+  "contentMappers": [{ "package": "@astrojs/ts-content-mapper", "extensions": [".astro"] }]
 }
