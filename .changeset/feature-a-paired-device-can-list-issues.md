@@ -3,6 +3,6 @@
 "@hansjm10/volt-protocol": patch
 ---
 
-feature(remote): A paired device can list a repository's open issues, with each one's labels and assignees, to start an agent from one. ([#1396](https://github.com/volt-hq/Volt/issues/1396))
+feature(remote): Browse open GitHub issues on a paired phone and start an agent from an issue. ([#1396](https://github.com/volt-hq/Volt/issues/1396))
 
-The list names issues and does not carry what they say: an agent started on an issue reads it on the computer. GitHub repositories list issues in this release.
+The phone shows titles, labels, and assignees. The agent reads the issue body on the computer.
