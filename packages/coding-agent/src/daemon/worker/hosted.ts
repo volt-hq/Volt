@@ -19,6 +19,7 @@
 import { basename } from "node:path";
 import { RpcSessionWorktreeSchema } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
+import { closeExtensionGroup } from "../../core/extensions/thread-host.ts";
 import { GitContextObservationBinding } from "../../core/git-context-provider.ts";
 import type { ConversationHost } from "../../core/host/conversation-host.ts";
 import type { HostedConversation } from "../../core/host/hosted-conversation.ts";
@@ -335,6 +336,8 @@ export class WorkerConversations {
 				// The group closes with its head, what it claimed released first.
 				await this.closeMembers(hosted);
 				await hosted.host.dispose().catch(() => undefined);
+				const spec = this.specs.get(sessionId);
+				if (spec?.origin === "tui" && spec.terminalEnv) closeExtensionGroup(spec.terminalEnv);
 				this.specs.delete(sessionId);
 				this.trust.delete(sessionId);
 			}

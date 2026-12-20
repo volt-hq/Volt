@@ -15,7 +15,7 @@
  * tool policy, its project trust, and its profile. A TUI-opened worker
  * without an override decides each conversation's project trust on its own
  * (P7-8b), never from another TUI's conversations.
- * With extensions disabled, terminal session IDs can travel with each
+ * With extensions disabled or isolated, terminal session IDs travel with each
  * conversation. All other variables (including PWD and SHLVL) must match.
  * Never log the environment, a terminal ID, or the key.
  */
@@ -131,22 +131,30 @@ export type WorkerCompatibility =
 			readonly projectTrusted: boolean;
 			readonly profile?: string;
 	  }
-	| { readonly origin: "tui"; readonly config: WorkerAgentConfig };
+	| {
+			readonly origin: "tui";
+			readonly config: WorkerAgentConfig;
+			readonly terminalEnv?: Extract<WorkerSpawnSpec, { origin: "tui" }>["terminalEnv"];
+	  };
 
 const TERMINAL_IDS = ["WT_SESSION", "TERM_SESSION_ID", "ITERM_SESSION_ID"] as const;
 
 /**
- * Only built-in tools can be relied on to use the conversation's environment.
+ * Only built-in tools and verified thread packages use the conversation's environment.
  * Explicit -e sources still load with --no-extensions. Preloads and noncanonical
  * Windows aliases must also keep the process environment intact.
  */
-export function splitWorkerEnvironment(config: WorkerAgentConfig, env: Readonly<Record<string, string>>) {
+export function splitWorkerEnvironment(
+	config: WorkerAgentConfig,
+	env: Readonly<Record<string, string>>,
+	isolateExtensions = false,
+) {
 	const base = withoutWorkerExclusions(env);
 	// The launcher always supplies the daemon's agent directory.
 	delete base[ENV_AGENT_DIR];
 	const terminal: NonNullable<Extract<WorkerSpawnSpec, { origin: "tui" }>["terminalEnv"]> = {};
 	if (
-		config.noExtensions &&
+		(config.noExtensions || isolateExtensions) &&
 		!config.extensions?.length &&
 		!Object.keys(base).some((name) => {
 			const upper = name.toUpperCase();
@@ -155,11 +163,15 @@ export function splitWorkerEnvironment(config: WorkerAgentConfig, env: Readonly<
 	) {
 		for (const name of TERMINAL_IDS) {
 			const value = base[name];
+			if (value !== undefined && isolateExtensions && (!value || value.length > 256 || /[\0\r\n]/.test(value))) {
+				return { base: { ...base, ...terminal }, terminal: undefined };
+			}
 			if (value && value.length <= 256 && !/[\0\r\n]/.test(value)) {
 				terminal[name] = value;
 				delete base[name];
 			}
 		}
+		if (isolateExtensions) return { base, terminal };
 	}
 	return { base, terminal: Object.keys(terminal).length ? terminal : undefined };
 }
@@ -187,7 +199,15 @@ export function workerCompatibilityKey(
 			: {
 					origin: "tui",
 					config: normalizeWorkerAgentConfig(spec.config),
-					env: env === undefined ? null : splitWorkerEnvironment(spec.config, env).base,
+					isolatedExtensions: !spec.config.noExtensions && spec.terminalEnv !== undefined,
+					env:
+						env === undefined
+							? null
+							: splitWorkerEnvironment(
+									spec.config,
+									env,
+									spec.terminalEnv !== undefined && !spec.config.noExtensions,
+								).base,
 				};
 	return createHash("sha256").update(canonicalJson(input)).digest("hex");
 }

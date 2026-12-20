@@ -181,9 +181,11 @@ export class WorkerDaemonClient {
 		sessionId: string,
 		message: string,
 		outcome?: IrohRemoteHostHandshakeFailureOutcome,
+		requiresProcess = false,
 	): Promise<ControlResponse> {
 		return this.request({
 			type: "worker_open_failed",
+			...(requiresProcess && { requiresProcess: true as const }),
 			sessionId,
 			message: Array.from(message).slice(0, 1024).join(""),
 			...(outcome === undefined ? {} : { outcome }),
@@ -191,8 +193,12 @@ export class WorkerDaemonClient {
 	}
 
 	/** The hosted conversations that are active now. */
-	activity(activeSessionIds: readonly string[]): Promise<ControlResponse> {
-		return this.request({ type: "worker_activity", activeSessionIds: [...activeSessionIds] });
+	activity(activeSessionIds: readonly string[], processRequired: readonly string[] = []): Promise<ControlResponse> {
+		return this.request({
+			type: "worker_activity",
+			activeSessionIds: [...activeSessionIds],
+			...(processRequired.length && { processRequired: [...processRequired] }),
+		});
 	}
 
 	/**

@@ -7,6 +7,8 @@ import { loadThemeFromPath, type Theme } from "./theme/state.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 
+import { terminalEnvironment } from "../utils/conversation-environment.ts";
+import { extensionPlacement } from "../utils/extension-placement.ts";
 import { canonicalizePath, isLocalPath, resolvePath } from "../utils/paths.ts";
 import { createEventBus, type EventBus } from "./event-bus.ts";
 import {
@@ -16,6 +18,7 @@ import {
 	loadExtensions,
 } from "./extensions/loader.ts";
 import { ExtensionSettingsRuntime } from "./extensions/settings.ts";
+import { requireProcess, threadDeclaration } from "./extensions/thread-host.ts";
 import type {
 	Extension,
 	ExtensionDeclaration,
@@ -53,6 +56,7 @@ export interface ResourceLoaderSubagentsResult {
 }
 
 export interface ResourceLoader {
+	checkExtensionPlacement?(): Promise<void>;
 	getExtensions(): LoadExtensionsResult;
 	getSkills(): { skills: Skill[]; diagnostics: ResourceDiagnostic[] };
 	getPrompts(): { prompts: PromptTemplate[]; diagnostics: ResourceDiagnostic[] };
@@ -195,6 +199,7 @@ export interface DefaultResourceLoaderOptions {
 }
 
 export class DefaultResourceLoader implements ResourceLoader {
+	private readonly owner = terminalEnvironment();
 	private cwd: string;
 	private agentDir: string;
 	private settingsManager: SettingsManager;
@@ -569,8 +574,29 @@ export class DefaultResourceLoader implements ResourceLoader {
 		return { declarations, present, errors };
 	}
 
+	/** Stage discovery without executing code or installing packages, before retiring a generation. */
+	async checkExtensionPlacement(): Promise<void> {
+		if (!this.owner || this.noExtensions) return;
+		this.checkExtensionSettings();
+		const resolved = await this.packageManager.resolve(async () => "skip");
+		this.extensionSources([], resolved.extensions);
+	}
+
+	private checkExtensionSettings(): void {
+		if (!this.owner || this.noExtensions) return;
+		if (
+			this.additionalExtensionPaths.length ||
+			this.extensionFactories.length ||
+			extensionPlacement(this.agentDir) === "process" ||
+			(this.settingsManager.isProjectTrusted() && extensionPlacement(join(this.cwd, CONFIG_DIR_NAME)) === "process")
+		) {
+			requireProcess(this.owner);
+		}
+	}
+
 	/** The configured packages' resources: missing ones installed, or with `skipMissingPackages` left out. */
 	private resolvePackages(): Promise<ResolvedPaths> {
+		this.checkExtensionSettings();
 		if (!this.skipMissingPackages) return this.packageManager.resolve();
 		return this.packageManager.resolve(async () => "skip");
 	}
@@ -610,7 +636,9 @@ export class DefaultResourceLoader implements ResourceLoader {
 			const canonicalPath = canonicalizePath(resolvedPath);
 			if (seen.has(canonicalPath)) continue;
 			seen.add(canonicalPath);
+			if (this.owner) threadDeclaration(resolvedPath, this.owner);
 			sources.push({
+				...(this.owner && { owner: this.owner }),
 				path: resolvedPath,
 				scope: metadata.scope,
 				installed: metadata.origin === "package" && !isLocalPath(metadata.source),

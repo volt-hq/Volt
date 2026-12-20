@@ -229,6 +229,104 @@ describe("a worker's exit", () => {
 });
 
 describe("worker registry", () => {
+	it("retries only admission with the original preparation and terminal environment", async () => {
+		const h = setup();
+		let preparations = 0;
+		const key = { workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" };
+		const config = { trust: false };
+		const pending = h.registry.open(key, {
+			compatibility: { origin: "tui", config, terminalEnv: {} },
+			env: { WT_SESSION: "opener" },
+			client: "owner",
+			prepare: async () => {
+				preparations++;
+				return {
+					origin: "tui",
+					workspace: { name: "ws", path: "/ws", generation: 1 },
+					session: ref("s1"),
+					cwd: "/ws",
+					root: "/ws",
+					projectCwd: "/ws",
+					config,
+					sessionOptions: {},
+					clientKey: "owner",
+				};
+			},
+			attach: (worker) => worker,
+		});
+		await waitUntil(() => h.launched.length === 1);
+		const first = h.launched[0]!;
+		expect(first.request.env).toEqual({});
+		expect(h.hello(first)).toBe(true);
+		expect(await h.spawnOf(first)).toMatchObject({ terminalEnv: { WT_SESSION: "opener" } });
+		const follower = h.open("s1");
+		await h.send(first, {
+			type: "worker_open_failed",
+			sessionId: "s1",
+			requiresProcess: true,
+			message: "needs process",
+		});
+		first.exit({ reason: "failed" });
+		const second = await h.start(1);
+		expect(second.request.env).toEqual({ WT_SESSION: "opener" });
+		expect(await h.spawnOf(second)).not.toHaveProperty("terminalEnv");
+		expect((await pending).workerId).toBe(second.request.workerId);
+		expect((await follower).worker.workerId).toBe(second.request.workerId);
+		expect(preparations).toBe(1);
+		second.exit();
+	});
+
+	it("moves only after idle and writer release, retaining the opener through reconnect", async () => {
+		const h = setup();
+		const config = { trust: false };
+		const pending = h.registry.open(
+			{ workspaceName: "ws", workspaceGeneration: 1, sessionId: "s1" },
+			{
+				compatibility: { origin: "tui", config, terminalEnv: {} },
+				env: { WT_SESSION: "original", PATH: "base" },
+				client: "owner",
+				prepare: async () => ({
+					origin: "tui",
+					workspace: { name: "ws", path: "/ws", generation: 1 },
+					session: { sessionId: "s1", create: true },
+					cwd: "/ws",
+					root: "/ws",
+					projectCwd: "/ws",
+					config,
+					sessionOptions: {},
+					clientKey: "owner",
+				}),
+				attach: (worker) => worker,
+			},
+		);
+		await waitUntil(() => h.launched.length === 1);
+		const first = h.launched[0]!;
+		expect(h.hello(first)).toBe(true);
+		await h.spawnOf(first);
+		await h.send(first, { type: "worker_ready", sessionId: "s1", sessionRef: ref("s1") });
+		const worker = await pending;
+		const leave = worker.attach("remote");
+		const activity = (activeSessionIds: string[]) =>
+			h.send(first, { type: "worker_activity", activeSessionIds, processRequired: ["s1"] });
+		await activity([]);
+		expect(h.closes(first)).toHaveLength(0);
+		await activity(["s1"]);
+		leave();
+		expect(h.closes(first)).toHaveLength(0);
+		await activity([]);
+		expect(h.closes(first)).toMatchObject([{ sessionId: "s1", force: false }]);
+		expect(h.launched).toHaveLength(1);
+		const reconnect = h.open("s1", "local");
+		await h.send(first, { type: "worker_released", sessionId: "s1" });
+		const second = await h.start(1);
+		expect(second.request.env).toEqual({ WT_SESSION: "original", PATH: "base" });
+		expect(await h.spawnOf(second)).toMatchObject({ clientKey: "owner", session: ref("s1") });
+		expect((await reconnect).worker.workerId).toBe(second.request.workerId);
+		expect(JSON.stringify(h.audits)).not.toContain("original");
+		first.exit();
+		second.exit();
+	});
+
 	it("keeps environment values and keys out of placement diagnostics", async () => {
 		const { registry, launched, start, audits } = setup();
 		const request = (id: string, secret: string) => {
