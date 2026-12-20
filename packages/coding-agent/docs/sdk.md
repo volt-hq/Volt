@@ -15,7 +15,7 @@ See [examples/sdk/](../examples/sdk/) for working examples from minimal to full 
 
 ## Quick Start
 
-```typescript
+```typescript check
 import { AuthStorage, createAgentSession, ModelRegistry, SessionManager } from "@hansjm10/volt-coding-agent";
 
 // Set up credential storage and model registry
@@ -28,13 +28,18 @@ const { session } = await createAgentSession({
   modelRegistry,
 });
 
-session.subscribe((event) => {
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-    process.stdout.write(event.assistantMessageEvent.delta);
-  }
-});
+try {
+  session.subscribe((event) => {
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      process.stdout.write(event.assistantMessageEvent.delta);
+    }
+  });
 
-await session.prompt("What files are in the current directory?");
+  await session.prompt("What files are in the current directory?");
+} finally {
+  session.dispose();
+  await session.waitForClosed();
+}
 ```
 
 ## Installation
@@ -53,15 +58,18 @@ The main factory function for a single `AgentSession`.
 
 `createAgentSession()` uses a `ResourceLoader` to supply extensions, skills, prompt templates, themes, and context files. If you do not provide one, it uses `DefaultResourceLoader` with standard discovery.
 
-```typescript
+```typescript check
+import { createAgentSession } from "@hansjm10/volt-coding-agent";
+
+const { session } = await createAgentSession();
+```
+
+Or supply options to start a Plan-mode session without persisting its log:
+
+```typescript check
 import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
 
-// Minimal: defaults with DefaultResourceLoader
-const { session } = await createAgentSession();
-
-// Custom: override specific options
 const { session } = await createAgentSession({
-  model: myModel,
   tools: ["read", "bash"],
   agentMode: "plan",
   sessionManager: SessionManager.inMemory(),
@@ -167,7 +175,7 @@ A `ConversationHost` holds the conversations one process hosts and the clients a
 
 The host opens every conversation through a `ConversationFactory`. The factory closes over process-global fixed inputs, creates cwd-bound services for the conversation's cwd, resolves session options against those services, and returns the session, the services, and their diagnostics. It borrows cleanup ownership of the session manager from the host until it returns an `AgentSession`; construct and return the session as its final ownership-transferring step.
 
-```typescript
+```typescript check
 import {
   type ConversationFactory,
   ConversationHost,
@@ -259,10 +267,9 @@ The intents `openNewSession()`, `openStoredSession()`, `openStoredSessionById()`
 
 `SubagentManager` starts isolated child conversations through a `ConversationFactory`, in a `ConversationHost` of its own. The manager attaches one client to each child through the host and reads the child's session directly: `handle.onEvent()` delivers its session events, and `handle.conversation` is the child's conversation, which a protocol client subscribes to for its log. Each child conversation has an `owner` lifetime: no client can move away from it, and it closes when its handle is disposed or, with `retainRuntimeOnDispose`, when the owner that retained it closes it. The manager's client answers no host requests, so a child's extension dialogs resolve to their defaults. Named starts use definitions from `ResourceLoader.getSubagents()`; project definitions are present only when project trust is active.
 
-```typescript
+```typescript check
 import {
   type ConversationFactory,
-  createAgentSession,
   createAgentSessionFromServices,
   createAgentSessionServices,
   getAgentDir,
@@ -302,8 +309,8 @@ try {
   const done = handle.waitForEnd();
   await handle.prompt("Find the auth entry points");
   const result = await done;
-  const transcript = await handle.getTranscript();
-  console.log(result.status, result.error, result.sessionId, transcript.items.at(-1));
+  const lastMessage = handle.conversation.session.messages.at(-1);
+  console.log(result.status, result.error, result.sessionId, lastMessage);
 } finally {
   await handle.dispose();
 }
@@ -427,13 +434,18 @@ It fires before `prompt()` resolves. `prompt()` still resolves only after the fu
 
 The `prompt()` method handles prompt templates, extension commands, and message sending:
 
-```typescript
+```typescript check
+import { readFile } from "node:fs/promises";
+import { createAgentSession } from "@hansjm10/volt-coding-agent";
+
+const { session } = await createAgentSession();
+
 // Basic prompt (when not streaming)
 await session.prompt("What files are here?");
 
 // With images
 await session.prompt("What's in this image?", {
-  images: [{ type: "image", source: { type: "base64", mediaType: "image/png", data: "..." } }]
+  images: [{ type: "image", data: await readFile("image.png", "base64"), mimeType: "image/png" }],
 });
 
 // During streaming: must specify how to queue the message
@@ -576,13 +588,12 @@ session.subscribe((event) => {
 
 ### Directories
 
-```typescript
+```typescript check
+import { createAgentSession, getAgentDir } from "@hansjm10/volt-coding-agent";
+
 const { session } = await createAgentSession({
-  // Working directory for DefaultResourceLoader discovery
-  cwd: process.cwd(), // default
-  
-  // Global config directory
-  agentDir: "~/.volt/agent", // default (expands ~)
+  cwd: process.cwd(), // default working directory
+  agentDir: getAgentDir(), // default global config directory
 });
 ```
 
@@ -611,16 +622,17 @@ When you pass a custom `ResourceLoader`, `cwd` and `agentDir` no longer control 
 
 ### Model
 
-```typescript
+```typescript check
 import { getModel } from "@hansjm10/volt-ai";
-import { AuthStorage, ModelRegistry } from "@hansjm10/volt-coding-agent";
+import { AuthStorage, createAgentSession, ModelRegistry } from "@hansjm10/volt-coding-agent";
 
 const authStorage = AuthStorage.create();
 const modelRegistry = ModelRegistry.create(authStorage);
 
 // Find specific built-in model (doesn't check if API key exists)
 const opus = getModel("anthropic", "claude-opus-4-5");
-if (!opus) throw new Error("Model not found");
+const haiku = getModel("anthropic", "claude-haiku-4-5");
+if (!opus || !haiku) throw new Error("Model not found");
 
 // Find any model by provider/id, including custom models from models.json
 // (doesn't check if API key exists)
@@ -661,8 +673,8 @@ API key resolution priority (handled by AuthStorage):
 3. Environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, etc.)
 4. Fallback resolver (for custom provider keys from `models.json`)
 
-```typescript
-import { AuthStorage, ModelRegistry } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { AuthStorage, createAgentSession, ModelRegistry, SessionManager } from "@hansjm10/volt-coding-agent";
 
 // Default: uses ~/.volt/agent/auth.json and ~/.volt/agent/models.json
 const authStorage = AuthStorage.create();
@@ -681,7 +693,7 @@ authStorage.setRuntimeApiKey("anthropic", "sk-my-temp-key");
 const customAuth = AuthStorage.create("/my/app/auth.json");
 const customRegistry = ModelRegistry.create(customAuth, "/my/app/models.json");
 
-const { session } = await createAgentSession({
+const { session: customSession } = await createAgentSession({
   sessionManager: SessionManager.inMemory(),
   authStorage: customAuth,
   modelRegistry: customRegistry,
@@ -697,10 +709,12 @@ const simpleRegistry = ModelRegistry.inMemory(authStorage);
 
 Use a `ResourceLoader` to override the system prompt:
 
-```typescript
-import { createAgentSession, DefaultResourceLoader } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, DefaultResourceLoader, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   systemPromptOverride: () => "You are a helpful assistant.",
 });
 await loader.reload();
@@ -722,44 +736,29 @@ Specify which built-in tools to enable:
 
 The `edit` tool returns `details.diff` for Volt's TUI display and `details.patch` as a standard unified patch for SDK consumers. The Codex-only `image_gen` tool can read and upload local reference images and write generated PNG files; include it in an explicit `tools` allowlist when an SDK session should retain that authority.
 
-```typescript
-import { createAgentSession } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, type CreateAgentSessionOptions } from "@hansjm10/volt-coding-agent";
 
-// Read-only mode
-const { session } = await createAgentSession({
-  tools: ["read", "grep", "find", "ls"],
-});
+// Pick one tool policy for the session.
+const readOnly: CreateAgentSessionOptions = { tools: ["read", "grep", "find", "ls"] };
+const selected: CreateAgentSessionOptions = { tools: ["read", "bash", "grep"] };
+const withoutBash: CreateAgentSessionOptions = { excludeTools: ["bash"] };
 
-// Pick specific tools
-const { session } = await createAgentSession({
-  tools: ["read", "bash", "grep"],
-});
-
-// Disable one tool while keeping the rest available
-const { session } = await createAgentSession({
-  excludeTools: ["ask_question"],
-});
+const { session } = await createAgentSession(readOnly);
 ```
 
 #### Tools with Custom cwd
 
 When you pass a custom `cwd`, `createAgentSession()` builds selected built-in tools for that cwd.
 
-```typescript
+```typescript check
 import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
 
 const cwd = "/path/to/project";
 
-// Use default tools for custom cwd
 const { session } = await createAgentSession({
   cwd,
-  sessionManager: SessionManager.inMemory(cwd),
-});
-
-// Or pick specific tools for custom cwd
-const { session } = await createAgentSession({
-  cwd,
-  tools: ["read", "bash", "grep"],
+  tools: ["read", "bash", "grep"], // Omit to use the default tools
   sessionManager: SessionManager.inMemory(cwd),
 });
 ```
@@ -768,7 +767,7 @@ const { session } = await createAgentSession({
 
 ### Custom Tools
 
-```typescript
+```typescript check
 import { Type } from "typebox";
 import { createAgentSession, defineTool } from "@hansjm10/volt-coding-agent";
 
@@ -808,10 +807,12 @@ If you pass `tools`, include each custom or extension tool name you want enabled
 
 Extensions are loaded by the `ResourceLoader`. `DefaultResourceLoader` discovers extensions from `~/.volt/agent/extensions/`, `.volt/extensions/`, and the `packages` and `extensionPaths` settings; `extensions.<id>.enabled` decides which of them run (see [Settings](settings.md#extensions)).
 
-```typescript
-import { createAgentSession, DefaultResourceLoader, defineManifest } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, DefaultResourceLoader, defineManifest, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   additionalExtensionPaths: ["/path/to/my-extension.ts"],
   extensionFactories: [
     {
@@ -835,11 +836,13 @@ What extensions show (dialogs, notifications, status items, panels, presentation
 
 **Event Bus:** Extensions can communicate via `volt.events`. Pass a shared `eventBus` to `DefaultResourceLoader` if you need to emit or listen from outside:
 
-```typescript
-import { createEventBus, DefaultResourceLoader } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createEventBus, DefaultResourceLoader, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const eventBus = createEventBus();
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   eventBus,
 });
 await loader.reload();
@@ -859,7 +862,9 @@ Tool-policy revisions cover every managed operation, the complete source-validat
 
 Hosts may tighten the default resource ceilings and opt into a bounded first-request preparation wait when constructing a session:
 
-```typescript
+```typescript check
+import { createAgentSession } from "@hansjm10/volt-coding-agent";
+
 const { session } = await createAgentSession({
   extensionServicesLimits: {
     perRuntimeTasks: 2,
@@ -878,10 +883,12 @@ This is a trusted-extension execution convenience, not a sandbox, provider spend
 
 ### Skills
 
-```typescript
+```typescript check
 import {
   createAgentSession,
+  createSyntheticSourceInfo,
   DefaultResourceLoader,
+  getAgentDir,
   type Skill,
 } from "@hansjm10/volt-coding-agent";
 
@@ -890,10 +897,13 @@ const customSkill: Skill = {
   description: "Custom instructions",
   filePath: "/path/to/SKILL.md",
   baseDir: "/path/to",
-  source: "custom",
+  sourceInfo: createSyntheticSourceInfo("/path/to/SKILL.md", { source: "sdk" }),
+  disableModelInvocation: false,
 };
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   skillsOverride: (current) => ({
     skills: [...current.skills, customSkill],
     diagnostics: current.diagnostics,
@@ -908,10 +918,12 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 ### Context Files
 
-```typescript
-import { createAgentSession, DefaultResourceLoader } from "@hansjm10/volt-coding-agent";
+```typescript check
+import { createAgentSession, DefaultResourceLoader, getAgentDir } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   agentsFilesOverride: (current) => ({
     agentsFiles: [
       ...current.agentsFiles,
@@ -928,21 +940,26 @@ const { session } = await createAgentSession({ resourceLoader: loader });
 
 ### Slash Commands
 
-```typescript
+```typescript check
 import {
   createAgentSession,
+  createSyntheticSourceInfo,
   DefaultResourceLoader,
+  getAgentDir,
   type PromptTemplate,
 } from "@hansjm10/volt-coding-agent";
 
 const customCommand: PromptTemplate = {
   name: "deploy",
   description: "Deploy the application",
-  source: "(custom)",
+  filePath: "/virtual/prompts/deploy.md",
+  sourceInfo: createSyntheticSourceInfo("/virtual/prompts/deploy.md", { source: "sdk" }),
   content: "# Deploy\n\n1. Build\n2. Test\n3. Deploy",
 };
 
 const loader = new DefaultResourceLoader({
+  cwd: process.cwd(),
+  agentDir: getAgentDir(),
   promptsOverride: (current) => ({
     prompts: [...current.prompts, customCommand],
     diagnostics: current.diagnostics,
@@ -970,7 +987,7 @@ interface SessionReference {
 
 Persisted factories and store queries are asynchronous. JSONL paths are explicit snapshot imports only.
 
-```typescript
+```typescript check
 import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
 
 // In-memory (no persistence)
@@ -978,18 +995,27 @@ const { session } = await createAgentSession({
   sessionManager: SessionManager.inMemory(),
 });
 
+session.dispose();
+await session.waitForClosed();
+
 // New persistent session
 const { session: persisted } = await createAgentSession({
   sessionManager: await SessionManager.create(process.cwd()),
 });
 
-// Continue most recent
+// Release its lock before continuing the most recent session.
+persisted.dispose();
+await persisted.waitForClosed();
+
 const { session: continued, modelFallbackMessage } = await createAgentSession({
   sessionManager: await SessionManager.continueRecent(process.cwd()),
 });
 if (modelFallbackMessage) {
   console.log("Note:", modelFallbackMessage);
 }
+
+continued.dispose();
+await continued.waitForClosed();
 
 // Summary-only listing and deep search return SessionInfo objects with stable refs.
 // list, search, and continueRecent match exactly this canonical cwd; listAll reads the whole store.
@@ -1043,7 +1069,10 @@ An OS lock gives no loss signal, so a writer that is no longer the session's onl
 
 `SessionManager` is the session catalog (the static `create`, `open`, `openReadOnly`, `inMemory`, `continueRecent`, `createBranched`, `forkFrom`, `importFromJsonl`, `list`, `search`, `exportJsonlSnapshot`, and `delete`) and a read view of one session's log. A manager holds one session for its whole life; open another manager for another session.
 
-```typescript
+```typescript check
+import { SessionManager } from "@hansjm10/volt-coding-agent";
+
+const selectedRef = (await SessionManager.list(process.cwd()))[0]?.ref;
 if (!selectedRef) throw new Error("No saved session");
 const sm = await SessionManager.open(selectedRef);
 try {
@@ -1051,6 +1080,8 @@ try {
   const tree = sm.getTree();
   const path = sm.getBranch();
   const leaf = sm.getLeafEntry();
+  const id = sm.getLeafId();
+  if (!id) throw new Error("Empty session");
   const entry = sm.getEntry(id);
   const children = sm.getChildren(id);
   const label = sm.getLabel(id);
@@ -1074,7 +1105,9 @@ Sessions are written through a `SessionWriter`, never through `SessionManager` i
 
 Code that runs in either phase takes the `SessionWriter` interface; its `sessionManager` is the view it writes. Every write resolves after its entries commit, and the view already holds them; read the entry a model, thinking level, Fast mode, plan, name, or label write appended from `getLeafId()`. Writes run one at a time, reads return committed state only, and entry listeners see an entry only after it commits. A write whose commit rolls back rejects with `SessionAtomicAppendError` and leaves the session unchanged and writable.
 
-```typescript
+```typescript check
+import { createAgentSession, SessionManager } from "@hansjm10/volt-coding-agent";
+
 const sm = await SessionManager.create(process.cwd());
 await sm.logWriter.appendSessionInfo("Seeded session");
 await sm.logWriter.appendMessage({ role: "user", content: [{ type: "text", text: "Context" }], timestamp: Date.now() });
@@ -1084,7 +1117,12 @@ const branched = await SessionManager.createBranched(sm, sm.getLeafId()!);
 await branched.closePersistence();
 
 const { session } = await createAgentSession({ sessionManager: sm });
-await session.sessionWriter.appendLabelChange(session.sessionManager.getLeafId()!, "checkpoint");
+try {
+  await session.sessionWriter.appendLabelChange(session.sessionManager.getLeafId()!, "checkpoint");
+} finally {
+  session.dispose();
+  await session.waitForClosed();
+}
 ```
 
 Callers that directly own a persisted `SessionManager` must await `closePersistence()` before deleting its session directory or exiting; it waits for writes already called and closes the session's log, which releases its lock. Static list, search, context lookup, export, and delete operations release their scoped store ownership before resolving.
@@ -1093,16 +1131,11 @@ Callers that directly own a persisted `SessionManager` must await `closePersiste
 
 ### Settings Management
 
-```typescript
+```typescript check
 import { createAgentSession, SettingsManager, SessionManager } from "@hansjm10/volt-coding-agent";
 
-// Default: loads from files (global + project merged)
-const { session } = await createAgentSession({
-  settingsManager: SettingsManager.create(),
-});
-
-// With overrides
-const settingsManager = SettingsManager.create();
+// Load global and project settings, then override them for this session.
+const settingsManager = SettingsManager.create(process.cwd());
 settingsManager.applyOverrides({
   compaction: { enabled: false },
   retry: { enabled: true, maxRetries: 5 },
@@ -1110,19 +1143,19 @@ settingsManager.applyOverrides({
 const { session } = await createAgentSession({ settingsManager });
 
 // In-memory (no file I/O, for testing)
-const { session } = await createAgentSession({
+const { session: testSession } = await createAgentSession({
   settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
   sessionManager: SessionManager.inMemory(),
 });
 
 // Custom directories
-const { session } = await createAgentSession({
+const { session: customSession } = await createAgentSession({
   settingsManager: SettingsManager.create("/custom/cwd", "/custom/agent"),
 });
 ```
 
 **Static factories:**
-- `SettingsManager.create(cwd?, agentDir?)` - Load from files
+- `SettingsManager.create(cwd, agentDir?)` - Load from files
 - `SettingsManager.inMemory(settings?)` - No file I/O
 
 **Project-specific settings:**
@@ -1146,14 +1179,14 @@ Project overrides global. Nested objects merge keys. Setters modify global setti
 
 Use `DefaultResourceLoader` to discover extensions, skills, prompts, themes, and context files.
 
-```typescript
+```typescript check
 import {
   DefaultResourceLoader,
   getAgentDir,
 } from "@hansjm10/volt-coding-agent";
 
 const loader = new DefaultResourceLoader({
-  cwd,
+  cwd: process.cwd(),
   agentDir: getAgentDir(),
 });
 await loader.reload();
@@ -1191,7 +1224,7 @@ interface LoadExtensionsResult {
 
 ## Complete Example
 
-```typescript
+```typescript check
 import { getModel } from "@hansjm10/volt-ai";
 import { Type } from "typebox";
 import {
@@ -1213,7 +1246,7 @@ if (process.env.MY_KEY) {
 }
 
 // Model registry (no custom models.json)
-const modelRegistry = ModelRegistry.create(authStorage);
+const modelRegistry = ModelRegistry.inMemory(authStorage);
 
 // Inline tool
 const statusTool = defineTool({
@@ -1261,20 +1294,25 @@ const { session } = await createAgentSession({
   settingsManager,
 });
 
-session.subscribe((event) => {
-  if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
-    process.stdout.write(event.assistantMessageEvent.delta);
-  }
-});
+try {
+  session.subscribe((event) => {
+    if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") {
+      process.stdout.write(event.assistantMessageEvent.delta);
+    }
+  });
 
-await session.prompt("Get status and list files.");
+  await session.prompt("Get status and list files.");
+} finally {
+  session.dispose();
+  await session.waitForClosed();
+}
 ```
 
 ## Run Modes
 
 The SDK exports run mode utilities for building custom interfaces on top of a `ConversationHost`. Each mode attaches its own client to the conversation it is given and moves in place with that client's session changes. Create the host with the mode's extension mode: `"rpc"` for the interactive TUI and RPC mode, whose clients drive the host, and `"print"` or `"json"` for print runs (`ExtensionMode` is `"rpc" | "json" | "print"`). The examples below share this factory and startup conversation:
 
-```typescript
+```typescript check
 import {
   type ConversationFactory,
   ConversationHost,

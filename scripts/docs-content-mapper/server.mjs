@@ -1,0 +1,71 @@
+// TypeScript 7.1 content mapper protocol: typescript/schemas/contentmapper.schema.json.
+// Treat each opted-in fence as an independent ES module. Never load or run its code.
+function transform(content) {
+	const modules = [];
+	let fence;
+	// Track unmarked fences too: a Markdown example can itself contain a checked fence.
+	for (const match of content.matchAll(/^ {0,3}(`{3,}|~{3,})([^\r\n]*)(?:\r?\n|$)/gm)) {
+		const [, marker, info] = match;
+		if (!fence) {
+			if (marker[0] === "`" && info.includes("`")) continue;
+			fence = {
+				marker,
+				checked: /^(?:ts|typescript)\s+check$/.test(info.trim()),
+				start: match.index + match[0].length,
+			};
+			continue;
+		}
+		if (!marker.startsWith(fence.marker) || info.trim()) continue;
+		if (fence.checked) {
+			const { start } = fence;
+			const text = content.slice(start, match.index);
+			// A verbatim segment maps UTF-16 offsets directly back into the Markdown.
+			modules.push({ extension: ".ts", text, mappings: [[0, text.length, start, text.length, 0]] });
+		}
+		fence = undefined;
+	}
+	if (fence?.checked || !modules.length) {
+		const messageText = fence?.checked ? "Unclosed checked TypeScript fence" : "No checked TypeScript examples";
+		return {
+			extension: ".ts",
+			text: "",
+			diagnostics: [{ code: 1, messageText, start: fence?.start ?? 0, length: 0 }],
+		};
+	}
+	const [primary, ...supplemental] = modules;
+	return { ...primary, supplemental };
+}
+
+function handle(method, params) {
+	switch (method) {
+		case "initialize":
+			return { positionEncoding: "utf-16", diagnosticSource: "volt-docs" };
+		case "openProject":
+			return {};
+		case "transform":
+			return transform(params.content);
+		case "closeProject":
+			return null;
+		default:
+			throw new Error(`Unknown mapper request: ${method}`);
+	}
+}
+
+// JSON-RPC framing counts bytes, not the UTF-16 offsets used in the span maps.
+let buffer = Buffer.alloc(0);
+for await (const chunk of process.stdin) {
+	buffer = Buffer.concat([buffer, chunk]);
+	while (true) {
+		const headerEnd = buffer.indexOf("\r\n\r\n");
+		if (headerEnd === -1) break;
+		const length = /^Content-Length:\s*(\d+)\s*$/im.exec(buffer.toString("ascii", 0, headerEnd));
+		if (!length) throw new Error("Missing Content-Length");
+		const start = headerEnd + 4;
+		const end = start + Number(length[1]);
+		if (buffer.length < end) break;
+		const { id, method, params } = JSON.parse(buffer.toString("utf8", start, end));
+		buffer = buffer.subarray(end);
+		const body = JSON.stringify({ jsonrpc: "2.0", id, result: handle(method, params) });
+		process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+	}
+}

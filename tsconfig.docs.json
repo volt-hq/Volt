@@ -1,0 +1,6 @@
+{
+	"extends": "./tsconfig.json",
+	"files": ["packages/coding-agent/docs/sdk.md"],
+	"include": ["packages/coding-agent/src/**/*.d.ts"],
+	"contentMappers": [{ "package": "./scripts/docs-content-mapper" }]
+}

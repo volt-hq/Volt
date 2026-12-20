@@ -127,6 +127,12 @@ node ../../node_modules/vitest/dist/cli.js --run test/skills.test.ts
 
 Only run the full non-e2e suite with root `./test.sh` when explicitly requested. Do not run an unfiltered Vitest command: provider e2e tests can activate when credentials or endpoint settings are present. See [CONTRIBUTING.md](../../../CONTRIBUTING.md) for the validation policy and worker limits.
 
+### Type-checking SDK examples
+
+Run `npm run check:docs` to check the examples in [sdk.md](sdk.md) against the workspace SDK. `npm run check` runs it too. Start a standalone example with ` ```typescript check ` (or ` ```ts check `). Each marked block is a separate module: include its imports, and don't rely on variables from another example. Leave partial snippets and API sketches unmarked.
+
+Only the docs check passes `--runExternalCode` to TypeScript. It starts the repository's [Markdown mapper](../../../scripts/docs-content-mapper/server.mjs) for the pages listed in [tsconfig.docs.json](../../../tsconfig.docs.json). The compiler reports errors at their original Markdown lines without running the examples.
+
 ## Session discovery benchmark
 
 Run the observational SQLite listing/open/search benchmark from the repository root:
