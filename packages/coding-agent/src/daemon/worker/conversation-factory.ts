@@ -59,7 +59,7 @@ import {
 	resolveConversationProject,
 	resolveConversationProjectTrust,
 } from "../../core/project-trust.ts";
-import { type IrohRemoteRuntimeToolPolicy, parseIrohRemoteAllowTools } from "../../core/remote/iroh/index.ts";
+import { type IrohRemoteRuntimeToolPolicy, parseIrohRemoteAllowTools } from "../../core/remote/iroh/protocol.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { getDefaultSessionDir, SessionManager, type SessionReference } from "../../core/session-manager.ts";
 import {

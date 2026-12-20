@@ -3,7 +3,7 @@ import { dirname, join, resolve, sep } from "node:path";
 import chalk from "chalk";
 import { CONFIG_DIR_NAME } from "../config.ts";
 import type { ResourceDiagnostic } from "./diagnostics.ts";
-import { loadThemeFromPath, type Theme } from "./theme/runtime.ts";
+import { loadThemeFromPath, type Theme } from "./theme/state.ts";
 
 export type { ResourceCollision, ResourceDiagnostic } from "./diagnostics.ts";
 

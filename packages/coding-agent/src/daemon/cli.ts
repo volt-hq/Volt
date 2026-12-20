@@ -28,7 +28,6 @@ import {
 } from "./spawn.ts";
 import { inspectVoltdStateFiles, regenerateInvalidVoltdState } from "./state.ts";
 import { runExtensionInventoryProcess } from "./worker/extension-inventory-process.ts";
-import { runWorkerProcess } from "./worker/process.ts";
 import { ProcessWorkerLauncher } from "./worker-launcher.ts";
 
 const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS; // 60s drain cap + margin
@@ -667,16 +666,6 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 			// answers the exact command before loading the app; this serves it with other arguments.
 			runDaemonPrintEnv();
 			return true;
-		case "worker": {
-			// Internal and unlisted: the daemon starts one per conversation worker.
-			const code = await runWorkerProcess(agentDir);
-			// Its conversations are closed, and the daemon ended its descendants (`worker_exit`) unless it could not.
-			// Whatever is still descended from it (language servers, pools, what tools and extensions started) ends
-			// with it (RFC §5.3, worker process tree): what started since the daemon's sweep, or everything without one.
-			await endOwnDescendants();
-			process.exit(code);
-			return true;
-		}
 		case "extension-inventory": {
 			// Internal and unlisted: the daemon starts one per extension inventory it evaluates.
 			const code = await runExtensionInventoryProcess(agentDir);

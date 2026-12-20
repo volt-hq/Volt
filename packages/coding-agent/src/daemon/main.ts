@@ -28,7 +28,7 @@ import {
 	initTheme,
 	onThemeChange,
 	setTheme,
-} from "../core/theme/runtime.ts";
+} from "../core/theme/state.ts";
 import { BRAVE_SEARCH_AUTH_PROVIDER } from "../core/tools/web-search.ts";
 import { ChangeAssociationService } from "./change-association.ts";
 import { ChangeStore } from "./changes-store.ts";

@@ -123,6 +123,11 @@ export async function main(args: string[], options?: MainOptions) {
 		return;
 	}
 	const command = commandProfileArgs.args[0];
+	if (command === "daemon" && commandProfileArgs.args[1] === "worker") {
+		// A conversation worker connects to the daemon without loading its services or inventory process.
+		const { runWorkerCommand } = await import("./daemon/worker/process.ts");
+		return runWorkerCommand(getAgentDir());
+	}
 	// Daemon and remote commands run before loading settings. Neither service belongs in a terminal.
 	if (command === "daemon") {
 		const { handleDaemonCommand } = await import("./daemon/cli.ts");

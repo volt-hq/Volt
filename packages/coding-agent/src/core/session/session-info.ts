@@ -19,7 +19,7 @@ import { getPromptCacheRefreshUsage } from "../prompt-cache-keepalive.ts";
 import { getLatestCompactionEntry, type SessionManager, serializeSessionJsonlSnapshot } from "../session-manager.ts";
 import type { SessionWriter } from "../session-writer.ts";
 import type { SettingsManager } from "../settings-manager.ts";
-import { getThemeByName } from "../theme/runtime.ts";
+import { getThemeByName } from "../theme/state.ts";
 import type { PresenterSet } from "../ui/presentation.ts";
 
 /** The text of a user message's content, without its images. */

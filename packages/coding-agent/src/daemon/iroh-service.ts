@@ -92,7 +92,7 @@ import {
 } from "../core/remote/iroh/workspace.ts";
 import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
-import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/runtime.ts";
+import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/state.ts";
 import { ProjectTrustStore } from "../core/trust-manager.ts";
 import { type CheckoutPlacement, currentCheckoutReview, resolveCheckoutPlacement } from "./checkout-placement.ts";
 import {

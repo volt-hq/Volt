@@ -40,7 +40,7 @@ import { SessionManager } from "./core/session-manager.ts";
 import { SessionStoreError } from "./core/session-store/index.ts";
 import { type DefaultProjectTrust, SettingsManager } from "./core/settings-manager.ts";
 import { SubagentManager } from "./core/subagents/index.ts";
-import { initTheme, stopThemeWatcher } from "./core/theme/runtime.ts";
+import { initTheme, stopThemeWatcher } from "./core/theme/state.ts";
 import { printTimings, time } from "./core/timings.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "./core/trust-manager.ts";
 import { closeLocalSessionManager, restoreLocalSessionWorktree } from "./daemon/session-worktree.ts";

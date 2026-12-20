@@ -18,7 +18,7 @@ import { Socket } from "node:net";
 import { isAbsolute } from "node:path";
 import { EXTENSION_ERROR_MAX_CHARS } from "@hansjm10/volt-protocol";
 import { SettingsManager } from "../../core/settings-manager.ts";
-import { initTheme } from "../../core/theme/runtime.ts";
+import { initTheme } from "../../core/theme/state.ts";
 import type { ExtensionInventoryProbeOutput } from "../extension-inventory.ts";
 import { exitOnUncaughtError, killOwnDescendants } from "../process-tree.ts";
 import { EXTENSION_INVENTORY_EXIT_CODES, type ExtensionInventoryProbeRequest } from "../worker-launcher.ts";

@@ -61,6 +61,37 @@ function assertBundleMetafile(metafile) {
 	}
 }
 
+// Check the emitted chunks, since splitting can put code from another role in a shared chunk.
+function assertWorkerIsolation({ outputs }) {
+	const entries = new Map(Object.entries(outputs).map(([path, output]) => [output.entryPoint, path]));
+	const chunks = new Set();
+	function include(entry) {
+		const path = entries.get(`packages/coding-agent/dist/${entry}.js`);
+		if (!path) throw new Error(`Missing lazy CLI entry: ${entry}`);
+		chunks.add(path);
+		for (const chunk of chunks) {
+			for (const dependency of outputs[chunk].imports) {
+				if (!dependency.external && dependency.kind !== "dynamic-import") chunks.add(dependency.path);
+			}
+		}
+	}
+	function exclude(modules) {
+		for (const chunk of chunks) {
+			for (const name of modules) {
+				if (outputs[chunk].inputs[`packages/coding-agent/dist/${name}.js`]?.bytesInOutput) {
+					throw new Error(`Worker unexpectedly loads ${name} through ${chunk}`);
+				}
+			}
+		}
+	}
+	include("cli");
+	include("cli-main");
+	include("daemon/worker/process");
+	exclude(["daemon/main", "daemon/iroh-service", "daemon/worker/extension-inventory-process", "core/extensions/virtual-modules", "sdk-exports"]);
+	include("core/extensions/virtual-modules");
+	exclude(["index", "modes/interactive/interactive-mode", "utils/syntax-highlight"]);
+}
+
 function smokeTestCli() {
 	const packageJson = JSON.parse(readFileSync(join(codingAgentRoot, "package.json"), "utf8"));
 	const result = spawnSync(process.execPath, [cliOutputPath, "--version"], {
@@ -80,6 +111,8 @@ function smokeTestCli() {
 async function build() {
 	const entryPoints = [
 		{ in: join(codingAgentRoot, "dist", "cli.js"), out: "cli" },
+		// Jiti's synchronous InteractiveMode getter needs a stable path to the terminal's shared chunks.
+		{ in: join(codingAgentRoot, "dist", "modes", "interactive", "interactive-mode.js"), out: "interactive-mode" },
 		{ in: join(codingAgentRoot, "dist", "utils", "image-resize-worker.js"), out: "image-resize-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "session-store", "worker.js"), out: "session-store-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "code-mode", "worker.js"), out: "code-mode-worker" },
@@ -114,6 +147,7 @@ async function build() {
 		external: allowedExternalPackages,
 	});
 	assertBundleMetafile(result.metafile);
+	assertWorkerIsolation(result.metafile);
 	assertRequiredFile(cliOutputPath);
 	chmodSync(cliOutputPath, 0o755);
 	smokeTestCli();

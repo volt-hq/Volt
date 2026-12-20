@@ -22,26 +22,13 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import * as _bundledVoltAgentCore from "@hansjm10/volt-agent-core";
 import type { JsonCompatibleInput } from "@hansjm10/volt-ai";
-import * as _bundledVoltAi from "@hansjm10/volt-ai";
-import * as _bundledVoltAiOauth from "@hansjm10/volt-ai/oauth";
 import type { ExtensionSettingsScope } from "@hansjm10/volt-protocol";
-import * as _bundledVoltProtocol from "@hansjm10/volt-protocol";
 import { EXTENSION_INTENT_NAME_PATTERN, REMOTE_CAPABILITIES, type RemoteCapability } from "@hansjm10/volt-protocol";
 import type { KeyId } from "@hansjm10/volt-tui";
-// Static imports of packages that extensions may use.
-// These MUST be static so the standalone bundler includes them.
-// The virtualModules option then makes them available to extensions.
-import * as _bundledTypebox from "typebox";
 import { type TObject, Type } from "typebox";
-import * as _bundledTypeboxCompile from "typebox/compile";
 import { Compile } from "typebox/compile";
-import * as _bundledTypeboxValue from "typebox/value";
 import { CONFIG_DIR_NAME, getAgentDir, isBundledCli, isStandaloneBinary } from "../../config.ts";
-// NOTE: This import works because loader.ts exports are NOT re-exported from index.ts,
-// avoiding a circular dependency. Extensions can import from @hansjm10/volt-coding-agent.
-import * as _bundledVoltCodingAgent from "../../index.ts";
 import { resolvePath } from "../../utils/paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
@@ -86,21 +73,6 @@ import {
 } from "./types.ts";
 
 const EXTENSION_EVENTS: ReadonlySet<string> = new Set(EXTENSION_EVENT_NAMES);
-
-/** Host module instances served to every extension instead of per-extension copies. */
-const VIRTUAL_MODULES: Record<string, unknown> = {
-	typebox: _bundledTypebox,
-	"typebox/compile": _bundledTypeboxCompile,
-	"typebox/value": _bundledTypeboxValue,
-	"@sinclair/typebox": _bundledTypebox,
-	"@sinclair/typebox/compile": _bundledTypeboxCompile,
-	"@sinclair/typebox/value": _bundledTypeboxValue,
-	"@hansjm10/volt-agent-core": _bundledVoltAgentCore,
-	"@hansjm10/volt-ai": _bundledVoltAi,
-	"@hansjm10/volt-ai/oauth": _bundledVoltAiOauth,
-	"@hansjm10/volt-protocol": _bundledVoltProtocol,
-	"@hansjm10/volt-coding-agent": _bundledVoltCodingAgent,
-};
 
 const moduleUrl: string | undefined = import.meta.url;
 const require = createRequire(moduleUrl || pathToFileURL(process.execPath).href);
@@ -732,17 +704,18 @@ function createExtensionAPI(
 
 /** Evaluate a module: its namespace, whose default export is the factory and whose `manifest` is a single file's manifest. */
 async function importModule(modulePath: string): Promise<unknown> {
-	// A literal import() so jiti and the Babel it bundles load with the first extension module, not with every
-	// process (AGENTS.md lists this file among the inline-import exceptions).
-	const { createJiti } = await import("jiti/static");
+	// Creating a runtime or reading a package manifest needs neither Jiti nor the SDK namespace.
+	const { createJiti, virtualModules } = await import("./virtual-modules.ts");
+	const bundled = isStandaloneBinary || isBundledCli;
 	const jiti = createJiti(moduleUrl || pathToFileURL(process.execPath).href, {
 		moduleCache: false,
-		// Serve Volt packages and typebox from the host's loaded instances. Without this, a source
-		// checkout would re-evaluate the coding-agent sources for every extension load.
-		virtualModules: VIRTUAL_MODULES,
+		// Source and modular SDK hosts use their own ESM namespace, including their InteractiveMode class.
+		virtualModules: bundled
+			? virtualModules
+			: { ...virtualModules, "@hansjm10/volt-coding-agent": await import("../../index.ts") },
 		// In a standalone binary: disable tryNative so jiti handles ALL imports (not just the entry point)
 		// In Node.js/dev: aliases resolve package subpaths the virtual module map does not cover
-		...(isStandaloneBinary || isBundledCli ? { tryNative: false } : { alias: getAliases() }),
+		...(bundled ? { tryNative: false } : { alias: getAliases() }),
 	});
 	return jiti.import(modulePath);
 }
