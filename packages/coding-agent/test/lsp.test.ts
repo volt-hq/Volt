@@ -190,7 +190,7 @@ describe("resolveLspConfig", () => {
 		for (const command of [["tsc"], ["tsc", "--custom-mode"], ["tsc", "--lsp", "--stdio", "--extra"]]) {
 			const server = resolveTypescript(command);
 			expect(server?.installRecipe, command.join(" ")).toBeUndefined();
-			expect(server?.installHint, command.join(" ")).toContain("npm install -g typescript@7.0.2");
+			expect(server?.installHint, command.join(" ")).toContain("npm install -g typescript@7.1.2");
 		}
 	});
 
@@ -202,7 +202,7 @@ describe("resolveLspConfig", () => {
 
 describe("installHintForCommand", () => {
 	it("returns install hints for built-in server binaries", () => {
-		expect(installHintForCommand(["tsc", "--lsp", "--stdio"])).toContain("npm install -g typescript@7.0.2");
+		expect(installHintForCommand(["tsc", "--lsp", "--stdio"])).toContain("npm install -g typescript@7.1.2");
 		expect(installHintForCommand(["gopls"])).toContain("go install");
 	});
 
@@ -211,7 +211,7 @@ describe("installHintForCommand", () => {
 			"npm",
 			"install",
 			"-g",
-			"typescript@7.0.2",
+			"typescript@7.1.2",
 			"--ignore-scripts",
 			"--include=optional",
 		]);
@@ -1698,7 +1698,7 @@ describe("LspManager", () => {
 			const filePath = join(tempDir, "test.foo");
 			const first = await manager.getDiagnostics(filePath, "ERROR\n").then((result) => result.text);
 
-			expect(first).toContain("Install with: npm install -g typescript@7.0.2");
+			expect(first).toContain("Install with: npm install -g typescript@7.1.2");
 			expect(approvals.requests).toEqual([]);
 		} finally {
 			if (previousPath === undefined) delete process.env.PATH;
@@ -1786,7 +1786,7 @@ describe("LspManager", () => {
 			const first = await manager.getDiagnostics(filePath, "ERROR\n").then((result) => result.text);
 
 			expect(first).toContain("lsp(custom):");
-			expect(first).toContain("Install with: npm install -g typescript@7.0.2");
+			expect(first).toContain("Install with: npm install -g typescript@7.1.2");
 			expect(approvals.requests).toEqual([]);
 			expect(installCommands).toEqual([]);
 		} finally {
@@ -1836,18 +1836,19 @@ describe("LspManager", () => {
 			expect(approvals.requests).toHaveLength(1);
 			expect(approvals.requests[0]).toMatchObject({
 				action: "lsp.install_server",
-				commandPreview: "npm install -g typescript@7.0.2 --ignore-scripts --include=optional",
+				message: expect.stringContaining("Install TypeScript 7.1.2?"),
+				commandPreview: "npm install -g typescript@7.1.2 --ignore-scripts --include=optional",
 				metadata: { server: "typescript", binary: "tsc" },
 			});
 			expect(installCommands).toEqual([
-				["npm", "install", "-g", "typescript@7.0.2", "--ignore-scripts", "--include=optional"],
+				["npm", "install", "-g", "typescript@7.1.2", "--ignore-scripts", "--include=optional"],
 			]);
 			await vi.waitFor(() => expect(approvals.finished).toHaveLength(1));
 			expect(approvals.finished[0]).toMatchObject({
 				kind: "host_action",
 				state: "running",
 				outcome: "completed",
-				progress: { text: expect.stringContaining("Running npm install -g typescript@7.0.2") },
+				progress: { text: expect.stringContaining("Running npm install -g typescript@7.1.2") },
 				result: { summary: expect.stringContaining("initialize succeeded") },
 			});
 		} finally {
@@ -2169,7 +2170,7 @@ describe("LspManager", () => {
 			const first = await manager.getDiagnostics(filePath, "ERROR\n").then((result) => result.text);
 			const second = await manager.getDiagnostics(filePath, "ERROR\n").then((result) => result.text);
 
-			expect(first).toContain("Install with: npm install -g typescript@7.0.2");
+			expect(first).toContain("Install with: npm install -g typescript@7.1.2");
 			expect(second).toBe("");
 			expect(approvals.requests).toHaveLength(1);
 		} finally {

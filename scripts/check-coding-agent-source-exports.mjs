@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import ts from "typescript";
+import * as ts from "typescript/ast";
+import { API } from "typescript/sync";
 
 const rootDir = process.cwd();
 const codingAgentRoot = join(rootDir, "packages", "coding-agent");
@@ -14,12 +15,6 @@ function relativePath(path) {
 	return relative(rootDir, path);
 }
 
-function readSourceFile(path) {
-	const sourceText = readFileSync(path, "utf8");
-	const scriptKind = path.endsWith(".ts") ? ts.ScriptKind.TS : ts.ScriptKind.JS;
-	return ts.createSourceFile(path, sourceText, ts.ScriptTarget.Latest, true, scriptKind);
-}
-
 function hasExportModifier(node) {
 	return node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) === true;
 }
@@ -31,7 +26,7 @@ function collectBindingNames(name, names) {
 	}
 	if (ts.isObjectBindingPattern(name) || ts.isArrayBindingPattern(name)) {
 		for (const element of name.elements) {
-			if (ts.isBindingElement(element)) collectBindingNames(element.name, names);
+			if (ts.isBindingElement(element) && element.name) collectBindingNames(element.name, names);
 		}
 	}
 }
@@ -59,9 +54,9 @@ function collectNamedExports(path, options = {}, seen = new Set()) {
 	if (seen.has(cacheKey)) return new Set();
 	seen.add(cacheKey);
 
-	const sourceFile = readSourceFile(path);
+	const lease = api.createSourceFileFromFile(path);
 	const names = new Set();
-	for (const statement of sourceFile.statements) {
+	for (const statement of lease.sourceFile.statements) {
 		if (ts.isExportDeclaration(statement)) {
 			if (options.runtimeOnly === true && statement.isTypeOnly) continue;
 			if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
@@ -72,7 +67,7 @@ function collectNamedExports(path, options = {}, seen = new Set()) {
 				continue;
 			}
 
-			if (!statement.exportClause && statement.moduleSpecifier && ts.isStringLiteralLike(statement.moduleSpecifier)) {
+			if (!statement.exportClause && statement.moduleSpecifier && ts.isStringLiteralLikeNode(statement.moduleSpecifier)) {
 				const resolvedModule = resolveRelativeModule(path, statement.moduleSpecifier.text);
 				if (resolvedModule) {
 					for (const name of collectNamedExports(resolvedModule, options, seen)) names.add(name);
@@ -104,6 +99,7 @@ function collectNamedExports(path, options = {}, seen = new Set()) {
 			}
 		}
 	}
+	lease.dispose();
 	return names;
 }
 
@@ -134,9 +130,10 @@ function checkMjsPackageImports() {
 	const packageRuntimeExports = collectNamedExports(packageSourceEntry, { runtimeOnly: true });
 	const mjsFiles = collectFiles(join(codingAgentRoot, "src"), (path) => path.endsWith(".mjs"));
 	for (const file of mjsFiles) {
-		const sourceFile = readSourceFile(file);
+		const lease = api.createSourceFileFromFile(file);
+		const { sourceFile } = lease;
 		for (const statement of sourceFile.statements) {
-			if (!ts.isImportDeclaration(statement) || !ts.isStringLiteralLike(statement.moduleSpecifier)) continue;
+			if (!ts.isImportDeclaration(statement) || !ts.isStringLiteralLikeNode(statement.moduleSpecifier)) continue;
 			if (statement.moduleSpecifier.text !== packageName) continue;
 
 			const namedBindings = statement.importClause?.namedBindings;
@@ -151,11 +148,17 @@ function checkMjsPackageImports() {
 				);
 			}
 		}
+		lease.dispose();
 	}
 }
 
-checkRemoteIrohRootExports();
-checkMjsPackageImports();
+const api = new API();
+try {
+	checkRemoteIrohRootExports();
+	checkMjsPackageImports();
+} finally {
+	api.close();
+}
 
 if (failures.length > 0) {
 	console.error("Coding-agent source export checks failed:");
