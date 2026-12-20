@@ -3,4 +3,4 @@
 "@hansjm10/volt-protocol": patch
 ---
 
-feature(remote): Paired devices can open one chat with every finding of a review, and opening it again, retrying, or reconnecting after a restart returns to the same chat. ([#1317](https://github.com/volt-hq/Volt/issues/1317))
+improvement(remote): Open all findings from a review in one chat on a paired device and return to the same chat after a retry, restart, or reconnect. ([#1317](https://github.com/volt-hq/Volt/issues/1317))
