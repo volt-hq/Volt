@@ -152,6 +152,12 @@ const DEFAULT_LSP_SERVERS: Record<
 	},
 };
 
+/** Native TypeScript handles JSON as well as the source extensions Volt routes by default. */
+export function isNativeTypeScriptExtension(extension: string): boolean {
+	const ext = extension.toLowerCase();
+	return ext === ".json" || DEFAULT_LSP_SERVERS.typescript.fileExtensions.includes(ext);
+}
+
 export const TYPESCRIPT_INSTALL_VERSION = "7.1.2";
 const TYPESCRIPT_INSTALL_COMMAND = [
 	"npm",

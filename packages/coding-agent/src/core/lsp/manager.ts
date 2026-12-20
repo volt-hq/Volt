@@ -938,9 +938,10 @@ export class LspManager implements ToolDiagnosticsProvider, LspNavigationProvide
 				baseline: baseline.evidence,
 				diagnosticsText,
 				...(diagnosticsText ? { reportId: sequence } : {}),
-				text:
-					diagnosticsText ||
-					(lspSucceeded(evidence) ? "" : "Diagnostics not verified; use a build/check for confirmation."),
+				text: evidence.reason.startsWith("content-mapper-")
+					? [`${evidence.text}; diagnostics not verified.`, diagnosticsText].filter(Boolean).join("\n")
+					: diagnosticsText ||
+						(lspSucceeded(evidence) ? "" : "Diagnostics not verified; use a build/check for confirmation."),
 			};
 		}
 
