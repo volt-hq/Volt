@@ -129,11 +129,11 @@ Only run the full non-e2e suite with root `./test.sh` when explicitly requested.
 
 ### Type-checking Markdown examples
 
-Run `npm run check:docs` to type-check the marked examples against the workspace exports. `npm run check` runs it too. Add new pages to [tsconfig.docs.json](../../../tsconfig.docs.json). Each listed page needs at least one checked example.
+Run `npm run check:docs` to type-check the marked examples against the workspace exports. `npm run check` runs it too. Add new Markdown files to [tsconfig.docs.json](../../../tsconfig.docs.json). Each listed file needs at least one checked example.
 
 Start a standalone block with ` ```typescript check ` (or ` ```ts check `). Each block is a separate module: include its imports and don't rely on variables from another example. Leave reference shapes, export lists, and pseudocode unmarked.
 
-For a fragment, append one [context](../../../scripts/docs-content-mapper/contexts.mjs) to the opening fence, for example ` ```ts check command `. The mapper supplies only the indicated bindings, typed from the SDK or the internal script API:
+For a fragment, append one [context](../../../scripts/docs-content-mapper/contexts.mjs) to the opening fence, for example ` ```ts check command `. The mapper supplies only the indicated bindings, typed from the SDK, `@hansjm10/volt-ai`, or the internal script API:
 
 | Context | Names available in the example |
 | --- | --- |
@@ -143,8 +143,15 @@ For a fragment, append one [context](../../../scripts/docs-content-mapper/contex
 | `session` | `session: AgentSession` |
 | `host` | `host: ConversationHost`, `conversation: HostedConversation` |
 | `run_code` | `tools`, `console`, `text`, `image`, `store`, `load`, `ToolCallError` |
+| `ai` | `client: AiClient` |
+| `ai_model` | `client: AiClient`, `model: Model<Api>` |
+| `ai_context` | `client: AiClient`, `context: Context` |
+| `ai_request` | `client: AiClient`, `model: Model<Api>`, `context: Context` |
+| `ai_images` | `client: AiClient`, `model: ImagesModel<ImagesApi>` |
 
 Use ` ```ts check run_code ` for a [Code Mode](code-mode.md) script body. The mapper wraps it in an async function so `await` and `return` work. The [script types](../src/core/code-mode/script-api.ts) cover bindable built-ins and the common MCP result shape, not a session's active tools, permissions, or a server's schemas. The docs compiler is not a sandbox: Node globals in its type environment are not available in Code Mode.
+
+The `ai` contexts are for fragments in the [`@hansjm10/volt-ai` README](../../ai/README.md), which reuse the `client`, `model`, and `context` of its Quick Start. Use the one that binds only the names the fragment does not declare itself.
 
 Only the docs compiler and its integration tests pass `--runExternalCode` to start the repository's [Markdown mapper](../../../scripts/docs-content-mapper/server.mjs). TypeScript reports errors at the original Markdown lines without running the examples.
 

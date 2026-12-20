@@ -5,6 +5,9 @@ const runCode = `import type { CodeModeScriptGlobals } from "@hansjm10/volt-codi
 declare const { tools, console, text, image, store, load, ToolCallError }: CodeModeScriptGlobals;
 (async function () {
 `;
+const ai = 'import type * as AI from "@hansjm10/volt-ai";\ndeclare const client: AI.AiClient;\n';
+const aiModel = "declare const model: AI.Model<AI.Api>;\n";
+const aiContext = "declare const context: AI.Context;\n";
 
 export const contexts = new Map([
 	["extension", { prefix: extension }],
@@ -13,4 +16,9 @@ export const contexts = new Map([
 	["session", { prefix: `${sdk}declare const session: SDK.AgentSession;\n` }],
 	["host", { prefix: `${sdk}declare const host: SDK.ConversationHost;\ndeclare const conversation: SDK.HostedConversation;\n` }],
 	["run_code", { prefix: runCode, suffix: "});\n" }],
+	["ai", { prefix: ai }],
+	["ai_model", { prefix: `${ai}${aiModel}` }],
+	["ai_context", { prefix: `${ai}${aiContext}` }],
+	["ai_request", { prefix: `${ai}${aiModel}${aiContext}` }],
+	["ai_images", { prefix: `${ai}declare const model: AI.ImagesModel<AI.ImagesApi>;\n` }],
 ]);
