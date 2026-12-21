@@ -72,13 +72,14 @@ export function supportsAnthropicXhighEffort(modelId: string, modelName?: string
 
 /** https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages */
 export function supportsInlineTools(modelId: string): boolean {
-	return /^(?:anthropic[/.])?claude-(?:(?:fable|mythos)-5(?:[-.][12])?|opus-(?:4[-.]8|5(?:[-.]5)?)|(?:sonnet|haiku)-5[-.]5)(?:-\d{8})?$/.test(
+	return /^(?:anthropic[/.])?claude-(?:(?:fable|mythos)-5(?:[-.][12])?|opus-(?:4[-.]8|5(?:[-.][56])?)|sonnet-5[-.][56]|haiku-5[-.]5)(?:-\d{8})?$/.test(
 		modelId,
 	);
 }
 
 /** Only documented Claude API models, including their dated snapshots, support this beta. */
-const PER_MESSAGE_EFFORT_MODEL = /^claude-(?:(?:fable|mythos)-5-[12]|opus-5(?:-5)?|(?:sonnet|haiku)-5-5)(?:-\d{8})?$/;
+const PER_MESSAGE_EFFORT_MODEL =
+	/^claude-(?:(?:fable|mythos)-5-[12]|opus-5(?:-[56])?|sonnet-5-[56]|haiku-5-5)(?:-\d{8})?$/;
 
 /** Do not infer beta support from adaptive thinking or a proxy's Claude-compatible API. */
 export function supportsAnthropicPerMessageEffort(model: Model<"anthropic-messages">): boolean {
