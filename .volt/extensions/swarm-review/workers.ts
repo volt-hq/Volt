@@ -72,7 +72,10 @@ function createFindingsTool(
 			if (errors.length > 0) {
 				return {
 					content: [
-						{ type: "text", text: `Report rejected. Fix canonical snapshot paths and resubmit:\n${errors.join("\n")}` },
+						{
+							type: "text",
+							text: `Report rejected. Fix canonical snapshot paths and resubmit:\n${errors.join("\n")}`,
+						},
 					],
 					details: { accepted: false, recorded: 0, dropped: errors.length },
 					isError: true,
@@ -105,8 +108,8 @@ export interface WorkerDelivery {
  * Gives `pass` the diff text every worker's prompt carries. The host counts what it delivers whole as reviewed by
  * this pass; the worker reads the rest of the change through review_diff, which the host counts the same way.
  */
-export function deliverDiff(target: ReviewTarget, pass: ReviewEnginePass): WorkerDelivery {
-	const delivery = pass.diff(target.inlineHunkIds, INLINE_DELIVERY_BYTES);
+export async function deliverDiff(target: ReviewTarget, pass: ReviewEnginePass): Promise<WorkerDelivery> {
+	const delivery = await pass.diff(target.inlineHunkIds, INLINE_DELIVERY_BYTES);
 	const omitted = new Set(delivery.omitted);
 	const paged = new Set(target.pagedFiles);
 	const pagedFiles = [...target.fileHunks]
@@ -197,7 +200,7 @@ export async function runWave(setup: SwarmSetup, state: SwarmState, workers: Wor
 			try {
 				// One host pass per worker: the diff it is given, and the tools it reads through, count for it alone.
 				const hostPass = setup.engine.pass();
-				const delivery = deliverDiff(target, hostPass);
+				const delivery = await deliverDiff(target, hostPass);
 				const pages = pageCount(target, delivery.pagedFiles);
 				await runPass(setup, {
 					label: `Swarm review worker ${worker.index + 1}`,
@@ -217,7 +220,7 @@ export async function runWave(setup: SwarmSetup, state: SwarmState, workers: Wor
 					bindControl: (control) => controls.set(worker.index, control),
 				});
 				// What the host saw this worker read whole, in its prompt or through review_diff, is what it reviewed.
-				const read = new Set(hostPass.coverage().hunksInspected);
+				const read = new Set((await hostPass.coverage()).hunksInspected);
 				worker.missedHunks = target.hunkIds.filter((id) => !read.has(id));
 				worker.status = "done";
 			} catch (error) {

@@ -14,7 +14,9 @@ export const DIFF_PAGE_BYTES = 64 * 1024;
 function statLine(file: ReviewEngineChangedFile): string {
 	const name = file.previousPath === undefined ? file.path : `${file.previousPath} -> ${file.path}`;
 	const counts = ` | +${file.additions ?? 0} -${file.deletions ?? 0}`;
-	return file.reviewable ? ` ${name}${counts}` : ` ${name}${counts} (diff not shown: ${file.unsupportedReason ?? "not reviewable"})`;
+	return file.reviewable
+		? ` ${name}${counts}`
+		: ` ${name}${counts} (diff not shown: ${file.unsupportedReason ?? "not reviewable"})`;
 }
 
 /** How the change reaches each worker: the hunks of every file, those carried in the prompt, and the files paged. */
@@ -64,7 +66,7 @@ export function pageCount(target: Pick<ReviewTarget, "fileHunks" | "hunkBytes">,
  * work in, and the base-file reader. Returns a user-facing message when there is nothing to review.
  */
 export async function buildTarget(engine: ReviewEngineContext): Promise<ReviewTarget | string> {
-	const files = engine.changedFiles().filter((file) => file.inScope);
+	const files = (await engine.changedFiles()).filter((file) => file.inScope);
 	const reviewable = files.filter((file) => file.reviewable && file.hunks.length > 0);
 	if (reviewable.length === 0) {
 		return `No reviewable changes in ${engine.target.description}${engine.target.controls.scope.length > 0 ? " match the scope" : ""}.`;

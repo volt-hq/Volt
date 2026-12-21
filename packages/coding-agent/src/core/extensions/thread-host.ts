@@ -1,6 +1,7 @@
 import { MessageChannel, Worker } from "node:worker_threads";
 import { bindConversationEnvironment, type terminalEnvironment } from "../../utils/conversation-environment.ts";
 import { LOCAL_EXTENSION_VERSION, type PackageExtension, readModuleManifest } from "./manifest.ts";
+import { PanelHost } from "./thread-panel.ts";
 import { THREAD_EVENTS, ThreadPort, type ThreadRegistration, type ThreadUpdate } from "./thread-port.ts";
 import { extensionWorkerUrl, inspectThreadSource, type ThreadSource } from "./thread-source.ts";
 import type { Extension, ExtensionAPI, ExtensionContext, ExtensionRuntime, ToolDefinition } from "./types.ts";
@@ -148,10 +149,13 @@ export async function startThreadExtension(
 		extension.lifetime.assertActive();
 	};
 	active();
+	const panels = current.compiled?.mode === "prompt-panel" ? new PanelHost() : undefined;
 	const { port, dispose } = connect(
 		owner,
 		bindConversationEnvironment(async (request, signal) => {
 			active();
+			if (panels && (request.kind === "history" || request.kind === "show"))
+				return panels.receive(request, api, active);
 			if (request.kind !== "exec") throw new Error("Unexpected host request");
 			const { timeout, cwd, maxOutputBytes } = request.options;
 			const result = await api.exec(request.command, request.args, { timeout, cwd, maxOutputBytes, signal });
@@ -194,25 +198,49 @@ export async function startThreadExtension(
 				else if (event.kind === "panel") ctx.ui.setPanel(...event.args);
 				else if (event.kind === "status") ctx.ui.setStatus(...event.args);
 				else if (event.kind === "title") ctx.ui.setTitle(...event.args);
-				else progress?.(event.result);
+				else if (event.kind === "progress") progress?.(event.result);
 			};
-			const result = await port.call<T>(
-				{
-					kind: "invoke",
-					callback: registration.callback,
-					args,
-					context,
-					tool: registration.kind === "tool",
-					settings: api.settings,
-				},
-				signal,
-				update,
-			);
-			active();
-			signal?.throwIfAborted();
-			return result;
+			const panelToken =
+				hasUI && registration.kind === "event"
+					? panels?.begin(ctx, registration.name === "session_start")
+					: undefined;
+			try {
+				const result = await port.call<T>(
+					{
+						kind: "invoke",
+						panelToken,
+						callback: registration.callback,
+						args,
+						context,
+						tool: registration.kind === "tool",
+						settings: api.settings,
+					},
+					signal,
+					update,
+				);
+				active();
+				signal?.throwIfAborted();
+				return result;
+			} finally {
+				if (panelToken !== undefined) panels?.end(panelToken);
+			}
 		};
 		switch (registration.kind) {
+			case "review": {
+				const { modules, entryPath } = current;
+				if (!modules || current.compiled?.mode !== "review-engine")
+					throw new Error("Expected a verified review graph");
+				api.registerReviewEngine(registration.name, {
+					...registration.options,
+					run: async (ctx) => {
+						active();
+						// Registration uses only metadata. Load session execution on the first review.
+						const { runThreadReview } = await import("./thread-review-host.ts");
+						await runThreadReview(port, registration.callback, api.settings, entryPath, modules, ctx, active);
+					},
+				});
+				break;
+			}
 			case "command": {
 				const { name, description, remoteSafe } = registration.options;
 				api.registerCommand(name, { description, remoteSafe, handler: (args, ctx) => invoke([args], ctx) });

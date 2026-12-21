@@ -87,8 +87,9 @@ import {
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
-import { hasTrustRequiringProjectResources } from "../../core/trust-manager.ts";
+import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
+import { extensionPlacement } from "../../utils/extension-placement.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
 import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
@@ -288,6 +289,40 @@ async function preflightTrust(
 
 class AdmissionDeclined extends Error {}
 
+type TerminalOpen = Extract<WorkerSpawnSpec, { origin: "tui" }>;
+
+/** A hook can override even an inherited saved decision. Never execute one during placement. */
+export function establishedProjectTrust(
+	spec: TerminalOpen,
+	agentDir: string,
+	session: ReadonlyMap<string, boolean> | undefined,
+): boolean | undefined {
+	const { trustPath } = resolveConversationProject(agentDir, spec.cwd);
+	if (!trustPath) return;
+	if (spec.config.trust !== undefined) return spec.config.trust;
+	if (spec.projectTrust?.path === trustPath) return spec.projectTrust.trusted;
+	const previous = session?.get(trustPath);
+	if (previous !== undefined) return previous;
+	if (spec.config.extensions?.length || extensionPlacement(agentDir) !== "empty") return;
+	return new ProjectTrustStore(agentDir).get(trustPath) ?? undefined;
+}
+
+/** A replacement process receives the original spec, but none of this process's session-only choices. */
+function canReopen(spec: TerminalOpen, agentDir: string, session: ReadonlyMap<string, boolean> | undefined): boolean {
+	try {
+		const { projectCwd, trustPath } = resolveConversationProject(agentDir, spec.cwd);
+		if (!hasTrustRequiringProjectResources(projectCwd)) return true;
+		const repeatable = establishedProjectTrust(spec, agentDir, undefined);
+		return (
+			trustPath !== undefined &&
+			repeatable !== undefined &&
+			repeatable === establishedProjectTrust(spec, agentDir, session)
+		);
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Open a top-level conversation in a host of its own: a stored log, for a TUI's `--no-session` one in memory, or
  * for a TUI's new one a log created once its project trust is decided.
@@ -307,11 +342,17 @@ async function openConversation(
 		// This is the only retryable point. Nothing has opened a writer, run a factory or prompted.
 		try {
 			const opener = resolveConversationProject(agentDir, spec.cwd);
+			const session = trustSessions.get(spec.clientKey);
+			let saved: boolean | undefined;
 			for (const cwd of new Set([spec.cwd, spec.projectCwd ?? spec.cwd])) {
 				const { projectCwd, trustPath } = cwd === spec.cwd ? opener : resolveConversationProject(agentDir, cwd);
-				const known = trustPath !== undefined && trustPath === opener.trustPath ? spec.config.trust : undefined;
+				const matches = trustPath !== undefined && trustPath === opener.trustPath;
+				let known = matches ? spec.config.trust : undefined;
 				if (known === undefined && hasTrustRequiringProjectResources(projectCwd)) {
-					throw new AdmissionDeclined();
+					if (!matches) throw new AdmissionDeclined();
+					known = establishedProjectTrust(spec, agentDir, session);
+					if (known === undefined) throw new AdmissionDeclined();
+					saved = known;
 				}
 				const settingsManager = SettingsManager.create(projectCwd, agentDir, {
 					profile: spec.config.profile,
@@ -323,6 +364,13 @@ async function openConversation(
 					settingsManager,
 					additionalExtensionPaths: spec.config.extensions,
 				}).checkExtensionPlacement();
+				const current = resolveConversationProject(agentDir, cwd);
+				if (current.trustPath !== trustPath || current.projectCwd !== projectCwd) throw new AdmissionDeclined();
+			}
+			if (saved !== undefined && opener.trustPath !== undefined) {
+				if (establishedProjectTrust(spec, agentDir, session) !== saved) throw new AdmissionDeclined();
+				// Carry the decision into normal store selection, scoped to this opener.
+				trustSession(trustSessions, spec.clientKey).set(opener.trustPath, saved);
 			}
 		} catch {
 			throw new AdmissionDeclined("Extensions require the original process environment");
@@ -900,11 +948,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				const spec = hosted.specOf(conversation);
 				if (spec?.origin !== "tui" || !spec.terminalEnv || !processRequired.has(spec.terminalEnv)) return [];
 				// An unattended handoff cannot answer a fresh trust question.
-				if (
-					spec.config.trust === undefined &&
-					hasTrustRequiringProjectResources(resolveConversationProject(request.agentDir, spec.cwd).projectCwd)
-				)
-					return [];
+				if (!canReopen(spec, request.agentDir, trustSessions.get(spec.clientKey))) return [];
 				return [conversation.id];
 			})
 			.sort();

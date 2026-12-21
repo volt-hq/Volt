@@ -32,7 +32,9 @@
   - `packages/coding-agent/src/sea/register-bedrock.ts` loads the Bedrock provider (the AWS SDK) on its first request.
   - `packages/coding-agent/src/core/review.ts` loads the SDK when a review pass starts and replay only for streamlined reviews so phone streams can share the review definitions without initializing either.
   - `packages/coding-agent/src/core/extensions/loader.ts` loads Jiti, Babel and the host module map with the first extension file. Source and unbundled SDK hosts also load their public SDK namespace there.
-  - `packages/coding-agent/src/core/extensions/thread-worker.ts` loads TypeBox only for TypeScript extensions that import schema builders, keeping ordinary extension threads small.
+  - `packages/coding-agent/src/core/extensions/thread-worker.ts` loads TypeBox only for TypeScript extensions that import schema builders and the review worker only during a review.
+  - `packages/coding-agent/src/core/extensions/thread-host.ts` loads the review pass service only when an isolated engine starts.
+  - `.volt/extensions/swarm-review/index.ts` loads the engine implementation only when its registered review runs.
   - `packages/coding-agent/src/core/extensions/virtual-modules.ts` resolves `InteractiveMode` synchronously on first access for extensions using either imports or `require()`. The standalone build uses a literal bundled `require` and the npm build uses `createRequire` on its sibling entry.
 
   Adding another exception needs the maintainer's approval.
