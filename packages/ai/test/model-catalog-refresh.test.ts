@@ -120,6 +120,77 @@ describe("Claude Sonnet 5.5 catalog", () => {
 	});
 });
 
+// https://platform.claude.com/docs/en/models/opus-5-6/overview
+// https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6
+// https://platform.claude.com/docs/en/build-with-claude/effort
+// Verified 2026-12-21. Both always think and reject disabled thinking. These tests never send provider requests.
+describe("Claude Opus 5.6 and Sonnet 5.6 catalog", () => {
+	const anthropicModels = [getModel("anthropic", "claude-opus-5-6"), getModel("anthropic", "claude-sonnet-5-6")];
+
+	it("exposes documented limits, pricing, and native prompt caching", () => {
+		const costs = {
+			"claude-opus-5-6": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+			"claude-sonnet-5-6": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+		};
+		for (const model of anthropicModels) {
+			expect(model, model.id).toMatchObject({
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+				cost: costs[model.id as keyof typeof costs],
+				compat: { forceAdaptiveThinking: true, supportsTemperature: false },
+				promptCache: {
+					modes: ["explicit"],
+					retention: { short: { ttlSeconds: 300 }, long: { ttlSeconds: 3_600 } },
+				},
+			});
+		}
+	});
+
+	it("exposes low through max, without advertising disabled thinking, across catalog routes", () => {
+		const models = getProviders()
+			.flatMap((provider) => getModels(provider) as Model<Api>[])
+			.filter((model) => /(?:opus|sonnet)[-.]5[-.]6/.test(model.id));
+		expect(models.map((model) => `${model.provider}/${model.id}`)).toEqual(
+			expect.arrayContaining([
+				"anthropic/claude-opus-5-6",
+				"anthropic/claude-sonnet-5-6",
+				"openrouter/anthropic/claude-opus-5.6",
+				"openrouter/anthropic/claude-sonnet-5.6",
+				"vercel-ai-gateway/anthropic/claude-opus-5.6",
+				"vercel-ai-gateway/anthropic/claude-sonnet-5.6",
+			]),
+		);
+		for (const model of models) {
+			const label = `${model.provider}/${model.id}`;
+			expect(getSupportedThinkingLevels(model), label).toEqual(["low", "medium", "high", "xhigh", "max"]);
+			expect(clampThinkingLevel(model, "off"), label).toBe("low");
+			if (model.api === "anthropic-messages") {
+				expect(model.compat, label).toMatchObject({ forceAdaptiveThinking: true, supportsTemperature: false });
+			}
+		}
+	});
+
+	it.each(["low", "medium", "high", "xhigh", "max"] as const)(
+		"sends adaptive thinking at %s effort",
+		async (reasoning) => {
+			for (const model of anthropicModels) {
+				const payload = await capturePayload(model, reasoning);
+				expect(payload.thinking, model.id).toEqual({ type: "adaptive", display: "summarized" });
+				expect(payload.output_config, model.id).toEqual({ effort: reasoning });
+			}
+		},
+	);
+
+	it("does not send rejected disabled thinking when no effort is requested", async () => {
+		for (const model of anthropicModels) {
+			const payload = await capturePayload(model);
+			expect(payload.thinking, model.id).toBeUndefined();
+		}
+	});
+});
+
 // https://platform.claude.com/docs/en/models/fable-5-2/whats-new-fable-5-2
 // https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
 // Verified 2026-11-10. These tests never send provider requests.

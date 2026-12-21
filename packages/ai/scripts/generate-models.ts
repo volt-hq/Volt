@@ -707,13 +707,13 @@ function applyThinkingLevelMetadata(model: Model<any>): void {
 	) {
 		mergeThinkingLevelMap(model, { off: null, minimal: null, xhigh: "xhigh", max: "max" });
 	}
-	if (
-		model.id.includes("opus-5-5") || model.id.includes("opus-5.5") ||
-		model.id.includes("sonnet-5-5") || model.id.includes("sonnet-5.5")
-	) {
+	if (/(?:opus|sonnet)-5[-.][56]/.test(model.id)) {
 		// https://platform.claude.com/docs/en/models/opus-5-5/overview
 		// https://platform.claude.com/docs/en/models/sonnet-5-5/whats-new-sonnet-5-5
-		// Neither accepts disabled thinking. Sonnet's between_tools mode still thinks between tools.
+		// https://platform.claude.com/docs/en/models/opus-5-6/whats-new-opus-5-6
+		// https://platform.claude.com/docs/en/build-with-claude/effort (Sonnet 5.6, verified 2026-12-21)
+		// None accepts disabled thinking. Sonnet 5.5's between_tools mode still thinks between tools;
+		// Sonnet 5.6 rejects it.
 		mergeThinkingLevelMap(model, { off: null, minimal: null, xhigh: "xhigh", max: "max" });
 	}
 	if (DAYBREAK_MODEL_IDS.has(model.id)) {

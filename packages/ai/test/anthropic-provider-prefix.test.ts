@@ -170,14 +170,16 @@ it("does not infer capability from a compatible API or another model family", ()
 		"opus-4-8",
 		"opus-5",
 		"opus-5-5",
+		"opus-5-6",
 		"sonnet-5-5",
+		"sonnet-5-6",
 		"haiku-5-5",
 		"fable-5",
 		"mythos-5-1",
 		"mythos-5-2",
 	])
 		expect(supportsInlineTools(`claude-${name}-20260920`)).toBe(true);
-	for (const name of ["claude-sonnet-5", "claude-opus-4-7", "fake-claude-opus-5", "sonnet-5-5"])
+	for (const name of ["claude-sonnet-5", "claude-opus-4-7", "claude-opus-5-7", "fake-claude-opus-5", "sonnet-5-5"])
 		expect(supportsInlineTools(name)).toBe(false);
 });
 it("falls back as a unit on forced choices, incompatible models, empty anchors and incomplete result groups", async () => {

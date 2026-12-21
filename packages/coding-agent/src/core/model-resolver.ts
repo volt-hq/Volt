@@ -14,7 +14,7 @@ import type { ModelRegistry } from "./model-registry.ts";
 export const defaultModelPerProvider: { [P in KnownProvider]: KnownModelId<P> } = {
 	"amazon-bedrock": "us.anthropic.claude-opus-5-5",
 	"ant-ling": "Ring-2.6-1T",
-	anthropic: "claude-opus-5-5",
+	anthropic: "claude-opus-5-6",
 	openai: "gpt-5.4",
 	"azure-openai-responses": "gpt-5.4",
 	"openai-codex": "gpt-6.1-sol",
