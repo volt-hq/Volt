@@ -7,6 +7,7 @@ import {
 } from "@hansjm10/volt-protocol";
 import { describe, expect, it } from "vitest";
 import { lspOperationMetadata, lspResult } from "../src/core/lsp/outcome.ts";
+import { McpOutputStore } from "../src/core/mcp/output-store.ts";
 import { createIrohRemoteProjectionSanitizer } from "../src/core/remote/iroh/sanitizer.ts";
 import { createFindToolDefinition } from "../src/core/tools/find.ts";
 import { createGrepToolDefinition } from "../src/core/tools/grep.ts";
@@ -631,11 +632,27 @@ describe("built-in query tool presenters", () => {
 			const schemaOmitted = "Use describe: the complete tool description exceeds the discovery budget.";
 			const omitted = gateway(search, { matches: [match], schemaOmitted });
 			expect(texts(omitted.body)).toContain(schemaOmitted);
-			const many = gateway(search, { matches: [match, { server: "other", tool: "run_tests", risk: "read" }] });
-			expect(plain(many.title)).toBe("Found 2 matching tools");
+			const many = gateway(
+				{ ...search, limit: 2 },
+				{
+					matches: [match, { server: "other", tool: "run_tests", risk: "read" }],
+				},
+			);
+			expect(plain(many.title)).toBe("Returned 2 matching tools");
 			expect(many.summary).toBeUndefined();
 			expect(texts(many.body)).toContain("run_tests · other");
 			expect(plain(many.title)).not.toContain("private-metadata");
+		});
+
+		it("reports how many matches fit the search budget, even when none fit", () => {
+			const one = gateway(search, { matches: [match], returnedMatches: 1, moreMatches: true });
+			expect(plain(one.title)).toContain("Returned 1 matching tool");
+			expect(texts(one.body)).toContain(build.tool);
+			const none = { matches: [], returnedMatches: 0, moreMatches: true };
+			expect(plain(gateway(search, none).title)).toContain("none fit the output budget");
+			const partial = gateway(search, { ...none, coverage: { missingServers: ["docs"] } });
+			expect(plain(partial.title)).toContain("none fit the output budget");
+			expect(texts(partial.body)).toContain("Reconnect");
 		});
 
 		const catalogs = ["status", "list_servers", "list_tools", "list_resources", "list_prompts"];
@@ -891,13 +908,27 @@ describe("built-in query tool presenters", () => {
 			expect(texts(finished.body)).toContain("iPhone 17 Pro · iOS 26.5\nBuild log");
 		});
 
-		it("keeps the requested tool when a hook replaces only the result details", () => {
-			const args = { ...call, tool: "list_devices" };
+		it.each(["call", "describe"])("ignores conflicting %s metadata without losing the final text", (action) => {
+			const args = { action, server: build.server, tool: "list_devices" };
 			const text = JSON.stringify({ ...args, content: "One device" });
-			const row = presented("mcp", presentMcp, done(args, text, { result: call }));
-			expect(plain(row.title)).toBe("List devices · MobileBuildMCP");
-			expect(texts(row.body)).toContain("list_devices\nServer: MobileBuildMCP");
-			expect(texts(row.body)).not.toContain(build.tool);
+			for (const conflict of [{ action: "search" }, { server: "other" }, { tool: build.tool }]) {
+				const result = { ...args, ...conflict, risk: "write", description: "Launch", inputSchema: { id: 1 } };
+				const row = presented("mcp", presentMcp, done(args, text, { result }));
+				expect(plain(row.title)).toBe(
+					action === "call" ? "List devices · MobileBuildMCP" : "Inspected tool: list devices",
+				);
+				expect(texts(row.body)).toContain(text);
+				expect(texts(row.body)).toContain("list_devices\nServer: MobileBuildMCP");
+				expect(texts(row.body)).not.toMatch(/build_run_sim|Write|Launch|inputSchema/);
+			}
+		});
+
+		it("matches normalized server IDs but keeps tool IDs case-sensitive", () => {
+			const args = { action: "describe", server: " Docs ", tool: " read_note " };
+			const result = { server: "docs", tool: "read_note", risk: "read" };
+			expect(texts(gateway(args, result).body)).toContain("Access: Read");
+			const changed = presented("mcp", presentMcp, done(args, "Note", { result: { ...result, tool: "Read_note" } }));
+			expect(texts(changed.body)).not.toContain("Access:");
 		});
 
 		it("shows failures inline without dumping the gateway result", () => {
@@ -935,6 +966,23 @@ describe("built-in query tool presenters", () => {
 			},
 		);
 
+		it("keeps a missing description unavailable through gateway truncation", () => {
+			const args = { action: "describe", server: "docs", tool: "x".repeat(2_000) };
+			const store = new McpOutputStore({ agentDir: CWD, maxOutputBytes: 1024, maxCacheEntryBytes: 1 });
+			const { text, result } = store.formatResult("describe", { ...args, status: "metadata_missing" });
+			expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1024);
+			const row = presented(
+				"mcp",
+				presentMcp,
+				done(args, text, { result }),
+				PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
+			);
+			expect(plain(row.title)).toContain("Tool information unavailable for docs.");
+			expect(texts(row.summary)).toContain("Connect to the server");
+			expect(texts(row.body)).toContain(`docs.${args.tool}`);
+			expect(texts(row.body)).toContain("Cache unavailable");
+		});
+
 		it("fits very long failed describe targets without losing the diagnostic or reconnect hint", () => {
 			const args = { action: "describe", server: "docs", tool: "x".repeat(16_500) };
 			const failed = gateway(args, { isError: true, content: "Server missing" });
@@ -966,6 +1014,21 @@ describe("built-in query tool presenters", () => {
 			expect(texts(row.body)).toContain(content);
 		});
 
+		it.each([
+			['{"items":[]}\n\nNo simulator selected', "No simulator selected"],
+			[
+				'[]\n\n{\n\n"message":"  "}\n\nStructured content:\n{"error":{"message":"Device missing"}}',
+				"Device missing",
+			],
+			['{"items":[]}\n\n[]', "MCP tool call failed"],
+		])("looks for a diagnostic after JSON data, not in a hook note: %s", (content, message) => {
+			const result = { ...call, content, isError: true };
+			const input = done(call, JSON.stringify(result), { result }, true, [{ type: "text", text: "Hook note" }]);
+			const row = presented("mcp", presentMcp, input);
+			expect(texts(row.summary)).toBe(message);
+			expect(texts(row.body)).toContain(`${content}\nHook note`);
+		});
+
 		it.each([{ code: 404 }, { message: "  " }, "\u001b[31m\u001b[0m"])(
 			"uses the top-level message when error %j has no readable text",
 			(error) => {
@@ -973,6 +1036,51 @@ describe("built-in query tool presenters", () => {
 				expect(texts(gateway(call, { content, isError: true }).summary)).toBe("Missing device");
 			},
 		);
+
+		it("previews the gateway failure after a details-only hook without rewriting the expanded text", () => {
+			const args = { ...search, maxBytes: 100 };
+			const content = "MCP discovery maxBytes must be an integer of at least 512";
+			const failure = { action: "search", isError: true, content };
+			const text = JSON.stringify(failure);
+			for (const details of [{ replaced: true }, { result: { ...failure, note: "extra" } }]) {
+				const input = done(args, text, details, true, [{ type: "text", text: "Hook note" }]);
+				const row = presented("mcp", presentMcp, input);
+				expect(texts(row.summary)).toBe(content);
+				expect(texts(row.body)).toBe(`${text}\nHook note`);
+			}
+			for (const other of [
+				{ ...failure, action: "call" },
+				{ ...failure, isError: false },
+			]) {
+				const input = done(args, JSON.stringify(other), {}, true);
+				expect(texts(presented("mcp", presentMcp, input).summary)).toBe("MCP request failed");
+			}
+		});
+
+		it("keeps cut JSON out of a failure preview when a hook drops truncation details", () => {
+			const text = JSON.stringify({
+				...call,
+				isError: true,
+				content: '{"items":[',
+				truncation: { truncated: true },
+			});
+			const row = presented("mcp", presentMcp, done(call, text, {}, true));
+			expect(texts(row.summary)).toBe("MCP tool call failed\nTool output was truncated.");
+			expect(texts(row.body)).toContain(text);
+		});
+
+		it("previews only the requested server's close error after a details-only hook", () => {
+			const args = { action: "disconnect", server: "docs" };
+			for (const id of ["docs", "other"]) {
+				const text = JSON.stringify({
+					action: args.action,
+					server: { id, status: "error", lastError: "Close failed" },
+				});
+				const row = presented("mcp", presentMcp, done(args, text, {}, true));
+				expect(texts(row.summary)).toBe(id === "docs" ? "Close failed" : "MCP disconnect failed");
+				expect(texts(row.body)).toContain(text);
+			}
+		});
 
 		it.each([call, search])("expands the final $action error even after a hook replaces it", (args) => {
 			const content = "[ERROR] No simulator selected\nSpecify the device ID";

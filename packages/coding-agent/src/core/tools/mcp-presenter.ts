@@ -103,17 +103,22 @@ function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
 	if (!Array.isArray(result.matches)) return presentOutput(titleOf("Searched tools for", query), input, result);
 	const matches = result.matches.filter(isRecord);
 	const first = matches[0];
+	const omitted = result.moreMatches === true;
 	const body: UiNode[] = [];
 	let title: UiNodeStyledText;
-	if (first && matches.length === 1 && result.moreMatches !== true) {
+	if (first && matches.length === 1 && !omitted) {
 		const server = serverName(first.server);
 		const tool = toolId(first.tool);
 		const { label, simulatorBuild } = toolLabel(server, tool, first.title);
 		title = titleOf(simulatorBuild ? "Found" : "Found tool:", label);
 		body.push(...toolBody(tool, server, first));
 	} else {
-		title = first ? titleOf("Found", `${matches.length} matching tools`) : "No matching tools found";
-		if (result.moreMatches === true) title = "Found matching tools";
+		if (first) {
+			const count = `${matches.length} matching ${matches.length === 1 ? "tool" : "tools"}`;
+			title = titleOf("Returned", count, omitted ? " (more omitted)" : undefined);
+		} else {
+			title = omitted ? "Matches found, but none fit the output budget" : "No matching tools found";
+		}
 		if (query) body.push(textNode("query", `Search: ${query}`, "muted"));
 		body.push(...listing(matches, "tool"));
 	}
@@ -126,7 +131,7 @@ function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
 	if (gaps.length) {
 		body.push({ type: "code", key: "coverage", code: gaps.join("\n") });
 		body.push(warningNode("Reconnect those servers to refresh their tool catalogs."));
-		if (!first) title = "Tool search incomplete";
+		if (!first && !omitted) title = "Tool search incomplete";
 	}
 	if (typeof result.schemaOmitted === "string") body.push(warningNode(literal(result.schemaOmitted, 240), "omitted"));
 	const output = stripTerminalControls(resultText(input.result));
@@ -144,30 +149,72 @@ function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
 	return fitted(title, body);
 }
 
+/** A hook can replace details independently of the response. Compare IDs before shortening them for display. */
+function matchesToolTarget(args: Args, result: Args): boolean {
+	const action = args.action ?? "call";
+	if (action !== "call" && action !== "describe") return true;
+	const server = stringArg(args, "server")?.trim().toLowerCase();
+	const tool = stringArg(args, "tool")?.trim();
+	return (
+		(result.action === undefined || result.action === action) &&
+		(server === undefined ||
+			result.server === undefined ||
+			stringArg(result, "server")?.trim().toLowerCase() === server) &&
+		(tool === undefined || result.tool === undefined || result.tool === tool)
+	);
+}
+
+/** A hook's replacement details can describe a different server or operation. */
+function serverState(args: Args, result: Args): Args {
+	return isRecord(result.server) &&
+		(result.action === undefined || result.action === args.action) &&
+		(result.server.id === undefined || result.server.id === stringArg(args, "server")?.trim().toLowerCase())
+		? result.server
+		: {};
+}
+
 /** Unwrap only the matching block: hooks can append or replace text, and persistence can reorder details. */
-function outputBlock(text: string, action: unknown, result: Args): string {
-	if (!text.startsWith("{")) return text;
+function outputBlock(
+	text: string,
+	input: ToolPresentInput,
+	result: Args,
+): { text: string; preview?: string; source?: Args } {
+	if (!text.startsWith("{")) return { text };
+	const action = input.args.action;
 	try {
 		const parsed: unknown = JSON.parse(text);
+		if (!isRecord(parsed)) return { text };
+		const server = action === "disconnect" ? serverState(input.args, parsed) : {};
+		const closeFailed = server.status === "error";
+		const content =
+			stringArg(parsed, "content") ?? (closeFailed ? (stringArg(server, "lastError") ?? "") : undefined);
 		// Remote sanitization rebuilds records with null prototypes, including nested records.
 		const comparable = Object.getPrototypeOf(result) === null ? structuredClone(result) : result;
-		if (isRecord(parsed) && isDeepStrictEqual(parsed, comparable)) {
+		if (isDeepStrictEqual(parsed, comparable)) {
 			if (action === "search" && Array.isArray(parsed.matches) && isRecord(parsed.selectedTool)) {
 				// The large-response view already has separate blocks for these fields.
 				const { inputSchema: _inputSchema, outputSchema: _outputSchema, ...metadata } = parsed.selectedTool;
-				return JSON.stringify({ ...parsed, selectedTool: metadata });
+				return { text: JSON.stringify({ ...parsed, selectedTool: metadata }) };
 			}
-			if (action === "read_cache" && "value" in parsed) return JSON.stringify(parsed.value);
-			if (action === "disconnect" && isRecord(parsed.server) && parsed.server.status === "error") {
-				return stringArg(parsed, "content") ?? stringArg(parsed.server, "lastError") ?? "";
-			}
-			if (action === "list_tools" && parsed.oversizedEntry === true) return stringArg(parsed, "content") ?? "";
-			return stringArg(parsed, "content") ?? text;
+			if (action === "read_cache" && "value" in parsed) return { text: JSON.stringify(parsed.value) };
+			if (action === "list_tools" && parsed.oversizedEntry === true) return { text: content ?? "" };
+			return { text: content ?? text };
+		}
+		// Keep the failure preview and its truncation metadata together, without rewriting the final text.
+		if (
+			isFailed(input) &&
+			typeof action === "string" &&
+			parsed.action === action &&
+			(parsed.isError === true || closeFailed) &&
+			content !== undefined &&
+			matchesToolTarget(input.args, parsed)
+		) {
+			return { text, preview: content, source: parsed };
 		}
 	} catch {
 		// A diagnostic can start with a brace too.
 	}
-	return text;
+	return { text };
 }
 
 /** The manager joins blocks before truncating. Blank lines inside the first JSON value are not separators. */
@@ -190,16 +237,22 @@ function firstJsonBlock(text: string): string {
 
 /** Use prose, not a structured payload, in the collapsed preview. */
 function resultMessage(value: string, truncated = false): string {
-	const content = value.trim();
-	const text = content.replace(/^Structured content:\s*/, "");
-	if (text.startsWith("{") || text.startsWith("[")) {
+	let text = value.trim();
+	while (text) {
+		const structured = text.startsWith("Structured content:");
+		if (structured) text = text.slice("Structured content:".length).trimStart();
+		if (!text.startsWith("{") && !text.startsWith("[")) break;
 		try {
-			const parsed: unknown = JSON.parse(firstJsonBlock(text));
-			if (!isRecord(parsed)) return "";
-			const error = isRecord(parsed.error) ? parsed.error.message : parsed.error;
-			return literal(error, 240) || literal(parsed.message, 240);
+			const block = firstJsonBlock(text);
+			const parsed: unknown = JSON.parse(block);
+			if (isRecord(parsed)) {
+				const error = isRecord(parsed.error) ? parsed.error.message : parsed.error;
+				const message = literal(error, 240) || literal(parsed.message, 240);
+				if (message) return message;
+			}
+			text = text.slice(block.length).trimStart();
 		} catch {
-			if (text !== content) return "";
+			if (structured) return "";
 			if (truncated) {
 				// A complete log tag can survive a later cut. Exclude JSON keys, nested values and scalar arrays.
 				const line = text.split("\n", 1)[0];
@@ -207,6 +260,7 @@ function resultMessage(value: string, truncated = false): string {
 				if (!line.includes(line[0] === "[" ? "]" : "}") || /^["[{}\]]/.test(prefix)) return "";
 				if (/^(?:true|false|null|-?\d[\d.eE+-]*)\s*(?:,|\]\s*$)/.test(prefix)) return "";
 			}
+			break;
 		}
 	}
 	if (text === "(no MCP tool output)") return "";
@@ -228,13 +282,21 @@ function cachePage(result: Args): UiNode | undefined {
 }
 
 /** Parse previews from the first text block, before any separately appended hook notes. */
-function outputText(input: ToolPresentInput, result: Args): { first: string; text: string } {
-	const blocks = input.result?.content.flatMap((block) =>
-		block.type === "text" && typeof block.text === "string"
-			? [stripTerminalControls(outputBlock(block.text, input.args.action, result))]
-			: [],
-	);
-	return { first: blocks?.find((block) => block.trim()) ?? "", text: blocks?.join("\n") ?? "" };
+function outputText(input: ToolPresentInput, result: Args): { first: string; text: string; source: Args } {
+	const blocks: string[] = [];
+	let first: string | undefined;
+	let source = result;
+	for (const block of input.result?.content ?? []) {
+		if (block.type !== "text" || typeof block.text !== "string") continue;
+		const output = outputBlock(block.text, input, result);
+		const clean = stripTerminalControls(output.text);
+		if (first === undefined && block.text.trim()) {
+			first = output.preview === undefined ? clean : stripTerminalControls(output.preview);
+			source = output.source ?? result;
+		}
+		blocks.push(clean);
+	}
+	return { first: first ?? "", text: blocks.join("\n"), source };
 }
 
 function truncationWarning(reason: string, result: Args): UiNode {
@@ -250,8 +312,8 @@ function presentOutput(
 	result: Args,
 	{ failure, callDetails }: { failure?: string; callDetails?: UiNode[] } = {},
 ): ToolPresentation {
-	const { first, text: output } = outputText(input, result);
-	const truncated = truncationOf(result) !== undefined;
+	const { first, text: output, source } = outputText(input, result);
+	const truncated = truncationOf(source) !== undefined;
 	const message = callDetails || failure ? resultMessage(first, truncated) : "";
 	const summary: UiNode[] = [];
 	if (failure) summary.push(textNode("error", message || failure, "error"));
@@ -269,7 +331,7 @@ function presentOutput(
 	} else if (callDetails?.length) body.push(...summary);
 	if (callDetails) body.push(...callDetails);
 	if (truncated) {
-		const warning = truncationWarning("Tool output was truncated.", result);
+		const warning = truncationWarning("Tool output was truncated.", source);
 		summary.push(warning);
 		if (body.length) body.push(warning);
 	}
@@ -367,7 +429,8 @@ function actionTitle(args: Args, server: string, completed: boolean, serverResul
 export const presentMcp: ToolPresenter = (input) => {
 	const { args } = input;
 	const details = input.result?.details;
-	const result = isRecord(details) && isRecord(details.result) ? details.result : {};
+	const result =
+		isRecord(details) && isRecord(details.result) && matchesToolTarget(args, details.result) ? details.result : {};
 	const action = args.action;
 	const server = action === "status" || action === "list_servers" ? "" : serverName(args.server ?? result.server);
 	const tool = toolId(stringArg(args, "tool")?.trim() ?? result.tool);
@@ -380,13 +443,7 @@ export const presentMcp: ToolPresenter = (input) => {
 		}
 		return presentCall(input, result, server, tool);
 	}
-	// A hook's replacement details can describe a different server or operation.
-	const serverResult =
-		isRecord(result.server) &&
-		(result.action === undefined || result.action === action) &&
-		(result.server.id === undefined || result.server.id === stringArg(args, "server")?.trim().toLowerCase())
-			? result.server
-			: {};
+	const serverResult = serverState(args, result);
 	if (input.state === "done" && action === "disconnect" && (isFailed(input) || serverResult.status === "error")) {
 		return presentOutput(titleOf("Failed to disconnect from", server), input, result, {
 			failure: "MCP disconnect failed",
@@ -402,9 +459,10 @@ export const presentMcp: ToolPresenter = (input) => {
 				callDetails: targetBody,
 			});
 		}
-		const warning = warningNode("Connect to the server to refresh its tools.");
-		if (targetBody.length) targetBody.push(warning);
-		return fitted(titleOf("Tool information unavailable for", label), targetBody, [warning]);
+		const warnings = [warningNode("Connect to the server to refresh its tools.", "connect")];
+		if (truncationOf(result)) warnings.push(truncationWarning("Tool output was truncated.", result));
+		if (targetBody.length) targetBody.push(...warnings);
+		return fitted(titleOf("Tool information unavailable for", label), targetBody, warnings);
 	}
 	if (isFailed(input)) {
 		const operation = literal(action).replaceAll("_", " ") || "request";

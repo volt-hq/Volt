@@ -247,10 +247,13 @@ export class McpOutputStore {
 				identity[key] = value;
 			}
 		}
+		const { status } = record;
 		return this.fitResult(content, (preview) => ({
 			action,
 			...identity,
-			...(record.status === "failed" || record.status === "completed" ? { status: record.status } : {}),
+			...(status === "failed" || status === "completed" || (action === "describe" && status === "metadata_missing")
+				? { status }
+				: {}),
 			...(closeFailed || record.isError === true ? { isError: true } : {}),
 			content: preview,
 			truncation: {
