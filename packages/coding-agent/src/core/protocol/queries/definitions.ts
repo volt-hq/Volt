@@ -18,6 +18,8 @@ import { toIrohRemoteAgentOptionsCatalogModel } from "../../remote/iroh/agent-op
 import { getReviewGeneral } from "../../review-links.ts";
 import { projectReviewRun } from "../../review-projection.ts";
 import { getCanonicalReviewRun, listCanonicalReviewRuns } from "../../review-state.ts";
+import { createReviewFileMetadata } from "../../review-target-metadata.ts";
+import { activeReviewFiles } from "../../review-work.ts";
 import type { SubscriptionUsageReport } from "../../subscription-usage.ts";
 import type { WorkOutput } from "../../work/registry.ts";
 import { targetOf } from "../intents/conversation.ts";
@@ -649,6 +651,19 @@ export const reviewEnginesQuery = defineQuery({
 	},
 });
 
+export const reviewFilesQuery = defineQuery({
+	...review,
+	name: "review.files",
+	async run(ctx, { runId }) {
+		const { session } = targetOf(ctx);
+		const files = activeReviewFiles(session.work, runId);
+		if (files) return { runId, files };
+		const record = await getCanonicalReviewRun(session.sessionManager, runId);
+		if (!record) throw new QueryRejectedError("unavailable", "Review files are unavailable for this run");
+		return { runId, files: createReviewFileMetadata(record.target.files, record.target.fileSummary) };
+	},
+});
+
 export const reviewGeneralQuery = defineQuery({
 	...review,
 	name: "review.general",
@@ -726,6 +741,7 @@ export const BUILTIN_QUERIES = {
 	"review.discussions": reviewDiscussionsQuery,
 	"review.discussion_source": reviewDiscussionSourceQuery,
 	"review.engines": reviewEnginesQuery,
+	"review.files": reviewFilesQuery,
 	"review.general": reviewGeneralQuery,
 	"review.result": reviewResultQuery,
 	"review.runs": reviewRunsQuery,

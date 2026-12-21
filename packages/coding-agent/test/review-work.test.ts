@@ -13,7 +13,13 @@ import { createLoopbackClient, ProtocolRejectedError } from "../src/client/proto
 import type { ExecuteReviewWorkflowResult, ParsedReview } from "../src/core/review.ts";
 import { reviewWorkExecution } from "../src/core/review.ts";
 import { appendReviewRun, getReviewRun, type ReviewRunRecord } from "../src/core/review-state.ts";
-import { REVIEW_WORK_MAX_ACTIVE, reviewWorkData, reviewWorkInput } from "../src/core/review-work.ts";
+import {
+	activeReviewFiles,
+	REVIEW_WORK_MAX_ACTIVE,
+	reviewWorkData,
+	reviewWorkInput,
+	startReviewWork,
+} from "../src/core/review-work.ts";
 import { WorkError, type WorkExecution, type WorkExecutor, type WorkRegistry } from "../src/core/work/registry.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 import { createHostHarness, type HostHarness } from "./suite/host-harness.ts";
@@ -146,6 +152,41 @@ describe("review work", () => {
 		await work.settled("review:one");
 		expect(work.get("review:one")).toMatchObject({ state: "cancelling", outcome: "cancelled" });
 		expect(work.running()).toEqual([]);
+	});
+
+	it("keeps snapshot files only for admitted reviews, isolated by conversation and work id", async () => {
+		const { work } = (await sessionHarness()).session;
+		const other = (await sessionHarness()).session.work;
+		const start = async (registry: WorkRegistry, workId: string, path: string) => {
+			const run = held();
+			await startReviewWork(
+				registry,
+				{
+					workId,
+					action: "review.uncommitted",
+					target: "uncommitted changes",
+					changedFiles: [{ path, status: "modified", additions: 4, deletions: 2 }],
+				},
+				run.execute,
+			);
+			return run;
+		};
+		const first = await start(work, "review:one", "one.ts");
+		await start(work, "review:two", "two.ts");
+		await start(other, "review:one", "other.ts");
+		await expect(start(work, "review:one", "replacement.ts")).rejects.toThrow();
+		expect(activeReviewFiles(work, "review:one")?.items[0].path).toBe("one.ts");
+		expect(activeReviewFiles(work, "review:two")?.items[0].path).toBe("two.ts");
+		expect(activeReviewFiles(other, "review:one")?.items[0].path).toBe("other.ts");
+		expect(work.get("review:one")?.input).toEqual({ action: "review.uncommitted", target: "uncommitted changes" });
+
+		first.release({ outcome: "failed" });
+		await work.cancel("review:two");
+		await work.waitForIdle();
+		expect(activeReviewFiles(work, "review:one")).toBeUndefined();
+		expect(activeReviewFiles(work, "review:two")).toBeUndefined();
+		await other.cancelAll("closed");
+		expect(activeReviewFiles(other, "review:one")).toBeUndefined();
 	});
 
 	it("bounds the target a review's input keeps to a title", async () => {

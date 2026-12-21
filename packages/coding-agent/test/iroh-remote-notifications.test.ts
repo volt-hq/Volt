@@ -49,6 +49,7 @@ const reviewMocks = vi.hoisted(() => ({
 		resolution: {
 			description: "uncommitted changes",
 			diffCommand: "git diff HEAD",
+			changedFiles: [],
 			diff: "diff",
 			truncated: false,
 		},
