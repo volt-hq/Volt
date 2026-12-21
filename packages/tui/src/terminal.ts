@@ -1,10 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { setKittyProtocolActive } from "./keys.ts";
 import { loadNativeAddon } from "./native-loader.ts";
 import { isNativeModifierPressed } from "./native-modifiers.ts";
 import { StdinBuffer } from "./stdin-buffer.ts";
+import { terminalEnv } from "./terminal-context.ts";
 
 const moduleUrl: string | undefined = import.meta.url;
 
@@ -240,9 +242,17 @@ export interface Terminal {
 }
 
 /**
- * Real terminal using process.stdin/stdout
+ * Terminal protocol shared by a local TTY and a hosted terminal stream.
  */
 export class ProcessTerminal implements Terminal {
+	private readonly input: Readable & { isRaw?: boolean; setRawMode?(raw: boolean): void };
+	private readonly output: Writable & { columns?: number; rows?: number };
+
+	constructor(streams?: { input: Readable; output: Writable & { columns?: number; rows?: number } }) {
+		this.input = streams?.input ?? process.stdin;
+		this.output = streams?.output ?? process.stdout;
+	}
+
 	private wasRaw = false;
 	private inputHandler: ((data: string) => void) | undefined;
 	private resizeHandler: (() => void) | undefined;
@@ -302,31 +312,31 @@ export class ProcessTerminal implements Terminal {
 		this.resizeHandler = onResize;
 
 		// Save previous state and enable raw mode
-		this.wasRaw = process.stdin.isRaw || false;
-		if (process.stdin.setRawMode) {
-			process.stdin.setRawMode(true);
+		this.wasRaw = this.input.isRaw || false;
+		if (this.input.setRawMode) {
+			this.input.setRawMode(true);
 		}
-		process.stdin.setEncoding("utf8");
-		process.stdin.resume();
+		this.input.setEncoding("utf8");
+		this.input.resume();
 
 		// Enable bracketed paste mode - terminal will wrap pastes in \x1b[200~ ... \x1b[201~
-		process.stdout.write("\x1b[?2004h");
+		this.output.write("\x1b[?2004h");
 
 		// Enable focus reporting - terminal sends \x1b[I / \x1b[O on focus changes.
 		// Terminals without support ignore this and focusState stays "unknown".
-		process.stdout.write(FOCUS_REPORTING_ENABLE_SEQUENCE);
+		this.output.write(FOCUS_REPORTING_ENABLE_SEQUENCE);
 
 		// Save the current title so stop() can restore it, then apply Volt's
 		// title again after a suspend, external editor, or TUI mode switch.
-		process.stdout.write(TITLE_PUSH_SEQUENCE);
+		this.output.write(TITLE_PUSH_SEQUENCE);
 		this.titlePushed = true;
 		if (this.title !== undefined) {
-			process.stdout.write(`\x1b]0;${this.title}\x07`);
+			this.output.write(`\x1b]0;${this.title}\x07`);
 		}
 		this.started = true;
 
-		process.stdout.on("resize", this.stdoutResize);
-		if (process.platform !== "win32") {
+		this.output.on("resize", this.stdoutResize);
+		if (this.output === process.stdout && process.platform !== "win32") {
 			// Refresh dimensions after suspend/resume before subscribing, so our own refresh
 			// doesn't invalidate the first paint when the size hasn't changed.
 			process.emit("SIGWINCH", "SIGWINCH");
@@ -340,7 +350,7 @@ export class ProcessTerminal implements Terminal {
 		// VT escape sequences (e.g. \x1b[Z for Shift+Tab) instead of raw console
 		// events that lose modifier information. Must run AFTER setRawMode(true)
 		// since that resets console mode flags.
-		this.enableWindowsVTInput();
+		if (this.input === process.stdin) this.enableWindowsVTInput();
 
 		// Query Kitty keyboard protocol and fall back to modifyOtherKeys when DA confirms no Kitty response.
 		// See: https://sw.kovidgoyal.net/kitty/keyboard-protocol/
@@ -400,10 +410,10 @@ export class ProcessTerminal implements Terminal {
 	 */
 	private queryAndEnableKittyProtocol(): void {
 		this.setupStdinBuffer();
-		process.stdin.on("data", this.stdinDataHandler!);
+		this.input.on("data", this.stdinDataHandler!);
 		this.keyboardProtocolPushed = true;
 		this.clearKeyboardProtocolNegotiationBuffer();
-		process.stdout.write(KITTY_KEYBOARD_PROTOCOL_QUERY);
+		this.output.write(KITTY_KEYBOARD_PROTOCOL_QUERY);
 	}
 
 	private handleKeyboardProtocolNegotiationSequence(
@@ -514,13 +524,13 @@ export class ProcessTerminal implements Terminal {
 
 	private enableModifyOtherKeys(): void {
 		if (this._kittyProtocolActive || this._modifyOtherKeysActive) return;
-		process.stdout.write("\x1b[>4;2m");
+		this.output.write("\x1b[>4;2m");
 		this._modifyOtherKeysActive = true;
 	}
 
 	private disableModifyOtherKeys(): void {
 		if (!this._modifyOtherKeysActive) return;
-		process.stdout.write("\x1b[>4;0m");
+		this.output.write("\x1b[>4;0m");
 		this._modifyOtherKeysActive = false;
 	}
 
@@ -565,7 +575,7 @@ export class ProcessTerminal implements Terminal {
 		if (shouldDisableKittyProtocol) {
 			// Disable Kitty keyboard protocol first so any late key releases
 			// do not generate new Kitty escape sequences.
-			process.stdout.write("\x1b[<u");
+			this.output.write("\x1b[<u");
 			this.keyboardProtocolPushed = false;
 			this._kittyProtocolActive = false;
 			setKittyProtocolActive(false);
@@ -580,7 +590,7 @@ export class ProcessTerminal implements Terminal {
 			lastDataTime = Date.now();
 		};
 
-		process.stdin.on("data", onData);
+		this.input.on("data", onData);
 		const endTime = Date.now() + maxMs;
 
 		try {
@@ -592,17 +602,17 @@ export class ProcessTerminal implements Terminal {
 				await new Promise((resolve) => setTimeout(resolve, Math.min(idleMs, timeLeft)));
 			}
 		} finally {
-			process.stdin.removeListener("data", onData);
+			this.input.removeListener("data", onData);
 			this.inputHandler = previousHandler;
 		}
 	}
 
 	stop(): void {
 		// Disable bracketed paste mode
-		process.stdout.write("\x1b[?2004l");
+		this.output.write("\x1b[?2004l");
 
 		// Disable focus reporting
-		process.stdout.write(FOCUS_REPORTING_DISABLE_SEQUENCE);
+		this.output.write(FOCUS_REPORTING_DISABLE_SEQUENCE);
 		this._focusState = "unknown";
 
 		// Restore the title saved by start(). Pop only what was pushed: a TUI that
@@ -611,7 +621,7 @@ export class ProcessTerminal implements Terminal {
 		// next start().
 		this.started = false;
 		if (this.titlePushed) {
-			process.stdout.write(TITLE_POP_SEQUENCE);
+			this.output.write(TITLE_POP_SEQUENCE);
 			this.titlePushed = false;
 		}
 
@@ -620,7 +630,7 @@ export class ProcessTerminal implements Terminal {
 
 		// Disable Kitty keyboard protocol if not already done by drainInput()
 		if (shouldDisableKittyProtocol) {
-			process.stdout.write("\x1b[<u");
+			this.output.write("\x1b[<u");
 			this.keyboardProtocolPushed = false;
 			this._kittyProtocolActive = false;
 			setKittyProtocolActive(false);
@@ -635,13 +645,13 @@ export class ProcessTerminal implements Terminal {
 
 		// Remove event handlers
 		if (this.stdinDataHandler) {
-			process.stdin.removeListener("data", this.stdinDataHandler);
+			this.input.removeListener("data", this.stdinDataHandler);
 			this.stdinDataHandler = undefined;
 		}
 		this.inputHandler = undefined;
 		if (this.resizeHandler) {
-			process.stdout.removeListener("resize", this.stdoutResize);
-			if (process.platform !== "win32") {
+			this.output.removeListener("resize", this.stdoutResize);
+			if (this.output === process.stdout && process.platform !== "win32") {
 				process.removeListener("SIGWINCH", this.beginWinch);
 				process.removeListener("SIGWINCH", this.endWinch);
 				this.handlingWinch = false;
@@ -652,16 +662,16 @@ export class ProcessTerminal implements Terminal {
 		// Pause stdin to prevent any buffered input (e.g., Ctrl+D) from being
 		// re-interpreted after raw mode is disabled. This fixes a race condition
 		// where Ctrl+D could close the parent shell over SSH.
-		process.stdin.pause();
+		this.input.pause();
 
 		// Restore raw mode state
-		if (process.stdin.setRawMode) {
-			process.stdin.setRawMode(this.wasRaw);
+		if (this.input.setRawMode) {
+			this.input.setRawMode(this.wasRaw);
 		}
 	}
 
 	write(data: string): void {
-		process.stdout.write(data);
+		this.output.write(data);
 		if (this.writeLogPath) {
 			try {
 				fs.appendFileSync(this.writeLogPath, data, { encoding: "utf8" });
@@ -673,43 +683,43 @@ export class ProcessTerminal implements Terminal {
 
 	get columns(): number {
 		const { COLUMNS } = process.env;
-		return process.stdout.columns || Number(COLUMNS) || 80;
+		return this.output.columns || Number(COLUMNS) || 80;
 	}
 
 	get rows(): number {
 		const { LINES } = process.env;
-		return process.stdout.rows || Number(LINES) || 24;
+		return this.output.rows || Number(LINES) || 24;
 	}
 
 	moveBy(lines: number): void {
 		if (lines > 0) {
 			// Move down
-			process.stdout.write(`\x1b[${lines}B`);
+			this.output.write(`\x1b[${lines}B`);
 		} else if (lines < 0) {
 			// Move up
-			process.stdout.write(`\x1b[${-lines}A`);
+			this.output.write(`\x1b[${-lines}A`);
 		}
 		// lines === 0: no movement
 	}
 
 	hideCursor(): void {
-		process.stdout.write("\x1b[?25l");
+		this.output.write("\x1b[?25l");
 	}
 
 	showCursor(): void {
-		process.stdout.write("\x1b[?25h");
+		this.output.write("\x1b[?25h");
 	}
 
 	clearLine(): void {
-		process.stdout.write("\x1b[K");
+		this.output.write("\x1b[K");
 	}
 
 	clearFromCursor(): void {
-		process.stdout.write("\x1b[J");
+		this.output.write("\x1b[J");
 	}
 
 	clearScreen(): void {
-		process.stdout.write("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
+		this.output.write("\x1b[2J\x1b[H"); // Clear screen and move to home (1,1)
 	}
 
 	setTitle(title: string): void {
@@ -719,16 +729,16 @@ export class ProcessTerminal implements Terminal {
 		this.title = title;
 		if (!this.started) return;
 		// OSC 0;title BEL - set terminal window title
-		process.stdout.write(`\x1b]0;${title}\x07`);
+		this.output.write(`\x1b]0;${title}\x07`);
 	}
 
 	alert(): void {
 		// BEL is the most portable terminal alert: local terminals, Windows Terminal,
 		// Apple Terminal, Linux terminal emulators, and tmux all handle or forward it.
-		process.stdout.write(TERMINAL_ALERT_SEQUENCE);
+		this.output.write(TERMINAL_ALERT_SEQUENCE);
 	}
 
 	notify(title: string, body: string): void {
-		process.stdout.write(buildNotificationSequence(title, body));
+		this.output.write(buildNotificationSequence(title, body, terminalEnv()));
 	}
 }

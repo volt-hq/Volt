@@ -23,7 +23,11 @@
 - Inline single-line helpers that have only one call site.
 - Check node_modules for external API types; don't guess.
 - **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only. Exceptions, each a literal specifier with a comment saying why, so esbuild keeps it a lazy initializer in the standalone binary and a chunk in the npm bundle:
-  - `packages/coding-agent/src/cli.ts` loads the app with one `import()` so `--version`, `daemon print-env`, and the compile cache run before the app evaluates.
+  - `packages/coding-agent/src/cli.ts` selects the application or the native terminal launcher after the version, daemon environment and compile cache paths.
+  - `packages/coding-agent/src/cli/terminal-launcher.ts` loads the renderer only inside the detached UI host.
+  - `packages/coding-agent/src/modes/interactive/interactive-mode.ts` loads the remote control center and its QR encoder when opened.
+  - `packages/coding-agent/src/utils/{clipboard-image,image-convert,image-resize-core}.ts` load the image codecs when decoding is required.
+  - `packages/coding-agent/src/utils/syntax-highlight.ts` and `core/http-dispatcher.ts` use a bundled literal `require` in standalone and `createRequire` in npm for synchronous grammar and dispatcher initialization. The CLI bundlers use the same pattern for the generated model catalog.
   - `packages/coding-agent/src/main.ts` loads the selected CLI command, conversation worker, interactive terminal, or in-process runtime so each process initializes only its own entry point.
   - `packages/coding-agent/src/cli/startup.ts` loads file processing and image codecs only for file arguments.
   - `packages/coding-agent/src/daemon/cli.ts` loads the foreground daemon or the extension inventory process only for its own command.

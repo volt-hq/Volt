@@ -1,3 +1,5 @@
+import { terminalLocal } from "./terminal-context.ts";
+
 /**
  * Keyboard input handling for terminal applications.
  *
@@ -14,29 +16,29 @@
  * - matchesKey(data, keyId) - Check if input matches a key identifier
  * - parseKey(data) - Parse input and return the key identifier
  * - Key - Helper object for creating typed key identifiers
- * - setKittyProtocolActive(active) - Set global Kitty protocol state
- * - isKittyProtocolActive() - Query global Kitty protocol state
+ * - setKittyProtocolActive(active) - Set terminal's Kitty protocol state
+ * - isKittyProtocolActive() - Query terminal's Kitty protocol state
  */
 
 // =============================================================================
-// Global Kitty Protocol State
+// Per-terminal Kitty Protocol State
 // =============================================================================
 
-let _kittyProtocolActive = false;
+const keyboard = terminalLocal(() => ({ kitty: false }));
 
 /**
- * Set the global Kitty keyboard protocol state.
+ * Set the terminal's Kitty keyboard protocol state.
  * Called by ProcessTerminal after detecting protocol support.
  */
 export function setKittyProtocolActive(active: boolean): void {
-	_kittyProtocolActive = active;
+	keyboard().kitty = active;
 }
 
 /**
  * Query whether Kitty keyboard protocol is currently active.
  */
 export function isKittyProtocolActive(): boolean {
-	return _kittyProtocolActive;
+	return keyboard().kitty;
 }
 
 // =============================================================================
@@ -837,7 +839,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			);
 
 		case "space":
-			if (!_kittyProtocolActive) {
+			if (!keyboard().kitty) {
 				if (modifier === MODIFIERS.ctrl && data === "\x00") {
 					return true;
 				}
@@ -890,7 +892,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				// When Kitty protocol is active, legacy sequences are custom terminal mappings
 				// \x1b\r = Kitty's "map shift+enter send_text all \e\r"
 				// \n = Ghostty's "keybind = shift+enter=text:\n"
-				if (_kittyProtocolActive) {
+				if (keyboard().kitty) {
 					return data === "\x1b\r" || data === "\n";
 				}
 				return false;
@@ -909,7 +911,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 				}
 				// \x1b\r is alt+enter only in legacy mode (no Kitty protocol)
 				// When Kitty protocol is active, alt+enter comes as CSI u sequence
-				if (!_kittyProtocolActive) {
+				if (!keyboard().kitty) {
 					return data === "\x1b\r";
 				}
 				return false;
@@ -917,7 +919,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (modifier === 0) {
 				return (
 					data === "\r" ||
-					(!_kittyProtocolActive && data === "\n") ||
+					(!keyboard().kitty && data === "\n") ||
 					data === "\x1bOM" || // SS3 M (numpad enter in some terminals)
 					matchesKittySequence(data, CODEPOINTS.enter, 0) ||
 					matchesKittySequence(data, CODEPOINTS.kpEnter, 0)
@@ -1073,7 +1075,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (modifier === MODIFIERS.alt) {
 				return (
 					data === "\x1b[1;3D" ||
-					(!_kittyProtocolActive && data === "\x1bB") ||
+					(!keyboard().kitty && data === "\x1bB") ||
 					data === "\x1bb" ||
 					matchesKittySequence(data, ARROW_CODEPOINTS.left, MODIFIERS.alt)
 				);
@@ -1100,7 +1102,7 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 			if (modifier === MODIFIERS.alt) {
 				return (
 					data === "\x1b[1;3C" ||
-					(!_kittyProtocolActive && data === "\x1bF") ||
+					(!keyboard().kitty && data === "\x1bF") ||
 					data === "\x1bf" ||
 					matchesKittySequence(data, ARROW_CODEPOINTS.right, MODIFIERS.alt)
 				);
@@ -1150,14 +1152,14 @@ export function matchesKey(data: string, keyId: KeyId): boolean {
 		const isLetter = key >= "a" && key <= "z";
 		const isDigit = isDigitKey(key);
 
-		if (modifier === MODIFIERS.ctrl + MODIFIERS.alt && !_kittyProtocolActive && rawCtrl) {
+		if (modifier === MODIFIERS.ctrl + MODIFIERS.alt && !keyboard().kitty && rawCtrl) {
 			// Legacy: ctrl+alt+key is ESC followed by the control character.
 			// If that legacy form does not match, continue so CSI-u and
 			// modifyOtherKeys sequences from tmux can still be recognized.
 			if (data === `\x1b${rawCtrl}`) return true;
 		}
 
-		if (modifier === MODIFIERS.alt && !_kittyProtocolActive && (isLetter || isDigit)) {
+		if (modifier === MODIFIERS.alt && !keyboard().kitty && (isLetter || isDigit)) {
 			// Legacy: alt+letter/digit is ESC followed by the key
 			if (data === `\x1b${key}`) return true;
 		}
@@ -1261,7 +1263,7 @@ export function parseKey(data: string): string | undefined {
 	// When Kitty protocol is active, ambiguous sequences are interpreted as custom terminal mappings:
 	// - \x1b\r = shift+enter (Kitty mapping), not alt+enter
 	// - \n = shift+enter (Ghostty mapping)
-	if (_kittyProtocolActive) {
+	if (keyboard().kitty) {
 		if (data === "\x1b\r" || data === "\n") return "shift+enter";
 	}
 
@@ -1278,18 +1280,18 @@ export function parseKey(data: string): string | undefined {
 	if (data === "\x1b\x1d") return "ctrl+alt+]";
 	if (data === "\x1b\x1f") return "ctrl+alt+-";
 	if (data === "\t") return "tab";
-	if (data === "\r" || (!_kittyProtocolActive && data === "\n") || data === "\x1bOM") return "enter";
+	if (data === "\r" || (!keyboard().kitty && data === "\n") || data === "\x1bOM") return "enter";
 	if (data === "\x00") return "ctrl+space";
 	if (data === " ") return "space";
 	if (data === "\x7f") return "backspace";
 	if (data === "\x08") return isWindowsTerminalSession() ? "ctrl+backspace" : "backspace";
 	if (data === "\x1b[Z") return "shift+tab";
-	if (!_kittyProtocolActive && data === "\x1b\r") return "alt+enter";
-	if (!_kittyProtocolActive && data === "\x1b ") return "alt+space";
+	if (!keyboard().kitty && data === "\x1b\r") return "alt+enter";
+	if (!keyboard().kitty && data === "\x1b ") return "alt+space";
 	if (data === "\x1b\x7f" || data === "\x1b\b") return "alt+backspace";
-	if (!_kittyProtocolActive && data === "\x1bB") return "alt+left";
-	if (!_kittyProtocolActive && data === "\x1bF") return "alt+right";
-	if (!_kittyProtocolActive && data.length === 2 && data[0] === "\x1b") {
+	if (!keyboard().kitty && data === "\x1bB") return "alt+left";
+	if (!keyboard().kitty && data === "\x1bF") return "alt+right";
+	if (!keyboard().kitty && data.length === 2 && data[0] === "\x1b") {
 		const code = data.charCodeAt(1);
 		if (code >= 1 && code <= 26) {
 			return `ctrl+alt+${String.fromCharCode(code + 96)}`;

@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { FSWatcher } from "node:fs";
 /** Shared theme state. The daemon resolves tokens without probing the terminal. */
 import { getDefaultTheme, loadTheme, getResolvedThemeColors as resolveColors } from "./discovery.ts";
 import type { Theme } from "./theme.ts";
@@ -5,48 +7,61 @@ import type { ColorMode } from "./types.ts";
 
 // Use globalThis to share theme across module loaders (tsx + jiti in dev mode)
 const THEME_KEY = Symbol.for("@hansjm10/volt-coding-agent:theme");
-const THEME_KEY_OLD = Symbol.for("@hansjm10/volt-coding-agent:theme");
+interface ThemeState {
+	current?: Theme;
+	name?: string;
+	changed?: () => void;
+	registered: Map<string, Theme>;
+	watcher?: FSWatcher;
+	reloadTimer?: NodeJS.Timeout;
+}
+const themes = new AsyncLocalStorage<ThemeState>();
+const processState: ThemeState = { registered: new Map() };
 
-// Export theme as a getter that reads from globalThis
-// This ensures all module instances (tsx, jiti) see the same theme
+export function withViewTheme<T>(run: () => T): T {
+	return themes.run({ registered: new Map() }, run);
+}
+
+export function themeState(): ThemeState {
+	return themes.getStore() ?? processState;
+}
+
 export const theme: Theme = new Proxy({} as Theme, {
 	get(_target, prop) {
-		const t = (globalThis as Record<symbol, Theme>)[THEME_KEY];
+		const view = themes.getStore();
+		const t = view ? view.current : (globalThis as Record<symbol, Theme>)[THEME_KEY];
 		if (!t) throw new Error("Theme not initialized. Call initTheme() first.");
 		return (t as unknown as Record<string | symbol, unknown>)[prop];
 	},
 });
 
-let currentThemeName: string | undefined;
-let onThemeChangeCallback: (() => void) | undefined;
-export const registeredThemes = new Map<string, Theme>();
-
 /** Name of the theme most recently applied via initTheme/setTheme ("<in-memory>" for direct instances). */
 export function getCurrentThemeName(): string | undefined {
-	return currentThemeName;
+	return themeState().name;
 }
 
 export function getResolvedThemeColors(themeName?: string): Record<string, string> {
-	return resolveColors(themeName ?? currentThemeName ?? getDefaultTheme(), registeredThemes);
+	return resolveColors(themeName ?? themeState().name ?? getDefaultTheme(), themeState().registered);
 }
 
 export function onThemeChange(callback: () => void): void {
-	onThemeChangeCallback = callback;
+	themeState().changed = callback;
 }
 
 export function notifyThemeChange(): void {
-	onThemeChangeCallback?.();
+	themeState().changed?.();
 }
 
 export function activateTheme(name: string, instance: Theme): void {
-	(globalThis as Record<symbol, Theme>)[THEME_KEY] = instance;
-	(globalThis as Record<symbol, Theme>)[THEME_KEY_OLD] = instance;
-	currentThemeName = name;
+	const view = themes.getStore();
+	if (view) view.current = instance;
+	else (globalThis as Record<symbol, Theme>)[THEME_KEY] = instance;
+	themeState().name = name;
 }
 
 /** Validate before publishing. A rejected control request must leave the current theme intact. */
 export function applyTheme(name: string, mode: ColorMode): void {
-	activateTheme(name, loadTheme(name, mode, registeredThemes));
+	activateTheme(name, loadTheme(name, mode, themeState().registered));
 }
 
 export function initThemeSelection(themeName: string | undefined, mode: ColorMode): void {

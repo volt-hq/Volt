@@ -1,5 +1,6 @@
 import { execFile, spawn } from "child_process";
 import { platform } from "os";
+import { terminalView } from "../modes/interactive/terminal-view.ts";
 import { isWaylandSession } from "./clipboard-image.ts";
 
 const CLIPBOARD_COMMAND_TIMEOUT_MS = 5000;
@@ -126,14 +127,15 @@ export async function readClipboardText(): Promise<string | null> {
 
 function emitOsc52(text: string): boolean {
 	// Escape bytes only reach a terminal through a TTY; on a pipe (RPC, print mode) they corrupt the output.
-	if (!process.stdout.isTTY) {
+	const terminal = terminalView()?.terminal;
+	if (!terminal && !process.stdout.isTTY) {
 		return false;
 	}
 	const encoded = Buffer.from(text).toString("base64");
 	if (encoded.length > MAX_OSC52_ENCODED_LENGTH) {
 		return false;
 	}
-	process.stdout.write(`\x1b]52;c;${encoded}\x07`);
+	(terminal ?? process.stdout).write(`\x1b]52;c;${encoded}\x07`);
 	return true;
 }
 

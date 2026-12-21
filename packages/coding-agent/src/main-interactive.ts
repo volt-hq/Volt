@@ -1,5 +1,4 @@
 import chalk from "chalk";
-import { createWorkerSpawnOptions } from "./cli/agent-options.ts";
 import type { Args } from "./cli/args.ts";
 import { askStartupWorkspaceRegistration } from "./cli/project-trust.ts";
 import {
@@ -14,6 +13,7 @@ import {
 } from "./cli/startup.ts";
 import { StartupTerminal, shouldRunFirstTimeSetup, showFirstTimeSetup } from "./cli/startup-ui.ts";
 import { resolveTuiStartupTarget, startupLooksUpStore } from "./cli/tui-startup.ts";
+import { createWorkerSpawnOptions } from "./cli/worker-options.ts";
 import { answerHostPrompt } from "./client/host-prompt.ts";
 import { resolveConversationProject } from "./core/project-trust.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
@@ -23,6 +23,7 @@ import { hasTrustRequiringProjectResources } from "./core/trust-manager.ts";
 import { DaemonConnector } from "./modes/interactive/daemon-connector.ts";
 import { InteractiveMode } from "./modes/interactive/interactive-mode.ts";
 import { programResumeToken } from "./modes/interactive/program-resume.ts";
+import { terminalView } from "./modes/interactive/terminal-view.ts";
 import { resolvePath } from "./utils/paths.ts";
 
 /**
@@ -42,11 +43,13 @@ export async function runInteractive(
 	resumeToken: string | undefined,
 ): Promise<void> {
 	const { cwd, agentDir, startupSettingsManager, requestedProfile } = context;
+	const view = terminalView();
 	if (shouldRunFirstTimeSetup()) {
 		await showFirstTimeSetup(startupSettingsManager);
 		time("firstTimeSetup");
 	}
-	const token = programResumeToken(resumeToken, process.env, agentDir);
+	view?.disconnected.throwIfAborted();
+	const token = programResumeToken(resumeToken, view?.env ?? process.env, agentDir);
 	const store = resolveSessionDir(parsed, startupSettingsManager);
 	// The daemon and its workers run elsewhere: a relative store is this directory's, as in-process.
 	const sessionDir = store === undefined ? undefined : resolvePath(store, cwd);
@@ -63,7 +66,7 @@ export async function runInteractive(
 		agentDir,
 		spawn: createWorkerSpawnOptions(parsed, {
 			cwd,
-			env: process.env,
+			env: view?.env ?? process.env,
 			...(requestedProfile === undefined ? {} : { profile: requestedProfile }),
 		}),
 		...(sessionDir === undefined ? {} : { sessionDir }),
@@ -103,6 +106,10 @@ export async function runInteractive(
 	});
 	if ("exit" in startup) {
 		await connector.dispose();
+		if (view) {
+			if (startup.message) view.terminal.write(`Error: ${startup.message}\r\n`);
+			return view.finish(startup.exit);
+		}
 		if (startup.message !== undefined) console.error(chalk.red(`Error: ${startup.message}`));
 		process.exitCode = startup.exit;
 		return;
@@ -120,7 +127,15 @@ export async function runInteractive(
 		projectTrusted,
 		profile: requestedProfile,
 	});
-	reportDiagnostics(collectSettingsDiagnostics(displaySettings, "interactive startup"));
+	const diagnostics = collectSettingsDiagnostics(displaySettings, "interactive startup");
+	if (view) {
+		for (const diagnostic of [
+			...collectSettingsDiagnostics(startupSettingsManager, "startup session lookup"),
+			...diagnostics,
+		]) {
+			view.terminal.write(`${diagnostic.type}: ${diagnostic.message}\r\n`);
+		}
+	} else reportDiagnostics(diagnostics);
 	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, displaySettings.getImageAutoResize());
 	const interactiveMode = new InteractiveMode(connector, {
 		// The TUI reads its own settings in the project its conversation starts in, then with the trust its worker decided.
@@ -141,7 +156,7 @@ export async function runInteractive(
 		verbose: parsed.verbose,
 		...(parsed.tuiMode !== undefined ? { tuiMode: parsed.tuiMode } : {}),
 	});
-	if (isTruthyEnvFlag(process.env.VOLT_STARTUP_BENCHMARK)) {
+	if (!view && isTruthyEnvFlag(process.env.VOLT_STARTUP_BENCHMARK)) {
 		// Startup ends once the TUI shows its conversation: attached to its worker, caught up with its log.
 		await interactiveMode.init();
 		time("interactiveMode.init");

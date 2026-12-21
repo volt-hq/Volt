@@ -181,6 +181,7 @@ export {
 	type RgbColor,
 	type TerminalColorScheme,
 } from "./terminal-colors.ts";
+export { withTerminalContext } from "./terminal-context.ts";
 // Terminal image support
 export {
 	allocateImageId,

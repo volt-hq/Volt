@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import esbuild from "esbuild";
 import postject from "postject";
+import { cliModelCatalog } from "./cli-model-catalog.mjs";
 import { smokeCodeMode } from "./code-mode-smoke.mjs";
 import { readPeCertificateTable, stripPeCertificateTable } from "./pe-certificate.mjs";
 import { brandWindowsExecutable, readWindowsVersionStrings } from "./windows-executable-branding.mjs";
@@ -619,6 +620,7 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 	assertRequiredFile(entryPoint);
 	const bundlePath = join(scratchDirectory, "volt.cjs");
 	const result = await esbuild.build({
+		plugins: [cliModelCatalog(true)],
 		absWorkingDir: repoRoot,
 		entryPoints: {
 			volt: entryPoint,
@@ -649,6 +651,21 @@ async function bundleStandalone(scratchDirectory, stageDirectory) {
 		external: ["@hansjm10/volt-iroh", "@hansjm10/volt-iroh/*", ...ALLOWED_EXTERNAL_PACKAGES],
 	});
 	assertExternalImports(result.metafile);
+
+	// V8 retains the entire SEA script. A single wide character in a dependency
+	// comment otherwise doubles its storage. Keep line and column offsets, and
+	// ask esbuild to prove that only comments changed before generating the cache.
+	const source = readFileSync(bundlePath, "utf8");
+	const narrow = source.replace(/[^\x00-\xff]/g, " ");
+	if (source !== narrow) {
+		const code = async (text) => (await esbuild.transform(text, {
+			target: "node22", legalComments: "none", minifyWhitespace: true, charset: "utf8",
+		})).code;
+		if ((await code(source)) !== (await code(narrow))) {
+			throw new Error("Wide characters in executable SEA code. Escape the literals at their source.");
+		}
+		writeFileSync(bundlePath, narrow);
+	}
 
 	const metafilePath = join(stageDirectory, "binary-metafile.json");
 	writeFileSync(metafilePath, `${JSON.stringify(result.metafile, null, 2)}\n`, { mode: 0o644 });

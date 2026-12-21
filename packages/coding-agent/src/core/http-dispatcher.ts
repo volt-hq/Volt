@@ -1,4 +1,7 @@
-import * as undici from "undici";
+import { createRequire } from "node:module";
+import type * as Undici from "undici";
+
+declare const __VOLT_STANDALONE__: boolean | undefined;
 
 export const DEFAULT_HTTP_IDLE_TIMEOUT_MS = 300_000;
 
@@ -46,11 +49,28 @@ export function applyHttpProxySettings(httpProxy: string | undefined): void {
 	process.env.HTTPS_PROXY ??= proxy;
 }
 
+/** Interactive clients can operate entirely over local IPC. Install the dispatcher on their first fetch. */
+export function deferHttpDispatcher(): void {
+	if (globalThis.fetch !== originalGlobalFetch) return;
+	const lazy: typeof fetch = async (input, init) => {
+		if (globalThis.fetch === lazy) configureHttpDispatcher();
+		return globalThis.fetch(input, init);
+	};
+	installedGlobalFetch = lazy;
+	globalThis.fetch = lazy;
+}
+
 export function configureHttpDispatcher(timeoutMs: number = DEFAULT_HTTP_IDLE_TIMEOUT_MS): void {
 	const normalizedTimeoutMs = parseHttpIdleTimeoutMs(timeoutMs);
 	if (normalizedTimeoutMs === undefined) {
 		throw new Error(`Invalid HTTP idle timeout: ${String(timeoutMs)}`);
 	}
+	// Some callers configure this synchronously before running third-party code.
+	const undici = (
+		typeof __VOLT_STANDALONE__ !== "undefined" && __VOLT_STANDALONE__
+			? require("undici")
+			: createRequire(import.meta.url)("undici")
+	) as typeof Undici;
 	undici.setGlobalDispatcher(
 		new undici.EnvHttpProxyAgent({
 			allowH2: false,

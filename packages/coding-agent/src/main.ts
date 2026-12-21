@@ -4,7 +4,7 @@ import { type Args, parseArgs } from "./cli/args.ts";
 import { collectSettingsDiagnostics, isTruthyEnvFlag, reportDiagnostics, type StartupContext } from "./cli/startup.ts";
 import { getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import type { ExtensionDefinition } from "./core/extensions/types.ts";
-import { applyHttpProxySettings, configureHttpDispatcher } from "./core/http-dispatcher.ts";
+import { applyHttpProxySettings, configureHttpDispatcher, deferHttpDispatcher } from "./core/http-dispatcher.ts";
 import { takeOverStdout } from "./core/output-guard.ts";
 import type { AppMode } from "./core/project-trust.ts";
 import { assertValidSessionId } from "./core/session-manager.ts";
@@ -148,7 +148,8 @@ export async function main(args: string[], options?: MainOptions) {
 		profile: commandProfileArgs.profile,
 	});
 	applyHttpProxySettings(bootstrapSettingsManager.getGlobalSettings().httpProxy);
-	configureHttpDispatcher();
+	if (args.length === 0 && process.stdin.isTTY && process.stdout.isTTY) deferHttpDispatcher();
+	else configureHttpDispatcher();
 
 	const commandRuntimeOptions = {
 		extensionFactories: options?.extensionFactories,
