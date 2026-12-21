@@ -60,19 +60,31 @@ function toolBody(tool: string, server: string, result: Args): UiNode[] {
 	return body;
 }
 
-/** A short page even for a large catalog: the remote presentation has a 16 KB budget. */
+/** A configured gateway limit can exceed even the remote normalizer's input budget. */
+function fitted(title: UiNodeStyledText, body: UiNode[], summary?: UiNode[]): ToolPresentation {
+	const presentation = presentationOf(title, { summary, body, showsDuration: true });
+	return fitPresentation(presentation, PRESENTATION_MAX_SERIALIZED_BYTES) ?? presentation;
+}
+
+function schemas(tool: unknown): UiNode[] {
+	if (!isRecord(tool)) return [];
+	const nodes: UiNode[] = [];
+	for (const key of ["inputSchema", "outputSchema"]) {
+		if (tool[key] !== undefined) nodes.push({ type: "code", key, code: `${key}: ${JSON.stringify(tool[key])}` });
+	}
+	return nodes;
+}
+
+/** One trimmable block lets each profile keep as many returned entries as fit. */
 function listing(entries: Args[], toolKey?: "tool" | "name"): UiNode[] {
-	const shown = entries.slice(0, 8);
-	const rows = shown.map((entry, index) => {
+	const rows = entries.map((entry) => {
 		const name = toolKey ? toolId(entry[toolKey]) : literal(stringArg(entry, "displayName", "name", "uri", "id"));
-		const detail = [serverName(entry.server), literal(entry.status ?? entry.risk)].filter(Boolean).join(" · ");
-		return textNode(`entry:${index}`, [
-			{ text: name },
-			...(detail ? [{ text: ` · ${detail}`, token: "muted" as const }] : []),
-		]);
+		const id = toolId(entry.id);
+		return [name, id !== name ? id : "", serverName(entry.server), literal(entry.status ?? entry.risk)]
+			.filter(Boolean)
+			.join(" · ");
 	});
-	if (entries.length > shown.length) rows.push(textNode("more", `… ${entries.length - shown.length} more`, "muted"));
-	return rows;
+	return rows.length ? [{ type: "code", key: "entries", code: rows.join("\n") }] : [];
 }
 
 function searchResult(result: Args, query: string): ToolPresentation {
@@ -101,7 +113,8 @@ function searchResult(result: Args, query: string): ToolPresentation {
 		);
 		if (!first) title = "Tool search incomplete";
 	}
-	return presentationOf(title, { body, showsDuration: true });
+	body.push(...schemas(result.selectedTool));
+	return fitted(title, body);
 }
 
 /** Unwrap only the matching block: hooks can append or replace text, and persistence can reorder details. */
@@ -109,7 +122,9 @@ function outputBlock(text: string, action: unknown, result: Args): string {
 	if (!text.startsWith("{")) return text;
 	try {
 		const parsed: unknown = JSON.parse(text);
-		if (isRecord(parsed) && isDeepStrictEqual(parsed, result)) {
+		// Remote sanitization rebuilds records with null prototypes, including nested records.
+		const comparable = Object.getPrototypeOf(result) === null ? structuredClone(result) : result;
+		if (isRecord(parsed) && isDeepStrictEqual(parsed, comparable)) {
 			if (action === "read_cache" && "value" in parsed) return JSON.stringify(parsed.value);
 			if (action === "disconnect" && isRecord(parsed.server)) return stringArg(parsed.server, "lastError") ?? "";
 			return stringArg(parsed, "content") ?? text;
@@ -131,8 +146,14 @@ function resultMessage(value: string, truncated = false): string {
 			if (isRecord(parsed.error)) return literal(parsed.error.message, 240);
 			return literal(stringArg(parsed, "error", "message"), 240);
 		} catch {
-			// A leading bracket alone is not evidence of truncated JSON (e.g. "[1/3] Compiling").
-			if (truncated || text !== content) return "";
+			if (text !== content) return "";
+			if (truncated) {
+				// A complete log tag can survive a later cut. Exclude JSON keys, nested values and scalar arrays.
+				const line = text.split("\n", 1)[0];
+				const prefix = line.slice(1).trimStart();
+				if (!line.includes(line[0] === "[" ? "]" : "}") || /^["[{}\]]/.test(prefix)) return "";
+				if (/^(?:true|false|null|-?\d[\d.eE+-]*)\s*(?:,|\]\s*$)/.test(prefix)) return "";
+			}
 			// The manager separates distinct text and structured blocks with a blank line.
 			const boundary = text.indexOf("\n\n");
 			if (boundary !== -1) return resultMessage(text.slice(0, boundary));
@@ -140,6 +161,20 @@ function resultMessage(value: string, truncated = false): string {
 	}
 	if (text === "(no MCP tool output)") return "";
 	return oneLine(text.split("\n", 1)[0], 240);
+}
+
+/** Cache positions are zero-based; show an inclusive range and the actual continuation token. */
+function cachePage(result: Args): UiNode | undefined {
+	const rows = Array.isArray(result.value);
+	const start = numberArg(result, rows ? "startOffset" : "startByte");
+	const total = numberArg(result, rows ? "totalItems" : "totalBytes");
+	const next = rows ? numberArg(result, "nextOffset") : stringArg(result, "nextCursor");
+	if (start === undefined || total === undefined || (start === 0 && next === undefined)) return undefined;
+	const unit = rows ? "Rows" : "Bytes";
+	const range =
+		start === total ? `0 ${unit.toLowerCase()} at offset ${start}` : `${unit} ${start + 1}–${next ?? total}`;
+	const more = next === undefined ? "" : ` · next ${rows ? "offset" : "cursor"} ${next}`;
+	return textNode("page", `${range} of ${total}${more}`, "muted");
 }
 
 /** Keep the literal payload in a trimmable block, including compact JSON longer than a terminal line. */
@@ -161,6 +196,11 @@ function presentOutput(
 	if (failure) summary.push(textNode("error", message || failure, "error"));
 	else if (message) summary.push(textNode("message", message, "muted"));
 	const body: UiNode[] = [];
+	const page = input.args.action === "read_cache" && !failure ? cachePage(result) : undefined;
+	if (page) {
+		summary.push(page);
+		if (output) body.push(page);
+	}
 	if (output && output !== message) {
 		// Fitting keeps at least part of the first line. Start with the data, not the gateway's label.
 		const code = callDetails ? output.replace(/^Structured content:\n(?=\{)/, "") : output;
@@ -172,9 +212,7 @@ function presentOutput(
 		summary.push(warning);
 		if (body.length) body.push(warning);
 	}
-	// A configured gateway limit can exceed even the remote normalizer's input budget.
-	const presentation = presentationOf(title, { summary, body, showsDuration: true });
-	return fitPresentation(presentation, PRESENTATION_MAX_SERIALIZED_BYTES) ?? presentation;
+	return fitted(title, body, summary);
 }
 
 /** The gateway call and the server's live progress item both identify the operation by server and tool. */
@@ -280,6 +318,20 @@ export const presentMcp: ToolPresenter = (input) => {
 			failure: "MCP disconnect failed",
 		});
 	}
+	if (action === "describe" && input.state === "done" && (isFailed(input) || result.status === "metadata_missing")) {
+		const target = [toolId(args.server ?? result.server).trim(), tool].filter(Boolean).join(".");
+		const label = oneLine(target);
+		const targetBody: UiNode[] = label === target ? [] : [{ type: "code", key: "target", code: target }];
+		if (isFailed(input)) {
+			return presentOutput(titleOf("MCP describe failed:", label), input, result, {
+				failure: "MCP request failed",
+				callDetails: targetBody,
+			});
+		}
+		const warning = warningNode("Connect to the server to refresh its tools.");
+		if (targetBody.length) targetBody.push(warning);
+		return fitted(titleOf("Tool information unavailable for", label), targetBody, [warning]);
+	}
 	if (isFailed(input)) {
 		const operation = literal(action).replaceAll("_", " ") || "request";
 		return presentOutput(`MCP ${operation} failed`, input, result, { failure: "MCP request failed" });
@@ -297,13 +349,10 @@ export const presentMcp: ToolPresenter = (input) => {
 	}
 	if (action === "search") return searchResult(result, literal(args.query));
 	if (action === "describe") {
-		if (result.status === "metadata_missing") {
-			return presentationOf(titleOf("Tool information unavailable for", server), {
-				summary: [warningNode("Connect to the server to refresh its tools.")],
-				showsDuration: true,
-			});
-		}
-		return presentationOf(title, { body: toolBody(tool, server, result), showsDuration: true });
+		const body = toolBody(tool, server, result);
+		// Over the gateway budget, the returned schemas are only a serialized preview.
+		if (truncationOf(result)) return presentOutput(title, input, result, { callDetails: body });
+		return fitted(title, [...body, ...schemas(result)]);
 	}
 	const catalog =
 		action === "status" ? "servers" : literal(action).match(/^list_(tools|servers|resources|prompts)$/)?.[1];
@@ -318,7 +367,7 @@ export const presentMcp: ToolPresenter = (input) => {
 			action === "status" && result.enabled === false
 				? "MCP is disabled"
 				: `Found ${count} ${server ? "" : "MCP "}${noun}`;
-		return presentationOf(server ? titleOf(`${heading} from`, server) : heading, { body, showsDuration: true });
+		return fitted(server ? titleOf(`${heading} from`, server) : heading, body);
 	}
 	return presentationOf(title, { showsDuration: true });
 };

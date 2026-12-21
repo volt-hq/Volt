@@ -328,8 +328,9 @@ describe("MCP support", () => {
 		tempDirs.push(tempDir);
 		const config = createTestConfig(tempDir);
 		const client = await createFakeFactory("ok").connect(config.servers.fake, {});
+		const diagnostic = "Transport close failed\nTimeout waiting for server";
 		client.close = async () => {
-			throw new Error("Transport close failed");
+			throw new Error(diagnostic);
 		};
 		const manager = new McpManager({
 			config,
@@ -345,9 +346,23 @@ describe("MCP support", () => {
 		const failed = await gateway.execute("close", args);
 		expect(failed.isError).toBe(true);
 		expect(failed.details.result).toMatchObject({
-			content: "Transport close failed",
-			truncation: { truncated: true },
+			content: diagnostic,
+			truncation: { truncated: true, returnedLines: 2, totalLines: 2 },
 		});
+		const { cache, truncation } = failed.details.result as {
+			cache: { id: string };
+			truncation: { totalBytes: number };
+		};
+		let cached = "";
+		let cursor: string | undefined;
+		do {
+			const read = await gateway.execute("read", { action: "read_cache", cacheId: cache.id, cursor });
+			const chunk = read.details.result as { content: string; nextCursor?: string };
+			cached += chunk.content;
+			cursor = chunk.nextCursor;
+		} while (cursor);
+		expect(JSON.parse(cached)).toMatchObject({ action: "disconnect", server: manager.getServer("fake") });
+		expect(Buffer.byteLength(cached)).toBe(truncation.totalBytes);
 		// The no-op close succeeds even though the supervisor retains lastError.
 		expect((await gateway.execute("again", args)).isError).not.toBe(true);
 		await manager.dispose();

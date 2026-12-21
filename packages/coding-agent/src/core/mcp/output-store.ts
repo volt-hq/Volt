@@ -219,18 +219,20 @@ export class McpOutputStore {
 
 		const hasContent = typeof record.content === "string";
 		const content = hasContent ? (record.content as string) : text;
+		// A failed close previews diagnostic lines, but the byte cursor reads the full server result.
+		const fullOutput = action === "disconnect" && record.server ? text : content;
 		let cache: McpCacheReference | undefined;
 		if (hasContent && typeof previousCache?.id === "string" && typeof previousCache.read === "string") {
 			cache = { id: previousCache.id, read: previousCache.read };
 		} else if (!previousTruncation?.truncated && record.cacheUnavailable !== true) {
 			try {
-				const id = this.write(content);
+				const id = this.write(fullOutput);
 				if (id) cache = { id, read: `mcp({"action":"read_cache","cacheId":"${id}"})` };
 			} catch {
 				// A full or unavailable cache must never force unbounded model output.
 			}
 		}
-		const totalBytes = previousTruncation?.totalBytes ?? byteLength(content);
+		const totalBytes = previousTruncation?.totalBytes ?? byteLength(fullOutput);
 		const totalLines = previousTruncation?.totalLines ?? lineCount(content);
 		const identity: Record<string, string> = {};
 		for (const key of ["risk", "server", "tool", "resourceUri", "prompt"]) {
