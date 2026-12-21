@@ -2,7 +2,9 @@
 import { deserialize, serialize } from "node:v8";
 import type { MessagePort } from "node:worker_threads";
 import type { ExecOptions } from "../exec.ts";
-import type { ExtensionContext, RegisteredCommand, ToolDefinition } from "./types.ts";
+import type { PanelRequest } from "./thread-panel.ts";
+import type { ReviewChannelRequest, ReviewStart, ReviewUpdate } from "./thread-review-types.ts";
+import type { ExtensionContext, RegisteredCommand, ReviewEngineOptions, ToolDefinition } from "./types.ts";
 
 export const THREAD_BUILTINS = new Set(["node:fs", "node:fs/promises", "node:path", "node:os", "node:child_process"]);
 export const THREAD_EVENTS = new Set([
@@ -28,14 +30,20 @@ export const THREAD_EVENTS = new Set([
 export interface ThreadCode {
 	readonly code: string;
 	readonly types: boolean;
+	readonly imports?: string[];
+	readonly mode?: "prompt-panel" | "review-engine";
 }
 
 export type ThreadRegistration =
+	| { kind: "review"; name: string; options: Omit<ReviewEngineOptions, "run">; callback: number }
 	| { kind: "event"; name: string; callback: number }
 	| { kind: "command"; options: Pick<RegisteredCommand, "name" | "description" | "remoteSafe">; callback: number }
 	| { kind: "tool"; options: Omit<ToolDefinition, "execute">; callback: number };
 
 export type ThreadRequest =
+	| PanelRequest
+	| ReviewStart
+	| ReviewChannelRequest
 	| { kind: "declare"; entry: string; compiled: ThreadCode; moduleId: number }
 	| { kind: "start"; entry: string; settings: unknown; compiled?: ThreadCode; moduleId?: number }
 	| {
@@ -45,10 +53,12 @@ export type ThreadRequest =
 			settings: unknown;
 			context: Pick<ExtensionContext, "cwd" | "mode" | "hasUI"> & { invokedBy?: unknown };
 			tool: boolean;
+			panelToken?: number;
 	  }
 	| { kind: "exec"; command: string; args: string[]; options: Omit<ExecOptions, "signal"> };
 
 export type ThreadUpdate =
+	| ReviewUpdate
 	| { kind: "panel"; args: Parameters<ExtensionContext["ui"]["setPanel"]> }
 	| { kind: "status"; args: Parameters<ExtensionContext["ui"]["setStatus"]> }
 	| { kind: "title"; args: Parameters<ExtensionContext["ui"]["setTitle"]> }
@@ -133,6 +143,12 @@ export class ThreadPort {
 
 	private send(frame: Frame): void {
 		if (this.closed) return;
+		if (frame.type === "request" && frame.request.kind === "review") {
+			const { port, ...rest } = frame.request;
+			if (!this.largeTransfers || serialize(rest).byteLength > MAX_TRANSFER) throw new Error("Invalid review start");
+			this.port.postMessage(frame, [port]);
+			return;
+		}
 		const encoded = serialize(frame);
 		if (encoded.byteLength > MAX_BYTES) {
 			if (!this.largeTransfers) throw new Error("Extension thread message exceeds 4 MiB");

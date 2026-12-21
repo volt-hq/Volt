@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import { compileFunction } from "node:vm";
 import { type MessagePort, parentPort } from "node:worker_threads";
 import type { ExecOptions } from "../exec.ts";
+import type { PromptPanel, TextPage } from "./thread-panel.ts";
 import {
 	THREAD_BUILTINS,
 	type ThreadCode,
@@ -12,10 +13,11 @@ import {
 	type ThreadRegistration,
 	type ThreadUpdate,
 } from "./thread-port.ts";
-import type { RegisteredCommand, ToolDefinition } from "./types.ts";
+import type { RegisteredCommand, ReviewEngineOptions, ToolDefinition } from "./types.ts";
 
 type Callback = (...args: unknown[]) => unknown;
 
+const reviewScope = new AsyncLocalStorage<{ load: (name: string) => unknown; settings: unknown }>();
 const factories = new Map<number, Callback>();
 
 /** Run precisely the bytes inspected by the compiler, with a fresh module namespace. */
@@ -33,10 +35,14 @@ async function evaluate(entry: string, compiled?: ThreadCode) {
 			throw new Error("Unsupported thread import");
 		};
 		result = {};
-		const execute = compileFunction(compiled.code, ["require", "exports", "__filename", "__dirname"], {
+		const execute = compileFunction(compiled.code, ["require", "exports", "__filename", "__dirname", "jitiImport"], {
 			filename: entry,
 		});
-		execute(resolve, result, entry, dirname(entry));
+		execute(resolve, result, entry, dirname(entry), async (name: string) => {
+			const scope = reviewScope.getStore();
+			if (!scope || compiled.mode !== "review-engine") throw new Error("Review module outside a run");
+			return scope.load(name);
+		});
 	} else {
 		delete load.cache[entry];
 		result = load(entry);
@@ -60,10 +66,14 @@ parentPort?.on("message", ({ port, typescript }: { port: MessagePort; typescript
 	}
 	const api = {
 		get settings() {
-			return settings;
+			return reviewScope.getStore()?.settings ?? settings;
 		},
 		on(name: string, handler: Callback) {
 			registrations.push({ kind: "event", name, callback: register(handler) });
+		},
+		registerReviewEngine(name: string, engine: ReviewEngineOptions) {
+			const { run, ...options } = engine;
+			registrations.push({ kind: "review", name, options, callback: register(run) });
 		},
 		registerCommand(name: string, options: RegisteredCommand) {
 			const { handler, ...metadata } = options;
@@ -85,7 +95,22 @@ parentPort?.on("message", ({ port, typescript }: { port: MessagePort; typescript
 		port,
 		(request, signal, update) =>
 			scope.run(signal, async () => {
-				if (request.kind === "exec") throw new Error("Unexpected extension request");
+				if (request.kind === "review") {
+					// Only a running engine needs repository tools, schemas and pass callbacks.
+					const { executeReview } = await import("./thread-review-worker.ts");
+					return executeReview(request, signal, update, async (load, ctx) =>
+						reviewScope.run({ load, settings: request.settings }, () => callbacks[request.callback](ctx)),
+					);
+				}
+				if (
+					request.kind === "exec" ||
+					request.kind === "history" ||
+					request.kind === "show" ||
+					request.kind === "file" ||
+					request.kind === "execute" ||
+					request.kind === "action"
+				)
+					throw new Error("Unexpected extension request");
 				if (request.kind === "declare") {
 					const { moduleId } = request;
 					const module = await evaluate(request.entry, request.compiled);
@@ -105,7 +130,30 @@ parentPort?.on("message", ({ port, typescript }: { port: MessagePort; typescript
 					loading = false;
 					return registrations;
 				}
+				const token = request.panelToken;
+				const promptPanel: PromptPanel | undefined =
+					token === undefined
+						? undefined
+						: {
+								async *userText() {
+									let prefix = "";
+									for (;;) {
+										const page = await channel.call<TextPage>({ kind: "history", token }, signal);
+										if (page.partial) {
+											prefix += page.text[0];
+											continue;
+										}
+										for (const text of page.text) {
+											yield prefix + text;
+											prefix = "";
+										}
+										if (!page.more) return;
+									}
+								},
+								show: (update) => channel.call<void>({ kind: "show", token, update }, signal),
+							};
 				const context = {
+					...(promptPanel && { promptPanel }),
 					...request.context,
 					signal,
 					ui: {

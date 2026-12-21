@@ -40,7 +40,8 @@ const VERDICT_SCHEMA = Type.Object({
 			priority: Type.Integer({
 				minimum: 0,
 				maximum: 3,
-				description: "0 blocker, 1 urgent, 2 wrong, stale, or missing behavior, 3 correct behavior that could be better",
+				description:
+					"0 blocker, 1 urgent, 2 wrong, stale, or missing behavior, 3 correct behavior that could be better",
 			}),
 			explanation: Type.String({ description: "The code facts you verified, the trigger, and the impact" }),
 			fix: Type.Optional(Type.String({ description: "Concise suggested fix" })),
@@ -112,10 +113,14 @@ function patchBytes(target: SwarmSetup["target"], hunkIds: readonly string[]): n
 }
 
 /** The whole diff when small (more context); otherwise only the hunks of the cluster's files. Delivered through `pass`. */
-function verifierDiff(setup: SwarmSetup, pass: ReviewEnginePass, cluster: Cluster): { diff: string; notes: string[] } {
+async function verifierDiff(
+	setup: SwarmSetup,
+	pass: ReviewEnginePass,
+	cluster: Cluster,
+): Promise<{ diff: string; notes: string[] }> {
 	const { target } = setup;
 	if (patchBytes(target, target.hunkIds) <= FULL_DIFF_FOR_VERIFIERS) {
-		return { diff: pass.diff(target.hunkIds, FULL_DIFF_FOR_VERIFIERS * 2).text, notes: [] };
+		return { diff: (await pass.diff(target.hunkIds, FULL_DIFF_FOR_VERIFIERS * 2)).text, notes: [] };
 	}
 	const files = [...new Set(cluster.candidates.map((candidate) => candidate.file))];
 	const ids: string[] = [];
@@ -124,15 +129,15 @@ function verifierDiff(setup: SwarmSetup, pass: ReviewEnginePass, cluster: Cluste
 		if (patchBytes(target, [...ids, ...fileIds]) <= CLUSTER_DIFF_BUDGET) ids.push(...fileIds);
 	}
 	return {
-		diff: pass.diff(ids, CLUSTER_DIFF_BUDGET + 64 * 1024).text,
+		diff: (await pass.diff(ids, CLUSTER_DIFF_BUDGET + 64 * 1024)).text,
 		notes: [
 			"Only the diff of the files these claims cite is shown; the changed-files list above covers the whole change. Read other files, use read_base for previous versions, and page any other diff with review_diff, as needed.",
 		],
 	};
 }
 
-function verifierPrompt(setup: SwarmSetup, pass: ReviewEnginePass, cluster: Cluster): string {
-	const { diff, notes } = verifierDiff(setup, pass, cluster);
+async function verifierPrompt(setup: SwarmSetup, pass: ReviewEnginePass, cluster: Cluster): Promise<string> {
+	const { diff, notes } = await verifierDiff(setup, pass, cluster);
 	const lines = [
 		changeSection(setup.target, diff, notes),
 		"",
@@ -231,7 +236,7 @@ export async function verifyClusters(setup: SwarmSetup, state: SwarmState): Prom
 					verdict = value;
 				}),
 				hasReport: () => verdict !== undefined,
-				prompt: verifierPrompt(setup, hostPass, cluster),
+				prompt: await verifierPrompt(setup, hostPass, cluster),
 				hostTools: hostPass.tools(),
 				onEvent: (event) => recordCommand(state, pending, event),
 				wrapUpMessage: VERIFIER_WRAP_UP,

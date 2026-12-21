@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import { isBundledCli, isStandaloneBinary } from "../../config.ts";
@@ -50,13 +51,13 @@ function start(): Worker {
 	return compiler;
 }
 
-async function compile(filename: string, packaged: boolean) {
+async function compile(filename: string, packaged: boolean, dependency = false) {
 	const stat = statSync(filename);
 	if (!stat.isFile() || stat.size > 256 * 1024) return;
 	const source = readFileSync(filename, "utf8");
 	if (source.length > 256 * 1024) return;
 	const id = createHash("sha256")
-		.update(JSON.stringify([filename, packaged, source]))
+		.update(JSON.stringify([filename, packaged, dependency, source]))
 		.digest("hex");
 	let task = cache.get(id);
 	if (!task) {
@@ -80,7 +81,7 @@ async function compile(filename: string, packaged: boolean) {
 				}
 			}
 		}
-		compiler.postMessage({ id, filename, source, packaged });
+		compiler.postMessage({ id, filename, source, packaged, dependency });
 	}
 	const compiled = await task;
 	if (compiled) return { compiled, id };
@@ -91,6 +92,7 @@ export interface ThreadSource {
 	readonly pkg?: PackageExtension;
 	readonly compiled?: ThreadCode;
 	readonly id?: string;
+	readonly modules?: ReadonlyMap<string, string>;
 }
 
 /** Only the inspected snapshot may run. Re-read package metadata and source on each admission. */
@@ -102,5 +104,26 @@ export async function inspectThreadSource(path: string, installed: boolean): Pro
 	if (pkg?.thread && /\.[cm]?js$/.test(entryPath)) return { pkg, entryPath };
 	if (installed || !entryPath.endsWith(".ts")) return;
 	const result = await compile(entryPath, !!pkg);
-	if (result) return { pkg, entryPath, ...result };
+	if (!result) return;
+	if (result.compiled.mode !== "review-engine") return { pkg, entryPath, ...result };
+	// Only flat sibling imports are admitted. Snapshot all dependencies, but do not ship them to idle threads.
+	const root = dirname(entryPath);
+	const modules = new Map<string, string>();
+	const hash = createHash("sha256").update(result.id);
+	let bytes = 0;
+	const visit = async (name: string, depth: number): Promise<void> => {
+		if (modules.has(name)) return;
+		if (depth > 12 || modules.size >= 32) throw new Error("Review module graph too large");
+		const filename = join(root, name);
+		if (realpathSync(filename) !== filename) throw new Error("Expected a direct review module");
+		const child = await compile(filename, false, true);
+		if (!child) throw new Error("Unsupported review module");
+		bytes += Buffer.byteLength(child.compiled.code);
+		if (bytes > 1024 * 1024) throw new Error("Review module graph too large");
+		hash.update(child.id);
+		modules.set(name, child.compiled.code);
+		for (const item of child.compiled.imports ?? []) await visit(item, depth + 1);
+	};
+	for (const name of result.compiled.imports ?? []) await visit(name, 1);
+	return { pkg, entryPath, compiled: result.compiled, id: hash.digest("hex"), modules };
 }

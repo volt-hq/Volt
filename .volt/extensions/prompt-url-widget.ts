@@ -4,6 +4,11 @@ import { resolve } from "node:path";
 import { defineManifest, type ExtensionAPI, type ExtensionContext } from "@hansjm10/volt-coding-agent";
 import type { UiNode } from "@hansjm10/volt-protocol";
 
+import type { PromptPanel } from "../../packages/coding-agent/src/core/extensions/thread-panel.ts";
+
+export const threadMode = "prompt-panel";
+type PanelContext = ExtensionContext & { promptPanel?: PromptPanel };
+
 const PR_PROMPT_PATTERN = /^\s*You are given one or more GitHub PR URLs:\s*(\S+)/im;
 const ISSUE_PROMPT_PATTERN = /^\s*Analyze GitHub issue\(s\):\s*(\S+)/im;
 const ADVISORY_PROMPT_PATTERN = /^\s*Update a GitHub security advisory for publication:\s*(\S+)/im;
@@ -79,10 +84,7 @@ function parseAdvisoryUrl(value: string): AdvisoryRef | undefined {
 
 function unquoteYamlValue(value: string): string {
 	const trimmed = value.trim();
-	if (
-		(trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-		(trimmed.startsWith("'") && trimmed.endsWith("'"))
-	) {
+	if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
 		return trimmed.slice(1, -1);
 	}
 	return trimmed;
@@ -114,15 +116,21 @@ function formatAdvisoryDetail(advisory: GitHubAdvisoryMetadata): string | undefi
 	return parts.length > 0 ? parts.join(" · ") : undefined;
 }
 
-async function fetchAdvisoryMetadata(volt: ExtensionAPI, cwd: string, target: string): Promise<GhMetadata | undefined> {
+async function fetchAdvisoryMetadata(
+	volt: ExtensionAPI,
+	cwd: string,
+	target: string,
+	signal: AbortSignal,
+): Promise<GhMetadata | undefined> {
 	const advisoryRef = parseAdvisoryUrl(target) ?? (await readAdvisoryRefFromDraft(cwd, target));
 	if (!advisoryRef) return undefined;
 
 	try {
-		const result = await volt.exec("gh", [
-			"api",
-			`repos/${advisoryRef.owner}/${advisoryRef.repo}/security-advisories/${advisoryRef.ghsaId}`,
-		]);
+		const result = await volt.exec(
+			"gh",
+			["api", `repos/${advisoryRef.owner}/${advisoryRef.repo}/security-advisories/${advisoryRef.ghsaId}`],
+			{ signal },
+		);
 		if (result.code !== 0 || !result.stdout) return { displayUrl: advisoryRef.url };
 		const advisory = JSON.parse(result.stdout) as GitHubAdvisoryMetadata;
 		return {
@@ -140,9 +148,10 @@ async function fetchGhMetadata(
 	kind: PromptMatch["kind"],
 	target: string,
 	cwd: string,
+	signal: AbortSignal,
 ): Promise<GhMetadata | undefined> {
 	if (kind === "advisory") {
-		return fetchAdvisoryMetadata(volt, cwd, target);
+		return fetchAdvisoryMetadata(volt, cwd, target, signal);
 	}
 
 	const args =
@@ -151,7 +160,7 @@ async function fetchGhMetadata(
 			: ["issue", "view", target, "--json", "title,author"];
 
 	try {
-		const result = await volt.exec("gh", args);
+		const result = await volt.exec("gh", args, { signal });
 		if (result.code !== 0 || !result.stdout) return undefined;
 		return JSON.parse(result.stdout) as GhMetadata;
 	} catch {
@@ -178,92 +187,84 @@ export const manifest = defineManifest({
 
 export default function promptUrlWidgetExtension(volt: ExtensionAPI) {
 	/** The linked pull request, issue, or advisory as a card above the editor: its title, author or detail, and URL. */
-	const showPanel = (ctx: ExtensionContext, match: PromptMatch, metadata?: GhMetadata) => {
+	const showPanel = async (ctx: PanelContext, match: PromptMatch, metadata?: GhMetadata) => {
 		const displayTarget = metadata?.displayUrl ?? match.target;
 		const detailText = metadata?.detail ?? formatAuthor(metadata?.author);
 		const lines: UiNode[] = [];
 		if (detailText) lines.push({ type: "text", key: "detail", text: detailText, token: "muted" });
 		lines.push({ type: "text", key: "url", text: displayTarget, token: "muted" });
-		ctx.ui.setPanel("prompt-url", {
-			node: {
-				type: "card",
-				title: [{ text: metadata?.title ?? displayTarget, token: "accent" }],
-				badges: [{ label: getPromptLabel(match.kind) }],
-				sections: [{ key: "link", children: lines }],
-			},
-		});
-	};
-
-	const applySessionName = (ctx: ExtensionContext, match: PromptMatch, metadata?: GhMetadata) => {
+		const node: UiNode = {
+			type: "card",
+			title: [{ text: metadata?.title ?? displayTarget, token: "accent" }],
+			badges: [{ label: getPromptLabel(match.kind) }],
+			sections: [{ key: "link", children: lines }],
+		};
 		const label = getPromptLabel(match.kind);
-		const displayTarget = metadata?.displayUrl ?? match.target;
 		const trimmedTitle = metadata?.title?.trim();
 		const fallbackName = `${label}: ${match.target}`;
 		const desiredFallbackName = `${label}: ${displayTarget}`;
 		const desiredName = trimmedTitle ? `${label}: ${trimmedTitle} (${displayTarget})` : desiredFallbackName;
-		const currentName = volt.getSessionName()?.trim();
-		if (!currentName) {
-			volt.setSessionName(desiredName);
+		const replace = [match.target, fallbackName, desiredFallbackName];
+		if (ctx.promptPanel) {
+			await ctx.promptPanel.show({ key: "prompt-url", panel: { node }, name: { value: desiredName, replace } });
 			return;
 		}
-		if (currentName === match.target || currentName === fallbackName || currentName === desiredFallbackName) {
-			volt.setSessionName(desiredName);
-		}
+		ctx.ui.setPanel("prompt-url", { node });
+		const currentName = volt.getSessionName()?.trim();
+		if (!currentName || replace.includes(currentName)) await volt.setSessionName(desiredName);
 	};
 
-	const updatePromptContext = (ctx: ExtensionContext, match: PromptMatch) => {
-		showPanel(ctx, match);
-		applySessionName(ctx, match);
-		void fetchGhMetadata(volt, match.kind, match.target, ctx.cwd).then((meta) => {
-			showPanel(ctx, match, meta);
-			applySessionName(ctx, match, meta);
-		});
+	let lookup: AbortController | undefined;
+	const updatePromptContext = async (ctx: PanelContext, match: PromptMatch) => {
+		lookup?.abort();
+		const owner = new AbortController();
+		lookup = owner;
+		const signal = ctx.signal ? AbortSignal.any([owner.signal, ctx.signal]) : owner.signal;
+		await showPanel(ctx, match);
+		if (signal.aborted) return;
+		void fetchGhMetadata(volt, match.kind, match.target, ctx.cwd, signal)
+			.then(async (meta) => {
+				if (meta && !signal.aborted && lookup === owner) await showPanel(ctx, match, meta);
+			})
+			.catch(() => {
+				/* The panel may have retired while gh was running. */
+			});
 	};
 
 	volt.on("before_agent_start", async (event, ctx) => {
 		if (!ctx.hasUI) return;
 		const match = extractPromptMatch(event.prompt);
-		if (!match) {
-			return;
-		}
-
-		updatePromptContext(ctx, match);
+		if (match) await updatePromptContext(ctx, match);
 	});
 
-	const getUserText = (content: string | { type: string; text?: string }[] | undefined): string => {
-		if (!content) return "";
-		if (typeof content === "string") return content;
-		return (
-			content
-				.filter((block): block is { type: "text"; text: string } => block.type === "text")
-				.map((block) => block.text)
-				.join("\n") ?? ""
-		);
-	};
-
-	const rebuildFromSession = (ctx: ExtensionContext) => {
-		if (!ctx.hasUI) return;
-
-		const entries = ctx.sessionManager.getEntries();
-		const lastMatch = [...entries].reverse().find((entry) => {
-			if (entry.type !== "message" || entry.message.role !== "user") return false;
-			const text = getUserText(entry.message.content);
-			return !!extractPromptMatch(text);
-		});
-
-		const content =
-			lastMatch?.type === "message" && lastMatch.message.role === "user" ? lastMatch.message.content : undefined;
-		const text = getUserText(content);
-		const match = text ? extractPromptMatch(text) : undefined;
-		if (!match) {
-			ctx.ui.setPanel("prompt-url", undefined);
+	async function* userText(ctx: PanelContext) {
+		if (ctx.promptPanel) {
+			yield* ctx.promptPanel.userText();
 			return;
 		}
-
-		updatePromptContext(ctx, match);
-	};
+		const entries = ctx.sessionManager.getEntries();
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const entry = entries[i];
+			if (entry.type !== "message" || entry.message.role !== "user") continue;
+			const { content } = entry.message;
+			yield typeof content === "string"
+				? content
+				: content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+		}
+	}
 
 	volt.on("session_start", async (_event, ctx) => {
-		rebuildFromSession(ctx);
+		lookup?.abort();
+		if (!ctx.hasUI) return;
+		const initial = lookup;
+		for await (const text of userText(ctx)) {
+			if (lookup !== initial) return;
+			const match = extractPromptMatch(text);
+			if (match) return updatePromptContext(ctx, match);
+		}
+		if (initial === lookup) ctx.ui.setPanel("prompt-url", undefined);
+	});
+	volt.on("session_shutdown", () => {
+		lookup?.abort();
 	});
 }

@@ -320,13 +320,161 @@ function inspect(program: Path, packaged: boolean): boolean {
 	return types;
 }
 
+// Explicitly authored modules have a private, narrower contract. Never infer it from a path or id.
+const reviewSdk = new Set([
+	"defineTool",
+	"getAgentDir",
+	"SettingsManager",
+	"loadProjectContextFiles",
+	"createAgentSession",
+	"createExtensionRuntime",
+	"SessionManager",
+	"createReadToolDefinition",
+	"createFindToolDefinition",
+	"createGrepToolDefinition",
+	"createLsToolDefinition",
+	"DEFAULT_MAX_BYTES",
+	"DEFAULT_MAX_LINES",
+	"truncateHead",
+	"normalizeReviewPath",
+	"reviewPathFromUtf8",
+	"reviewPathToUtf8",
+]);
+
+function explicitMode(program: Path): ThreadCode["mode"] {
+	for (const stmt of children(program, "body")) {
+		if (stmt.node.type !== "ExportNamedDeclaration") continue;
+		const decl = stmt.get("declaration");
+		if (decl.node?.type !== "VariableDeclaration" || decl.node.kind !== "const") continue;
+		for (const entry of children(decl, "declarations")) {
+			if (entry.get("id").node.name !== "threadMode") continue;
+			const mode = entry.get("init").node.value;
+			check(mode === "prompt-panel" || mode === "review-engine");
+			return mode;
+		}
+	}
+}
+
+function inspectExplicit(program: Path, mode: ThreadCode["mode"], dependency: boolean): string[] {
+	const imports = new Set<string>();
+	let manifest = false;
+	let factory = false;
+	const sibling = (value: unknown) => {
+		check(typeof value === "string" && /^\.\/[a-zA-Z0-9_-]+\.ts$/.test(value));
+		imports.add(value);
+	};
+	for (const stmt of children(program, "body")) {
+		if (stmt.node.type === "ImportDeclaration") {
+			if (stmt.node.importKind === "type") continue;
+			const source = stmt.get("source").node.value;
+			check(typeof source === "string");
+			if (dependency && source.startsWith(".")) {
+				sibling(source);
+				continue;
+			}
+			if (THREAD_BUILTINS.has(source) || (dependency && ["node:url", "node:crypto"].includes(source))) continue;
+			const specs = children(stmt, "specifiers");
+			check(specs.length);
+			for (const spec of specs) {
+				if (spec.node.importKind === "type") continue;
+				check(spec.node.type === "ImportSpecifier");
+				const name = spec.get("imported").node.name;
+				check(
+					name &&
+						(source === "@hansjm10/volt-coding-agent"
+							? dependency
+								? reviewSdk.has(name)
+								: name === "defineManifest"
+							: dependency &&
+								((source === "typebox" && name === "Type") ||
+									(source === "@hansjm10/volt-ai" && name === "StringEnum"))),
+				);
+			}
+		}
+		if (stmt.node.type === "ExportNamedDeclaration") {
+			const decl = stmt.get("declaration");
+			check(decl.node);
+			if (decl.node.type === "VariableDeclaration" && decl.node.kind === "const") {
+				for (const item of children(decl, "declarations")) {
+					if (item.get("id").node.name === "manifest") manifest = true;
+				}
+			}
+		}
+		if (!dependency && stmt.node.type === "ExportDefaultDeclaration") {
+			const fn = stmt.get("declaration");
+			check(fn.node.type === "FunctionDeclaration");
+			const params = children(fn, "params");
+			check(params.length === 1);
+			for (const ref of references(params[0])) {
+				// Panel helpers can capture the limited API to run background lookups.
+				if (mode === "prompt-panel" && ref.parentPath.node.type === "CallExpression") {
+					check(ref.parentPath.get("callee").node !== ref.node);
+					continue;
+				}
+				const method = member(ref);
+				if (mode === "review-engine" && method === "settings") continue;
+				const call = callOf(ref.parentPath);
+				if (mode === "prompt-panel" && ["exec", "getSessionName", "setSessionName"].includes(method)) continue;
+				check(call.parentPath.parentPath.node === fn.get("body").node);
+				const args = children(call, "arguments");
+				check(args.length === 2 && args[0].node.type === "StringLiteral");
+				if (mode === "prompt-panel")
+					check(
+						method === "on" &&
+							["session_start", "session_shutdown", "before_agent_start"].includes(String(args[0].node.value)),
+					);
+				else check(method === "registerReviewEngine" && args[1].node.type === "ObjectExpression");
+			}
+			factory = true;
+		}
+	}
+	check(dependency || (manifest && factory));
+	program.traverse({
+		enter(path) {
+			const { type, name } = path.node;
+			check(
+				![
+					"ExportAllDeclaration",
+					"ImportExpression",
+					"MetaProperty",
+					"TSImportEqualsDeclaration",
+					"Decorator",
+				].includes(type),
+			);
+			if (type === "Identifier" && name === "require" && path.isReferencedIdentifier()) check(false);
+			if (type === "Import") {
+				check(!dependency && mode === "review-engine" && path.getFunctionParent());
+				const args = children(callOf(path), "arguments");
+				check(args.length === 1);
+				sibling(args[0].node.value);
+			}
+		},
+	});
+	if (mode === "review-engine" && !dependency) check(imports.size === 1);
+	return [...imports];
+}
+
 const compiler = createJiti(process.execPath, { fsCache: false, moduleCache: false, tryNative: false });
 parentPort?.on(
 	"message",
-	({ id, filename, source, packaged }: { id: string; filename: string; source: string; packaged: boolean }) => {
+	({
+		id,
+		filename,
+		source,
+		packaged,
+		dependency,
+	}: {
+		dependency: boolean;
+		id: string;
+		filename: string;
+		source: string;
+		packaged: boolean;
+	}) => {
 		let result: ThreadCode | undefined;
 		try {
 			let types: boolean | undefined;
+			let mode: ThreadCode["mode"];
+			let imports: string[] | undefined;
 			const code = compiler.transform({
 				filename,
 				source,
@@ -337,14 +485,18 @@ parentPort?.on(
 					plugins: [
 						() => ({
 							pre(file: { path: Path }) {
-								types = inspect(file.path, packaged);
+								mode = dependency ? undefined : explicitMode(file.path);
+								if (mode || dependency) {
+									imports = inspectExplicit(file.path, mode, dependency);
+									types = false;
+								} else types = inspect(file.path, packaged);
 							},
 						}),
 					],
 				},
 			});
 			if (types !== undefined && code && code.length < 512 * 1024 && !code.includes("__JITI_ERROR__"))
-				result = { code, types };
+				result = { code, types, mode, imports };
 		} catch {
 			// Syntax or analysis failures stay on the ordinary loader, which owns diagnostics.
 		}
