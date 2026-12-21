@@ -11,6 +11,7 @@ import {
 import { type RpcGitContext, RpcGitContextSchema } from "../src/git-context.ts";
 import { INTENT_SCHEMAS, IntentPresentationSchema } from "../src/intents.ts";
 import { RpcPlanningStateSchema } from "../src/planning.ts";
+import { RpcIssueListItemSchema } from "../src/pr-review.ts";
 import { RpcEpochMillisecondsSchema } from "../src/primitives.ts";
 import {
 	RpcReviewAcknowledgmentResponseSchema,
@@ -121,6 +122,24 @@ describe("shared schemas", () => {
 		expect(check(RpcGitContextSchema, { ...gitContext, head: { kind: "detached", oid: "not-an-object-id" } })).toBe(
 			false,
 		);
+	});
+
+	test("issue labels require a display name and accept only an optional six-digit RGB color", () => {
+		const issue = { number: 1, title: "Issue", url: "https://github.com/owner/repo/issues/1" };
+		const validator = Compile(RpcIssueListItemSchema);
+		expect(validator.Check({ ...issue, labels: [{ name: "bug", color: "00BfFF" }, { name: "triage" }] })).toBe(true);
+		for (const label of [
+			"bug",
+			{ color: "abcdef" },
+			{ name: "x".repeat(129) },
+			{ name: "bug", description: "extra" },
+			{ name: "bug", color: "#abcdef" },
+			{ name: "bug", color: "abc" },
+			{ name: "bug", color: "abcdeg" },
+			{ name: "bug", color: "abcdef\n" },
+		]) {
+			expect(validator.Check({ ...issue, labels: [label] }), JSON.stringify(label)).toBe(false);
+		}
 	});
 
 	test("planning state is a complete phase-consistent snapshot", () => {

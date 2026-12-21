@@ -57,7 +57,7 @@ const listed: CodeHostOpenIssueListResult = {
 			url: "https://github.com/owner/project/issues/336",
 			author: "octocat",
 			updatedAt: 1_795_168_800_000,
-			labels: ["bug", "area:chat"],
+			labels: [{ name: "bug", color: "d73a4a" }, { name: "area:chat" }],
 			assignees: ["octocat"],
 			commentCount: 4,
 			viewerIsAuthor: true,

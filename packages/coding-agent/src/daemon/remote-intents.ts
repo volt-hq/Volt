@@ -53,6 +53,7 @@ import {
 } from "@hansjm10/volt-protocol";
 import type { Static } from "typebox";
 import { Compile } from "typebox/compile";
+import { issueLabel } from "../core/code-host/issue-label.ts";
 import {
 	type ExtensionInventory,
 	remoteExtensionInventoryView,
@@ -281,7 +282,7 @@ function issueListItem(item: IssueListItem): IssueListItem {
 		url: item.url,
 		...(item.author === undefined ? {} : { author: item.author }),
 		...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
-		...(item.labels === undefined ? {} : { labels: [...item.labels] }),
+		...(item.labels === undefined ? {} : { labels: item.labels.map(({ name, color }) => issueLabel(name, color)) }),
 		...(item.assignees === undefined ? {} : { assignees: [...item.assignees] }),
 		...(item.commentCount === undefined ? {} : { commentCount: item.commentCount }),
 		...(item.viewerIsAuthor === undefined ? {} : { viewerIsAuthor: item.viewerIsAuthor }),

@@ -1321,7 +1321,7 @@ describe("remote intent services over protocol frames", () => {
 				url: ISSUE_URL,
 				author: "octocat",
 				updatedAt: 1_795_168_800_000,
-				labels: ["bug", "area:chat"],
+				labels: [{ name: "bug", color: "d73a4a" }, { name: "area:chat" }],
 				assignees: ["octocat", "hubot"],
 				commentCount: 4,
 				viewerIsAuthor: false,
@@ -1363,15 +1363,24 @@ describe("remote intent services over protocol frames", () => {
 						codeHost: { ...codeHost, canonicalId: "github:github.com/volt-hq/volt" },
 						// What the account may do with pull requests is not part of an issue list.
 						viewer: { ...answer.viewer, canMerge: true, token: "secret" },
-						issues: answer.issues.map((issue) => ({ ...issue, body: "secret", bodyText: "secret" })),
+						issues: answer.issues.map((issue) => ({
+							...issue,
+							body: "secret",
+							bodyText: "secret",
+							labels: issue.labels?.map(({ name, color }) => ({
+								name,
+								color: color ?? "#bad",
+								description: "secret",
+							})),
+						})),
 					}) as IssueListResponse,
 				async () => ({ ...answer, workspaceName: "other" }),
 				async () => ({ ...answer, issues: [{ ...item, url: "http://insecure.example/issue" }] }),
 				async () => ({ ...answer, issues: [{ ...item, title: "bell\u0007" }] }),
-				async () => ({ ...answer, issues: [{ ...item, labels: ["line\nbreak"] }] }),
+				async () => ({ ...answer, issues: [{ ...item, labels: [{ name: "line\nbreak" }] }] }),
 				async () => ({
 					...answer,
-					issues: [{ ...item, labels: Array.from({ length: 21 }, (_, index) => `label-${index}`) }],
+					issues: [{ ...item, labels: Array.from({ length: 21 }, (_, index) => ({ name: `label-${index}` })) }],
 				}),
 				async () => ({
 					...answer,

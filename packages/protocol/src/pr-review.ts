@@ -281,6 +281,14 @@ export const RpcListPullRequestsResponseSchema = Type.Object(
 	{ additionalProperties: false },
 );
 export const RpcIssueListRequestSchema = Type.Object(repositorySource, sourceOptions);
+const issueLabel = Type.Object(
+	{
+		name: displayText(128),
+		/** The repository's RGB color, without a leading `#`. */
+		color: Type.Optional(Type.String({ minLength: 6, maxLength: 6, pattern: "^[0-9a-fA-F]{6}$" })),
+	},
+	{ additionalProperties: false },
+);
 export const RpcIssueListItemSchema = Type.Object(
 	{
 		number: Type.Integer({ minimum: 1, maximum: 2147483647 }),
@@ -289,8 +297,8 @@ export const RpcIssueListItemSchema = Type.Object(
 		/** The author's login on the code host. */
 		author: Type.Optional(displayText(256)),
 		updatedAt: Type.Optional(RpcEpochMillisecondsSchema),
-		/** Its labels' names, as the code host orders them. */
-		labels: Type.Optional(Type.Array(displayText(128), { maxItems: ISSUE_LABEL_MAX_ITEMS })),
+		/** Its labels, as the code host orders them. */
+		labels: Type.Optional(Type.Array(issueLabel, { maxItems: ISSUE_LABEL_MAX_ITEMS })),
 		/** The logins it is assigned to. */
 		assignees: Type.Optional(Type.Array(displayText(256), { maxItems: ISSUE_ASSIGNEE_MAX_ITEMS })),
 		commentCount: Type.Optional(RpcSafeNonNegativeIntegerSchema),
