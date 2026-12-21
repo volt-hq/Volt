@@ -6,7 +6,7 @@
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@hansjm10/volt-ai";
 import type { LiveItem } from "@hansjm10/volt-protocol";
 import { emptyLiveFold, foldLiveItems, HOST_NOTICE_SOURCE, liveStreamingItems } from "@hansjm10/volt-protocol";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { feedLiveState } from "../../src/core/host/live-feed.ts";
 import type { LiveUpdate } from "../../src/core/host/live-state.ts";
@@ -14,6 +14,7 @@ import { intentRegistry, intentStateOf, LOCAL_INTENT_PROFILE } from "../../src/c
 import { liveIntentAvailability } from "../../src/core/protocol/intents/state.ts";
 import { localProfile } from "../../src/core/protocol/profiles.ts";
 import { conversationProjectionSource, projectEntry } from "../../src/core/protocol/projection/entries.ts";
+import { PRESENTATION_COALESCE_MS } from "../../src/core/ui/presentation-state.ts";
 import { createHarness, type Harness } from "../suite/harness.ts";
 
 describe("live feed", () => {
@@ -128,20 +129,30 @@ describe("live feed", () => {
 		feed.close();
 	});
 
-	it("shows a gateway call and its server progress in one row until the gateway finishes", async () => {
+	it.each(["", " \t"])("keeps gateway progress in one row with argument padding %j", async (padding) => {
 		const { harness, feed } = await feedHarness();
 		const emit = (event: AgentSessionEvent): void =>
 			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
 		const target = { server: "mobilebuildmcp", tool: "build_run_sim" };
 		const gateway = { toolCallId: "gateway", toolName: "mcp" };
 		const call = { ...target, id: "c1", timestamp: new Date(0).toISOString(), risk: "write" as const };
-		emit({ type: "tool_execution_start", ...gateway, args: { action: "call", ...target } });
+		const args = { action: "call", server: target.server + padding, tool: padding + target.tool };
+		emit({ type: "tool_execution_start", ...gateway, args });
 		emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
 		const tools = () => harness.session.liveState.snapshot().tools;
 		expect([...tools().keys()]).toEqual([gateway.toolCallId]);
 		expect(tools().get(gateway.toolCallId)?.presentation?.title).toBe("Building and launching app");
-		emit({ type: "mcp_call_update", call, progress: { progress: 1, total: 3, message: "Compiling" } });
-		expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: "Compiling" }]);
+		vi.useFakeTimers();
+		try {
+			emit({ type: "mcp_call_update", call, progress: { progress: 1, total: 3, message: "Compiling" } });
+			expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: "Compiling" }]);
+			vi.advanceTimersByTime(PRESENTATION_COALESCE_MS);
+			expect(tools().get(gateway.toolCallId)?.presentation?.summary).toMatchObject([
+				{ type: "progress", kind: "determinate", value: 1, max: 3, label: "Compiling" },
+			]);
+		} finally {
+			vi.useRealTimers();
+		}
 		emit({ type: "mcp_call_end", call: { ...call, status: "completed" } });
 		expect(tools().get(gateway.toolCallId)?.ended).toBe(false);
 		emit({

@@ -345,8 +345,10 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 					if (
 						item.toolName === "mcp" &&
 						item.args?.action === "call" &&
-						item.args.server === event.call.server &&
-						item.args.tool === event.call.tool
+						typeof item.args.server === "string" &&
+						item.args.server.trim() === event.call.server &&
+						typeof item.args.tool === "string" &&
+						item.args.tool.trim() === event.call.tool
 					) {
 						gatewayCall = { serverCallId: event.call.id, toolCallId: id };
 						return;

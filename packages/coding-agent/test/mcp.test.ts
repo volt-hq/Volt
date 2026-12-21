@@ -323,6 +323,36 @@ describe("MCP support", () => {
 		await manager.disconnectServer("fake");
 	});
 
+	it("keeps a failed disconnect's error even when recent calls overflow the gateway budget", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const config = createTestConfig(tempDir);
+		const client = await createFakeFactory("ok").connect(config.servers.fake, {});
+		client.close = async () => {
+			throw new Error("Transport close failed");
+		};
+		const manager = new McpManager({
+			config,
+			clientFactory: { connect: async () => client },
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024 }),
+		});
+		const gateway = createMcpTool({ manager });
+		for (let i = 0; i < 4; i++) {
+			await gateway.execute(`call-${i}`, { action: "call", server: "fake", tool: "read_note" });
+		}
+		const args = { action: "disconnect", server: "fake" } as const;
+		const failed = await gateway.execute("close", args);
+		expect(failed.isError).toBe(true);
+		expect(failed.details.result).toMatchObject({
+			content: "Transport close failed",
+			truncation: { truncated: true },
+		});
+		// The no-op close succeeds even though the supervisor retains lastError.
+		expect((await gateway.execute("again", args)).isError).not.toBe(true);
+		await manager.dispose();
+	});
+
 	it("propagates protocol-level MCP failures through gateway and direct tool results", async () => {
 		const tempDir = makeTempDir();
 		tempDirs.push(tempDir);
