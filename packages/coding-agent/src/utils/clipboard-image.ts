@@ -5,8 +5,6 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { dirname, join } from "path";
 
-import { decodeImageToPng } from "./image-codec.ts";
-
 export type ClipboardImage = {
 	bytes: Uint8Array;
 	mimeType: string;
@@ -69,6 +67,8 @@ function isSupportedImageMimeType(mimeType: string): boolean {
  * Returns null if conversion is unavailable or fails.
  */
 async function convertToPng(bytes: Uint8Array): Promise<Uint8Array | null> {
+	// Load Jimp only for input that actually needs decoding.
+	const { decodeImageToPng } = await import("./image-codec.ts");
 	return decodeImageToPng(bytes);
 }
 

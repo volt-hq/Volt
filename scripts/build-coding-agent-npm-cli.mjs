@@ -6,6 +6,7 @@ import { isBuiltin } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
+import { cliModelCatalog } from "./cli-model-catalog.mjs";
 import { smokeCodeMode } from "./code-mode-smoke.mjs";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -79,6 +80,13 @@ function assertProcessIsolation({ outputs }) {
 					throw new Error(`${role} unexpectedly loads ${dependency.path} through ${chunk}`);
 				}
 			}
+			if (role === "Terminal") {
+				for (const [input, size] of Object.entries(outputs[chunk].inputs)) {
+					if (size.bytesInOutput && /^(?:packages\/ai\/dist\/models\.generated\.js|node_modules\/(?:undici|@jimp|highlight\.js)\/)/.test(input)) {
+						throw new Error(`Terminal unexpectedly loads ${input} through ${chunk}`);
+					}
+				}
+			}
 			for (const name of excluded) {
 				if (outputs[chunk].inputs[`packages/coding-agent/dist/${name}.js`]?.bytesInOutput) {
 					throw new Error(`${role} unexpectedly loads ${name} through ${chunk}`);
@@ -90,6 +98,9 @@ function assertProcessIsolation({ outputs }) {
 	const worker = "daemon/worker/process";
 	const inventory = "daemon/worker/extension-inventory-process";
 	const extensions = "core/extensions/virtual-modules";
+	check("Terminal", ["main-interactive", "modes/interactive/terminal-host"], [
+		...server, worker, inventory, extensions, "cli/agent-options", "core/model-registry", "utils/image-codec",
+	]);
 	check("Worker", [worker], [...server, inventory, extensions, "sdk-exports"]);
 	check("Worker with extensions", [worker, extensions], ["index", "modes/interactive/interactive-mode", "utils/syntax-highlight"]);
 	check("Daemon control", ["daemon/cli"], [...server, worker, inventory], true);
@@ -136,6 +147,7 @@ async function build() {
 		{ in: join(codingAgentRoot, "dist", "core", "extensions", "thread-worker.js"), out: "extension-worker" },
 		{ in: join(codingAgentRoot, "dist", "core", "extensions", "thread-compiler.js"), out: "extension-compiler" },
 		{ in: join(codingAgentRoot, "dist", "core", "code-mode", "worker.js"), out: "code-mode-worker" },
+		{ in: join(repoRoot, "packages", "ai", "dist", "models.generated.js"), out: "models.generated" },
 		{ in: join(repoRoot, "packages", "ai", "dist", "providers", "amazon-bedrock.js"), out: "amazon-bedrock" },
 	];
 	for (const entryPoint of entryPoints) assertRequiredFile(entryPoint.in);
@@ -143,6 +155,7 @@ async function build() {
 	rmSync(outputDirectory, { recursive: true, force: true });
 	mkdirSync(outputDirectory, { recursive: true });
 	const result = await esbuild.build({
+		plugins: [cliModelCatalog(false)],
 		absWorkingDir: repoRoot,
 		entryPoints,
 		outdir: outputDirectory,

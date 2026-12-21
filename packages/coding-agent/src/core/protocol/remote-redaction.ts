@@ -415,7 +415,10 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 			let kept = text;
 			const bytes = Buffer.byteLength(text, "utf8");
 			if (bytes > budget) {
-				kept = Buffer.from(text, "utf8").subarray(0, Math.max(0, budget)).toString("utf8").replace(/�$/u, "");
+				kept = Buffer.from(text, "utf8")
+					.subarray(0, Math.max(0, budget))
+					.toString("utf8")
+					.replace(/\ufffd$/u, "");
 				view.frozen.add(index);
 			}
 			budget = Math.max(0, budget - Buffer.byteLength(kept, "utf8"));

@@ -1,5 +1,3 @@
-import { decodeImage, encodeJpeg, encodePng, resizeDecodedImage } from "./image-codec.ts";
-
 export interface ImageResizeOptions {
 	maxWidth?: number; // Default: 2000
 	maxHeight?: number; // Default: 2000
@@ -154,6 +152,8 @@ export async function resizeImageInProcess(
 	}
 
 	try {
+		// Load Jimp only for input that actually needs decoding.
+		const { decodeImage, encodeJpeg, encodePng, resizeDecodedImage } = await import("./image-codec.ts");
 		const image = await decodeImage(inputBytes);
 		const originalWidth = image.width;
 		const originalHeight = image.height;

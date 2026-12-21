@@ -28,7 +28,7 @@ interface SgrState {
 }
 
 /** Controls that remain after escape sequences are removed: C0 but tab and line feed, DEL, and bidi controls. */
-const STRIPPED_CHARACTERS = /[\u0000-\u0008\u000b-\u001f\u007f‪-‮⁦-⁩]/g;
+const STRIPPED_CHARACTERS = /[\u0000-\u0008\u000b-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g;
 
 const COLOR_TOKENS: ReadonlyMap<number, UiNodeToken> = new Map([
 	[31, "error"],

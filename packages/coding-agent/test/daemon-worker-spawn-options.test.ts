@@ -8,8 +8,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createWorkerSpawnOptions } from "../src/cli/agent-options.ts";
 import { parseArgs } from "../src/cli/args.ts";
+import { createWorkerSpawnOptions } from "../src/cli/worker-options.ts";
 import { projectTrustPath, resolveConversationProjectTrust } from "../src/core/project-trust.ts";
 import { resolveConfigValue } from "../src/core/resolve-config-value.ts";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";

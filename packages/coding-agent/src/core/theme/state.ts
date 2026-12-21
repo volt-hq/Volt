@@ -9,7 +9,7 @@ import {
 	getCurrentThemeName,
 	initThemeSelection,
 	notifyThemeChange,
-	registeredThemes,
+	themeState,
 } from "./active.ts";
 import {
 	getAvailableThemesWithPaths as coreGetAvailableThemesWithPaths,
@@ -53,25 +53,22 @@ export function getAvailableThemes(): string[] {
 }
 
 export function getAvailableThemesWithPaths(): ThemeInfo[] {
-	return coreGetAvailableThemesWithPaths(registeredThemes);
+	return coreGetAvailableThemesWithPaths(themeState().registered);
 }
 
 export function getThemeByName(name: string): Theme | undefined {
 	try {
-		return loadTheme(name, getDefaultColorMode(), registeredThemes);
+		return loadTheme(name, getDefaultColorMode(), themeState().registered);
 	} catch {
 		return undefined;
 	}
 }
 
-let themeWatcher: fs.FSWatcher | undefined;
-let themeReloadTimer: NodeJS.Timeout | undefined;
-
 export function setRegisteredThemes(themes: Theme[]): void {
-	registeredThemes.clear();
+	themeState().registered.clear();
 	for (const theme of themes) {
 		if (theme.name) {
-			registeredThemes.set(theme.name, theme);
+			themeState().registered.set(theme.name, theme);
 		}
 	}
 }
@@ -104,6 +101,7 @@ export function setThemeInstance(themeInstance: Theme): void {
 }
 
 function startThemeWatcher(): void {
+	const state = themeState();
 	stopThemeWatcher();
 	const currentThemeName = getCurrentThemeName();
 
@@ -123,11 +121,11 @@ function startThemeWatcher(): void {
 	}
 
 	const scheduleReload = () => {
-		if (themeReloadTimer) {
-			clearTimeout(themeReloadTimer);
+		if (state.reloadTimer) {
+			clearTimeout(state.reloadTimer);
 		}
-		themeReloadTimer = setTimeout(() => {
-			themeReloadTimer = undefined;
+		state.reloadTimer = setTimeout(() => {
+			state.reloadTimer = undefined;
 
 			// Ignore stale timers after switching themes or stopping the watcher
 			if (getCurrentThemeName() !== watchedThemeName) {
@@ -142,7 +140,7 @@ function startThemeWatcher(): void {
 			try {
 				// Reload the theme from disk and refresh the registry cache
 				const reloadedTheme = loadThemeFromPath(themeFile);
-				registeredThemes.set(watchedThemeName, reloadedTheme);
+				themeState().registered.set(watchedThemeName, reloadedTheme);
 				activateTheme(watchedThemeName, reloadedTheme);
 				notifyThemeChange();
 			} catch (_error) {
@@ -151,7 +149,7 @@ function startThemeWatcher(): void {
 		}, 100);
 	};
 
-	themeWatcher =
+	state.watcher =
 		watchWithErrorHandler(
 			customThemesDir,
 			(_eventType, filename) => {
@@ -168,19 +166,20 @@ function startThemeWatcher(): void {
 				scheduleReload();
 			},
 			() => {
-				closeWatcher(themeWatcher);
-				themeWatcher = undefined;
+				closeWatcher(state.watcher);
+				state.watcher = undefined;
 			},
 		) ?? undefined;
 }
 
 export function stopThemeWatcher(): void {
-	if (themeReloadTimer) {
-		clearTimeout(themeReloadTimer);
-		themeReloadTimer = undefined;
+	const state = themeState();
+	if (state.reloadTimer) {
+		clearTimeout(state.reloadTimer);
+		state.reloadTimer = undefined;
 	}
-	closeWatcher(themeWatcher);
-	themeWatcher = undefined;
+	closeWatcher(state.watcher);
+	state.watcher = undefined;
 }
 
 /**
@@ -193,7 +192,7 @@ export function getThemeExportColors(themeName?: string): {
 	infoBg?: string;
 } {
 	const name = themeName ?? getCurrentThemeName() ?? getDefaultTheme();
-	return coreGetThemeExportColors(name, registeredThemes);
+	return coreGetThemeExportColors(name, themeState().registered);
 }
 
 export { getLanguageFromPath } from "../../utils/language.ts";

@@ -16,8 +16,13 @@ it("keeps the conversation host and daemon out of the interactive terminal's sta
 		outdir: "out",
 	});
 
-	// Follow only the two lazy imports selected by an interactive launch and every static dependency.
-	const entries = new Set(["src/cli.ts", "src/cli-main.ts", "src/main-interactive.ts"]);
+	// Follow only the lazy entry points selected by an interactive launch and every static dependency.
+	const entries = new Set([
+		"src/cli.ts",
+		"src/cli-main.ts",
+		"src/main-interactive.ts",
+		"src/modes/interactive/terminal-host.ts",
+	]);
 	const chunks = new Set<string>();
 	for (const [path, output] of Object.entries(metafile.outputs)) {
 		if (output.entryPoint && entries.has(output.entryPoint)) chunks.add(path);
@@ -37,6 +42,9 @@ it("keeps the conversation host and daemon out of the interactive terminal's sta
 	expect(inputs).toContain("src/modes/interactive/daemon-connector.ts");
 	for (const hostModule of [
 		"src/main-runtime.ts",
+		"src/utils/image-codec.ts",
+		"src/cli/agent-options.ts",
+		"src/modes/interactive/components/remote-control-center.ts",
 		"src/daemon/main.ts",
 		"src/daemon/worker/process.ts",
 		"src/core/protocol/server/connection.ts",

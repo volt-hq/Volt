@@ -1,3 +1,4 @@
+import { type TerminalView, terminalView } from "./terminal-view.ts";
 /**
  * Interactive mode for the coding agent: the TUI as a protocol client of the
  * host it reaches through its connector (client/conversation-connector.ts;
@@ -185,7 +186,6 @@ import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
 import { LoadingScreenComponent } from "./components/loading-screen.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
 import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
-import { createRemoteControlBackend, RemoteControlCenterComponent } from "./components/remote-control-center.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
 import { VoltAnnouncementComponent } from "./components/volt-announcement.ts";
@@ -401,7 +401,7 @@ function quoteIfNeeded(value: string): string {
  * profile `profile`, when its log is stored and stdout is a terminal.
  */
 export function formatResumeCommand(info: ConversationInfo, profile?: string): string | undefined {
-	if (!process.stdout.isTTY) return undefined;
+	if (!terminalView() && !process.stdout.isTTY) return undefined;
 	return resumeCommandArgs(info, profile)?.map(quoteIfNeeded).join(" ");
 }
 
@@ -779,6 +779,7 @@ export class InteractiveMode {
 	// The header (logo + keybinding hints + changelog)
 	private builtInHeader: Component | undefined = undefined;
 
+	private readonly view: TerminalView | undefined = terminalView();
 	private options: InteractiveModeOptions;
 	private readonly onRightClickPaste = (): void => {
 		void this.handleRightClickPaste();
@@ -820,6 +821,7 @@ export class InteractiveMode {
 		this.autoTrustOnReloadCwd = options.autoTrustOnReloadCwd;
 		this.version = VERSION;
 		this.renderer = createInteractiveTui({
+			terminal: this.view?.terminal,
 			tuiMode,
 			showHardwareCursor: this.settingsManager.getShowHardwareCursor(),
 			logDirectory: getAgentDir(),
@@ -1176,11 +1178,12 @@ export class InteractiveMode {
 	async init(): Promise<void> {
 		if (this.isInitialized) return;
 
-		this.registerSignalHandlers();
+		if (!this.view) this.registerSignalHandlers();
 
 		// Ensure fd and rg are available (downloads if missing, adds to PATH via getBinDir)
 		// Both are needed: fd for autocomplete, rg for grep tool and bash commands
 		const [fdPath] = await Promise.all([ensureTool("fd"), ensureTool("rg")]);
+		this.view?.disconnected.throwIfAborted();
 		this.fdPath = fdPath;
 
 		// The loading screen shows until the conversation does. The editor keeps the keyboard, so what is
@@ -1263,6 +1266,7 @@ export class InteractiveMode {
 		this.ui.requestRender();
 
 		await this.connect();
+		if (this.isShuttingDown) return;
 		// Startup ends here. The loading screen leaves once the conversation's host finished starting too (a
 		// daemon brings its phone transport up after it serves the TUI), and its own first snap has shown.
 		const hostStarted = this.connector.started?.({ onStatus: (status) => this.showHostWait({ open: status }) });
@@ -1331,7 +1335,7 @@ export class InteractiveMode {
 			});
 		} catch (error) {
 			if (this.isShuttingDown) return;
-			await this.handleFatalRuntimeError("Volt could not open its conversation", error, {
+			return this.handleFatalRuntimeError("Volt could not open its conversation", error, {
 				unsentDraft: this.editor.getText(),
 			});
 		}
@@ -1425,7 +1429,19 @@ export class InteractiveMode {
 	 */
 	async run(): Promise<void> {
 		try {
-			await this.runInteractiveLoop();
+			const view = this.view;
+			if (!view) return await this.runInteractiveLoop();
+			const disconnect = () => {
+				void this.shutdown({ fromSignal: true }).catch(() => view.finish(1));
+			};
+			view.disconnected.throwIfAborted();
+			view.disconnected.addEventListener("abort", disconnect, { once: true });
+			try {
+				await this.runInteractiveLoop();
+			} finally {
+				view.disconnected.removeEventListener("abort", disconnect);
+				stopThemeWatcher();
+			}
 		} catch (error) {
 			const cleanupErrors: unknown[] = [];
 			try {
@@ -1452,6 +1468,7 @@ export class InteractiveMode {
 
 	private async runInteractiveLoop(): Promise<void> {
 		await this.init();
+		if (this.isShuttingDown) return this.view?.finished;
 
 		// Start version check asynchronously
 		checkForNewVoltVersion(this.version).then((newRelease) => {
@@ -1483,6 +1500,7 @@ export class InteractiveMode {
 			...(initialMessages ?? []).map((text) => ({ text })),
 		]);
 
+		if (this.view) return this.view.finished;
 		// What the user sends goes out from the editor; the TUI runs until it shuts down, which ends the process.
 		await new Promise<never>(() => {});
 	}
@@ -2584,7 +2602,7 @@ export class InteractiveMode {
 		prefix: string,
 		error: unknown,
 		options?: { unsentDraft?: string },
-	): Promise<never> {
+	): Promise<void> {
 		const message = error instanceof Error ? error.message : String(error);
 		this.showError(`${prefix}: ${message}`);
 		stopThemeWatcher();
@@ -2593,11 +2611,17 @@ export class InteractiveMode {
 		this.stop();
 		// Stopping the TUI cancels the render that would show the error, and the
 		// session behind the screen may already be disposed: print it instead.
-		process.stderr.write(`${prefix}: ${message}\n`);
+		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stderr.write(text));
+		write(`${prefix}: ${message}\n`);
 		const unsentDraft = options?.unsentDraft?.trim();
 		if (unsentDraft) {
 			// The editor dies with the process; hand the draft back for copying.
-			process.stderr.write(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
+			write(`Unsent input (not submitted before volt exited):\n${unsentDraft}\n`);
+		}
+		if (this.view) {
+			this.isShuttingDown = true;
+			await this.disposeRuntimeHost().catch(() => {});
+			return this.view.finish(1);
 		}
 		process.exit(1);
 	}
@@ -4524,6 +4548,7 @@ export class InteractiveMode {
 			await rememberActiveProfile();
 			await this.ui.terminal.drainInput(1000);
 			this.stop();
+			if (this.view) return this.view.finish(0);
 			await this.flushStdout();
 			process.exit(0);
 		}
@@ -4547,11 +4572,13 @@ export class InteractiveMode {
 		await rememberActiveProfile();
 
 		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
-		if (this.leftRunning) process.stdout.write(`${chalk.dim("The turn keeps running in the background.")}\n`);
+		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stdout.write(text));
+		if (this.leftRunning) write(`${chalk.dim("The turn keeps running in the background.")}\n`);
 		if (resumeCommand) {
-			process.stdout.write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
+			write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}
 
+		if (this.view) return this.view.finish(0);
 		await this.flushStdout();
 		process.exit(0);
 	}
@@ -4672,6 +4699,17 @@ export class InteractiveMode {
 	private handleCtrlZ(): void {
 		if (process.platform === "win32") {
 			this.showStatus("Suspend to background is not supported on Windows");
+			return;
+		}
+
+		if (this.view) {
+			const view = this.view;
+			this.ui.stop({ preserveScreen: this.ui.mode === "fullscreen" });
+			void view.foreground().finally(() => {
+				if (view.disconnected.aborted) return;
+				this.ui.start();
+				this.ui.requestRender(true);
+			});
 			return;
 		}
 
@@ -5557,6 +5595,10 @@ export class InteractiveMode {
 		}
 		await this.clientConnected.promise;
 		const conversation = await this.sessions.info();
+		// QR encoding and the remote administration panel are only used here.
+		const { createRemoteControlBackend, RemoteControlCenterComponent } = await import(
+			"./components/remote-control-center.ts"
+		);
 		this.showSelector((done) => {
 			const center = new RemoteControlCenterComponent(createRemoteControlBackend(daemon, getAgentDir()), {
 				getTerminalRows: () => this.ui.terminal.rows,

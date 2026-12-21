@@ -9,6 +9,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { TUI } from "@hansjm10/volt-tui";
 import { createPrivateTempDirectorySync, writePrivateNewFileSync } from "../../utils/private-files.ts";
+import { terminalView } from "./terminal-view.ts";
 
 /** Where the draft file lives while the editor runs. */
 export interface ExternalEditorScratch {
@@ -60,6 +61,11 @@ export async function editInExternalEditor(
 		ui.stop({ preserveScreen: ui.mode === "fullscreen" });
 		stopped = true;
 
+		const view = terminalView();
+		if (view) {
+			return (await view.foreground(draftFile)) ? fs.readFileSync(draftFile, "utf-8").replace(/\n$/, "") : undefined;
+		}
+
 		// Split by space to support editor arguments (e.g., "code --wait").
 		const [editor, ...editorArgs] = editorCommand.split(" ");
 		process.stdout.write(`Launching external editor: ${editorCommand}\nVolt will resume when the editor exits.\n`);
@@ -79,7 +85,7 @@ export async function editInExternalEditor(
 		return status === 0 ? fs.readFileSync(draftFile, "utf-8").replace(/\n$/, "") : undefined;
 	} finally {
 		if (scratchDirectory !== undefined) scratch.remove(scratchDirectory);
-		if (stopped) {
+		if (stopped && !terminalView()?.disconnected.aborted) {
 			// External editors use the alternate screen, so the whole frame must be redrawn.
 			ui.start();
 			ui.requestRender(true);
