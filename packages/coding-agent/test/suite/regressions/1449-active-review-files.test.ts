@@ -60,6 +60,8 @@ async function repository(options: HostHarnessOptions = {}) {
 	git("config", "user.name", "Test");
 	git("config", "user.email", "test@example.com");
 	git("config", "commit.gpgsign", "false");
+	// Conversion warnings for 200 long paths can exhaust the snapshot's Git stderr budget.
+	git("config", "core.autocrlf", "false");
 	const file = join(source.cwd, "value.txt");
 	writeFileSync(file, "one\ntwo\nthree\nfour\n");
 	writeFileSync(join(source.cwd, ".gitignore"), "sessions/\n");
