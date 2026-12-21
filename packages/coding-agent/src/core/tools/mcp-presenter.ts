@@ -18,6 +18,7 @@ import {
 import {
 	type Args,
 	argSpan,
+	ellipsize,
 	isFailed,
 	isRecord,
 	numberArg,
@@ -169,16 +170,34 @@ function outputBlock(text: string, action: unknown, result: Args): string {
 	return text;
 }
 
+/** The manager joins blocks before truncating. Blank lines inside the first JSON value are not separators. */
+function firstJsonBlock(text: string): string {
+	if (!text.includes("\n\n")) return text;
+	let depth = 0;
+	let quoted = false;
+	for (let i = 0; i < text.length; i++) {
+		const char = text[i];
+		if (quoted && char === "\\") i++;
+		else if (char === '"') quoted = !quoted;
+		else if (!quoted && (char === "{" || char === "[")) depth++;
+		else if (!quoted && (char === "}" || char === "]")) {
+			depth--;
+			if (depth === 0) return /^\s*\n\n/.test(text.slice(i + 1)) ? text.slice(0, i + 1) : text;
+		}
+	}
+	return text;
+}
+
 /** Use prose, not a structured payload, in the collapsed preview. */
 function resultMessage(value: string, truncated = false): string {
 	const content = value.trim();
 	const text = content.replace(/^Structured content:\s*/, "");
 	if (text.startsWith("{") || text.startsWith("[")) {
 		try {
-			const parsed: unknown = JSON.parse(text);
+			const parsed: unknown = JSON.parse(firstJsonBlock(text));
 			if (!isRecord(parsed)) return "";
-			if (isRecord(parsed.error)) return literal(parsed.error.message, 240);
-			return literal(stringArg(parsed, "error", "message"), 240);
+			const error = isRecord(parsed.error) ? parsed.error.message : parsed.error;
+			return literal(error, 240) || literal(parsed.message, 240);
 		} catch {
 			if (text !== content) return "";
 			if (truncated) {
@@ -188,9 +207,6 @@ function resultMessage(value: string, truncated = false): string {
 				if (!line.includes(line[0] === "[" ? "]" : "}") || /^["[{}\]]/.test(prefix)) return "";
 				if (/^(?:true|false|null|-?\d[\d.eE+-]*)\s*(?:,|\]\s*$)/.test(prefix)) return "";
 			}
-			// The manager separates distinct text and structured blocks with a blank line.
-			const boundary = text.indexOf("\n\n");
-			if (boundary !== -1) return resultMessage(text.slice(0, boundary));
 		}
 	}
 	if (text === "(no MCP tool output)") return "";
@@ -279,8 +295,7 @@ function presentCall(input: ToolPresentInput, result: Args, server: string, tool
 		const progressText = stripTerminalControls(resultText(input.result))
 			.replace(/[\n\t]/g, " ")
 			.trim();
-		const message =
-			progressText.length > 240 ? `${progressText.slice(0, 239).replace(/[\ud800-\udbff]$/, "")}…` : progressText;
+		const message = ellipsize(progressText, 240);
 		const summary: UiNode[] = [];
 		const details = isRecord(input.result?.details) ? input.result.details : {};
 		const progress = numberArg(details, "progress");
@@ -355,7 +370,7 @@ export const presentMcp: ToolPresenter = (input) => {
 	const result = isRecord(details) && isRecord(details.result) ? details.result : {};
 	const action = args.action;
 	const server = action === "status" || action === "list_servers" ? "" : serverName(args.server ?? result.server);
-	const tool = toolId(result.tool ?? stringArg(args, "tool")?.trim());
+	const tool = toolId(stringArg(args, "tool")?.trim() ?? result.tool);
 	if (action === "call" || (action === undefined && (server || tool))) {
 		if (
 			input.state === "pending" &&
@@ -380,7 +395,7 @@ export const presentMcp: ToolPresenter = (input) => {
 	if (action === "describe" && input.state === "done" && (isFailed(input) || result.status === "metadata_missing")) {
 		const target = [toolId(args.server ?? result.server).trim(), tool].filter(Boolean).join(".");
 		const label = oneLine(target);
-		const targetBody: UiNode[] = label === target ? [] : [{ type: "code", key: "target", code: target }];
+		const targetBody: UiNode[] = target ? [{ type: "code", key: "target", code: target }] : [];
 		if (isFailed(input)) {
 			return presentOutput(titleOf("MCP describe failed:", label), input, result, {
 				failure: "MCP request failed",

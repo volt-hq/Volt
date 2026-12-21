@@ -891,6 +891,15 @@ describe("built-in query tool presenters", () => {
 			expect(texts(finished.body)).toContain("iPhone 17 Pro · iOS 26.5\nBuild log");
 		});
 
+		it("keeps the requested tool when a hook replaces only the result details", () => {
+			const args = { ...call, tool: "list_devices" };
+			const text = JSON.stringify({ ...args, content: "One device" });
+			const row = presented("mcp", presentMcp, done(args, text, { result: call }));
+			expect(plain(row.title)).toBe("List devices · MobileBuildMCP");
+			expect(texts(row.body)).toContain("list_devices\nServer: MobileBuildMCP");
+			expect(texts(row.body)).not.toContain(build.tool);
+		});
+
 		it("shows failures inline without dumping the gateway result", () => {
 			const failure = { isError: true, content: "\u001b[31mNo simulator selected\u001b[0m\nDetails" };
 			const failed = gateway(call, { ...call, ...failure, status: "failed" });
@@ -901,13 +910,16 @@ describe("built-in query tool presenters", () => {
 			expect(texts(missing.summary)).toContain("Connect to the server");
 		});
 
-		it("identifies the exact requested tool when describe fails or metadata is missing", () => {
-			const args = { action: "describe", ...build };
+		it("keeps failed and unavailable describe targets on expansion even if the terminal clips the title", () => {
+			const args = { action: "describe", server: build.server, tool: `list_${"x".repeat(40)}` };
+			const target = `${args.server}.${args.tool}`;
 			const failed = gateway(args, { isError: true, content: "MCP server not found: mobilebuildmcp" });
 			expect(texts(failed.summary)).toContain("MCP server not found");
-			const missing = gateway(args, { ...build, status: "metadata_missing" });
+			const missing = gateway(args, { ...args, status: "metadata_missing" });
 			for (const row of [failed, missing]) {
-				expect(`${plain(row.title)}\n${texts(row.body)}`).toContain("mobilebuildmcp.build_run_sim");
+				expect(plain(row.title)).toContain(target);
+				expect(texts(row.body)).toContain(target);
+				expect(texts(row.body)).toContain(texts(row.summary));
 			}
 		});
 
@@ -942,6 +954,25 @@ describe("built-in query tool presenters", () => {
 			const row = gateway(call, { content, isError: true, truncation: { truncated: true } });
 			expect(texts(row.summary)).toBe(`${content}\nTool output was truncated.`);
 		});
+
+		it.each([
+			'{"message":"Missing device"}',
+			'{\n  "code": 404,\n\n  "message": "Missing device"\n}',
+			'{"error":{"message":"Missing device","context":"\\"}"}\n\n}',
+		])("keeps the JSON diagnostic %s before a truncated structured block", (first) => {
+			const content = `${first}\n\nStructured content:\n{"devices":[`;
+			const row = gateway(call, { content, isError: true, truncation: { truncated: true } });
+			expect(texts(row.summary)).toBe("Missing device\nTool output was truncated.");
+			expect(texts(row.body)).toContain(content);
+		});
+
+		it.each([{ code: 404 }, { message: "  " }, "\u001b[31m\u001b[0m"])(
+			"uses the top-level message when error %j has no readable text",
+			(error) => {
+				const content = `Structured content:\n${JSON.stringify({ error, message: "Missing device" })}`;
+				expect(texts(gateway(call, { content, isError: true }).summary)).toBe("Missing device");
+			},
+		);
 
 		it.each([call, search])("expands the final $action error even after a hook replaces it", (args) => {
 			const content = "[ERROR] No simulator selected\nSpecify the device ID";
@@ -1048,7 +1079,7 @@ describe("built-in query tool presenters", () => {
 			expect(texts(other.summary)).toBe("Ready");
 		});
 
-		it.each(["[1,2]\n[3,4]", "[true, false]\n[null]", '[{"name":"cut] here'])(
+		it.each(["[1,2]\n[3,4]", "[true, false]\n[null]", '[{"name":"cut] here', '{"message":"partial",\n\n"code":'])(
 			"does not mistake truncated structured output for a log tag: %s",
 			(content) => {
 				const row = gateway(call, { content, truncation: { truncated: true } });
@@ -1111,7 +1142,7 @@ describe("built-in query tool presenters", () => {
 			},
 		);
 
-		it("never splits a supplementary character at the MCP progress limit", () => {
+		it("never splits a supplementary character in MCP progress or completed summaries", () => {
 			const prefix = "x".repeat(238);
 			const whole = `${prefix}\u{1d11e}`;
 			for (const [message, expected] of [
@@ -1121,6 +1152,9 @@ describe("built-in query tool presenters", () => {
 				const live = presented("mcp", presentMcp, running(call, message, { progress: 1, total: 3 }));
 				expect(find(live.summary, "progress")).toMatchObject({ label: expected });
 				expect(texts(presented("mcp", presentMcp, running(call, message)).summary)).toBe(expected);
+				for (const content of [message, JSON.stringify({ message })]) {
+					expect(texts(gateway(call, { content }).summary)).toBe(expected);
+				}
 			}
 		});
 
