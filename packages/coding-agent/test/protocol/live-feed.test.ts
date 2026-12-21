@@ -128,6 +128,35 @@ describe("live feed", () => {
 		feed.close();
 	});
 
+	it("shows a gateway call and its server progress in one row until the gateway finishes", async () => {
+		const { harness, feed } = await feedHarness();
+		const emit = (event: AgentSessionEvent): void =>
+			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
+		const target = { server: "mobilebuildmcp", tool: "build_run_sim" };
+		const gateway = { toolCallId: "gateway", toolName: "mcp" };
+		const call = { ...target, id: "c1", timestamp: new Date(0).toISOString(), risk: "write" as const };
+		emit({ type: "tool_execution_start", ...gateway, args: { action: "call", ...target } });
+		emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
+		const tools = () => harness.session.liveState.snapshot().tools;
+		expect([...tools().keys()]).toEqual([gateway.toolCallId]);
+		expect(tools().get(gateway.toolCallId)?.presentation?.title).toBe("Building and launching app");
+		emit({ type: "mcp_call_update", call, progress: { progress: 1, total: 3, message: "Compiling" } });
+		expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: "Compiling" }]);
+		emit({ type: "mcp_call_end", call: { ...call, status: "completed" } });
+		expect(tools().get(gateway.toolCallId)?.ended).toBe(false);
+		emit({
+			type: "tool_execution_end",
+			...gateway,
+			result: { content: [], details: { result: { ...target, status: "completed" } } },
+			isError: false,
+		});
+		expect(tools().get(gateway.toolCallId)).toMatchObject({
+			ended: true,
+			presentation: { title: "Built and launched app" },
+		});
+		feed.close();
+	});
+
 	it("presents a running call, patches its output as it streams, and ends where the committed view does", async () => {
 		const { harness, items } = await feedHarness({ initialActiveToolNames: ["bash"] });
 		const command = "for i in 1 2 3 4 5 6 7 8 9 10; do echo line$i; sleep 0.12; done";

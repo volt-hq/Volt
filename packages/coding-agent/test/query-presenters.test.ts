@@ -542,39 +542,127 @@ describe("built-in query tool presenters", () => {
 	});
 
 	describe("mcp", () => {
-		it("titles gateway actions as the old call line did", () => {
-			expect(
-				plain(presented("mcp", presentMcp, pending({ action: "call", server: "gh", tool: "issues" })).title),
-			).toBe("mcp gh.issues");
-			expect(plain(presented("mcp", presentMcp, pending({ action: "search", query: "issues" })).title)).toBe(
-				"mcp search issues",
+		const build = { server: "mobilebuildmcp", tool: "build_run_sim" };
+		const match = {
+			...build,
+			title: build.tool,
+			summary: "Build, install, and launch on iOS Simulator.",
+			risk: "write",
+			metadataHash: "private-metadata",
+			score: 11540,
+			call: "gateway invocation",
+		};
+		const search = { action: "search", query: build.tool };
+		const call = { action: "call", ...build };
+
+		function gateway(args: Record<string, unknown>, result: Record<string, unknown>) {
+			return presented(
+				"mcp",
+				presentMcp,
+				done(args, JSON.stringify(result), { result }, result.isError === true),
+				PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
 			);
-			expect(
-				plain(presented("mcp", presentMcp, pending({ action: "describe", server: "gh", tool: "issues" })).title),
-			).toBe("mcp describe gh.issues");
-			expect(plain(presented("mcp", presentMcp, pending({ action: "status" })).title)).toBe("mcp status");
+		}
+
+		it("handles pending and malformed arguments before results arrive", () => {
+			expect(plain(presented("mcp", presentMcp, pending(search)).title)).toBe("Searching tools for build_run_sim");
 			expect(plain(presented("mcp", presentMcp, pending({ action: "call", server: 5 })).title)).toBe(
 				"mcp [invalid arg]",
 			);
 		});
 
-		it("shows the result as JSON, its first 18 lines collapsed", () => {
-			const result = { action: "call", items: Array.from({ length: 20 }, (_, index) => index) };
-			const presentation = presented(
-				"mcp",
-				presentMcp,
-				done({ action: "call", server: "gh", tool: "issues" }, "formatted", { result }),
+		it("keeps a search to one line and shows only the useful tool details on expansion", () => {
+			const result = { ...search, matches: [match], selectedTool: { inputSchema: { type: "object" } } };
+			const found = gateway(search, result);
+			expect(plain(found.title)).toBe("Found simulator build tool");
+			expect(found.summary).toBeUndefined();
+			expect(texts(found.body)).toBe(
+				[build.tool, match.summary, "Server: MobileBuildMCP", "Access: Write"].join("\n"),
 			);
-			const summary = find(presentation.summary, "code");
-			expect(summary?.language).toBe("json");
-			expect(summary?.code.split("\n")).toHaveLength(18);
-			expect(find(presentation.body, "code")?.code).toBe(JSON.stringify(result, null, 2));
+			expect(find(found.body, "code")).toBeUndefined();
+			const inspected = gateway(
+				{ action: "describe", ...build },
+				{
+					...build,
+					description: match.summary,
+					risk: "write",
+					inputSchema: { type: "object" },
+				},
+			);
+			expect(plain(inspected.title)).toBe("Inspected simulator build tool");
+			expect(inspected.summary).toBeUndefined();
+			expect(inspected.body).toEqual(found.body);
+		});
+
+		it("distinguishes no matches, incomplete discovery, and multiple matches", () => {
+			expect(plain(gateway(search, { matches: [] }).title)).toBe("No matching tools found");
+			const partial = gateway(search, { matches: [], coverage: { missingServers: ["docs"] } });
+			expect(plain(partial.title)).toBe("Tool search incomplete");
+			expect(texts(partial.body)).toContain("Reconnect");
+			const many = gateway(search, { matches: [match, { server: "other", tool: "run_tests", risk: "read" }] });
+			expect(plain(many.title)).toBe("Found 2 matching tools");
+			expect(many.summary).toBeUndefined();
+			expect(texts(many.body)).toContain("run_tests · other");
+			expect(texts(many.body)).not.toContain("private-metadata");
+		});
+
+		it("uses the catalog total, bounds the expanded page and reports connection changes", () => {
+			const server = build.server;
+			const tools = Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, risk: "read" }));
+			const page = gateway({ action: "list_tools", server }, { tools, total: 42, nextCursor: "cursor" });
+			expect(plain(page.title)).toBe("Found 42 tools from MobileBuildMCP");
+			expect(page.summary).toBeUndefined();
+			expect(texts(page.body)).toContain("tool_0");
+			expect(texts(page.body)).toContain("12 more");
+			const connected = gateway({ action: "connect", server }, { server: { id: server, status: "ready" } });
+			expect(plain(connected.title)).toBe("Connected to MobileBuildMCP");
+			expect(connected.summary).toBeUndefined();
+		});
+
+		it("shows the running action, server and destination, then a concise outcome", () => {
+			const live = presented("mcp", presentMcp, running(call));
+			expect(plain(live.title)).toBe("Building and launching app");
+			expect(plain(live.activity)).toBe("MobileBuildMCP · iOS Simulator");
+			expect(live.showsDuration).toBe(true);
+			const finished = gateway(call, {
+				...call,
+				status: "completed",
+				content: "iPhone 17 Pro · iOS 26.5\nBuild log",
+				risk: "write",
+			});
+			expect(plain(finished.title)).toBe("Built and launched app");
+			expect(finished.activity).toBeUndefined();
+			expect(texts(finished.summary)).toBe("iPhone 17 Pro · iOS 26.5");
+			expect(texts(finished.body)).toContain("Access: Write");
+		});
+
+		it("shows failures inline without dumping the gateway result", () => {
+			const failure = { isError: true, content: "\u001b[31mNo simulator selected\u001b[0m\nDetails" };
+			const failed = gateway(call, { ...call, ...failure, status: "failed" });
+			expect(plain(failed.title)).toBe("Build failed");
+			expect(failed.summary).toMatchObject([{ type: "text", text: "No simulator selected", token: "error" }]);
+			expect(texts(gateway(search, failure).summary)).toBe("No simulator selected");
+			const missing = gateway({ action: "describe", ...build }, { status: "metadata_missing" });
+			expect(texts(missing.summary)).toContain("Connect to the server");
+		});
+
+		it("uses readable names for arbitrary servers and keeps structured payloads out of the transcript", () => {
+			const args = { action: "call", server: "docs", tool: "find_articles" };
+			const live = presented("mcp", presentMcp, running(args));
+			expect(plain(live.title)).toBe("Find articles");
+			expect(plain(live.activity)).toBe("docs");
+			const result = gateway(args, { content: 'Structured content:\n{"items":[1,2]}', cache: { id: "cache-id" } });
+			expect(result.summary).toBeUndefined();
+			expect(texts(result.body)).toBe("find_articles\nServer: docs");
+			const other = gateway({ ...call, server: "other" }, { content: '{"message":"Ready"}' });
+			expect(plain(other.title)).not.toContain("launched");
+			expect(texts(other.summary)).toBe("Ready");
 		});
 
 		it("shows a running MCP server call's progress, and its message without a total", () => {
 			const args = { server: "gh", tool: "search" };
 			const live = presented("mcp", presentMcp, running(args, "page 1", { progress: 1, total: 3 }));
-			expect(plain(live.title)).toBe("mcp gh.search");
+			expect(plain(live.activity)).toBe("gh");
 			expect(find(live.summary, "progress")).toMatchObject({
 				kind: "determinate",
 				value: 1,
