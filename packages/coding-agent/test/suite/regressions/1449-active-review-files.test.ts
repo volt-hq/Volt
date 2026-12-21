@@ -3,13 +3,14 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
-import { QUERY_SCHEMAS, type RemoteCapability } from "@hansjm10/volt-protocol";
+import { QUERY_SCHEMAS, type QueryResult, type RemoteCapability } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { githubCliCodeHostProvider } from "../../../src/core/code-host/index.ts";
 import type { HostedConversation } from "../../../src/core/host/hosted-conversation.ts";
 import { serveIrohRemoteConnection } from "../../../src/core/remote/iroh/connection.ts";
-import { startReviewWork } from "../../../src/core/review-work.ts";
+import { appendReviewRun } from "../../../src/core/review-state.ts";
+import { activeReviewFiles, startReviewWork } from "../../../src/core/review-work.ts";
 import { createIrohStreamPair } from "../../utilities/iroh-stream-pair.ts";
 import { connectRemotePhone, type RemotePhone } from "../../utilities/remote-phone.ts";
 import { createHostHarness, type HostHarness, type HostHarnessOptions } from "../host-harness.ts";
@@ -24,14 +25,19 @@ const verification = {
 	limitations: [],
 };
 
-async function connect(harness: HostHarness, conversation: HostedConversation, capabilities: RemoteCapability[]) {
+async function connect(
+	harness: HostHarness,
+	conversation: HostedConversation,
+	capabilities: RemoteCapability[],
+	workspacePath = conversation.cwd,
+) {
 	const pair = createIrohStreamPair();
 	const connection = serveIrohRemoteConnection({
 		host: harness.host,
 		conversation,
 		stream: pair.host,
 		grant: { schemaVersion: 1, revision: 1, capabilities },
-		redaction: { workspacePath: conversation.cwd },
+		redaction: { workspacePath },
 		redirect: {},
 	});
 	const phone = connectRemotePhone(pair.phone);
@@ -235,6 +241,92 @@ it("distinguishes a known empty inventory from missing, foreign, unauthorized an
 		await source.work.settled(runId);
 	}
 });
+
+// A Windows root includes a drive colon, which cannot appear literally in a canonical review reference.
+it.skipIf(process.platform === "win32").each(["path", "previousPath", "items"])(
+	"bounds %s after remote redaction for running and stored reviews",
+	async (bound) => {
+		const harness = await createHostHarness({ whenUnattached: "keep" });
+		onTestFinished(() => harness.cleanup());
+		const source = await harness.openStartup();
+		const phone = await connect(harness, source, ["conversation.observe.v1"], "/repo");
+		const runId = "review:redacted";
+		const rename = {
+			path: "src/repo/100%25.ts",
+			previousPath: "src/repo/old.ts",
+			status: "renamed" as const,
+			additions: 2,
+			deletions: 1,
+		};
+		const changedFiles = [rename];
+		if (bound === "items") {
+			// The local projection already omits one file. Redaction must account for further omissions.
+			for (let i = 0; i < 200; i++) {
+				changedFiles.push({ ...rename, path: `src${"/repo".repeat(40)}/${i}.ts`, previousPath: `old/${i}.ts` });
+			}
+		} else {
+			// Both fit locally; only the ASCII case exceeds the schema's character limit after redaction.
+			const long = bound === "path" ? "src/repo/".padEnd(4096, "x") : `src/repo/${"界".repeat(1362)}`;
+			changedFiles.push({ ...rename, path: "new.ts", previousPath: "old.ts", [bound]: long });
+		}
+		const release = Promise.withResolvers<void>();
+		await startReviewWork(
+			source.work,
+			{ workId: runId, action: "review.uncommitted", target: "changes", changedFiles },
+			async () => {
+				await release.promise;
+				return { outcome: "completed" };
+			},
+		);
+		let files: QueryResult<"review.files">["files"];
+		try {
+			files = await filesFor(phone, runId);
+			expect(activeReviewFiles(source.work, runId)?.items).toEqual(changedFiles.slice(0, 200));
+		} finally {
+			release.resolve();
+			await source.work.settled(runId);
+		}
+		expect(files).toMatchObject({
+			totalCount: changedFiles.length,
+			projectedCount: files.items.length,
+			omittedCount: changedFiles.length - files.items.length,
+			additions: 2 * changedFiles.length,
+			deletions: changedFiles.length,
+			isComplete: false,
+		});
+		expect(files.items[0]).toEqual({
+			...rename,
+			path: "src/workspace/100%25.ts",
+			previousPath: "src/workspace/old.ts",
+		});
+		if (bound === "items") {
+			const bytes = Buffer.byteLength(JSON.stringify(files.items));
+			expect(bytes).toBeLessThanOrEqual(64 * 1024);
+			expect(bytes).toBeGreaterThan(64 * 1024 - 512);
+		} else expect(files.items).toHaveLength(1);
+
+		await appendReviewRun(source.session.sessionWriter, {
+			schemaVersion: 2,
+			runId,
+			workflowAction: "review.uncommitted",
+			status: "completed",
+			startedAt: 1,
+			endedAt: 2,
+			target: {
+				description: "changes",
+				diffCommand: "git diff base..head",
+				identity: { kind: "uncommitted", baseTree: "base", headTree: "head" },
+				files: changedFiles.map((file) => ({ ...file, hunkIds: [], reviewable: true })),
+			},
+			options: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
+		});
+		expect(await filesFor(phone, runId)).toEqual(files);
+		expect(await phone.query("review.result", { runId })).toMatchObject({
+			type: "result",
+			data: { target: { files } },
+		});
+	},
+);
 
 it.each(["items", "bytes"])(
 	"bounds an extension review by %s without dropping totals or rename metadata",

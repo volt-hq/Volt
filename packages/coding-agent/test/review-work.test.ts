@@ -23,6 +23,7 @@ import {
 import { WorkError, type WorkExecution, type WorkExecutor, type WorkRegistry } from "../src/core/work/registry.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 import { createHostHarness, type HostHarness } from "./suite/host-harness.ts";
+import { appendsEntryType } from "./utilities/faulty-log.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -187,6 +188,34 @@ describe("review work", () => {
 		expect(activeReviewFiles(work, "review:two")).toBeUndefined();
 		await other.cancelAll("closed");
 		expect(activeReviewFiles(other, "review:one")).toBeUndefined();
+	});
+
+	it("evicts snapshot files when the executor detaches without a recorded outcome", async () => {
+		const harness = await createHarness({ log: "memory" });
+		cleanups.push(() => harness.cleanup());
+		const { work } = harness.session;
+		const workId = "review:rollback";
+		const run = held();
+		await startReviewWork(
+			work,
+			{
+				workId,
+				action: "review.uncommitted",
+				target: "changes",
+				changedFiles: [{ path: "one.ts", status: "added", additions: 1, deletions: 0 }],
+			},
+			run.execute,
+		);
+		expect(activeReviewFiles(work, workId)?.items[0].path).toBe("one.ts");
+		// Roll back the finish and the registry's retry without the result.
+		harness.log!.failNext("rolled_back", appendsEntryType("work_finished"));
+		harness.log!.failNext("rolled_back", appendsEntryType("work_finished"));
+		run.release();
+		await work.settled(workId);
+		const record = work.get(workId);
+		expect(record?.kind).toBe("review");
+		expect(record?.outcome).toBeUndefined();
+		expect(activeReviewFiles(work, workId)).toBeUndefined();
 	});
 
 	it("bounds the target a review's input keeps to a title", async () => {
