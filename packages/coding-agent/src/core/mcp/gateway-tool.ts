@@ -1,7 +1,7 @@
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import { type Static, Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
-import { isRecord, stringArg } from "../tools/present-utils.ts";
+import { isRecord } from "../tools/present-utils.ts";
 import { presentMcp } from "../tools/query-presenters.ts";
 import { wrapToolDefinition } from "../tools/tool-definition-wrapper.ts";
 import type { McpManager } from "./manager.ts";
@@ -138,15 +138,13 @@ export function createMcpToolDefinition(
 					isError: true,
 				};
 			}
-			// A close failure is returned, not thrown. Keep the diagnostic even if fitting drops the server summary.
+			// A close failure is returned, not thrown. The server summary already contains its diagnostic.
 			const closeFailure =
 				params.action === "disconnect" &&
 				isRecord(result) &&
 				isRecord(result.server) &&
-				result.server.status === "error"
-					? { ...result, isError: true, content: stringArg(result.server, "lastError") || "MCP disconnect failed" }
-					: undefined;
-			const formatted = options.manager.formatGatewayResult(params.action, closeFailure ?? result);
+				result.server.status === "error";
+			const formatted = options.manager.formatGatewayResult(params.action, result);
 			return {
 				content: [{ type: "text", text: formatted.text }],
 				details: { result: formatted.result },

@@ -572,15 +572,15 @@ describe("built-in query tool presenters", () => {
 			);
 		});
 
-		it("keeps a search to one line and shows only the useful tool details on expansion", () => {
+		it("keeps a search to one line and expands the tool details and returned text", () => {
 			const result = { ...search, matches: [match] };
 			const found = gateway(search, result);
 			expect(plain(found.title)).toBe("Found simulator build tool");
 			expect(found.summary).toBeUndefined();
-			expect(texts(found.body)).toBe(
+			expect(texts(found.body)).toContain(
 				[build.tool, match.summary, "Server: MobileBuildMCP", "Access: Write"].join("\n"),
 			);
-			expect(find(found.body, "code")).toBeUndefined();
+			expect(texts(found.body)).toContain(JSON.stringify(result));
 		});
 
 		it("keeps returned schemas on expansion, not in discovery summaries", () => {
@@ -600,21 +600,57 @@ describe("built-in query tool presenters", () => {
 				expect(texts(row.body)).toContain("deviceId");
 				expect(texts(row.body)).toContain("outputSchema");
 				expect(texts(row.body)).toContain("buildId");
-				expect(texts(row.body)).not.toContain("private-metadata");
+				expect(plain(row.title)).not.toContain("private-metadata");
 			}
 		});
 
+		it.each([PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, PRESENTATION_MAX_SERIALIZED_BYTES])(
+			"keeps selected schemas inspectable after a large search description at %i bytes",
+			(maxBytes) => {
+				const selectedTool = {
+					...build,
+					description: "x".repeat(maxBytes),
+					inputSchema: { required: ["deviceId"] },
+					outputSchema: { required: ["buildId"] },
+				};
+				const result = { matches: [match], selectedTool };
+				const row = presented("mcp", presentMcp, done(search, JSON.stringify(result), { result }), maxBytes);
+				expect(texts(row.body)).toContain("deviceId");
+				expect(texts(row.body)).toContain("buildId");
+				expect(texts(row.body)).toContain("…");
+			},
+		);
+
 		it("distinguishes no matches, incomplete discovery, and multiple matches", () => {
 			expect(plain(gateway(search, { matches: [] }).title)).toBe("No matching tools found");
-			const partial = gateway(search, { matches: [], coverage: { missingServers: ["docs"] } });
+			const coverage = { missingServers: ["docs"], staleServers: ["notes"] };
+			const partial = gateway(search, { matches: [], coverage });
 			expect(plain(partial.title)).toBe("Tool search incomplete");
 			expect(texts(partial.body)).toContain("Reconnect");
+			expect(texts(partial.body)).toContain(JSON.stringify(coverage));
+			const schemaOmitted = "Use describe: the complete tool description exceeds the discovery budget.";
+			const omitted = gateway(search, { matches: [match], schemaOmitted });
+			expect(texts(omitted.body)).toContain(schemaOmitted);
 			const many = gateway(search, { matches: [match, { server: "other", tool: "run_tests", risk: "read" }] });
 			expect(plain(many.title)).toBe("Found 2 matching tools");
 			expect(many.summary).toBeUndefined();
 			expect(texts(many.body)).toContain("run_tests · other");
-			expect(texts(many.body)).not.toContain("private-metadata");
+			expect(plain(many.title)).not.toContain("private-metadata");
 		});
+
+		it.each(["search", "describe", "status", "list_servers", "list_tools", "list_resources", "list_prompts"])(
+			"expands the final %s text when a hook replaces discovery details",
+			(action) => {
+				const args = { action, ...build };
+				for (const details of [undefined, { replaced: true }, { result: { unrelated: true } }]) {
+					const input = done(args, "\u001b[31mHook note\u001b[0m", details, false, [
+						{ type: "text", text: "Next step" },
+					]);
+					const row = presented("mcp", presentMcp, input, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+					expect(texts(row.body)).toContain("Hook note\nNext step");
+				}
+			},
+		);
 
 		it("keeps exact tool names in details while bounding titles and stripping terminal controls", () => {
 			const name = `find  ${"a".repeat(120)}_one`;
@@ -651,6 +687,59 @@ describe("built-in query tool presenters", () => {
 			}
 			const disabled = gateway({ action: "status", server: "docs" }, { servers, enabled: false });
 			expect(plain(disabled.title)).toBe("MCP is disabled");
+		});
+
+		it("shows status diagnostics alongside valid servers and when none could load", () => {
+			const diagnostics = [
+				{ severity: "error", serverId: "bad", message: "Missing stdio command" },
+				{ severity: "warning", serverId: "other", message: "Invalid concurrency" },
+			];
+			for (const servers of [[], [{ id: "docs", status: "ready" }]]) {
+				const row = gateway({ action: "status" }, { enabled: !!servers.length, diagnostics, servers });
+				expect(plain(row.title)).not.toBe("MCP is disabled");
+				expect(texts(row.summary)).toContain("Missing stdio command");
+				expect(texts(row.body)).toMatch(/bad.*Missing stdio command/);
+				expect(texts(row.body)).toMatch(/other.*Invalid concurrency/);
+				if (servers.length) expect(texts(row.body)).toContain("docs");
+			}
+		});
+
+		it.each(["status", "list_servers", "list_tools", "list_resources", "list_prompts"])(
+			"shows the truncated %s preview and cache outcome",
+			(action) => {
+				const content = `{"action":"${action}","entries":[`;
+				const result = { action, content, truncation: { truncated: true } };
+				const args = { action, server: "docs" };
+				const cached = gateway(args, { ...result, cache: { id: "mcpout_123" } });
+				const lost = gateway(args, { ...result, cacheUnavailable: true });
+				for (const row of [cached, lost]) {
+					expect(texts(row.summary)).toMatch(/truncated/i);
+					expect(texts(row.body)).toContain(content);
+				}
+				expect(texts(cached.body)).toContain("mcpout_123");
+				expect(texts(lost.body)).toMatch(/cache unavailable/i);
+			},
+		);
+
+		it("keeps the final catalog text when a hook retains only truncation metadata", () => {
+			const result = { truncation: { truncated: true }, cacheUnavailable: true };
+			const input = done({ action: "list_prompts", server: "docs" }, "Reduced by hook", { result });
+			const row = presented("mcp", presentMcp, input);
+			expect(texts(row.body)).toContain("Reduced by hook");
+			expect(texts(row.summary)).toMatch(/truncated/i);
+		});
+
+		it("explains an oversized tool instead of reporting an ordinary empty page", () => {
+			const args = { action: "list_tools", server: "docs" };
+			const result = { tools: [], total: 3, oversizedEntry: true, nextCursor: "after-first" };
+			const cached = gateway(args, { ...result, cache: { id: "mcpout_456" } });
+			const lost = gateway(args, { ...result, cacheUnavailable: true });
+			for (const row of [cached, lost]) {
+				expect(texts(row.summary)).toMatch(/too large/i);
+				expect(texts(row.body)).toContain("after-first");
+			}
+			expect(texts(cached.body)).toContain("mcpout_456");
+			expect(texts(lost.body)).toMatch(/cache unavailable/i);
 		});
 
 		it("uses the catalog total, expands the returned page and reports connection changes", () => {
@@ -759,6 +848,18 @@ describe("built-in query tool presenters", () => {
 				expect(`${plain(row.title)}\n${texts(row.body)}`).toContain("mobilebuildmcp.build_run_sim");
 			}
 		});
+
+		it.each([PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, PRESENTATION_MAX_SERIALIZED_BYTES])(
+			"fits long tool names to %i bytes without losing the MCP diagnostic",
+			(maxBytes) => {
+				const args = { action: "call", server: "docs", tool: `read_${"x".repeat(maxBytes)}` };
+				const row = presented("mcp", presentMcp, done(args, "Tool unavailable", undefined, true), maxBytes);
+				expect(texts(row.summary)).toBe("Tool unavailable");
+				expect(texts(row.body)).toContain("read_x");
+				expect(texts(row.body)).toContain("…");
+				expect(Buffer.byteLength(JSON.stringify(row))).toBeLessThanOrEqual(maxBytes);
+			},
+		);
 
 		it("fits very long failed describe targets without losing the diagnostic or reconnect hint", () => {
 			const args = { action: "describe", server: "docs", tool: "x".repeat(16_500) };
@@ -896,10 +997,35 @@ describe("built-in query tool presenters", () => {
 			expect(texts(remote.body)).not.toContain('"action"');
 		});
 
+		it.each(["read_note", "read-note"])("identifies nested %s calls even with identical readable names", (tool) => {
+			const live = presented("mcp", presentMcp, running({ server: "notes", tool }));
+			expect(plain(live.title)).toBe("Read note");
+			expect(plain(live.activity)).toContain(`notes.${tool}`);
+		});
+
+		it("keeps the full nested tool name and current progress when the activity is shortened", () => {
+			const tool = `find_${"a".repeat(120)}_two`;
+			const live = presented("mcp", presentMcp, running({ server: "notes", tool }, "Looking up notes"));
+			expect(plain(live.activity)).toContain("…");
+			expect(texts(live.body)).toContain(tool);
+			expect(texts(live.body)).toContain("Looking up notes");
+		});
+
+		it.each(['{"phase":"Compiling"}', "[1]", '{"message":"still  running"}'])(
+			"treats progress %s as literal text with and without a total",
+			(message) => {
+				const text = `\u001b[32m${message}\u001b[0m`;
+				const live = presented("mcp", presentMcp, running(call, text, { progress: 1, total: 3 }));
+				expect(find(live.summary, "progress")).toMatchObject({ label: message });
+				const unknown = presented("mcp", presentMcp, running(build, text, { progress: 1 }));
+				expect(texts(unknown.summary)).toBe(message);
+			},
+		);
+
 		it("shows a running MCP server call's progress, and its message without a total", () => {
 			const args = { server: "gh", tool: "search" };
 			const live = presented("mcp", presentMcp, running(args, "[1/3] Compiling", { progress: 1, total: 3 }));
-			expect(plain(live.activity)).toBe("gh");
+			expect(plain(live.activity)).toBe("gh.search");
 			expect(find(live.summary, "progress")).toMatchObject({
 				kind: "determinate",
 				value: 1,

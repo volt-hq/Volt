@@ -93,7 +93,12 @@ describe("live feed", () => {
 		});
 	});
 
-	it("streams an MCP server call's progress as a tool item that ends with the call", async () => {
+	it.each([
+		{ scenario: "no gateway", server: "", tool: "", concurrent: false },
+		{ scenario: "different server", server: "other", tool: "search", concurrent: false },
+		{ scenario: "different tool", server: "docs", tool: "read", concurrent: false },
+		{ scenario: "matching gateway alongside another tool", server: "docs", tool: "search", concurrent: true },
+	])("streams a separate MCP server call lifecycle with $scenario", async ({ server, tool, concurrent }) => {
 		const { harness, feed, items } = await feedHarness();
 		const emit = (event: AgentSessionEvent): void =>
 			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
@@ -104,6 +109,17 @@ describe("live feed", () => {
 			tool: "search",
 			risk: "read" as const,
 		};
+		if (server) {
+			emit({
+				type: "tool_execution_start",
+				toolCallId: "gateway",
+				toolName: "mcp",
+				args: { action: "call", server, tool },
+			});
+		}
+		if (concurrent) emit({ type: "tool_execution_start", toolCallId: "other", toolName: "run_code", args: {} });
+		const before = harness.session.liveState.snapshot().tools.get("gateway");
+		if (server) expect(before?.ended).toBe(false);
 		emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
 		emit({
 			type: "mcp_call_update",
@@ -117,11 +133,11 @@ describe("live feed", () => {
 		});
 		// How the call progresses is its presentation's to show; the live item carries no details.
 		expect(harness.session.liveState.snapshot().tools.get("mcp_call:c1")?.partial).not.toHaveProperty("details");
+		expect(harness.session.liveState.snapshot().tools.get("gateway")).toEqual(before);
 		emit({ type: "mcp_call_end", call: { ...call, status: "failed", durationMs: 5 } });
+		expect(harness.session.liveState.snapshot().tools.get("gateway")).toEqual(before);
 		expect(
-			items()
-				.filter((item) => item.type === "tool")
-				.map((item) => item.type === "tool" && item.op),
+			items().flatMap((item) => (item.type === "tool" && item.toolCallId === "mcp_call:c1" ? [item.op] : [])),
 		).toEqual(["start", "update", "end"]);
 		expect(items().at(-1)).toMatchObject({ type: "tool", op: "end", isError: true });
 		// Nothing commits a nested call: it leaves the streaming state when it ends.

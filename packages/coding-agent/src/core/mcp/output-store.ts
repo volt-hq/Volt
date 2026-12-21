@@ -8,7 +8,7 @@ import {
 	writePrivateNewFileSync,
 } from "../../utils/private-files.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "../tools/truncate.ts";
-import type { McpCacheReference, McpGatewayInput, McpOutputTruncation } from "./types.ts";
+import type { McpCacheReference, McpGatewayInput, McpOutputTruncation, McpServerSummary } from "./types.ts";
 
 const DEFAULT_MAX_CACHE_ENTRY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_CACHE_ENTRIES = 64;
@@ -218,9 +218,11 @@ export class McpOutputStore {
 		}
 
 		const hasContent = typeof record.content === "string";
-		const content = hasContent ? (record.content as string) : text;
+		const fullOutput = hasContent ? (record.content as string) : text;
 		// A failed close previews diagnostic lines, but the byte cursor reads the full server result.
-		const fullOutput = action === "disconnect" && record.server ? text : content;
+		const server = action === "disconnect" ? (record.server as McpServerSummary | undefined) : undefined;
+		const closeFailed = server?.status === "error";
+		const content = closeFailed ? server.lastError || "MCP disconnect failed" : fullOutput;
 		let cache: McpCacheReference | undefined;
 		if (hasContent && typeof previousCache?.id === "string" && typeof previousCache.read === "string") {
 			cache = { id: previousCache.id, read: previousCache.read };
@@ -249,7 +251,7 @@ export class McpOutputStore {
 			action,
 			...identity,
 			...(record.status === "failed" || record.status === "completed" ? { status: record.status } : {}),
-			...(record.isError === true ? { isError: true } : {}),
+			...(closeFailed || record.isError === true ? { isError: true } : {}),
 			content: preview,
 			truncation: {
 				truncated: true,

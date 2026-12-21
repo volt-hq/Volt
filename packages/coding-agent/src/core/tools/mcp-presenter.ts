@@ -1,13 +1,20 @@
-/** The transcript shows the work and its output, not the MCP gateway envelope. */
+/** Compact MCP summaries with the technical details available on expansion. */
 import { isDeepStrictEqual } from "node:util";
 import {
 	PRESENTATION_MAX_SERIALIZED_BYTES,
+	PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
 	type ToolPresentation,
 	type UiNode,
 	type UiNodeStyledText,
 } from "@hansjm10/volt-protocol";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
-import { fitPresentation, resultText, type ToolPresenter, type ToolPresentInput } from "../ui/presentation.ts";
+import {
+	fitPresentation,
+	resultText,
+	serializedBytes,
+	type ToolPresenter,
+	type ToolPresentInput,
+} from "../ui/presentation.ts";
 import {
 	type Args,
 	argSpan,
@@ -17,6 +24,7 @@ import {
 	oneLine,
 	presentationOf,
 	stringArg,
+	TITLE_TEXT_MAX_CHARS,
 	textNode,
 	titleOf,
 	titleSpans,
@@ -54,7 +62,8 @@ function toolBody(tool: string, server: string, result: Args): UiNode[] {
 	if (server) items.push({ key: "server", label: "Server", value: server });
 	if (risk) items.push({ key: "risk", label: "Access", value: risk.charAt(0).toUpperCase() + risk.slice(1) });
 	const body: UiNode[] = [];
-	if (tool) body.push(textNode("tool", [{ text: tool, code: true, bold: true }]));
+	if (tool.length > TITLE_TEXT_MAX_CHARS) body.push({ type: "code", key: "tool", code: tool });
+	else if (tool) body.push(textNode("tool", [{ text: tool, code: true, bold: true }]));
 	if (description && description !== "No description.") body.push(textNode("description", description, "muted"));
 	if (items.length) body.push({ type: "keyValue", key: "details", items });
 	return body;
@@ -87,9 +96,9 @@ function listing(entries: Args[], toolKey?: "tool" | "name"): UiNode[] {
 	return rows.length ? [{ type: "code", key: "entries", code: rows.join("\n") }] : [];
 }
 
-function searchResult(result: Args, query: string): ToolPresentation {
-	if (!Array.isArray(result.matches))
-		return presentationOf(titleOf("Searched tools for", query), { showsDuration: true });
+function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
+	const query = literal(input.args.query);
+	if (!Array.isArray(result.matches)) return presentOutput(titleOf("Searched tools for", query), input, result);
 	const matches = result.matches.filter(isRecord);
 	const first = matches[0];
 	const body: UiNode[] = [];
@@ -107,13 +116,29 @@ function searchResult(result: Args, query: string): ToolPresentation {
 		body.push(...listing(matches, "tool"));
 	}
 	const coverage = isRecord(result.coverage) ? result.coverage : {};
-	if ([coverage.missingServers, coverage.staleServers].some((servers) => Array.isArray(servers) && servers.length)) {
-		body.push(
-			warningNode("Some tool catalogs were missing or out of date. Reconnect those servers to refresh them."),
-		);
+	const gaps: string[] = [];
+	if (Array.isArray(coverage.missingServers) && coverage.missingServers.length)
+		gaps.push(`Missing: ${coverage.missingServers.map(toolId).join(", ")}`);
+	if (Array.isArray(coverage.staleServers) && coverage.staleServers.length)
+		gaps.push(`Out of date: ${coverage.staleServers.map(toolId).join(", ")}`);
+	if (gaps.length) {
+		body.push({ type: "code", key: "coverage", code: gaps.join("\n") });
+		body.push(warningNode("Reconnect those servers to refresh their tool catalogs."));
 		if (!first) title = "Tool search incomplete";
 	}
+	if (typeof result.schemaOmitted === "string") body.push(warningNode(literal(result.schemaOmitted, 240), "omitted"));
+	const output = stripTerminalControls(resultText(input.result));
+	if (output) {
+		const raw: UiNode = { type: "code", key: "output", code: output };
+		const expanded = presentationOf(title, { body: [...body, raw], showsDuration: true });
+		if (serializedBytes(expanded) <= PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES) return expanded;
+		// Prefer the complete response over repeating its highlights if only the response fits.
+		const plain = presentationOf(title, { body: [raw], showsDuration: true });
+		if (serializedBytes(plain) <= PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES) return plain;
+	}
+	// Fit schemas independently so a long description cannot push them off the end of the result.
 	body.push(...schemas(result.selectedTool));
+	if (output) body.push({ type: "code", key: "output", code: outputText(input, result) });
 	return fitted(title, body);
 }
 
@@ -125,8 +150,14 @@ function outputBlock(text: string, action: unknown, result: Args): string {
 		// Remote sanitization rebuilds records with null prototypes, including nested records.
 		const comparable = Object.getPrototypeOf(result) === null ? structuredClone(result) : result;
 		if (isRecord(parsed) && isDeepStrictEqual(parsed, comparable)) {
+			if (action === "search" && Array.isArray(parsed.matches) && isRecord(parsed.selectedTool)) {
+				// The large-response view already has separate blocks for these fields.
+				const { inputSchema: _inputSchema, outputSchema: _outputSchema, ...metadata } = parsed.selectedTool;
+				return JSON.stringify({ ...parsed, selectedTool: metadata });
+			}
 			if (action === "read_cache" && "value" in parsed) return JSON.stringify(parsed.value);
 			if (action === "disconnect" && isRecord(parsed.server)) return stringArg(parsed.server, "lastError") ?? "";
+			if (action === "list_tools" && parsed.oversizedEntry === true) return stringArg(parsed, "content") ?? "";
 			return stringArg(parsed, "content") ?? text;
 		}
 	} catch {
@@ -177,6 +208,15 @@ function cachePage(result: Args): UiNode | undefined {
 	return textNode("page", `${range} of ${total}${more}`, "muted");
 }
 
+function outputText(input: ToolPresentInput, result: Args): string {
+	const blocks = input.result?.content.flatMap((block) =>
+		block.type === "text" && typeof block.text === "string"
+			? [outputBlock(block.text, input.args.action, result)]
+			: [],
+	);
+	return stripTerminalControls(blocks?.join("\n") ?? "");
+}
+
 /** Keep the literal payload in a trimmable block, including compact JSON longer than a terminal line. */
 function presentOutput(
 	title: UiNodeStyledText,
@@ -184,12 +224,7 @@ function presentOutput(
 	result: Args,
 	{ failure, callDetails }: { failure?: string; callDetails?: UiNode[] } = {},
 ): ToolPresentation {
-	const blocks = input.result?.content.flatMap((block) =>
-		block.type === "text" && typeof block.text === "string"
-			? [outputBlock(block.text, input.args.action, result)]
-			: [],
-	);
-	const output = stripTerminalControls(blocks?.join("\n") ?? "");
+	const output = outputText(input, result);
 	const truncated = truncationOf(result) !== undefined;
 	const message = callDetails || failure ? resultMessage(output, truncated) : "";
 	const summary: UiNode[] = [];
@@ -230,7 +265,11 @@ function presentCall(input: ToolPresentInput, result: Args, server: string, tool
 		title = titleOf(`${title} ·`, server);
 	}
 	if (!done) {
-		const message = resultMessage(stripTerminalControls(resultText(input.result)));
+		// A progress label is text, not a result envelope. Spaces inside it can be significant.
+		const progressText = stripTerminalControls(resultText(input.result))
+			.replace(/[\n\t]/g, " ")
+			.trim();
+		const message = progressText.length > 240 ? `${progressText.slice(0, 239)}…` : progressText;
 		const summary: UiNode[] = [];
 		const details = isRecord(input.result?.details) ? input.result.details : {};
 		const progress = numberArg(details, "progress");
@@ -246,12 +285,15 @@ function presentCall(input: ToolPresentInput, result: Args, server: string, tool
 			});
 		} else if (message) summary.push(textNode("message", message, "muted"));
 		const activity: UiNodeStyledText = [{ text: server || "MCP", token: "accent" }];
+		const nestedTool = input.args.action === undefined ? oneLine(tool) : "";
+		if (nestedTool) activity.push({ text: `.${nestedTool}`, code: true });
 		if (simulatorBuild) activity.push({ text: " · iOS Simulator", token: "muted" });
-		return { ...presentationOf(title, { summary, showsDuration: true }), activity };
+		const body = nestedTool && nestedTool !== tool ? [...summary, ...toolBody(tool, server, result)] : [];
+		return { ...fitted(title, body, summary), activity };
 	}
 	return presentOutput(title, input, result, {
 		failure: failed ? "MCP tool call failed" : undefined,
-		callDetails: input.args.action === "call" ? toolBody(tool, server, result) : [],
+		callDetails: toolBody(tool, server, result),
 	});
 }
 
@@ -347,27 +389,62 @@ export const presentMcp: ToolPresenter = (input) => {
 	if (action === "read_resource" || action === "get_prompt" || action === "read_cache") {
 		return presentOutput(title, input, result);
 	}
-	if (action === "search") return searchResult(result, literal(args.query));
+	if (action === "search") return searchResult(input, result);
 	if (action === "describe") {
 		const body = toolBody(tool, server, result);
-		// Over the gateway budget, the returned schemas are only a serialized preview.
-		if (truncationOf(result)) return presentOutput(title, input, result, { callDetails: body });
-		return fitted(title, [...body, ...schemas(result)]);
+		const schemaNodes = schemas(result);
+		// A gateway preview or a hook's replacement text may be all that remains of the description.
+		if (truncationOf(result) || (!schemaNodes.length && !stringArg(result, "description", "summary", "risk"))) {
+			return presentOutput(title, input, result, { callDetails: body });
+		}
+		return fitted(title, [...body, ...schemaNodes]);
 	}
 	const catalog =
 		action === "status" ? "servers" : literal(action).match(/^list_(tools|servers|resources|prompts)$/)?.[1];
-	const page = catalog && result[catalog];
-	if (catalog && Array.isArray(page)) {
+	if (catalog) {
+		const stale = result.stale === true ? [warningNode("This tool catalog may be out of date.", "stale")] : [];
+		if (truncationOf(result) || result.oversizedEntry === true) {
+			const reason =
+				result.oversizedEntry === true ? "Tool entry was too large to return." : "Catalog output was truncated.";
+			const cacheId = isRecord(result.cache) ? literal(result.cache.id) : "";
+			const warning = warningNode(`${reason} ${cacheId ? `Cached as ${cacheId}.` : "Cache unavailable."}`);
+			const body: UiNode[] = [warning];
+			const preview = outputText(input, result);
+			if (preview) body.push({ type: "code", key: "output", code: preview });
+			if (typeof result.nextCursor === "string")
+				body.push(textNode("cursor", `Next cursor: ${literal(result.nextCursor)}`, "muted"));
+			return fitted(title, [...body, ...stale], [warning]);
+		}
+		const page = result[catalog];
+		if (!Array.isArray(page)) return presentOutput(title, input, result);
 		const entries = page.filter(isRecord);
 		const count = numberArg(result, "total") ?? entries.length;
 		const noun = count === 1 ? catalog.slice(0, -1) : catalog;
 		const body = listing(entries, catalog === "tools" ? "name" : undefined);
-		if (result.stale === true) body.push(warningNode("This tool catalog may be out of date."));
+		const summary: UiNode[] = [];
+		if (action === "status" && Array.isArray(result.diagnostics)) {
+			const diagnostics = result.diagnostics
+				.filter(isRecord)
+				.map((entry) =>
+					[
+						literal(entry.severity),
+						toolId(entry.serverId),
+						stripTerminalControls(stringArg(entry, "message") ?? ""),
+					]
+						.filter(Boolean)
+						.join(": "),
+				);
+			if (diagnostics.length) {
+				summary.push(warningNode(oneLine(diagnostics[0], 240)));
+				body.push({ type: "code", key: "diagnostics", code: diagnostics.join("\n") });
+				if (!entries.length) return fitted(title, body, summary);
+			}
+		}
 		const heading =
 			action === "status" && result.enabled === false
 				? "MCP is disabled"
 				: `Found ${count} ${server ? "" : "MCP "}${noun}`;
-		return fitted(server ? titleOf(`${heading} from`, server) : heading, body);
+		return fitted(server ? titleOf(`${heading} from`, server) : heading, [...body, ...stale], summary);
 	}
 	return presentationOf(title, { showsDuration: true });
 };
