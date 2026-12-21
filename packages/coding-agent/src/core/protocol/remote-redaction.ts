@@ -50,6 +50,7 @@ import type {
 	LiveItem,
 	LiveValue,
 	OptInLiveValueKind,
+	QueryResult,
 	ToolPresentation,
 	UiNode,
 	UiPatchOp,
@@ -69,6 +70,7 @@ import {
 	WORK_CHECKPOINT_MAX_SERIALIZED_BYTES,
 } from "@hansjm10/volt-protocol";
 import { createIrohRemoteProjectionSanitizer, type IrohRemoteSanitizerOptions } from "../remote/iroh/sanitizer.ts";
+import { createReviewFileMetadata } from "../review-target-metadata.ts";
 import { fitPresentation } from "../ui/presentation.ts";
 import { presentationChange } from "../ui/presentation-state.ts";
 import { redactedWorkPhase } from "../work/phase.ts";
@@ -80,8 +82,8 @@ type ToolItem = Extract<LiveItem, { type: "tool" }>;
 
 /** One connection's outbound redaction. */
 export interface FrameRedactor {
-	/** The frame as the client may see it; none when nothing of it may reach the client. */
-	redact(frame: HostFrame): HostFrame | undefined;
+	/** The frame as the client may see it. A result's query name is not part of the wire frame. */
+	redact(frame: HostFrame, query?: string): HostFrame | undefined;
 	/** A client's answer to a host request, mapped back to the option values the host asked with. */
 	response(requestId: string, response: HostResponse): HostResponse;
 }
@@ -997,7 +999,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	const fits = (frame: HostFrame): boolean => jsonBytes(frame) <= options.frameBytes;
 
 	return {
-		redact(frame) {
+		redact(frame, query) {
 			switch (frame.type) {
 				case "live":
 					return redactLive(frame);
@@ -1033,6 +1035,18 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 					return sanitize(frame);
 				case "result": {
 					const redacted = sanitize(frame);
+					if (query === "review.files" || query === "review.result") {
+						// Redacting either path can grow an item. Refit the visible prefix against the original totals.
+						const target =
+							query === "review.files"
+								? (redacted.data as QueryResult<"review.files">)
+								: (redacted.data as QueryResult<"review.result">).target;
+						const { files } = target;
+						target.files = createReviewFileMetadata(files.items, {
+							...files,
+							inventoryComplete: files.isComplete,
+						});
+					}
 					return fits(redacted)
 						? redacted
 						: {

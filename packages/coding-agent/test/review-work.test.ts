@@ -13,10 +13,17 @@ import { createLoopbackClient, ProtocolRejectedError } from "../src/client/proto
 import type { ExecuteReviewWorkflowResult, ParsedReview } from "../src/core/review.ts";
 import { reviewWorkExecution } from "../src/core/review.ts";
 import { appendReviewRun, getReviewRun, type ReviewRunRecord } from "../src/core/review-state.ts";
-import { REVIEW_WORK_MAX_ACTIVE, reviewWorkData, reviewWorkInput } from "../src/core/review-work.ts";
+import {
+	activeReviewFiles,
+	REVIEW_WORK_MAX_ACTIVE,
+	reviewWorkData,
+	reviewWorkInput,
+	startReviewWork,
+} from "../src/core/review-work.ts";
 import { WorkError, type WorkExecution, type WorkExecutor, type WorkRegistry } from "../src/core/work/registry.ts";
 import { createHarness, type Harness } from "./suite/harness.ts";
 import { createHostHarness, type HostHarness } from "./suite/host-harness.ts";
+import { appendsEntryType } from "./utilities/faulty-log.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -146,6 +153,69 @@ describe("review work", () => {
 		await work.settled("review:one");
 		expect(work.get("review:one")).toMatchObject({ state: "cancelling", outcome: "cancelled" });
 		expect(work.running()).toEqual([]);
+	});
+
+	it("keeps snapshot files only for admitted reviews, isolated by conversation and work id", async () => {
+		const { work } = (await sessionHarness()).session;
+		const other = (await sessionHarness()).session.work;
+		const start = async (registry: WorkRegistry, workId: string, path: string) => {
+			const run = held();
+			await startReviewWork(
+				registry,
+				{
+					workId,
+					action: "review.uncommitted",
+					target: "uncommitted changes",
+					changedFiles: [{ path, status: "modified", additions: 4, deletions: 2 }],
+				},
+				run.execute,
+			);
+			return run;
+		};
+		const first = await start(work, "review:one", "one.ts");
+		await start(work, "review:two", "two.ts");
+		await start(other, "review:one", "other.ts");
+		await expect(start(work, "review:one", "replacement.ts")).rejects.toThrow();
+		expect(activeReviewFiles(work, "review:one")?.items[0].path).toBe("one.ts");
+		expect(activeReviewFiles(work, "review:two")?.items[0].path).toBe("two.ts");
+		expect(activeReviewFiles(other, "review:one")?.items[0].path).toBe("other.ts");
+		expect(work.get("review:one")?.input).toEqual({ action: "review.uncommitted", target: "uncommitted changes" });
+
+		first.release({ outcome: "failed" });
+		await work.cancel("review:two");
+		await work.waitForIdle();
+		expect(activeReviewFiles(work, "review:one")).toBeUndefined();
+		expect(activeReviewFiles(work, "review:two")).toBeUndefined();
+		await other.cancelAll("closed");
+		expect(activeReviewFiles(other, "review:one")).toBeUndefined();
+	});
+
+	it("evicts snapshot files when the executor detaches without a recorded outcome", async () => {
+		const harness = await createHarness({ log: "memory" });
+		cleanups.push(() => harness.cleanup());
+		const { work } = harness.session;
+		const workId = "review:rollback";
+		const run = held();
+		await startReviewWork(
+			work,
+			{
+				workId,
+				action: "review.uncommitted",
+				target: "changes",
+				changedFiles: [{ path: "one.ts", status: "added", additions: 1, deletions: 0 }],
+			},
+			run.execute,
+		);
+		expect(activeReviewFiles(work, workId)?.items[0].path).toBe("one.ts");
+		// Roll back the finish and the registry's retry without the result.
+		harness.log!.failNext("rolled_back", appendsEntryType("work_finished"));
+		harness.log!.failNext("rolled_back", appendsEntryType("work_finished"));
+		run.release();
+		await work.settled(workId);
+		const record = work.get(workId);
+		expect(record?.kind).toBe("review");
+		expect(record?.outcome).toBeUndefined();
+		expect(activeReviewFiles(work, workId)).toBeUndefined();
 	});
 
 	it("bounds the target a review's input keeps to a title", async () => {

@@ -51,7 +51,11 @@ import {
 } from "./pr-review.ts";
 import { RpcConversationIdentifierSchema, RpcQueueModeSchema } from "./primitives.ts";
 import { ProjectedEntrySchema } from "./projected.ts";
-import { RpcReviewWorkflowListResponseSchema, RpcReviewWorkflowResultResponseSchema } from "./projections.ts";
+import {
+	RpcReviewFileMetadataSchema,
+	RpcReviewWorkflowListResponseSchema,
+	RpcReviewWorkflowResultResponseSchema,
+} from "./projections.ts";
 import { IrohRemoteSessionIdSchema, IrohRemoteWorkingDirectorySchema } from "./remote-handshake.ts";
 import { ConversationInfoSchema, ResourcesSchema, ToolSummarySchema } from "./resources.ts";
 import {
@@ -500,6 +504,11 @@ export const QUERY_SCHEMAS = {
 	},
 	/** The review engines extensions registered that this client may start, with their options. */
 	"review.engines": { params: EmptyInputSchema, result: RpcListReviewEnginesSchema },
+	/** Changed files of the snapshot captured for a running or finished review. */
+	"review.files": {
+		params: Type.Object({ runId }, closed),
+		result: Type.Object({ runId, files: RpcReviewFileMetadataSchema }, closed),
+	},
 	"review.general": {
 		params: Type.Object({ runId }, closed),
 		result: Type.Object(RpcReviewGeneralSchema.properties, {

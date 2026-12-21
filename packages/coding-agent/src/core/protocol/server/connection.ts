@@ -625,7 +625,7 @@ export function serveHostConnection(
 	let stopObservingClose: () => void = () => {};
 	const pendingWrites = new Set<Promise<void>>();
 
-	const write = (frame: HostFrame, fromCatalogQueue = false): void => {
+	const write = (frame: HostFrame, context?: { fromCatalogQueue?: boolean; query?: string }): void => {
 		if (fatalWritten) return;
 		if (closing && frame.type !== "fatal" && frame.type !== "ended") return;
 		if (frame.type !== "fatal") {
@@ -637,7 +637,7 @@ export function serveHostConnection(
 		}
 		// Watchers and synchronous attachment callbacks can invalidate catalogs
 		// before welcome. Keep their order, including repeats, until it is written.
-		if (frame.type === "changed" && !fromCatalogQueue && (!welcomeWritten || flushingCatalogs)) {
+		if (frame.type === "changed" && !context?.fromCatalogQueue && (!welcomeWritten || flushingCatalogs)) {
 			if (pendingCatalogChanges.length >= MAX_PENDING_FRAMES) {
 				void close({ code: "invalid_frame", message: "Too many catalog changes pending welcome" });
 				return;
@@ -647,7 +647,7 @@ export function serveHostConnection(
 		}
 		let redacted: HostFrame | undefined;
 		try {
-			redacted = redactor.redact(frame);
+			redacted = redactor.redact(frame, context?.query);
 		} catch (error) {
 			void fail(error);
 			return;
@@ -678,7 +678,7 @@ export function serveHostConnection(
 		flushingCatalogs = true;
 		while (pendingCatalogChanges.length > 0 && !closing && !fatalWritten) {
 			const catalog = pendingCatalogChanges.shift()!;
-			write({ type: "changed", catalog }, true);
+			write({ type: "changed", catalog }, { fromCatalogQueue: true });
 		}
 		flushingCatalogs = false;
 	}
@@ -1339,7 +1339,7 @@ export function serveHostConnection(
 			const data = await ClientScope.run(client.id, () =>
 				queryRegistry.runFrame(intentContext(conversation), frame.query, frame.params),
 			);
-			write({ type: "result", queryId: frame.queryId, data });
+			write({ type: "result", queryId: frame.queryId, data }, { query: frame.query });
 		} catch (error) {
 			write({ type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) });
 		}
@@ -1391,7 +1391,7 @@ export function serveHostConnection(
 			const data = await ClientScope.run(client.id, () =>
 				queryRegistry.runFrame({ ...intentContext(undefined), closedLog }, frame.query, frame.params),
 			);
-			write({ type: "result", queryId: frame.queryId, data });
+			write({ type: "result", queryId: frame.queryId, data }, { query: frame.query });
 		} catch (error) {
 			write({ type: "query_error", queryId: frame.queryId, reason: queryErrorReason(error) });
 		} finally {

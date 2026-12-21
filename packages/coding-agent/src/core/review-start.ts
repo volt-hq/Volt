@@ -18,7 +18,7 @@ import {
 	reviewWorkTarget,
 } from "./review.ts";
 import { startEngineReview } from "./review-engine-run.ts";
-import { reviewWorkInput } from "./review-work.ts";
+import { startReviewWork } from "./review-work.ts";
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 /** What of the conversation's session a review start uses. */
@@ -205,9 +205,15 @@ async function startReviewAt(
 	const parentResourceLoader = options.remote ? undefined : session.resourceLoader;
 	const reviewed = reviewWorkTarget(prepared.resolution) + (streamlined ? " (streamlined verification)" : "");
 	try {
-		await session.work.start(
-			"review",
-			reviewWorkInput(prepared.action, reviewed),
+		await startReviewWork(
+			session.work,
+			{
+				workId: prepared.workflowId,
+				parentWorkId: options.parentWorkId,
+				action: prepared.action,
+				target: reviewed,
+				changedFiles: prepared.resolution.changedFiles,
+			},
 			async (ctx) => {
 				try {
 					const result = await pipeline.execute({
@@ -239,10 +245,6 @@ async function startReviewAt(
 				} finally {
 					place.release();
 				}
-			},
-			{
-				workId: prepared.workflowId,
-				...(options.parentWorkId === undefined ? {} : { parentWorkId: options.parentWorkId }),
 			},
 		);
 	} catch (error) {

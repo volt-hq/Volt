@@ -14,8 +14,13 @@ import type { JsonValue } from "@hansjm10/volt-ai";
 import { WORK_TITLE_MAX_CHARS } from "@hansjm10/volt-protocol";
 import { openReviewFindings } from "./host/review-handoff.ts";
 import type { ParsedReview } from "./review-report.ts";
+import {
+	createReviewFileMetadata,
+	type ReviewFileMetadata,
+	type ReviewFileMetadataSource,
+} from "./review-target-metadata.ts";
 import type { SessionManager } from "./session-manager.ts";
-import { WorkError, type WorkKindDefinition } from "./work/registry.ts";
+import { WorkError, type WorkExecutor, type WorkKindDefinition, type WorkRegistry } from "./work/registry.ts";
 
 /** Most reviews running at once in one conversation. */
 export const REVIEW_WORK_MAX_ACTIVE = 3;
@@ -40,6 +45,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** The input of review work for `action` on `target`, the target bounded to a title. */
 export function reviewWorkInput(action: string, target: string): JsonValue {
 	return { action, target: target.slice(0, WORK_TITLE_MAX_CHARS) } satisfies ReviewWorkInput;
+}
+
+/** Only the bounded projection survives between reads, owned by the conversation rather than a client or pass. */
+const activeFiles = new WeakMap<WorkRegistry, Map<string, ReviewFileMetadata>>();
+
+/** Start either review engine with the inventory of its prepared snapshot, without putting it in the log. */
+export async function startReviewWork(
+	work: WorkRegistry,
+	options: ReviewWorkInput & {
+		readonly workId: string;
+		readonly parentWorkId?: string;
+		readonly changedFiles: readonly ReviewFileMetadataSource[];
+	},
+	execute: WorkExecutor,
+): Promise<void> {
+	const { workId, parentWorkId, action, target, changedFiles } = options;
+	const files = createReviewFileMetadata(changedFiles);
+	await work.start("review", reviewWorkInput(action, target), execute, {
+		workId,
+		...(parentWorkId === undefined ? {} : { parentWorkId }),
+	});
+	// Publish only after admission. A rejected start must not replace an existing run's files.
+	const runs = activeFiles.get(work) ?? new Map<string, ReviewFileMetadata>();
+	activeFiles.set(work, runs);
+	runs.set(workId, files);
+	void work.settled(workId).then(() => runs.delete(workId));
+}
+
+/** The snapshot files while the review is open. Once finished, the durable record owns the inventory. */
+export function activeReviewFiles(work: WorkRegistry, workId: string): ReviewFileMetadata | undefined {
+	const record = work.get(workId);
+	if (record?.kind !== "review" || record.outcome !== undefined) return undefined;
+	const files = activeFiles.get(work)?.get(workId);
+	return files && structuredClone(files);
 }
 
 /** The result data of completed review work, or undefined for other work. */

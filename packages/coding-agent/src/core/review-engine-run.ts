@@ -43,7 +43,7 @@ import {
 	type ReviewIncrementalPlan,
 	type ReviewRunStatus,
 } from "./review-state.ts";
-import { type ReviewWorkData, reviewWorkInput } from "./review-work.ts";
+import { type ReviewWorkData, startReviewWork } from "./review-work.ts";
 import type { SessionManager } from "./session-manager.ts";
 import type { SessionWriter } from "./session-writer.ts";
 import type { SettingsManager } from "./settings-manager.ts";
@@ -296,10 +296,11 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 	};
 
 	try {
-		await options.work.start("review", reviewWorkInput(action, shown), execute, {
-			workId,
-			...(options.parentWorkId === undefined ? {} : { parentWorkId: options.parentWorkId }),
-		});
+		await startReviewWork(
+			options.work,
+			{ workId, parentWorkId: options.parentWorkId, action, target: shown, changedFiles: resolution.changedFiles },
+			execute,
+		);
 	} catch (error) {
 		await resolution.dispose();
 		throw error;

@@ -422,6 +422,7 @@ describe("starting a review on the built-in pipeline", () => {
 				};
 			},
 			work: {
+				settled: async () => {},
 				start: async (
 					_kind: string,
 					_input: unknown,
@@ -449,7 +450,7 @@ describe("starting a review on the built-in pipeline", () => {
 				return {
 					workflowId: "review-1",
 					action: "review.uncommitted",
-					resolution: { description: "uncommitted changes", dispose: async () => {} },
+					resolution: { description: "uncommitted changes", changedFiles: [], dispose: async () => {} },
 				};
 			},
 			execute: async (options: { cwd: string }) => {

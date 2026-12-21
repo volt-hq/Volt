@@ -8875,6 +8875,9 @@
 					"$ref": "#/$defs/Frame.query.review.engines"
 				},
 				{
+					"$ref": "#/$defs/Frame.query.review.files"
+				},
+				{
 					"$ref": "#/$defs/Frame.query.review.general"
 				},
 				{
@@ -9915,6 +9918,37 @@
 				},
 				"params": {
 					"$ref": "#/$defs/EmptyInput"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.query.review.files": {
+			"type": "object",
+			"required": [
+				"type",
+				"queryId",
+				"query",
+				"params"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "query"
+				},
+				"queryId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"query": {
+					"type": "string",
+					"const": "review.files"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"params": {
+					"$ref": "#/$defs/QueryParams.review.files"
 				}
 			},
 			"additionalProperties": false
@@ -18061,6 +18095,7 @@
 				"review.discussions",
 				"review.discussion_source",
 				"review.engines",
+				"review.files",
 				"review.general",
 				"review.result",
 				"review.runs"
@@ -18446,6 +18481,18 @@
 		},
 		"QueryParams.review.engines": {
 			"$ref": "#/$defs/EmptyInput"
+		},
+		"QueryParams.review.files": {
+			"type": "object",
+			"required": [
+				"runId"
+			],
+			"properties": {
+				"runId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				}
+			},
+			"additionalProperties": false
 		},
 		"QueryParams.review.general": {
 			"type": "object",
@@ -19793,6 +19840,95 @@
 		},
 		"QueryResult.review.engines": {
 			"$ref": "#/$defs/RpcListReviewEngines"
+		},
+		"QueryResult.review.files": {
+			"type": "object",
+			"required": [
+				"runId",
+				"files"
+			],
+			"properties": {
+				"runId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"files": {
+					"type": "object",
+					"required": [
+						"totalCount",
+						"projectedCount",
+						"omittedCount",
+						"additions",
+						"deletions",
+						"isComplete",
+						"items"
+					],
+					"properties": {
+						"totalCount": {
+							"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+						},
+						"projectedCount": {
+							"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+						},
+						"omittedCount": {
+							"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+						},
+						"additions": {
+							"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+						},
+						"deletions": {
+							"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+						},
+						"isComplete": {
+							"type": "boolean"
+						},
+						"items": {
+							"type": "array",
+							"items": {
+								"type": "object",
+								"required": [
+									"path",
+									"status",
+									"additions",
+									"deletions"
+								],
+								"properties": {
+									"path": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 4096
+									},
+									"previousPath": {
+										"type": "string",
+										"minLength": 1,
+										"maxLength": 4096
+									},
+									"status": {
+										"type": "string",
+										"enum": [
+											"added",
+											"modified",
+											"deleted",
+											"renamed",
+											"copied",
+											"type-changed"
+										]
+									},
+									"additions": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									},
+									"deletions": {
+										"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+									}
+								},
+								"additionalProperties": false
+							},
+							"maxItems": 200
+						}
+					},
+					"additionalProperties": false
+				}
+			},
+			"additionalProperties": false
 		},
 		"QueryResult.review.general": {
 			"type": "object",
