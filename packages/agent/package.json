@@ -1,6 +1,6 @@
 {
 	"name": "@hansjm10/volt-agent-core",
-	"version": "0.9.4",
+	"version": "0.9.5",
 	"description": "Product-agnostic conversation kernel over an append-only log, and the stateless agent loop it runs",
 	"type": "module",
 	"main": "./dist/index.js",
@@ -28,8 +28,8 @@
 		"prepublishOnly": "npm run clean && npm run build"
 	},
 	"dependencies": {
-		"@hansjm10/volt-ai": "^0.9.4",
-		"@hansjm10/volt-protocol": "^0.9.4",
+		"@hansjm10/volt-ai": "^0.9.5",
+		"@hansjm10/volt-protocol": "^0.9.5",
 		"typebox": "1.1.38"
 	},
 	"keywords": [
