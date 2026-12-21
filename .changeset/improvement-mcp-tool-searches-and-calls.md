@@ -2,4 +2,6 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-improvement(mcp): MCP tool searches and calls now show compact summaries, progress, and errors in the transcript, with technical details available on expansion.
+improvement(mcp): MCP discovery results use compact summaries, and gateway calls show progress and errors in the same transcript row.
+
+Expand a row to see exact tool names, descriptions, schemas, catalog entries, and cache recovery details.

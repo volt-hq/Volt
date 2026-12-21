@@ -605,6 +605,32 @@ describe("built-in query tool presenters", () => {
 			}
 		});
 
+		it("expands the full tool description and metadata without adding them to the summary", () => {
+			const args = { action: "describe", server: "docs", tool: "read_note" };
+			const description = `${"Read a note. ".repeat(30)}\nKeep  both spaces.`;
+			const result = {
+				...args,
+				description,
+				risk: "read",
+				trustedRead: false,
+				annotations: { readOnlyHint: true },
+				metadataHash: "docs-revision",
+				inputSchema: { required: ["noteId"] },
+				outputSchema: { required: ["noteText"] },
+			};
+			const row = gateway(args, result);
+			expect(row.summary).toBeUndefined();
+			const body = texts(row.body);
+			expect(body).toContain(description);
+			expect(body).toMatch(/trustedRead.*false/);
+			expect(body).toMatch(/annotations.*readOnlyHint.*true/);
+			expect(body).toContain("docs-revision");
+			const large = gateway(args, { ...result, description: "x".repeat(80_000) });
+			expect(texts(large.body)).toContain("noteId");
+			expect(texts(large.body)).toContain("noteText");
+			expect(texts(large.body)).toContain("docs-revision");
+		});
+
 		it.each([PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, PRESENTATION_MAX_SERIALIZED_BYTES])(
 			"keeps selected schemas inspectable after a large search description at %i bytes",
 			(maxBytes) => {
@@ -816,6 +842,64 @@ describe("built-in query tool presenters", () => {
 			expect(plain(connected.title)).toBe("Connected to MobileBuildMCP");
 			expect(connected.summary).toBeUndefined();
 			expect(connected.body).toBeUndefined();
+		});
+
+		it("expands catalog metadata alongside the entries and page cursor", () => {
+			const server = "docs";
+			const tools = gateway(
+				{ action: "list_tools", server },
+				{
+					tools: [{ name: "read_note", description: "Read a note", risk: "read", trustedRead: false }],
+					metadataHash: "docs-revision",
+					stale: true,
+					nextCursor: "next-page",
+				},
+			);
+			expect(texts(tools.summary)).toContain("out of date");
+			expect(texts(tools.body)).toContain("Read a note");
+			expect(texts(tools.body)).toMatch(/trustedRead.*false/);
+			expect(texts(tools.body)).toContain("docs-revision");
+			expect(texts(tools.body)).toContain("Next cursor: next-page");
+			const resources = gateway(
+				{ action: "list_resources", server },
+				{
+					resources: [
+						{ name: "Notes", uri: "docs://notes", description: "All notes", mimeType: "text/plain", size: 0 },
+					],
+				},
+			);
+			expect(resources.summary).toBeUndefined();
+			expect(texts(resources.body)).toContain("All notes");
+			expect(texts(resources.body)).toContain("text/plain");
+			expect(texts(resources.body)).toMatch(/size.*0/);
+			const prompts = gateway(
+				{ action: "list_prompts", server },
+				{
+					prompts: [{ name: "review", description: "Review a note", arguments: [{ name: "noteId" }] }],
+				},
+			);
+			expect(texts(prompts.body)).toContain("Review a note");
+			expect(texts(prompts.body)).toContain("noteId");
+		});
+
+		it.each([
+			[PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, 80],
+			[PRESENTATION_MAX_SERIALIZED_BYTES, 280],
+		])("keeps a page of long resource URIs and descriptions within %i bytes", (maxBytes, count) => {
+			const args = { action: "list_resources", server: "docs" };
+			const resources = Array.from({ length: count }, (_, i) => ({
+				server: args.server,
+				name: "Report",
+				uri: `docs://catalog/${"folder-name/".repeat(8)}${i}/`,
+				description: `v${i}.`,
+			}));
+			const result = { ...args, resources };
+			const row = presented("mcp", presentMcp, done(args, JSON.stringify(result), { result }), maxBytes);
+			const body = texts(row.body);
+			for (const resource of resources) {
+				expect(body).toContain(resource.uri);
+				expect(body).toContain(resource.description);
+			}
 		});
 
 		it("distinguishes identically named resources by their full URIs", () => {

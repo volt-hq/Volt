@@ -15,7 +15,7 @@ Implemented today:
 - optional direct tool promotion from fresh cached metadata via `directTools`
 - optional per-server `trustedReads` declarations for operation-authorized reads in restricted session profiles
 - MCP lifecycle event streaming (`mcp_events.v1`): the manager emits `mcp_servers_changed`, `mcp_server_status_changed`, `mcp_auth_request`, `mcp_auth_update`, and `mcp_call_start`/`mcp_call_update`/`mcp_call_end` through the AgentSession event stream, so TUI, RPC, daemon, and mobile clients observe MCP state without polling; the iOS app routes these into live server/auth/call state
-- iOS MCP surfaces: a host-approval card for pushed auth requests (mirroring LSP install approvals), live active-call display in the MCP servers view, and chat transcript tool cards that render gateway and direct-tool calls as `mcp <server>.<tool>` with risk, truncation, and cache-id visibility
+- iOS MCP surfaces: a host-approval card for pushed auth requests (mirroring LSP install approvals), live active-call display in the MCP servers view, and chat transcript cards that use the titles and expandable details Volt supplies for gateway and direct-tool calls
 
 Not yet implemented from the roadmap sections below: full-screen `/mcp` TUI manager and direct-tool metadata demotion UI.
 
@@ -101,7 +101,7 @@ MCP 4 configured / 1 connected / 1 auth
 
 Tool rendering:
 
-- `mcp` calls render as `mcp <server>.<tool>` when the action is a tool call.
+- Gateway calls use readable titles. For example, `read_note` on `docs` shows `Read note` while running, `Read note · docs` on success, or `Failed: Read note` on failure. Expand the row to see the exact tool name and server.
 - Search and describe calls render as compact discovery events.
 - Results default to a small summary with expandable details.
 - Truncation and sidecar/cache ids are visible.

@@ -56,7 +56,7 @@ function toolLabel(server: string, tool: string, title?: unknown) {
 	return { simulatorBuild, label: simulatorBuild ? "simulator build tool" : words || "MCP tool" };
 }
 
-function toolBody(tool: string, server: string, result: Args): UiNode[] {
+function toolBody(tool: string, server: string, result: Args, fullDescription = false): UiNode[] {
 	const description = literal(stringArg(result, "summary", "description"), 300);
 	const risk = literal(result.risk);
 	const items = [];
@@ -65,7 +65,11 @@ function toolBody(tool: string, server: string, result: Args): UiNode[] {
 	const body: UiNode[] = [];
 	if (tool.length > TITLE_TEXT_MAX_CHARS) body.push({ type: "code", key: "tool", code: tool });
 	else if (tool) body.push(textNode("tool", [{ text: tool, code: true, bold: true }]));
-	if (description && description !== "No description.") body.push(textNode("description", description, "muted"));
+	if (fullDescription && typeof result.description === "string" && result.description !== description) {
+		body.push({ type: "code", key: "description", code: stripTerminalControls(result.description) });
+	} else if (description && (fullDescription || description !== "No description.")) {
+		body.push(textNode("description", description, "muted"));
+	}
 	if (items.length) body.push({ type: "keyValue", key: "details", items });
 	return body;
 }
@@ -85,17 +89,43 @@ function schemas(tool: unknown): UiNode[] {
 	return nodes;
 }
 
-/** One trimmable block lets each profile keep as many returned entries as fit. */
+/** Keep unrendered fields on expansion without repeating large schemas or entire pages. */
+function remainingFields(record: Args, ...shown: string[]): string {
+	const fields = Object.entries(record).filter(([key]) => !shown.includes(key));
+	return fields.length ? JSON.stringify(Object.fromEntries(fields)) : "";
+}
+
+/** Keep each entry together without repeating long tool names or resource URIs. */
 function listing(entries: Args[], toolKey?: "tool" | "name"): UiNode[] {
+	const overflow: string[] = [];
 	const rows = entries.map((entry) => {
 		const name = toolKey ? toolId(entry[toolKey]) : literal(stringArg(entry, "displayName", "name"));
 		const id = toolId(entry.id ?? entry.uri);
 		const lastError = stripTerminalControls(stringArg(entry, "lastError") ?? "").replace(/[\n\t]/g, " ");
-		return [name, id !== name ? id : "", serverName(entry.server), literal(entry.status ?? entry.risk), lastError]
+		const label = [
+			name,
+			id !== name ? id : "",
+			serverName(entry.server),
+			literal(entry.status ?? entry.risk),
+			lastError,
+		]
 			.filter(Boolean)
 			.join(" · ");
+		// Search already includes the response alongside its match labels.
+		if (toolKey === "tool") return label;
+		const extra = remainingFields(entry, "name", "displayName", "id", "uri", "server", "status", "risk", "lastError");
+		if (!extra) return label;
+		const row = `${label} · ${extra}`;
+		if (serializedBytes(row) * entries.length <= PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES) return row;
+		// Fit metadata over a row's share separately so it cannot hide later entries.
+		const ref = `[${overflow.length + 1}]`;
+		overflow.push(`${ref} ${extra}`);
+		return `${label} ${ref}`;
 	});
-	return rows.length ? [{ type: "code", key: "entries", code: rows.join("\n") }] : [];
+	const body: UiNode[] = [];
+	if (rows.length) body.push({ type: "code", key: "entries", code: rows.join("\n") });
+	if (overflow.length) body.push({ type: "code", key: "metadata", code: overflow.join("\n") });
+	return body;
 }
 
 function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
@@ -481,12 +511,14 @@ export const presentMcp: ToolPresenter = (input) => {
 	}
 	if (action === "search") return searchResult(input, result);
 	if (action === "describe") {
-		const body = toolBody(tool, server, result);
 		const schemaNodes = schemas(result);
 		// A gateway preview or a hook's replacement text may be all that remains of the description.
 		if (truncationOf(result) || (!schemaNodes.length && !stringArg(result, "description", "summary", "risk"))) {
-			return presentOutput(title, input, result, { callDetails: body });
+			return presentOutput(title, input, result, { callDetails: toolBody(tool, server, result) });
 		}
+		const body = toolBody(tool, server, result, true);
+		const metadata = remainingFields(result, "server", "tool", "description", "risk", "inputSchema", "outputSchema");
+		if (metadata) body.push({ type: "code", key: "metadata", code: metadata });
 		return fitted(title, [...body, ...schemaNodes]);
 	}
 	const catalog =
@@ -512,6 +544,13 @@ export const presentMcp: ToolPresenter = (input) => {
 		const count = numberArg(result, "total") ?? entries.length;
 		const noun = count === 1 ? catalog.slice(0, -1) : catalog;
 		const body = listing(entries, catalog === "tools" ? "name" : undefined);
+		if (typeof result.metadataHash === "string") {
+			body.push({
+				type: "code",
+				key: "metadataHash",
+				code: `metadataHash: ${stripTerminalControls(result.metadataHash)}`,
+			});
+		}
 		if (action === "status" && Array.isArray(result.diagnostics)) {
 			const diagnostics = result.diagnostics
 				.filter(isRecord)
