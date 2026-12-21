@@ -87,9 +87,10 @@ function schemas(tool: unknown): UiNode[] {
 /** One trimmable block lets each profile keep as many returned entries as fit. */
 function listing(entries: Args[], toolKey?: "tool" | "name"): UiNode[] {
 	const rows = entries.map((entry) => {
-		const name = toolKey ? toolId(entry[toolKey]) : literal(stringArg(entry, "displayName", "name", "uri", "id"));
-		const id = toolId(entry.id);
-		return [name, id !== name ? id : "", serverName(entry.server), literal(entry.status ?? entry.risk)]
+		const name = toolKey ? toolId(entry[toolKey]) : literal(stringArg(entry, "displayName", "name"));
+		const id = toolId(entry.id ?? entry.uri);
+		const lastError = stripTerminalControls(stringArg(entry, "lastError") ?? "").replace(/[\n\t]/g, " ");
+		return [name, id !== name ? id : "", serverName(entry.server), literal(entry.status ?? entry.risk), lastError]
 			.filter(Boolean)
 			.join(" · ");
 	});
@@ -138,7 +139,7 @@ function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
 	}
 	// Fit schemas independently so a long description cannot push them off the end of the result.
 	body.push(...schemas(result.selectedTool));
-	if (output) body.push({ type: "code", key: "output", code: outputText(input, result) });
+	if (output) body.push({ type: "code", key: "output", code: outputText(input, result).text });
 	return fitted(title, body);
 }
 
@@ -156,7 +157,9 @@ function outputBlock(text: string, action: unknown, result: Args): string {
 				return JSON.stringify({ ...parsed, selectedTool: metadata });
 			}
 			if (action === "read_cache" && "value" in parsed) return JSON.stringify(parsed.value);
-			if (action === "disconnect" && isRecord(parsed.server)) return stringArg(parsed.server, "lastError") ?? "";
+			if (action === "disconnect" && isRecord(parsed.server) && parsed.server.status === "error") {
+				return stringArg(parsed, "content") ?? stringArg(parsed.server, "lastError") ?? "";
+			}
 			if (action === "list_tools" && parsed.oversizedEntry === true) return stringArg(parsed, "content") ?? "";
 			return stringArg(parsed, "content") ?? text;
 		}
@@ -208,13 +211,20 @@ function cachePage(result: Args): UiNode | undefined {
 	return textNode("page", `${range} of ${total}${more}`, "muted");
 }
 
-function outputText(input: ToolPresentInput, result: Args): string {
+/** Parse previews from the first text block, before any separately appended hook notes. */
+function outputText(input: ToolPresentInput, result: Args): { first: string; text: string } {
 	const blocks = input.result?.content.flatMap((block) =>
 		block.type === "text" && typeof block.text === "string"
-			? [outputBlock(block.text, input.args.action, result)]
+			? [stripTerminalControls(outputBlock(block.text, input.args.action, result))]
 			: [],
 	);
-	return stripTerminalControls(blocks?.join("\n") ?? "");
+	return { first: blocks?.find((block) => block.trim()) ?? "", text: blocks?.join("\n") ?? "" };
+}
+
+function truncationWarning(reason: string, result: Args): UiNode {
+	const cacheId = isRecord(result.cache) ? literal(result.cache.id) : "";
+	if (cacheId) return warningNode(`${reason} Use read_cache with cacheId ${cacheId}.`);
+	return warningNode(result.cacheUnavailable === true ? `${reason} Cache unavailable.` : reason);
 }
 
 /** Keep the literal payload in a trimmable block, including compact JSON longer than a terminal line. */
@@ -224,9 +234,9 @@ function presentOutput(
 	result: Args,
 	{ failure, callDetails }: { failure?: string; callDetails?: UiNode[] } = {},
 ): ToolPresentation {
-	const output = outputText(input, result);
+	const { first, text: output } = outputText(input, result);
 	const truncated = truncationOf(result) !== undefined;
-	const message = callDetails || failure ? resultMessage(output, truncated) : "";
+	const message = callDetails || failure ? resultMessage(first, truncated) : "";
 	const summary: UiNode[] = [];
 	if (failure) summary.push(textNode("error", message || failure, "error"));
 	else if (message) summary.push(textNode("message", message, "muted"));
@@ -243,7 +253,7 @@ function presentOutput(
 	} else if (callDetails?.length) body.push(...summary);
 	if (callDetails) body.push(...callDetails);
 	if (truncated) {
-		const warning = warningNode("Tool output was truncated.");
+		const warning = truncationWarning("Tool output was truncated.", result);
 		summary.push(warning);
 		if (body.length) body.push(warning);
 	}
@@ -269,7 +279,8 @@ function presentCall(input: ToolPresentInput, result: Args, server: string, tool
 		const progressText = stripTerminalControls(resultText(input.result))
 			.replace(/[\n\t]/g, " ")
 			.trim();
-		const message = progressText.length > 240 ? `${progressText.slice(0, 239)}…` : progressText;
+		const message =
+			progressText.length > 240 ? `${progressText.slice(0, 239).replace(/[\ud800-\udbff]$/, "")}…` : progressText;
 		const summary: UiNode[] = [];
 		const details = isRecord(input.result?.details) ? input.result.details : {};
 		const progress = numberArg(details, "progress");
@@ -288,7 +299,7 @@ function presentCall(input: ToolPresentInput, result: Args, server: string, tool
 		const nestedTool = input.args.action === undefined ? oneLine(tool) : "";
 		if (nestedTool) activity.push({ text: `.${nestedTool}`, code: true });
 		if (simulatorBuild) activity.push({ text: " · iOS Simulator", token: "muted" });
-		const body = nestedTool && nestedTool !== tool ? [...summary, ...toolBody(tool, server, result)] : [];
+		const body = tool && nestedTool !== tool ? [...summary, ...toolBody(tool, server, result)] : [];
 		return { ...fitted(title, body, summary), activity };
 	}
 	return presentOutput(title, input, result, {
@@ -354,7 +365,13 @@ export const presentMcp: ToolPresenter = (input) => {
 		}
 		return presentCall(input, result, server, tool);
 	}
-	const serverResult = isRecord(result.server) ? result.server : {};
+	// A hook's replacement details can describe a different server or operation.
+	const serverResult =
+		isRecord(result.server) &&
+		(result.action === undefined || result.action === action) &&
+		(result.server.id === undefined || result.server.id === stringArg(args, "server")?.trim().toLowerCase())
+			? result.server
+			: {};
 	if (input.state === "done" && action === "disconnect" && (isFailed(input) || serverResult.status === "error")) {
 		return presentOutput(titleOf("Failed to disconnect from", server), input, result, {
 			failure: "MCP disconnect failed",
@@ -402,18 +419,19 @@ export const presentMcp: ToolPresenter = (input) => {
 	const catalog =
 		action === "status" ? "servers" : literal(action).match(/^list_(tools|servers|resources|prompts)$/)?.[1];
 	if (catalog) {
-		const stale = result.stale === true ? [warningNode("This tool catalog may be out of date.", "stale")] : [];
+		const summary = result.stale === true ? [warningNode("This tool catalog may be out of date.", "stale")] : [];
+		const footer = [...summary];
+		if (typeof result.nextCursor === "string") {
+			footer.push({ type: "code", key: "cursor", code: `Next cursor: ${stripTerminalControls(result.nextCursor)}` });
+		}
 		if (truncationOf(result) || result.oversizedEntry === true) {
 			const reason =
 				result.oversizedEntry === true ? "Tool entry was too large to return." : "Catalog output was truncated.";
-			const cacheId = isRecord(result.cache) ? literal(result.cache.id) : "";
-			const warning = warningNode(`${reason} ${cacheId ? `Cached as ${cacheId}.` : "Cache unavailable."}`);
+			const warning = truncationWarning(reason, result);
 			const body: UiNode[] = [warning];
-			const preview = outputText(input, result);
+			const preview = outputText(input, result).text;
 			if (preview) body.push({ type: "code", key: "output", code: preview });
-			if (typeof result.nextCursor === "string")
-				body.push(textNode("cursor", `Next cursor: ${literal(result.nextCursor)}`, "muted"));
-			return fitted(title, [...body, ...stale], [warning]);
+			return fitted(title, [...body, ...footer], [warning, ...summary]);
 		}
 		const page = result[catalog];
 		if (!Array.isArray(page)) return presentOutput(title, input, result);
@@ -421,7 +439,6 @@ export const presentMcp: ToolPresenter = (input) => {
 		const count = numberArg(result, "total") ?? entries.length;
 		const noun = count === 1 ? catalog.slice(0, -1) : catalog;
 		const body = listing(entries, catalog === "tools" ? "name" : undefined);
-		const summary: UiNode[] = [];
 		if (action === "status" && Array.isArray(result.diagnostics)) {
 			const diagnostics = result.diagnostics
 				.filter(isRecord)
@@ -444,7 +461,13 @@ export const presentMcp: ToolPresenter = (input) => {
 			action === "status" && result.enabled === false
 				? "MCP is disabled"
 				: `Found ${count} ${server ? "" : "MCP "}${noun}`;
-		return fitted(server ? titleOf(`${heading} from`, server) : heading, [...body, ...stale], summary);
+		return fitted(server ? titleOf(`${heading} from`, server) : heading, [...body, ...footer], summary);
+	}
+	if (
+		((action === "connect" || action === "disconnect") && typeof serverResult.status !== "string") ||
+		(action === "set_enabled" && typeof serverResult.enabled !== "boolean")
+	) {
+		return presentOutput(title, input, result);
 	}
 	return presentationOf(title, { showsDuration: true });
 };

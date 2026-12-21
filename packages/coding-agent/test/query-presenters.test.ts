@@ -638,8 +638,10 @@ describe("built-in query tool presenters", () => {
 			expect(plain(many.title)).not.toContain("private-metadata");
 		});
 
-		it.each(["search", "describe", "status", "list_servers", "list_tools", "list_resources", "list_prompts"])(
-			"expands the final %s text when a hook replaces discovery details",
+		const catalogs = ["status", "list_servers", "list_tools", "list_resources", "list_prompts"];
+
+		it.each(["search", "describe", ...catalogs, "connect", "disconnect", "set_enabled"])(
+			"expands the final %s text when a hook replaces gateway details",
 			(action) => {
 				const args = { action, ...build };
 				for (const details of [undefined, { replaced: true }, { result: { unrelated: true } }]) {
@@ -651,6 +653,26 @@ describe("built-in query tool presenters", () => {
 				}
 			},
 		);
+
+		it.each(["connect", "disconnect", "set_enabled"])("ignores unrelated server state after %s", (action) => {
+			const args = { action, server: "archive", enabled: false };
+			const server = { id: "archive", status: "error", enabled: true };
+			for (const result of [
+				{ action: "other", server },
+				{ action, server: { ...server, id: "elsewhere" } },
+			]) {
+				const row = presented("mcp", presentMcp, done(args, "Archive updated", { result }));
+				expect(texts(row.body)).toBe("Archive updated");
+				expect(plain(row.title)).not.toMatch(/failed|enabled/i);
+			}
+		});
+
+		it("keeps disconnect hook content alongside follow-up text when the server status is missing", () => {
+			const args = { action: "disconnect", server: "archive" };
+			const result = { action: args.action, server: { id: args.server }, content: "Archive updated" };
+			const input = done(args, JSON.stringify(result), { result }, false, [{ type: "text", text: "Refresh" }]);
+			expect(texts(presented("mcp", presentMcp, input).body)).toBe("Archive updated\nRefresh");
+		});
 
 		it("keeps exact tool names in details while bounding titles and stripping terminal controls", () => {
 			const name = `find  ${"a".repeat(120)}_one`;
@@ -689,6 +711,17 @@ describe("built-in query tool presenters", () => {
 			expect(plain(disabled.title)).toBe("MCP is disabled");
 		});
 
+		it.each(["status", "list_servers"])("keeps each server's last error in %s", (action) => {
+			const servers = [
+				{ id: "docs", status: "error", lastError: "\u001b[31mConnection refused\u001b[0m" },
+				{ id: "notes", status: "error", lastError: "Timed out" },
+			];
+			const body = texts(gateway({ action }, { servers }).body);
+			expect(body).toMatch(/docs.*error.*Connection refused/);
+			expect(body).toMatch(/notes.*error.*Timed out/);
+			expect(body).not.toContain("\u001b");
+		});
+
 		it("shows status diagnostics alongside valid servers and when none could load", () => {
 			const diagnostics = [
 				{ severity: "error", serverId: "bad", message: "Missing stdio command" },
@@ -704,7 +737,7 @@ describe("built-in query tool presenters", () => {
 			}
 		});
 
-		it.each(["status", "list_servers", "list_tools", "list_resources", "list_prompts"])(
+		it.each([...catalogs, "call", "read_resource", "get_prompt", "describe"])(
 			"shows the truncated %s preview and cache outcome",
 			(action) => {
 				const content = `{"action":"${action}","entries":[`;
@@ -716,7 +749,7 @@ describe("built-in query tool presenters", () => {
 					expect(texts(row.summary)).toMatch(/truncated/i);
 					expect(texts(row.body)).toContain(content);
 				}
-				expect(texts(cached.body)).toContain("mcpout_123");
+				expect(texts(cached.body)).toMatch(/read_cache.*mcpout_123/);
 				expect(texts(lost.body)).toMatch(/cache unavailable/i);
 			},
 		);
@@ -742,6 +775,16 @@ describe("built-in query tool presenters", () => {
 			expect(texts(lost.body)).toMatch(/cache unavailable/i);
 		});
 
+		it("distinguishes a stale empty catalog from a verified empty one before expansion", () => {
+			const args = { action: "list_tools", server: "docs" };
+			const empty = { tools: [], total: 0 };
+			const fresh = gateway(args, { ...empty, stale: false });
+			expect(plain(fresh.title)).toBe("Found 0 tools from docs");
+			expect(fresh.summary).toBeUndefined();
+			const stale = gateway(args, { ...empty, stale: true });
+			expect(texts(stale.summary)).toContain("out of date");
+		});
+
 		it("uses the catalog total, expands the returned page and reports connection changes", () => {
 			const server = build.server;
 			const tools = Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, risk: "read" }));
@@ -751,9 +794,28 @@ describe("built-in query tool presenters", () => {
 			expect(texts(page.body)).toContain("tool_0");
 			expect(texts(page.body)).toContain("tool_19");
 			expect(texts(page.body)).not.toContain("tool_20");
+			expect(texts(page.body)).toContain("Next cursor: cursor");
 			const connected = gateway({ action: "connect", server }, { server: { id: server, status: "ready" } });
 			expect(plain(connected.title)).toBe("Connected to MobileBuildMCP");
 			expect(connected.summary).toBeUndefined();
+			expect(connected.body).toBeUndefined();
+		});
+
+		it("distinguishes identically named resources by their full URIs", () => {
+			const prefix = `docs://${"a".repeat(120)}/`;
+			const resources = ["one", "two"].map((id) => ({ name: "Report", uri: prefix + id, server: "docs" }));
+			const row = gateway({ action: "list_resources", server: "docs" }, { resources });
+			const lines = texts(row.body).split("\n");
+			for (const [index, resource] of resources.entries()) {
+				expect(lines[index]).toContain(resource.name);
+				expect(lines[index]).toContain(resource.uri);
+			}
+		});
+
+		it.each(["resources", "prompts"])("keeps opaque %s cursors intact, even on empty pages", (catalog) => {
+			const nextCursor = `page  ${"a".repeat(140)}+/=`;
+			const page = gateway({ action: `list_${catalog}`, server: "docs" }, { [catalog]: [], nextCursor });
+			expect(texts(page.body)).toContain(`Next cursor: ${nextCursor}`);
 		});
 
 		it.each(["resources", "prompts"])("keeps %s labels to one bounded line per entry", (catalog) => {
@@ -898,6 +960,22 @@ describe("built-in query tool presenters", () => {
 			expect(texts(annotated.body)).not.toContain('"action"');
 		});
 
+		it.each([
+			{
+				content: 'Structured content:\n{"error":{"message":"Missing device"}}',
+				isError: true,
+				message: "Missing device",
+			},
+			{ content: '{"message":"Ready"}', isError: false, message: "Ready" },
+			{ content: '{"items":[1,2]}', isError: false, message: "" },
+		])("previews $content separately from a hook annotation", ({ content, isError, message }) => {
+			const result = { ...call, content, isError };
+			const input = done(call, JSON.stringify(result), { result }, isError, [{ type: "text", text: "Hook note" }]);
+			const row = presented("mcp", presentMcp, input);
+			expect(texts(row.summary)).toBe(message);
+			expect(texts(row.body)).toContain(`${content.split("\n").at(-1)}\nHook note`);
+		});
+
 		it("unwraps only matching gateway blocks after remote sanitization and key reordering", () => {
 			const remote = createIrohRemoteProjectionSanitizer({ workspacePath: CWD });
 			for (const action of ["call", "read_resource", "get_prompt", "read_cache"]) {
@@ -997,6 +1075,17 @@ describe("built-in query tool presenters", () => {
 			expect(texts(remote.body)).not.toContain('"action"');
 		});
 
+		it.each(["read_note", "read-note", `read_${"x".repeat(120)}_note`])(
+			"keeps the exact gateway tool %s available before completion",
+			(tool) => {
+				const args = { action: "call", server: "notes", tool };
+				const waiting = presented("mcp", presentMcp, pending(args, true));
+				const live = presented("mcp", presentMcp, running(args, "Reading", { progress: 1, total: 3 }));
+				for (const row of [waiting, live]) expect(texts(row.body)).toContain(tool);
+				expect(texts(live.body)).toContain("Reading 1/3");
+			},
+		);
+
 		it.each(["read_note", "read-note"])("identifies nested %s calls even with identical readable names", (tool) => {
 			const live = presented("mcp", presentMcp, running({ server: "notes", tool }));
 			expect(plain(live.title)).toBe("Read note");
@@ -1021,6 +1110,19 @@ describe("built-in query tool presenters", () => {
 				expect(texts(unknown.summary)).toBe(message);
 			},
 		);
+
+		it("never splits a supplementary character at the MCP progress limit", () => {
+			const prefix = "x".repeat(238);
+			const whole = `${prefix}\u{1d11e}`;
+			for (const [message, expected] of [
+				[whole, whole],
+				[`${whole}!`, `${prefix}…`],
+			]) {
+				const live = presented("mcp", presentMcp, running(call, message, { progress: 1, total: 3 }));
+				expect(find(live.summary, "progress")).toMatchObject({ label: expected });
+				expect(texts(presented("mcp", presentMcp, running(call, message)).summary)).toBe(expected);
+			}
+		});
 
 		it("shows a running MCP server call's progress, and its message without a total", () => {
 			const args = { server: "gh", tool: "search" };
