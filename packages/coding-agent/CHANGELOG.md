@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.9.5] - 2026-12-21
+
+Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
+
+### Highlights
+
+- From a paired phone, list active Azure DevOps pull requests, [review a PR](https://volt-cli.dev/docs/usage/#code-review) in its own worktree, and complete it once required policies pass. ([#1399](https://github.com/volt-hq/Volt/issues/1399))
+  Check branch policies and reviewer votes before choosing an allowed merge method. Completion requires merge access and an Azure CLI sign-in or a personal access token with Code (Read & write). Volt keeps the source branch and leaves linked work items unchanged. The list excludes PRs from forks and work items.
+- Browse open GitHub issues on a paired phone and start an agent from an issue. ([#1396](https://github.com/volt-hq/Volt/issues/1396))
+  The phone shows titles, labels, and assignees. The agent reads the issue body on the computer.
+- From a [paired phone](https://volt-cli.dev/docs/daemon/#manage-remote-access-from-the-tui), browse workspace repositories, see GitHub checks and review decisions, and merge a pull request when it’s ready. ([#1392](https://github.com/volt-hq/Volt/issues/1392), [#1394](https://github.com/volt-hq/Volt/issues/1394))
+  With coding or full access, choose a merge method the repository allows. Volt uses the computer's signed-in account and merges only the commit shown on the phone, when GitHub reports it ready. For a previously paired phone, pair it again or reapply its access level (for example, `volt remote access <node-id> set coding`).
+
+### Improvements
+
+- **ai:** Streaming tool calls with large arguments use about a third of the CPU they did while the arguments arrive. ([#1269](https://github.com/volt-hq/Volt/issues/1269))
+- **daemon:** Paired devices can see a running session's repository, worktree, branch, and matching pull request without streaming the session. ([#1406](https://github.com/volt-hq/Volt/issues/1406))
+- **daemon:** Volt uses less memory at startup, in each connected terminal, and when a paired phone lists or opens sessions.
+  Compatible conversations can [share a worker](https://volt-cli.dev/docs/daemon/#shared-workers) across terminals when extensions are disabled, none are found, or all can run in [worker threads](https://volt-cli.dev/docs/extensions/#worker-threads). Compatible TypeScript extensions need no changes.
+- **daemon:** Reduced memory use across terminals in trusted projects with Prompt URL Widget and Swarm Review enabled.
+- **docs:** Code Mode examples now show how to handle image reads, stored values and missing MCP data. ([#1421](https://github.com/volt-hq/Volt/issues/1421))
+- **lsp:** Volt now offers TypeScript 7.1.2 when the built-in TypeScript language server needs installation or repair. ([#1415](https://github.com/volt-hq/Volt/issues/1415))
+- **remote:** Open all findings from a review in one chat on a paired device and return to the same chat after a retry, restart, or reconnect. ([#1317](https://github.com/volt-hq/Volt/issues/1317))
+- **remote:** A paired device with the default coding access can create and remove worktrees and have a pull request checked out for review, as full access already could. ([#1398](https://github.com/volt-hq/Volt/issues/1398))
+  Starting an agent in a new worktree, or a pull request review, from the phone no longer needs the device's access raised to full. The review and chat presets are unchanged. A phone paired earlier gains the permission when it is paired again or its access is set again with `volt remote access <node-id> set coding`.
+- **tools:** Every bash call now gives a short description that titles its card in the TUI and on paired devices; set requireBashDescription to false in settings to make it optional again.
+- **tui:** Reduced memory use when opening terminals and added an experimental native launcher for sharing the UI across compatible terminals.
+
+### Fixes
+
+- **coding-agent:** Bound oversized extension tool results in the conversation and keep the full text in a session file when available. ([#1402](https://github.com/volt-hq/Volt/issues/1402))
+- **coding-agent:** Preserve complete pages and original log links when extension tools append truncation notices.
+- **daemon:** Fixed `worktree_limit_reached` when deleted or idle checkouts still occupied worktree slots ([#1404](https://github.com/volt-hq/Volt/issues/1404)).
+  Volt can archive idle checkouts in older folders and on unmerged or squash-merged branches, keeping their commits for resume. Cleanup can discard regenerable ignored output such as `node_modules` and `dist`.
+- **docs:** Corrected examples for SDK sessions, extension tools, custom providers, compaction, MCP, RPC, and session snapshots. ([#1418](https://github.com/volt-hq/Volt/issues/1418))
+- **lsp:** Volt now reports unverified TypeScript content mapper diagnostics as unavailable instead of treating unchecked files as clean ([#1432](https://github.com/volt-hq/Volt/issues/1432)).
+- **remote:** Paired phones can reconnect directly after the computer’s private IPv4 address or UDP port changes on the same network.
+
 ## [0.9.4] - 2026-12-16
 
 Standalone Windows executables in this release are not code-signed. Windows may show a SmartScreen warning when you first run them.
