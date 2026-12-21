@@ -595,7 +595,7 @@ them. Listing requires `conversation.observe.v1`.
 
 ```json
 {"type":"query","queryId":"issues-1","query":"issues","params":{}}
-{"type":"result","queryId":"issues-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","open":"Open","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat"},"issues":[{"number":336,"title":"Sessions show Detached after backgrounding","url":"https://github.com/owner/myrepo/issues/336","author":"octocat","updatedAt":1795168800000,"labels":["bug","area:chat"],"assignees":["octocat"],"commentCount":4,"viewerIsAuthor":false,"viewerIsAssigned":true}],"truncated":true,"openCount":212}}
+{"type":"result","queryId":"issues-1","data":{"workspaceName":"myrepo","provider":"github","codeHost":{"name":"GitHub","terms":{"pullRequest":"Pull Request","pullRequests":"Pull Requests","pullRequestPrefix":"#","open":"Open","check":"Check","checks":"Checks","merge":"Merge","merged":"Merged","issue":"Issue","issues":"Issues","issuePrefix":"#"}},"repository":"owner/myrepo","viewer":{"login":"octocat"},"issues":[{"number":336,"title":"Sessions show Detached after backgrounding","url":"https://github.com/owner/myrepo/issues/336","author":"octocat","updatedAt":1795168800000,"labels":[{"name":"bug","color":"d73a4a"},{"name":"area:chat"}],"assignees":["octocat"],"commentCount":4,"viewerIsAuthor":false,"viewerIsAssigned":true}],"truncated":true,"openCount":212}}
 ```
 
 An item names an issue; it does not carry what the issue says. The host reads
@@ -607,7 +607,7 @@ optional: a provider leaves out what it cannot say.
 | Field | Meaning |
 |---|---|
 | `author`, `updatedAt` | The author's login; the last update in epoch milliseconds |
-| `labels` | Its labels' names, in the code host's order; at most 20 |
+| `labels` | At most 20 `{name, color?}` objects in the code host's order. `color` is the repository's current RGB color as six hex digits without `#`. A missing or invalid color leaves the name intact. |
 | `assignees` | The logins it is assigned to; at most 10 |
 | `commentCount` | How many comments it has |
 | `viewerIsAuthor`, `viewerIsAssigned` | The viewer wrote it; it is assigned to the viewer |

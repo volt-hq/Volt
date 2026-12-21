@@ -134,7 +134,7 @@ describe("listing open GitHub issues", () => {
 				title: "Work shows sessions as Detached",
 				url: "https://github.com/Owner/Repo/issues/336",
 				viewerDidAuthor: true,
-				labels: { nodes: [{ name: "bug" }, { name: "area:chat" }] },
+				labels: { nodes: [{ name: "bug", color: "d73a4a" }, { name: "area:chat" }] },
 				assignees: { nodes: [{ login: "hubot" }, { login: "mkessler" }] },
 				comments: { totalCount: 4 },
 			}),
@@ -151,7 +151,7 @@ describe("listing open GitHub issues", () => {
 				listed(336, {
 					title: "Work shows sessions as Detached",
 					url: "https://github.com/Owner/Repo/issues/336",
-					labels: ["bug", "area:chat"],
+					labels: [{ name: "bug", color: "d73a4a" }, { name: "area:chat" }],
 					assignees: ["hubot", "mkessler"],
 					commentCount: 4,
 					viewerIsAuthor: true,
@@ -186,6 +186,7 @@ describe("listing open GitHub issues", () => {
 			"issues(states: OPEN, first: $first, orderBy: { field: UPDATED_AT, direction: DESC })",
 		);
 		expect(input.query).toContain("hasIssuesEnabled");
+		expect(input.query).toContain("labels(first: 20) { nodes { name color } }");
 		// A listing names issues: their text and their comments stay on the code host.
 		expect(input.query).not.toMatch(/\bbody|bodyText|bodyHTML\b/u);
 		expect(input.query).toContain("comments { totalCount }");
@@ -380,13 +381,35 @@ describe("listing open GitHub issues", () => {
 });
 
 describe("what GitHub says of a listed issue", () => {
+	it("uses each repository's current color for the same label, including after a refresh", async () => {
+		const repo = repository({ origin: "https://github.com/owner/repo.git" });
+		const fork = repository({ origin: "https://github.com/other/repo.git" });
+		for (const [cwd, path, color] of [
+			[repo, "owner/repo", "d73a4a"],
+			[fork, "other/repo", "00BfFF"],
+			[repo, "owner/repo", "123456"],
+		] as const) {
+			const labels = [{ name: "bug", color }];
+			respond([item(1, { labels: { nodes: labels } }, `https://github.com/${path}`)]);
+			expect(await list(cwd)).toMatchObject({ ok: true, repository: path, issues: [{ labels }] });
+		}
+		expect(runGitHubCli).toHaveBeenCalledTimes(3);
+	});
+
+	it("keeps the label without a color when GitHub omits it or returns anything but six hex digits", async () => {
+		const colors = [undefined, null, 123456, "", "#abcdef", "abc", "1234567", "12345g", "abcdef\n"];
+		const nodes = colors.map((color, index) => ({ name: `label-${index}`, color }));
+		const { issue } = await listOne({ labels: { nodes } });
+		expect(issue.labels).toStrictEqual(nodes.map(({ name }) => ({ name })));
+	});
+
 	it("names its labels once each, in GitHub's order, and only those it could show", async () => {
 		const { issue } = await listOne({
 			labels: {
 				nodes: [
-					{ name: "bug" },
+					{ name: "bug", color: "d73a4a" },
 					{ name: "good first issue" },
-					{ name: "bug" },
+					{ name: "bug", color: "000000" },
 					{ name: "tab\there" },
 					{ name: "x".repeat(129) },
 					{ name: "" },
@@ -396,7 +419,11 @@ describe("what GitHub says of a listed issue", () => {
 				],
 			},
 		});
-		expect(issue.labels).toEqual(["bug", "good first issue", "x".repeat(128)]);
+		expect(issue.labels).toEqual([
+			{ name: "bug", color: "d73a4a" },
+			{ name: "good first issue" },
+			{ name: "x".repeat(128) },
+		]);
 	});
 
 	it("carries no more labels or assignees than it asked for", async () => {

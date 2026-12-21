@@ -2,7 +2,13 @@ import { type GitHubCliResult, runGitHubCli } from "./github-cli.ts";
 import { unavailableReason } from "./github-cli-discovery.ts";
 import { resolveGitHubReviewRepository } from "./github-cli-open-pull-requests.ts";
 import { parseGitHubIssueUrl } from "./github-identity.ts";
-import type { CodeHostOpenIssue, CodeHostOpenIssueListRequest, CodeHostOpenIssueListResult } from "./types.ts";
+import { issueLabel } from "./issue-label.ts";
+import type {
+	CodeHostIssueLabel,
+	CodeHostOpenIssue,
+	CodeHostOpenIssueListRequest,
+	CodeHostOpenIssueListResult,
+} from "./types.ts";
 
 const MAX_ISSUE_NUMBER = 2_147_483_647;
 const MAX_OPEN_LIST_LIMIT = 100;
@@ -25,7 +31,7 @@ const OPEN_ISSUES_QUERY = `query VoltOpenIssues($owner: String!, $name: String!,
       nodes {
         number title url updatedAt viewerDidAuthor
         author { login }
-        labels(first: ${GITHUB_ISSUE_MAX_LABELS}) { nodes { name } }
+        labels(first: ${GITHUB_ISSUE_MAX_LABELS}) { nodes { name color } }
         assignees(first: ${GITHUB_ISSUE_MAX_ASSIGNEES}) { nodes { login } }
         comments { totalCount }
       }
@@ -45,16 +51,27 @@ function isCount(value: unknown): value is number {
 	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= MAX_COUNT;
 }
 
-/** The displayable `key` of each node of a connection, in order; undefined when GitHub withheld the connection. */
-function namesOf(connection: unknown, key: string, maxChars: number, maxItems: number): string[] | undefined {
+function labelsOf(connection: unknown): CodeHostIssueLabel[] | undefined {
 	const nodes = isRecord(connection) ? connection.nodes : undefined;
 	if (!Array.isArray(nodes)) return undefined;
-	const names: string[] = [];
+	const labels = new Map<string, CodeHostIssueLabel>();
 	for (const node of nodes) {
-		const name = isRecord(node) ? node[key] : undefined;
-		if (isDisplayText(name, maxChars) && !names.includes(name)) names.push(name);
+		if (!isRecord(node) || !isDisplayText(node.name, MAX_LABEL_CHARS) || labels.has(node.name)) continue;
+		labels.set(node.name, issueLabel(node.name, node.color));
+		if (labels.size === GITHUB_ISSUE_MAX_LABELS) break;
 	}
-	return names.slice(0, maxItems);
+	return [...labels.values()];
+}
+
+function assigneesOf(connection: unknown): string[] | undefined {
+	const nodes = isRecord(connection) ? connection.nodes : undefined;
+	if (!Array.isArray(nodes)) return undefined;
+	const logins = new Set<string>();
+	for (const node of nodes) {
+		if (isRecord(node) && isDisplayText(node.login, MAX_LOGIN_CHARS)) logins.add(node.login);
+		if (logins.size === GITHUB_ISSUE_MAX_ASSIGNEES) break;
+	}
+	return [...logins];
 }
 
 function parseListing(
@@ -89,8 +106,8 @@ function parseListing(
 		if (!isDisplayText(item.title, MAX_TITLE_CHARS)) continue;
 		const author = isRecord(item.author) ? item.author.login : undefined;
 		const updatedAt = typeof item.updatedAt === "string" ? Date.parse(item.updatedAt) : Number.NaN;
-		const labels = namesOf(item.labels, "name", MAX_LABEL_CHARS, GITHUB_ISSUE_MAX_LABELS);
-		const assignees = namesOf(item.assignees, "login", MAX_LOGIN_CHARS, GITHUB_ISSUE_MAX_ASSIGNEES);
+		const labels = labelsOf(item.labels);
+		const assignees = assigneesOf(item.assignees);
 		const commentCount = isRecord(item.comments) ? item.comments.totalCount : undefined;
 		const viewerLogin = viewer?.toLowerCase();
 		issues.push({

@@ -357,6 +357,12 @@ export type CodeHostOpenPullRequestListResult =
 	  }
 	| { ok: false; reason: CodeHostPullRequestDiscoveryUnavailableReason };
 
+export interface CodeHostIssueLabel {
+	name: string;
+	/** The repository's RGB color as six hex digits without `#`. */
+	color?: string;
+}
+
 /**
  * An open issue of a repository, as its provider lists it. Everything past `url` is optional: a provider leaves
  * out what it cannot say. Neither the issue's text nor its comments are part of a listing.
@@ -370,8 +376,8 @@ export interface CodeHostOpenIssue {
 	author?: string;
 	/** Epoch milliseconds of the issue's last update. */
 	updatedAt?: number;
-	/** Its labels' names, as the code host orders them. */
-	labels?: string[];
+	/** Its labels, as the code host orders them. */
+	labels?: CodeHostIssueLabel[];
 	/** The logins it is assigned to. */
 	assignees?: string[];
 	commentCount?: number;
