@@ -56,12 +56,31 @@ function Install-NpmVolt {
         Fail "npm install failed (exit code $LASTEXITCODE)"
     }
 
+    $npmBin = npm prefix -g
+    if ($LASTEXITCODE -eq 0 -and $npmBin -is [string] -and $npmBin -match '^[A-Za-z]:[\\/]') {
+        # Accept a version manager's prefix. Never run setup through a linked package or a project bin.
+        $setup = $npmBin
+        foreach ($part in @("node_modules", "@hansjm10", "volt-coding-agent", "dist", "cli", "windows-npm-setup.js")) {
+            $setup = Join-Path $setup $part
+            $item = Get-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
+            if (!$item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $setup = $null
+                break
+            }
+        }
+        if ($setup) {
+            node $setup enable $npmBin
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "Could not enable direct terminal launches. See https://volt-cli.dev/docs/windows/"
+            }
+        }
+    }
+
     Write-Host ""
     if (Get-Command volt -ErrorAction SilentlyContinue) {
         Write-Host "Installed. Run 'volt' in a project directory to get started."
         Write-Host "This npm install supports 'volt daemon' and remote/iOS access."
     } else {
-        $npmBin = npm prefix -g
         Write-Host "Installed, but '$npmBin' is not on your PATH. Add it and restart your terminal."
     }
 }

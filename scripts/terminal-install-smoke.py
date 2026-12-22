@@ -18,15 +18,7 @@ def run(command, cwd, **options):
 
 
 def check_launch(command, directory, env):
-    if WINDOWS:
-        # Both Windows npm shims have to propagate child status with redirected streams.
-        if command.suffix == ".ps1":
-            invocation = ["pwsh", "-NoProfile", "-File", command]
-        else:
-            invocation = [command]
-    else:
-        invocation = [command]
-    version = run([*invocation, "--version"], directory, env=env, input=b"", stdout=subprocess.PIPE)
+    version = run([command, "--version"], directory, env=env, input=b"", stdout=subprocess.PIPE)
     if version.stdout.decode().strip() != expected:
         raise ValueError(f"Unexpected version from {command}")
     if WINDOWS:
@@ -46,19 +38,138 @@ def check_launch(command, directory, env):
             raise ValueError(f"Missing view diagnostic from {command}")
 
 
+def check_windows_update(prefix, setup, shims, stock, env):
+    # Keep the package manager and update check offline. Simulate npm replacing its
+    # three launchers and leave a marker in the new helper to prove it ran.
+    agent = work / "update-agent"
+    agent.mkdir()
+    manager = work / "npm-fixture.cjs"
+    manager.write_text("""
+const fs = require("node:fs"), path = require("node:path");
+const [prefix, setup, command, ...args] = process.argv.slice(2);
+if (command === "root") {
+  console.log(path.join(prefix, "node_modules"));
+} else if (command === "install" && args.includes("--ignore-scripts")) {
+  if (process.env.FAIL_UPDATE) process.exit(1);
+  for (const name of ["volt", "volt.cmd", "volt.ps1"]) {
+    fs.copyFileSync(path.join(__dirname, name + ".stock"), path.join(prefix, name));
+  }
+  fs.appendFileSync(setup, '\\nimport { writeFileSync } from "node:fs"; writeFileSync("reactivated", "yes");');
+} else process.exit(2);
+""")
+    for shim, content in zip(shims, stock):
+        (work / (shim.name + ".stock")).write_bytes(content)
+    (agent / "settings.json").write_text(json.dumps({"npmCommand": [NODE, str(manager), str(prefix), str(setup)]}))
+    update_env = {**env, "VOLT_CODING_AGENT_DIR": str(agent), "npm_config_offline": "true", "npm_config_prefix": str(prefix)}
+    update = [shims[0], "update", "--self", "--force"]
+    before = [shim.read_bytes() for shim in shims]
+    failed = subprocess.run(update, cwd=work, timeout=60, env={**update_env, "FAIL_UPDATE": "1"}, capture_output=True)
+    if not failed.returncode or b"Updating volt" not in failed.stdout or [shim.read_bytes() for shim in shims] != before:
+        raise ValueError("Failed update modified the npm launchers")
+    run(update, work, env=update_env)
+    if not (work / "reactivated").exists() or [shim.read_bytes() for shim in shims] != before:
+        raise ValueError("Update did not restore activation from the new package")
+
+
+def check_windows_shims(prefix, package, launcher, env):
+    setup = package / "dist/cli/windows-npm-setup.js"
+    cli = package / "dist/core/npm/cli.js"
+    probe = [NODE, cli.with_name("windows-terminal.js"), NODE]
+    shims = [prefix / name for name in ("volt.cmd", "volt.ps1", "volt")]
+    stock = [shim.read_bytes() for shim in shims]
+    enable = [NODE, setup, "enable", prefix]
+    shims[2].write_bytes(stock[2] + b"# edited\n")
+    rejected = subprocess.run(enable, cwd=work, env=env, timeout=20, capture_output=True)
+    if not rejected.returncode or [shim.read_bytes() for shim in shims] != [*stock[:2], stock[2] + b"# edited\n"]:
+        raise ValueError("Activation changed customized launchers")
+    shims[2].write_bytes(stock[2])
+    other = work / "other prefix"
+    other.mkdir()
+    mismatch = subprocess.run([NODE, setup, "enable", other], cwd=work, env=env, timeout=20, capture_output=True)
+    if not mismatch.returncode or list(other.iterdir()) or [shim.read_bytes() for shim in shims] != stock:
+        raise ValueError("Activation crossed global prefixes")
+    # Deny deletion on the second shim. The first replacement must roll back.
+    with shims[1].open("rb"):
+        locked = subprocess.run(enable, cwd=work, env=env, timeout=20, capture_output=True)
+    if not locked.returncode or [shim.read_bytes() for shim in shims] != stock:
+        raise ValueError("Partial launcher activation was not rolled back")
+    run(enable, work, env=env)
+    if any(b"windows-terminal.js" not in shim.read_bytes() for shim in shims):
+        raise ValueError("Incomplete Windows npm activation")
+
+    # Use real console handles even in a headless runner. The probe must never attach.
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+
+    def route(expected_code, *args, **extra):
+        result = subprocess.run([*probe, *args], cwd=work, env={**env, **extra}, timeout=20,
+                                startupinfo=startup, creationflags=subprocess.CREATE_NEW_CONSOLE)
+        if result.returncode != expected_code:
+            raise ValueError(f"Unexpected Windows terminal route {result.returncode} for {args}")
+
+    route({"win32-x64": 64, "win32-arm64": 65}[platform], "--profile", "work", "quoted prompt")
+    route(0, "--api-key", "fixture")
+    route(0, "daemon", "status")
+    route(0, VOLT_SHARED_UI="0")
+    route(0, VOLT_STARTUP_BENCHMARK="1")
+    run(probe, work, env=env, input=b"", stdout=subprocess.PIPE)
+    checksum = launcher.with_suffix(".exe.sha256")
+    digest = checksum.read_bytes()
+    checksum.write_text("0" * 64)
+    route(1)
+    checksum.write_bytes(digest)
+    missing = launcher.rename(launcher.with_suffix(".missing"))
+    route(0)
+    missing.rename(launcher)
+
+    # A preload must run once in the actual CLI, including if it exits with a probe code.
+    (work / "preload.cjs").write_text(
+        'require("node:fs").appendFileSync("calls", JSON.stringify(process.argv.slice(1))+"\\n");'
+        'process.stdout.write(require("node:fs").readFileSync(0));process.exitCode=64;process.exit();')
+    git_bash = Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe"
+    for invocation in ([shims[0]], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", shims[1]],
+                       ["pwsh", "-NoProfile", "-File", shims[1]], [git_bash, shims[2]]):
+        version = run([*invocation, "--version"], work, env=env, input=b"", stdout=subprocess.PIPE)
+        if version.stdout.decode().strip() != expected:
+            raise ValueError(f"Broken installed shim {invocation}")
+        calls = work / "calls"
+        calls.unlink(missing_ok=True)
+        args = ["--profile", "work", "a quoted argument", "naïve"]
+        child = subprocess.run([*invocation, *args], cwd=work, timeout=30, input=b"stdin\r\n",
+                               env={**env, "NODE_OPTIONS": "--require=./preload.cjs"}, stdout=subprocess.PIPE)
+        argv = json.loads(calls.read_text(encoding="utf-8"))
+        if (child.returncode != 64 or child.stdout.strip() != b"stdin" or
+                Path(argv[0]).resolve() != cli or argv[1:] != args):
+            raise ValueError(f"Incorrect argument, stdin or exit handling in {invocation}")
+
+    run([NODE, setup, "disable", prefix], work, env=env)
+    if stock != [shim.read_bytes() for shim in shims]:
+        raise ValueError("Failed to restore npm launchers")
+    run(enable, work, env=env)
+    check_windows_update(prefix, setup, shims, stock, env)
+    run([NPM, "uninstall", "--global", "--prefix", prefix, *flags, "@hansjm10/volt-coding-agent"], work)
+    if any(shim.exists() for shim in shims):
+        raise ValueError("npm did not remove its launchers")
+
+
 expected = json.loads(Path("packages/coding-agent/package.json").read_text())["version"]
 archive = Path(sys.argv[1]).resolve()
 work = Path(mkdtemp(prefix="volt smoke "))
 try:
-    prefix = work / "installed"
+    prefix = work / ("installed Δ" if WINDOWS else "installed")
     for package in ("ai", "protocol", "agent", "tui", "coding-agent"):
         run([NPM, "pack", "--silent", "--ignore-scripts", "--workspace", f"packages/{package}",
              "--pack-destination", work], Path.cwd())
     # Resolve all five unpublished packages together before asking npm for its global shims.
-    package_dir = work / "node_modules/@hansjm10/volt-coding-agent"
     flags = ["--no-audit", "--no-fund", "--ignore-scripts"]
-    run([NPM, "install", *flags, "--prefix", work, *work.glob("*.tgz")], work)
-    run([NPM, "install", "--global", *flags, "--prefix", prefix, package_dir], work)
+    package_dir = (prefix if WINDOWS else work) / "node_modules/@hansjm10/volt-coding-agent"
+    if WINDOWS:
+        # Activation refuses linked packages. Install the tarballs into a real, isolated global prefix.
+        run([NPM, "install", "--global", *flags, "--prefix", prefix, *work.glob("*.tgz")], work)
+    else:
+        run([NPM, "install", *flags, "--prefix", work, *work.glob("*.tgz")], work)
+        run([NPM, "install", "--global", *flags, "--prefix", prefix, package_dir], work)
     shutil.unpack_archive(archive, work / "standalone")
     npm_bin = prefix if WINDOWS else prefix / "bin"
     standalone = work / "standalone" / ("volt.exe" if WINDOWS else "volt/volt")
@@ -78,8 +189,7 @@ try:
     if direct.stdout.decode().strip() != expected:
         raise ValueError("Broken direct adapter route")
     if WINDOWS:
-        check_launch(npm_bin / "volt.cmd", work, env)
-        check_launch(npm_bin / "volt.ps1", work, env)
+        check_windows_shims(prefix, package_dir, launcher, env)
     else:
         check_launch(npm_bin / "volt", work, env)
     check_launch(standalone, work, env)
@@ -96,7 +206,8 @@ finally:
     # Windows scanners can briefly hold files after npm exits.
     for attempt in range(5):
         try:
-            shutil.rmtree(work)
+            # Nested global dependencies can exceed MAX_PATH on Windows.
+            shutil.rmtree("\\\\?\\" + str(work) if WINDOWS and work.drive.endswith(":") else work)
             break
         except OSError:
             if not WINDOWS or attempt == 4:

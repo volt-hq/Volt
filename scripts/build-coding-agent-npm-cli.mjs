@@ -141,6 +141,7 @@ function smokeTestCli() {
 async function build() {
 	const entryPoints = [
 		{ in: join(codingAgentRoot, "dist", "cli.js"), out: "cli" },
+		{ in: join(codingAgentRoot, "dist", "cli", "windows-terminal.js"), out: "windows-terminal" },
 		// Jiti's synchronous InteractiveMode getter needs a stable path to the terminal's shared chunks.
 		{ in: join(codingAgentRoot, "dist", "modes", "interactive", "interactive-mode.js"), out: "interactive-mode" },
 		{ in: join(codingAgentRoot, "dist", "utils", "image-resize-worker.js"), out: "image-resize-worker" },
