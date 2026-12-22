@@ -5,7 +5,7 @@
  * load separate entry points after the compile cache is enabled.
  */
 import * as nodeModule from "node:module";
-import { isatty } from "node:tty";
+import { npmTerminalEnabled } from "./cli/npm-terminal-env.ts";
 import { APP_NAME, isStandaloneBinary, VERSION } from "./config.ts";
 import { runDaemonPrintEnv } from "./daemon/print-env.ts";
 
@@ -31,17 +31,7 @@ if (args.length === 1 && (args[0] === "--version" || args[0] === "-v")) {
 	void import("./cli/terminal-launcher.ts").then(({ launchTerminal }) =>
 		launchTerminal(args[0] === "--terminal-host"),
 	);
-} else if (
-	!direct &&
-	typeof __VOLT_BUNDLED_CLI__ !== "undefined" &&
-	__VOLT_BUNDLED_CLI__ &&
-	process.env.VOLT_SHARED_UI !== "0" &&
-	!process.env.VOLT_STARTUP_BENCHMARK &&
-	!process.env.NODE_OPTIONS &&
-	process.execArgv.length === 0 &&
-	isatty(0) &&
-	isatty(1)
-) {
+} else if (!direct && typeof __VOLT_BUNDLED_CLI__ !== "undefined" && __VOLT_BUNDLED_CLI__ && npmTerminalEnabled()) {
 	// Only installed interactive npm clients need the native adapter. Internal launches bypass it.
 	void import("./cli/npm-terminal.ts").then(async ({ startNpmTerminal }) => {
 		if (!startNpmTerminal(args)) {

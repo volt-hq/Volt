@@ -4,8 +4,10 @@ Start `volt` from an interactive shell. Set `VOLT_SHARED_UI=0` to disable
 sharing. The standalone launcher runs the adjacent `volt-runtime` for direct
 commands, service startup and the short-lived interactive bootstrap. The npm
 bin uses an adapter from its own installation. Unix replaces the Node process
-when execve is available. On Windows a small Node parent waits for the adapter
-so the shell does not start reading keys. Elevated Windows terminals, Node
+when execve is available. The Windows installer configures the global npm
+shims to wait directly on the adapter after a short-lived Node probe verifies it.
+Unmanaged Windows bins keep a waiting Node parent. See [Windows setup](../../docs/windows.md)
+for activation and restoration. Elevated Windows terminals, Node
 preloads, pipes, explicit API keys and startup benchmarks run directly.
 
 ## Building
