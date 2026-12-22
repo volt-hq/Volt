@@ -9,17 +9,19 @@ import { presentMcp } from "../../src/core/tools/query-presenters.ts";
 import {
 	genericToolPresentation,
 	HOST_UI_POLICY,
+	type HostToolPresenter,
 	presentToolCall,
 	serializedBytes,
 	type ToolPresentInput,
 	type ToolPresentResult,
 } from "../../src/core/ui/presentation.ts";
 
-/** A finished `mcp` call's card as clients receive it, never the generic fallback. */
+/** A finished `mcp` call's card as clients receive it, or that of a tool `present` presents; never the generic fallback. */
 export function mcpCard(
 	args: Record<string, unknown>,
 	result: Pick<ToolPresentResult, "content" | "details"> & { isError?: boolean },
 	maxBytes = PRESENTATION_MAX_SERIALIZED_BYTES,
+	present: HostToolPresenter = presentMcp,
 ): ToolPresentation {
 	const input: ToolPresentInput = {
 		args,
@@ -28,7 +30,7 @@ export function mcpCard(
 		result: { content: result.content, details: result.details, isError: result.isError === true, partial: false },
 		cwd: "/workspace",
 	};
-	const card = presentToolCall({ present: presentMcp, policy: HOST_UI_POLICY }, "mcp", input, maxBytes);
+	const card = presentToolCall({ present, policy: HOST_UI_POLICY }, "mcp", input, maxBytes);
 	expect(card).not.toEqual(genericToolPresentation("mcp", input, maxBytes));
 	expect(serializedBytes(card)).toBeLessThanOrEqual(maxBytes);
 	return card;

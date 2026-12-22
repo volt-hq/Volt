@@ -1018,7 +1018,7 @@ In parallel tool mode, `tool_result` and `tool_execution_end` may interleave in 
 - Handlers can return partial patches (`content`, `details`, or `isError`); omitted fields keep their current values
 - Final results, streaming updates, and replacement `details` must satisfy the [JSON data boundary](#json-data-boundary); invalid data becomes an explicit failed tool result instead of disappearing from session observers
 - An invalid streaming update aborts the tool through its signal, suppresses later updates, and becomes the tool failure after `execute()` settles
-- Clients may show `content` and `details` in different places. When you change what an `mcp` result means, replace both: its expanded row shows `content`, and its collapsed line comes from `details.summary` (see [MCP tool rendering](mcp.md#tui))
+- Clients may show `content` and `details` in different places, so when you remove something from a result, check both. For `mcp` and MCP direct tools, the expanded row shows `content` and the collapsed line comes from `details.summary`. Volt drops that summary when you change `content` and leave it as it was; set another to keep a collapsed line (see [MCP tool rendering](mcp.md#tui)). The same goes for an extension's own tool if its results would show as MCP results without the extension: a tool named `mcp`, or one named `mcp__…` whose `details` name a `server` and `tool`, with a `summary` in the MCP format. Volt leaves any other `summary` alone
 
 Use `ctx.signal` for nested async work inside the handler. This lets Esc cancel model calls, `fetch()`, and other abort-aware operations started by the extension.
 

@@ -4,11 +4,14 @@
  * of recovering the same facts from the text the model gets, which is joined,
  * bounded, and possibly rewritten by hooks. The model never sees it.
  */
+import { isDeepStrictEqual } from "node:util";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { type Static, Type } from "typebox";
+import { Check } from "typebox/value";
 import { omitUndefined } from "../../utils/json.ts";
 import { ellipsize, isRecord } from "../tools/present-utils.ts";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
+import { MCP_DIRECT_TOOL_PREFIX } from "./config.ts";
 import type { McpGatewayInput, McpSearchMatch } from "./types.ts";
 
 const LABEL_MAX_CHARS = 240;
@@ -50,6 +53,18 @@ export const McpResultSummarySchema = Type.Object(
 );
 
 export type McpResultSummary = Static<typeof McpResultSummarySchema>;
+
+/** The summary `details` hold, all of it or none: a hook may have replaced it, and older results have none. */
+export function recordedMcpSummary(details: unknown): McpResultSummary | undefined {
+	return isRecord(details) && Check(McpResultSummarySchema, details.summary) ? details.summary : undefined;
+}
+
+/** The server tool a direct tool's result names, if it does: one that ran it does. */
+export function recordedMcpTarget(details: unknown): { server: string; tool: string } | undefined {
+	return isRecord(details) && typeof details.server === "string" && typeof details.tool === "string"
+		? { server: details.server, tool: details.tool }
+		: undefined;
+}
 
 /** The first line of `text` that shows something. */
 function labelOf(text: unknown): string | undefined {
@@ -182,6 +197,35 @@ export function summarizeMcpResult(action: McpGatewayInput["action"], result: un
 export function summarizeMcpError(message: string): McpResultSummary {
 	const label = labelOf(message);
 	return label === undefined ? {} : { label };
+}
+
+/**
+ * Whether the MCP card can show the summary in `details` of a result of `toolName`. A tool an extension owns can have a
+ * card of its own, but its results outlive it: once it is gone, they present as the host's tool of that name would, a
+ * direct tool's only when they name their target.
+ */
+function showsMcpSummary(toolName: string, extensionOwned: boolean, details: unknown): boolean {
+	if (recordedMcpSummary(details) === undefined) return false;
+	if (toolName === "mcp") return true;
+	return toolName.startsWith(MCP_DIRECT_TOOL_PREFIX) && (!extensionOwned || recordedMcpTarget(details) !== undefined);
+}
+
+/**
+ * `after`, what an extension hook made of a tool's result `before`, without a summary that no longer tells what the
+ * result says. The summary quotes the original, so once a hook changed the text and left the summary, an MCP card could
+ * show what the hook removed. Details no MCP card shows are the tool's own, and stay as they are.
+ */
+export function withoutStaleMcpSummary<T extends { readonly content: unknown; readonly details?: unknown }>(
+	tool: { readonly name: string; readonly extensionOwned: boolean },
+	before: { readonly content: unknown; readonly details?: unknown },
+	after: T,
+): T {
+	if (!isRecord(before.details) || !isRecord(after.details)) return after;
+	if (!showsMcpSummary(tool.name, tool.extensionOwned, after.details)) return after;
+	if (isDeepStrictEqual(before.content, after.content)) return after;
+	if (!isDeepStrictEqual(before.details.summary, after.details.summary)) return after;
+	const { summary: _stale, ...details } = after.details;
+	return { ...after, details };
 }
 
 function cacheOf(result: Record<string, unknown>): { cacheId?: string } {

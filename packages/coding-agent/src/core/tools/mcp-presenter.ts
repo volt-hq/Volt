@@ -1,13 +1,14 @@
 /**
- * How an MCP gateway call looks. Each part of the card has one source, so
- * sources that disagree, such as after a `tool_result` hook, need no
- * reconciling:
+ * How a call of the MCP gateway or of an MCP direct tool looks. Each part of
+ * the card has one source, so sources that disagree, such as after a
+ * `tool_result` hook, need no reconciling:
  *
- * - the action and its target: the call's arguments;
+ * - the action and its target: the call's arguments, or the server tool a
+ *   direct tool calls;
  * - success or failure: the final result's `isError`;
- * - counts and the collapsed line: `details.summary`, which the gateway
- *   records (../mcp/result-summary.ts). Without a valid one, the title says
- *   only what the arguments do, and a failure is told in its own words;
+ * - counts and the collapsed line: `details.summary`, which the tool records
+ *   (../mcp/result-summary.ts). Without a valid one, the title says only what
+ *   the call was, and a failure is told in its own words;
  * - the expanded body: the final result text, complete. A client may have no
  *   other view of it (the terminal has none), so nothing is picked from it
  *   or left out: only the presentation's size bound cuts it.
@@ -19,11 +20,12 @@ import {
 	type UiNode,
 	type UiNodeStyledText,
 } from "@hansjm10/volt-protocol";
-import { Check } from "typebox/value";
-import { type McpResultSummary, McpResultSummarySchema } from "../mcp/result-summary.ts";
+import { type McpResultSummary, recordedMcpSummary, recordedMcpTarget } from "../mcp/result-summary.ts";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
 import {
 	fitPresentation,
+	GENERIC_ARGS_MAX_CHARS,
+	type HostToolPresenter,
 	resultText,
 	serializedBytes,
 	type ToolPresenter,
@@ -113,13 +115,22 @@ const TARGET_FIELDS = [
 	["pointer", "Pointer"],
 ] as const;
 
-/** What the call is about, spelled exactly, in a node that can be cut to fit. */
-function targetNodes(args: Args): UiNode[] {
+/**
+ * What the call is about, spelled exactly, in a node that can be cut to fit, and the start of the arguments it may
+ * show: long ones leave the result its room.
+ */
+function targetNodes(args: Args, shownArgs: Args): UiNode[] {
 	const lines = TARGET_FIELDS.flatMap(([key, label]) => {
 		const value = args[key];
 		return typeof value === "string" ? [`${label}: ${exact(value)}`] : [];
 	});
-	return lines.length === 0 ? [] : [{ type: "code", key: "target", code: lines.join("\n") }];
+	const nodes: UiNode[] = lines.length === 0 ? [] : [{ type: "code", key: "target", code: lines.join("\n") }];
+	if (Object.keys(shownArgs).length > 0) {
+		const code = ellipsize(escapeControls(JSON.stringify(shownArgs, null, 2)), GENERIC_ARGS_MAX_CHARS);
+		nodes.push(textNode("arguments-label", "Arguments", "muted"));
+		nodes.push({ type: "code", key: "arguments", language: "json", code });
+	}
+	return nodes;
 }
 
 function textBlocks(input: ToolPresentInput): string[] {
@@ -166,8 +177,9 @@ function finishedCard(
 	input: ToolPresentInput,
 	target: Args,
 	facts: McpResultSummary | undefined,
+	shownArgs: Args,
 ): ToolPresentation {
-	const lead = targetNodes(target);
+	const lead = targetNodes(target, shownArgs);
 	if (facts?.risk) {
 		lead.push({ type: "keyValue", key: "access", items: [{ label: "Access", value: capitalized(facts.risk) }] });
 	}
@@ -188,12 +200,6 @@ function finishedCard(
 // ============================================================================
 // Titles and the collapsed line
 // ============================================================================
-
-/** The facts the gateway recorded, all or none: a hook may have replaced them, and older results have none. */
-function recordedFacts(input: ToolPresentInput): McpResultSummary | undefined {
-	const details = input.result?.details;
-	return isRecord(details) && Check(McpResultSummarySchema, details.summary) ? details.summary : undefined;
-}
 
 /**
  * The first line of a failure the gateway recorded nothing about: the agent loop's, for a call that was blocked,
@@ -342,7 +348,12 @@ function callTitle(input: ToolPresentInput, server: string): UiNodeStyledText {
  * A call as its server reports on it, and exactly which tool it is: a gateway call while it runs, or a call nested in
  * another tool's, which has no gateway result even when it ends.
  */
-function serverCall(input: ToolPresentInput, title: UiNodeStyledText, server: string): ToolPresentation {
+function serverCall(
+	input: ToolPresentInput,
+	title: UiNodeStyledText,
+	server: string,
+	shownArgs: Args,
+): ToolPresentation {
 	const { args } = input;
 	// Progress is text, not a result: spaces and brackets in it can matter.
 	const progressText = stripTerminalControls(resultText(input.result)).replace(/[\n\t]/g, " ");
@@ -362,7 +373,8 @@ function serverCall(input: ToolPresentInput, title: UiNodeStyledText, server: st
 			...(message ? { label: message } : {}),
 		});
 	} else if (message) summary.push(textNode("message", message, "muted"));
-	const card = presentationOf(title, { summary, body: [...summary, ...targetNodes(args)], showsDuration: true });
+	const body = [...summary, ...targetNodes(args, shownArgs)];
+	const card = presentationOf(title, { summary, body, showsDuration: true });
 	if (input.state === "done") return card;
 	const activity: UiNodeStyledText = [{ text: server || "MCP", token: "accent" }];
 	// A nested call has no gateway row to name its tool.
@@ -372,12 +384,7 @@ function serverCall(input: ToolPresentInput, title: UiNodeStyledText, server: st
 	return { ...card, activity };
 }
 
-/**
- * mcp: what the gateway did, in a line, and the whole result on expansion. A
- * server call running inside another tool's call (`{server, tool}` without an
- * action) presents as a call too.
- */
-export const presentMcp: ToolPresenter = (input) => {
+function presentCall(input: ToolPresentInput, shownArgs: Args): ToolPresentation {
 	const { args } = input;
 	const done = input.state === "done";
 	// These list every server, whatever server the call names.
@@ -388,14 +395,35 @@ export const presentMcp: ToolPresenter = (input) => {
 		if ([args.server, args.tool].some((value) => value !== undefined && typeof value !== "string")) {
 			return presentationOf(titleSpans("mcp", { text: "[invalid arg]", token: "error" }), { showsDuration: true });
 		}
-		return serverCall(input, callTitle(input, server), server);
+		return serverCall(input, callTitle(input, server), server, shownArgs);
 	}
 	if (!done) return presentationOf(actionTitle(args, server, false, undefined), { showsDuration: true });
-	const facts = recordedFacts(input);
+	const facts = recordedMcpSummary(input.result?.details);
 	const target = global ? { ...args, server: undefined } : args;
-	if (args.action === "call") return finishedCard(callTitle(input, server), input, target, facts);
-	if (isFailed(input)) return finishedCard(failureTitle(args, server), input, target, facts);
+	if (args.action === "call") return finishedCard(callTitle(input, server), input, target, facts, shownArgs);
+	if (isFailed(input)) return finishedCard(failureTitle(args, server), input, target, facts, shownArgs);
 	// A search that returned one match is about that match.
 	const match = facts?.match ? { server: facts.match.server, tool: facts.match.tool } : {};
-	return finishedCard(actionTitle(args, server, true, facts), input, { ...target, ...match }, facts);
-};
+	return finishedCard(actionTitle(args, server, true, facts), input, { ...target, ...match }, facts, shownArgs);
+}
+
+/**
+ * mcp: what the gateway did, in a line, and the whole result on expansion. A
+ * server call running inside another tool's call (`{server, tool}` without an
+ * action) presents as a call too.
+ */
+export const presentMcp: ToolPresenter = (input) => presentCall(input, {});
+
+/**
+ * A direct tool: the gateway's card for a call of the server tool, with the call's arguments, which are that tool's own.
+ * The result says what it called, because server tools with similar names can have had the same direct tool's name. A
+ * call without such a result is one of `registered`; for a tool that no longer is, it throws and presents generically.
+ */
+export function presentMcpTool(registered?: { readonly server: string; readonly tool: string }): HostToolPresenter {
+	return (input) => {
+		const target = recordedMcpTarget(input.result?.details) ?? registered;
+		if (target === undefined) throw new Error("The result names no MCP tool");
+		const { server, tool } = target;
+		return presentCall({ ...input, args: { action: "call", server, tool } }, input.shownArgs ?? {});
+	};
+}

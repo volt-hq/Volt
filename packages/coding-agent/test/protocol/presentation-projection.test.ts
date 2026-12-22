@@ -15,6 +15,7 @@ import { ProjectionCache } from "../../src/core/protocol/projection/cache.ts";
 import { projectEntry, sessionProjectionSource } from "../../src/core/protocol/projection/entries.ts";
 import { SessionPresenters } from "../../src/core/session/presenters.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
+import { presentMcpTool } from "../../src/core/tools/mcp-presenter.ts";
 import type { MessagePresenter, ToolPresenter } from "../../src/core/ui/presentation.ts";
 
 const usage = {
@@ -46,7 +47,7 @@ const REMOTE = remoteProfile({
 });
 
 /** A log with one call of `toolName` and its result, and the id of the result entry. */
-async function call(toolName: string, args: JsonObject, text: string) {
+async function call(toolName: string, args: JsonObject, text: string, details?: JsonObject) {
 	const session = SessionManager.inMemory(PROJECT);
 	await session.logWriter.appendMessage(assistant([{ type: "toolCall", id: "c1", name: toolName, arguments: args }]));
 	const result: ToolResultMessage = {
@@ -54,6 +55,7 @@ async function call(toolName: string, args: JsonObject, text: string) {
 		toolCallId: "c1",
 		toolName,
 		content: [{ type: "text", text }],
+		...(details === undefined ? {} : { details }),
 		isError: false,
 		timestamp: 2,
 	};
@@ -182,6 +184,35 @@ describe("presentations of projected entries", () => {
 		const set = presenters({});
 		expect(JSON.stringify(view(session, id, set)?.presentation)).toContain("sk-secret");
 		expect(JSON.stringify(view(session, id, set, REMOTE)?.presentation)).not.toContain("sk-secret");
+	});
+
+	test("shows the arguments of an MCP direct tool's call to local clients only, registered or not", async () => {
+		const name = "mcp__docs__read_note";
+		const target = { server: "docs", tool: "read_note" };
+		const { session, id } = await call(name, { apiKey: "sk-secret" }, '{"action":"call","content":"ok"}', target);
+		for (const set of [presenters({ [name]: { present: presentMcpTool(target) } }), presenters({})]) {
+			const local = view(session, id, set)?.presentation;
+			const remote = view(session, id, set, REMOTE)?.presentation;
+			for (const presentation of [local, remote]) expect(JSON.stringify(presentation)).toContain("Tool: read_note");
+			expect(JSON.stringify(local)).toContain("sk-secret");
+			expect(JSON.stringify(remote)).not.toContain("sk-secret");
+		}
+	});
+
+	test("presents an extension's own mcp__ tool as the extension's, with its arguments", async () => {
+		const name = "mcp__docs__read_note";
+		const { session, id } = await call(name, { path: "a.md" }, "ok", { server: "docs", tool: "read_note" });
+		const generic = view(session, id, presenters({ [name]: { extensionId: "bridge" } }))?.presentation;
+		expect(generic).toMatchObject({ title: name });
+		expect(JSON.stringify(generic)).toContain("a.md");
+	});
+
+	test("gives an extension's presenter the documented input only", async () => {
+		const { session, id } = await call("demo", { target: "x" }, "ok");
+		const present = vi.fn(demoPresenter);
+		view(session, id, presenters({ demo: { present, extensionId: "demo" } }));
+		expect(present.mock.calls).toEqual([[expect.any(Object)]]);
+		expect(Object.keys(present.mock.calls[0][0]).sort()).toEqual(["args", "argsComplete", "cwd", "result", "state"]);
 	});
 
 	test("presents custom messages with their type's presenter on the local profile only", async () => {

@@ -11,6 +11,8 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { summarizeMcpError } from "../src/core/mcp/result-summary.ts";
 import { createIrohRemoteProjectionSanitizer } from "../src/core/remote/iroh/sanitizer.ts";
+import { presentMcpTool } from "../src/core/tools/mcp-presenter.ts";
+import { genericToolPresentation, HOST_UI_POLICY, presentToolCall } from "../src/core/ui/presentation.ts";
 import { codeOf, expectCompleteBody, mcpCard, plainText } from "./utilities/mcp-card.ts";
 
 const call = { action: "call", server: "docs", tool: "read_note" };
@@ -178,6 +180,89 @@ describe("MCP card target", () => {
 	});
 });
 
+describe("MCP direct tool card", () => {
+	const target = { server: "docs", tool: "read_note" };
+	const args = { path: "a.md", action: "search", server: "archive", arguments: { nested: true } };
+	const result = JSON.stringify({ ...call, status: "completed", risk: "read", content: "Note text" });
+	const details = { ...target, result: JSON.parse(result), summary: { label: "Note text", risk: "read" } };
+
+	it("is the gateway's card for the same call, with the arguments added", () => {
+		for (const isError of [false, true]) {
+			const answer = { content: [text(result)], details, isError };
+			const gateway = mcpCard(call, answer);
+			const direct = mcpCard(args, answer, undefined, presentMcpTool(target));
+			// The tool's own arguments can have the names of the gateway's: they never name the action or the target.
+			expect(JSON.parse(codeOf(direct.body, "arguments") ?? "")).toEqual(args);
+			expect({ ...direct, body: direct.body?.filter((node) => !node.key?.startsWith("arguments")) }).toEqual(
+				gateway,
+			);
+			expectCompleteBody(direct, result);
+		}
+	});
+
+	it("adds nothing for a call without arguments", () => {
+		const answer = { content: [text(result)], details };
+		expect(mcpCard({}, answer, undefined, presentMcpTool(target))).toEqual(mcpCard(call, answer));
+	});
+
+	it.each(["pending", "running"] as const)("names the tool and shows the arguments of a %s call", (state) => {
+		const card = presentToolCall(
+			{ present: presentMcpTool(target), policy: HOST_UI_POLICY },
+			"mcp__docs__read_note",
+			{ args, argsComplete: state === "running", state, cwd: "/workspace" },
+			PRESENTATION_MAX_SERIALIZED_BYTES,
+		);
+		expect(plainText(card.title)).toBe("Read note");
+		expect(plainText(card.activity)).toBe("docs");
+		expect(codeOf(card.body, "target")).toBe("Server: docs\nTool: read_note");
+		expect(JSON.parse(codeOf(card.body, "arguments") ?? "")).toEqual(args);
+	});
+
+	it.each(bounds)("keeps the result and the arguments readable when either exceeds %i bytes", (maxBytes) => {
+		const long = "x".repeat(maxBytes * 2);
+		const output = JSON.stringify({ ...call, content: `start ${long}` });
+		const present = presentMcpTool(target);
+		const largeResult = mcpCard({ path: "a.md" }, { content: [text(output)], details }, maxBytes, present);
+		expect(JSON.parse(codeOf(largeResult.body, "arguments") ?? "")).toEqual({ path: "a.md" });
+		expect(codeOf(largeResult.body, "output")).toMatch(/^start x+…$/);
+		const largeArguments = mcpCard({ path: long }, { content: [text(result)], details }, maxBytes, present);
+		expect(codeOf(largeArguments.body, "arguments")).toMatch(/^\{\n {2}"path": "x{1000,}…$/);
+		expectCompleteBody(largeArguments, result);
+	});
+
+	it("names the tool a result records, not one registered since under the same name", () => {
+		const recorded = { server: "my-server", tool: "list-issues" };
+		const present = presentMcpTool({ server: "my_server", tool: "list_issues" });
+		const card = mcpCard({}, { content: [text(result)], details: recorded }, undefined, present);
+		expect(plainText(card.title)).toBe("List issues · my-server");
+		expect(codeOf(card.body, "target")).toBe("Server: my-server\nTool: list-issues");
+		// A call that never ran records nothing.
+		const blocked = mcpCard({}, { content: [text("Blocked")], details: {}, isError: true }, undefined, present);
+		expect(codeOf(blocked.body, "target")).toBe("Server: my_server\nTool: list_issues");
+	});
+
+	it("takes the target of a tool that is no longer registered from its result, and only from a direct tool's", () => {
+		const answer = { content: [text(result)], details };
+		const present = presentMcpTool();
+		expect(mcpCard(args, answer, undefined, present)).toEqual(
+			mcpCard(args, answer, undefined, presentMcpTool(target)),
+		);
+		for (const other of [undefined, {}, { server: "docs" }, { server: "docs", tool: 1 }]) {
+			const input = {
+				args,
+				argsComplete: true,
+				state: "done" as const,
+				result: { content: answer.content, details: other, isError: false, partial: false },
+				cwd: "/workspace",
+			};
+			const maxBytes = PRESENTATION_MAX_SERIALIZED_BYTES;
+			expect(presentToolCall({ present, policy: HOST_UI_POLICY }, "mcp__docs__x", input, maxBytes)).toEqual(
+				genericToolPresentation("mcp__docs__x", input, maxBytes),
+			);
+		}
+	});
+});
+
 describe("MCP card sources", () => {
 	const original = JSON.stringify({ ...call, status: "completed", risk: "read", content: "Note text" });
 	const details = { result: JSON.parse(original), summary: { label: "Note text", risk: "read" } };
@@ -186,7 +271,8 @@ describe("MCP card sources", () => {
 
 	it.each([
 		{ hook: "nothing", collapsed: "Note text" },
-		{ hook: "content", content: "Rewritten", collapsed: "Note text" },
+		// The session then drops the summary: mcp-result-hooks.test.ts.
+		{ hook: "content", content: "Rewritten", details: { result: details.result }, collapsed: undefined },
 		{ hook: "details, without a summary", details: { owner: "hook" }, collapsed: undefined },
 		{
 			hook: "details, with an invalid summary",

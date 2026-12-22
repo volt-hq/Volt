@@ -33,6 +33,7 @@ import {
 } from "../extensions/index.ts";
 import type { PolicyRegistration } from "../extensions/policy-registration.ts";
 import { withoutExtensionServices } from "../extensions/services-runtime.ts";
+import { withoutStaleMcpSummary } from "../mcp/result-summary.ts";
 import { getClientMessageId } from "../messages.ts";
 import {
 	authorizeToolOperation,
@@ -381,10 +382,16 @@ export class SessionTurnPolicy {
 			// Only direct calls to extension tools need this guard. A run_code
 			// script gets the original result and bounds its own output.
 			const extensionResult =
-				origin === "loop" &&
-				message.role === "toolResult" &&
-				this.host.tools().registeredEntry(message.toolName)?.extensionId !== undefined;
-			const replacement = await this.host.emitExtensionEvent({ type: "message_end", message });
+				origin === "loop" && message.role === "toolResult" && this.isExtensionTool(message.toolName);
+			const emitted = await this.host.emitExtensionEvent({ type: "message_end", message });
+			const replacement =
+				message.role === "toolResult" && emitted?.role === "toolResult"
+					? withoutStaleMcpSummary(
+							{ name: message.toolName, extensionOwned: this.isExtensionTool(message.toolName) },
+							message,
+							emitted,
+						)
+					: emitted;
 			const final = replacement ?? message;
 			// Save only the text left by tool_result and message_end hooks.
 			if (extensionResult && final.role === "toolResult") {
@@ -400,6 +407,10 @@ export class SessionTurnPolicy {
 			}
 			throw fatalError;
 		}
+	}
+
+	private isExtensionTool(toolName: string): boolean {
+		return this.host.tools().registeredEntry(toolName)?.extensionId !== undefined;
 	}
 
 	/** The registered turn policies' next-action policies. */
@@ -551,11 +562,11 @@ export class SessionTurnPolicy {
 				? (hookResult.details as JsonValue)
 				: (abortedSubagentDetails ?? event.details);
 		return cloneCanonicalData(
-			{
+			withoutStaleMcpSummary({ name: event.toolName, extensionOwned: this.isExtensionTool(event.toolName) }, event, {
 				content: hookResult?.content ?? event.content,
 				...(finalDetails === undefined ? {} : { details: finalDetails }),
 				isError: hookResult?.isError ?? event.isError,
-			},
+			}),
 			`Extension tool_result output for ${event.toolName}`,
 		);
 	}
