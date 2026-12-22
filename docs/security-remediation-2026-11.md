@@ -399,3 +399,34 @@ Run on macOS with Go 1.27.4 and govulncheck v1.9.0.
 - `go test ./...` and `go test -race ./...` with `VOLT_TEST_DATABASE_URL` set to a disposable PostgreSQL 17.11 database: passed, including the database integration cases.
 
 Not verified: a container build of the new image, and the broker against live Firestore, KMS, App Check and Cloud SQL. That needs the canary deployment. Reachability was not assessed.
+
+## Follow-up 2026-12-22
+
+New broker Go findings, done for [#1474](https://github.com/volt-hq/Volt/issues/1474) on `45e439776`. Only `services/relay-credential-broker/go.mod`, `go.sum` and `Dockerfile` change. No deployment was performed. The npm findings from the same run are tracked in [#1473](https://github.com/volt-hq/Volt/issues/1473) and not changed here.
+
+The [2026-12-22 scheduled run](https://github.com/volt-hq/Volt/actions/runs/51092994083) reported 6 advisories on Go 1.27.4 and `golang.org/x/net` v0.63.0, all published on 2026-12-08.
+
+### Updates taken
+
+| Module | Before | After | Advisories no longer reported |
+| --- | --- | --- | --- |
+| Build image | `golang:1.27.4-bookworm` | `golang:1.27.5-bookworm` | [GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037), [GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038), [GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039), [GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049) |
+| `golang.org/x/net` | v0.63.0 | v0.64.0 | [GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051), [GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052), which Go 1.27.5 also fixes in the standard library |
+
+- **Neither update is enough alone.** On Go 1.27.5 with `x/net` v0.63.0, the audit still reports GO-2026-7051 and GO-2026-7052.
+- **v0.64.0 is the first fixed `x/net`.** v0.65.0 was not needed. No other module moves.
+
+### Exposure before the update
+
+Read from the code, not tested. GO-2026-7038 lets a small JSON body cost far more CPU and memory than its size, and the broker decodes request bodies with `encoding/json` before it has authenticated the caller. Its limits on body size, read time and concurrent requests bound the cost and do not remove it. The other five advisories were not traced.
+
+### Verification
+
+Run on macOS with Go 1.27.5 and govulncheck v1.9.0.
+
+- `node scripts/audit-go-dependencies.mjs`: **212 modules, 0 advisories**, exit 0.
+- `go mod verify`, `go build ./...` and `go vet ./...`: passed.
+- `go test ./...` and `go test -race ./...` with `VOLT_TEST_DATABASE_URL` set to a disposable PostgreSQL 17.11 database: passed, including the database integration cases. `TestRegression349RestoredBackupReappliesCompletedDeletion` needs a Unix-socket database, and passed against one separately.
+- The service builds for `linux/amd64` with Go 1.27.5 and `x/net` v0.64.0, and the registry serves the pinned digest for `golang:1.27.5-bookworm`.
+
+Not verified: a container build of the new image, and the broker against live Firestore, KMS, App Check and Cloud SQL. That needs the canary deployment. The running canary and production revisions keep the Go they were built with until they are redeployed.
