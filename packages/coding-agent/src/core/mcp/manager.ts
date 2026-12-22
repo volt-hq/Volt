@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { CallToolResult, GetPromptResult, ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { omitUndefined } from "../../utils/json.ts";
 import { CODE_MODE_MCP_RESULT_SHAPE } from "../code-mode/bindings.ts";
+import { oneLine } from "../tools/present-utils.ts";
 import type { McpAuditLogger } from "./audit.ts";
 import {
 	DEFAULT_MCP_MAX_CONCURRENT_CALLS,
@@ -71,11 +72,7 @@ function byteLength(value: string): number {
 }
 
 function compactText(value: string | undefined, maxLength = 220): string {
-	const normalized = (value ?? "").replace(/\s+/g, " ").trim();
-	if (!normalized) {
-		return "";
-	}
-	return normalized.length <= maxLength ? normalized : `${normalized.slice(0, maxLength - 3)}...`;
+	return oneLine(value ?? "", maxLength);
 }
 
 function parseArguments(input: McpGatewayInput): Record<string, unknown> {
