@@ -129,6 +129,17 @@ install_binary() {
     actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
     [ "$actual" = "$expected" ] || fail "SHA-256 verification failed for $asset"
 
+    # Only the published v0.9.5 SHA256SUMS identifies the six single-executable archives.
+    v095_sums="4fe75b15e63f8b552c9932cf81c3dd0d53e04bb23218576e8ecf2c3eb940f3ca"
+    sums=$(sha256_file "$tmp/SHA256SUMS")
+    executables="volt volt-runtime"
+    if [ "$sums" = "$v095_sums" ]; then
+        [ "$VERSION" = "latest" ] || [ "${VERSION#v}" = "0.9.5" ] || fail "v0.9.5 checksums do not match $VERSION"
+        executables="volt"
+    elif [ "${VERSION#v}" = "0.9.5" ]; then
+        fail "SHA256SUMS does not match the published v0.9.5 release"
+    fi
+
     tar -tzf "$tmp/$asset" > "$tmp/archive-entries"
     [ -s "$tmp/archive-entries" ] || fail "release archive is empty"
     while IFS= read -r entry; do
@@ -136,8 +147,8 @@ install_binary() {
             volt | volt/ | volt/*) ;;
             *) fail "release archive contains a path outside volt/" ;;
         esac
-        case "/$entry/" in
-            */../* | */./*) fail "release archive contains a non-canonical path" ;;
+        case "$entry" in
+            */../* | */.. | */./* | */. | *//*) fail "release archive contains a non-canonical path" ;;
         esac
     done < "$tmp/archive-entries"
     tar -tvzf "$tmp/$asset" > "$tmp/archive-details"
@@ -145,11 +156,19 @@ install_binary() {
         fail "release archive must contain only regular files and directories"
     fi
 
+    for executable in $executables; do
+        count=$(awk -v name="volt/$executable" '$0 == name { n++ } END { print n + 0 }' "$tmp/archive-entries")
+        [ "$count" = "1" ] || fail "release archive must contain exactly one root volt/$executable"
+    done
+
     mkdir "$tmp/extract"
     tar -xzf "$tmp/$asset" -C "$tmp/extract"
     release_dir="$tmp/extract/volt"
+    for executable in $executables; do
+        [ -f "$release_dir/$executable" ] && [ -s "$release_dir/$executable" ] || fail "invalid executable volt/$executable"
+    done
     for required in \
-        volt volt-runtime package.json image-resize-worker.cjs binary-metafile.json \
+        package.json image-resize-worker.cjs binary-metafile.json \
         binary-license-manifest.json standalone-build-manifest.json \
         standalone-file-manifest.json LICENSES/node-v22.23.1-LICENSE.txt; do
         [ -f "$release_dir/$required" ] || fail "release archive is missing volt/$required"
@@ -163,7 +182,10 @@ install_binary() {
     rm -rf "$staged" "$backup"
     mkdir "$staged"
     cp -R "$release_dir/." "$staged/"
-    chmod 700 "$staged" "$staged/volt" "$staged/volt-runtime" || fail "cannot make Volt executable"
+    chmod 700 "$staged" || fail "cannot set Volt directory permissions"
+    for executable in $executables; do
+        chmod 700 "$staged/$executable" || fail "cannot make $executable executable"
+    done
 
     if [ -e "$bin_dir" ] || [ -L "$bin_dir" ]; then
         [ ! -L "$bin_dir" ] || fail "refusing symlink install directory: $bin_dir"
