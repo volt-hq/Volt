@@ -95,7 +95,8 @@ export function ensurePrivateDirectorySync(directoryPath: string, options: { har
  * same mode, is an attribute change a directory watch reports, and readers
  * harden on every read. Windows has no owner-only mode: a chmod there can only
  * clear the read-only attribute, and the mode never reads back as 0o600, so the
- * file is left untouched unless it is read-only. Returns the validated lstat
+ * file is left untouched unless it is read-only. A link count of 0 is a file a
+ * writer replaced during the check, not a link. Returns the validated lstat
  * identity for callers that need a later identity check.
  */
 export function hardenPrivateRegularFileSync(filePath: string): Stats {
@@ -103,7 +104,7 @@ export function hardenPrivateRegularFileSync(filePath: string): Stats {
 	if (stat.isSymbolicLink() || !stat.isFile()) {
 		throw new Error(`Refusing to use non-regular private file: ${filePath}`);
 	}
-	if (stat.nlink !== 1) {
+	if (stat.nlink > 1) {
 		throw new Error(`Refusing to use multiply-linked private file: ${filePath}`);
 	}
 	const changes = process.platform === "win32" ? (stat.mode & 0o200) === 0 : (stat.mode & 0o777) !== PRIVATE_FILE_MODE;
