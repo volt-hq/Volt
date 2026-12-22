@@ -65,15 +65,16 @@ func (v *DevelopmentAppCheckVerifier) Verify(request *http.Request) (VerifiedApp
 }
 
 type Config struct {
-	CredentialIssuer              string
-	MaxConcurrentRequests         int
-	RefreshMinInterval            time.Duration
-	EntitlementReconcileInterval  time.Duration
-	MaxBootstrapRequestsPerMinute int
-	MaxApprovalRequestsPerMinute  int
-	MaxExchangeRequestsPerMinute  int
-	ReadinessCheck                func(context.Context) error
-	Now                           func() time.Time
+	CredentialIssuer                 string
+	MaxConcurrentRequests            int
+	RefreshMinInterval               time.Duration
+	EntitlementReconcileInterval     time.Duration
+	MaxBootstrapRequestsPerMinute    int
+	MaxApprovalRequestsPerMinute     int
+	MaxExchangeRequestsPerMinute     int
+	MaxNotificationRequestsPerMinute int
+	ReadinessCheck                   func(context.Context) error
+	Now                              func() time.Time
 }
 
 type requestBudget struct {
@@ -99,6 +100,7 @@ type Server struct {
 	bootstrapBudget              *requestBudget
 	approvalBudget               *requestBudget
 	exchangeBudget               *requestBudget
+	notificationBudget           *requestBudget
 	handler                      http.Handler
 }
 
@@ -159,8 +161,9 @@ func NewServer(
 		config.EntitlementReconcileInterval <= 0 {
 		return nil, errors.New("HTTP concurrency and refresh intervals must be positive")
 	}
-	if config.MaxBootstrapRequestsPerMinute <= 0 || config.MaxApprovalRequestsPerMinute <= 0 || config.MaxExchangeRequestsPerMinute <= 0 {
-		return nil, errors.New("enrollment request budgets must be positive")
+	if config.MaxBootstrapRequestsPerMinute <= 0 || config.MaxApprovalRequestsPerMinute <= 0 ||
+		config.MaxExchangeRequestsPerMinute <= 0 || config.MaxNotificationRequestsPerMinute <= 0 {
+		return nil, errors.New("request budgets must be positive")
 	}
 	if config.ReadinessCheck == nil {
 		return nil, errors.New("readiness check is required")
@@ -188,6 +191,7 @@ func NewServer(
 		bootstrapBudget:              newRequestBudget(config.MaxBootstrapRequestsPerMinute, config.Now),
 		approvalBudget:               newRequestBudget(config.MaxApprovalRequestsPerMinute, config.Now),
 		exchangeBudget:               newRequestBudget(config.MaxExchangeRequestsPerMinute, config.Now),
+		notificationBudget:           newRequestBudget(config.MaxNotificationRequestsPerMinute, config.Now),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /livez", server.handleLive)
@@ -366,6 +370,9 @@ func (s *Server) handleAppStoreNotification(
 	writer http.ResponseWriter,
 	request *http.Request,
 ) {
+	if !enforceRequestBudget(writer, s.notificationBudget) {
+		return
+	}
 	var body appStoreNotificationRequest
 	if err := decodeJSON(writer, request, &body); err != nil {
 		writeError(writer, http.StatusBadRequest, "invalid_request")

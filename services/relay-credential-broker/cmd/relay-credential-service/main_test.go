@@ -5,6 +5,7 @@ import (
 	"encoding/pem"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -27,8 +28,31 @@ func TestLoadConfigSelectsCloudKMSSigning(t *testing.T) {
 	if len(configuration.AppStoreEnvironments) != 1 || configuration.AppStoreEnvironments[0] != "Production" {
 		t.Fatalf("unsafe default App Store environments: %v", configuration.AppStoreEnvironments)
 	}
-	if configuration.MaxBootstrapRequestsPerMin != 60 || configuration.MaxApprovalRequestsPerMin != 120 || configuration.MaxExchangeRequestsPerMin != 600 {
-		t.Fatalf("unexpected enrollment request budgets: %+v", configuration)
+	if configuration.MaxBootstrapRequestsPerMin != 60 || configuration.MaxApprovalRequestsPerMin != 120 ||
+		configuration.MaxExchangeRequestsPerMin != 600 || configuration.MaxNotificationRequestsPerMin != 120 {
+		t.Fatalf("unexpected request budgets: %+v", configuration)
+	}
+}
+
+func TestLoadConfigReadsNotificationRequestBudget(t *testing.T) {
+	const name = "VOLT_CREDENTIAL_MAX_NOTIFICATION_REQUESTS_PER_MINUTE"
+	setMinimumEnvironment(t)
+	t.Setenv("VOLT_CREDENTIAL_SIGNING_MODE", "local")
+	for value, want := range map[string]int{"": 120, "7": 7} {
+		t.Setenv(name, value)
+		configuration, err := loadConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if configuration.MaxNotificationRequestsPerMin != want {
+			t.Fatalf("%s=%q gave a budget of %d, want %d", name, value, configuration.MaxNotificationRequestsPerMin, want)
+		}
+	}
+	for _, value := range []string{"0", "-1", "many"} {
+		t.Setenv(name, value)
+		if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), name) {
+			t.Fatalf("%s=%q error = %v, want one naming the variable", name, value, err)
+		}
 	}
 }
 
@@ -121,6 +145,7 @@ func setMinimumEnvironment(t *testing.T) {
 		"VOLT_CREDENTIAL_MAX_BOOTSTRAP_REQUESTS_PER_MINUTE",
 		"VOLT_CREDENTIAL_MAX_APPROVAL_REQUESTS_PER_MINUTE",
 		"VOLT_CREDENTIAL_MAX_EXCHANGE_REQUESTS_PER_MINUTE",
+		"VOLT_CREDENTIAL_MAX_NOTIFICATION_REQUESTS_PER_MINUTE",
 	} {
 		t.Setenv(name, "")
 	}

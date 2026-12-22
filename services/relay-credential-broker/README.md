@@ -365,3 +365,4 @@ The dashboard covers pairing outcomes and logs, broker status and latency, Cloud
 | `VOLT_CREDENTIAL_MAX_BOOTSTRAP_REQUESTS_PER_MINUTE` | `60` | Process-wide unauthenticated bootstrap budget; canary runs one broker instance so direct Cloud Run traffic cannot bypass it. |
 | `VOLT_CREDENTIAL_MAX_APPROVAL_REQUESTS_PER_MINUTE` | `120` | Process-wide App Check approval budget applied before verification and database work. |
 | `VOLT_CREDENTIAL_MAX_EXCHANGE_REQUESTS_PER_MINUTE` | `600` | Process-wide claim exchange budget applied before database work. |
+| `VOLT_CREDENTIAL_MAX_NOTIFICATION_REQUESTS_PER_MINUTE` | `120` | Process-wide App Store notification budget applied before the body is read and Apple's signature is verified. |
