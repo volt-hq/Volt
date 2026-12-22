@@ -35,6 +35,12 @@ license file. The small number of packages whose npm tarballs omit their
 repository-level license use checksum-pinned, version- or commit-specific
 authoritative copies declared in `compliance/npm-license-overrides.json`.
 
+The native terminal launcher uses the Rust standard library and platform
+terminal APIs. The Linux release launcher links musl statically. The Rust
+standard library notices and the applicable musl copyright text are in
+`dist/core/npm/terminal/LICENSES/` for npm and `LICENSES/terminal/` in the
+standalone archive. The launcher has no Cargo dependencies.
+
 The workspace filesystem foundation includes a Rust Node-API addon. Its
 checksum-pinned artifact manifest is `native/workspace-fs/prebuilds/manifest.json`.
 The generated `native/workspace-fs/licenses/inventory.json` records the exact

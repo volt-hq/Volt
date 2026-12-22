@@ -1,23 +1,22 @@
-# Experimental shared terminal UI
+# Shared terminal UI
 
-The optional `volt-ui` launcher opens a new interactive session. Use the regular Volt command for flags, session selection, print mode, administration and automation. This prototype is built separately. It does not change the default launcher or the release file set.
+Start `volt` from an interactive shell. Set `VOLT_SHARED_UI=0` to disable
+sharing. The standalone launcher runs the adjacent `volt-runtime` for direct
+commands, service startup and the short-lived interactive bootstrap. The npm
+bin uses an adapter from its own installation. Unix replaces the Node process
+when execve is available. On Windows a small Node parent waits for the adapter
+so the shell does not start reading keys. Elevated Windows terminals, Node
+preloads, pipes, explicit API keys and startup benchmarks run directly.
 
-## Local build
+## Building
 
-Build Volt and the matching TUI from the same revision. The adapter uses the Rust standard library and the platform terminal APIs. It has no Cargo dependencies. From the repository root on Windows, run
-
-```powershell
-rustc --edition=2024 -C opt-level=s -C strip=symbols packages/coding-agent/native/terminal-adapter/main.rs -o "$env:TEMP\volt-ui.exe"
-```
-
-Open a terminal in the project directory. For the npm build, pass the Node executable and the full path to the built CLI. For the standalone build, pass the full path to Volt. Use a trusted installation with its original sidecars. For example, with the checkout in `C:\src\Volt` and the standalone archive unpacked in `C:\apps\Volt`, choose one of
-
-```powershell
-& "$env:TEMP\volt-ui.exe" (Get-Command node.exe).Source C:\src\Volt\packages\coding-agent\dist\core\npm\cli.js
-& "$env:TEMP\volt-ui.exe" C:\apps\Volt\volt.exe
-```
-
-Open the same command in other terminals to share a renderer. Set `VOLT_PROFILE` in the launching environment to choose a profile. Use one installation per agent directory while testing. Windows x64 is the tested target. Linux and macOS support is experimental and needs native validation.
+Use the normal package build with Rust 1.97.1 and a native C toolchain.
+The local npm build includes only the current target and can run without a
+launcher when development tools are unavailable. Standalone requires the
+toolchain. Release builds use static musl for both Linux CPUs. Publication
+takes all six launchers from the checked standalone candidate archives and
+checks their source commit, target, file mode and digests. No installation
+scripts or separate adapter downloads are needed.
 
 ## Lifetime and isolation
 

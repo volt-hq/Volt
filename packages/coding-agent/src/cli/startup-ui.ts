@@ -163,6 +163,8 @@ export class StartupTerminal implements HostPromptDialogs {
 			await stopped;
 			if (this.stopped === stopped && this.closeShown === undefined) break;
 		}
+		const disconnected = terminalView()?.disconnected;
+		if (disconnected) signal = signal ? AbortSignal.any([disconnected, signal]) : disconnected;
 		if (this.disposed || signal?.aborted) return { kind: "dismissed" };
 		return new Promise((resolve) => {
 			const ui = createStartupTui(this.settingsManager);

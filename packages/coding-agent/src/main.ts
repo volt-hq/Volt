@@ -2,11 +2,11 @@
 import chalk from "chalk";
 import { type Args, parseArgs } from "./cli/args.ts";
 import { collectSettingsDiagnostics, isTruthyEnvFlag, reportDiagnostics, type StartupContext } from "./cli/startup.ts";
+import { resolveAppMode, sessionFlagError, stripCommandProfileArgs } from "./cli/terminal-route.ts";
 import { getAgentDir, getPackageDir, VERSION } from "./config.ts";
 import type { ExtensionDefinition } from "./core/extensions/types.ts";
 import { applyHttpProxySettings, configureHttpDispatcher, deferHttpDispatcher } from "./core/http-dispatcher.ts";
 import { takeOverStdout } from "./core/output-guard.ts";
-import type { AppMode } from "./core/project-trust.ts";
 import { assertValidSessionId } from "./core/session-manager.ts";
 import { SettingsManager } from "./core/settings-manager.ts";
 import { resetTimings, time } from "./core/timings.ts";
@@ -19,82 +19,8 @@ function resolveRequestedProfile(parsed: Args): string | undefined {
 	return trimmed ? trimmed : undefined;
 }
 
-function stripCommandProfileArgs(args: readonly string[]): { args: string[]; profile?: string; error?: string } {
-	const commandArgs: string[] = [];
-	let profile: string | undefined;
-
-	for (let index = 0; index < args.length; index++) {
-		const arg = args[index];
-		if (arg === "--profile") {
-			const value = args[index + 1];
-			if (value === undefined || value.startsWith("-")) {
-				return { args: [...args], error: "--profile requires a value" };
-			}
-			profile = value;
-			index++;
-			continue;
-		}
-		commandArgs.push(arg);
-	}
-
-	return { args: commandArgs, profile };
-}
-
-function resolveAppMode(parsed: Args, stdinIsTTY: boolean, stdoutIsTTY: boolean): AppMode {
-	if (parsed.mode === "rpc") {
-		return "rpc";
-	}
-	if (parsed.mode === "json") {
-		return "json";
-	}
-	if (parsed.print || !stdinIsTTY || !stdoutIsTTY) {
-		return "print";
-	}
-	return "interactive";
-}
-
 function isPlainRuntimeMetadataCommand(parsed: Args): boolean {
 	return !parsed.print && parsed.mode === undefined && (parsed.help === true || parsed.listModels !== undefined);
-}
-
-function validateForkFlags(parsed: Args): void {
-	if (!parsed.fork) return;
-
-	const conflictingFlags = [
-		parsed.session ? "--session" : undefined,
-		parsed.continue ? "--continue" : undefined,
-		parsed.resume ? "--resume" : undefined,
-		parsed.noSession ? "--no-session" : undefined,
-	].filter((flag): flag is string => flag !== undefined);
-
-	if (conflictingFlags.length > 0) {
-		console.error(chalk.red(`Error: --fork cannot be combined with ${conflictingFlags.join(", ")}`));
-		process.exit(1);
-	}
-}
-
-function validateSessionIdFlags(parsed: Args): void {
-	if (parsed.sessionId === undefined) return;
-
-	const conflictingFlags = [
-		parsed.session ? "--session" : undefined,
-		parsed.continue ? "--continue" : undefined,
-		parsed.resume ? "--resume" : undefined,
-		parsed.noSession ? "--no-session" : undefined,
-	].filter((flag): flag is string => flag !== undefined);
-
-	if (conflictingFlags.length > 0) {
-		console.error(chalk.red(`Error: --session-id cannot be combined with ${conflictingFlags.join(", ")}`));
-		process.exit(1);
-	}
-
-	try {
-		assertValidSessionId(parsed.sessionId);
-	} catch (error: unknown) {
-		const message = error instanceof Error ? error.message : String(error);
-		console.error(chalk.red(`Error: ${message}`));
-		process.exit(1);
-	}
 }
 
 export interface MainOptions {
@@ -242,8 +168,20 @@ export async function main(args: string[], options?: MainOptions) {
 		process.exit(1);
 	}
 
-	validateForkFlags(parsed);
-	validateSessionIdFlags(parsed);
+	const conflict = sessionFlagError(parsed);
+	if (conflict) {
+		console.error(chalk.red(`Error: ${conflict}`));
+		process.exit(1);
+	}
+	if (parsed.sessionId !== undefined) {
+		try {
+			assertValidSessionId(parsed.sessionId);
+		} catch (error: unknown) {
+			const message = error instanceof Error ? error.message : String(error);
+			console.error(chalk.red(`Error: ${message}`));
+			process.exit(1);
+		}
+	}
 	const requestedSessionName = parsed.name?.trim();
 	if (parsed.name !== undefined && !requestedSessionName) {
 		console.error(chalk.red("Error: --name requires a non-empty value"));

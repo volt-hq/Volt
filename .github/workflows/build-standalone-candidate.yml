@@ -122,6 +122,18 @@ jobs:
         shell: bash
         run: npm ci --ignore-scripts
 
+      - name: Set up the native terminal toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.97.1 --profile minimal
+          echo "RUSTUP_TOOLCHAIN=1.97.1" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y musl-tools
+            rustup target add --toolchain 1.97.1 "$(uname -m)-unknown-linux-musl"
+            echo "VOLT_TERMINAL_MUSL=1" >> "$GITHUB_ENV"
+          fi
+
       - name: Build packages
         shell: bash
         run: npm run build
@@ -129,6 +141,15 @@ jobs:
       - name: Build native standalone candidate
         shell: bash
         run: ./scripts/build-binaries.sh --skip-install --skip-build --platform "${VOLT_STANDALONE_TARGET}"
+
+      - name: Smoke-test the installed npm and standalone launchers
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            python scripts/terminal-install-smoke.py "packages/coding-agent/binaries/volt-$VOLT_STANDALONE_TARGET.zip"
+          else
+            python3 scripts/terminal-install-smoke.py "packages/coding-agent/binaries/volt-$VOLT_STANDALONE_TARGET.tar.gz"
+          fi
 
       - name: Upload native candidate archive
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

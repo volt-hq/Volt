@@ -91,87 +91,107 @@ export async function runInteractive(
 				.finally(() => terminal.dispose());
 		} catch (error) {
 			await connector.dispose();
+			if (view) throw error;
 			console.error(chalk.red(`Error: ${error instanceof Error ? error.message : String(error)}`));
 			process.exitCode = 1;
 			return;
 		}
 	}
-	const startup = await resolveTuiStartupTarget(parsed, {
-		cwd,
-		sessionDir: lookupSessionDir,
-		newSessionDir,
-		agentDir,
-		settingsManager: startupSettingsManager,
-		confirm: promptConfirm,
-	});
-	if ("exit" in startup) {
-		await connector.dispose();
-		if (view) {
-			if (startup.message) view.terminal.write(`Error: ${startup.message}\r\n`);
-			return view.finish(startup.exit);
+	try {
+		const startup = await resolveTuiStartupTarget(parsed, {
+			cwd,
+			sessionDir: lookupSessionDir,
+			newSessionDir,
+			agentDir,
+			settingsManager: startupSettingsManager,
+			confirm: view
+				? async (message) => {
+						const terminal = new StartupTerminal(startupSettingsManager);
+						try {
+							const response = await terminal.select(message, ["No", "Yes"], { signal: view.disconnected });
+							return response.kind === "answered" && response.value === "Yes";
+						} finally {
+							await terminal.dispose();
+						}
+					}
+				: promptConfirm,
+		});
+		if ("exit" in startup) {
+			await connector.dispose();
+			if (view) {
+				if (startup.message) view.terminal.write(`Error: ${startup.message}\r\n`);
+				return view.finish(startup.exit);
+			}
+			if (startup.message !== undefined) console.error(chalk.red(`Error: ${startup.message}`));
+			process.exitCode = startup.exit;
+			return;
 		}
-		if (startup.message !== undefined) console.error(chalk.red(`Error: ${startup.message}`));
-		process.exitCode = startup.exit;
-		return;
-	}
-	connector.start(startup);
-	time("resolveStartupTarget");
-	// The project its conversation loads, as its worker resolves it: the workspace's for a pull request review checkout.
-	const project = resolveConversationProject(agentDir, startup.cwd);
-	// Until the worker decides, the TUI reads a project's settings only when nothing in it needs trust, or
-	// `--approve` trusts it: the worker's `project_trust` hooks may decide otherwise than the saved decision.
-	const projectTrusted =
-		!hasTrustRequiringProjectResources(project.projectCwd) ||
-		(parsed.projectTrustOverride === true && project.trustPath !== undefined);
-	const displaySettings = SettingsManager.create(project.projectCwd, agentDir, {
-		projectTrusted,
-		profile: requestedProfile,
-	});
-	const diagnostics = collectSettingsDiagnostics(displaySettings, "interactive startup");
-	if (view) {
-		for (const diagnostic of [
-			...collectSettingsDiagnostics(startupSettingsManager, "startup session lookup"),
-			...diagnostics,
-		]) {
-			view.terminal.write(`${diagnostic.type}: ${diagnostic.message}\r\n`);
-		}
-	} else reportDiagnostics(diagnostics);
-	const { initialMessage, initialImages } = await prepareInitialMessage(parsed, displaySettings.getImageAutoResize());
-	const interactiveMode = new InteractiveMode(connector, {
-		// The TUI reads its own settings in the project its conversation starts in, then with the trust its worker decided.
-		settingsScope: {
-			cwd: project.projectCwd,
+		view?.disconnected.throwIfAborted();
+		connector.start(startup);
+		time("resolveStartupTarget");
+		// The project its conversation loads, as its worker resolves it: the workspace's for a pull request review checkout.
+		const project = resolveConversationProject(agentDir, startup.cwd);
+		// Until the worker decides, the TUI reads a project's settings only when nothing in it needs trust, or
+		// `--approve` trusts it: the worker's `project_trust` hooks may decide otherwise than the saved decision.
+		const projectTrusted =
+			!hasTrustRequiringProjectResources(project.projectCwd) ||
+			(parsed.projectTrustOverride === true && project.trustPath !== undefined);
+		const displaySettings = SettingsManager.create(project.projectCwd, agentDir, {
 			projectTrusted,
-			...(requestedProfile === undefined ? {} : { profile: requestedProfile }),
-		},
-		autoTrustOnReloadCwd:
-			parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(project.projectCwd)
-				? startup.cwd
-				: undefined,
-		initialMessage,
-		initialImages,
-		initialMessages: parsed.messages,
-		...(context.requestedSessionName === undefined ? {} : { sessionName: context.requestedSessionName }),
-		...(token === undefined ? {} : { programResumeToken: token }),
-		verbose: parsed.verbose,
-		...(parsed.tuiMode !== undefined ? { tuiMode: parsed.tuiMode } : {}),
-	});
-	if (!view && isTruthyEnvFlag(process.env.VOLT_STARTUP_BENCHMARK)) {
-		// Startup ends once the TUI shows its conversation: attached to its worker, caught up with its log.
-		await interactiveMode.init();
-		time("interactiveMode.init");
+			profile: requestedProfile,
+		});
+		const diagnostics = collectSettingsDiagnostics(displaySettings, "interactive startup");
+		if (view) {
+			for (const diagnostic of [
+				...collectSettingsDiagnostics(startupSettingsManager, "startup session lookup"),
+				...diagnostics,
+			]) {
+				view.terminal.write(`${diagnostic.type}: ${diagnostic.message}\r\n`);
+			}
+		} else reportDiagnostics(diagnostics);
+		const { initialMessage, initialImages } = await prepareInitialMessage(
+			parsed,
+			displaySettings.getImageAutoResize(),
+		);
+		const interactiveMode = new InteractiveMode(connector, {
+			// The TUI reads its own settings in the project its conversation starts in, then with the trust its worker decided.
+			settingsScope: {
+				cwd: project.projectCwd,
+				projectTrusted,
+				...(requestedProfile === undefined ? {} : { profile: requestedProfile }),
+			},
+			autoTrustOnReloadCwd:
+				parsed.projectTrustOverride === undefined && !hasTrustRequiringProjectResources(project.projectCwd)
+					? startup.cwd
+					: undefined,
+			initialMessage,
+			initialImages,
+			initialMessages: parsed.messages,
+			...(context.requestedSessionName === undefined ? {} : { sessionName: context.requestedSessionName }),
+			...(token === undefined ? {} : { programResumeToken: token }),
+			verbose: parsed.verbose,
+			...(parsed.tuiMode !== undefined ? { tuiMode: parsed.tuiMode } : {}),
+		});
+		if (!view && isTruthyEnvFlag(process.env.VOLT_STARTUP_BENCHMARK)) {
+			// Startup ends once the TUI shows its conversation: attached to its worker, caught up with its log.
+			await interactiveMode.init();
+			time("interactiveMode.init");
+			printTimings();
+			interactiveMode.stop();
+			await connector.dispose();
+			stopThemeWatcher();
+			if (process.stdout.writableLength > 0) {
+				await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
+			}
+			if (process.stderr.writableLength > 0) {
+				await new Promise<void>((resolve) => process.stderr.once("drain", resolve));
+			}
+			return;
+		}
 		printTimings();
-		interactiveMode.stop();
+		await interactiveMode.run();
+	} catch (error) {
 		await connector.dispose();
-		stopThemeWatcher();
-		if (process.stdout.writableLength > 0) {
-			await new Promise<void>((resolve) => process.stdout.once("drain", resolve));
-		}
-		if (process.stderr.writableLength > 0) {
-			await new Promise<void>((resolve) => process.stderr.once("drain", resolve));
-		}
-		return;
+		throw error;
 	}
-	printTimings();
-	await interactiveMode.run();
 }

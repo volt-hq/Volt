@@ -78,6 +78,19 @@ function validatePack(pkg) {
 	const result = run("npm", ["pack", "--dry-run", "--ignore-scripts", "--json"], { capture: true, cwd: directory });
 	const packed = JSON.parse(result.stdout)[0];
 	const packedPaths = new Set(packed.files.map((file) => file.path));
+	if (!dryRun && pkg.name === "@hansjm10/volt-coding-agent") {
+		const root = "dist/core/npm/terminal/";
+		for (const target of ["darwin-x64", "darwin-arm64", "linux-x64", "linux-arm64", "win32-x64", "win32-arm64"]) {
+			const path = root + target + (target.startsWith("win32") ? "/volt-ui.exe" : "/volt-ui");
+			const file = packed.files.find((entry) => entry.path === path);
+			if (!file || !(file.mode & 0o111) || !packedPaths.has(path + ".sha256")) {
+				throw new Error("Missing or non-executable packaged terminal launcher for " + target);
+			}
+		}
+		for (const notice of ["rust-library.html", "musl-COPYRIGHT"]) {
+			if (!packedPaths.has(root + "LICENSES/" + notice)) throw new Error("Missing launcher notice " + notice);
+		}
+	}
 	for (const requiredFile of pkg.requiredPackFiles ?? []) {
 		if (!packedPaths.has(requiredFile)) {
 			throw new Error(`${pkg.name} pack output is missing required file: ${requiredFile}. Run npm run build before publishing.`);

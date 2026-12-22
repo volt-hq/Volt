@@ -6,6 +6,7 @@ import { isBuiltin } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import esbuild from "esbuild";
+import { buildLocalNpmAdapter } from "./terminal-adapter.mjs";
 import { cliModelCatalog } from "./cli-model-catalog.mjs";
 import { smokeCodeMode } from "./code-mode-smoke.mjs";
 
@@ -183,6 +184,7 @@ async function build() {
 	assertProcessIsolation(result.metafile);
 	assertRequiredFile(cliOutputPath);
 	chmodSync(cliOutputPath, 0o755);
+	buildLocalNpmAdapter(outputDirectory);
 	smokeTestCli();
 	await smokeCodeMode(process.execPath, [cliOutputPath]);
 	console.log("Bundled npm CLI code mode smoke passed");

@@ -35,10 +35,17 @@ import type { SettingsManager } from "../core/settings-manager.ts";
 import { initTheme, stopThemeWatcher } from "../core/theme/runtime.ts";
 import type { ConversationOpenTarget } from "../daemon/control-protocol.ts";
 import { isPathUnderWorktreesRoot } from "../daemon/worktree-manager.ts";
+import { terminalView } from "../modes/interactive/terminal-view.ts";
 import { resolvePath } from "../utils/paths.ts";
 import type { Args } from "./args.ts";
 import { selectSession } from "./session-picker.ts";
 import { showStartupSelector } from "./startup-ui.ts";
+
+function startupMessage(message: string): void {
+	const view = terminalView();
+	if (view) view.terminal.write(`${message}\r\n`);
+	else console.log(message);
+}
 
 /** The conversation the TUI opens first. */
 export interface TuiStartupTarget {
@@ -72,9 +79,9 @@ async function forkFromAnotherProject(
 	resolved: Extract<ResolvedSession, { type: "global" }>,
 	context: TuiStartupContext,
 ): Promise<TuiStartupTarget | TuiStartupExit> {
-	console.log(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
+	startupMessage(chalk.yellow(`Session found in different project: ${resolved.cwd}`));
 	if (!(await context.confirm("Fork this session into current directory?"))) {
-		console.log(chalk.dim("Aborted."));
+		startupMessage(chalk.dim("Aborted."));
 		return { exit: 0 };
 	}
 	return { target: forkTarget(resolved.ref, context.sessionDir), cwd: context.cwd };
@@ -236,7 +243,7 @@ async function resolveStartupTarget(
 			stopThemeWatcher();
 		}
 		if (!selected) {
-			console.log(chalk.dim("No session selected"));
+			startupMessage(chalk.dim("No session selected"));
 			return { exit: 0 };
 		}
 		return storedTarget(selected, context);

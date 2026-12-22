@@ -24,8 +24,28 @@ struct Input {
     modifiers: u32,
 }
 
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn IsUserAnAdmin() -> i32;
+}
+
+// Never attach an elevated foreground to a non-elevated user's renderer or vice versa.
+pub fn elevated() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+unsafe extern "system" fn forward_control(kind: u32) -> i32 {
+    // The actual runtime receives the same console events. Let it set the exit status.
+    i32::from(kind == 0 || kind == 1)
+}
+
+pub fn wait_for_child() -> io::Result<()> {
+    unsafe { check(SetConsoleCtrlHandler(forward_control, 1)) }
+}
+
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn SetConsoleCtrlHandler(handler: unsafe extern "system" fn(u32) -> i32, add: i32) -> i32;
     fn GetConsoleMode(handle: RawHandle, mode: *mut u32) -> i32;
     fn SetConsoleMode(handle: RawHandle, mode: u32) -> i32;
     fn GetConsoleScreenBufferInfo(handle: RawHandle, screen: *mut Screen) -> i32;
@@ -118,8 +138,14 @@ impl Terminal {
         };
         for event in &events[..count as usize] {
             if event.kind == 1 && event.down != 0 && event.ch != 0 {
-                self.pending
-                    .extend(std::iter::repeat_n(event.ch, event.repeat.max(1) as usize));
+                let repeat = event.repeat.max(1) as usize;
+                if event.ch == 13 && event.modifiers & 0x10 != 0 {
+                    for _ in 0..repeat {
+                        self.pending.extend("\x1b[13;2u".encode_utf16())
+                    }
+                } else {
+                    self.pending.extend(std::iter::repeat_n(event.ch, repeat));
+                }
                 if self.pending.len() > 32768 {
                     return Err(io::Error::other("excessive console repeat"));
                 }

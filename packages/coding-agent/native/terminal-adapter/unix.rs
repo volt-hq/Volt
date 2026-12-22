@@ -1,88 +1,74 @@
-use std::ffi::{c_int, c_ulong};
+use std::ffi::c_int;
 use std::io::{self, Read, Write};
-use std::process::{Command, Stdio};
-
-#[repr(C)]
-struct PollFd {
-    fd: c_int,
-    events: i16,
-    returned: i16,
-}
-
-#[cfg(target_os = "macos")]
-type Count = u32;
-#[cfg(not(target_os = "macos"))]
-type Count = usize;
 
 unsafe extern "C" {
-    fn poll(fds: *mut PollFd, count: Count, timeout: c_int) -> c_int;
-    fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
-    fn raise(signal: c_int) -> c_int;
-}
-
-#[cfg(target_os = "macos")]
-const GET_SIZE: c_ulong = 0x40087468;
-#[cfg(not(target_os = "macos"))]
-const GET_SIZE: c_ulong = 0x5413;
-
-fn stty(args: &[&str]) -> io::Result<String> {
-    let out = Command::new("/bin/stty")
-        .args(args)
-        .stdin(Stdio::inherit())
-        .env_remove("OSC7577_TOKEN")
-        .output()?;
-    if !out.status.success() {
-        return Err(io::Error::other("stty failed"));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    fn volt_init() -> c_int;
+    fn volt_mode(raw: c_int) -> c_int;
+    fn volt_size(dimensions: *mut u16) -> c_int;
+    fn volt_signal() -> c_int;
+    fn volt_suspend() -> c_int;
+    fn volt_ready() -> c_int;
 }
 
 pub struct Terminal {
-    saved: String,
     active: bool,
 }
 
 impl Terminal {
     pub fn open() -> io::Result<Self> {
-        let mut terminal = Self {
-            saved: stty(&["-g"])?,
-            active: false,
-        };
+        // The foreground thread owns the terminal and the single saved mode.
+        if unsafe { volt_init() } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut terminal = Self { active: false };
         terminal.raw()?;
         Ok(terminal)
     }
 
+    pub fn signals(&mut self) -> io::Result<()> {
+        // Restore on the main thread. Signal handlers only record the request.
+        match unsafe { volt_signal() } {
+            0 => Ok(()),
+            -1 => {
+                self.restore()?;
+                if !suspend() {
+                    return Err(io::Error::last_os_error());
+                }
+                self.raw()
+            }
+            _ => Err(io::Error::other("terminal interrupted")),
+        }
+    }
+
     pub fn raw(&mut self) -> io::Result<()> {
-        stty(&["raw", "-echo", "opost"])?;
+        if unsafe { volt_mode(1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         self.active = true;
         Ok(())
     }
 
     pub fn restore(&mut self) -> io::Result<()> {
-        stty(&[&self.saved])?;
+        if unsafe { volt_mode(0) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         self.active = false;
         Ok(())
     }
 
     pub fn size(&self) -> io::Result<[u8; 4]> {
-        // winsize has four unsigned shorts on Linux and Darwin.
-        let mut size = [0u16; 4];
-        if unsafe { ioctl(1, GET_SIZE, size.as_mut_ptr()) } < 0 {
+        let mut dimensions = [0; 2];
+        // volt_size writes exactly two unsigned shorts.
+        if unsafe { volt_size(dimensions.as_mut_ptr()) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let [a, b] = size[1].to_be_bytes();
-        let [c, d] = size[0].to_be_bytes();
+        let [a, b] = dimensions[0].to_be_bytes();
+        let [c, d] = dimensions[1].to_be_bytes();
         Ok([a, b, c, d])
     }
 
     pub fn read(&mut self) -> io::Result<Vec<u8>> {
-        let mut fd = PollFd {
-            fd: 0,
-            events: 1,
-            returned: 0,
-        };
-        // Probe one valid pollfd. Keep stdin available to the foreground editor.
-        match unsafe { poll(&mut fd, 1, 0) } {
+        match unsafe { volt_ready() } {
             0 => Ok(Vec::new()),
             -1 => Err(io::Error::last_os_error()),
             _ => {
@@ -100,17 +86,12 @@ impl Terminal {
 impl Drop for Terminal {
     fn drop(&mut self) {
         if self.active {
-            let _ = io::stdout().write_all(super::RESET);
             let _ = self.restore();
+            let _ = io::stdout().write_all(super::RESET);
         }
     }
 }
 
 pub fn suspend() -> bool {
-    // SIGTSTP targets only the foreground adapter. The renderer keeps serving siblings.
-    #[cfg(target_os = "macos")]
-    let signal = 18;
-    #[cfg(not(target_os = "macos"))]
-    let signal = 20;
-    unsafe { raise(signal) == 0 }
+    unsafe { volt_suspend() == 0 }
 }

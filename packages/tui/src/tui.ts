@@ -23,6 +23,7 @@ import {
 	type RgbColor,
 	type TerminalColorScheme,
 } from "./terminal-colors.ts";
+import { terminalEnv } from "./terminal-context.ts";
 import {
 	applyDeviceAttributes,
 	clearSixelImages,
@@ -276,7 +277,7 @@ const OSC133_PROMPT_MARK = /\x1b\]133;A(?:;[^\x07\x1b]*)?(?:\x07|\x1b\\)/;
 const PROGRAM_STATUS_CLEAR = programStatusSequence(undefined);
 /** The host, platform, and terminal the reported directories belong to. */
 function workingDirectoryContext(): WorkingDirectoryContext {
-	return { hostname: os.hostname(), platform: process.platform, env: process.env };
+	return { hostname: os.hostname(), platform: process.platform, env: terminalEnv() };
 }
 
 /** Ghostty drops a progress state it has not heard about for about 15 seconds, and asks for an update at least once a second. */
