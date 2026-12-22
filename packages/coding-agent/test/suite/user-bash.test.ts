@@ -5,6 +5,8 @@
  * patches, until its `bashExecution` entry commits.
  */
 
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { LiveValue } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient, type LoopbackClient } from "../../src/client/protocol-client.ts";
@@ -110,25 +112,23 @@ describe("user shell commands", () => {
 
 	it("runs commands one at a time beside the connection's other intents, which do not wait for them", async () => {
 		const { conversation, client, seen } = await setup();
-		const first = client.intent("bash", { command: "sleep 1; printf first" });
+		// It runs until the test lets it end, however long the rest takes.
+		const held = "until [ -e release ]; do sleep 0.05; done; printf first";
+		const first = client.intent("bash", { command: held });
 		const second = client.intent("bash", { command: "printf second" });
-		await vi.waitFor(() =>
-			expect(client.live.values.get("bash")).toMatchObject({ command: "sleep 1; printf first" }),
-		);
+		await vi.waitFor(() => expect(client.live.values.get("bash")).toMatchObject({ command: held }));
 		// A prompt sent while the command runs is admitted, and its turn runs, at once.
 		await client.prompt("while it runs");
 		await vi.waitFor(() => expect(lastAssistantText(conversation.session)).toBe("one"));
-		expect(client.live.values.get("bash")).toMatchObject({ command: "sleep 1; printf first" });
+		expect(client.live.values.get("bash")).toMatchObject({ command: held });
 		expect(client.live.values.get("bash")).not.toHaveProperty("exitCode");
+		writeFileSync(join(conversation.cwd, "release"), "");
 		await Promise.all([first, second]);
 		// The second command started once the first one ended.
 		expect(seen.map((value) => value.command)).toEqual([
-			...seen.filter((value) => value.command === "sleep 1; printf first").map((value) => value.command),
+			...seen.filter((value) => value.command === held).map((value) => value.command),
 			...seen.filter((value) => value.command === "printf second").map((value) => value.command),
 		]);
-		expect(bashEntries(conversation).map((entry) => entry.command)).toEqual([
-			"sleep 1; printf first",
-			"printf second",
-		]);
+		expect(bashEntries(conversation).map((entry) => entry.command)).toEqual([held, "printf second"]);
 	});
 });
