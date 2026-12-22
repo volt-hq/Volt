@@ -287,11 +287,11 @@ There is no production deploy script. Deploy the exact image digest accepted on 
      --revision-suffix prod-<commit> --no-traffic
    ```
 
-3. Confirm the revision is Ready (startup runs migrations and fails on any mismatch) and that its issuer, audience, and KMS key version are unchanged.
-4. Move traffic: `gcloud run services update-traffic relay-credential-broker-production --region us-central1 --project volt-3fae7 --to-revisions relay-credential-broker-production-prod-<commit>=100`.
+3. Confirm the revision is Ready and that its issuer, audience, and KMS key version are unchanged. Ready does not mean that it has started: Cloud Run starts no instance of a revision without traffic.
+4. Give it a tenth of the traffic: `gcloud run services update-traffic relay-credential-broker-production --region us-central1 --project volt-3fae7 --to-revisions relay-credential-broker-production-prod-<commit>=10,<current revision>=90`. Request `/readyz` a few times, and wait for `relay credential service listening` in the new revision's log. It is written only after startup has run the migrations and signed a test message with the KMS key. Then move all traffic with `--to-revisions relay-credential-broker-production-prod-<commit>=100`.
 5. Through `https://credentials.volt-cli.dev`, confirm `/readyz` and `/.well-known/jwks.json` return 200 with the production key and an unknown route returns 404.
 
-Revision `relay-credential-broker-production-prod-28d599d5a` (2026-12-04, migrations 0006 and 0007) followed this procedure after on-demand backup `1796392932543`.
+Revision `relay-credential-broker-production-prod-28d599d5a` (2026-12-04, migrations 0006 and 0007) followed this procedure after on-demand backup `1796392932543`. Revision `relay-credential-broker-production-prod-dbba29948` (2026-12-22, no migrations) runs image digest `sha256:f2985328d5fcf2584581c2ff475633670fc1e69d1e10d94c196cb2757121a573`, built with Go 1.27.5 and accepted on canary revision `relay-credential-broker-canary-00029-r7q`. The revision before it is `relay-credential-broker-production-prod-e1799f749`.
 
 ### Production cost suspension
 

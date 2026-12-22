@@ -506,7 +506,11 @@ export interface ExtensionReviewStartOptions {
 	readonly target: ExtensionReviewTarget;
 	/** The engine's id, one of `ctx.reviews.engines()`: the standard review by default. */
 	readonly engine?: string;
-	/** The engine's parameters by name, checked against what it declares. The standard review takes none. */
+	/**
+	 * The engine's parameters by name, checked against what it declares. The standard review's only one is
+	 * `streamlined`, a boolean: its verifier can run a changed function on both revisions to settle a finding. That
+	 * needs a trusted project.
+	 */
 	readonly params?: Readonly<Record<string, string | number | boolean>>;
 	/** What to look at most closely. */
 	readonly focus?: string;

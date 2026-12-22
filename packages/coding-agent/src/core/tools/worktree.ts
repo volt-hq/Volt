@@ -139,10 +139,13 @@ function workPathIn(worktreeRoot: string, home: GitWorktreeLocation, homeDirecto
 	return isDirectory(counterpart) ? counterpart : worktreeRoot;
 }
 
-/** The result of an `enter` call; `shared` when another conversation uses the worktree too. */
+/**
+ * The result of an `enter` call. When another conversation uses the worktree
+ * too, `createAnother` says how this one can create a worktree of its own.
+ */
 function enterResult(
 	details: Extract<WorktreeToolDetails, { action: "enter" }>,
-	shared = false,
+	createAnother?: string,
 ): AgentToolResult<WorktreeToolDetails> {
 	const where = `${details.path}${details.branch ? ` (branch ${details.branch})` : ""}`;
 	const lines = details.unchanged
@@ -152,11 +155,11 @@ function enterResult(
 				"Relative paths in read, edit, write, grep, find, and ls, and bash commands, now resolve there, and so do the Git status and language servers. Do not prefix commands with cd to reach it.",
 				"Project instructions (AGENTS.md), settings, permissions, extensions, and trust stay with the directory the conversation started in; this worktree's own copies are not loaded.",
 				"Use worktree exit to move back when the work here is done.",
-				...(shared
-					? [
-							"Another conversation, for example a pull request review, is using this worktree too: its edits and yours share one checkout. Create a new worktree instead (worktree enter without path) unless sharing is meant.",
-						]
-					: []),
+				...(createAnother === undefined
+					? []
+					: [
+							`Another conversation, for example a pull request review, is using this worktree too: its edits and yours share one checkout. Create a new worktree instead (${createAnother}) unless sharing is meant.`,
+						]),
 			];
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
@@ -237,7 +240,15 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 			...(record?.id === undefined ? {} : { worktreeId: record.id }),
 			...(record?.baseRef === undefined ? {} : { baseRef: record.baseRef }),
 		});
-		return enterResult({ action: "enter", ...base, created: false, managed }, shared);
+		const details = { action: "enter" as const, ...base, created: false, managed };
+		if (!shared) return enterResult(details);
+		// Without a daemon that creates worktrees, enter without path fails.
+		return enterResult(
+			details,
+			host.daemon()?.create === undefined
+				? "git worktree add, then worktree enter with path"
+				: "worktree enter without path",
+		);
 	}
 
 	const daemon = host.daemon();

@@ -400,6 +400,20 @@ describe("ctx.reviews", () => {
 		});
 	});
 
+	test("starts the standard review with streamlined verification when asked", async () => {
+		const { conversation, reviewer } = await setup();
+		const described = async (params?: { streamlined: boolean }): Promise<string> => {
+			const target = { kind: "uncommitted" } as const;
+			const review = await reviewer.reviews.start({ target, ...(params === undefined ? {} : { params }) });
+			const work = conversation.session.work.get(review.id);
+			await review.ended;
+			return JSON.stringify(work);
+		};
+		expect(await described({ streamlined: true })).toContain("(streamlined verification)");
+		expect(await described({ streamlined: false })).not.toContain("streamlined");
+		expect(await described()).not.toContain("streamlined");
+	});
+
 	test("needs the exec permission", async () => {
 		const { bystander, conversation } = await setup();
 		await expect(bystander.reviews.start({ target: { kind: "uncommitted" }, engine: PROBE })).rejects.toThrow(/exec/);
@@ -412,9 +426,14 @@ describe("ctx.reviews", () => {
 		["a commit without a ref", { target: { kind: "commit" } }, /target.ref must name the commit/],
 		["an unknown engine", { target: { kind: "uncommitted" }, engine: "ext:nobody/none" }, /Unknown review engine/],
 		[
-			"parameters for the standard review",
-			{ target: { kind: "uncommitted" }, params: { depth: 2 } },
-			/params need an engine/,
+			"a parameter the standard review does not have",
+			{ target: { kind: "uncommitted" }, params: { streamlined: true, depth: 2 } },
+			/only parameter is streamlined/,
+		],
+		[
+			"a standard parameter that is no boolean",
+			{ target: { kind: "uncommitted" }, params: { streamlined: "yes" } },
+			/streamlined must be true or false/,
 		],
 		[
 			"an engine parameter out of bounds",

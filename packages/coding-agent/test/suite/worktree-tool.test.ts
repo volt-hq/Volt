@@ -889,14 +889,20 @@ describe("worktree tool", () => {
 			expect(daemon.removed).toEqual([]);
 		});
 
-		it("tells the agent when another conversation uses the worktree it enters", async () => {
+		it.each([
+			{ where: "under the daemon", hosted: true, how: "worktree enter without path" },
+			{ where: "without the daemon", hosted: false, how: "git worktree add, then worktree enter with path" },
+		])("tells the agent when another conversation uses the worktree it enters, $where", async ({ hosted, how }) => {
 			const { home, root } = repository();
 			const agentDir = join(root, "agent");
 			// First, so the worktrees root is spelled the same before and after (Windows short names).
 			mkdirSync(agentDir);
 			const worktree = join(getWorktreesRoot(agentDir), "repo", "shared");
 			git(home, "worktree", "add", "-q", "-b", "shared", worktree);
-			const harness = await harnessIn(home, { agentDir });
+			const harness = await harnessIn(home, {
+				agentDir,
+				...(hosted ? { worktreeDaemon: fakeDaemon(home, join(root, "managed")) } : {}),
+			});
 			const enter = () =>
 				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), {
 					stopReason: "toolUse",
@@ -911,8 +917,11 @@ describe("worktree tool", () => {
 
 				const [entered] = harness.session.messages.filter((message) => message.role === "toolResult");
 				expect(entered).toMatchObject({ toolName: "worktree", isError: false });
-				expect(getMessageText(entered)).toContain(SHARED_NOTICE);
-				expect(getMessageText(entered)).toContain("Create a new worktree instead");
+				expect(getMessageText(entered)).toContain(
+					`${SHARED_NOTICE}: its edits and yours share one checkout. Create a new worktree instead (${how}) unless sharing is meant.`,
+				);
+				// Without the daemon that call fails, so the notice may not recommend it.
+				expect(getMessageText(entered).includes("worktree enter without path")).toBe(hosted);
 				expect(entered?.details).toEqual({
 					action: "enter",
 					path: worktree,
