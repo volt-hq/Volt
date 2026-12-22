@@ -30,6 +30,9 @@ export default defineConfig({
 		],
 		testTimeout: 30000,
 		globalSetup: "./test/vitest-global-setup.ts",
+		setupFiles: ["./test/vitest-setup.ts"],
+		// As long as the waits of test/vitest-setup.ts.
+		expect: { poll: { timeout: 10_000 } },
 		execArgv: ["--import", sessionStoreWorkerRedirect],
 		env: {
 			VOLT_CODING_AGENT_DIR: testAgentDir,
