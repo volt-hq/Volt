@@ -422,7 +422,10 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 		const extensionEngine = engine === STANDARD_REVIEW_ENGINE ? undefined : engine;
 		const params = engineParameters(options.params);
 		if (params !== undefined && extensionEngine === undefined) {
-			throw invalid("params need an engine other than standard");
+			// The standard review's only option, as `/review --streamlined` sends it.
+			const { streamlined, ...unknown } = params;
+			if (Object.keys(unknown).length > 0) throw invalid("the standard review's only parameter is streamlined");
+			if (typeof streamlined !== "boolean") throw invalid("streamlined must be true or false");
 		}
 		const previousRunId = optionalText(options.previousRunId, "previousRunId");
 		if (options.followUps !== undefined && typeof options.followUps !== "boolean") {
