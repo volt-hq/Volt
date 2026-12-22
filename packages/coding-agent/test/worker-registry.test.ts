@@ -947,6 +947,13 @@ describe("worker registry", () => {
 		expect(registry.sessionRefOf(opened.worker.workerId, "m2")).toBeNull();
 		expect(await claim(exclusive, "s2", false, "m1")).toMatchObject({ type: "ok" });
 		expect(registry.sessionRefOf(opened.worker.workerId, "s2")).toEqual(ref("s2"));
+		// Each with the head of its group, and a directory only when it is stored.
+		expect(registry.hostedSessions("ws")).toEqual([
+			{ sessionId: "m1", kind: "conversation", top: "m1" },
+			{ sessionId: "m2", kind: "moved", top: "m1" },
+			{ sessionId: "s2", kind: "moved", top: "m1", sessionDirectory: ref("s2").sessionDirectory },
+			{ sessionId: "s9", kind: "conversation", top: "s9", sessionDirectory: ref("s9").sessionDirectory },
+		]);
 		// Only a --no-session worker holds conversations in memory; its stored claims are its workspace's.
 		expect(await claim(other, "m3", true, "s9")).toMatchObject({ code: "not_found" });
 		expect(await claim(exclusive, "other-workspace", false, "m1")).toMatchObject({ code: "not_found" });

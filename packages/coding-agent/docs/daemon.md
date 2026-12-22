@@ -771,8 +771,12 @@ Key behaviors:
   checkout.
 - **Removal safety.** `worktree remove` refuses dirty worktrees, and worktrees
   with a conversation open in a worker, without `--force`; force closes those
-  conversations first. Ignored dependency and build output that matches
-  `regenerableIgnored` (see Cleanup policies) does not make a worktree dirty. `worktree prune` reconciles records against the
+  conversations first. When a worktree is busy, the refusal names the review,
+  conversation or subagent that holds it. A review or conversation stays open
+  until it has been idle with no client for the retention time (30 minutes by
+  default; see [Retention and background](#retention-and-background)). Ignored
+  dependency and build output that matches `regenerableIgnored` (see Cleanup
+  policies) does not make a worktree dirty. `worktree prune` reconciles records against the
   filesystem and quarantines unrecognized directories by renaming (never
   deleting) them. Removal without `--force` moves the checkout to
   `~/.volt/agent/worktrees/recovery/` first; `--force` deletes it, including
@@ -935,7 +939,10 @@ Before it removes a worktree, `worktree exit` closes the conversation's finished
 subagents there, including those its subagents started. Their logs stay, and
 clients can still open them from the conversation. While one of them is running,
 or a client is viewing one, none closes and the worktree stays; a later
-`worktree exit` removes it.
+`worktree exit` removes it. If something else holds the worktree, such as a
+review open there, the worktree stays too, and the result names the holder. A
+review or conversation stays open until it has been idle with no client for the
+[retention time](#retention-and-background).
 
 A worktree the conversation created and never removed is not kept forever:
 once the conversation is idle, `retention` (see Cleanup policies above)
