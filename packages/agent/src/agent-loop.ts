@@ -27,6 +27,7 @@ import type {
 	AgentTool,
 	AgentToolCall,
 	AgentToolResult,
+	InvalidArgumentsDetails,
 	StreamFn,
 	ToolBatchDisposition,
 	ToolCallOrigin,
@@ -831,7 +832,18 @@ async function prepareToolCall(
 
 	try {
 		const preparedToolCall = prepareToolCallArguments(tool, toolCall);
-		const validatedArgs = validateToolArguments(tool, preparedToolCall) as JsonObject;
+		let validatedArgs: JsonObject;
+		try {
+			validatedArgs = validateToolArguments(tool, preparedToolCall) as JsonObject;
+		} catch (error) {
+			return {
+				kind: "immediate",
+				result: createErrorToolResult(error instanceof Error ? error.message : String(error), {
+					invalidArguments: true,
+				}),
+				isError: true,
+			};
+		}
 		if (config.beforeToolCall) {
 			const beforeResult = await config.beforeToolCall(
 				{
@@ -973,10 +985,10 @@ async function finalizeExecutedToolCall(
 	};
 }
 
-function createErrorToolResult(message: string): AgentToolResult<any> {
+function createErrorToolResult(message: string, details?: InvalidArgumentsDetails): AgentToolResult<any> {
 	return {
 		content: [{ type: "text", text: message }],
-		details: {},
+		details: details ?? {},
 	};
 }
 

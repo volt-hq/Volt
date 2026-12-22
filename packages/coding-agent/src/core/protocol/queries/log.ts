@@ -10,14 +10,14 @@ import { CONTENT_TEXT_MAX_SCALARS, type ProjectedEntry, type QueryResult } from 
 import type { CommittedSessionEntry, SessionManager } from "../../session-manager.ts";
 import { targetOf } from "../intents/conversation.ts";
 import type { IntentContext } from "../intents/types.ts";
-import type { Profile } from "../profiles.ts";
+import type { Profile, Projection } from "../profiles.ts";
 import {
 	conversationProjectionSource,
 	type ProjectionSource,
 	projectEntry,
 	sessionProjectionSource,
 } from "../projection/entries.ts";
-import { transcriptWorkNoticeText } from "../projection/transcript.ts";
+import { toolResultContent, transcriptWorkNoticeText } from "../projection/transcript.ts";
 import { defineQuery, QueryRejectedError } from "./types.ts";
 
 const observe = ["conversation.observe.v1"] as const;
@@ -64,12 +64,13 @@ function blockParts(content: unknown): ContentPart[] {
 	return parts;
 }
 
-/** The content parts of an entry. */
-function contentParts(entry: CommittedSessionEntry): ContentPart[] {
+/** The content parts of `entry`, the projection's source of it, as `projection` shows them. */
+function contentParts(entry: CommittedSessionEntry, projection: Projection): ContentPart[] {
 	switch (entry.type) {
 		case "message": {
 			const message = entry.message;
 			if (message.role === "bashExecution") return [{ type: "text", text: message.output }];
+			if (message.role === "toolResult") return blockParts(toolResultContent(message, projection));
 			return "content" in message ? blockParts(message.content) : [];
 		}
 		case "custom_message":
@@ -140,7 +141,9 @@ export const contentQuery = defineQuery({
 		// A work notice's content is its view's text, as the subscription projects it.
 		const notice = transcriptWorkNoticeText(entry, profile.projection);
 		const parts: ContentPart[] =
-			notice === undefined ? contentParts(profile.projection.source(entry)) : [{ type: "text", text: notice }];
+			notice === undefined
+				? contentParts(profile.projection.source(entry), profile.projection)
+				: [{ type: "text", text: notice }];
 		const index = params.part ?? 0;
 		const part = parts[index];
 		if (!part) throw new QueryRejectedError("invalid_input", `Entry ${params.entryId} has no content part ${index}`);
