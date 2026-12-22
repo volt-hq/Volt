@@ -215,12 +215,12 @@ health endpoints return 200, JWKS matches the pre-deployment key set, and the
 three attestation routes reject unauthenticated or invalid requests. No claims
 were created by probes. Real App Store enrollment and pairing remain unvalidated.
 
-Production Cloud Armor policy `relay-credential-broker-production-v1`, rule
-110, now includes the three attestation POST paths in the existing approval
-budget of 60 requests per minute per IP. Exact hostname and method checks,
-default deny, other rules and rate-limit settings were preserved. Unknown
-attestation paths and GET requests to attestation endpoints remain denied.
-The rule's path matcher is
+Production had a Cloud Armor policy until 2026-12-08, when it was deleted to save
+cost. Policy `relay-credential-broker-production-v1`, rule 110, then included the
+three attestation POST paths in the existing approval budget of 60 requests per
+minute per IP. Exact hostname and method checks, default deny, other rules and
+rate-limit settings were preserved. Unknown attestation paths and GET requests to
+attestation endpoints were denied. The rule's path matcher was
 `^/v1/pairing-claims/[^/]+/(?:approve|attestation/(?:status|challenge|register))$`.
 
 ## Approved parser dependencies

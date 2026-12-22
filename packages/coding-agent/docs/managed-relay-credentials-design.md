@@ -433,6 +433,8 @@ The broker's JWKS endpoint publishes the same active and retiring public set for
 - Software-protected KMS key with active/retiring overlap.
 - Expected low-traffic fixed cost: approximately $135-160/month in `us-central1`.
 
+Production was admitted with this topology. Since 2026-12-08 it runs without the load balancer and Cloud Armor and on a zonal `db-f1-micro` database, to save cost. The broker README describes [what runs now](https://github.com/volt-hq/Volt/blob/main/services/relay-credential-broker/README.md#production-topology-since-2026-12-08).
+
 Staging remains canary-sized. It does not duplicate production HA infrastructure.
 
 ### Canary authority cutover
@@ -445,9 +447,9 @@ A canary rollback requires both sides of its authority pair: route Cloud Run bac
 
 ### Production authority cutover
 
-The production authority cutover completed on 2026-08-23. `credentials.volt-cli.dev` is a DNS-only A record for an external managed HTTPS load balancer protected by enforced Cloud Armor host, route, method, and per-IP rate rules. The backend is private-ingress Cloud Run, and its direct `run.app` URL cannot bypass the edge.
+The production authority cutover completed on 2026-08-23, with the topology described here. At that time `credentials.volt-cli.dev` was a DNS-only A record for an external managed HTTPS load balancer protected by enforced Cloud Armor host, route, method, and per-IP rate rules. The backend was private-ingress Cloud Run, and its direct `run.app` URL could not bypass the edge.
 
-Production has a separate Cloud Run service, regional-HA Cloud SQL database with point-in-time recovery, Secret Manager database authority, service account, and software-protected Ed25519 KMS key. A point-in-time restore drill passed before admission. Fresh simulator enrollment then passed explicit identity confirmation, App Check approval, broker exchange, independent node-bound 900-second EdDSA JWT verification, explicit refresh, cold relaunch with fresh authenticated RPC connections, endpoint and grant revocation, revoked-refresh denial, and local cleanup. Final database state was zero active grants and endpoints; post-acceptance backup `1787464174160` completed successfully.
+Production was given a separate Cloud Run service, regional-HA Cloud SQL database with point-in-time recovery, Secret Manager database authority, service account, and software-protected Ed25519 KMS key. A point-in-time restore drill passed before admission. Fresh simulator enrollment then passed explicit identity confirmation, App Check approval, broker exchange, independent node-bound 900-second EdDSA JWT verification, explicit refresh, cold relaunch with fresh authenticated RPC connections, endpoint and grant revocation, revoked-refresh denial, and local cleanup. Final database state was zero active grants and endpoints; post-acceptance backup `1787464174160` completed successfully.
 
 Both managed relays run exact strict-expiry artifact SHA-256 `e7dff08edd35abc7d66244682d3136e2cb4c3288ac455a2b424435646fe3e1ca`, enforce a 900-second maximum token lifetime plus 30-second clock skew, and accept only their deployment-specific issuer, audience, and public key set. The pinned relay suite covers idle and sustained established connections plus blocked writes at expiry.
 
@@ -485,7 +487,7 @@ Alert only on sustained 5xx responses, database/KMS unavailability, unexpected s
 4. **Completed:** replace custom Firebase signature verification with the Firebase Admin Go verifier while retaining PostgreSQL `jti` consumption.
 5. **Completed:** add KMS signing and multi-key relay configuration.
 6. **Partially completed:** the canary is deployed to Cloud Run and single-zone Cloud SQL, and revocation acceptance passed; crash, replay, rotation, and log-redaction drills remain.
-7. **Partially completed:** the production HTTPS edge, enforced Cloud Armor policy, private-ingress Cloud Run, regional-HA Cloud SQL, point-in-time restore drill, and end-to-end authority acceptance are complete; alert policies and operator runbooks remain.
+7. **Partially completed:** the production HTTPS edge, enforced Cloud Armor policy, private-ingress Cloud Run, regional-HA Cloud SQL, point-in-time restore drill, and end-to-end authority acceptance were completed; the edge and the regional database were removed on 2026-12-08 to save cost. Alert policies and operator runbooks remain.
 
 Infrastructure provisioning does not begin before steps 1 and 2 freeze the protocol clients must support.
 
