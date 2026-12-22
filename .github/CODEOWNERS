@@ -1,8 +1,60 @@
+# What GitHub lets nobody merge into main without the maintainer's approval, whoever opened the pull
+# request. Agents share one sign-in, so the rule is GitHub's and not theirs to keep. GitHub reads this
+# file from main: a pull request cannot take a path off it for itself.
+#
+# scripts/codeowners.test.mjs fails when a path here names nothing: a file that moved is moved here too.
+
+# The daemon
+/packages/coding-agent/src/daemon/ @hansjm10
+
+# What a paired phone is told and may ask, the relay, and the services behind it
+/packages/protocol/ @hansjm10
+/packages/coding-agent/src/core/protocol/ @hansjm10
+/packages/coding-agent/src/core/remote/ @hansjm10
+/packages/coding-agent/examples/remote/firebase-push-relay/ @hansjm10
+/services/ @hansjm10
+
+# Permissions: what a tool, an extension, a project or a review may do
+/packages/coding-agent/src/cli/project-trust.ts @hansjm10
+/packages/coding-agent/src/core/project-trust.ts @hansjm10
+/packages/coding-agent/src/core/trust-manager.ts @hansjm10
+/packages/coding-agent/src/core/host/trust-prompts.ts @hansjm10
+/packages/coding-agent/src/core/operation-authorization.ts @hansjm10
+/packages/coding-agent/src/core/extensions/permissions.ts @hansjm10
+/packages/coding-agent/src/core/review-tool-policy.ts @hansjm10
+/packages/coding-agent/src/core/session/turn-policy.ts @hansjm10
+
+# Secrets: sign-ins, keys, and the files they are kept in
+/packages/ai/src/oauth.ts @hansjm10
+/packages/ai/src/utils/oauth/ @hansjm10
+/packages/coding-agent/src/core/auth-storage.ts @hansjm10
+/packages/coding-agent/src/core/provider-auth.ts @hansjm10
+/packages/coding-agent/src/core/mcp/auth.ts @hansjm10
+/packages/coding-agent/src/core/mcp/oauth-*.ts @hansjm10
+/packages/coding-agent/src/utils/private-files.ts @hansjm10
+
+# Saved data: sessions, conversations and settings on a user's disk
+/packages/coding-agent/src/core/session-store/ @hansjm10
+/packages/coding-agent/src/core/conversation-log/ @hansjm10
+/packages/coding-agent/src/core/settings-manager.ts @hansjm10
+
+# Dependencies
+/.npmrc @hansjm10
+/package.json @hansjm10
+/package-lock.json @hansjm10
+/packages/*/package.json @hansjm10
+/packages/coding-agent/npm-shrinkwrap.json @hansjm10
+
+# CI, the hooks, and the checks they run
+/.github/ @hansjm10
+/.husky/ @hansjm10
+/scripts/check-*.mjs @hansjm10
+/scripts/ci-changed-areas.mjs @hansjm10
+/scripts/codeowners.test.mjs @hansjm10
+/scripts/ios-app-compat.mjs @hansjm10
+/scripts/protocol-contract-compat.mjs @hansjm10
+
 # Release authorization, provenance, and publication
-/.github/workflows/prepare-release.yml @hansjm10
-/.github/workflows/build-standalone-candidate.yml @hansjm10
-/.github/workflows/approve-release.yml @hansjm10
-/.github/workflows/build-binaries.yml @hansjm10
 /scripts/release*.mjs @hansjm10
 /scripts/publish.mjs @hansjm10
 /scripts/npm-publish-verification.mjs @hansjm10
@@ -13,16 +65,13 @@
 /scripts/build-standalone.mjs @hansjm10
 /scripts/pe-certificate.mjs @hansjm10
 /scripts/collect-binary-licenses.mjs @hansjm10
+/site/public/install.sh @hansjm10
+/site/public/install.ps1 @hansjm10
 /compliance/ @hansjm10
-/package.json @hansjm10
-/package-lock.json @hansjm10
-/packages/coding-agent/npm-shrinkwrap.json @hansjm10
-/packages/*/package.json @hansjm10
 /.changeset/config.json @hansjm10
 
 # Store catalog: what Volt offers to install, and the check that guards it
 /site/public/store/ @hansjm10
 /scripts/validate-store-catalog.mjs @hansjm10
 /scripts/validate-store-catalog.test.mjs @hansjm10
-/.github/workflows/store-catalog.yml @hansjm10
 /packages/coding-agent/src/store/ @hansjm10
