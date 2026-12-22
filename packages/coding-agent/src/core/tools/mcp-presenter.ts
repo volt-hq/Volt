@@ -435,8 +435,8 @@ function recordedTarget(input: ToolPresentInput): { server: string; tool: string
  * own. Without `target`, for a tool that is no longer registered, its result says what it called.
  */
 export function presentMcpTool(target?: { readonly server: string; readonly tool: string }): HostToolPresenter {
-	return (input, shownArgs = {}) => {
+	return (input) => {
 		const { server, tool } = target ?? recordedTarget(input);
-		return presentCall({ ...input, args: { action: "call", server, tool } }, shownArgs);
+		return presentCall({ ...input, args: { action: "call", server, tool } }, input.shownArgs ?? {});
 	};
 }

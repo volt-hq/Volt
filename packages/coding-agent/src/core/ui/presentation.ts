@@ -76,11 +76,17 @@ export type ToolPresenter<TArgs = Record<string, unknown>, TDetails = unknown> =
 	input: ToolPresentInput<TArgs, TDetails>,
 ) => ToolPresentation;
 
-/**
- * A tool presenter as the host calls it. One of the host's own also gets `shownArgs`: the arguments a card may show
- * without knowing what they hold. The log as a paired device sees it has none, since they can hold a secret.
- */
-export type HostToolPresenter = (input: ToolPresentInput, shownArgs?: Record<string, unknown>) => ToolPresentation;
+/** What a presenter the host trusts can read besides: not part of the `present()` API. */
+export interface HostToolPresentInput extends ToolPresentInput {
+	/**
+	 * The arguments a card may show without knowing what they hold. The log as a paired device sees it has none, since
+	 * they can hold a secret.
+	 */
+	readonly shownArgs?: Record<string, unknown>;
+}
+
+/** A tool presenter that reads {@link HostToolPresentInput}. */
+export type HostToolPresenter = (input: HostToolPresentInput) => ToolPresentation;
 
 /** What a message presenter sees of one custom message. */
 export interface MessagePresentInput<T = JsonValue> {
@@ -642,11 +648,9 @@ function presentCall(
 	if (presenter !== undefined) {
 		try {
 			// An extension's presenter sees a copy: what it changes never reaches the log or another presenter.
-			const presentation =
-				presenter.policy.owner === "extension"
-					? presenter.present(structuredClone(input))
-					: presenter.present(input, genericArgs);
-			return normalizeToolPresentation(presentation, { policy: presenter.policy, maxBytes });
+			const seen =
+				presenter.policy.owner === "extension" ? structuredClone(input) : { ...input, shownArgs: genericArgs };
+			return normalizeToolPresentation(presenter.present(seen), { policy: presenter.policy, maxBytes });
 		} catch {
 			// A presenter that throws, or returns data that is invalid or too large, gets the generic presentation.
 		}
