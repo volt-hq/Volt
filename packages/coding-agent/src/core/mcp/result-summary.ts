@@ -21,7 +21,7 @@ export const McpResultSummarySchema = Type.Object(
 	{
 		/**
 		 * The one line a collapsed card shows. The only text cut here: the remote sanitizer drops a host path a cut
-		 * left half of only from a field of this name.
+		 * left half of only from a field named `label` or `description`.
 		 */
 		label: Type.Optional(Type.String()),
 		/** The action returned without everything it was asked for; `label` says what is missing. */

@@ -76,7 +76,8 @@ export interface IrohRemoteProjectionSanitizer {
 	rootPrefixSuffix(value: string): number;
 	/**
 	 * Text redaction of text the host cut to a bound, ending in "…": where the
-	 * cut fell may have left the start of a root, which is dropped too.
+	 * cut fell may have left the start of a root, which is dropped too. A root
+	 * left whole is redacted, also when its own end reads as such a start.
 	 */
 	sanitizeCutText(value: string): string;
 }
@@ -186,7 +187,14 @@ function rootPrefixSuffix(value: string, context: IrohRemoteOutboundSanitizerCon
 function sanitizeCutText(value: string, context: IrohRemoteOutboundSanitizerContext): string {
 	if (!value.endsWith("…")) return sanitizeRemoteText(value, context);
 	const kept = value.slice(0, -1);
-	return `${sanitizeRemoteText(kept.slice(0, kept.length - rootPrefixSuffix(kept, context)), context)}…`;
+	let end = kept.length - rootPrefixSuffix(kept, context);
+	// `/home/bob/home` ends as it begins: what is dropped must not start inside a whole root and leave the rest of it.
+	for (const occurrences of context.workspacePathOccurrences) {
+		for (const { index, 0: root } of kept.matchAll(occurrences)) {
+			if (index < end) end = Math.max(end, index + root.length);
+		}
+	}
+	return `${sanitizeRemoteText(kept.slice(0, end), context)}…`;
 }
 
 function sanitizeValue(
@@ -196,8 +204,8 @@ function sanitizeValue(
 	preserveEntry?: IrohRemoteSanitizerValuePreserver,
 ): unknown {
 	if (typeof value === "string") {
-		// A label the host cut: where it was cut may have left the start of a root.
-		if (fieldName === "label") return sanitizeCutText(value, context);
+		// A label or description the host cut: where it was cut may have left the start of a root.
+		if (fieldName === "label" || fieldName === "description") return sanitizeCutText(value, context);
 		return shouldTreatAsPathField(fieldName) ? sanitizePathField(value, context) : sanitizeRemoteText(value, context);
 	}
 	if (Array.isArray(value)) {

@@ -6,7 +6,8 @@
  * whitespace, URLs, drives, UNC prefixes, home paths, and the host's own file
  * names, every function of the sanitizer returns what the pre-optimization
  * copy in test/fixtures/iroh-sanitizer-reference.ts returns, for a workspace,
- * a worktree with further roots, and a root reached through a symlink.
+ * a worktree with further roots, a root that ends as it begins, and a root
+ * reached through a symlink.
  */
 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
@@ -111,6 +112,7 @@ const OPTION_SETS: readonly OptionSet[] = [
 			additionalRedactedPaths: [resolve("/tmp/volt-differential/café"), resolve("/tmp/volt-differential/worktrees")],
 		}),
 	},
+	{ name: "a root that ends as it begins", options: () => ({ workspacePath: resolve("/app/app") }) },
 	{
 		name: "a root reached through a symlink",
 		options: () => {
@@ -149,6 +151,7 @@ const KEYS = [
 	"sessionFile",
 	"fullOutputPath",
 	"label",
+	"description",
 	"id",
 	"data",
 	"type",

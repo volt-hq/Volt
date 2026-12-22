@@ -95,13 +95,13 @@ describe("#469 MCP discovery search", () => {
 	});
 
 	it("never splits a supplementary character at the search summary limit", async () => {
-		const prefix = "x".repeat(176);
+		const prefix = "x".repeat(178);
 		const whole = `${prefix}\u{1d11e}`;
 		const { search } = await createFixture({
-			fake: [tool("split", `${whole}abc`), tool("fits", `${whole}ab`)],
+			fake: [tool("split", `${whole}a`), tool("fits", whole)],
 		});
-		expect(search("split")[0].summary).toBe(`${prefix}...`);
-		expect(search("fits")[0].summary).toBe(`${whole}ab`);
+		expect(search("split")[0].summary).toBe(`${prefix}…`);
+		expect(search("fits")[0].summary).toBe(whole);
 	});
 
 	it("ranks exact names first and complete query coverage above partial name matches", async () => {
