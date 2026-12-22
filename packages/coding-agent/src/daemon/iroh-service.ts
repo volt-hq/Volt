@@ -3857,7 +3857,9 @@ class IrohDaemonService {
 	/**
 	 * What holds a worktree whose removal was refused as busy, and how long a
 	 * review or conversation there stays open. A process that only holds the
-	 * checkout's lock, such as a print run, is unknown to the daemon.
+	 * checkout's lock, such as a print run, is unknown to the daemon. The text
+	 * reaches other conversations and their phones, whose lists hold only the
+	 * default store: one stored elsewhere is not named.
 	 */
 	private async describeWorktreeHolders(workspaceName: string, worktreeId: string): Promise<string> {
 		const hosted = this.workers.hostedSessions(workspaceName);
@@ -3889,18 +3891,21 @@ class IrohDaemonService {
 					this.services.changes.getCheckoutContext(workspaceName, generation, sessionId)?.worktree.id ===
 						worktreeId),
 		);
-		const title = (sessionId: string): string => {
+		const conversation = (sessionId: string): string => {
 			const session = stored.get(sessionId);
+			if (session !== undefined && session.ref.sessionDirectory !== this.services.workspaceSessions.sessionDir) {
+				return "a conversation in another session directory";
+			}
 			const text = session === undefined ? "" : stripTerminalControls(session.name ?? session.firstMessage);
-			return oneLine(text, WORKTREE_HOLDER_TITLE_MAX_CHARS) || sessionId;
+			return `the conversation "${oneLine(text, WORKTREE_HOLDER_TITLE_MAX_CHARS) || sessionId}"`;
 		};
 		const parts = new Set(
 			holders.map(({ sessionId, kind, top }) => {
 				const review = launches.find((launch) => launch.sessionId === sessionId);
 				if (review) return `a review of PR #${review.placement.pullRequest.number} is open there`;
 				return kind === "child"
-					? `a subagent of the conversation "${title(top)}" is open there until that conversation closes`
-					: `the conversation "${title(sessionId)}" is open there`;
+					? `a subagent of ${conversation(top)} is open there until that conversation closes`
+					: `${conversation(sessionId)} is open there`;
 			}),
 		);
 		for (const launch of launches) {

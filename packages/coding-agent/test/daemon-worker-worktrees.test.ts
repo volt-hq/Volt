@@ -92,9 +92,21 @@ class ScriptedWorkerLauncher implements WorkerLauncher {
 	}
 }
 
+/** Store an empty session of `cwd` in `sessionDir`. */
+async function storeSession(cwd: string, sessionDir: string): Promise<SessionReference> {
+	const manager = await SessionManager.create(cwd, sessionDir);
+	const ref = manager.getSessionRef();
+	await manager.closePersistence();
+	if (!ref) throw new Error("The session has no reference");
+	return ref;
+}
+
+/** Where a fixture's conversation is stored: the default session directory, another one, or nowhere. */
+type FixtureStore = "default" | "custom" | "none";
+
 /** A daemon whose workspace is a Git checkout on `main`, and a worker the test plays serving a conversation of it. */
 async function fixture(
-	inMemory = false,
+	store: FixtureStore = "default",
 ): Promise<{ harness: DaemonHarness; worker: DaemonClient; sessionId: string; ref: SessionReference | undefined }> {
 	const launcher = new ScriptedWorkerLauncher();
 	const harness = await createDaemonHarness({
@@ -105,7 +117,7 @@ async function fixture(
 	commitRepository(harness.workspacePath);
 	let sessionId: string;
 	let ref: SessionReference | undefined;
-	if (inMemory) {
+	if (store === "none") {
 		const opened = await (await harness.connect("tui")).request({
 			type: "conversation_open",
 			target: { kind: "new" },
@@ -115,7 +127,10 @@ async function fixture(
 		if (opened.type !== "conversation_opened") throw new Error(`Unexpected ${opened.type}`);
 		sessionId = opened.sessionId;
 	} else {
-		ref = await harness.createSession();
+		ref =
+			store === "custom"
+				? await storeSession(harness.workspacePath, join(harness.agentDir, "custom-sessions"))
+				: await harness.createSession();
 		await harness.openWorker(ref);
 		sessionId = ref.sessionId;
 	}
@@ -505,7 +520,7 @@ describe("a worker's managed worktrees", () => {
 	it.each(["child", "sibling", "moved", "in-memory"] as const)(
 		"reclaims the %s creator's checkout after its worker closes",
 		async (kind) => {
-			const { harness, worker, sessionId } = await fixture(kind === "in-memory");
+			const { harness, worker, sessionId } = await fixture(kind === "in-memory" ? "none" : "default");
 			const cwd = harness.workspacePath;
 			writeFileSync(join(cwd, ".git", "info", "exclude"), "dist/\n");
 			let creator = null;
@@ -575,8 +590,8 @@ describe("a worktree removal refused as busy", () => {
 	const RETENTION = "a review or conversation closes by itself once it is idle and no client has been on it for 30m";
 
 	/** The fixture, with a managed worktree `topic` its conversation asked for. */
-	async function busyFixture() {
-		const { harness, worker, sessionId, ref } = await fixture();
+	async function busyFixture(store: FixtureStore = "default") {
+		const { harness, worker, sessionId, ref } = await fixture(store);
 		if (!ref) throw new Error("The fixture's conversation is not stored");
 		const created = await worker.request({
 			type: "worker_worktree_create",
@@ -594,10 +609,7 @@ describe("a worktree removal refused as busy", () => {
 			path,
 			/** Store a session started in the worktree, and have the worker claim it for the fixture's conversation. */
 			async claimInWorktree(kind: WorkerHostKind): Promise<SessionReference> {
-				const manager = await SessionManager.create(path, getDefaultSessionDir(harness.agentDir));
-				const stored = manager.getSessionRef();
-				await manager.closePersistence();
-				if (!stored) throw new Error("The session has no reference");
+				const stored = await storeSession(path, getDefaultSessionDir(harness.agentDir));
 				expect(
 					await worker.request({
 						type: "worker_hosts",
@@ -684,18 +696,23 @@ describe("a worktree removal refused as busy", () => {
 		await expectBusy("a review of PR #123 is about to open there");
 	}, 60_000);
 
-	it("names the conversation whose subagents are open there, once", async () => {
-		const { ref, claimInWorktree, holdCheckout, expectBusy } = await busyFixture();
-		const manager = await SessionManager.open(ref);
-		await manager.logWriter.appendSessionInfo("Login page");
-		await manager.closePersistence();
-		await claimInWorktree("child");
-		await claimInWorktree("child");
-		holdCheckout();
-		await expectBusy(
-			`a subagent of the conversation "Login page" is open there until that conversation closes; ${RETENTION}`,
-		);
-	}, 60_000);
+	it.each([
+		{ store: "default", conversation: 'the conversation "Login page"' },
+		{ store: "custom", conversation: "a conversation in another session directory" },
+	] as const)(
+		"names the conversation whose subagents are open there, once ($store store)",
+		async ({ store, conversation }) => {
+			const { ref, claimInWorktree, holdCheckout, expectBusy } = await busyFixture(store);
+			const manager = await SessionManager.open(ref);
+			await manager.logWriter.appendSessionInfo("Login page");
+			await manager.closePersistence();
+			await claimInWorktree("child");
+			await claimInWorktree("child");
+			holdCheckout();
+			await expectBusy(`a subagent of ${conversation} is open there until that conversation closes; ${RETENTION}`);
+		},
+		60_000,
+	);
 
 	it("names a conversation that moved in by its first message, on one line and cut short", async () => {
 		const { harness, worker, sessionId, ref, path, holdCheckout, expectBusy } = await busyFixture();

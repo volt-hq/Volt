@@ -5,6 +5,10 @@
  * conversation's own finished subagents in the worktree it leaves, those they
  * started included, and removes it. One that still runs, or that a client is
  * viewing, is not closed, and the worktree stays.
+ *
+ * #1480: when another conversation holds the worktree, the exit's result names
+ * it, unless it is stored outside the default session directory: phones that
+ * see the result do not list that conversation.
  */
 
 import { execFileSync } from "node:child_process";
@@ -12,8 +16,9 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type FauxResponseFactory, type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { openDaemonConversation } from "../../../src/client/daemon-conversation.ts";
+import { type ConversationOpenRequest, openDaemonConversation } from "../../../src/client/daemon-conversation.ts";
 import { type ConversationObservation, ProtocolClient } from "../../../src/client/protocol-client.ts";
+import { getDefaultSessionDir, SessionManager } from "../../../src/core/session-manager.ts";
 import { createIrohDaemonService } from "../../../src/daemon/iroh-service.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
 
@@ -40,6 +45,24 @@ interface Fixture {
 	readonly sessionId: string;
 }
 
+/** Open `target` in `cwd` from a TUI of its own, which stays attached until the test ends. */
+async function openTui(
+	harness: DaemonHarness,
+	target: ConversationOpenRequest["target"],
+	cwd: string,
+	clientKey: string,
+): Promise<Omit<Fixture, "harness">> {
+	const { opened, transport } = await openDaemonConversation(await harness.connect("tui"), {
+		target,
+		spawn: { env: {}, config: {}, cwd, persist: true, session: {} },
+		clientKey,
+	});
+	const client = new ProtocolClient();
+	cleanups.push(() => client.stop());
+	await client.connect(transport);
+	return { client, sessionId: opened.sessionId };
+}
+
 /** A TUI's conversation a daemon worker hosts, in a workspace that is a Git repository. */
 async function fixture(): Promise<Fixture> {
 	const harness = await createDaemonHarness({ extensions: [createIrohDaemonService({ relayMode: "disabled" })] });
@@ -49,15 +72,7 @@ async function fixture(): Promise<Fixture> {
 	git(workspace, "init", "--initial-branch=main");
 	git(workspace, "add", ".");
 	git(workspace, "-c", "commit.gpgsign=false", "commit", "-m", "base");
-	const { opened, transport } = await openDaemonConversation(await harness.connect("tui"), {
-		target: { kind: "new" },
-		spawn: { env: {}, config: {}, cwd: workspace, persist: true, session: {} },
-		clientKey: "tui-1459",
-	});
-	const client = new ProtocolClient();
-	cleanups.push(() => client.stop());
-	await client.connect(transport);
-	return { harness, client, sessionId: opened.sessionId };
+	return { harness, ...(await openTui(harness, { kind: "new" }, workspace, "tui-1459")) };
 }
 
 function callTool(name: string, input: Parameters<typeof fauxToolCall>[1]): ReturnType<typeof fauxAssistantMessage> {
@@ -230,4 +245,43 @@ describe("#1459 worktree exit after a subagent ran in the worktree", () => {
 		await vi.waitFor(() => expect(f.client.state.work.get(workId)?.outcome).toBe("completed"), WAIT);
 		expect(await f.client.query("work_output", { workId })).toMatchObject({ text: "late result", final: true });
 	}, 120_000);
+});
+
+describe("#1480 worktree exit while another conversation is open in the worktree", () => {
+	const NAME = "Payroll migration";
+	const FIRST_MESSAGE = "move the salary records";
+	const UNNAMED = "a conversation in another session directory";
+
+	it.each([
+		{ store: "custom", name: NAME, holder: UNNAMED, hidden: [NAME, FIRST_MESSAGE] },
+		{ store: "custom", name: undefined, holder: UNNAMED, hidden: [FIRST_MESSAGE] },
+		{ store: "default", name: NAME, holder: `the conversation "${NAME}"`, hidden: [] },
+	])(
+		"says what holds the worktree ($store store, name: $name)",
+		async ({ store, name, holder, hidden }) => {
+			const f = await fixture();
+			f.harness.faux.setResponses([ENTER, fauxAssistantMessage("entered")]);
+			await f.client.promptAndWait("work in a worktree");
+			const path = await worktreePath(f);
+
+			const { agentDir } = f.harness;
+			const sessionDir = store === "custom" ? join(agentDir, "custom-sessions") : getDefaultSessionDir(agentDir);
+			const manager = await SessionManager.create(path, sessionDir);
+			const sessionId = manager.getSessionId();
+			await manager.logWriter.appendMessage({ role: "user", content: FIRST_MESSAGE, timestamp: Date.now() });
+			if (name !== undefined) await manager.logWriter.appendSessionInfo(name);
+			await manager.closePersistence();
+			await openTui(f.harness, { kind: "session", sessionId, sessionDir }, path, "tui-1480");
+
+			const kept = await exitWorktree(f);
+			expect(kept).toContain("Kept the worktree");
+			expect(kept).toContain(`${holder} is open there`);
+			expect(existsSync(path)).toBe(true);
+			// The result's text, its details and the card a phone shows are all in what a client holds.
+			const entries = JSON.stringify(f.client.state.entries);
+			expect(entries).toContain(`Kept ${JSON.stringify(path).slice(1, -1)}`);
+			for (const text of hidden) expect(entries).not.toContain(text);
+		},
+		120_000,
+	);
 });

@@ -775,9 +775,11 @@ Key behaviors:
 - **Removal safety.** `worktree remove` refuses dirty worktrees, and worktrees
   with a conversation open in a worker, without `--force`; force closes those
   conversations first. When a worktree is busy, the refusal names the review,
-  conversation or subagent that holds it. A review or conversation stays open
-  until it has been idle with no client for the retention time (30 minutes by
-  default; see [Retention and background](#retention-and-background)). Ignored
+  conversation or subagent that holds it. A conversation stored in another
+  session directory is reported without its title. A review or conversation
+  stays open until it has been idle with no client for the retention time (30
+  minutes by default; see
+  [Retention and background](#retention-and-background)). Ignored
   dependency and build output that matches `regenerableIgnored` (see Cleanup
   policies) does not make a worktree dirty. `worktree prune` reconciles records against the
   filesystem and quarantines unrecognized directories by renaming (never
