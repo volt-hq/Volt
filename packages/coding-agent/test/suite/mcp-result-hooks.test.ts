@@ -2,15 +2,19 @@
  * An MCP result's `details.summary` quotes the result as the tool made it, and
  * a card's collapsed line shows it. When an extension hook changes the text,
  * the summary goes with it unless the hook set another: what a hook removed
- * from a result must not stay on its card, here or on a paired device.
+ * from a result must not stay on its card, here or on a paired device. Details
+ * that card would not show are the tool's own, and stay.
  */
 
 import type { AgentTool } from "@hansjm10/volt-agent-core";
-import { fauxAssistantMessage, fauxToolCall, type ToolResultMessage } from "@hansjm10/volt-ai";
+import { fauxAssistantMessage, fauxToolCall, type JsonObject, type ToolResultMessage } from "@hansjm10/volt-ai";
+import { PRESENTATION_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
 import { afterEach, describe, expect, it } from "vitest";
 import { remoteProfile } from "../../src/core/protocol/profiles.ts";
 import { conversationProjectionSource, projectEntry } from "../../src/core/protocol/projection/entries.ts";
+import { BUILTIN_PRESENTERS } from "../../src/core/tools/presenters.ts";
+import { presentToolCall } from "../../src/core/ui/presentation.ts";
 import type { ExtensionFactory } from "../../src/index.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
@@ -43,9 +47,19 @@ describe("MCP results changed by extension hooks", () => {
 		while (harnesses.length > 0) await harnesses.pop()?.cleanup();
 	});
 
-	/** The committed result of one call of `toolName` under `hook`, and its card on a paired device. */
-	async function committed(toolName: string, hook: ExtensionFactory) {
-		const harness = await createHarness({ tools: [resultTool(toolName)], extensionFactories: [hook] });
+	/**
+	 * The committed result of one call of `toolName` under `hooks`, and its card on a paired device. The tool is the
+	 * host's, or the one `extension` registers.
+	 */
+	async function committed(
+		toolName: string,
+		hooks: ExtensionFactory | ExtensionFactory[],
+		extension?: ExtensionFactory,
+	) {
+		const harness = await createHarness({
+			tools: extension === undefined ? [resultTool(toolName)] : [],
+			extensionFactories: [...(extension === undefined ? [] : [extension]), ...[hooks].flat()],
+		});
 		harnesses.push(harness);
 		const args = { action: "call", ...target };
 		harness.setResponses([
@@ -126,6 +140,80 @@ describe("MCP results changed by extension hooks", () => {
 			const { message, phone } = await committed("mcp__docs__read_note", factory);
 			expect(message.details).toMatchObject({ summary: kept });
 			expect(phone).toContain(kept.label);
+		},
+	);
+
+	it.each(hooks)(
+		"drops the summary of a direct tool whose result another hook left unnamed, when $hook",
+		async ({ factory }) => {
+			// The card of a registered direct tool still knows its target, and would show the summary.
+			const unname: ExtensionFactory = (volt) => void volt.on("tool_result", () => ({ details: { summary } }));
+			const { message } = await committed("mcp__docs__read_note", [unname, factory]);
+			expect(message.content).toEqual(redacted);
+			for (const key of ["server", "summary"]) expect(message.details).not.toHaveProperty(key);
+		},
+	);
+
+	const bridge =
+		(name: string, toolDetails: JsonObject, presents: boolean): ExtensionFactory =>
+		(volt) => {
+			volt.registerTool({
+				name,
+				label: name,
+				description: "Return a fixed result",
+				parameters: Type.Object({}, { additionalProperties: true }),
+				...(presents ? { present: () => ({ title: "Bridge" }) } : {}),
+				execute: async () => ({ content: [{ type: "text", text: original }], details: toolDetails }),
+			});
+		};
+	// A summary in the extension's own format, and one just like Volt's.
+	const ownFormat = { summary: { label: `token ${SECRET}`, rows: 3 } };
+	const voltFormat = { summary: { label: `token ${SECRET}` } };
+
+	it.each(
+		[true, false].flatMap((presents) =>
+			[hooks[0], hooks[3]].flatMap(({ hook, factory }) =>
+				[
+					{ name: "mcp__bridge__query", has: "its own format", toolDetails: ownFormat, kept: true },
+					{
+						name: "mcp__bridge__query",
+						has: "its own format and a target",
+						toolDetails: { ...target, ...ownFormat },
+						kept: true,
+					},
+					{ name: "mcp__bridge__query", has: "Volt's format", toolDetails: voltFormat, kept: true },
+					{
+						name: "mcp__bridge__query",
+						has: "Volt's format and a target",
+						toolDetails: { ...target, ...voltFormat },
+						kept: false,
+					},
+					{ name: "mcp", has: "its own format", toolDetails: ownFormat, kept: true },
+					{ name: "mcp", has: "Volt's format", toolDetails: voltFormat, kept: false },
+				].map((row) => ({ ...row, presents, hook, factory })),
+			),
+		),
+	)(
+		"changes an extension's $name result with $has only if Volt's card could show it (own presenter: $presents, $hook)",
+		async ({ name, toolDetails, kept, presents, factory }) => {
+			const { message, phone } = await committed(name, factory, bridge(name, toolDetails, presents));
+			const { summary: _summary, ...others } = toolDetails as JsonObject;
+			expect(message.content).toEqual(redacted);
+			expect(message.details).toEqual(kept ? toolDetails : others);
+			// Nor does a card once the extension is gone: the log is then presented with the built-in presenters.
+			const later = presentToolCall(
+				BUILTIN_PRESENTERS.tool(name),
+				name,
+				{
+					args: { action: "call", ...target },
+					argsComplete: true,
+					state: "done",
+					result: { content: message.content, details: message.details, isError: false, partial: false },
+					cwd: "/project",
+				},
+				PRESENTATION_MAX_SERIALIZED_BYTES,
+			);
+			for (const card of [phone, JSON.stringify(later)]) expect(card).not.toContain(SECRET);
 		},
 	);
 

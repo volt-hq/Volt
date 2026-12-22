@@ -382,13 +382,15 @@ export class SessionTurnPolicy {
 			// Only direct calls to extension tools need this guard. A run_code
 			// script gets the original result and bounds its own output.
 			const extensionResult =
-				origin === "loop" &&
-				message.role === "toolResult" &&
-				this.host.tools().registeredEntry(message.toolName)?.extensionId !== undefined;
+				origin === "loop" && message.role === "toolResult" && this.isExtensionTool(message.toolName);
 			const emitted = await this.host.emitExtensionEvent({ type: "message_end", message });
 			const replacement =
 				message.role === "toolResult" && emitted?.role === "toolResult"
-					? withoutStaleMcpSummary(message.toolName, message, emitted)
+					? withoutStaleMcpSummary(
+							{ name: message.toolName, extensionOwned: this.isExtensionTool(message.toolName) },
+							message,
+							emitted,
+						)
 					: emitted;
 			const final = replacement ?? message;
 			// Save only the text left by tool_result and message_end hooks.
@@ -405,6 +407,10 @@ export class SessionTurnPolicy {
 			}
 			throw fatalError;
 		}
+	}
+
+	private isExtensionTool(toolName: string): boolean {
+		return this.host.tools().registeredEntry(toolName)?.extensionId !== undefined;
 	}
 
 	/** The registered turn policies' next-action policies. */
@@ -556,7 +562,7 @@ export class SessionTurnPolicy {
 				? (hookResult.details as JsonValue)
 				: (abortedSubagentDetails ?? event.details);
 		return cloneCanonicalData(
-			withoutStaleMcpSummary(event.toolName, event, {
+			withoutStaleMcpSummary({ name: event.toolName, extensionOwned: this.isExtensionTool(event.toolName) }, event, {
 				content: hookResult?.content ?? event.content,
 				...(finalDetails === undefined ? {} : { details: finalDetails }),
 				isError: hookResult?.isError ?? event.isError,

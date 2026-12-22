@@ -20,8 +20,7 @@ import {
 	type UiNode,
 	type UiNodeStyledText,
 } from "@hansjm10/volt-protocol";
-import { Check } from "typebox/value";
-import { type McpResultSummary, McpResultSummarySchema } from "../mcp/result-summary.ts";
+import { type McpResultSummary, recordedMcpSummary, recordedMcpTarget } from "../mcp/result-summary.ts";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
 import {
 	fitPresentation,
@@ -201,12 +200,6 @@ function finishedCard(
 // ============================================================================
 // Titles and the collapsed line
 // ============================================================================
-
-/** The facts the gateway recorded, all or none: a hook may have replaced them, and older results have none. */
-function recordedFacts(input: ToolPresentInput): McpResultSummary | undefined {
-	const details = input.result?.details;
-	return isRecord(details) && Check(McpResultSummarySchema, details.summary) ? details.summary : undefined;
-}
 
 /**
  * The first line of a failure the gateway recorded nothing about: the agent loop's, for a call that was blocked,
@@ -405,7 +398,7 @@ function presentCall(input: ToolPresentInput, shownArgs: Args): ToolPresentation
 		return serverCall(input, callTitle(input, server), server, shownArgs);
 	}
 	if (!done) return presentationOf(actionTitle(args, server, false, undefined), { showsDuration: true });
-	const facts = recordedFacts(input);
+	const facts = recordedMcpSummary(input.result?.details);
 	const target = global ? { ...args, server: undefined } : args;
 	if (args.action === "call") return finishedCard(callTitle(input, server), input, target, facts, shownArgs);
 	if (isFailed(input)) return finishedCard(failureTitle(args, server), input, target, facts, shownArgs);
@@ -421,15 +414,6 @@ function presentCall(input: ToolPresentInput, shownArgs: Args): ToolPresentation
  */
 export const presentMcp: ToolPresenter = (input) => presentCall(input, {});
 
-/** The server tool a direct tool's result names, if it does: one that ran it does. */
-function recordedTarget(input: ToolPresentInput): { server: string; tool: string } | undefined {
-	const details = input.result?.details;
-	if (isRecord(details) && typeof details.server === "string" && typeof details.tool === "string") {
-		return { server: details.server, tool: details.tool };
-	}
-	return undefined;
-}
-
 /**
  * A direct tool: the gateway's card for a call of the server tool, with the call's arguments, which are that tool's own.
  * The result says what it called, because server tools with similar names can have had the same direct tool's name. A
@@ -437,7 +421,7 @@ function recordedTarget(input: ToolPresentInput): { server: string; tool: string
  */
 export function presentMcpTool(registered?: { readonly server: string; readonly tool: string }): HostToolPresenter {
 	return (input) => {
-		const target = recordedTarget(input) ?? registered;
+		const target = recordedMcpTarget(input.result?.details) ?? registered;
 		if (target === undefined) throw new Error("The result names no MCP tool");
 		const { server, tool } = target;
 		return presentCall({ ...input, args: { action: "call", server, tool } }, input.shownArgs ?? {});
