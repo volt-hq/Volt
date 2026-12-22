@@ -1,11 +1,11 @@
 import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ControlEvent, type ControlResponse, createHelloProof } from "../src/daemon/control-protocol.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
 import {
 	type LiveWorker,
 	MAX_WORKER_CONVERSATIONS,
-	WORKER_FORCED_CLOSE_TIMEOUT_MS,
+	WORKER_CLOSE_TIMEOUT_MS,
 	WORKER_FORCED_STOP_TIMEOUT_MS,
 	WORKER_READY_TIMEOUT_MS,
 	WORKER_SHARE_WAIT_MS,
@@ -1151,7 +1151,7 @@ describe("worker registry", () => {
 		try {
 			void registry.closeConversation("ws", "s2", "authority");
 			expect(closes(worker)).toMatchObject([{ sessionId: "s2", reason: "authority", force: true }]);
-			await vi.advanceTimersByTimeAsync(WORKER_FORCED_CLOSE_TIMEOUT_MS - 1);
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
 			expect(stops(worker)).toEqual([]);
 			await vi.advanceTimersByTimeAsync(1);
 			// Its neighbours get the 60 s turn cap, not the close's immediate abort.
@@ -1160,6 +1160,96 @@ describe("worker registry", () => {
 			vi.useRealTimers();
 		}
 	});
+
+	describe("a retention close the worker accepted (#1490)", () => {
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		/**
+		 * A worker hosts s1, attached, and s2 with its subagent s3, whose TTL
+		 * passed: it was asked to close s2. From there the clock is fake.
+		 */
+		async function closingAfterTtl() {
+			const ttlMs = 1_000;
+			const h = setup({ ttlMs });
+			const first = h.open("s1", "remote", "ws", "shared");
+			const worker = await h.start(0);
+			await first;
+			const second = h.open("s2", "remote", "ws", "shared");
+			await h.ready(worker, "s2");
+			const { release } = await second;
+			expect(
+				await h.send(worker, { type: "worker_hosts", sessionId: "s3", kind: "child", parentSessionId: "s2" }),
+			).toMatchObject({ type: "ok" });
+			vi.useFakeTimers();
+			release();
+			await vi.advanceTimersByTimeAsync(ttlMs);
+			expect(h.closes(worker)).toMatchObject([{ sessionId: "s2", reason: "retention", force: false }]);
+			const answer = (outcome: "closed" | "refused_active") =>
+				h.send(worker, {
+					type: "worker_close_result",
+					closeId: h.closes(worker).at(-1)!.closeId,
+					outcome,
+				});
+			return { ...h, ttlMs, worker, answer };
+		}
+
+		it("retires a worker that never finishes it, and the waiting open then spawns another", async () => {
+			const { worker, answer, open, start, stops, launched } = await closingAfterTtl();
+			// Accepted, but s3 never closes, so nothing is released.
+			await answer("closed");
+			const reopened = open("s2", "remote", "ws", "shared");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
+			expect(stops(worker)).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			// The reason leaves s1's turn the 60 s cap. The stuck worker still holds the log: nothing spawns yet.
+			expect(stops(worker)).toMatchObject([{ reason: "retention", force: true }]);
+			expect(launched).toHaveLength(1);
+
+			vi.useRealTimers();
+			worker.exit();
+			const second = await start(1);
+			expect(await reopened).toMatchObject({
+				outcome: "spawned",
+				worker: { workerId: second.request.workerId },
+			});
+			expect(stops(worker)).toHaveLength(1);
+		});
+
+		it("keeps a worker that refuses it, or finishes it in time", async () => {
+			const { registry, worker, answer, send, closes, stops, ttlMs } = await closingAfterTtl();
+			await answer("refused_active");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS * 2);
+			expect(stops(worker)).toEqual([]);
+			expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s1", "s2", "s3"] }]);
+
+			await send(worker, { type: "worker_activity", activeSessionIds: [] });
+			await vi.advanceTimersByTimeAsync(ttlMs);
+			expect(closes(worker)).toHaveLength(2);
+			await answer("closed");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
+			for (const sessionId of ["s3", "s2"]) {
+				expect(await send(worker, { type: "worker_released", sessionId })).toMatchObject({ type: "ok" });
+			}
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS * 2);
+			expect(stops(worker)).toEqual([]);
+			expect(registry.list()).toMatchObject([{ state: "live", sessionIds: ["s1"] }]);
+		});
+
+		it("leaves a forced close that replaces it the whole time limit", async () => {
+			const { registry, worker, answer, closes, stops } = await closingAfterTtl();
+			await answer("closed");
+			await vi.advanceTimersByTimeAsync(50_000);
+			void registry.closeConversation("ws", "s2", "authority");
+			expect(closes(worker)).toMatchObject([{ force: false }, { sessionId: "s2", force: true }]);
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS - 1);
+			expect(stops(worker)).toEqual([]);
+			await vi.advanceTimersByTimeAsync(1);
+			expect(stops(worker)).toMatchObject([{ reason: "retention", force: true }]);
+		});
+	});
+
 	it("asks only the open that opens a conversation, pausing its ready wait until the answer", async () => {
 		const { registry, open, start, send, opensOf, closes, spawnInput } = setup();
 		const first = open("s1", "remote", "ws", "shared");
