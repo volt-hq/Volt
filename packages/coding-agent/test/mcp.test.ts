@@ -46,6 +46,8 @@ import type {
 	McpManagerEvent,
 	McpResolvedConfig,
 } from "../src/core/mcp/types.ts";
+import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
+import type { HostToolPresenter } from "../src/core/ui/presentation.ts";
 import { tryCreateFileSymlinkSync } from "./symlink-utils.ts";
 import { expectCompleteBody, mcpCard, plainText } from "./utilities/mcp-card.ts";
 
@@ -1839,6 +1841,59 @@ describe("MCP support", () => {
 		});
 		const tool = `read_alpha_${"x".repeat(60)}`;
 		expect(await facts({ action: "call", server: "fake", tool })).toEqual({ label: "Read 3 notes", risk: "read" });
+		await manager.dispose();
+	});
+
+	it("records of a direct tool's call what the gateway does of the same call", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const config = createTestConfig(tempDir, { directTools: ["read_note"] });
+		const connection = await createFakeFactory("unused").connect(config.servers.fake, {});
+		const manager = new McpManager({
+			config,
+			clientFactory: { connect: async () => connection },
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024, maxOutputLines: 100 }),
+		});
+		await manager.connectServer("fake");
+		const gateway = createMcpTool({ manager });
+		const [definition] = createMcpDirectToolDefinitions(manager);
+		const direct = wrapToolDefinition(definition);
+		const target = { server: "fake", tool: "read_note" };
+		const answer = (text: string, isError = false) => ({ content: [{ type: "text" as const, text }], isError });
+		const cacheId = expect.stringMatching(/^mcpout_/);
+		for (const { callTool, isError, summary } of [
+			{ callTool: async () => answer("Read 3 notes\nDone"), summary: { label: "Read 3 notes", risk: "read" } },
+			{
+				callTool: async () => answer("No such note", true),
+				isError: true,
+				summary: { label: "No such note", risk: "read" },
+			},
+			{
+				callTool: async () => answer(`First\n${"x".repeat(4000)}`),
+				summary: { label: "First", risk: "read", truncated: { cacheId } },
+			},
+			{
+				callTool: async () => {
+					throw new Error("Connection lost\nat transport");
+				},
+				isError: true,
+				summary: { label: "Connection lost" },
+			},
+		]) {
+			connection.callTool = callTool;
+			const viaGateway = await gateway.execute("gateway", { action: "call", ...target });
+			const viaDirect = await direct.execute("direct", { path: "a.md" });
+			expect(viaGateway.details.summary).toEqual(summary);
+			expect(viaDirect.details).toMatchObject({ ...target, summary });
+			expect(viaDirect.details.summary).toEqual(summary);
+			expect(viaDirect.isError === true).toBe(isError === true);
+			// The card holds all of the result, whichever tool made the call.
+			const [block] = viaDirect.content;
+			const card = mcpCard({ path: "a.md" }, viaDirect, undefined, definition.present as HostToolPresenter);
+			expectCompleteBody(card, block.type === "text" ? block.text : "");
+			expect(plainText(card.title)).toBe(isError ? "Failed: Read note" : "Read note · fake");
+		}
 		await manager.dispose();
 	});
 

@@ -106,13 +106,15 @@ Tool rendering:
 - Collapsed, a finished call shows at most one line about its result, plus a warning when output was truncated. The warning gives the cache id for `read_cache`, if the output could be stored.
 - Expanded, it shows the exact target and the complete result the model received. Terminal colors are removed, and text inside other control sequences, such as window titles, stays visible. Only the [presentation size limit](extensions.md#tool-presentation) cuts it, and a cut ends in `…`.
 
+[Direct tools](#token-budget-strategy) use the same card, titled by the server's tool instead of the `mcp__` name. Expanded, it also shows the start of the call's arguments. A paired device sees them only while the call runs; its transcript leaves them out, because arguments can hold a secret. A result keeps its card when its tool is no longer offered, for example after `directTools` changes.
+
 Each part of a finished call comes from one place:
 
 | Part | Source |
 |---|---|
-| Action and target | The call's arguments |
+| Action and target | The call's arguments, or the server tool a direct tool calls |
 | Success or failure | The final result's `isError` |
-| Counts, a single returned match, warnings, and the collapsed line | `details.summary`, which the gateway records and the model does not see |
+| Counts, a single returned match, warnings, and the collapsed line | `details.summary`, which the gateway or direct tool records and the model does not see |
 | Expanded result | The final result's text |
 
 A search that returns a single match names it in the title. Other tools may match too: a search returns at most `limit` matches.

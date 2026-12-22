@@ -76,6 +76,12 @@ export type ToolPresenter<TArgs = Record<string, unknown>, TDetails = unknown> =
 	input: ToolPresentInput<TArgs, TDetails>,
 ) => ToolPresentation;
 
+/**
+ * A tool presenter as the host calls it. One of the host's own also gets `shownArgs`: the arguments a card may show
+ * without knowing what they hold. The log as a paired device sees it has none, since they can hold a secret.
+ */
+export type HostToolPresenter = (input: ToolPresentInput, shownArgs?: Record<string, unknown>) => ToolPresentation;
+
 /** What a message presenter sees of one custom message. */
 export interface MessagePresentInput<T = JsonValue> {
 	readonly customType: string;
@@ -107,7 +113,7 @@ export type WorkDetailPresenter = (work: WorkDetailInput) => UiNode | undefined;
 
 /** A tool presenter, with the actions its presentations may bind. */
 export interface ResolvedToolPresenter {
-	readonly present: ToolPresenter;
+	readonly present: HostToolPresenter;
 	readonly policy: UiActionPolicy;
 }
 
@@ -138,8 +144,8 @@ export const HOST_UI_POLICY: UiActionPolicy = Object.freeze({ owner: "host" });
 
 /** Largest title or activity, as serialized JSON in UTF-8 bytes. */
 const TITLE_MAX_SERIALIZED_BYTES = 2 * 1024;
-/** Longest argument JSON the generic presentation shows, in characters. */
-const GENERIC_ARGS_MAX_CHARS = 2_000;
+/** Longest argument JSON the generic presentation shows, and an MCP direct tool's, in characters. */
+export const GENERIC_ARGS_MAX_CHARS = 2_000;
 /** Output lines the generic presentation shows collapsed. */
 const GENERIC_SUMMARY_LINES = 10;
 
@@ -607,7 +613,8 @@ function lineText(line: UiStyledLine): string {
  * The presentation of one call: what its presenter returns, normalized under
  * the presenter's policy and fitted to `maxBytes`, or the generic one when
  * there is no presenter or it fails. `genericArgs` are the arguments the
- * generic presentation shows, when a profile shows fewer than the call holds.
+ * generic presentation shows, and a host presenter's `shownArgs`, when a
+ * profile shows fewer than the call holds.
  * A call the tool rejected for the agent to correct is hidden, whatever its
  * presenter returns, until the tool has rejected enough in a row to show
  * (`isCorrectableRejection`).
@@ -635,8 +642,11 @@ function presentCall(
 	if (presenter !== undefined) {
 		try {
 			// An extension's presenter sees a copy: what it changes never reaches the log or another presenter.
-			const seen = presenter.policy.owner === "extension" ? structuredClone(input) : input;
-			return normalizeToolPresentation(presenter.present(seen), { policy: presenter.policy, maxBytes });
+			const presentation =
+				presenter.policy.owner === "extension"
+					? presenter.present(structuredClone(input))
+					: presenter.present(input, genericArgs);
+			return normalizeToolPresentation(presentation, { policy: presenter.policy, maxBytes });
 		} catch {
 			// A presenter that throws, or returns data that is invalid or too large, gets the generic presentation.
 		}

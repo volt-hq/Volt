@@ -95,6 +95,20 @@ function isFailedGatewayCall(result: unknown): boolean {
 	);
 }
 
+/** `result` as a tool returns it: bounded for the model, with `summary` for the card. */
+export function mcpToolResult(
+	manager: McpManager,
+	action: McpGatewayInput["action"],
+	result: unknown,
+	summary: McpResultSummary,
+): { content: [{ type: "text"; text: string }]; details: McpGatewayToolDetails } {
+	const formatted = manager.formatGatewayResult(action, result);
+	return {
+		content: [{ type: "text", text: formatted.text }],
+		details: { result: formatted.result, summary: withMcpBounds(summary, formatted.result) },
+	};
+}
+
 function createExecutionContext(options: McpGatewayToolOptions): McpGatewayExecutionContext {
 	return {
 		surface: "model",
@@ -144,17 +158,9 @@ export function createMcpToolDefinition(
 			} catch (error) {
 				if (signal?.aborted) throw new Error("Operation aborted");
 				const message = error instanceof Error ? error.message : String(error);
-				const failure = options.manager.formatGatewayResult(params.action, {
-					action: params.action,
-					isError: true,
-					content: message,
-				});
+				const failure = { action: params.action, isError: true, content: message };
 				return {
-					content: [{ type: "text", text: failure.text }],
-					details: {
-						result: failure.result,
-						summary: withMcpBounds(summarizeMcpError(message), failure.result),
-					},
+					...mcpToolResult(options.manager, params.action, failure, summarizeMcpError(message)),
 					isError: true,
 				};
 			}
@@ -165,10 +171,8 @@ export function createMcpToolDefinition(
 				isRecord(result) &&
 				isRecord(result.server) &&
 				result.server.status === "error";
-			const formatted = options.manager.formatGatewayResult(params.action, result);
 			return {
-				content: [{ type: "text", text: formatted.text }],
-				details: { result: formatted.result, summary: withMcpBounds(summary, formatted.result) },
+				...mcpToolResult(options.manager, params.action, result, summary),
 				...(closeFailure || isFailedGatewayCall(result) ? { isError: true } : {}),
 			};
 		},

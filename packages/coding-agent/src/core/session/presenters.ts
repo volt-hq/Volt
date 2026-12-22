@@ -12,7 +12,7 @@
  */
 
 import { ProjectionCache } from "../protocol/projection/cache.ts";
-import { BUILTIN_TOOL_PRESENTERS } from "../tools/presenters.ts";
+import { builtinToolPresenter } from "../tools/presenters.ts";
 import { BUILTIN_MESSAGE_PRESENTERS, HOST_CUSTOM_MESSAGE_TYPES } from "../ui/message-presenters.ts";
 import type { UiActionPolicy } from "../ui/normalize.ts";
 import {
@@ -65,7 +65,7 @@ export class SessionPresenters implements PresenterSet {
 		if (tool?.present !== undefined) return { present: tool.present, policy };
 		// An extension's tool of a built-in's name presents as the built-in, binding only what the extension may:
 		// its results are the extension's, so the actions they name are too.
-		const builtin = BUILTIN_TOOL_PRESENTERS.get(toolName);
+		const builtin = builtinToolPresenter(toolName);
 		return builtin === undefined ? undefined : { present: builtin, policy };
 	}
 

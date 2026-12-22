@@ -814,6 +814,8 @@ describe("presenting calls", () => {
 			expect(BUILTIN_PRESENTERS.tool(tool), tool).toBeDefined();
 		}
 		expect(BUILTIN_PRESENTERS.tool("image_gen")).toBeUndefined();
+		// A direct MCP tool is gone from the registry with its server; its results stay in the log.
+		expect(BUILTIN_PRESENTERS.tool("mcp__docs__read_note")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("work_notice")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("review")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("anything")).toBeUndefined();
