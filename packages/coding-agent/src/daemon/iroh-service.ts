@@ -80,7 +80,10 @@ import {
 import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
 import { SettingsManager } from "../core/settings-manager.ts";
 import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/active.ts";
+import { oneLine } from "../core/tools/present-utils.ts";
+import { formatDuration } from "../core/tools/render-utils.ts";
 import { ProjectTrustStore } from "../core/trust-manager.ts";
+import { stripTerminalControls } from "../core/ui/ansi-tokens.ts";
 import { type CheckoutPlacement, currentCheckoutReview, resolveCheckoutPlacement } from "./checkout-placement.ts";
 import {
 	type ControlRelayCredentialStatus,
@@ -202,6 +205,8 @@ const WORKER_RELAY_AUTHORITY_CLOSE_MS = 2_000;
 export const WORKSPACE_UNREGISTERED_CLOSE_REASON = "workspace_unregistered";
 const ACTIVE_REPLACE_CLOSE_REASON = "replaced";
 const DUPLICATE_CONVERSATION_RETRY_AFTER_MS = 500;
+/** Longest conversation title a refused worktree removal shows whole. */
+const WORKTREE_HOLDER_TITLE_MAX_CHARS = 60;
 const RELAY_OFFER_RETRY_AFTER_MS = 1000;
 const WORKSPACE_DISCOVERY_STREAM_SESSION_ID = "$workspace-discovery";
 const WORKSPACE_MANAGEMENT_STREAM_SESSION_ID = "$workspace-management";
@@ -3830,7 +3835,8 @@ class IrohDaemonService {
 		// The worktree's conversations close in their workers; the workers' other conversations serve on.
 		const bound = record.sessionIds.filter((sessionId) => this.workers.hosts(workspace.name, sessionId));
 		if (bound.length > 0 && !force) {
-			return { ok: false, error: "worktree_busy" };
+			const detail = await this.describeWorktreeHolders(workspace.name, worktreeId);
+			return { ok: false, error: "worktree_busy", detail };
 		}
 		const closedStreamCount = [...this.workerRelays.values()].filter(
 			(entry) => entry.relay.workspaceName === workspace.name && bound.includes(entry.relay.sessionId),
@@ -3841,9 +3847,77 @@ class IrohDaemonService {
 		const stoppedRuntimeCount = bound.length;
 		const removed = await this.worktrees.remove(workspace, worktreeId, { force });
 		if (!removed.ok) {
-			return removed;
+			return removed.error === "worktree_busy"
+				? { ...removed, detail: await this.describeWorktreeHolders(workspace.name, worktreeId) }
+				: removed;
 		}
 		return { ok: true, stoppedRuntimeCount, closedStreamCount };
+	}
+
+	/**
+	 * What holds a worktree whose removal was refused as busy, and how long a
+	 * review or conversation there stays open. A process that only holds the
+	 * checkout's lock, such as a print run, is unknown to the daemon.
+	 */
+	private async describeWorktreeHolders(workspaceName: string, worktreeId: string): Promise<string> {
+		const hosted = this.workers.hostedSessions(workspaceName);
+		// Read again: a review may have been prepared there since the removal was asked for.
+		const record = await this.worktrees.findWorktree(workspaceName, worktreeId);
+		const launches = record?.prReviewLaunches ?? [];
+		const stored = new Map(
+			await Promise.all(
+				hosted.map(
+					async ({ sessionId, sessionDirectory }) =>
+						[
+							sessionId,
+							await this.services.workspaceSessions
+								.find(workspaceName, sessionId, sessionDirectory)
+								.catch(() => undefined),
+						] as const,
+				),
+			),
+		);
+		const generation = this.services.state
+			.getHostState()
+			.workspaceGenerations.find((candidate) => candidate.workspaceName === workspaceName)?.generation;
+		const holders = hosted.filter(
+			({ sessionId }) =>
+				record?.sessionIds.includes(sessionId) ||
+				stored.get(sessionId)?.placement.worktree?.id === worktreeId ||
+				// One that moved in with its `worktree` tool: its stored directory is still where it started.
+				(generation !== undefined &&
+					this.services.changes.getCheckoutContext(workspaceName, generation, sessionId)?.worktree.id ===
+						worktreeId),
+		);
+		const title = (sessionId: string): string => {
+			const session = stored.get(sessionId);
+			const text = session === undefined ? "" : stripTerminalControls(session.name ?? session.firstMessage);
+			return oneLine(text, WORKTREE_HOLDER_TITLE_MAX_CHARS) || sessionId;
+		};
+		const parts = new Set(
+			holders.map(({ sessionId, kind, top }) => {
+				const review = launches.find((launch) => launch.sessionId === sessionId);
+				if (review) return `a review of PR #${review.placement.pullRequest.number} is open there`;
+				return kind === "child"
+					? `a subagent of the conversation "${title(top)}" is open there until that conversation closes`
+					: `the conversation "${title(sessionId)}" is open there`;
+			}),
+		);
+		for (const launch of launches) {
+			if (launch.sessionGeneration !== undefined) continue;
+			if (holders.some(({ sessionId }) => sessionId === launch.sessionId)) continue;
+			parts.add(`a review of PR #${launch.placement.pullRequest.number} is about to open there`);
+		}
+		if (parts.size === 0) {
+			return "a Volt session the daemon cannot name is using the worktree, such as a print run or a --no-session conversation";
+		}
+		if (holders.length > 0) {
+			const retention = formatDuration(this.services.state.state.settings.detachedRuntimeTtlMs);
+			parts.add(
+				`a review or conversation closes by itself once it is idle and no client has been on it for ${retention}`,
+			);
+		}
+		return [...parts].join("; ");
 	}
 
 	/**

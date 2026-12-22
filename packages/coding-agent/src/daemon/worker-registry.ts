@@ -1868,6 +1868,27 @@ export class WorkerRegistry {
 			: undefined;
 	}
 
+	/**
+	 * Every session a registered worker of `workspaceName` hosts: why it hosts
+	 * it, the top-level conversation of its group, and the directory of the
+	 * store it is in, absent for one in memory or whose log is not known yet.
+	 */
+	hostedSessions(workspaceName: string): Array<{
+		readonly sessionId: string;
+		readonly kind: "conversation" | WorkerHostKind;
+		readonly top: string;
+		readonly sessionDirectory?: string;
+	}> {
+		return [...this.workers.values()]
+			.filter((record) => record.workspaceName === workspaceName)
+			.flatMap((record) =>
+				[...record.hosts].map(([sessionId, { kind, top }]) => {
+					const ref = this.sessionRefOf(record.workerId, sessionId);
+					return { sessionId, kind, top, ...(ref ? { sessionDirectory: ref.sessionDirectory } : {}) };
+				}),
+			);
+	}
+
 	/** The hosted conversation's exact log, null for in-memory, undefined when not yet known. */
 	sessionRefOf(workerId: string, sessionId: string): SessionReference | null | undefined {
 		const record = this.workers.get(workerId);

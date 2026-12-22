@@ -4,7 +4,7 @@
  * `worker_worktree_remove`): the daemon creates, lists, and removes them for
  * that workspace only, and of the repository the worker's conversation in
  * `cwd` works in only, and only for a worker; a control client uses
- * `worktree_create`.
+ * `worktree_create`. A removal refused as busy says what holds the worktree.
  */
 
 import { execFileSync } from "node:child_process";
@@ -12,10 +12,14 @@ import { existsSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import type { PrReviewLaunch } from "../src/core/pr-review-placement.ts";
+import type { IrohRemoteWorkspaceWorktree } from "../src/core/remote/iroh/state.ts";
+import { getDefaultSessionDir, SessionManager, type SessionReference } from "../src/core/session-manager.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
-import type { WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
+import type { WorkerHostKind, WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
 import { createIrohDaemonService } from "../src/daemon/iroh-service.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher, WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
+import { tryAcquireWorktreeLock } from "../src/daemon/worktree-lock.ts";
 import { getWorktreesRoot, WorktreeManager } from "../src/daemon/worktree-manager.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
 
@@ -89,7 +93,9 @@ class ScriptedWorkerLauncher implements WorkerLauncher {
 }
 
 /** A daemon whose workspace is a Git checkout on `main`, and a worker the test plays serving a conversation of it. */
-async function fixture(inMemory = false): Promise<{ harness: DaemonHarness; worker: DaemonClient; sessionId: string }> {
+async function fixture(
+	inMemory = false,
+): Promise<{ harness: DaemonHarness; worker: DaemonClient; sessionId: string; ref: SessionReference | undefined }> {
 	const launcher = new ScriptedWorkerLauncher();
 	const harness = await createDaemonHarness({
 		workerLauncher: launcher,
@@ -98,6 +104,7 @@ async function fixture(inMemory = false): Promise<{ harness: DaemonHarness; work
 	cleanups.push(() => harness.dispose());
 	commitRepository(harness.workspacePath);
 	let sessionId: string;
+	let ref: SessionReference | undefined;
 	if (inMemory) {
 		const opened = await (await harness.connect("tui")).request({
 			type: "conversation_open",
@@ -108,13 +115,13 @@ async function fixture(inMemory = false): Promise<{ harness: DaemonHarness; work
 		if (opened.type !== "conversation_opened") throw new Error(`Unexpected ${opened.type}`);
 		sessionId = opened.sessionId;
 	} else {
-		const ref = await harness.createSession();
+		ref = await harness.createSession();
 		await harness.openWorker(ref);
 		sessionId = ref.sessionId;
 	}
 	const [worker] = launcher.clients;
 	if (!worker) throw new Error("The scripted worker did not launch");
-	return { harness, worker: await worker, sessionId };
+	return { harness, worker: await worker, sessionId, ref };
 }
 
 describe("a worker's managed worktrees", () => {
@@ -561,5 +568,177 @@ describe("a worker's managed worktrees", () => {
 			type: "error",
 			code: "forbidden",
 		});
+	}, 60_000);
+});
+
+describe("a worktree removal refused as busy", () => {
+	const RETENTION = "a review or conversation closes by itself once it is idle and no client has been on it for 30m";
+
+	/** The fixture, with a managed worktree `topic` its conversation asked for. */
+	async function busyFixture() {
+		const { harness, worker, sessionId, ref } = await fixture();
+		if (!ref) throw new Error("The fixture's conversation is not stored");
+		const created = await worker.request({
+			type: "worker_worktree_create",
+			cwd: harness.workspacePath,
+			worktreeName: "topic",
+		});
+		if (created.type !== "worktree_result") throw new Error(`not created: ${JSON.stringify(created)}`);
+		const { path } = created.worktree;
+		const stateManager = harness.services.stateManager;
+		return {
+			harness,
+			worker,
+			sessionId,
+			ref,
+			path,
+			/** Store a session started in the worktree, and have the worker claim it for the fixture's conversation. */
+			async claimInWorktree(kind: WorkerHostKind): Promise<SessionReference> {
+				const manager = await SessionManager.create(path, getDefaultSessionDir(harness.agentDir));
+				const stored = manager.getSessionRef();
+				await manager.closePersistence();
+				if (!stored) throw new Error("The session has no reference");
+				expect(
+					await worker.request({
+						type: "worker_hosts",
+						kind,
+						sessionId: stored.sessionId,
+						parentSessionId: sessionId,
+					}),
+				).toMatchObject({ type: "ok" });
+				return stored;
+			},
+			/** Change the worktree's record as the daemon does when it prepares and binds a review. */
+			async updateRecord(change: Partial<IrohRemoteWorkspaceWorktree>): Promise<void> {
+				const record = (await stateManager.listWorktrees(harness.workspaceName)).find(({ id }) => id === "topic");
+				if (!record) throw new Error("The worktree has no record");
+				await stateManager.upsertWorktree({ ...record, ...change });
+			},
+			/** A review launch of PR 123 in the worktree for `reviewSessionId`: prepared, and not opened yet. */
+			launchOf: (reviewSessionId: string): PrReviewLaunch => ({
+				sessionId: reviewSessionId,
+				requestFingerprint: "f".repeat(64),
+				disposition: "created",
+				placement: {
+					workspaceName: harness.workspaceName,
+					workspaceGeneration: harness.generation(),
+					worktreeId: "topic",
+					cwd: path,
+					sourceCwd: harness.workspacePath,
+					commonDirectory: commonGitDir(path),
+					pullRequest: {
+						provider: "github",
+						url: "https://github.com/volt-hq/Volt/pull/123",
+						number: 123,
+						title: "Fix the login page",
+						repository: "volt-hq/Volt",
+						headRefName: "fix/login",
+						headRefOid: git(path, "rev-parse", "HEAD"),
+					},
+					repositoryId: "volt-hq/volt",
+					headRepositoryId: "volt-hq/volt",
+					remote: "origin",
+				},
+			}),
+			/** Hold the checkout as a process working in it does, until the test ends. */
+			holdCheckout(): void {
+				const lock = tryAcquireWorktreeLock(harness.agentDir, path, true);
+				if (!lock) throw new Error("The checkout is locked already");
+				cleanups.push(async () => lock.close());
+			},
+			/** Ask for the removal as the CLI does and as a worker does: both get `message`, and the checkout stays. */
+			async expectBusy(message: string): Promise<void> {
+				const refusal = { type: "error", code: "worktree_busy", message };
+				expect(
+					await harness.control.request({
+						type: "worktree_remove",
+						workspaceName: harness.workspaceName,
+						worktreeId: "topic",
+					}),
+				).toMatchObject(refusal);
+				expect(
+					await worker.request({
+						type: "worker_worktree_remove",
+						cwd: harness.workspacePath,
+						worktreeId: "topic",
+					}),
+				).toMatchObject(refusal);
+				expect(existsSync(path)).toBe(true);
+			},
+		};
+	}
+
+	it("names an open review by its pull request", async () => {
+		const { claimInWorktree, updateRecord, launchOf, expectBusy } = await busyFixture();
+		const { sessionId, sessionGeneration, storeId } = await claimInWorktree("sibling");
+		await updateRecord({
+			sessionIds: [sessionId],
+			prReviewLaunches: [{ ...launchOf(sessionId), sessionGeneration, storeId }],
+		});
+		await expectBusy(`a review of PR #123 is open there; ${RETENTION}`);
+	}, 60_000);
+
+	it("names a review that was prepared there and has not opened", async () => {
+		const { updateRecord, launchOf, expectBusy } = await busyFixture();
+		await updateRecord({ prReviewLaunches: [launchOf("pending-review")] });
+		await expectBusy("a review of PR #123 is about to open there");
+	}, 60_000);
+
+	it("names the conversation whose subagents are open there, once", async () => {
+		const { ref, claimInWorktree, holdCheckout, expectBusy } = await busyFixture();
+		const manager = await SessionManager.open(ref);
+		await manager.logWriter.appendSessionInfo("Login page");
+		await manager.closePersistence();
+		await claimInWorktree("child");
+		await claimInWorktree("child");
+		holdCheckout();
+		await expectBusy(
+			`a subagent of the conversation "Login page" is open there until that conversation closes; ${RETENTION}`,
+		);
+	}, 60_000);
+
+	it("names a conversation that moved in by its first message, on one line and cut short", async () => {
+		const { harness, worker, sessionId, ref, path, holdCheckout, expectBusy } = await busyFixture();
+		const manager = await SessionManager.open(ref);
+		await manager.logWriter.appendMessage({
+			role: "user",
+			content: "Fix the login page\nso that it keeps the address a person typed when the password is wrong",
+			timestamp: Date.now(),
+		});
+		await manager.closePersistence();
+		// Pull request discovery stays offline: the workspace has project resources nobody trusted.
+		writeFileSync(join(harness.workspacePath, ".mcp.json"), "{}");
+		expect(
+			await worker.request({
+				type: "change_observe",
+				workspaceName: harness.workspaceName,
+				sessionId,
+				gitContext: {
+					repository: "ws",
+					branch: "volt/topic",
+					headOid: git(path, "rev-parse", "HEAD"),
+					worktree: { id: "topic", name: "topic" },
+				},
+			}),
+		).toMatchObject({ type: "ok" });
+		await expect
+			.poll(
+				() =>
+					harness.services.changes.getCheckoutContext(harness.workspaceName, harness.generation(), sessionId)
+						?.worktree.id,
+			)
+			.toBe("topic");
+		holdCheckout();
+		await expectBusy(
+			`the conversation "Fix the login page so that it keeps the address a person ty…" is open there; ${RETENTION}`,
+		);
+	}, 60_000);
+
+	it("says so when it cannot name the holder, and blames no conversation outside the worktree", async () => {
+		const { holdCheckout, expectBusy } = await busyFixture();
+		holdCheckout();
+		await expectBusy(
+			"a Volt session the daemon cannot name is using the worktree, such as a print run or a --no-session conversation",
+		);
 	}, 60_000);
 });
