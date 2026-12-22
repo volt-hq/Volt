@@ -593,7 +593,7 @@ export class WorktreeLifecycle {
 	private async audit(workspace: string, worktreeId: string, success: boolean, reason?: string): Promise<void> {
 		await this.options.auditLogger
 			.log({
-				type: success ? "worktree_retention_removed" : "worktree_retention_skipped_dirty",
+				type: success ? "worktree_retention_removed" : "worktree_retention_skipped",
 				workspace,
 				success,
 				details: { worktreeId, ...(reason ? { reason } : {}) },

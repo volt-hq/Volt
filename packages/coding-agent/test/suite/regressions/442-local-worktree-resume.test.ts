@@ -474,23 +474,18 @@ describe("#442 local archived-worktree resume", () => {
 				ok: false,
 				error: "worktree_busy",
 			});
-			const swept = Promise.withResolvers<void>();
+			const archive = vi.spyOn(manager, "archiveDisposable");
 			const sweeper = new WorktreeRetentionSweeper({
 				manager,
 				stateManager: state,
-				auditLogger: new IrohRemoteAuditLogger({
-					sink: {
-						write: (event) => {
-							if (event.type === "worktree_retention_skipped_dirty" && event.details?.reason === "busy")
-								swept.resolve();
-						},
-					},
-				}),
 				getRetentionPolicy: () => ({ enabled: true, ttlMs: 60_000 }),
 				now: () => Date.now() + 120_000,
 			});
 			try {
-				await swept.promise;
+				await vi.waitFor(() => expect(archive).toHaveBeenCalledWith(f.workspace.name, f.record.id), {
+					timeout: 20_000,
+				});
+				expect(await archive.mock.results[0]?.value).toEqual({ removed: false, reason: "busy" });
 			} finally {
 				sweeper.dispose();
 			}

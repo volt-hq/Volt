@@ -1094,7 +1094,7 @@ describe("worktree manager (fake git)", () => {
 		});
 	});
 
-	it("WorktreeRetentionSweeper removes on TTL expiry and audits skips (§5.3)", async () => {
+	it("WorktreeRetentionSweeper retries a skipped checkout and removes it once clean (§5.3)", async () => {
 		const behaviors = { dirty: false };
 		const git = createFakeGit((args) => {
 			if (args.includes("status")) {
@@ -1102,19 +1102,16 @@ describe("worktree manager (fake git)", () => {
 			}
 			return { ok: true };
 		});
-		const auditEvents: IrohRemoteAuditEvent[] = [];
-		const auditLogger = new IrohRemoteAuditLogger({ sink: { write: (event) => void auditEvents.push(event) } });
-		const manager = createManager(git.runGit, { auditLogger });
+		const manager = createManager(git.runGit);
 		// Isolate timer scheduling from the real-Git archive eligibility regressions.
-		vi.spyOn(manager, "archiveDisposable").mockImplementation((_workspaceName, id) =>
-			manager.removeIfCleanAndMerged(workspace, id),
-		);
+		const archive = vi
+			.spyOn(manager, "archiveDisposable")
+			.mockImplementation((_workspaceName, id) => manager.removeIfCleanAndMerged(workspace, id));
 		const timers: Array<{ callback: () => void; ttlMs: number }> = [];
 		let policy: { enabled: boolean; ttlMs: number } | undefined = { enabled: true, ttlMs: 60_000 };
 		const sweeper = new WorktreeRetentionSweeper({
 			manager,
 			stateManager,
-			auditLogger,
 			getRetentionPolicy: () => policy,
 			setTimer: (callback, ttlMs) => {
 				timers.push({ callback, ttlMs });
@@ -1131,27 +1128,23 @@ describe("worktree manager (fake git)", () => {
 		sweeper.onRuntimeDisposed("repo", "sweep");
 		expect(timers).toHaveLength(0);
 
-		// Dirty at expiry: skip + audit, checkout untouched.
+		// Dirty at expiry: skipped, checkout untouched, and retried after another TTL.
 		policy = { enabled: true, ttlMs: 60_000 };
 		behaviors.dirty = true;
 		sweeper.onRuntimeDisposed("repo", "sweep");
 		expect(timers).toHaveLength(1);
 		expect(timers[0]?.ttlMs).toBe(60_000);
 		timers[0]?.callback();
-		await vi.waitFor(() => {
-			expect(auditEvents.some((event) => event.type === "worktree_retention_skipped_dirty")).toBe(true);
-		});
-		expect(auditEvents.at(-1)?.details).toMatchObject({ worktreeId: "sweep", reason: "dirty" });
+		await vi.waitFor(() => expect(timers).toHaveLength(2));
+		expect(timers[1]?.ttlMs).toBe(60_000);
 		expect(await stateManager.listWorktrees("repo")).toHaveLength(1);
 
-		// Clean + merged at expiry: removed + audit.
+		// Clean + merged when that retry fires: removed, and not scheduled again.
 		behaviors.dirty = false;
-		sweeper.onRuntimeDisposed("repo", "sweep");
-		timers.at(-1)?.callback();
-		await vi.waitFor(() => {
-			expect(auditEvents.some((event) => event.type === "worktree_retention_removed")).toBe(true);
-		});
-		expect(await stateManager.listWorktrees("repo")).toHaveLength(0);
+		timers[1]?.callback();
+		await vi.waitFor(async () => expect(await stateManager.listWorktrees("repo")).toHaveLength(0));
+		expect(await archive.mock.results.at(-1)?.value).toEqual({ removed: true });
+		expect(timers).toHaveLength(2);
 		vi.restoreAllMocks();
 
 		sweeper.dispose();

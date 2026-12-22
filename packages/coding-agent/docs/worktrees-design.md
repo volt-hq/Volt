@@ -485,7 +485,7 @@ Fix: add control request `{ type: "worktree_resolve"; id: string; path: string }
      pruneOnStart?: boolean } }                          // default true
    ```
    *Implementation note:* the proposed `onSessionDelete` policy was deferred — the daemon has no session-deletion surface (no `delete_session` RPC or control command) to hook it to. Add it alongside whatever session-deletion surface lands first.
-   - Retention sweep hooks `onRuntimeDisposed` (`integrated-runtimes.ts:75`, wired at `iroh-service.ts:364-365`) → schedule a worktree TTL; on expiry, remove **only if clean** (`git status --porcelain` empty and branch fully merged into `baseRef`), else audit `worktree_retention_skipped_dirty`.
+   - Retention sweep hooks `onRuntimeDisposed` (`integrated-runtimes.ts:75`, wired at `iroh-service.ts:364-365`) → schedule a worktree TTL; on expiry, remove **only if clean** (`git status --porcelain` empty and branch fully merged into `baseRef`), else audit `worktree_retention_skipped`.
    - `pruneOnStart`: run `WorktreeManager.prune` for every workspace during daemon startup (after state load, before endpoint bind), reconciling records ↔ filesystem ↔ `git worktree list --porcelain`; quarantine unrecognized directories under the worktrees root by renaming to `<dir>.orphan-<ts>` (never delete unrecognized content destructively).
 3. **App affordances** (iOS side, out of this repo's scope but protocol-relevant): worktree picker on new-session, worktree badge in session list (join `list_worktrees.sessionIds`), dirty indicator, remove-with-confirmation.
 
@@ -563,7 +563,7 @@ Repo conventions: targeted vitest runs from the package root (`node ../../node_m
 
 ### Phase 3
 
-- Retention sweep: clean+merged worktree removed on TTL expiry; dirty or unmerged worktree skipped with `worktree_retention_skipped_dirty` audit.
+- Retention sweep: clean+merged worktree removed on TTL expiry; dirty or unmerged worktree skipped with `worktree_retention_skipped` audit.
 - `pruneOnStart`: orphan checkout quarantined (renamed, not deleted); stale record dropped; recognized checkouts untouched.
 - `aheadBehind`/`hasUncommitted` computation against a real temp repo.
 - Settings parse/serialize round-trip for `worktreeCleanup`.
