@@ -948,9 +948,13 @@ Before it removes a worktree, `worktree exit` closes the conversation's finished
 subagents there, including those its subagents started. Their logs stay, and
 clients can still open them from the conversation. While one of them is running,
 or a client is viewing one, none closes and the worktree stays; a later
-`worktree exit` removes it. If something else holds the worktree, such as a
-review open there, the worktree stays too, and the result names the holder. A
-review or conversation stays open until it has been idle with no client for the
+`worktree exit` removes it. `worktree exit` waits up to 10 seconds for the
+subagents in a worktree to close. If one has not finished by then, for example
+because an extension's `session_shutdown` handler hangs, the worktree stays and
+the result says so; a later `worktree exit` removes it once the subagent has
+closed. If something else holds the worktree, such as a review open there, the
+worktree stays too, and the result names the holder. A review or conversation
+stays open until it has been idle with no client for the
 [retention time](#retention-and-background).
 
 A worktree the conversation created and never removed is not kept forever:

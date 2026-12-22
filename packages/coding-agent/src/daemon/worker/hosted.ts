@@ -19,6 +19,7 @@
 import { basename } from "node:path";
 import { RpcSessionWorktreeSchema } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
+import { bounded } from "../../core/extensions/registry.ts";
 import { closeExtensionGroup } from "../../core/extensions/thread-host.ts";
 import { GitContextObservationBinding } from "../../core/git-context-provider.ts";
 import type { ConversationHost } from "../../core/host/conversation-host.ts";
@@ -43,6 +44,8 @@ const SIBLING_CLAIM_WAIT_MS = 15_000;
 const SIBLING_CLAIM_RETRY_MS = 200;
 /** How long a top-level conversation's release waits for its group's pending claims to settle. */
 const GROUP_RELEASE_WAIT_MS = 15_000;
+/** Longest `closeSubagents` waits for the subagents it closes: an extension's `session_shutdown` handler may hang. */
+const SUBAGENT_CLOSE_WAIT_MS = 10_000;
 
 /** A hosted conversation, in the host it opened in. */
 export interface WorkerConversation {
@@ -262,13 +265,16 @@ export class WorkerConversations {
 	 * Close the subagents started under `sessionId`, at any depth, that work in
 	 * the worktree at `root`, and wait for their release, so the daemon can
 	 * remove it. One that is active, has a client, or is `viewed` keeps the
-	 * worktree: then none closes. Resolves with how many keep it.
+	 * worktree: then none closes. Resolves with how many keep it: `open` ones,
+	 * or `closing` ones, whose release did not follow within
+	 * `SUBAGENT_CLOSE_WAIT_MS`. Those go on closing, and a later call waits for
+	 * them again.
 	 */
 	async closeSubagents(
 		sessionId: string,
 		root: string,
 		viewed: (conversation: HostedConversation) => boolean,
-	): Promise<number> {
+	): Promise<{ open: number; closing: number }> {
 		const worktreeRoot = canonicalizePath(root);
 		const subagents = [...this.hosted.values()].filter(
 			({ conversation, startedUnder }) =>
@@ -282,8 +288,9 @@ export class WorkerConversations {
 				!conversation.closed &&
 				(conversation.isActive() || host.clientsOf(conversation).length > 0 || viewed(conversation)),
 		);
-		if (kept.length === 0) await this.closeAndRelease(subagents);
-		return kept.length;
+		if (kept.length > 0) return { open: kept.length, closing: 0 };
+		await bounded(this.closeAndRelease(subagents), SUBAGENT_CLOSE_WAIT_MS);
+		return { open: 0, closing: subagents.filter(({ conversation }) => this.releases.has(conversation.id)).length };
 	}
 
 	/** Close the conversations `head`'s group claimed, and wait for their release. */
