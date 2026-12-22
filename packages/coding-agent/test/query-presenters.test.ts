@@ -697,6 +697,21 @@ describe("built-in query tool presenters", () => {
 			},
 		);
 
+		it.each(["tools", "resources", "prompts"])("checks the action and server on a %s page", (catalog) => {
+			const args = { action: `list_${catalog}`, server: " Docs " };
+			const page = { action: args.action, server: "docs", [catalog]: [{ name: "read" }], nextCursor: "next" };
+			const matching = gateway(args, page);
+			expect(plain(matching.title)).toBe(`Found 1 ${catalog.slice(0, -1)} from Docs`);
+			expect(texts(matching.body)).toContain("Next cursor: next");
+			const text = JSON.stringify(page);
+			for (const conflict of [{ server: "archive" }, { action: "search" }]) {
+				const result = { ...page, ...conflict, total: 42, [catalog]: [{ name: "other" }], nextCursor: "wrong" };
+				const row = presented("mcp", presentMcp, done(args, text, { result }));
+				expect(plain(row.title)).toBe(`Listed ${catalog} from Docs`);
+				expect(texts(row.body)).toBe(text);
+			}
+		});
+
 		it.each(["connect", "disconnect", "set_enabled"])("ignores unrelated server state after %s", (action) => {
 			const args = { action, server: "archive", enabled: false };
 			const server = { id: "archive", status: "error", enabled: true };
@@ -778,6 +793,17 @@ describe("built-in query tool presenters", () => {
 				expect(texts(row.body)).toMatch(/other.*Invalid concurrency/);
 				if (servers.length) expect(texts(row.body)).toContain("docs");
 			}
+		});
+
+		it("distinguishes config sources only on expansion when status reports the same error twice", () => {
+			const message = "Invalid MCP config: expected a JSON object";
+			const paths = ["/home/me/.volt/agent/mcp.json", "/workspace/.mcp.json"];
+			const diagnostics = paths.map((path) => ({ severity: "error", message, path }));
+			const ignored = "/workspace/.volt/mcp.json";
+			diagnostics.push({ severity: "warning", message: `Ignored project MCP config: ${ignored}`, path: ignored });
+			const row = gateway({ action: "status" }, { servers: [], diagnostics });
+			expect(texts(row.summary)).toBe(`error: ${message}`);
+			for (const path of [...paths, ignored]) expect(texts(row.body).split(path)).toHaveLength(2);
 		});
 
 		it.each([...catalogs, "call", "read_resource", "get_prompt", "describe"])(
@@ -922,7 +948,33 @@ describe("built-in query tool presenters", () => {
 		it.each(["resources", "prompts"])("keeps %s labels to one bounded line per entry", (catalog) => {
 			const entries = [{ name: "Q1\nreport" }, { name: "x".repeat(18_000) }, { name: "Q2 report" }];
 			const page = gateway({ action: `list_${catalog}`, server: "docs" }, { [catalog]: entries });
-			expect(texts(page.body).split("\n")).toEqual(["Q1 report", expect.stringContaining("…"), "Q2 report"]);
+			const lines = find(page.body, "code")?.code.split("\n");
+			expect(lines).toEqual([expect.stringMatching(/^Q1 report/), expect.stringContaining("…"), "Q2 report"]);
+			expect(lines?.[1].length).toBeLessThan(130);
+			if (catalog === "prompts") expect(texts(page.body)).toContain(JSON.stringify(entries[0].name));
+		});
+
+		it("retains prompt names that share the same bounded label", () => {
+			const prefix = "a".repeat(125);
+			const prompts = ["review diff", "review  diff", `${prefix}_one`, `${prefix}_two`].map((name) => ({ name }));
+			const row = gateway({ action: "list_prompts", server: "docs" }, { prompts });
+			const lines = texts(row.body).split("\n");
+			expect(lines[0]).toBe("review diff");
+			for (const [index, prompt] of prompts.entries()) expect(lines[index]).toContain(prompt.name);
+		});
+
+		it("escapes controls in prompt names without losing neighboring entries or messages", () => {
+			const name = "review\u009ddiff\u2066";
+			const escaped = "review\\u009ddiff\\u2066";
+			const prompts = [{ name, description: "First description" }, { name: "Second" }];
+			const page = gateway({ action: "list_prompts", server: "docs" }, { prompts });
+			expect(texts(page.body)).toContain(escaped);
+			expect(texts(page.body)).toContain("First description");
+			expect(texts(page.body)).toContain("Second");
+			const args = { action: "get_prompt", server: "docs", prompt: name };
+			const loaded = gateway(args, { ...args, content: "Message" });
+			expect(texts(loaded.body)).toContain(escaped);
+			expect(texts(loaded.body)).toContain("Message");
 		});
 
 		it("fits large catalogs and schemas to the profile without falling back to gateway JSON", () => {
@@ -972,6 +1024,21 @@ describe("built-in query tool presenters", () => {
 			expect(plain(disabled.title)).toBe("Disabled docs");
 			const enabled = gateway({ ...args, enabled: false }, { server: { enabled: true } });
 			expect(plain(enabled.title)).toBe("Enabled docs");
+		});
+
+		it.each([
+			[true, "project", "/workspace/.volt/mcp.json"],
+			[false, "user", "/home/me/.volt/agent/mcp.json"],
+		] as const)("shows where enabled=%s was saved only on expansion", (enabled, scope, path) => {
+			const args = { action: "set_enabled", server: "docs", enabled };
+			const server = { id: args.server, enabled, sourceLabel: `${scope} shared` };
+			const row = gateway(args, { action: args.action, server, persisted: { scope, path } });
+			expect(plain(row.title)).toBe(enabled ? "Enabled docs" : "Disabled docs");
+			expect(row.summary).toBeUndefined();
+			expect(texts(row.body)).toContain(scope);
+			expect(texts(row.body)).toContain(path);
+			const result = { action: args.action, server: { ...server, id: "archive" }, persisted: { scope, path } };
+			expect(texts(presented("mcp", presentMcp, done(args, "Saved docs", { result })).body)).toBe("Saved docs");
 		});
 
 		it("shows the running action, server and destination, then a concise outcome", () => {
@@ -1233,6 +1300,27 @@ describe("built-in query tool presenters", () => {
 				expect(plain(row.title)).toBe("Read cached MCP output");
 				expect(texts(row.body)).toBe(JSON.stringify(value));
 			}
+		});
+
+		it("identifies loaded prompts without previewing their messages or repeating the envelope", () => {
+			const content = "## user\n\nhi";
+			for (const prompt of ["summarize", `review  ${"x".repeat(130)}_diff`]) {
+				const args = { action: "get_prompt", server: "docs", prompt };
+				const row = gateway(args, { ...args, content });
+				expect(plain(row.title)).toBe("Loaded prompt from docs");
+				expect(row.summary).toBeUndefined();
+				expect(texts(row.body)).toContain(prompt);
+				expect(texts(row.body)).toContain(content);
+				expect(texts(row.body)).not.toContain('"action"');
+			}
+		});
+
+		it("keeps the requested prompt when truncation drops its name from the result", () => {
+			const args = { action: "get_prompt", server: "docs", prompt: "review  diff" };
+			const row = gateway(args, { action: args.action, content: "hi", truncation: { truncated: true } });
+			expect(texts(row.body)).toContain(args.prompt);
+			expect(texts(row.body)).toContain("hi");
+			expect(texts(row.summary)).toMatch(/truncated/i);
 		});
 
 		it("shows cache page ranges and continuation alongside the returned bytes or rows", () => {

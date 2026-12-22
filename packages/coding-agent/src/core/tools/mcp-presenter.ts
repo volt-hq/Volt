@@ -95,8 +95,17 @@ function remainingFields(record: Args, ...shown: string[]): string {
 	return fields.length ? JSON.stringify(Object.fromEntries(fields)) : "";
 }
 
+/** JSON already escapes C0. Escape the other controls before normalization can strip a name or later rows. */
+function escapeJsonControls(json: string): string {
+	return json.replace(
+		/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
+		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+	);
+}
+
 /** Keep each entry together without repeating long tool names or resource URIs. */
-function listing(entries: Args[], toolKey?: "tool" | "name"): UiNode[] {
+function listing(entries: Args[], catalog: "tools" | "resources" | "prompts" | "servers" | "matches"): UiNode[] {
+	const toolKey = catalog === "tools" ? "name" : catalog === "matches" ? "tool" : undefined;
 	const overflow: string[] = [];
 	const rows = entries.map((entry) => {
 		const name = toolKey ? toolId(entry[toolKey]) : literal(stringArg(entry, "displayName", "name"));
@@ -112,9 +121,13 @@ function listing(entries: Args[], toolKey?: "tool" | "name"): UiNode[] {
 			.filter(Boolean)
 			.join(" · ");
 		// Search already includes the response alongside its match labels.
-		if (toolKey === "tool") return label;
-		const extra = remainingFields(entry, "name", "displayName", "id", "uri", "server", "status", "risk", "lastError");
-		if (!extra) return label;
+		if (catalog === "matches") return label;
+		const shown = ["displayName", "id", "uri", "server", "status", "risk", "lastError"];
+		// A prompt's name is its only identifier. Keep it in the metadata if the label changed it.
+		if (catalog !== "prompts" || entry.name === name) shown.push("name");
+		const metadata = remainingFields(entry, ...shown);
+		if (!metadata) return label;
+		const extra = catalog === "prompts" ? escapeJsonControls(metadata) : metadata;
 		const row = `${label} · ${extra}`;
 		if (serializedBytes(row) * entries.length <= PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES) return row;
 		// Fit metadata over a row's share separately so it cannot hide later entries.
@@ -150,7 +163,7 @@ function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
 			title = omitted ? "Matches found, but none fit the output budget" : "No matching tools found";
 		}
 		if (query) body.push(textNode("query", `Search: ${query}`, "muted"));
-		body.push(...listing(matches, "tool"));
+		body.push(...listing(matches, "matches"));
 	}
 	const coverage = isRecord(result.coverage) ? result.coverage : {};
 	const gaps: string[] = [];
@@ -179,19 +192,26 @@ function searchResult(input: ToolPresentInput, result: Args): ToolPresentation {
 	return fitted(title, body);
 }
 
+function scopedCatalog(action: unknown) {
+	if (action === "list_tools") return "tools";
+	if (action === "list_resources") return "resources";
+	if (action === "list_prompts") return "prompts";
+	return undefined;
+}
+
 /** A hook can replace details independently of the response. Compare IDs before shortening them for display. */
-function matchesToolTarget(args: Args, result: Args): boolean {
+function matchesTarget(args: Args, result: Args): boolean {
 	const action = args.action ?? "call";
-	if (action !== "call" && action !== "describe") return true;
+	const catalog = scopedCatalog(action);
+	if (!catalog && action !== "call" && action !== "describe" && action !== "get_prompt") return true;
+	if (result.action !== undefined && result.action !== action) return false;
 	const server = stringArg(args, "server")?.trim().toLowerCase();
-	const tool = stringArg(args, "tool")?.trim();
-	return (
-		(result.action === undefined || result.action === action) &&
-		(server === undefined ||
-			result.server === undefined ||
-			stringArg(result, "server")?.trim().toLowerCase() === server) &&
-		(tool === undefined || result.tool === undefined || result.tool === tool)
-	);
+	const resultServer = stringArg(result, "server")?.trim().toLowerCase();
+	if (server !== undefined && result.server !== undefined && resultServer !== server) return false;
+	if (catalog) return true;
+	const key = action === "get_prompt" ? "prompt" : "tool";
+	const name = stringArg(args, key)?.trim();
+	return name === undefined || result[key] === undefined || result[key] === name;
 }
 
 /** A hook's replacement details can describe a different server or operation. */
@@ -237,7 +257,7 @@ function outputBlock(
 			parsed.action === action &&
 			(parsed.isError === true || closeFailed) &&
 			content !== undefined &&
-			matchesToolTarget(input.args, parsed)
+			matchesTarget(input.args, parsed)
 		) {
 			return { text, preview: content, source: parsed };
 		}
@@ -349,6 +369,11 @@ function presentOutput(
 	if (failure) summary.push(textNode("error", message || failure, "error"));
 	else if (message) summary.push(textNode("message", message, "muted"));
 	const body: UiNode[] = [];
+	if (input.args.action === "get_prompt" && !failure) {
+		const prompt = stringArg(input.args, "prompt")?.trim() ?? stringArg(result, "prompt");
+		if (prompt)
+			body.push({ type: "code", key: "prompt", code: `Prompt: ${escapeJsonControls(JSON.stringify(prompt))}` });
+	}
 	const page = input.args.action === "read_cache" && !failure ? cachePage(result) : undefined;
 	if (page) {
 		summary.push(page);
@@ -460,7 +485,7 @@ export const presentMcp: ToolPresenter = (input) => {
 	const { args } = input;
 	const details = input.result?.details;
 	const result =
-		isRecord(details) && isRecord(details.result) && matchesToolTarget(args, details.result) ? details.result : {};
+		isRecord(details) && isRecord(details.result) && matchesTarget(args, details.result) ? details.result : {};
 	const action = args.action;
 	const server = action === "status" || action === "list_servers" ? "" : serverName(args.server ?? result.server);
 	const tool = toolId(stringArg(args, "tool")?.trim() ?? result.tool);
@@ -521,8 +546,7 @@ export const presentMcp: ToolPresenter = (input) => {
 		if (metadata) body.push({ type: "code", key: "metadata", code: metadata });
 		return fitted(title, [...body, ...schemaNodes]);
 	}
-	const catalog =
-		action === "status" ? "servers" : literal(action).match(/^list_(tools|servers|resources|prompts)$/)?.[1];
+	const catalog = action === "status" || action === "list_servers" ? "servers" : scopedCatalog(action);
 	if (catalog) {
 		const summary = result.stale === true ? [warningNode("This tool catalog may be out of date.", "stale")] : [];
 		const footer = [...summary];
@@ -543,7 +567,7 @@ export const presentMcp: ToolPresenter = (input) => {
 		const entries = page.filter(isRecord);
 		const count = numberArg(result, "total") ?? entries.length;
 		const noun = count === 1 ? catalog.slice(0, -1) : catalog;
-		const body = listing(entries, catalog === "tools" ? "name" : undefined);
+		const body = listing(entries, catalog);
 		if (typeof result.metadataHash === "string") {
 			body.push({
 				type: "code",
@@ -552,19 +576,16 @@ export const presentMcp: ToolPresenter = (input) => {
 			});
 		}
 		if (action === "status" && Array.isArray(result.diagnostics)) {
-			const diagnostics = result.diagnostics
-				.filter(isRecord)
-				.map((entry) =>
-					[
-						literal(entry.severity),
-						toolId(entry.serverId),
-						stripTerminalControls(stringArg(entry, "message") ?? ""),
-					]
-						.filter(Boolean)
-						.join(": "),
-				);
+			const diagnostics: string[] = [];
+			for (const entry of result.diagnostics) {
+				if (!isRecord(entry)) continue;
+				const message = stripTerminalControls(stringArg(entry, "message") ?? "");
+				const line = [literal(entry.severity), toolId(entry.serverId), message].filter(Boolean).join(": ");
+				if (!diagnostics.length) summary.push(warningNode(oneLine(line, 240)));
+				const path = stripTerminalControls(stringArg(entry, "path") ?? "");
+				diagnostics.push(path && !message.includes(path) ? `${line} (${path})` : line);
+			}
 			if (diagnostics.length) {
-				summary.push(warningNode(oneLine(diagnostics[0], 240)));
 				body.push({ type: "code", key: "diagnostics", code: diagnostics.join("\n") });
 				if (!entries.length) return fitted(title, body, summary);
 			}
@@ -580,6 +601,11 @@ export const presentMcp: ToolPresenter = (input) => {
 		(action === "set_enabled" && typeof serverResult.enabled !== "boolean")
 	) {
 		return presentOutput(title, input, result);
+	}
+	if (action === "set_enabled" && isRecord(result.persisted)) {
+		const scope = literal(result.persisted.scope);
+		const path = stripTerminalControls(stringArg(result.persisted, "path") ?? "");
+		if (scope && path) return fitted(title, [{ type: "code", key: "persisted", code: `Saved (${scope}): ${path}` }]);
 	}
 	return presentationOf(title, { showsDuration: true });
 };

@@ -63,7 +63,7 @@ function boundedSummary(value: string | undefined): string {
 	if (!normalized) {
 		return "No description.";
 	}
-	return normalized.length <= 180 ? normalized : `${normalized.slice(0, 177)}...`;
+	return normalized.length <= 180 ? normalized : `${normalized.slice(0, 177).replace(/[\ud800-\udbff]$/, "")}...`;
 }
 
 interface PreparedTool {
