@@ -2042,7 +2042,6 @@ function sanitizeGitDetail(stderr: string, paths: string[]): string {
 export interface WorktreeRetentionSweeperOptions {
 	manager: WorktreeManager;
 	stateManager: IrohRemoteHostStateManager;
-	auditLogger: IrohRemoteAuditLogger;
 	/** Resolved at sweep time so settings changes apply without a restart. */
 	getRetentionPolicy: () => { enabled: boolean; ttlMs: number } | undefined;
 	now?: () => number;
@@ -2114,25 +2113,11 @@ export class WorktreeRetentionSweeper {
 		}
 		try {
 			if (!this.options.getRetentionPolicy()?.enabled) return;
+			// The result is audited where it is decided, which also covers reclamation at the capacity limit.
 			const result = await this.options.manager.archiveDisposable(workspaceName, worktreeId);
-			if (result.removed) {
-				await this.options.auditLogger.log({
-					type: "worktree_retention_removed",
-					workspace: workspaceName,
-					success: true,
-					details: { worktreeId },
-				});
+			if (result.removed || result.reason === "worktree_not_found" || result.reason === "already_archived") {
 				return;
 			}
-			if (result.reason === "worktree_not_found" || result.reason === "already_archived") {
-				return;
-			}
-			await this.options.auditLogger.log({
-				type: "worktree_retention_skipped_dirty",
-				workspace: workspaceName,
-				success: false,
-				details: { worktreeId, reason: result.reason },
-			});
 		} catch {
 			// Retry transient inspection or persistence failures without losing the deadline.
 		}

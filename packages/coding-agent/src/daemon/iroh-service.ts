@@ -1212,7 +1212,6 @@ class IrohDaemonService {
 		this.worktreeRetention = new WorktreeRetentionSweeper({
 			manager: this.worktrees,
 			stateManager: this.stateManager,
-			auditLogger: services.auditLogger,
 			getRetentionPolicy: () => resolveWorktreeCleanupPolicy(services.state.state.settings).retention,
 		});
 		let readyResolve: () => void = () => {};

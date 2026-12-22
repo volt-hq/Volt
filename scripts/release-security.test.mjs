@@ -2220,12 +2220,18 @@ test("published packages and binary build include the repository license and not
 			"packages/coding-agent/dist/LICENSES/marked-18.0.5-LICENSE.txt",
 		],
 	];
-	execNpm(["run", "copy-third-party-licenses"], {
-		cwd: "packages/coding-agent",
-		stdio: "pipe",
-	});
-	for (const [source, copied] of licenseCopies) {
-		assert.deepEqual(readFileSync(copied), readFileSync(source));
+	const distExisted = existsSync("packages/coding-agent/dist");
+	try {
+		execNpm(["run", "copy-third-party-licenses"], {
+			cwd: "packages/coding-agent",
+			stdio: "pipe",
+		});
+		for (const [source, copied] of licenseCopies) {
+			assert.deepEqual(readFileSync(copied), readFileSync(source));
+		}
+	} finally {
+		// A dist/ holding only licenses makes a daemon run from source look there for its themes and exit.
+		if (!distExisted) rmSync("packages/coding-agent/dist", { force: true, recursive: true });
 	}
 	assert.equal(codingAgentManifest.dependencies["@silvia-odwyer/photon-node"], undefined);
 	assert.equal(existsSync("packages/coding-agent/src/utils/photon.ts"), false);

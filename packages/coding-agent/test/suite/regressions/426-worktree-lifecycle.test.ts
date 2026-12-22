@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { githubCliCodeHostProvider, type ResolvedPullRequestCheckout } from "../../../src/core/code-host/index.ts";
 import { type IrohRemoteAuditEvent, IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { writeIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
@@ -431,26 +431,17 @@ describe("#426 disposable checkout lifecycle", () => {
 		await f.manager.markWorktreeInactive(f.workspace.name, record.id);
 		f.advance(3_600_001);
 		const restarted = f.open();
-		let finish = () => {};
-		const archived = new Promise<void>((resolve) => {
-			finish = resolve;
-		});
-		const auditLogger = new IrohRemoteAuditLogger({
-			sink: {
-				write: (event) => {
-					if (event.type === "worktree_retention_removed") finish();
-				},
-			},
-		});
 		const sweeper = new WorktreeRetentionSweeper({
 			manager: restarted.manager,
 			stateManager: restarted.state,
-			auditLogger,
 			getRetentionPolicy: () => resolveWorktreeCleanupPolicy({}).retention,
 			now: f.now,
 		});
 		try {
-			await archived;
+			await vi.waitFor(
+				() => expect(f.events).toContainEqual(expect.objectContaining({ type: "worktree_retention_removed" })),
+				{ timeout: 20_000 },
+			);
 			expect(existsSync(record.path)).toBe(false);
 			expect((await restarted.state.listWorktrees())[0]).toMatchObject({
 				sessionIds: ["session-old"],

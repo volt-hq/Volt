@@ -835,7 +835,8 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   creator from its recorded store does not by itself block reclamation.
   Adopted checkouts and older agent records without disposable provenance
   are retained. Automatic cleanup never forces deletion or deletes branches.
-  Reclamation and skip reasons appear in the audit log.
+  Each result is one audit log entry, `worktree_retention_removed` or
+  `worktree_retention_skipped`. A skip's reason is in `details.reason`.
 - `pruneOnStart` (default `true`): reconcile worktree records and checkouts
   during daemon startup, retaining archived records and their session bindings.
 - `regenerableIgnored`: gitignore-style patterns for ignored content that can
