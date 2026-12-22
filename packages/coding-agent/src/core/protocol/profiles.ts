@@ -110,8 +110,9 @@ export interface Projection extends ProjectionBounds {
 	 */
 	source<T>(value: T): T;
 	/**
-	 * `source` for text the host cut to a bound, ending in "…": the remote
-	 * projection also drops the start of a root the cut left behind.
+	 * `source` for text that holds values the host cut to a bound, each cut
+	 * marked "…", anywhere in the text: the remote projection also drops the
+	 * start of a root a cut left behind.
 	 */
 	sourceCut(text: string): string;
 }
