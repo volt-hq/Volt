@@ -49,7 +49,7 @@ it("reloads settings another process writes, and not again for the lock the relo
 		await vi.waitFor(() => expect(onChanged).toHaveBeenCalledWith("settings"), { timeout: 5000 });
 		expect(settingsManager.getTheme()).toBe("light");
 
-		// The reload locked settings.json and auth.json; those lock files coming and going start nothing.
+		// The reload locked settings.json; that lock file coming and going starts nothing.
 		await new Promise((resolve) => setTimeout(resolve, 400));
 		const settled = reload.mock.calls.length;
 		await new Promise((resolve) => setTimeout(resolve, 1_000));

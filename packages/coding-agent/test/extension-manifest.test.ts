@@ -4,7 +4,7 @@
  * id precedence, and identity in what extensions contribute.
  */
 
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RESERVED_EXTENSION_IDS } from "@hansjm10/volt-protocol";
@@ -48,7 +48,7 @@ describe("extension manifests", () => {
 	let tempDir: string;
 
 	beforeEach(() => {
-		tempDir = mkdtempSync(join(tmpdir(), "volt-manifest-"));
+		tempDir = realpathSync(mkdtempSync(join(tmpdir(), "volt-manifest-")));
 	});
 
 	afterEach(() => {
