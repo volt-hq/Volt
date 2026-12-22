@@ -47,6 +47,7 @@ import type {
 	McpResolvedConfig,
 } from "../src/core/mcp/types.ts";
 import { tryCreateFileSymlinkSync } from "./symlink-utils.ts";
+import { expectCompleteBody, mcpCard } from "./utilities/mcp-card.ts";
 
 function makeTempDir(): string {
 	return mkdtempSync(join(tmpdir(), "volt-mcp-test-"));
@@ -196,7 +197,8 @@ function expectJsonData(value: unknown, description: string): void {
 /**
  * The `mcp` gateway tool over a manager. `run` calls an action as the model would and returns its result
  * details. The wrapped tool admits its final result as JSON data and throws when it is not, so a result
- * with an undefined property fails here as it does in a session.
+ * with an undefined property fails here as it does in a session. Each result's card must hold all of it:
+ * `presented` collects the actions so held.
  */
 function createContractGateway(tempDir: string, clientFactory: McpClientFactory) {
 	const manager = new McpManager({
@@ -207,12 +209,16 @@ function createContractGateway(tempDir: string, clientFactory: McpClientFactory)
 		configWriter: new McpConfigWriter({ cwd: tempDir, agentDir: tempDir, projectTrusted: true }),
 	});
 	const gateway = createMcpTool({ manager });
+	const presented = new Set<string>();
 	const run = async (input: McpGatewayToolInput) => {
 		const result = await gateway.execute(`contract-${input.action}`, input, undefined, undefined);
 		expect(result, `${input.action} result`).not.toMatchObject({ isError: true });
+		const [block] = result.content;
+		expectCompleteBody(mcpCard(input, result), block.type === "text" ? block.text : "");
+		presented.add(input.action);
 		return result.details.result as Record<string, unknown>;
 	};
-	return { manager, run };
+	return { manager, run, presented };
 }
 
 describe("MCP support", () => {
@@ -323,7 +329,7 @@ describe("MCP support", () => {
 		await manager.disconnectServer("fake");
 	});
 
-	it("returns a failed disconnect intact when it fits and previews its error only on overflow", async () => {
+	it("reports a failed disconnect and keeps its whole result, in the cache when it overflows", async () => {
 		const tempDir = makeTempDir();
 		tempDirs.push(tempDir);
 		const config = createTestConfig(tempDir);
@@ -343,9 +349,8 @@ describe("MCP support", () => {
 		await manager.connectServer("fake");
 		const first = await gateway.execute("first", args);
 		const original = { action: "disconnect", server: manager.getServer("fake") };
-		expect(Buffer.byteLength(JSON.stringify(original))).toBeLessThanOrEqual(1024);
-		expect(Buffer.byteLength(JSON.stringify({ ...original, content: diagnostic }))).toBeGreaterThan(1024);
 		expect(first.isError).toBe(true);
+		expect(first.details.summary).toEqual({ label: "Transport close failed" });
 		expect(first.details.result).toEqual(original);
 		expect(first.content).toEqual([{ type: "text", text: JSON.stringify(original) }]);
 
@@ -354,14 +359,12 @@ describe("MCP support", () => {
 		}
 		const failed = await gateway.execute("close", args);
 		expect(failed.isError).toBe(true);
-		expect(failed.details.result).toMatchObject({
-			content: diagnostic,
-			truncation: { truncated: true, returnedLines: 2, totalLines: 2 },
-		});
 		const { cache, truncation } = failed.details.result as {
 			cache: { id: string };
-			truncation: { totalBytes: number };
+			truncation: { truncated: boolean; totalBytes: number };
 		};
+		expect(truncation.truncated).toBe(true);
+		expect(failed.details.summary).toEqual({ label: "Transport close failed", truncated: { cacheId: cache.id } });
 		let cached = "";
 		let cursor: string | undefined;
 		do {
@@ -1714,7 +1717,7 @@ describe("MCP support", () => {
 
 	// Tool results are persisted as JSON data, which has no undefined: producers must omit optional
 	// properties. The fake server omits every optional field, as real servers do.
-	it("returns JSON-admissible results from every gateway action", async () => {
+	it("returns JSON-admissible results, shown whole, from every gateway action", async () => {
 		const tempDir = makeTempDir();
 		tempDirs.push(tempDir);
 		const connection = {
@@ -1730,7 +1733,7 @@ describe("MCP support", () => {
 			}),
 			close: async () => undefined,
 		} as McpClientConnection;
-		const { manager, run } = createContractGateway(tempDir, { connect: async () => connection });
+		const { manager, run, presented } = createContractGateway(tempDir, { connect: async () => connection });
 
 		// Before the server has connected, no metadata is cached.
 		for (const input of [
@@ -1764,6 +1767,8 @@ describe("MCP support", () => {
 		await run({ action: "read_cache", cacheId });
 		await run({ action: "read_cache", cacheId, pointer: "/rows" });
 		await run({ action: "disconnect", server: "fake" });
+		const actions = createMcpToolDefinition({ manager }).parameters.properties.action.anyOf;
+		expect([...presented].sort()).toEqual(actions.map((action) => action.const).sort());
 		await manager.dispose();
 	});
 

@@ -8,7 +8,7 @@ import {
 	writePrivateNewFileSync,
 } from "../../utils/private-files.ts";
 import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateHead } from "../tools/truncate.ts";
-import type { McpCacheReference, McpGatewayInput, McpOutputTruncation, McpServerSummary } from "./types.ts";
+import type { McpCacheReference, McpGatewayInput, McpOutputTruncation } from "./types.ts";
 
 const DEFAULT_MAX_CACHE_ENTRY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_CACHE_ENTRIES = 64;
@@ -218,23 +218,19 @@ export class McpOutputStore {
 		}
 
 		const hasContent = typeof record.content === "string";
-		const fullOutput = hasContent ? (record.content as string) : text;
-		// A failed close previews diagnostic lines, but the byte cursor reads the full server result.
-		const server = action === "disconnect" ? (record.server as McpServerSummary | undefined) : undefined;
-		const closeFailed = server?.status === "error";
-		const content = closeFailed ? server.lastError || "MCP disconnect failed" : fullOutput;
+		const content = hasContent ? (record.content as string) : text;
 		let cache: McpCacheReference | undefined;
 		if (hasContent && typeof previousCache?.id === "string" && typeof previousCache.read === "string") {
 			cache = { id: previousCache.id, read: previousCache.read };
 		} else if (!previousTruncation?.truncated && record.cacheUnavailable !== true) {
 			try {
-				const id = this.write(fullOutput);
+				const id = this.write(content);
 				if (id) cache = { id, read: `mcp({"action":"read_cache","cacheId":"${id}"})` };
 			} catch {
 				// A full or unavailable cache must never force unbounded model output.
 			}
 		}
-		const totalBytes = previousTruncation?.totalBytes ?? byteLength(fullOutput);
+		const totalBytes = previousTruncation?.totalBytes ?? byteLength(content);
 		const totalLines = previousTruncation?.totalLines ?? lineCount(content);
 		const identity: Record<string, string> = {};
 		for (const key of ["risk", "server", "tool", "resourceUri", "prompt"]) {
@@ -247,14 +243,11 @@ export class McpOutputStore {
 				identity[key] = value;
 			}
 		}
-		const { status } = record;
 		return this.fitResult(content, (preview) => ({
 			action,
 			...identity,
-			...(status === "failed" || status === "completed" || (action === "describe" && status === "metadata_missing")
-				? { status }
-				: {}),
-			...(closeFailed || record.isError === true ? { isError: true } : {}),
+			...(record.status === "failed" || record.status === "completed" ? { status: record.status } : {}),
+			...(record.isError === true ? { isError: true } : {}),
 			content: preview,
 			truncation: {
 				truncated: true,

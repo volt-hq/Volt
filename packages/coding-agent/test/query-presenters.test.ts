@@ -7,8 +7,8 @@ import {
 } from "@hansjm10/volt-protocol";
 import { describe, expect, it } from "vitest";
 import { lspOperationMetadata, lspResult } from "../src/core/lsp/outcome.ts";
-import { McpOutputStore } from "../src/core/mcp/output-store.ts";
-import { createIrohRemoteProjectionSanitizer } from "../src/core/remote/iroh/sanitizer.ts";
+import { summarizeMcpResult, withMcpTruncation } from "../src/core/mcp/result-summary.ts";
+import type { McpGatewayInput } from "../src/core/mcp/types.ts";
 import { createFindToolDefinition } from "../src/core/tools/find.ts";
 import { createGrepToolDefinition } from "../src/core/tools/grep.ts";
 import { createInspectionToolDefinition } from "../src/core/tools/inspect.ts";
@@ -543,915 +543,235 @@ describe("built-in query tool presenters", () => {
 		});
 	});
 
+	// That the expanded card holds the whole result, and where each part comes from: mcp-presenter.test.ts.
 	describe("mcp", () => {
 		const build = { server: "mobilebuildmcp", tool: "build_run_sim" };
-		const match = {
-			...build,
-			title: build.tool,
-			summary: "Build, install, and launch on iOS Simulator.",
-			risk: "write",
-			metadataHash: "private-metadata",
-			score: 11540,
-			call: "gateway invocation",
-		};
-		const search = { action: "search", query: build.tool };
-		const call = { action: "call", ...build };
+		const call = { action: "call" as const, ...build };
+		const match = { ...build, title: build.tool, summary: "Build and launch on iOS Simulator.", risk: "write" };
 
-		function gateway(args: Record<string, unknown>, result: Record<string, unknown>) {
-			return presented(
-				"mcp",
-				presentMcp,
-				done(args, JSON.stringify(result), { result }, result.isError === true),
-				PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
+		/** The card of `result` with the facts the gateway records about it. */
+		function gateway(
+			args: Record<string, unknown> & { action: McpGatewayInput["action"] },
+			result: Record<string, unknown>,
+			options: { label?: string; isError?: boolean } = {},
+		): ToolPresentation {
+			const { label, isError } = options;
+			const summary = withMcpTruncation(
+				{ ...summarizeMcpResult(args.action, result), ...(label === undefined ? {} : { label }) },
+				result,
 			);
+			return presented("mcp", presentMcp, done(args, JSON.stringify(result), { result, summary }, isError));
 		}
 
-		it("handles pending and malformed arguments before results arrive", () => {
-			expect(plain(presented("mcp", presentMcp, pending(search)).title)).toBe("Searching tools for build_run_sim");
-			expect(plain(presented("mcp", presentMcp, pending({ action: "call", server: 5 })).title)).toBe(
-				"mcp [invalid arg]",
-			);
-		});
-
-		it("keeps a search to one line and expands the tool details and returned text", () => {
-			const result = { ...search, matches: [match] };
-			const found = gateway(search, result);
-			expect(plain(found.title)).toBe("Found simulator build tool");
-			expect(found.summary).toBeUndefined();
-			expect(texts(found.body)).toContain(
-				[build.tool, match.summary, "Server: MobileBuildMCP", "Access: Write"].join("\n"),
-			);
-			expect(texts(found.body)).toContain(JSON.stringify(result));
-		});
-
-		it("keeps returned schemas on expansion, not in discovery summaries", () => {
-			const selectedTool = {
-				...build,
-				description: match.summary,
-				inputSchema: { type: "object", required: ["deviceId"] },
-				outputSchema: { type: "object", properties: { buildId: { type: "string" } } },
-			};
-			const inspected = gateway({ action: "describe", ...build }, { ...selectedTool, risk: "write" });
-			expect(plain(inspected.title)).toBe("Inspected simulator build tool");
-			expect(texts(inspected.body)).toContain("Access: Write");
-			const found = gateway({ ...search, includeSchema: true }, { matches: [match], selectedTool });
-			for (const row of [inspected, found]) {
-				expect(row.summary).toBeUndefined();
-				expect(texts(row.body)).toContain("inputSchema");
-				expect(texts(row.body)).toContain("deviceId");
-				expect(texts(row.body)).toContain("outputSchema");
-				expect(texts(row.body)).toContain("buildId");
-				expect(plain(row.title)).not.toContain("private-metadata");
+		it("handles streaming and malformed arguments", () => {
+			for (const [args, title] of [
+				[{ action: "search", query: "notes" }, "Searching tools for notes"],
+				[{ action: "search" }, "Searching tools for …"],
+				[{ action: "list_tools" }, "Listing tools from …"],
+				[{ action: "call", server: 5 }, "mcp [invalid arg]"],
+				[{ action: 5 }, "mcp [invalid arg]"],
+				[{}, "mcp …"],
+			] as const) {
+				expect(plain(presented("mcp", presentMcp, pending(args)).title)).toBe(title);
 			}
-		});
-
-		it("expands the full tool description and metadata without adding them to the summary", () => {
-			const args = { action: "describe", server: "docs", tool: "read_note" };
-			const description = `${"Read a note. ".repeat(30)}\nKeep  both spaces.`;
-			const result = {
-				...args,
-				description,
-				risk: "read",
-				trustedRead: false,
-				annotations: { readOnlyHint: true },
-				metadataHash: "docs-revision",
-				inputSchema: { required: ["noteId"] },
-				outputSchema: { required: ["noteText"] },
-			};
-			const row = gateway(args, result);
-			expect(row.summary).toBeUndefined();
-			const body = texts(row.body);
-			expect(body).toContain(description);
-			expect(body).toMatch(/trustedRead.*false/);
-			expect(body).toMatch(/annotations.*readOnlyHint.*true/);
-			expect(body).toContain("docs-revision");
-			const large = gateway(args, { ...result, description: "x".repeat(80_000) });
-			expect(texts(large.body)).toContain("noteId");
-			expect(texts(large.body)).toContain("noteText");
-			expect(texts(large.body)).toContain("docs-revision");
-		});
-
-		it.each([PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, PRESENTATION_MAX_SERIALIZED_BYTES])(
-			"keeps selected schemas inspectable after a large search description at %i bytes",
-			(maxBytes) => {
-				const selectedTool = {
-					...build,
-					description: "x".repeat(maxBytes),
-					inputSchema: { required: ["deviceId"] },
-					outputSchema: { required: ["buildId"] },
-				};
-				const result = { matches: [match], selectedTool };
-				const row = presented("mcp", presentMcp, done(search, JSON.stringify(result), { result }), maxBytes);
-				expect(texts(row.body)).toContain("deviceId");
-				expect(texts(row.body)).toContain("buildId");
-				expect(texts(row.body)).toContain("…");
-			},
-		);
-
-		it("distinguishes no matches, incomplete discovery, and multiple matches", () => {
-			expect(plain(gateway(search, { matches: [] }).title)).toBe("No matching tools found");
-			const coverage = { missingServers: ["docs"], staleServers: ["notes"] };
-			const partial = gateway(search, { matches: [], coverage });
-			expect(plain(partial.title)).toBe("Tool search incomplete");
-			expect(texts(partial.body)).toContain("Reconnect");
-			expect(texts(partial.body)).toContain(JSON.stringify(coverage));
-			const schemaOmitted = "Use describe: the complete tool description exceeds the discovery budget.";
-			const omitted = gateway(search, { matches: [match], schemaOmitted });
-			expect(texts(omitted.body)).toContain(schemaOmitted);
-			const many = gateway(
-				{ ...search, limit: 2 },
-				{
-					matches: [match, { server: "other", tool: "run_tests", risk: "read" }],
-				},
-			);
-			expect(plain(many.title)).toBe("Returned 2 matching tools");
-			expect(many.summary).toBeUndefined();
-			expect(texts(many.body)).toContain("run_tests · other");
-			expect(plain(many.title)).not.toContain("private-metadata");
-		});
-
-		it("reports how many matches fit the search budget, even when none fit", () => {
-			const one = gateway(search, { matches: [match], returnedMatches: 1, moreMatches: true });
-			expect(plain(one.title)).toContain("Returned 1 matching tool");
-			expect(texts(one.body)).toContain(build.tool);
-			const none = { matches: [], returnedMatches: 0, moreMatches: true };
-			expect(plain(gateway(search, none).title)).toContain("none fit the output budget");
-			const partial = gateway(search, { ...none, coverage: { missingServers: ["docs"] } });
-			expect(plain(partial.title)).toContain("none fit the output budget");
-			expect(texts(partial.body)).toContain("Reconnect");
-		});
-
-		const catalogs = ["status", "list_servers", "list_tools", "list_resources", "list_prompts"];
-
-		it.each(["search", "describe", ...catalogs, "connect", "disconnect", "set_enabled"])(
-			"expands the final %s text when a hook replaces gateway details",
-			(action) => {
-				const args = { action, ...build };
-				for (const details of [undefined, { replaced: true }, { result: { unrelated: true } }]) {
-					const input = done(args, "\u001b[31mHook note\u001b[0m", details, false, [
-						{ type: "text", text: "Next step" },
-					]);
-					const row = presented("mcp", presentMcp, input, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
-					expect(texts(row.body)).toContain("Hook note\nNext step");
-				}
-			},
-		);
-
-		it.each(["tools", "resources", "prompts"])("checks the action and server on a %s page", (catalog) => {
-			const args = { action: `list_${catalog}`, server: " Docs " };
-			const page = { action: args.action, server: "docs", [catalog]: [{ name: "read" }], nextCursor: "next" };
-			const matching = gateway(args, page);
-			expect(plain(matching.title)).toBe(`Found 1 ${catalog.slice(0, -1)} from Docs`);
-			expect(texts(matching.body)).toContain("Next cursor: next");
-			const text = JSON.stringify(page);
-			for (const conflict of [{ server: "archive" }, { action: "search" }]) {
-				const result = { ...page, ...conflict, total: 42, [catalog]: [{ name: "other" }], nextCursor: "wrong" };
-				const row = presented("mcp", presentMcp, done(args, text, { result }));
-				expect(plain(row.title)).toBe(`Listed ${catalog} from Docs`);
-				expect(texts(row.body)).toBe(text);
-			}
-		});
-
-		it.each(["connect", "disconnect", "set_enabled"])("ignores unrelated server state after %s", (action) => {
-			const args = { action, server: "archive", enabled: false };
-			const server = { id: "archive", status: "error", enabled: true };
-			for (const result of [
-				{ action: "other", server },
-				{ action, server: { ...server, id: "elsewhere" } },
-			]) {
-				const row = presented("mcp", presentMcp, done(args, "Archive updated", { result }));
-				expect(texts(row.body)).toBe("Archive updated");
-				expect(plain(row.title)).not.toMatch(/failed|enabled/i);
-			}
-		});
-
-		it("keeps disconnect hook content alongside follow-up text when the server status is missing", () => {
-			const args = { action: "disconnect", server: "archive" };
-			const result = { action: args.action, server: { id: args.server }, content: "Archive updated" };
-			const input = done(args, JSON.stringify(result), { result }, false, [{ type: "text", text: "Refresh" }]);
-			expect(texts(presented("mcp", presentMcp, input).body)).toBe("Archive updated\nRefresh");
-		});
-
-		it("keeps exact tool names in details while bounding titles and stripping terminal controls", () => {
-			const name = `find  ${"a".repeat(120)}_one`;
-			const tool = `\u001b[31m${name}\u001b[0m`;
-			const other = name.replace("_one", "_two");
-			const target = { server: "docs", tool };
-			for (const row of [
-				gateway(search, { matches: [target] }),
-				gateway({ action: "describe", ...target }, target),
-				gateway({ action: "call", ...target }, { ...target, content: "ok" }),
-			]) {
-				expect(plain(row.title)).toContain("…");
-				expect(texts(row.body)).toContain(name);
-				expect(texts(row.body)).not.toContain("\u001b");
-			}
-			const many = gateway(search, { matches: [target, { ...target, tool: other }] });
-			const page = gateway({ action: "list_tools", server: "docs" }, { tools: [{ name: tool }, { name: other }] });
-			for (const row of [many, page]) {
-				expect(texts(row.body)).toContain(name);
-				expect(texts(row.body)).toContain(other);
-			}
-		});
-
-		it("does not scope global server results to an ignored server argument", () => {
-			const servers = [
-				{ id: "docs", displayName: "Manual", status: "ready" },
-				{ id: "other", displayName: "Manual", status: "cold" },
-			];
-			for (const action of ["status", "list_servers"]) {
-				const row = gateway({ action, server: "docs" }, { servers });
-				expect(plain(row.title)).toBe("Found 2 MCP servers");
-				expect(texts(row.body)).toMatch(/Manual.*docs.*ready/);
-				expect(texts(row.body)).toMatch(/Manual.*other.*cold/);
-			}
-			const disabled = gateway({ action: "status", server: "docs" }, { servers, enabled: false });
-			expect(plain(disabled.title)).toBe("MCP is disabled");
-		});
-
-		it.each(["status", "list_servers"])("keeps each server's last error in %s", (action) => {
-			const servers = [
-				{ id: "docs", status: "error", lastError: "\u001b[31mConnection refused\u001b[0m" },
-				{ id: "notes", status: "error", lastError: "Timed out" },
-			];
-			const body = texts(gateway({ action }, { servers }).body);
-			expect(body).toMatch(/docs.*error.*Connection refused/);
-			expect(body).toMatch(/notes.*error.*Timed out/);
-			expect(body).not.toContain("\u001b");
-		});
-
-		it("shows status diagnostics alongside valid servers and when none could load", () => {
-			const diagnostics = [
-				{ severity: "error", serverId: "bad", message: "Missing stdio command" },
-				{ severity: "warning", serverId: "other", message: "Invalid concurrency" },
-			];
-			for (const servers of [[], [{ id: "docs", status: "ready" }]]) {
-				const row = gateway({ action: "status" }, { enabled: !!servers.length, diagnostics, servers });
-				expect(plain(row.title)).not.toBe("MCP is disabled");
-				expect(texts(row.summary)).toContain("Missing stdio command");
-				expect(texts(row.body)).toMatch(/bad.*Missing stdio command/);
-				expect(texts(row.body)).toMatch(/other.*Invalid concurrency/);
-				if (servers.length) expect(texts(row.body)).toContain("docs");
-			}
-		});
-
-		it("distinguishes config sources only on expansion when status reports the same error twice", () => {
-			const message = "Invalid MCP config: expected a JSON object";
-			const paths = ["/home/me/.volt/agent/mcp.json", "/workspace/.mcp.json"];
-			const diagnostics = paths.map((path) => ({ severity: "error", message, path }));
-			const ignored = "/workspace/.volt/mcp.json";
-			diagnostics.push({ severity: "warning", message: `Ignored project MCP config: ${ignored}`, path: ignored });
-			const row = gateway({ action: "status" }, { servers: [], diagnostics });
-			expect(texts(row.summary)).toBe(`error: ${message}`);
-			for (const path of [...paths, ignored]) expect(texts(row.body).split(path)).toHaveLength(2);
-		});
-
-		it.each([...catalogs, "call", "read_resource", "get_prompt", "describe"])(
-			"shows the truncated %s preview and cache outcome",
-			(action) => {
-				const content = `{"action":"${action}","entries":[`;
-				const result = { action, content, truncation: { truncated: true } };
-				const args = { action, server: "docs" };
-				const cached = gateway(args, { ...result, cache: { id: "mcpout_123" } });
-				const lost = gateway(args, { ...result, cacheUnavailable: true });
-				for (const row of [cached, lost]) {
-					expect(texts(row.summary)).toMatch(/truncated/i);
-					expect(texts(row.body)).toContain(content);
-				}
-				expect(texts(cached.body)).toMatch(/read_cache.*mcpout_123/);
-				expect(texts(lost.body)).toMatch(/cache unavailable/i);
-			},
-		);
-
-		it("keeps the final catalog text when a hook retains only truncation metadata", () => {
-			const result = { truncation: { truncated: true }, cacheUnavailable: true };
-			const input = done({ action: "list_prompts", server: "docs" }, "Reduced by hook", { result });
-			const row = presented("mcp", presentMcp, input);
-			expect(texts(row.body)).toContain("Reduced by hook");
-			expect(texts(row.summary)).toMatch(/truncated/i);
-		});
-
-		it("explains an oversized tool instead of reporting an ordinary empty page", () => {
-			const args = { action: "list_tools", server: "docs" };
-			const result = { tools: [], total: 3, oversizedEntry: true, nextCursor: "after-first" };
-			const cached = gateway(args, { ...result, cache: { id: "mcpout_456" } });
-			const lost = gateway(args, { ...result, cacheUnavailable: true });
-			for (const row of [cached, lost]) {
-				expect(texts(row.summary)).toMatch(/too large/i);
-				expect(texts(row.body)).toContain("after-first");
-			}
-			expect(texts(cached.body)).toContain("mcpout_456");
-			expect(texts(lost.body)).toMatch(/cache unavailable/i);
-		});
-
-		it("distinguishes a stale empty catalog from a verified empty one before expansion", () => {
-			const args = { action: "list_tools", server: "docs" };
-			const empty = { tools: [], total: 0 };
-			const fresh = gateway(args, { ...empty, stale: false });
-			expect(plain(fresh.title)).toBe("Found 0 tools from docs");
-			expect(fresh.summary).toBeUndefined();
-			const stale = gateway(args, { ...empty, stale: true });
-			expect(texts(stale.summary)).toContain("out of date");
-		});
-
-		it("uses the catalog total, expands the returned page and reports connection changes", () => {
-			const server = build.server;
-			const tools = Array.from({ length: 20 }, (_, i) => ({ name: `tool_${i}`, risk: "read" }));
-			const page = gateway({ action: "list_tools", server }, { tools, total: 42, nextCursor: "cursor" });
-			expect(plain(page.title)).toBe("Found 42 tools from MobileBuildMCP");
-			expect(page.summary).toBeUndefined();
-			expect(texts(page.body)).toContain("tool_0");
-			expect(texts(page.body)).toContain("tool_19");
-			expect(texts(page.body)).not.toContain("tool_20");
-			expect(texts(page.body)).toContain("Next cursor: cursor");
-			const connected = gateway({ action: "connect", server }, { server: { id: server, status: "ready" } });
-			expect(plain(connected.title)).toBe("Connected to MobileBuildMCP");
-			expect(connected.summary).toBeUndefined();
-			expect(connected.body).toBeUndefined();
-		});
-
-		it("expands catalog metadata alongside the entries and page cursor", () => {
-			const server = "docs";
-			const tools = gateway(
-				{ action: "list_tools", server },
-				{
-					tools: [{ name: "read_note", description: "Read a note", risk: "read", trustedRead: false }],
-					metadataHash: "docs-revision",
-					stale: true,
-					nextCursor: "next-page",
-				},
-			);
-			expect(texts(tools.summary)).toContain("out of date");
-			expect(texts(tools.body)).toContain("Read a note");
-			expect(texts(tools.body)).toMatch(/trustedRead.*false/);
-			expect(texts(tools.body)).toContain("docs-revision");
-			expect(texts(tools.body)).toContain("Next cursor: next-page");
-			const resources = gateway(
-				{ action: "list_resources", server },
-				{
-					resources: [
-						{ name: "Notes", uri: "docs://notes", description: "All notes", mimeType: "text/plain", size: 0 },
-					],
-				},
-			);
-			expect(resources.summary).toBeUndefined();
-			expect(texts(resources.body)).toContain("All notes");
-			expect(texts(resources.body)).toContain("text/plain");
-			expect(texts(resources.body)).toMatch(/size.*0/);
-			const prompts = gateway(
-				{ action: "list_prompts", server },
-				{
-					prompts: [{ name: "review", description: "Review a note", arguments: [{ name: "noteId" }] }],
-				},
-			);
-			expect(texts(prompts.body)).toContain("Review a note");
-			expect(texts(prompts.body)).toContain("noteId");
 		});
 
 		it.each([
-			[PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, 80],
-			[PRESENTATION_MAX_SERIALIZED_BYTES, 280],
-		])("keeps a page of long resource URIs and descriptions within %i bytes", (maxBytes, count) => {
-			const args = { action: "list_resources", server: "docs" };
-			const resources = Array.from({ length: count }, (_, i) => ({
-				server: args.server,
-				name: "Report",
-				uri: `docs://catalog/${"folder-name/".repeat(8)}${i}/`,
-				description: `v${i}.`,
-			}));
-			const result = { ...args, resources };
-			const row = presented("mcp", presentMcp, done(args, JSON.stringify(result), { result }), maxBytes);
-			const body = texts(row.body);
-			for (const resource of resources) {
-				expect(body).toContain(resource.uri);
-				expect(body).toContain(resource.description);
-			}
+			[{ action: "status" }, { servers: [{}, {}] }, "Checking MCP status", "Found 2 MCP servers"],
+			[{ action: "status" }, { enabled: false, servers: [] }, "Checking MCP status", "MCP is disabled"],
+			[{ action: "list_servers" }, { servers: [{}] }, "Listing MCP servers", "Found 1 MCP server"],
+			[{ action: "describe", tool: "readNote" }, {}, "Inspecting tool: read Note", "Inspected tool: read Note"],
+			[{ action: "describe", ...build }, {}, "Inspecting simulator build tool", "Inspected simulator build tool"],
+			[{ action: "list_tools" }, { tools: [{}], total: 42 }, "Listing tools from docs", "Found 42 tools from docs"],
+			[
+				{ action: "list_resources" },
+				{ resources: [{}], nextCursor: "next" },
+				"Listing resources from docs",
+				"Found 1 resource from docs (more available)",
+			],
+			[{ action: "list_prompts" }, { prompts: [] }, "Listing prompts from docs", "Found 0 prompts from docs"],
+			[{ action: "connect" }, {}, "Connecting to docs", "Connected to docs"],
+			[{ action: "disconnect" }, {}, "Disconnecting from docs", "Disconnected from docs"],
+			[{ action: "read_resource" }, {}, "Reading resource from docs", "Read resource from docs"],
+			[{ action: "get_prompt" }, {}, "Loading prompt from docs", "Loaded prompt from docs"],
+			[{ action: "read_cache" }, {}, "Reading cached MCP output", "Read cached MCP output"],
+			[
+				{ action: "read_cache" },
+				{ nextCursor: "7" },
+				"Reading cached MCP output",
+				"Read cached MCP output (more available)",
+			],
+			[{ action: "call", tool: "read_note" }, {}, "Read note", "Read note · docs"],
+			[call, {}, "Building and launching app", "Built and launched app"],
+		] as const)("titles %j with %j in one line", (action, result, live, finished) => {
+			// A server given to an action that lists every server is not part of its title.
+			const args = { server: "docs", ...action };
+			expect(plain(presented("mcp", presentMcp, running(args)).title)).toBe(live);
+			const card = gateway(args, result);
+			expect(plain(card.title)).toBe(finished);
+			expect(card.summary).toBeUndefined();
+			expect(card.showsDuration).toBe(true);
 		});
 
-		it("distinguishes identically named resources by their full URIs", () => {
-			const prefix = `docs://${"a".repeat(120)}/`;
-			const resources = ["one", "two"].map((id) => ({ name: "Report", uri: prefix + id, server: "docs" }));
-			const row = gateway({ action: "list_resources", server: "docs" }, { resources });
-			const lines = texts(row.body).split("\n");
-			for (const [index, resource] of resources.entries()) {
-				expect(lines[index]).toContain(resource.name);
-				expect(lines[index]).toContain(resource.uri);
-			}
-		});
-
-		it.each(["resources", "prompts"])("keeps opaque %s cursors intact, even on empty pages", (catalog) => {
-			const nextCursor = `page  ${"a".repeat(140)}+/=`;
-			const page = gateway({ action: `list_${catalog}`, server: "docs" }, { [catalog]: [], nextCursor });
-			expect(texts(page.body)).toContain(`Next cursor: ${nextCursor}`);
-		});
-
-		it.each(["resources", "prompts"])("keeps %s labels to one bounded line per entry", (catalog) => {
-			const entries = [{ name: "Q1\nreport" }, { name: "x".repeat(18_000) }, { name: "Q2 report" }];
-			const page = gateway({ action: `list_${catalog}`, server: "docs" }, { [catalog]: entries });
-			const lines = find(page.body, "code")?.code.split("\n");
-			expect(lines).toEqual([expect.stringMatching(/^Q1 report/), expect.stringContaining("…"), "Q2 report"]);
-			expect(lines?.[1].length).toBeLessThan(130);
-			if (catalog === "prompts") expect(texts(page.body)).toContain(JSON.stringify(entries[0].name));
-		});
-
-		it("retains prompt names that share the same bounded label", () => {
-			const prefix = "a".repeat(125);
-			const prompts = ["review diff", "review  diff", `${prefix}_one`, `${prefix}_two`].map((name) => ({ name }));
-			const row = gateway({ action: "list_prompts", server: "docs" }, { prompts });
-			const lines = texts(row.body).split("\n");
-			expect(lines[0]).toBe("review diff");
-			for (const [index, prompt] of prompts.entries()) expect(lines[index]).toContain(prompt.name);
-		});
-
-		it("escapes controls in prompt names without losing neighboring entries or messages", () => {
-			const name = "review\u009ddiff\u2066";
-			const escaped = "review\\u009ddiff\\u2066";
-			const prompts = [{ name, description: "First description" }, { name: "Second" }];
-			const page = gateway({ action: "list_prompts", server: "docs" }, { prompts });
-			expect(texts(page.body)).toContain(escaped);
-			expect(texts(page.body)).toContain("First description");
-			expect(texts(page.body)).toContain("Second");
-			const args = { action: "get_prompt", server: "docs", prompt: name };
-			const loaded = gateway(args, { ...args, content: "Message" });
-			expect(texts(loaded.body)).toContain(escaped);
-			expect(texts(loaded.body)).toContain("Message");
-		});
-
-		it("fits large catalogs and schemas to the profile without falling back to gateway JSON", () => {
-			const tools = Array.from({ length: 100 }, (_, i) => ({ name: `tool_${i}_${"x".repeat(200)}` }));
-			const args = { action: "list_tools", server: "docs" };
-			const local = presented("mcp", presentMcp, done(args, JSON.stringify({ tools }), { result: { tools } }));
-			expect(texts(local.body)).toContain(tools[99].name);
-			const page = gateway(args, { tools, stale: true });
-			expect(texts(page.body)).toContain(tools[9].name);
-			expect(texts(page.body)).toContain("…");
-			expect(texts(page.body)).toContain("out of date");
-			const schema = gateway(
-				{ action: "describe", ...build },
-				{ inputSchema: { description: "x".repeat(140_000) } },
+		it("says what a search found, and leads its expansion with an only match", () => {
+			const search = { action: "search", query: "build" } as const;
+			const found = gateway(search, { matches: [match] });
+			expect(plain(found.title)).toBe("Found simulator build tool");
+			expect(found.summary).toBeUndefined();
+			expect(texts(found.body)).toMatch(
+				/^Search: build\nServer: mobilebuildmcp\nTool: build_run_sim\nBuild and launch on iOS Simulator\.\nAccess: Write\n/,
 			);
-			expect(texts(schema.body)).toContain("inputSchema");
-			expect(texts(schema.body)).toContain("…");
-			const content = '{"tool":"build_run_sim","inputSchema":{"type":"obj';
-			const preview = gateway({ action: "describe", ...build }, { content, truncation: { truncated: true } });
-			expect(texts(preview.body)).toContain(content);
-			expect(texts(preview.summary)).toBe("Tool output was truncated.");
+			const other = { ...match, server: "docs", title: "Read note" };
+			expect(plain(gateway(search, { matches: [other] }).title)).toBe("Found tool: Read note");
+			for (const [result, title] of [
+				[{ matches: [match, other] }, "Returned 2 matching tools"],
+				[{ matches: [match], moreMatches: true }, "Returned 1 matching tool (more omitted)"],
+				[{ matches: [], moreMatches: true }, "Matches found, but none fit the output budget"],
+				[{ matches: [] }, "No matching tools found"],
+				[{ matches: [], coverage: { missingServers: ["docs"] } }, "Tool search incomplete"],
+			] as const) {
+				expect(plain(gateway(search, result).title)).toBe(title);
+			}
 		});
 
-		it("reports a failed disconnect and an oversized cache selection instead of success", () => {
-			const args = { action: "disconnect", server: "docs" };
-			const server = { id: "docs", status: "error", lastError: "Could not close transport" };
-			const failed = gateway(args, { server });
-			expect(plain(failed.title)).toMatch(/failed/i);
-			expect(texts(failed.summary)).toBe(server.lastError);
-			const closed = gateway(args, { server: { ...server, status: "disconnected" } });
-			expect(plain(closed.title)).toBe("Disconnected from docs");
-			expect(closed.summary).toBeUndefined();
-
-			const message = "Choose a more specific JSON Pointer.";
-			const selection = gateway({ action: "read_cache" }, { selectionRequired: true, message });
-			expect(plain(selection.title)).not.toBe("Read cached MCP output");
-			expect(texts(selection.summary)).toBe(message);
-		});
-
-		it("waits for a boolean before announcing a direction and uses the resulting server setting", () => {
-			const args = { action: "set_enabled", server: "docs" };
+		it("announces the direction of set_enabled only once known, then the setting it resulted in", () => {
+			const args = { action: "set_enabled", server: "docs" } as const;
 			for (const input of [pending(args), running({ ...args, enabled: "false" })]) {
-				expect(plain(presented("mcp", presentMcp, input).title)).not.toMatch(/enabling|disabling/i);
+				expect(plain(presented("mcp", presentMcp, input).title)).toBe("Updating settings for docs");
 			}
 			expect(plain(presented("mcp", presentMcp, running({ ...args, enabled: false })).title)).toBe("Disabling docs");
 			const disabled = gateway({ ...args, enabled: "false" }, { server: { enabled: false } });
 			expect(plain(disabled.title)).toBe("Disabled docs");
-			const enabled = gateway({ ...args, enabled: false }, { server: { enabled: true } });
-			expect(plain(enabled.title)).toBe("Enabled docs");
+			expect(plain(gateway(args, { server: { enabled: true } }).title)).toBe("Enabled docs");
+		});
+
+		it("shows a call's line collapsed, and its access and output expanded", () => {
+			const content = "iPhone 17 Pro · iOS 26.5\nBuild log";
+			const card = gateway(call, { content, risk: "write" }, { label: "iPhone 17 Pro · iOS 26.5" });
+			expect(card.summary).toEqual([
+				{ type: "text", key: "message", text: "iPhone 17 Pro · iOS 26.5", token: "muted" },
+			]);
+			expect(card.activity).toBeUndefined();
+			expect(texts(card.body)).toContain(`Access: Write\n${content}`);
 		});
 
 		it.each([
-			[true, "project", "/workspace/.volt/mcp.json"],
-			[false, "user", "/home/me/.volt/agent/mcp.json"],
-		] as const)("shows where enabled=%s was saved only on expansion", (enabled, scope, path) => {
-			const args = { action: "set_enabled", server: "docs", enabled };
-			const server = { id: args.server, enabled, sourceLabel: `${scope} shared` };
-			const row = gateway(args, { action: args.action, server, persisted: { scope, path } });
-			expect(plain(row.title)).toBe(enabled ? "Enabled docs" : "Disabled docs");
-			expect(row.summary).toBeUndefined();
-			expect(texts(row.body)).toContain(scope);
-			expect(texts(row.body)).toContain(path);
-			const result = { action: args.action, server: { ...server, id: "archive" }, persisted: { scope, path } };
-			expect(texts(presented("mcp", presentMcp, done(args, "Saved docs", { result })).body)).toBe("Saved docs");
-		});
-
-		it("shows the running action, server and destination, then a concise outcome", () => {
-			const live = presented("mcp", presentMcp, running(call));
-			expect(plain(live.title)).toBe("Building and launching app");
-			expect(plain(live.activity)).toBe("MobileBuildMCP · iOS Simulator");
-			expect(live.showsDuration).toBe(true);
-			const finished = gateway(call, {
-				...call,
-				status: "completed",
-				content: "iPhone 17 Pro · iOS 26.5\nBuild log",
-				risk: "write",
-			});
-			expect(plain(finished.title)).toBe("Built and launched app");
-			expect(finished.activity).toBeUndefined();
-			expect(texts(finished.summary)).toBe("iPhone 17 Pro · iOS 26.5");
-			expect(texts(finished.body)).toContain("Access: Write");
-			expect(texts(finished.body)).toContain("iPhone 17 Pro · iOS 26.5\nBuild log");
-		});
-
-		it.each(["call", "describe"])("ignores conflicting %s metadata without losing the final text", (action) => {
-			const args = { action, server: build.server, tool: "list_devices" };
-			const text = JSON.stringify({ ...args, content: "One device" });
-			for (const conflict of [{ action: "search" }, { server: "other" }, { tool: build.tool }]) {
-				const result = { ...args, ...conflict, risk: "write", description: "Launch", inputSchema: { id: 1 } };
-				const row = presented("mcp", presentMcp, done(args, text, { result }));
-				expect(plain(row.title)).toBe(
-					action === "call" ? "List devices · MobileBuildMCP" : "Inspected tool: list devices",
-				);
-				expect(texts(row.body)).toContain(text);
-				expect(texts(row.body)).toContain("list_devices\nServer: MobileBuildMCP");
-				expect(texts(row.body)).not.toMatch(/build_run_sim|Write|Launch|inputSchema/);
-			}
-		});
-
-		it("matches normalized server IDs but keeps tool IDs case-sensitive", () => {
-			const args = { action: "describe", server: " Docs ", tool: " read_note " };
-			const result = { server: "docs", tool: "read_note", risk: "read" };
-			expect(texts(gateway(args, result).body)).toContain("Access: Read");
-			const changed = presented("mcp", presentMcp, done(args, "Note", { result: { ...result, tool: "Read_note" } }));
-			expect(texts(changed.body)).not.toContain("Access:");
-		});
-
-		it("shows failures inline without dumping the gateway result", () => {
-			const failure = { isError: true, content: "\u001b[31mNo simulator selected\u001b[0m\nDetails" };
-			const failed = gateway(call, { ...call, ...failure, status: "failed" });
-			expect(plain(failed.title)).toBe("Build failed");
-			expect(failed.summary).toMatchObject([{ type: "text", text: "No simulator selected", token: "error" }]);
-			expect(texts(gateway(search, failure).summary)).toBe("No simulator selected");
-			const missing = gateway({ action: "describe", ...build }, { status: "metadata_missing" });
-			expect(texts(missing.summary)).toContain("Connect to the server");
-		});
-
-		it("keeps failed and unavailable describe targets on expansion even if the terminal clips the title", () => {
-			const args = { action: "describe", server: build.server, tool: `list_${"x".repeat(40)}` };
-			const target = `${args.server}.${args.tool}`;
-			const failed = gateway(args, { isError: true, content: "MCP server not found: mobilebuildmcp" });
-			expect(texts(failed.summary)).toContain("MCP server not found");
-			const missing = gateway(args, { ...args, status: "metadata_missing" });
-			for (const row of [failed, missing]) {
-				expect(plain(row.title)).toContain(target);
-				expect(texts(row.body)).toContain(target);
-				expect(texts(row.body)).toContain(texts(row.summary));
-			}
-		});
-
-		it.each([PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, PRESENTATION_MAX_SERIALIZED_BYTES])(
-			"fits long tool names to %i bytes without losing the MCP diagnostic",
-			(maxBytes) => {
-				const args = { action: "call", server: "docs", tool: `read_${"x".repeat(maxBytes)}` };
-				const row = presented("mcp", presentMcp, done(args, "Tool unavailable", undefined, true), maxBytes);
-				expect(texts(row.summary)).toBe("Tool unavailable");
-				expect(texts(row.body)).toContain("read_x");
-				expect(texts(row.body)).toContain("…");
-				expect(Buffer.byteLength(JSON.stringify(row))).toBeLessThanOrEqual(maxBytes);
-			},
-		);
-
-		it("keeps a missing description unavailable through gateway truncation", () => {
-			const args = { action: "describe", server: "docs", tool: "x".repeat(2_000) };
-			const store = new McpOutputStore({ agentDir: CWD, maxOutputBytes: 1024, maxCacheEntryBytes: 1 });
-			const { text, result } = store.formatResult("describe", { ...args, status: "metadata_missing" });
-			expect(Buffer.byteLength(text)).toBeLessThanOrEqual(1024);
-			const row = presented(
-				"mcp",
-				presentMcp,
-				done(args, text, { result }),
-				PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
-			);
-			expect(plain(row.title)).toContain("Tool information unavailable for docs.");
-			expect(texts(row.summary)).toContain("Connect to the server");
-			expect(texts(row.body)).toContain(`docs.${args.tool}`);
-			expect(texts(row.body)).toContain("Cache unavailable");
-		});
-
-		it("fits very long failed describe targets without losing the diagnostic or reconnect hint", () => {
-			const args = { action: "describe", server: "docs", tool: "x".repeat(16_500) };
-			const failed = gateway(args, { isError: true, content: "Server missing" });
-			expect(texts(failed.summary)).toBe("Server missing");
-			const missing = gateway(args, { status: "metadata_missing" });
-			expect(texts(missing.summary)).toContain("Connect");
-			for (const row of [failed, missing]) expect(texts(row.body)).toContain("docs.xxx");
+			[call, "Build failed"],
+			[{ action: "call", server: "docs", tool: "read_note" }, "Failed: Read note"],
+			[{ action: "describe", server: "docs", tool: "read_note" }, "MCP describe failed: docs.read_note"],
+			[{ action: "disconnect", server: "docs" }, "Failed to disconnect from docs"],
+			[{ action: "list_tools", server: "docs" }, "MCP list tools failed"],
+		] as const)("shows the failure of %j inline", (args, title) => {
+			const card = gateway(args, { content: "Connection lost\nstack" }, { label: "Connection lost", isError: true });
+			expect(plain(card.title)).toBe(title);
+			expect(card.summary).toEqual([{ type: "text", key: "error", text: "Connection lost", token: "error" }]);
+			expect(texts(card.body)).toContain("Connection lost\nstack");
 		});
 
 		it.each([
-			"[ERROR] No simulator selected",
-			"{build} Device missing",
-			"[1/3] Compiling",
-			'[validator "foo"] Invalid',
-			"{worker[0]} timeout",
-		])("keeps a complete diagnostic when later lines are truncated: %s", (content) => {
-			const row = gateway(call, { content, isError: true, truncation: { truncated: true } });
-			expect(texts(row.summary)).toBe(`${content}\nTool output was truncated.`);
-		});
-
-		it.each([
-			'{"message":"Missing device"}',
-			'{\n  "code": 404,\n\n  "message": "Missing device"\n}',
-			'{"error":{"message":"Missing device","context":"\\"}"}\n\n}',
-		])("keeps the JSON diagnostic %s before a truncated structured block", (first) => {
-			const content = `${first}\n\nStructured content:\n{"devices":[`;
-			const row = gateway(call, { content, isError: true, truncation: { truncated: true } });
-			expect(texts(row.summary)).toBe("Missing device\nTool output was truncated.");
-			expect(texts(row.body)).toContain(content);
-		});
-
-		it.each([
-			['{"items":[]}\n\nNo simulator selected', "No simulator selected"],
 			[
-				'[]\n\n{\n\n"message":"  "}\n\nStructured content:\n{"error":{"message":"Device missing"}}',
-				"Device missing",
+				{ action: "describe", server: "docs", tool: "read_note" },
+				{ status: "metadata_missing" },
+				"Tool information unavailable for docs.read_note",
+				"Connect to the server to refresh its tools.",
 			],
-			['{"items":[]}\n\n[]', "MCP tool call failed"],
-		])("looks for a diagnostic after JSON data, not in a hook note: %s", (content, message) => {
-			const result = { ...call, content, isError: true };
-			const input = done(call, JSON.stringify(result), { result }, true, [{ type: "text", text: "Hook note" }]);
-			const row = presented("mcp", presentMcp, input);
-			expect(texts(row.summary)).toBe(message);
-			expect(texts(row.body)).toContain(`${content}\nHook note`);
+			[
+				{ action: "list_tools", server: "docs" },
+				{ tools: [], total: 0, stale: true },
+				"Found 0 tools from docs",
+				"This tool catalog may be out of date.",
+			],
+			[
+				{ action: "status" },
+				{ enabled: false, servers: [], diagnostics: [{ severity: "error", message: "Invalid config" }] },
+				"Checked MCP status",
+				"error: Invalid config",
+			],
+			[
+				{ action: "read_cache" },
+				{ selectionRequired: true, message: "Choose a more specific JSON Pointer." },
+				"MCP cache selection required",
+				"Choose a more specific JSON Pointer.",
+			],
+		] as const)("warns that %j came back incomplete, collapsed and expanded", (args, result, title, warning) => {
+			const card = gateway(args, result);
+			expect(plain(card.title)).toBe(title);
+			const node = { type: "text", key: "warning", text: warning, token: "warning" };
+			expect(card.summary).toEqual([node]);
+			expect(card.body).toContainEqual(node);
 		});
 
-		it.each([{ code: 404 }, { message: "  " }, "\u001b[31m\u001b[0m"])(
-			"uses the top-level message when error %j has no readable text",
-			(error) => {
-				const content = `Structured content:\n${JSON.stringify({ error, message: "Missing device" })}`;
-				expect(texts(gateway(call, { content, isError: true }).summary)).toBe("Missing device");
-			},
-		);
-
-		it("previews the gateway failure after a details-only hook without rewriting the expanded text", () => {
-			const args = { ...search, maxBytes: 100 };
-			const content = "MCP discovery maxBytes must be an integer of at least 512";
-			const failure = { action: "search", isError: true, content };
-			const text = JSON.stringify(failure);
-			for (const details of [{ replaced: true }, { result: { ...failure, note: "extra" } }]) {
-				const input = done(args, text, details, true, [{ type: "text", text: "Hook note" }]);
-				const row = presented("mcp", presentMcp, input);
-				expect(texts(row.summary)).toBe(content);
-				expect(texts(row.body)).toBe(`${text}\nHook note`);
-			}
-			for (const other of [
-				{ ...failure, action: "call" },
-				{ ...failure, isError: false },
-			]) {
-				const input = done(args, JSON.stringify(other), {}, true);
-				expect(texts(presented("mcp", presentMcp, input).summary)).toBe("MCP request failed");
-			}
-		});
-
-		it("keeps cut JSON out of a failure preview when a hook drops truncation details", () => {
-			const text = JSON.stringify({
-				...call,
-				isError: true,
-				content: '{"items":[',
-				truncation: { truncated: true },
-			});
-			const row = presented("mcp", presentMcp, done(call, text, {}, true));
-			expect(texts(row.summary)).toBe("MCP tool call failed\nTool output was truncated.");
-			expect(texts(row.body)).toContain(text);
-		});
-
-		it("previews only the requested server's close error after a details-only hook", () => {
-			const args = { action: "disconnect", server: "docs" };
-			for (const id of ["docs", "other"]) {
-				const text = JSON.stringify({
-					action: args.action,
-					server: { id, status: "error", lastError: "Close failed" },
-				});
-				const row = presented("mcp", presentMcp, done(args, text, {}, true));
-				expect(texts(row.summary)).toBe(id === "docs" ? "Close failed" : "MCP disconnect failed");
-				expect(texts(row.body)).toContain(text);
+		it("says where truncated output is, collapsed and expanded", () => {
+			const truncation = { truncated: true };
+			for (const [stored, where] of [
+				[{ cache: { id: "mcpout_1" } }, "Use read_cache with cacheId mcpout_1."],
+				[{ cacheUnavailable: true }, "Cache unavailable."],
+			] as const) {
+				const card = gateway(call, { content: "Part", truncation, ...stored }, { label: "Part" });
+				const warning = `Tool output was truncated. ${where}`;
+				expect(texts(card.summary)).toBe(`Part\n${warning}`);
+				expect(texts(card.body)).toContain(warning);
 			}
 		});
 
-		it.each([call, search])("expands the final $action error even after a hook replaces it", (args) => {
-			const content = "[ERROR] No simulator selected\nSpecify the device ID";
-			const result = { action: args.action, content, isError: true };
-			const failed = gateway(args, result);
-			expect(texts(failed.summary)).toBe("[ERROR] No simulator selected");
-			expect(texts(failed.body)).toContain(content);
-			const replacement = "{hook} Device missing\nChoose another device";
-			const replaced = presented("mcp", presentMcp, done(args, replacement, { result }, true));
-			expect(texts(replaced.summary)).toBe("{hook} Device missing");
-			expect(texts(replaced.body)).toContain(replacement);
-			expect(texts(replaced.body)).not.toContain("No simulator");
-			const appended = done(args, JSON.stringify(result), { result }, true, [{ type: "text", text: "Hook note" }]);
-			const annotated = presented("mcp", presentMcp, appended);
-			expect(texts(annotated.body)).toContain(`${content}\nHook note`);
-			expect(texts(annotated.body)).not.toContain('"action"');
-		});
-
-		it.each([
-			{
-				content: 'Structured content:\n{"error":{"message":"Missing device"}}',
-				isError: true,
-				message: "Missing device",
-			},
-			{ content: '{"message":"Ready"}', isError: false, message: "Ready" },
-			{ content: '{"items":[1,2]}', isError: false, message: "" },
-		])("previews $content separately from a hook annotation", ({ content, isError, message }) => {
-			const result = { ...call, content, isError };
-			const input = done(call, JSON.stringify(result), { result }, isError, [{ type: "text", text: "Hook note" }]);
-			const row = presented("mcp", presentMcp, input);
-			expect(texts(row.summary)).toBe(message);
-			expect(texts(row.body)).toContain(`${content.split("\n").at(-1)}\nHook note`);
-		});
-
-		it("unwraps only matching gateway blocks after remote sanitization and key reordering", () => {
-			const remote = createIrohRemoteProjectionSanitizer({ workspacePath: CWD });
-			for (const action of ["call", "read_resource", "get_prompt", "read_cache"]) {
-				const args = { action, ...build };
-				const cache = { id: "cache-id" };
-				const details = remote.sanitizeValue({ result: { action, content: "Ready", cache } });
-				const text = JSON.stringify({ cache, content: "Ready", action });
-				const row = presented(
-					"mcp",
-					presentMcp,
-					done(args, text, details),
-					PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
-				);
-				if (action === "call") expect(texts(row.summary)).toBe("Ready");
-				expect(texts(row.body)).toContain("Ready");
-				expect(texts(row.body)).not.toContain("cache-id");
-				const replacement = JSON.stringify({ cache: { id: "other" }, content: "Ready", action });
-				const changed = presented("mcp", presentMcp, done(args, replacement, details));
-				expect(texts(changed.body)).toContain(replacement);
-			}
-		});
-
-		it("expands resource, prompt and cache content without the gateway envelope", () => {
-			const content = "[docs]\n\u001b[31mline two\u001b[0m";
-			for (const action of ["read_resource", "get_prompt", "read_cache"]) {
-				const row = gateway({ action, server: "docs" }, { action, content, cacheId: "cache-id" });
-				expect(row.summary).toBeUndefined();
-				expect(texts(row.body)).toBe("[docs]\nline two");
-			}
-			for (const value of [[{ item: 1 }], false, null, 0]) {
-				const row = gateway({ action: "read_cache" }, { pointer: "/items", value });
-				expect(plain(row.title)).toBe("Read cached MCP output");
-				expect(texts(row.body)).toBe(JSON.stringify(value));
-			}
-		});
-
-		it("identifies loaded prompts without previewing their messages or repeating the envelope", () => {
-			const content = "## user\n\nhi";
-			for (const prompt of ["summarize", `review  ${"x".repeat(130)}_diff`]) {
-				const args = { action: "get_prompt", server: "docs", prompt };
-				const row = gateway(args, { ...args, content });
-				expect(plain(row.title)).toBe("Loaded prompt from docs");
-				expect(row.summary).toBeUndefined();
-				expect(texts(row.body)).toContain(prompt);
-				expect(texts(row.body)).toContain(content);
-				expect(texts(row.body)).not.toContain('"action"');
-			}
-		});
-
-		it("keeps the requested prompt when truncation drops its name from the result", () => {
-			const args = { action: "get_prompt", server: "docs", prompt: "review  diff" };
-			const row = gateway(args, { action: args.action, content: "hi", truncation: { truncated: true } });
-			expect(texts(row.body)).toContain(args.prompt);
-			expect(texts(row.body)).toContain("hi");
-			expect(texts(row.summary)).toMatch(/truncated/i);
-		});
-
-		it("shows cache page ranges and continuation alongside the returned bytes or rows", () => {
-			const args = { action: "read_cache" };
-			const bytes = gateway(args, { startByte: 4, content: "漢", totalBytes: 11, nextCursor: "7" });
-			expect(texts(bytes.summary)).toContain("Bytes 5–7 of 11 · next cursor 7");
-			expect(texts(bytes.body)).toContain("Bytes 5–7 of 11 · next cursor 7");
-			expect(texts(bytes.body)).toContain("漢");
-			const rows = { pointer: "/items", totalItems: 120 };
-			const first = gateway(args, { ...rows, startOffset: 0, value: Array(20).fill(1), nextOffset: 20 });
-			expect(texts(first.summary)).toContain("Rows 1–20 of 120 · next offset 20");
-			const last = gateway(args, { ...rows, startOffset: 118, value: [119, 120] });
-			expect(texts(last.body)).toContain("Rows 119–120 of 120");
-			expect(texts(last.body)).not.toContain("next");
-			const empty = gateway(args, { ...rows, startOffset: 120, value: [] });
-			expect(texts(empty.body)).toContain("0 rows at offset 120 of 120");
-			expect(texts(empty.body)).toContain("[]");
-		});
-
-		it("uses readable names for arbitrary servers and keeps structured payloads out of the summary", () => {
-			const args = { action: "call", server: "docs", tool: "find_articles" };
-			const live = presented("mcp", presentMcp, running(args));
-			expect(plain(live.title)).toBe("Find articles");
-			expect(plain(live.activity)).toBe("docs");
-			const result = gateway(args, { content: 'Structured content:\n{"items":[1,2]}', cache: { id: "cache-id" } });
-			expect(result.summary).toBeUndefined();
-			expect(texts(result.body)).toContain("find_articles\nServer: docs");
-			expect(texts(result.body)).toContain('{"items":[1,2]}');
-			expect(texts(result.body)).not.toContain("cache-id");
-			const mixed = gateway(args, { content: '{"items":[3]}\n\nStructured content:\n{"count":1}' });
-			expect(mixed.summary).toBeUndefined();
-			expect(texts(mixed.body)).toContain('{"items":[3]}');
-			expect(texts(mixed.body)).toContain('{"count":1}');
-			const other = gateway({ ...call, server: "other" }, { content: '{"message":"Ready"}' });
-			expect(plain(other.title)).not.toContain("launched");
-			expect(texts(other.summary)).toBe("Ready");
-		});
-
-		it.each(["[1,2]\n[3,4]", "[true, false]\n[null]", '[{"name":"cut] here', '{"message":"partial",\n\n"code":'])(
-			"does not mistake truncated structured output for a log tag: %s",
-			(content) => {
-				const row = gateway(call, { content, truncation: { truncated: true } });
-				expect(texts(row.summary)).toBe("Tool output was truncated.");
-			},
-		);
-
-		it("fits long single-line output without losing the local result or previewing truncated JSON", () => {
-			const content = `{"items":["${"x".repeat(20_000)}"]}`;
-			const result = { ...call, content };
-			const local = presented("mcp", presentMcp, done(call, JSON.stringify(result), { result }));
-			expect(texts(local.body).includes(content)).toBe(true);
-			const remote = gateway(call, { ...result, content: content.slice(0, -3), truncation: { truncated: true } });
-			expect(texts(remote.summary)).toBe("Tool output was truncated.");
-			expect(texts(remote.body)).toContain("Tool output was truncated.");
-			expect(texts(remote.body)).toContain('{"items":');
-		});
-
-		it.each([20_000, 140_000])("keeps the start of a %i-byte structured result on remote rows", (size) => {
-			const content = `Structured content:\n{"rows":"${"x".repeat(size)}"}`;
-			const remote = gateway(call, { ...call, content });
-			expect(remote.summary).toBeUndefined();
-			expect(texts(remote.body)).toContain('{"rows":"xxx');
-			expect(texts(remote.body)).not.toContain('"action"');
-		});
-
-		it.each(["read_note", "read-note", `read_${"x".repeat(120)}_note`])(
-			"keeps the exact gateway tool %s available before completion",
-			(tool) => {
-				const args = { action: "call", server: "notes", tool };
-				const waiting = presented("mcp", presentMcp, pending(args, true));
-				const live = presented("mcp", presentMcp, running(args, "Reading", { progress: 1, total: 3 }));
-				for (const row of [waiting, live]) expect(texts(row.body)).toContain(tool);
-				expect(texts(live.body)).toContain("Reading 1/3");
-			},
-		);
-
-		it.each(["read_note", "read-note"])("identifies nested %s calls even with identical readable names", (tool) => {
-			const live = presented("mcp", presentMcp, running({ server: "notes", tool }));
-			expect(plain(live.title)).toBe("Read note");
-			expect(plain(live.activity)).toContain(`notes.${tool}`);
-		});
-
-		it("keeps the full nested tool name and current progress when the activity is shortened", () => {
-			const tool = `find_${"a".repeat(120)}_two`;
-			const live = presented("mcp", presentMcp, running({ server: "notes", tool }, "Looking up notes"));
-			expect(plain(live.activity)).toContain("…");
-			expect(texts(live.body)).toContain(tool);
-			expect(texts(live.body)).toContain("Looking up notes");
-		});
-
-		it.each(['{"phase":"Compiling"}', "[1]", '{"message":"still  running"}'])(
-			"treats progress %s as literal text with and without a total",
-			(message) => {
-				const text = `\u001b[32m${message}\u001b[0m`;
-				const live = presented("mcp", presentMcp, running(call, text, { progress: 1, total: 3 }));
-				expect(find(live.summary, "progress")).toMatchObject({ label: message });
-				const unknown = presented("mcp", presentMcp, running(build, text, { progress: 1 }));
-				expect(texts(unknown.summary)).toBe(message);
-			},
-		);
-
-		it("never splits a supplementary character in MCP progress or completed summaries", () => {
-			const prefix = "x".repeat(238);
-			const whole = `${prefix}\u{1d11e}`;
-			for (const [message, expected] of [
-				[whole, whole],
-				[`${whole}!`, `${prefix}…`],
-			]) {
-				const live = presented("mcp", presentMcp, running(call, message, { progress: 1, total: 3 }));
-				expect(find(live.summary, "progress")).toMatchObject({ label: expected });
-				expect(texts(presented("mcp", presentMcp, running(call, message)).summary)).toBe(expected);
-				for (const content of [message, JSON.stringify({ message })]) {
-					expect(texts(gateway(call, { content }).summary)).toBe(expected);
-				}
-			}
-		});
-
-		it("shows a running MCP server call's progress, and its message without a total", () => {
-			const args = { server: "gh", tool: "search" };
-			const live = presented("mcp", presentMcp, running(args, "[1/3] Compiling", { progress: 1, total: 3 }));
-			expect(plain(live.activity)).toBe("gh.search");
+		it("shows a running call's progress, and its message without a total", () => {
+			const live = presented("mcp", presentMcp, running(call, "[1/3] Compiling", { progress: 1, total: 3 }));
+			expect(plain(live.activity)).toBe("MobileBuildMCP · iOS Simulator");
 			expect(find(live.summary, "progress")).toMatchObject({
 				kind: "determinate",
 				value: 1,
 				max: 3,
 				label: "[1/3] Compiling",
 			});
-			const unknown = presented("mcp", presentMcp, running(args, "{step} working", { progress: 4 }));
+			const unknown = presented("mcp", presentMcp, running(call, "{step} working", { progress: 4 }));
 			expect(texts(unknown.summary)).toBe("{step} working");
+		});
+
+		it.each(['{"phase":"Compiling"}', "[1]", '{"message":"still  running"}'])(
+			"treats progress %s as literal text",
+			(message) => {
+				const live = presented("mcp", presentMcp, running(call, `\u001b[32m${message}\u001b[0m`));
+				expect(texts(live.summary)).toBe(message);
+			},
+		);
+
+		it.each(["read_note", "read-note", `read_${"x".repeat(120)}_note`])(
+			"names tool %s exactly while it runs, under a title of bounded length",
+			(tool) => {
+				for (const args of [
+					{ action: "call", server: "notes", tool },
+					{ server: "notes", tool },
+				]) {
+					for (const input of [pending(args, true), running(args, "Looking up")]) {
+						const live = presented("mcp", presentMcp, input);
+						expect(plain(live.title).length).toBeLessThanOrEqual(120);
+						expect(texts(live.body)).toContain(`Tool: ${tool}`);
+					}
+				}
+			},
+		);
+
+		it("names a nested call's tool beside its server, and keeps what it last reported when it ends", () => {
+			const args = { server: "notes", tool: "read-note" };
+			expect(plain(presented("mcp", presentMcp, running(args)).activity)).toBe("notes.read-note");
 			const ended = presented("mcp", presentMcp, done(args, "page 3"));
+			expect(plain(ended.title)).toBe("Read note · notes");
+			expect(ended.activity).toBeUndefined();
 			expect(texts(ended.summary)).toBe("page 3");
+			const failed = presented("mcp", presentMcp, done(args, "", undefined, true));
+			expect(failed.summary).toMatchObject([{ text: "MCP tool call failed", token: "error" }]);
+		});
+
+		it("never splits a supplementary character in progress", () => {
+			const whole = `${"x".repeat(238)}\u{1d11e}`;
+			for (const [message, expected] of [
+				[whole, whole],
+				[`${whole}!`, `${"x".repeat(238)}…`],
+			]) {
+				const live = presented("mcp", presentMcp, running(call, message, { progress: 1, total: 3 }));
+				expect(find(live.summary, "progress")).toMatchObject({ label: expected });
+				expect(texts(presented("mcp", presentMcp, running(call, message)).summary)).toBe(expected);
+			}
 		});
 	});
 

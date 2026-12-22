@@ -101,10 +101,21 @@ MCP 4 configured / 1 connected / 1 auth
 
 Tool rendering:
 
-- Gateway calls use readable titles. For example, `read_note` on `docs` shows `Read note` while running, `Read note · docs` on success, or `Failed: Read note` on failure. Expand the row to see the exact tool name and server.
+- Gateway calls use readable titles. For example, `read_note` on `docs` shows `Read note` while running, `Read note · docs` on success, or `Failed: Read note` on failure.
 - Search and describe calls render as compact discovery events.
-- Results default to a small summary with expandable details.
-- Truncation and sidecar/cache ids are visible.
+- Collapsed, a finished call shows at most one line about its result, plus a warning when output was truncated. The warning gives the cache id for `read_cache`, if the output could be stored.
+- Expanded, it shows the exact target and the complete result the model received, without terminal control characters. Only the [presentation size limit](extensions.md#tool-presentation) cuts it, and a cut ends in `…`.
+
+Each part of a finished call comes from one place:
+
+| Part | Source |
+|---|---|
+| Action and target | The call's arguments |
+| Success or failure | The final result's `isError` |
+| Counts, a search's only match, warnings, and the collapsed line | `details.summary`, which the gateway records and the model does not see |
+| Expanded result | The final result's text |
+
+If an extension's [`tool_result` hook](extensions.md#tool_result) removes `details.summary` or makes it invalid, the title uses only the arguments and the expanded result is still complete.
 
 ### Print, JSON, and RPC modes
 

@@ -1,0 +1,202 @@
+/**
+ * The rules an MCP card follows whatever the action: its expanded body holds
+ * the whole result text, and each part of the card has one source. Gateway
+ * results of every action are held to the first rule in mcp.test.ts; what
+ * titles say is in query-presenters.test.ts.
+ */
+
+import { PRESENTATION_MAX_SERIALIZED_BYTES, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import { summarizeMcpError } from "../src/core/mcp/result-summary.ts";
+import { createIrohRemoteProjectionSanitizer } from "../src/core/remote/iroh/sanitizer.ts";
+import { codeOf, expectCompleteBody, mcpCard, plainText } from "./utilities/mcp-card.ts";
+
+const call = { action: "call", server: "docs", tool: "read_note" };
+const bounds = [PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES, PRESENTATION_MAX_SERIALIZED_BYTES];
+
+function text(value: string) {
+	return { type: "text" as const, text: value };
+}
+
+// Escape sequences, C1 and bidi controls: what normalization strips, some of it with the text that follows.
+const awkward = fc.constantFrom("\u001b[31m", "\u001b]0;", "\u009b", "\u007f", "\u202e", "\u2066", "\r\n", "\t", "…");
+const string = fc.oneof(
+	fc.string({ unit: "binary", maxLength: 20 }),
+	fc.array(fc.oneof(awkward, fc.string({ maxLength: 5 })), { maxLength: 6 }).map((parts) => parts.join("")),
+);
+const key = fc.oneof(string, fc.constantFrom("content", "details", "result", "__proto__", "constructor", "0", "10"));
+const { value: json } = fc.letrec<{ value: unknown }>((tie) => ({
+	value: fc.oneof(
+		{ depthSize: "small" },
+		string,
+		fc.integer(),
+		fc.double({ noNaN: true, noDefaultInfinity: true }),
+		fc.boolean(),
+		fc.constant(null),
+		fc.array(tie("value"), { maxLength: 4 }),
+		fc.dictionary(key, tie("value"), { maxKeys: 4 }),
+	),
+}));
+
+describe("MCP card body", () => {
+	it("holds every field of any JSON object the gateway returns", () => {
+		fc.assert(
+			fc.property(
+				fc.dictionary(key, json, { maxKeys: 6 }),
+				fc.option(string, { nil: undefined }),
+				(fields, content) => {
+					const result = JSON.stringify(content === undefined ? fields : { ...fields, content });
+					expectCompleteBody(mcpCard(call, { content: [text(result)] }), result);
+				},
+			),
+		);
+	});
+
+	it.each([
+		'{"id":12345678901234567890}',
+		'{"a":1,"a":2}',
+		'{ "a": 1 }',
+		'{"message":"cut',
+		"[1,2]",
+		"[ERROR] No simulator selected\n  at line 2",
+	])("shows text it could not rewrite exactly as it is: %s", (value) => {
+		const card = mcpCard(call, { content: [text(value)] });
+		expect(codeOf(card.body, "output")).toBe(value);
+		expect(codeOf(card.body, "fields")).toBeUndefined();
+	});
+
+	it("shows every text block, in order", () => {
+		const result = JSON.stringify({ ...call, content: "Ready" });
+		const card = mcpCard(call, { content: [text(result), text("Hook note"), text('{"owner":"hook"}')] });
+		expectCompleteBody(card, result);
+		expect(codeOf(card.body, "output:1")).toBe("Hook note");
+		expect(JSON.parse(codeOf(card.body, "fields:2") ?? "")).toEqual({ owner: "hook" });
+		const keys = card.body?.map((node) => node.key);
+		expect(keys).toEqual(["target", "output", "fields", "output:1", "fields:2"]);
+	});
+
+	it("drops indentation before it drops data", () => {
+		const result = JSON.stringify({ action: "read_cache", value: Array.from({ length: 9_000 }, () => 1) });
+		const card = mcpCard({ action: "read_cache", cacheId: "mcpout_1" }, { content: [text(result)] });
+		expectCompleteBody(card, result);
+	});
+
+	it.each(bounds)("cuts a result over %i bytes visibly, keeping its start and its target", (maxBytes) => {
+		// The last is over what the normalizer reads of a paired device's presentation at all.
+		for (const size of [maxBytes, maxBytes * 2, maxBytes * 10]) {
+			for (const result of [
+				{ content: `Start ${"x".repeat(size)}`, status: "completed" },
+				{ content: `Start\n${"line\n".repeat(size / 5)}`, status: "completed" },
+				{ tools: Array.from({ length: size / 25 }, (_, index) => ({ name: `Start ${index}`, description: "x" })) },
+			]) {
+				const card = mcpCard(call, { content: [text(JSON.stringify(result))] }, maxBytes);
+				expect(plainText(card.title)).toBe("Read note · docs");
+				expect(codeOf(card.body, "target")).toBe("Server: docs\nTool: read_note");
+				const cut = codeOf(card.body, "content" in result ? "output" : "fields");
+				// Booleans, so a failure does not print the result.
+				expect([cut?.includes("Start"), cut?.endsWith("…")]).toEqual([true, true]);
+			}
+		}
+	});
+});
+
+describe("MCP card target", () => {
+	it("spells every identifier exactly, escaped when it would not show as it is", () => {
+		const args = {
+			action: "read_cache",
+			server: "docs ",
+			tool: "read\u202enote",
+			resourceUri: "file:///note",
+			prompt: "review\n diff",
+			cacheId: "mcpout_1",
+			pointer: "",
+		};
+		const card = mcpCard(args, { content: [] });
+		expect(codeOf(card.body, "target")).toBe(
+			[
+				'Server: "docs "',
+				'Tool: "read\\u202enote"',
+				"Resource: file:///note",
+				'Prompt: "review\\n diff"',
+				"Cache: mcpout_1",
+				'Pointer: ""',
+			].join("\n"),
+		);
+	});
+
+	it.each(bounds)("keeps the result readable beside identifiers over %i bytes", (maxBytes) => {
+		const args = { ...call, tool: `read_${"x".repeat(maxBytes * 2)}` };
+		const card = mcpCard(args, { content: [text('{"content":"Tool unavailable"}')], isError: true }, maxBytes);
+		expect(plainText(card.title)).toMatch(/^Failed: Read x+…$/);
+		expect(codeOf(card.body, "target")).toBe("Server: docs\n…");
+		expect(codeOf(card.body, "output")).toBe("Tool unavailable");
+	});
+});
+
+describe("MCP card sources", () => {
+	const original = JSON.stringify({ ...call, status: "completed", risk: "read", content: "Note text" });
+	const details = { result: JSON.parse(original), summary: { label: "Note text", risk: "read" } };
+	// Facts about another call, which only the collapsed line and access can show.
+	const unrelated = { result: { server: "archive", tool: "delete" }, summary: { label: "Deleted", risk: "write" } };
+
+	it.each([
+		{ hook: "nothing", collapsed: "Note text" },
+		{ hook: "content", content: "Rewritten", collapsed: "Note text" },
+		{ hook: "details, without a summary", details: { owner: "hook" }, collapsed: undefined },
+		{
+			hook: "details, with an invalid summary",
+			details: { summary: { label: "Bad", count: "1" } },
+			collapsed: undefined,
+		},
+		{
+			hook: "details, with an unknown fact",
+			details: { summary: { label: "Bad", extra: true } },
+			collapsed: undefined,
+		},
+		{ hook: "details, with other facts", details: unrelated, collapsed: "Deleted" },
+		{ hook: "both", content: "Rewritten", details: { owner: "hook" }, collapsed: undefined },
+	])("keep the target and the final text when a hook replaces $hook", ({ content, details: replaced, collapsed }) => {
+		for (const isError of [false, true]) {
+			const card = mcpCard(call, { content: [text(content ?? original)], details: replaced ?? details, isError });
+			expect(plainText(card.title)).toBe(isError ? "Failed: Read note" : "Read note · docs");
+			expect(codeOf(card.body, "target")).toBe("Server: docs\nTool: read_note");
+			if (content === undefined) expectCompleteBody(card, original);
+			else expect(codeOf(card.body, "output")).toBe(content);
+			const line = collapsed ?? (isError ? "MCP tool call failed" : undefined);
+			expect(card.summary ?? []).toEqual(
+				line === undefined ? [] : [expect.objectContaining({ text: line, token: isError ? "error" : "muted" })],
+			);
+		}
+	});
+
+	it("shows results recorded before summaries were with what their arguments say", () => {
+		const args = { action: "list_tools", server: "docs" };
+		const result = JSON.stringify({ ...args, tools: [{ name: "read_note" }], total: 1 });
+		const card = mcpCard(args, { content: [text(result)], details: { result: JSON.parse(result) } });
+		expect(plainText(card.title)).toBe("Listed tools from docs");
+		expect(card.summary).toBeUndefined();
+		expectCompleteBody(card, result);
+	});
+
+	it("sends a paired device no part of a host path the collapsed line was cut in", () => {
+		const root = "/Users/someone/private-client/workspace";
+		const sanitizer = createIrohRemoteProjectionSanitizer({ workspacePath: root });
+		// Every place the cut can fall in the path, and a little around it.
+		for (let start = 239 - root.length - 2; start <= 241; start++) {
+			const message = `${"x".repeat(start - 1)} ${root}/note.md is missing`;
+			const failure = JSON.stringify({ action: "call", isError: true, content: message });
+			const result = { content: [text(failure)], details: { summary: summarizeMcpError(message) } };
+			const card = mcpCard(
+				call,
+				{ ...(sanitizer.sanitizeValue(result) as typeof result), isError: true },
+				PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
+			);
+			expect(JSON.stringify(card)).not.toMatch(/\/U(?:s|…)/);
+			expect(card.summary).toEqual([
+				expect.objectContaining({ text: expect.stringMatching(/^x+/), token: "error" }),
+			]);
+			expect(codeOf(card.body, "output")).toBe(`${"x".repeat(start - 1)} /workspace/note.md is missing`);
+		}
+	});
+});

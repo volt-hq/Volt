@@ -389,6 +389,8 @@ export interface McpGatewayExecutionContext {
 	restrictedTrustedRead?: boolean;
 	/** Host-owned resolver for model-facing discovery hints, only for tools the active `run_code` can call. */
 	codeModeBinding?: (server: string, tool: string) => string | undefined;
+	/** Host-owned observer of a `call` action's result as the server sent it, before it becomes one bounded text. */
+	onCallResult?: (result: CallToolResult) => void;
 	/** The `run_code` call whose script made the call; set only for a code mode script's nested call. */
 	parentToolCallId?: string;
 }
