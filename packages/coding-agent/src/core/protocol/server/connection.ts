@@ -271,6 +271,8 @@ export interface ProtocolConnection {
 	readonly closed: Promise<void>;
 	/** The conversation the client is on, if any. */
 	readonly conversation: HostedConversation | undefined;
+	/** Whether the open connection shows `conversation`: the one the client is on, or one it subscribes to, such as a subagent's. */
+	observes(conversation: HostedConversation): boolean;
 	/** Tell the client to refetch a catalog. */
 	changed(catalog: KnownCatalogName): void;
 	/** End every subscription with `ended{shutdown}`, then the connection with `fatal{host_shutdown}`. */
@@ -1804,6 +1806,15 @@ export function serveHostConnection(
 		closed: closed.promise,
 		get conversation() {
 			return home;
+		},
+		observes(conversation) {
+			if (closing) return false;
+			return (
+				conversation === home ||
+				[...subscriptions.values()].some(
+					(subscription) => subscription.conversation === conversation && !subscription.isEnded,
+				)
+			);
 		},
 		changed(catalog) {
 			write({ type: "changed", catalog });
