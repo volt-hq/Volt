@@ -430,3 +430,54 @@ Run on macOS with Go 1.27.5 and govulncheck v1.9.0.
 - The service builds for `linux/amd64` with Go 1.27.5 and `x/net` v0.64.0, and the registry serves the pinned digest for `golang:1.27.5-bookworm`.
 
 Not verified: a container build of the new image, and the broker against live Firestore, KMS, App Check and Cloud SQL. That needs the canary deployment. The running canary and production revisions keep the Go they were built with until they are redeployed.
+
+## Recheck 2026-12-22
+
+The recheck scheduled for 2027-01-04, done early for [#1473](https://github.com/volt-hq/Volt/issues/1473) on `1a01e9ea6` because the [2026-12-22 scheduled run](https://github.com/volt-hq/Volt/actions/runs/51092994083) reported new npm findings. **No npm graph reports an advisory after it.** The Zod row was merged earlier the same day in [#1479](https://github.com/volt-hq/Volt/pull/1479). No deployment or publication was performed.
+
+### Updates taken
+
+| Package | Before | After | Graphs | Advisories no longer reported |
+| --- | --- | --- | --- | --- |
+| `semver` (direct pin) | 7.8.0 | 7.8.6 | root, shrinkwrap | [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6) |
+| `semver` (through `sharp` and `jsonwebtoken`) | 7.8.5 | 7.8.6 | site, Firebase functions | [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6) |
+| `semver` (under a development-only `execa` 1.0.0) | 5.7.2 | 5.7.3 | root | [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6) |
+| `vite` (through `vitest`, development only) | 7.3.7 | 7.3.8 | root | [GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7) |
+| `parse5` (through `hast-util-from-html` 2.0.3 → 2.1.0 and `hast-util-raw` 9.1.0 → 9.2.2) | 7.3.0 | 8.1.1 | site | [GHSA-wp8c-jm64-5g84](https://github.com/advisories/GHSA-wp8c-jm64-5g84) |
+| `css-what` (through `svgo`, new parent-scoped override) | 7.0.0 | 8.1.0 | site | [GHSA-4x64-245j-54h4](https://github.com/advisories/GHSA-4x64-245j-54h4), [GHSA-2xp8-p559-r942](https://github.com/advisories/GHSA-2xp8-p559-r942), [GHSA-9j36-46c5-8qff](https://github.com/advisories/GHSA-9j36-46c5-8qff) |
+| `zod` (through `@anthropic-ai/sandbox-runtime` 0.0.26 → 0.0.84, new parent-scoped override) | 3.25.76 | 4.6.7 | root, sandbox standalone | [GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5) |
+
+- **The released v0.9.5 pins `semver` 7.8.0.** It is the only one of these that users install with Volt. The fix reaches them with the next release.
+- **`vite` stays on 7.x.** `vitest` also accepts 8.x, and `npm update` takes it there, which replaces Rollup with Rolldown. The advisory does not need that.
+- **The `css-what` override is temporary.** `svgo` 4.1.0, the latest release, needs `css-what ^7`, and no 7.x is patched. Version 8 keeps the functions and token format that `svgo` and `css-select` use, drops the CommonJS build and needs Node 20.19. Drop the override when `svgo` moves to 8.x.
+- **The Zod override is temporary too.** Drop it when `@anthropic-ai/sandbox-runtime` moves to Zod 4.
+- **`parse5` 8.1.1 also moves `entities` from 6.0.1 to 9.0.0** in the site. No other lock entry changes.
+
+No update adds an install script, and the repository `.npmrc` (`min-release-age=2`) applied to the site resolution. The three root entries and the Firebase entry were set to their exact versions from registry metadata, and `npm install --package-lock-only` left the root lock as it was.
+
+### npm results
+
+"Before" is `node scripts/audit-dependencies.mjs` on `1a01e9ea6`, which already has the Zod change. "After" is the same command on this change, exit 0.
+
+| Graph | Before | After |
+| --- | --- | --- |
+| Root workspaces | 2 (1 critical, 1 moderate) | 0 |
+| Shipped shrinkwrap | 1 moderate | 0 |
+| Site | 10 (3 high, 7 moderate) | 0 |
+| Firebase functions | 1 moderate | 0 |
+| Sandbox, Gondolin, with-deps, custom-provider-anthropic standalone | 0 | 0 |
+
+### Verification
+
+Run on macOS with Node 26.4.0.
+
+- `node scripts/generate-coding-agent-shrinkwrap.mjs`, then `--check`: passed, **278 packages, including 11 platform entries**.
+- `semver`: the `package-manager` and `version-check` tests, which cover its two callers, passed (**151**), run through `vitest` with `vite` 7.3.8.
+- Site: `npm ci --ignore-scripts`, `npm run build` (44 pages, 12 tests) and `npm run check` passed. The built site is byte-for-byte the one built before the update.
+- `css-what`: the site does not turn on `svgo`, so it was also run directly. With 7.0.0 and with 8.1.0, `svgo` 4.1.0 gave the same output for 6 SVG files and 18 style selectors under 3 configurations each.
+- Firebase functions, from an isolated copy: `npm ci --ignore-scripts`, `npm run check` and the **68** function tests passed.
+- `npm run check` and `npm run check:release-security`: passed.
+
+Not verified: the deployed Firebase function, which keeps the `semver` it was deployed with until it is deployed again. Reachability was read from the code for [#1473](https://github.com/volt-hq/Volt/issues/1473) and not tested.
+
+Recheck when the scheduled audit fails. It has no known findings left, so a failure now means a new one.
