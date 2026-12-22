@@ -6,7 +6,7 @@ import {
 	McpResultSummarySchema,
 	summarizeMcpError,
 	summarizeMcpResult,
-	withMcpTruncation,
+	withMcpBounds,
 } from "../src/core/mcp/result-summary.ts";
 import type { McpGatewayInput } from "../src/core/mcp/types.ts";
 
@@ -17,12 +17,13 @@ function summarize(action: McpGatewayInput["action"], result: Record<string, unk
 }
 
 describe("MCP result summaries", () => {
+	const metadataHash = "sha256:1";
 	const match = { server: "docs", tool: "read_note", title: "Read note", summary: "Reads a note.", risk: "read" };
 
-	it("identifies a search's only match, and counts matches otherwise", () => {
+	it("identifies the single match a search returned, and counts matches otherwise", () => {
 		expect(summarize("search", { matches: [match] })).toEqual({
 			count: 1,
-			match: { server: "docs", tool: "read_note", title: "Read note", description: "Reads a note." },
+			match: { server: "docs", tool: "read_note", title: "Read note" },
 			risk: "read",
 		});
 		expect(summarize("search", { matches: [match, match] })).toEqual({ count: 2 });
@@ -44,7 +45,7 @@ describe("MCP result summaries", () => {
 	});
 
 	it("counts a whole tool catalog, but only the page of catalogs without a total", () => {
-		expect(summarize("list_tools", { tools: [{}], total: 42, nextCursor: "next" })).toEqual({
+		expect(summarize("list_tools", { tools: [{}], total: 42, metadataHash, nextCursor: "next" })).toEqual({
 			count: 42,
 			more: true,
 		});
@@ -56,8 +57,12 @@ describe("MCP result summaries", () => {
 		expect(summarize("list_servers", { servers: [{}, {}] })).toEqual({ count: 2 });
 	});
 
-	it("reports a stale catalog, and an entry too large to return with where it was stored", () => {
+	it("reports a missing or stale catalog, and an entry too large to return with where it was stored", () => {
 		expect(summarize("list_tools", { tools: [], total: 0, stale: true })).toEqual({
+			incomplete: true,
+			label: "This server's tool catalog is unavailable. Connect to the server to load it.",
+		});
+		expect(summarize("list_tools", { tools: [], total: 0, stale: true, metadataHash })).toEqual({
 			count: 0,
 			incomplete: true,
 			label: "This tool catalog may be out of date.",
@@ -67,6 +72,7 @@ describe("MCP result summaries", () => {
 				tools: [],
 				total: 1,
 				stale: false,
+				metadataHash,
 				oversizedEntry: true,
 				cache: { id: "mcpout_1" },
 			}),
@@ -115,14 +121,14 @@ describe("MCP result summaries", () => {
 		).toEqual({ label: "Close failed" });
 	});
 
-	it("says when a cache read needs a narrower selection or has more", () => {
+	it("says when a cache read needs a narrower selection, or has more once bounded", () => {
 		expect(summarize("read_cache", { selectionRequired: true, message: "Choose a pointer." })).toEqual({
 			incomplete: true,
 			label: "Choose a pointer.",
 		});
-		expect(summarize("read_cache", { content: "a", nextCursor: "1" })).toEqual({ more: true });
-		expect(summarize("read_cache", { value: [1], nextOffset: 1 })).toEqual({ more: true });
-		expect(summarize("read_cache", { content: "a" })).toEqual({});
+		expect(withMcpBounds({}, { action: "read_cache", content: "a", nextCursor: "1" })).toEqual({ more: true });
+		expect(withMcpBounds({}, { action: "read_cache", value: [1], nextOffset: 1 })).toEqual({ more: true });
+		expect(withMcpBounds({}, { action: "read_cache", content: "a" })).toEqual({});
 	});
 
 	it("takes an error's first visible line, cut without splitting a character", () => {
@@ -161,11 +167,11 @@ describe("MCP result summaries", () => {
 
 	it("adds truncation and where the full output is, when it was stored", () => {
 		const truncation = { truncated: true };
-		expect(withMcpTruncation({ risk: "read" }, { content: "a" })).toEqual({ risk: "read" });
-		expect(withMcpTruncation({ risk: "read" }, { truncation, cache: { id: "mcpout_1" } })).toEqual({
+		expect(withMcpBounds({ risk: "read" }, { content: "a" })).toEqual({ risk: "read" });
+		expect(withMcpBounds({ risk: "read" }, { truncation, cache: { id: "mcpout_1" } })).toEqual({
 			risk: "read",
 			truncated: { cacheId: "mcpout_1" },
 		});
-		expect(withMcpTruncation({}, { truncation, cacheUnavailable: true })).toEqual({ truncated: {} });
+		expect(withMcpBounds({}, { truncation, cacheUnavailable: true })).toEqual({ truncated: {} });
 	});
 });

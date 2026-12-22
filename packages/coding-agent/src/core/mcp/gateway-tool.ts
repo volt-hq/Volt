@@ -10,7 +10,7 @@ import {
 	type McpResultSummary,
 	summarizeMcpError,
 	summarizeMcpResult,
-	withMcpTruncation,
+	withMcpBounds,
 } from "./result-summary.ts";
 import type { McpGatewayExecutionContext, McpGatewayInput } from "./types.ts";
 
@@ -153,7 +153,7 @@ export function createMcpToolDefinition(
 					content: [{ type: "text", text: failure.text }],
 					details: {
 						result: failure.result,
-						summary: withMcpTruncation(summarizeMcpError(message), failure.result),
+						summary: withMcpBounds(summarizeMcpError(message), failure.result),
 					},
 					isError: true,
 				};
@@ -168,7 +168,7 @@ export function createMcpToolDefinition(
 			const formatted = options.manager.formatGatewayResult(params.action, result);
 			return {
 				content: [{ type: "text", text: formatted.text }],
-				details: { result: formatted.result, summary: withMcpTruncation(summary, formatted.result) },
+				details: { result: formatted.result, summary: withMcpBounds(summary, formatted.result) },
 				...(closeFailure || isFailedGatewayCall(result) ? { isError: true } : {}),
 			};
 		},

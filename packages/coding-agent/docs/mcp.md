@@ -104,7 +104,7 @@ Tool rendering:
 - Gateway calls use readable titles. For example, `read_note` on `docs` shows `Read note` while running, `Read note · docs` on success, or `Failed: Read note` on failure.
 - Search and describe calls render as compact discovery events.
 - Collapsed, a finished call shows at most one line about its result, plus a warning when output was truncated. The warning gives the cache id for `read_cache`, if the output could be stored.
-- Expanded, it shows the exact target and the complete result the model received, without terminal control characters. Only the [presentation size limit](extensions.md#tool-presentation) cuts it, and a cut ends in `…`.
+- Expanded, it shows the exact target and the complete result the model received. Terminal colors are removed, and text inside other control sequences, such as window titles, stays visible. Only the [presentation size limit](extensions.md#tool-presentation) cuts it, and a cut ends in `…`.
 
 Each part of a finished call comes from one place:
 
@@ -112,10 +112,12 @@ Each part of a finished call comes from one place:
 |---|---|
 | Action and target | The call's arguments |
 | Success or failure | The final result's `isError` |
-| Counts, a search's only match, warnings, and the collapsed line | `details.summary`, which the gateway records and the model does not see |
+| Counts, a single returned match, warnings, and the collapsed line | `details.summary`, which the gateway records and the model does not see |
 | Expanded result | The final result's text |
 
-If an extension's [`tool_result` hook](extensions.md#tool_result) removes `details.summary` or makes it invalid, the title uses only the arguments and the expanded result is still complete.
+A search that returns a single match names it in the title. Other tools may match too: a search returns at most `limit` matches.
+
+The gateway records no summary for a call that is blocked, cancelled, or invalid, and an extension's [`tool_result` hook](extensions.md#tool_result) can remove a summary or make it invalid. The title then uses only the arguments, a failed call shows the first line of its error text (unless that text is JSON), and the expanded result is still complete.
 
 ### Print, JSON, and RPC modes
 

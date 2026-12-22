@@ -7,7 +7,7 @@ import {
 } from "@hansjm10/volt-protocol";
 import { describe, expect, it } from "vitest";
 import { lspOperationMetadata, lspResult } from "../src/core/lsp/outcome.ts";
-import { summarizeMcpResult, withMcpTruncation } from "../src/core/mcp/result-summary.ts";
+import { summarizeMcpResult, withMcpBounds } from "../src/core/mcp/result-summary.ts";
 import type { McpGatewayInput } from "../src/core/mcp/types.ts";
 import { createFindToolDefinition } from "../src/core/tools/find.ts";
 import { createGrepToolDefinition } from "../src/core/tools/grep.ts";
@@ -547,16 +547,18 @@ describe("built-in query tool presenters", () => {
 	describe("mcp", () => {
 		const build = { server: "mobilebuildmcp", tool: "build_run_sim" };
 		const call = { action: "call" as const, ...build };
+		const metadataHash = "sha256:1";
 		const match = { ...build, title: build.tool, summary: "Build and launch on iOS Simulator.", risk: "write" };
 
-		/** The card of `result` with the facts the gateway records about it. */
+		/** The card of a result with `fields`, and the facts the gateway records about it. */
 		function gateway(
 			args: Record<string, unknown> & { action: McpGatewayInput["action"] },
-			result: Record<string, unknown>,
+			fields: Record<string, unknown>,
 			options: { label?: string; isError?: boolean } = {},
 		): ToolPresentation {
 			const { label, isError } = options;
-			const summary = withMcpTruncation(
+			const result = { action: args.action, ...fields };
+			const summary = withMcpBounds(
 				{ ...summarizeMcpResult(args.action, result), ...(label === undefined ? {} : { label }) },
 				result,
 			);
@@ -582,7 +584,12 @@ describe("built-in query tool presenters", () => {
 			[{ action: "list_servers" }, { servers: [{}] }, "Listing MCP servers", "Found 1 MCP server"],
 			[{ action: "describe", tool: "readNote" }, {}, "Inspecting tool: read Note", "Inspected tool: read Note"],
 			[{ action: "describe", ...build }, {}, "Inspecting simulator build tool", "Inspected simulator build tool"],
-			[{ action: "list_tools" }, { tools: [{}], total: 42 }, "Listing tools from docs", "Found 42 tools from docs"],
+			[
+				{ action: "list_tools" },
+				{ tools: [{}], total: 42, metadataHash },
+				"Listing tools from docs",
+				"Found 42 tools from docs",
+			],
 			[
 				{ action: "list_resources" },
 				{ resources: [{}], nextCursor: "next" },
@@ -613,13 +620,13 @@ describe("built-in query tool presenters", () => {
 			expect(card.showsDuration).toBe(true);
 		});
 
-		it("says what a search found, and leads its expansion with an only match", () => {
+		it("says what a search found, and leads its expansion with a single match", () => {
 			const search = { action: "search", query: "build" } as const;
 			const found = gateway(search, { matches: [match] });
 			expect(plain(found.title)).toBe("Found simulator build tool");
 			expect(found.summary).toBeUndefined();
 			expect(texts(found.body)).toMatch(
-				/^Search: build\nServer: mobilebuildmcp\nTool: build_run_sim\nBuild and launch on iOS Simulator\.\nAccess: Write\n/,
+				/^Search: build\nServer: mobilebuildmcp\nTool: build_run_sim\nAccess: Write\n\{/,
 			);
 			const other = { ...match, server: "docs", title: "Read note" };
 			expect(plain(gateway(search, { matches: [other] }).title)).toBe("Found tool: Read note");
@@ -677,9 +684,15 @@ describe("built-in query tool presenters", () => {
 			],
 			[
 				{ action: "list_tools", server: "docs" },
-				{ tools: [], total: 0, stale: true },
+				{ tools: [], total: 0, stale: true, metadataHash },
 				"Found 0 tools from docs",
 				"This tool catalog may be out of date.",
+			],
+			[
+				{ action: "list_tools", server: "docs" },
+				{ tools: [], total: 0, stale: true },
+				"Tool list unavailable for docs",
+				"This server's tool catalog is unavailable. Connect to the server to load it.",
 			],
 			[
 				{ action: "status" },

@@ -7,7 +7,7 @@
  * - success or failure: the final result's `isError`;
  * - counts and the collapsed line: `details.summary`, which the gateway
  *   records (../mcp/result-summary.ts). Without a valid one, the title says
- *   only what the arguments do;
+ *   only what the arguments do, and a failure is told in its own words;
  * - the expanded body: the final result text, complete. A client may have no
  *   other view of it (the terminal has none), so nothing is picked from it
  *   or left out: only the presentation's size bound cuts it.
@@ -76,12 +76,25 @@ function toolLabel(server: string, tool: unknown, title?: unknown): { simulatorB
 // The expanded body
 // ============================================================================
 
+function escaped(control: string): string {
+	return `\\u${control.charCodeAt(0).toString(16).padStart(4, "0")}`;
+}
+
 /** JSON escapes C0 itself. Escape the other controls too, or normalization strips them and what they introduce. */
 function escapeControls(json: string): string {
-	return json.replace(
-		/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g,
-		(char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-	);
+	return json.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, escaped);
+}
+
+/** What starts a control string (OSC, DCS, SOS, PM or APC), such as a window title or a link: an escape or C1 control. */
+const CONTROL_STRING_START = /(\u001b(?=[\]PX^_])|[\u0090\u0098\u009d-\u009f])/;
+
+/**
+ * Output text without its colors and other controls. A control string carries text, and all that follows when it has
+ * no end, which stripping would drop unmarked: its start is written out instead, so that text stays.
+ */
+function readableText(text: string): string {
+	const parts = text.split(CONTROL_STRING_START);
+	return parts.map((part, index) => (index % 2 === 0 ? stripTerminalControls(part) : escaped(part))).join("");
 }
 
 /** An identifier as it is, or as a JSON string when it would not show as it is. */
@@ -109,6 +122,10 @@ function targetNodes(args: Args): UiNode[] {
 	return lines.length === 0 ? [] : [{ type: "code", key: "target", code: lines.join("\n") }];
 }
 
+function textBlocks(input: ToolPresentInput): string[] {
+	return (input.result?.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
+}
+
 /** `text` as a JSON object, when writing it out again gives the same text: nothing is lost by reformatting it. */
 function losslessObject(text: string): Record<string, unknown> | undefined {
 	if (!text.startsWith("{")) return undefined;
@@ -124,12 +141,15 @@ function losslessObject(text: string): Record<string, unknown> | undefined {
 function outputNodes(text: string, index: number, indent: number | undefined): UiNode[] {
 	const suffix = index === 0 ? "" : `:${index}`;
 	const object = losslessObject(text);
-	if (object === undefined) return text === "" ? [] : [{ type: "code", key: `output${suffix}`, code: text }];
+	if (object === undefined) {
+		return text === "" ? [] : [{ type: "code", key: `output${suffix}`, code: readableText(text) }];
+	}
 	const { content, ...fields } = object;
+	const output = typeof content === "string" ? readableText(content) : "";
 	// Content that shows nothing on its own stays with the fields, where it is visible.
-	const readable = typeof content === "string" && stripTerminalControls(content).trim() !== "";
+	const readable = output.trim() !== "";
 	const rest = readable ? fields : object;
-	const nodes: UiNode[] = readable ? [{ type: "code", key: `output${suffix}`, code: content }] : [];
+	const nodes: UiNode[] = readable ? [{ type: "code", key: `output${suffix}`, code: output }] : [];
 	if (!readable || Object.keys(rest).length > 0) {
 		const code = escapeControls(JSON.stringify(rest, null, indent));
 		nodes.push({ type: "code", key: `fields${suffix}`, language: "json", code });
@@ -148,17 +168,14 @@ function finishedCard(
 	facts: McpResultSummary | undefined,
 ): ToolPresentation {
 	const lead = targetNodes(target);
-	const description = literal(facts?.match?.description, 300);
-	if (description) lead.push(textNode("description", description, "muted"));
 	if (facts?.risk) {
 		lead.push({ type: "keyValue", key: "access", items: [{ label: "Access", value: capitalized(facts.risk) }] });
 	}
 	lead.push(...warningNodes(input, facts));
-	const texts = (input.result?.content ?? []).flatMap((block) => (block.type === "text" ? [block.text] : []));
 	const card = (indent?: number): ToolPresentation =>
 		presentationOf(title, {
 			summary: collapsedNodes(input, facts),
-			body: [...lead, ...texts.flatMap((text, index) => outputNodes(text, index, indent))],
+			body: [...lead, ...textBlocks(input).flatMap((text, index) => outputNodes(text, index, indent))],
 			showsDuration: true,
 		});
 	const indented = card(2);
@@ -178,9 +195,25 @@ function recordedFacts(input: ToolPresentInput): McpResultSummary | undefined {
 	return isRecord(details) && Check(McpResultSummarySchema, details.summary) ? details.summary : undefined;
 }
 
+/**
+ * The first line of a failure the gateway recorded nothing about: the agent loop's, for a call that was blocked,
+ * cancelled or invalid, or a hook's. A gateway result without facts is data, which has no such line.
+ */
+function unrecordedFailure(input: ToolPresentInput): string {
+	const blocks = textBlocks(input).map((block) => stripTerminalControls(block).trim());
+	const text = blocks.find((block) => block !== "") ?? "";
+	try {
+		if (typeof JSON.parse(text) === "object") return "";
+	} catch {
+		// Words, including those that start with a bracket.
+	}
+	return text.split("\n", 1)[0];
+}
+
 /** The line a finished call shows collapsed, and what its result lacks. */
 function collapsedNodes(input: ToolPresentInput, facts: McpResultSummary | undefined): UiNode[] {
-	const label = literal(facts?.label, MESSAGE_MAX_CHARS);
+	const failure = facts === undefined && isFailed(input) ? unrecordedFailure(input) : undefined;
+	const label = literal(facts?.label ?? failure, MESSAGE_MAX_CHARS);
 	const warnings = warningNodes(input, facts);
 	if (isFailed(input)) {
 		const generic = input.args.action === "call" ? "MCP tool call failed" : "MCP request failed";
@@ -218,6 +251,8 @@ function searchTitle(args: Args, facts: McpResultSummary | undefined): UiNodeSty
 
 function listTitle(noun: string, server: string, done: boolean, facts: McpResultSummary | undefined) {
 	const target = server || "…";
+	if (facts?.incomplete && facts.count === undefined)
+		return titleOf(`${capitalized(noun)} list unavailable for`, target);
 	if (!done || facts?.count === undefined) {
 		return titleOf(`${done ? "Listed" : "Listing"} ${noun}s from`, target);
 	}
@@ -360,7 +395,7 @@ export const presentMcp: ToolPresenter = (input) => {
 	const target = global ? { ...args, server: undefined } : args;
 	if (args.action === "call") return finishedCard(callTitle(input, server), input, target, facts);
 	if (isFailed(input)) return finishedCard(failureTitle(args, server), input, target, facts);
-	// A search's only match is what the card is about.
+	// A search that returned one match is about that match.
 	const match = facts?.match ? { server: facts.match.server, tool: facts.match.tool } : {};
 	return finishedCard(actionTitle(args, server, true, facts), input, { ...target, ...match }, facts);
 };

@@ -23,17 +23,15 @@ export const McpResultSummarySchema = Type.Object(
 		label: Type.Optional(Type.String()),
 		/** The action returned without everything it was asked for; `label` says what is missing. */
 		incomplete: Type.Optional(Type.Literal(true)),
-		/** Matches returned, servers, or catalog entries: all a `list_tools` catalog has, or those on the page. */
+		/**
+		 * Matches returned, servers, or catalog entries: all a `list_tools` catalog has, or those on the page. None when
+		 * there is no catalog to count.
+		 */
 		count: Type.Optional(Type.Integer({ minimum: 0 })),
 		/** Matches were omitted, or another page follows. */
 		more: Type.Optional(Type.Literal(true)),
-		/** The only match of a search that omitted none. */
-		match: Type.Optional(
-			Type.Object(
-				{ server: Type.String(), tool: Type.String(), title: Type.String(), description: Type.String() },
-				closed,
-			),
-		),
+		/** The match, when a search returned exactly one and dropped none to fit its budget. Its limit may hide others. */
+		match: Type.Optional(Type.Object({ server: Type.String(), tool: Type.String(), title: Type.String() }, closed)),
 		/** The access of the called or described tool, or of `match`. */
 		risk: Type.Optional(
 			Type.Union([
@@ -108,8 +106,8 @@ export function summarizeMcpResult(action: McpGatewayInput["action"], result: un
 			const matches = list(result.matches) as McpSearchMatch[];
 			count(matches, result.moreMatches === true);
 			if (matches.length === 1 && !summary.more) {
-				const { server, tool, title, summary: description, risk } = matches[0];
-				summary.match = { server, tool, title, description };
+				const { server, tool, title, risk } = matches[0];
+				summary.match = { server, tool, title };
 				summary.risk = risk;
 			}
 			const coverage = isRecord(result.coverage) ? result.coverage : {};
@@ -140,6 +138,11 @@ export function summarizeMcpResult(action: McpGatewayInput["action"], result: un
 			count(result.servers);
 			break;
 		case "list_tools":
+			// Only a loaded catalog has a hash. Without one, the server's tools are unknown, not none.
+			if (result.metadataHash === undefined) {
+				gaps.push("This server's tool catalog is unavailable. Connect to the server to load it.");
+				break;
+			}
 			count(result.tools);
 			if (typeof result.total === "number") summary.count = result.total;
 			if (result.oversizedEntry === true) {
@@ -161,7 +164,6 @@ export function summarizeMcpResult(action: McpGatewayInput["action"], result: un
 			if (typeof server.enabled === "boolean") summary.enabled = server.enabled;
 			break;
 		case "read_cache":
-			if (result.nextCursor !== undefined || result.nextOffset !== undefined) summary.more = true;
 			if (result.selectionRequired === true) gaps.push(result.message);
 			break;
 		default:
@@ -186,10 +188,15 @@ function cacheOf(result: Record<string, unknown>): { cacheId?: string } {
 	return isRecord(result.cache) && typeof result.cache.id === "string" ? { cacheId: result.cache.id } : {};
 }
 
-/** `summary` with what bounding the result left out, as `formatGatewayResult` reports it. */
-export function withMcpTruncation(summary: McpResultSummary, formatted: unknown): McpResultSummary {
-	if (!isRecord(formatted) || !isRecord(formatted.truncation) || formatted.truncation.truncated !== true) {
-		return summary;
+/** `summary` with what the result leaves out once `formatGatewayResult` bounded it. */
+export function withMcpBounds(summary: McpResultSummary, formatted: unknown): McpResultSummary {
+	if (!isRecord(formatted)) return summary;
+	const bounded = { ...summary };
+	// Bounding shortens a cached page and moves its cursor, instead of truncating it.
+	if (formatted.action === "read_cache" && (formatted.nextCursor ?? formatted.nextOffset) !== undefined) {
+		bounded.more = true;
 	}
-	return { ...summary, truncated: cacheOf(formatted) };
+	if (isRecord(formatted.truncation) && formatted.truncation.truncated === true)
+		bounded.truncated = cacheOf(formatted);
+	return bounded;
 }

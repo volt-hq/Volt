@@ -145,6 +145,26 @@ describe("live feed", () => {
 		feed.close();
 	});
 
+	it("gives each of two gateway calls in a row its own row, even when the first failed", async () => {
+		const { harness, feed } = await feedHarness();
+		const emit = (event: AgentSessionEvent): void =>
+			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
+		const target = { server: "docs", tool: "search" };
+		const tools = () => harness.session.liveState.snapshot().tools;
+		for (const [index, status] of (["failed", "completed"] as const).entries()) {
+			const gateway = { toolCallId: `gateway-${index}`, toolName: "mcp" };
+			const call = { ...target, id: `c${index}`, timestamp: new Date(0).toISOString(), risk: "read" as const };
+			emit({ type: "tool_execution_start", ...gateway, args: { action: "call", ...target } });
+			emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
+			emit({ type: "mcp_call_update", call, progress: { progress: 1, message: `page ${index}` } });
+			expect([...tools().keys()].filter((id) => id.startsWith("mcp_call:"))).toEqual([]);
+			expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: `page ${index}` }]);
+			emit({ type: "mcp_call_end", call: { ...call, status } });
+			emit({ type: "tool_execution_end", ...gateway, result: { content: [], details: {} }, isError: index === 0 });
+		}
+		feed.close();
+	});
+
 	it.each(["", " \t"])("keeps gateway progress in one row with argument padding %j", async (padding) => {
 		const { harness, feed } = await feedHarness();
 		const emit = (event: AgentSessionEvent): void =>

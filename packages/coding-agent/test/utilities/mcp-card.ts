@@ -6,7 +6,6 @@ import {
 } from "@hansjm10/volt-protocol";
 import { expect } from "vitest";
 import { presentMcp } from "../../src/core/tools/query-presenters.ts";
-import { stripTerminalControls } from "../../src/core/ui/ansi-tokens.ts";
 import {
 	genericToolPresentation,
 	HOST_UI_POLICY,
@@ -47,17 +46,28 @@ export function codeOf(nodes: readonly UiNode[] | undefined, key: string): strin
 }
 
 /**
- * Fails unless the card's expanded body holds everything `text`, a JSON object, does: its `content` readable, without
- * the terminal controls no client may draw, and every other field exactly.
+ * What of `text` a card must show, spelled out here rather than with the code under test: all but color, cursor and
+ * other sequences that carry no text, single controls, and the `\u001b` escapes that stand for a control.
+ */
+function printable(text: string): string {
+	const csi = "(?:\\u001b\\[|\\u009b)[0-?]*[ -/]*[@-~]?";
+	const sequence = "\\u001b(?:[ -/]+[0-~]?|[0-OQ-WYZ\\\\`-~])?";
+	const control = "[\\u0000-\\u0008\\u000b-\\u001f\\u007f-\\u009f\\u202a-\\u202e\\u2066-\\u2069]";
+	return text.replace(new RegExp(`${csi}|${sequence}|${control}|\\\\u00[19][0-9a-f]`, "g"), "");
+}
+
+/**
+ * Fails unless the card's expanded body holds everything `text`, a JSON object, does: all of its `content` that can be
+ * printed, and every other field exactly.
  */
 export function expectCompleteBody(card: ToolPresentation, text: string): void {
 	const { content, ...fields } = JSON.parse(text) as Record<string, unknown>;
-	const readable = typeof content === "string" ? stripTerminalControls(content) : "";
 	const shown = codeOf(card.body, "fields");
-	if (readable.trim() === "") {
+	const output = codeOf(card.body, "output");
+	if (output === undefined) {
 		expect(JSON.stringify(JSON.parse(shown ?? ""))).toBe(text);
 		return;
 	}
-	expect(codeOf(card.body, "output")).toBe(readable);
+	expect(printable(output)).toBe(printable(content as string));
 	expect(JSON.stringify(JSON.parse(shown ?? "{}"))).toBe(JSON.stringify(fields));
 }

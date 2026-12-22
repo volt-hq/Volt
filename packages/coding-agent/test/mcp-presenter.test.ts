@@ -67,6 +67,49 @@ describe("MCP card body", () => {
 		expect(codeOf(card.body, "fields")).toBeUndefined();
 	});
 
+	it.each([
+		["line 1\n\u001b]0;build\nline 2: 3 errors", "line 1\n\\u001b]0;build\nline 2: 3 errors"],
+		["line 1\n\u009d0;build\nline 2: 3 errors", "line 1\n\\u009d0;build\nline 2: 3 errors"],
+		["\u001b]8;;https://example.com\u001b\\docs\u001b]8;;\u001b\\", "\\u001b]8;;https://example.comdocs\\u001b]8;;"],
+		["\u001b[31\u001bPdata", "\\u001bPdata"],
+		["\u001b[31mred\u001b[0m\u001b[2K plain", "red plain"],
+	])("shows the text a control string carries, and drops colors: %j", (content, shown) => {
+		const result = JSON.stringify({ ...call, content });
+		expect(codeOf(mcpCard(call, { content: [text(result)] }).body, "output")).toBe(shown);
+		// The same text as it is, such as a hook's.
+		expect(codeOf(mcpCard(call, { content: [text(content)] }).body, "output")).toBe(shown);
+	});
+
+	it("loses no word to the control sequences around it", () => {
+		const word = fc.string({ unit: fc.constantFrom(..."abcdefghij"), minLength: 1, maxLength: 8 });
+		const introducers = [
+			"\u001b]",
+			"\u001bP",
+			"\u001bX",
+			"\u001b^",
+			"\u001b_",
+			"\u0090",
+			"\u0098",
+			"\u009d",
+			"\u009e",
+			"\u009f",
+		];
+		const sequence = fc.constantFrom(...introducers, "\u001b[31m", "\u009b0m", "\u0007", "\u001b\\", "\n");
+		fc.assert(
+			fc.property(fc.array(fc.tuple(sequence, word), { minLength: 1, maxLength: 8 }), (parts) => {
+				const content = parts.map(([before, value]) => `${before} ${value} `).join("");
+				const body = mcpCard(call, { content: [text(JSON.stringify({ content }))] }).body;
+				const shown = (codeOf(body, "output") ?? "").split(/\s+/);
+				let from = 0;
+				for (const [, value] of parts) {
+					const at = shown.indexOf(value, from);
+					expect(at).toBeGreaterThanOrEqual(from);
+					from = at + 1;
+				}
+			}),
+		);
+	});
+
 	it("shows every text block, in order", () => {
 		const result = JSON.stringify({ ...call, content: "Ready" });
 		const card = mcpCard(call, { content: [text(result), text("Hook note"), text('{"owner":"hook"}')] });
@@ -164,11 +207,35 @@ describe("MCP card sources", () => {
 			expect(codeOf(card.body, "target")).toBe("Server: docs\nTool: read_note");
 			if (content === undefined) expectCompleteBody(card, original);
 			else expect(codeOf(card.body, "output")).toBe(content);
-			const line = collapsed ?? (isError ? "MCP tool call failed" : undefined);
+			// Without facts, a failure's own words are its line; a gateway result is data, not words.
+			const line = collapsed ?? (isError ? (content ?? "MCP tool call failed") : undefined);
 			expect(card.summary ?? []).toEqual(
 				line === undefined ? [] : [expect.objectContaining({ text: line, token: isError ? "error" : "muted" })],
 			);
 		}
+	});
+
+	it.each([
+		["Operation aborted", "Operation aborted"],
+		[
+			"The plan capability profile blocked mcp: MCP tool is not an explicitly trusted read\nAsk the user",
+			"The plan capability profile blocked mcp: MCP tool is not an explicitly trusted read",
+		],
+		["\u001b[31m\u001b[0m\n  [policy] Blocked", "[policy] Blocked"],
+		['{"action":"call","isError":true,"content":"Old result"}', "MCP tool call failed"],
+		["[1,2]", "MCP tool call failed"],
+		["", "MCP tool call failed"],
+	])("says why a call that never reached the gateway failed: %j", (value, line) => {
+		// What the agent loop returns for a blocked, cancelled or invalid call.
+		const card = mcpCard(call, { content: [text(value)], details: {}, isError: true });
+		expect(plainText(card.title)).toBe("Failed: Read note");
+		expect(card.summary).toEqual([expect.objectContaining({ text: line, token: "error" })]);
+	});
+
+	it("does not show a gateway result as words when a hook dropped its facts and added a note", () => {
+		const result = JSON.stringify({ ...call, isError: true, content: "Denied" });
+		const card = mcpCard(call, { content: [text(" "), text(result), text("Hook note")], details: {}, isError: true });
+		expect(card.summary).toEqual([expect.objectContaining({ text: "MCP tool call failed", token: "error" })]);
 	});
 
 	it("shows results recorded before summaries were with what their arguments say", () => {
