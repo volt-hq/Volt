@@ -326,12 +326,19 @@ async function cleanUp(
 	const sessionId = host.sessionId();
 	try {
 		// A finished subagent stays open for clients to view, and keeps its worktree busy until it closes.
-		const subagents = sessionId === undefined ? 0 : ((await daemon.closeSubagents?.(sessionId, worktreeRoot)) ?? 0);
-		if (subagents > 0) {
+		const subagents = sessionId === undefined ? undefined : await daemon.closeSubagents?.(sessionId, worktreeRoot);
+		if (subagents !== undefined && subagents.open > 0) {
 			const kept =
-				subagents === 1
+				subagents.open === 1
 					? "a subagent of this conversation is running there, or a client is viewing it"
-					: `${subagents} subagents of this conversation are running there, or a client is viewing them`;
+					: `${subagents.open} subagents of this conversation are running there, or a client is viewing them`;
+			return { removed: false, kept };
+		}
+		if (subagents !== undefined && subagents.closing > 0) {
+			const kept =
+				subagents.closing === 1
+					? "a subagent of this conversation has not finished closing"
+					: `${subagents.closing} subagents of this conversation have not finished closing`;
 			return { removed: false, kept };
 		}
 		await daemon.remove(host.homeDirectory(), worktree.id);

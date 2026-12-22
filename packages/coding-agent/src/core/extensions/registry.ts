@@ -269,7 +269,7 @@ function message(error: unknown): string {
 }
 
 /** Resolves with `work`, or after `ms` without waiting further for it. */
-async function bounded(work: Promise<unknown>, ms: number): Promise<void> {
+export async function bounded(work: Promise<unknown>, ms: number): Promise<void> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const timeout = new Promise<void>((resolve) => {
 		timer = setTimeout(resolve, ms);

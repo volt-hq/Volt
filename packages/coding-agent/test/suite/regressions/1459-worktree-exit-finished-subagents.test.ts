@@ -5,20 +5,31 @@
  * conversation's own finished subagents in the worktree it leaves, those they
  * started included, and removes it. One that still runs, or that a client is
  * viewing, is not closed, and the worktree stays.
+ *
+ * #1481: that close waits for the subagent's `session_shutdown` handlers. When
+ * one does not settle, `worktree exit` answers all the same, and says that the
+ * worktree stays for a subagent that has not finished closing.
  */
 
 import { execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type FauxResponseFactory, type FauxResponseStep, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDaemonConversation } from "../../../src/client/daemon-conversation.ts";
 import { type ConversationObservation, ProtocolClient } from "../../../src/client/protocol-client.ts";
 import { createIrohDaemonService } from "../../../src/daemon/iroh-service.ts";
+import { holdShutdowns } from "../../fixtures/held-shutdown-extension.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
 
 const KEPT_FOR_SUBAGENT = "a subagent of this conversation is running there, or a client is viewing it";
 const WAIT = { timeout: 20_000 };
+/** Longer than `worktree exit` waits for a subagent to close. */
+const EXIT_WAIT = { timeout: 40_000 };
+const HELD_SHUTDOWN_EXTENSION_PATH = realpathSync.native(
+	fileURLToPath(new URL("../../fixtures/held-shutdown-extension.ts", import.meta.url)),
+);
 
 const cleanups: Array<() => Promise<unknown>> = [];
 
@@ -41,8 +52,11 @@ interface Fixture {
 }
 
 /** A TUI's conversation a daemon worker hosts, in a workspace that is a Git repository. */
-async function fixture(): Promise<Fixture> {
-	const harness = await createDaemonHarness({ extensions: [createIrohDaemonService({ relayMode: "disabled" })] });
+async function fixture(workerExtensions: readonly string[] = []): Promise<Fixture> {
+	const harness = await createDaemonHarness({
+		extensions: [createIrohDaemonService({ relayMode: "disabled" })],
+		workerExtensions,
+	});
 	cleanups.push(() => harness.dispose());
 	const workspace = harness.workspacePath;
 	writeFileSync(join(workspace, "README.md"), "workspace\n");
@@ -122,7 +136,7 @@ async function exitWorktree({ harness, client }: Fixture): Promise<string> {
 	const before = texts(client.state, "toolResult", "worktree").length;
 	harness.faux.setResponses([EXIT, fauxAssistantMessage("back home")]);
 	await client.prompt("leave the worktree");
-	await vi.waitFor(() => expect(texts(client.state, "toolResult", "worktree")).toHaveLength(before + 1), WAIT);
+	await vi.waitFor(() => expect(texts(client.state, "toolResult", "worktree")).toHaveLength(before + 1), EXIT_WAIT);
 	return texts(client.state, "toolResult", "worktree").at(-1)!;
 }
 
@@ -229,5 +243,37 @@ describe("#1459 worktree exit after a subagent ran in the worktree", () => {
 		release.resolve();
 		await vi.waitFor(() => expect(f.client.state.work.get(workId)?.outcome).toBe("completed"), WAIT);
 		expect(await f.client.query("work_output", { workId })).toMatchObject({ text: "late result", final: true });
+	}, 120_000);
+});
+
+describe("#1481 worktree exit while a finished subagent does not close", () => {
+	it("answers and keeps the worktree, and removes it on a later exit once the subagent closed", async () => {
+		const f = await fixture([HELD_SHUTDOWN_EXTENSION_PATH]);
+		f.harness.faux.setResponses([
+			ENTER,
+			...runResearcher("survey the workspace"),
+			fauxAssistantMessage("subagent result"),
+			fauxAssistantMessage("researched"),
+		]);
+		await f.client.promptAndWait("research in a worktree");
+		const path = await worktreePath(f);
+		const subagent = subagentOf(f);
+		const release = holdShutdowns();
+		cleanups.push(async () => release());
+
+		const kept = await exitWorktree(f);
+		expect(kept).toContain(`This conversation works in ${f.harness.workspacePath} again, where it started.`);
+		expect(kept).toContain("Kept the worktree");
+		expect(kept).toContain("a subagent of this conversation has not finished closing");
+		expect(existsSync(path)).toBe(true);
+		expect(await hostedSessions(f)).toContain(subagent);
+		await f.client.waitForIdle();
+		expect(texts(f.client.state, "assistant").at(-1)).toBe("back home");
+
+		release();
+		await vi.waitFor(async () => expect(await hostedSessions(f)).toEqual([f.sessionId]), WAIT);
+		const removed = await exitWorktree(f);
+		expect(removed).toMatch(/Removed the worktree .* it created earlier/);
+		expect(existsSync(path)).toBe(false);
 	}, 120_000);
 });
