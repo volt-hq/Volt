@@ -15,6 +15,7 @@ import type { JsonValue } from "@hansjm10/volt-ai";
 import type { AgentSession } from "../agent-session.ts";
 import type { ReplacedSessionContext } from "../extensions/index.ts";
 import {
+	assertPlanRevision,
 	assertSequentialPlanExecution,
 	clonePlanState,
 	createPlanExecutionMessage,
@@ -22,7 +23,6 @@ import {
 	type PlanExecutionStrategy,
 	type PlanningState,
 	type PlanState,
-	StalePlanRevisionError,
 } from "../planning.ts";
 import { captureReviewStateForHandoff, restoreReviewStateFromHandoff } from "../review-state.ts";
 import type { LogWriter } from "../session-writer.ts";
@@ -113,21 +113,20 @@ export async function executePlan(
 		throw new Error("Finding discussions execute plans in the current context; reset through the source review");
 	}
 	const sourcePlanning = sourceSession.planningState;
-	const sourcePlan = sourcePlanning.plan;
+	const currentPlan = sourcePlanning.plan;
 	if (
-		sourcePlan?.id === planId &&
-		sourcePlan.execution?.approvedRevision === expectedRevision &&
-		sourcePlan.execution.strategy === strategy
+		currentPlan?.id === planId &&
+		currentPlan.execution?.approvedRevision === expectedRevision &&
+		currentPlan.execution.strategy === strategy
 	) {
 		return {
 			planning: sourcePlanning,
-			selectedSessionId: sourcePlan.execution.targetSessionId,
+			selectedSessionId: currentPlan.execution.targetSessionId,
 			started: false,
 		};
 	}
-	if (!sourcePlan || sourcePlan.id !== planId || sourcePlan.revision !== expectedRevision) {
-		throw new StalePlanRevisionError();
-	}
+	assertPlanRevision(sourcePlanning, planId, expectedRevision);
+	const sourcePlan = sourcePlanning.plan;
 	if (sourcePlan.phase !== "ready") {
 		throw new Error("Only a ready plan can be executed");
 	}

@@ -184,7 +184,7 @@ describe("automatic read-only plan revision", () => {
 		).toMatchObject({ content: [{ type: "text", text: expect.stringContaining("successful read") }] });
 		await expect(
 			session.activatePlan(ready.id, active.execution!.approvedRevision, active.execution!),
-		).rejects.toThrow("Plan changed");
+		).rejects.toMatchObject({ code: "stale_revision" });
 		expect(existsSync(output)).toBe(false);
 
 		await session.activatePlan(ready.id, ready.revision, {
