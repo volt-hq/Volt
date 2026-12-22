@@ -14,8 +14,10 @@ import {
 	symlinkSync,
 	writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
+import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { githubCliCodeHostProvider, type ResolvedPullRequestCheckout } from "../../../src/core/code-host/index.ts";
 import {
@@ -149,7 +151,8 @@ async function fixture(nested = false, fileBacked = true, workspaceName = "proje
 	cleanups.push(async () => {
 		for (const session of sessions) await session.closePersistence();
 		await audit.flush();
-		rmSync(root, { recursive: true, force: true });
+		// Asynchronously, so handles Windows closes on the event loop (a conversation's watchers) are released.
+		await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 	});
 	return {
 		root,
@@ -717,6 +720,50 @@ describe("#414 prepared PR checkouts", () => {
 		expect((await f.manager.prepare(f.workspace, f.request, f.authority)).disposition).toBe("created");
 		expect(await f.state.listWorktrees()).toHaveLength(2);
 	});
+
+	// https://github.com/volt-hq/Volt/issues/1458
+	it.each([true, false])(
+		"does not reuse a worktree a conversation moved into until it closes (its creator: %s)",
+		async (creator) => {
+			const f = await fixture();
+			const harness = await createHarness({
+				cwd: f.source,
+				agentDir: f.options.agentDir,
+				settings: { lsp: { enabled: false } },
+			});
+			cleanups.push(harness.cleanup);
+			const created = await f.worktrees.create(f.workspace, {
+				id: "own",
+				branch: "topic",
+				reuseBranch: true,
+				...(creator ? { createdBySessionId: harness.sessionManager.getSessionId() } : {}),
+			});
+			if (!created.ok) throw new Error(created.error);
+			const { path } = created.worktree;
+			harness.setResponses([
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path }), { stopReason: "toolUse" }),
+				fauxAssistantMessage("moved"),
+			]);
+			await harness.session.prompt("work in the PR's worktree");
+			expect(harness.session.workDirectory).toBe(path);
+			const before = await f.state.listWorktrees();
+
+			const review = await f.manager.prepare(f.workspace, f.request, f.authority);
+			expect(review.disposition).toBe("created");
+			expect(review.worktreeId).not.toBe("own");
+			const own = (await f.state.listWorktrees()).filter((record) => record.id === "own");
+			expect(own).toEqual(before);
+			expect(own[0].prReviewLaunches).toBeUndefined();
+			expect(git(path, "branch", "--show-current")).toBe("topic");
+			expect(git(path, "rev-parse", "HEAD")).toBe(f.head);
+
+			harness.session.dispose();
+			await harness.session.waitForClosed();
+			expect(
+				await f.manager.prepare(f.workspace, { ...f.request, sessionId: "next-review" }, f.authority),
+			).toMatchObject({ disposition: "reused", worktreeId: "own" });
+		},
+	);
 
 	it("rejects moved heads and revoked preparation without creating a checkout or session", async () => {
 		const f = await fixture();

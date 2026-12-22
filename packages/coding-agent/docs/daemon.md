@@ -667,10 +667,13 @@ The `coding` and `full` presets grant worktree management; `review` and `chat`
 do not.
 
 The daemon reuses only a clean, idle, registered worktree with the correct
-repository, PR branch and commit (or matching host-owned PR metadata).
-Otherwise it creates a dedicated worktree and local branch at the verified PR
-head, including fork PRs. It never switches, resets or stashes the parent
-checkout, installs dependencies, or runs checkout hooks or filters.
+repository, PR branch and commit (or matching host-owned PR metadata). Idle
+means that no conversation works in the worktree, including one that started
+elsewhere and moved in with the `worktree` tool, and that no command or
+background job of such a conversation still runs there. Otherwise it creates a
+dedicated worktree and local branch at the verified PR head, including fork
+PRs. It never switches, resets or stashes the parent checkout, installs
+dependencies, or runs checkout hooks or filters.
 
 Conversations in a review checkout work on the PR's files but load project
 settings, extensions, skills, prompts, MCP servers, and context files

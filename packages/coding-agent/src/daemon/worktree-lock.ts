@@ -15,3 +15,10 @@ export function tryAcquireWorktreeLock(agentDir: string, checkoutPath: string, s
 	if (process.platform === "win32") identity = identity.toLowerCase();
 	return tryAcquireFileLock(resolve(agentDir, "worktree-locks"), identity, shared);
 }
+
+/** Whether anything holds the lock on the worktree at `checkoutPath`: a conversation working there, or its removal. */
+export function isWorktreeLocked(agentDir: string, checkoutPath: string): boolean {
+	const lock = tryAcquireWorktreeLock(agentDir, checkoutPath, false);
+	lock?.close();
+	return lock === undefined;
+}

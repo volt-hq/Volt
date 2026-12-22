@@ -50,6 +50,7 @@ import { readPrReviewOperationPaths, readPrReviewRepositoryPaths } from "../util
 import { getResolvedTargetSessionId } from "./conversation-open.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
 import { listWorkspaceDirectories } from "./workspace-directory.ts";
+import { isWorktreeLocked } from "./worktree-lock.ts";
 import {
 	getWorktreeCheckoutPath,
 	WorktreeCapacityError,
@@ -674,7 +675,9 @@ export class PrReviewCheckoutManager {
 				)
 					continue;
 				authority.assertCurrent();
-				if (this.busy(candidate)) continue;
+				// The lock shows conversations that moved in from elsewhere. Not in `busy`, whose first call runs before
+				// the checkout is known to exist: the lock helper throws when its parent directory is gone.
+				if (this.busy(candidate) || isWorktreeLocked(this.options.agentDir, candidate.path)) continue;
 				const launch: PrReviewLaunch = {
 					sessionId: request.sessionId,
 					requestFingerprint: fingerprint,
