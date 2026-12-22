@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	type DurableAtomicWriteOperations,
 	type DurableAtomicWriteSyncOperations,
@@ -71,6 +71,20 @@ function createSyncOperations(events: string[]): DurableAtomicWriteSyncOperation
 		}),
 	};
 }
+
+const platform = Object.getOwnPropertyDescriptor(process, "platform");
+
+function setPlatform(value: NodeJS.Platform): void {
+	Object.defineProperty(process, "platform", { configurable: true, value });
+}
+
+function renameError(code: string): Error {
+	return Object.assign(new Error(`${code}: rename refused`), { code });
+}
+
+afterEach(() => {
+	if (platform) Object.defineProperty(process, "platform", platform);
+});
 
 describe("durable atomic writes", () => {
 	it("uses the supported durability ordering for asynchronous writes", async () => {
@@ -161,4 +175,47 @@ describe("durable atomic writes", () => {
 		expect(events).toEqual(["mkdir", "open:temp", "write:temp:payload", "sync:temp", "close:temp", "rm"]);
 		expect(operations.rename).not.toHaveBeenCalled();
 	});
+
+	it("tries a rename that Windows refuses again until it succeeds", () => {
+		setPlatform("win32");
+		const operations = createSyncOperations([]);
+		const refusals = [renameError("EPERM"), renameError("EACCES")];
+		operations.rename = vi.fn(() => {
+			const refusal = refusals.shift();
+			if (refusal) throw refusal;
+		});
+
+		writeDurableAtomicFileSync("/state/host.json", "payload", { operations });
+
+		expect(operations.rename).toHaveBeenCalledTimes(3);
+		expect(operations.rm).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		{ on: "win32", code: "EBUSY", attempts: 10 },
+		{ on: "win32", code: "ENOENT", attempts: 1 },
+		{ on: "linux", code: "EPERM", attempts: 1 },
+	] as const)(
+		"gives up on a rename that keeps failing with $code on $on after $attempts",
+		({ on, code, attempts }) => {
+			setPlatform(on);
+			const operations = createSyncOperations([]);
+			const refusal = renameError(code);
+			operations.rename = vi.fn(() => {
+				throw refusal;
+			});
+
+			let thrown: unknown;
+			try {
+				writeDurableAtomicFileSync("/state/host.json", "payload", { operations });
+			} catch (error) {
+				thrown = error;
+			}
+
+			expect(thrown).toBe(refusal);
+			expect(operations.rename).toHaveBeenCalledTimes(attempts);
+			const [tempPath] = vi.mocked(operations.rename).mock.calls[0];
+			expect(operations.rm).toHaveBeenCalledExactlyOnceWith(tempPath, { force: true });
+		},
+	);
 });

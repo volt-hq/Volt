@@ -127,32 +127,16 @@ export class FileAuthStorageBackend implements AuthStorageBackend {
 		throw (lastError as Error) ?? new Error("Failed to acquire auth storage lock");
 	}
 
+	/** Reads without the lock: a writer replaces the file whole, so this sees the old text or the new one. */
 	readCurrent(): string | undefined {
 		this.ensureParentDir();
-		if (!existsSync(this.authPath)) {
-			return undefined;
-		}
-		hardenPrivateRegularFileSync(this.authPath);
-
-		let release: (() => void) | undefined;
 		try {
-			release = this.acquireLockSyncWithRetry(this.authPath);
 			if (!existsSync(this.authPath)) return undefined;
 			hardenPrivateRegularFileSync(this.authPath);
 			return readFileSync(this.authPath, "utf-8");
 		} catch (error) {
-			const code =
-				typeof error === "object" && error !== null && "code" in error
-					? String((error as { code?: unknown }).code)
-					: undefined;
-			if (code === "ENOENT") {
-				return undefined;
-			}
+			if (isErrnoException(error, "ENOENT")) return undefined;
 			throw error;
-		} finally {
-			if (release) {
-				release();
-			}
 		}
 	}
 
