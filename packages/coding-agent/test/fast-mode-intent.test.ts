@@ -105,10 +105,12 @@ describe("Fast mode intent", () => {
 		async ({ enabled, failure }) => {
 			const { session, context } = fastModeSession({ model: model(), enabled: !enabled });
 			session.settingsManager = SettingsManager.fromStorage({
+				readCurrent(scope) {
+					if (scope === "global" && failure === "load") throw new Error("settings unavailable");
+					return undefined;
+				},
 				withLock(scope, update) {
-					if (scope === "global" && (failure === "load" || update(undefined) !== undefined)) {
-						throw new Error("settings unavailable");
-					}
+					if (scope === "global" && update(undefined) !== undefined) throw new Error("settings unavailable");
 				},
 			});
 			const reason =

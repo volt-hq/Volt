@@ -756,6 +756,7 @@ describe("SettingsManager", () => {
 		function failFirstWriteStorage(globalSettings?: string): SettingsStorage {
 			let failNextWrite = true;
 			return {
+				readCurrent: (scope) => (scope === "global" ? globalSettings : undefined),
 				withLock(scope, update) {
 					const current = scope === "global" ? globalSettings : undefined;
 					const next = update(current);
