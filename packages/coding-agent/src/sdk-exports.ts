@@ -372,6 +372,7 @@ export {
 	McpOutputStore,
 	type McpResolvedConfig,
 	type McpResolvedServerConfig,
+	type McpResultSummary,
 	type McpRpcCapabilities,
 	type McpServerSummary,
 	type McpSettings,

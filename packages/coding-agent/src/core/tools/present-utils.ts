@@ -36,10 +36,14 @@ export function numberArg(args: Args, key: string): number | undefined {
 /** Longest one-line text a title shows whole. */
 export const TITLE_TEXT_MAX_CHARS = 120;
 
+/** Cut to `max` UTF-16 units including the ellipsis, without splitting a surrogate pair. */
+export function ellipsize(text: string, max: number): string {
+	return text.length <= max ? text : `${text.slice(0, max - 1).replace(/[\ud800-\udbff]$/, "")}…`;
+}
+
 /** Text as one line, whitespace collapsed, cut to `max` characters. */
 export function oneLine(text: string, max = TITLE_TEXT_MAX_CHARS): string {
-	const line = text.replace(/\s+/g, " ").trim();
-	return line.length <= max ? line : `${line.slice(0, max - 1)}…`;
+	return ellipsize(text.replace(/\s+/g, " ").trim(), max);
 }
 
 /** Styled text or an output line as plain text. */

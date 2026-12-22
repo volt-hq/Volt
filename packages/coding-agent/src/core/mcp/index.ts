@@ -49,6 +49,7 @@ export {
 } from "./oauth-flow.ts";
 export { McpOAuthStore, type McpOAuthStoredRecord } from "./oauth-store.ts";
 export { McpOutputStore, type McpOutputStoreOptions, type McpStoredOutputChunk } from "./output-store.ts";
+export type { McpResultSummary } from "./result-summary.ts";
 export { getMcpRpcCapabilities, listMcpRpcServers, type McpRpcCapabilities } from "./rpc.ts";
 export { classifyMcpToolRisk, isMcpToolTrustedReadCandidate, sanitizeMcpArguments } from "./safety.ts";
 export { searchMcpMetadata } from "./search.ts";

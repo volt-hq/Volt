@@ -136,7 +136,12 @@ Streaming items:
 | `assistant_delta{event}` | One incremental event: `text_start`, `text_delta{delta}`, `text_end{content}`, `thinking_start`, `thinking_delta`, `thinking_end`, `toolcall_start{id, name}`, `toolcall_delta{argsTextDelta}`, `toolcall_end{toolCall}`, each with its `contentIndex`. |
 | `assistant_end` | The message finished; the entry that commits it follows. |
 | `toolcall_presentation{toolCallId, presentation}` | How a tool call of the streaming message looks while its arguments stream: the host presents it as they stand, at most every 100 ms, until the call runs and its `tool` items carry its presentation. It leaves with the streaming message. Local clients only. |
-| `tool{op: start|update|end, toolCallId, toolName, args?, partial?, isError?, presentation?, patch?}` | A tool execution starts (with its arguments and presentation), reports a partial result (`{content}`, replacing the previous one), or ends; its result entry follows. How the call looks is its `presentation`, which later items replace or `patch`. An MCP server call a tool makes is a tool item of its own: `toolCallId` `mcp_call:<id>`, `toolName` `mcp`, `args` `{server, tool}`, its message as `partial` (`{content: [message]}`) and its progress in its presentation; no entry commits it, so it leaves the streaming state when it ends. |
+| `tool{op: start|update|end, toolCallId, toolName, args?, partial?, isError?, presentation?, patch?}` | A tool execution starts (with its arguments and presentation), reports a partial result (`{content}`, replacing the previous one), or ends; its result entry follows. How the call looks is its `presentation`, which later items replace or `patch`. |
+
+MCP server calls report messages in `partial.content` and progress in the presentation:
+
+- If the only running tool is the `mcp` gateway with `action: "call"` and matching `server` and `tool`, updates use the gateway's `toolCallId`. There is no separate server `start` or `end`. The gateway ends with its own result.
+- Other calls, such as those nested in `run_code`, have their own `start`, `update`, and `end` items with `toolCallId` `mcp_call:<id>`, `toolName` `mcp`, and start arguments `{server, tool}`. No entry commits them, so they leave the streaming state when they end.
 
 Keyed values (`value.kind` is the key's family):
 

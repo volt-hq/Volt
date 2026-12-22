@@ -47,6 +47,7 @@ import type {
 	McpResolvedConfig,
 } from "../src/core/mcp/types.ts";
 import { tryCreateFileSymlinkSync } from "./symlink-utils.ts";
+import { expectCompleteBody, mcpCard, plainText } from "./utilities/mcp-card.ts";
 
 function makeTempDir(): string {
 	return mkdtempSync(join(tmpdir(), "volt-mcp-test-"));
@@ -196,23 +197,28 @@ function expectJsonData(value: unknown, description: string): void {
 /**
  * The `mcp` gateway tool over a manager. `run` calls an action as the model would and returns its result
  * details. The wrapped tool admits its final result as JSON data and throws when it is not, so a result
- * with an undefined property fails here as it does in a session.
+ * with an undefined property fails here as it does in a session. Each result's card must hold all of it:
+ * `presented` collects the actions so held.
  */
-function createContractGateway(tempDir: string, clientFactory: McpClientFactory) {
+function createContractGateway(tempDir: string, clientFactory: McpClientFactory, maxOutputBytes = 8192) {
 	const manager = new McpManager({
-		config: createTestConfig(tempDir, {}, { prompts: "model", maxOutputBytes: 8192 }),
+		config: createTestConfig(tempDir, {}, { prompts: "model", maxOutputBytes }),
 		clientFactory,
 		metadataCache: new McpMetadataCache({ agentDir: tempDir }),
-		outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 8192, maxOutputLines: 100 }),
+		outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes, maxOutputLines: 100 }),
 		configWriter: new McpConfigWriter({ cwd: tempDir, agentDir: tempDir, projectTrusted: true }),
 	});
 	const gateway = createMcpTool({ manager });
+	const presented = new Set<string>();
 	const run = async (input: McpGatewayToolInput) => {
 		const result = await gateway.execute(`contract-${input.action}`, input, undefined, undefined);
 		expect(result, `${input.action} result`).not.toMatchObject({ isError: true });
+		const [block] = result.content;
+		expectCompleteBody(mcpCard(input, result), block.type === "text" ? block.text : "");
+		presented.add(input.action);
 		return result.details.result as Record<string, unknown>;
 	};
-	return { manager, run };
+	return { manager, gateway, run, presented };
 }
 
 describe("MCP support", () => {
@@ -321,6 +327,57 @@ describe("MCP support", () => {
 		expect(writeCallResult.risk).toBe("write");
 
 		await manager.disconnectServer("fake");
+	});
+
+	it("reports a failed disconnect and keeps its whole result, in the cache when it overflows", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const config = createTestConfig(tempDir);
+		const client = await createFakeFactory("ok").connect(config.servers.fake, {});
+		const diagnostic = `Transport close failed\nTimeout waiting for server ${"x".repeat(260)}`;
+		client.close = async () => {
+			throw new Error(diagnostic);
+		};
+		const manager = new McpManager({
+			config,
+			clientFactory: { connect: async () => client },
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024 }),
+		});
+		const gateway = createMcpTool({ manager });
+		const args = { action: "disconnect", server: "fake" } as const;
+		await manager.connectServer("fake");
+		const first = await gateway.execute("first", args);
+		const original = { action: "disconnect", server: manager.getServer("fake") };
+		expect(first.isError).toBe(true);
+		expect(first.details.summary).toEqual({ label: "Transport close failed" });
+		expect(first.details.result).toEqual(original);
+		expect(first.content).toEqual([{ type: "text", text: JSON.stringify(original) }]);
+
+		for (let i = 0; i < 4; i++) {
+			await gateway.execute(`call-${i}`, { action: "call", server: "fake", tool: "read_note" });
+		}
+		const failed = await gateway.execute("close", args);
+		expect(failed.isError).toBe(true);
+		const { cache, truncation } = failed.details.result as {
+			cache: { id: string };
+			truncation: { truncated: boolean; totalBytes: number };
+		};
+		expect(truncation.truncated).toBe(true);
+		expect(failed.details.summary).toEqual({ label: "Transport close failed", truncated: { cacheId: cache.id } });
+		let cached = "";
+		let cursor: string | undefined;
+		do {
+			const read = await gateway.execute("read", { action: "read_cache", cacheId: cache.id, cursor });
+			const chunk = read.details.result as { content: string; nextCursor?: string };
+			cached += chunk.content;
+			cursor = chunk.nextCursor;
+		} while (cursor);
+		expect(JSON.parse(cached)).toEqual({ action: "disconnect", server: manager.getServer("fake") });
+		expect(Buffer.byteLength(cached)).toBe(truncation.totalBytes);
+		// The no-op close succeeds even though the supervisor retains lastError.
+		expect((await gateway.execute("again", args)).isError).not.toBe(true);
+		await manager.dispose();
 	});
 
 	it("propagates protocol-level MCP failures through gateway and direct tool results", async () => {
@@ -1660,7 +1717,7 @@ describe("MCP support", () => {
 
 	// Tool results are persisted as JSON data, which has no undefined: producers must omit optional
 	// properties. The fake server omits every optional field, as real servers do.
-	it("returns JSON-admissible results from every gateway action", async () => {
+	it("returns JSON-admissible results, shown whole, from every gateway action", async () => {
 		const tempDir = makeTempDir();
 		tempDirs.push(tempDir);
 		const connection = {
@@ -1676,7 +1733,7 @@ describe("MCP support", () => {
 			}),
 			close: async () => undefined,
 		} as McpClientConnection;
-		const { manager, run } = createContractGateway(tempDir, { connect: async () => connection });
+		const { manager, run, presented } = createContractGateway(tempDir, { connect: async () => connection });
 
 		// Before the server has connected, no metadata is cached.
 		for (const input of [
@@ -1710,6 +1767,8 @@ describe("MCP support", () => {
 		await run({ action: "read_cache", cacheId });
 		await run({ action: "read_cache", cacheId, pointer: "/rows" });
 		await run({ action: "disconnect", server: "fake" });
+		const actions = createMcpToolDefinition({ manager }).parameters.properties.action.anyOf;
+		expect([...presented].sort()).toEqual(actions.map((action) => action.const).sort());
 		await manager.dispose();
 	});
 
@@ -1732,6 +1791,108 @@ describe("MCP support", () => {
 		] satisfies McpGatewayToolInput[]) {
 			await run(input);
 		}
+		await manager.dispose();
+	});
+
+	// Real manager results: a field it renames or drops must not silently leave the summary without its fact.
+	it("records what each discovery result left out, and what a call said", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const connection = await createFakeFactory("unused").connect(createTestConfig(tempDir).servers.fake, {});
+		connection.listTools = async () => ({
+			tools: ["alpha", "beta", "gamma"].map((name) => ({
+				name: `read_${name}_${"x".repeat(60)}`,
+				description: `Read a note. ${"Long description. ".repeat(20)}`,
+				inputSchema: { type: "object" },
+			})),
+		});
+		connection.callTool = async () => ({
+			content: [
+				{ type: "text", text: '{"rows":[]}' },
+				{ type: "text", text: "Read 3 notes\nDone" },
+			],
+		});
+		const { manager, gateway } = createContractGateway(tempDir, { connect: async () => connection });
+		const facts = async (input: McpGatewayToolInput) => (await gateway.execute("facts", input)).details.summary;
+
+		expect(await facts({ action: "search", query: "note" })).toEqual({
+			count: 0,
+			incomplete: true,
+			label: "Reconnect to search servers with missing or outdated tool catalogs: fake.",
+		});
+		await gateway.execute("connect", { action: "connect", server: "fake" });
+		expect(await facts({ action: "search", query: "note" })).toEqual({ count: 3 });
+		expect(await facts({ action: "search", query: "note", maxBytes: 1200 })).toEqual({ count: 1, more: true });
+		expect(await facts({ action: "search", query: "note", maxBytes: 1200, includeSchema: true })).toEqual({
+			count: 1,
+			more: true,
+			incomplete: true,
+			label: "Use describe: the complete tool description exceeds the discovery budget.",
+		});
+		expect(await facts({ action: "list_tools", server: "fake", limit: 1 })).toEqual({ count: 3, more: true });
+		expect(await facts({ action: "list_tools", server: "fake", maxBytes: 512 })).toEqual({
+			count: 3,
+			more: true,
+			incomplete: true,
+			label: "Tool entry was too large to return.",
+			truncated: { cacheId: expect.stringMatching(/^mcpout_/) },
+		});
+		const tool = `read_alpha_${"x".repeat(60)}`;
+		expect(await facts({ action: "call", server: "fake", tool })).toEqual({ label: "Read 3 notes", risk: "read" });
+		await manager.dispose();
+	});
+
+	it("tells a server whose tools could not be loaded from one that has none", async () => {
+		const args = { action: "list_tools", server: "fake" } as const;
+		const list = async (clientFactory: McpClientFactory) => {
+			const tempDir = makeTempDir();
+			tempDirs.push(tempDir);
+			const { manager, gateway } = createContractGateway(tempDir, clientFactory);
+			const result = await gateway.execute("list", args);
+			await manager.dispose();
+			return { summary: result.details.summary, title: plainText(mcpCard(args, result).title) };
+		};
+		const configDir = makeTempDir();
+		tempDirs.push(configDir);
+		const connection = await createFakeFactory("unused").connect(createTestConfig(configDir).servers.fake, {});
+		connection.listTools = async () => ({ tools: [] });
+
+		expect(await list({ connect: async () => connection })).toEqual({
+			summary: { count: 0 },
+			title: "Found 0 tools from fake",
+		});
+		const unreachable = async () => {
+			throw new Error("spawn fake-mcp ENOENT");
+		};
+		expect(await list({ connect: unreachable })).toEqual({
+			summary: {
+				incomplete: true,
+				label: "This server's tool catalog is unavailable. Connect to the server to load it.",
+			},
+			title: "Tool list unavailable for fake",
+		});
+	});
+
+	it("says that more follows a cache read the output limit shortened", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		// Within the limit as text, but not once JSON escapes its quotes and line feeds.
+		const output = '"a"\n'.repeat(12_000);
+		const connection = await createFakeFactory("unused").connect(createTestConfig(tempDir).servers.fake, {});
+		connection.callTool = async () => ({ content: [{ type: "text", text: output }] });
+		const { manager, gateway, run } = createContractGateway(tempDir, { connect: async () => connection }, 50 * 1024);
+		const called = await run({ action: "call", server: "fake", tool: "read_note" });
+		const read = { action: "read_cache", cacheId: (called.cache as { id: string }).id } as const;
+
+		const first = await gateway.execute("first", read);
+		const { nextCursor } = first.details.result as { nextCursor: string };
+		expect(Number(nextCursor)).toBeLessThan(output.length);
+		expect(first.details.summary).toEqual({ more: true });
+		expect(plainText(mcpCard(read, first).title)).toBe("Read cached MCP output (more available)");
+
+		const last = await gateway.execute("last", { ...read, cursor: nextCursor });
+		expect(last.details.result).not.toHaveProperty("nextCursor");
+		expect(last.details.summary).toEqual({});
 		await manager.dispose();
 	});
 

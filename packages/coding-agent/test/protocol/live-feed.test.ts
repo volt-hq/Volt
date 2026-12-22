@@ -6,7 +6,7 @@
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@hansjm10/volt-ai";
 import type { LiveItem } from "@hansjm10/volt-protocol";
 import { emptyLiveFold, foldLiveItems, HOST_NOTICE_SOURCE, liveStreamingItems } from "@hansjm10/volt-protocol";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { feedLiveState } from "../../src/core/host/live-feed.ts";
 import type { LiveUpdate } from "../../src/core/host/live-state.ts";
@@ -14,6 +14,7 @@ import { intentRegistry, intentStateOf, LOCAL_INTENT_PROFILE } from "../../src/c
 import { liveIntentAvailability } from "../../src/core/protocol/intents/state.ts";
 import { localProfile } from "../../src/core/protocol/profiles.ts";
 import { conversationProjectionSource, projectEntry } from "../../src/core/protocol/projection/entries.ts";
+import { PRESENTATION_COALESCE_MS } from "../../src/core/ui/presentation-state.ts";
 import { createHarness, type Harness } from "../suite/harness.ts";
 
 describe("live feed", () => {
@@ -92,7 +93,12 @@ describe("live feed", () => {
 		});
 	});
 
-	it("streams an MCP server call's progress as a tool item that ends with the call", async () => {
+	it.each([
+		{ scenario: "no gateway", server: "", tool: "", concurrent: false },
+		{ scenario: "different server", server: "other", tool: "search", concurrent: false },
+		{ scenario: "different tool", server: "docs", tool: "read", concurrent: false },
+		{ scenario: "matching gateway alongside another tool", server: "docs", tool: "search", concurrent: true },
+	])("streams a separate MCP server call lifecycle with $scenario", async ({ server, tool, concurrent }) => {
 		const { harness, feed, items } = await feedHarness();
 		const emit = (event: AgentSessionEvent): void =>
 			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
@@ -103,6 +109,17 @@ describe("live feed", () => {
 			tool: "search",
 			risk: "read" as const,
 		};
+		if (server) {
+			emit({
+				type: "tool_execution_start",
+				toolCallId: "gateway",
+				toolName: "mcp",
+				args: { action: "call", server, tool },
+			});
+		}
+		if (concurrent) emit({ type: "tool_execution_start", toolCallId: "other", toolName: "run_code", args: {} });
+		const before = harness.session.liveState.snapshot().tools.get("gateway");
+		if (server) expect(before?.ended).toBe(false);
 		emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
 		emit({
 			type: "mcp_call_update",
@@ -116,15 +133,74 @@ describe("live feed", () => {
 		});
 		// How the call progresses is its presentation's to show; the live item carries no details.
 		expect(harness.session.liveState.snapshot().tools.get("mcp_call:c1")?.partial).not.toHaveProperty("details");
+		expect(harness.session.liveState.snapshot().tools.get("gateway")).toEqual(before);
 		emit({ type: "mcp_call_end", call: { ...call, status: "failed", durationMs: 5 } });
+		expect(harness.session.liveState.snapshot().tools.get("gateway")).toEqual(before);
 		expect(
-			items()
-				.filter((item) => item.type === "tool")
-				.map((item) => item.type === "tool" && item.op),
+			items().flatMap((item) => (item.type === "tool" && item.toolCallId === "mcp_call:c1" ? [item.op] : [])),
 		).toEqual(["start", "update", "end"]);
 		expect(items().at(-1)).toMatchObject({ type: "tool", op: "end", isError: true });
 		// Nothing commits a nested call: it leaves the streaming state when it ends.
 		expect(harness.session.liveState.snapshot().tools.has("mcp_call:c1")).toBe(false);
+		feed.close();
+	});
+
+	it("gives each of two gateway calls in a row its own row, even when the first failed", async () => {
+		const { harness, feed } = await feedHarness();
+		const emit = (event: AgentSessionEvent): void =>
+			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
+		const target = { server: "docs", tool: "search" };
+		const tools = () => harness.session.liveState.snapshot().tools;
+		for (const [index, status] of (["failed", "completed"] as const).entries()) {
+			const gateway = { toolCallId: `gateway-${index}`, toolName: "mcp" };
+			const call = { ...target, id: `c${index}`, timestamp: new Date(0).toISOString(), risk: "read" as const };
+			emit({ type: "tool_execution_start", ...gateway, args: { action: "call", ...target } });
+			emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
+			emit({ type: "mcp_call_update", call, progress: { progress: 1, message: `page ${index}` } });
+			expect([...tools().keys()].filter((id) => id.startsWith("mcp_call:"))).toEqual([]);
+			expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: `page ${index}` }]);
+			emit({ type: "mcp_call_end", call: { ...call, status } });
+			emit({ type: "tool_execution_end", ...gateway, result: { content: [], details: {} }, isError: index === 0 });
+		}
+		feed.close();
+	});
+
+	it.each(["", " \t"])("keeps gateway progress in one row with argument padding %j", async (padding) => {
+		const { harness, feed } = await feedHarness();
+		const emit = (event: AgentSessionEvent): void =>
+			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
+		const target = { server: "mobilebuildmcp", tool: "build_run_sim" };
+		const gateway = { toolCallId: "gateway", toolName: "mcp" };
+		const call = { ...target, id: "c1", timestamp: new Date(0).toISOString(), risk: "write" as const };
+		const args = { action: "call", server: target.server + padding, tool: padding + target.tool };
+		emit({ type: "tool_execution_start", ...gateway, args });
+		emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
+		const tools = () => harness.session.liveState.snapshot().tools;
+		expect([...tools().keys()]).toEqual([gateway.toolCallId]);
+		expect(tools().get(gateway.toolCallId)?.presentation?.title).toBe("Building and launching app");
+		vi.useFakeTimers();
+		try {
+			emit({ type: "mcp_call_update", call, progress: { progress: 1, total: 3, message: "Compiling" } });
+			expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: "Compiling" }]);
+			vi.advanceTimersByTime(PRESENTATION_COALESCE_MS);
+			expect(tools().get(gateway.toolCallId)?.presentation?.summary).toMatchObject([
+				{ type: "progress", kind: "determinate", value: 1, max: 3, label: "Compiling" },
+			]);
+		} finally {
+			vi.useRealTimers();
+		}
+		emit({ type: "mcp_call_end", call: { ...call, status: "completed" } });
+		expect(tools().get(gateway.toolCallId)?.ended).toBe(false);
+		emit({
+			type: "tool_execution_end",
+			...gateway,
+			result: { content: [], details: { result: { ...target, status: "completed" } } },
+			isError: false,
+		});
+		expect(tools().get(gateway.toolCallId)).toMatchObject({
+			ended: true,
+			presentation: { title: "Built and launched app" },
+		});
 		feed.close();
 	});
 

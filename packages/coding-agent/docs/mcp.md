@@ -15,7 +15,7 @@ Implemented today:
 - optional direct tool promotion from fresh cached metadata via `directTools`
 - optional per-server `trustedReads` declarations for operation-authorized reads in restricted session profiles
 - MCP lifecycle event streaming (`mcp_events.v1`): the manager emits `mcp_servers_changed`, `mcp_server_status_changed`, `mcp_auth_request`, `mcp_auth_update`, and `mcp_call_start`/`mcp_call_update`/`mcp_call_end` through the AgentSession event stream, so TUI, RPC, daemon, and mobile clients observe MCP state without polling; the iOS app routes these into live server/auth/call state
-- iOS MCP surfaces: a host-approval card for pushed auth requests (mirroring LSP install approvals), live active-call display in the MCP servers view, and chat transcript tool cards that render gateway and direct-tool calls as `mcp <server>.<tool>` with risk, truncation, and cache-id visibility
+- iOS MCP surfaces: a host-approval card for pushed auth requests (mirroring LSP install approvals), live active-call display in the MCP servers view, and chat transcript cards that use the titles and expandable details Volt supplies for gateway and direct-tool calls
 
 Not yet implemented from the roadmap sections below: full-screen `/mcp` TUI manager and direct-tool metadata demotion UI.
 
@@ -101,10 +101,23 @@ MCP 4 configured / 1 connected / 1 auth
 
 Tool rendering:
 
-- `mcp` calls render as `mcp <server>.<tool>` when the action is a tool call.
+- Gateway calls use readable titles. For example, `read_note` on `docs` shows `Read note` while running, `Read note · docs` on success, or `Failed: Read note` on failure.
 - Search and describe calls render as compact discovery events.
-- Results default to a small summary with expandable details.
-- Truncation and sidecar/cache ids are visible.
+- Collapsed, a finished call shows at most one line about its result, plus a warning when output was truncated. The warning gives the cache id for `read_cache`, if the output could be stored.
+- Expanded, it shows the exact target and the complete result the model received. Terminal colors are removed, and text inside other control sequences, such as window titles, stays visible. Only the [presentation size limit](extensions.md#tool-presentation) cuts it, and a cut ends in `…`.
+
+Each part of a finished call comes from one place:
+
+| Part | Source |
+|---|---|
+| Action and target | The call's arguments |
+| Success or failure | The final result's `isError` |
+| Counts, a single returned match, warnings, and the collapsed line | `details.summary`, which the gateway records and the model does not see |
+| Expanded result | The final result's text |
+
+A search that returns a single match names it in the title. Other tools may match too: a search returns at most `limit` matches.
+
+The gateway records no summary for a call that is blocked, cancelled, or invalid, and an extension's [`tool_result` hook](extensions.md#tool_result) can remove a summary or make it invalid. The title then uses only the arguments, a failed call shows the first line of its error text (unless that text is JSON), and the expanded result is still complete.
 
 ### Print, JSON, and RPC modes
 

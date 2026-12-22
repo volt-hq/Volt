@@ -11,10 +11,9 @@
 
 import type { UiNode, UiNodeStyledText, UiNodeToken } from "@hansjm10/volt-protocol";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
-import { outputLines, resultText, type ToolPresenter, type ToolPresentInput } from "../ui/presentation.ts";
+import { outputLines, resultText, type ToolPresenter } from "../ui/presentation.ts";
 import type { LspToolDetails } from "./lsp.ts";
 import {
-	type Args,
 	activityOf,
 	argSpan,
 	byteLimitText,
@@ -40,6 +39,7 @@ import type { WebFetchToolDetails } from "./web-fetch.ts";
 import type { WebSearchResult } from "./web-search.ts";
 
 export { presentInspect } from "./inspect.ts";
+export { presentMcp } from "./mcp-presenter.ts";
 
 /** Lines grep shows collapsed. */
 const GREP_SUMMARY_LINES = 15;
@@ -53,8 +53,6 @@ const LSP_SUMMARY_LINES = 10;
 const WEB_SUMMARY_LINES = 16;
 /** Result titles web_search lists collapsed. */
 const WEB_SEARCH_SUMMARY_RESULTS = 5;
-/** Lines of an mcp result's JSON shown collapsed. */
-const MCP_SUMMARY_LINES = 18;
 
 // ============================================================================
 // Shared pieces
@@ -494,91 +492,6 @@ export const presentWebFetch: ToolPresenter = (input) => {
 		showsDuration: true,
 	});
 };
-
-// ============================================================================
-// mcp
-// ============================================================================
-
-/** The `server.tool` an mcp call names. */
-function serverTool(args: Args): StyledSpans[number] {
-	const server = args.server;
-	const tool = args.tool;
-	if ((server !== undefined && typeof server !== "string") || (tool !== undefined && typeof tool !== "string")) {
-		return { text: "[invalid arg]", token: "error" };
-	}
-	return { text: oneLine(`${server || "…"}.${tool || "…"}`), token: "accent" };
-}
-
-/**
- * mcp: the gateway action (`mcp server.tool` for a call, `mcp search <query>`,
- * `mcp describe server.tool`, `mcp <action>`), and its result as JSON
- * (collapsed, its first 18 lines). An MCP server call running inside a tool
- * call (`{server, tool}` without an action) shows its progress.
- */
-export const presentMcp: ToolPresenter = (input) => {
-	const { args } = input;
-	const action = args.action;
-	let titleText: StyledSpans;
-	if (action === undefined && (args.server !== undefined || args.tool !== undefined)) {
-		return presentServerCall(input);
-	}
-	if (action === "call") titleText = titleSpans("mcp", serverTool(args));
-	else if (action === "search") titleText = titleSpans("mcp search", argSpan(args, "query"));
-	else if (action === "describe") titleText = titleSpans("mcp describe", serverTool(args));
-	else titleText = titleSpans("mcp", argSpan(args, "action"));
-	if (input.state !== "done") return presentationOf(titleText, { showsDuration: true });
-	if (isFailed(input))
-		return presentationOf(titleText, { ...failureOutput(input, MCP_SUMMARY_LINES), showsDuration: true });
-	const details = input.result?.details;
-	if (!isRecord(details) || !("result" in details)) {
-		return presentationOf(titleText, {
-			...linesOutput(outputLines(resultText(input.result).trim()), MCP_SUMMARY_LINES),
-			showsDuration: true,
-		});
-	}
-	let json: string;
-	try {
-		json = JSON.stringify(details.result, null, 2) ?? "null";
-	} catch {
-		json = "null";
-	}
-	const lines = codeLines(stripTerminalControls(json));
-	const shown = lines.slice(0, MCP_SUMMARY_LINES);
-	return presentationOf(titleText, {
-		summary: [
-			{ type: "code", key: "result", language: "json", code: shown.join("\n") },
-			...moreLines(shown.length, lines.length),
-		],
-		body:
-			lines.length <= MCP_SUMMARY_LINES
-				? []
-				: [{ type: "code", key: "result", language: "json", code: lines.join("\n") }],
-		showsDuration: true,
-	});
-};
-
-/** A server call running inside a tool call: its progress while it runs, its last message once it ended. */
-function presentServerCall(input: ToolPresentInput) {
-	const titleText = titleSpans("mcp", serverTool(input.args));
-	const message = resultText(input.result).trim();
-	const details = input.result?.details;
-	const progress = isRecord(details) ? numberArg(details, "progress") : undefined;
-	const total = isRecord(details) ? numberArg(details, "total") : undefined;
-	const summary: UiNode[] = [];
-	if (input.state !== "done" && progress !== undefined && progress >= 0 && total !== undefined && total > 0) {
-		summary.push({
-			type: "progress",
-			key: "progress",
-			kind: "determinate",
-			value: Math.min(progress, total),
-			max: total,
-			...(message ? { label: oneLine(message, 400) } : {}),
-		});
-	} else if (message) {
-		summary.push(textNode("message", oneLine(message, 2_000), isFailed(input) ? "error" : "muted"));
-	}
-	return presentationOf(titleText, { summary, showsDuration: true });
-}
 
 // ============================================================================
 // request_user_input

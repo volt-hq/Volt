@@ -1215,6 +1215,7 @@ export class McpManager {
 		const { result, risk, shaped } = await this.runToolCall(serverId, toolName, args, context, signal, (text, raw) =>
 			this.outputStore.shapeOutput(text, raw.structuredContent),
 		);
+		context.onCallResult?.(result);
 		return {
 			action: "call",
 			server: serverId,

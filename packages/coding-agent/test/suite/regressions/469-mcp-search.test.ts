@@ -94,6 +94,16 @@ describe("#469 MCP discovery search", () => {
 		expect(search("projec")[0]?.tool).toBe("read_project-note");
 	});
 
+	it("never splits a supplementary character at the search summary limit", async () => {
+		const prefix = "x".repeat(176);
+		const whole = `${prefix}\u{1d11e}`;
+		const { search } = await createFixture({
+			fake: [tool("split", `${whole}abc`), tool("fits", `${whole}ab`)],
+		});
+		expect(search("split")[0].summary).toBe(`${prefix}...`);
+		expect(search("fits")[0].summary).toBe(`${whole}ab`);
+	});
+
 	it("ranks exact names first and complete query coverage above partial name matches", async () => {
 		const { search } = await createFixture({
 			fake: [

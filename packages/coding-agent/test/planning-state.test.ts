@@ -760,6 +760,7 @@ describe("native planning state", () => {
 				result: expect.objectContaining({
 					details: {
 						result: expect.objectContaining({ action: "call", status: "failed", content: "read failed" }),
+						summary: { label: "read failed", risk: "read" },
 					},
 				}),
 			}),

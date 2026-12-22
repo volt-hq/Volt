@@ -94,8 +94,7 @@ export function slimAssistantEvent(event: DeepReadonly<AssistantMessageEvent>): 
 }
 
 /**
- * The live tool call id of an MCP server call: MCP calls run inside a tool
- * call, and their progress is a tool item of its own.
+ * The live tool ID of a nested MCP call without its own gateway row (for example, inside run_code).
  */
 function mcpCallId(callId: string): string {
 	return `mcp_call:${callId}`;
@@ -233,6 +232,9 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 		stream([{ type: "tool", op: "end", toolCallId, toolName, isError, ...change, endedAt: Date.now() }]);
 	};
 
+	// The gateway runs sequentially. Its single server call reports progress on the
+	// gateway row; only the gateway's own result should end that row.
+	let gatewayCall: { serverCallId: string; toolCallId: string } | undefined;
 	const onEvent = (event: DeepReadonly<AgentSessionEvent>): void => {
 		switch (event.type) {
 			case "message_start":
@@ -337,6 +339,21 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				}
 				return;
 			case "mcp_call_start": {
+				const running = [...live.snapshot().tools].filter(([, item]) => !item.ended);
+				if (!gatewayCall && running.length === 1) {
+					const [id, item] = running[0];
+					if (
+						item.toolName === "mcp" &&
+						item.args?.action === "call" &&
+						typeof item.args.server === "string" &&
+						item.args.server.trim() === event.call.server &&
+						typeof item.args.tool === "string" &&
+						item.args.tool.trim() === event.call.tool
+					) {
+						gatewayCall = { serverCallId: event.call.id, toolCallId: id };
+						return;
+					}
+				}
 				const toolCallId = mcpCallId(event.call.id);
 				const args = { server: event.call.server, tool: event.call.tool };
 				stream([
@@ -353,8 +370,9 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				return;
 			}
 			case "mcp_call_update": {
-				const toolCallId = mcpCallId(event.call.id);
-				if (!live.snapshot().tools.has(toolCallId)) return;
+				const toolCallId =
+					gatewayCall?.serverCallId === event.call.id ? gatewayCall.toolCallId : mcpCallId(event.call.id);
+				if (live.snapshot().tools.get(toolCallId)?.ended !== false) return;
 				const { progress, total, message } = event.progress;
 				const content: LiveToolPartial["content"] = message === undefined ? [] : [{ type: "text", text: message }];
 				stream([{ type: "tool", op: "update", toolCallId, toolName: "mcp", partial: { content } }]);
@@ -365,6 +383,10 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				return;
 			}
 			case "mcp_call_end": {
+				if (gatewayCall?.serverCallId === event.call.id) {
+					gatewayCall = undefined;
+					return;
+				}
 				const toolCallId = mcpCallId(event.call.id);
 				const ended = live.snapshot().tools.get(toolCallId);
 				endTool(toolCallId, "mcp", { content: ended?.partial?.content ?? [] }, event.call.status !== "completed");
