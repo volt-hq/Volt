@@ -27,8 +27,13 @@ import type { BashOperations } from "../../src/core/tools/bash.ts";
 import * as nativeTools from "../../src/core/tools/index.ts";
 import { WORK_DIRECTORY_ENTRY_TYPE } from "../../src/core/work-directory.ts";
 import type { ControlWorktreeStatus } from "../../src/daemon/control-protocol.ts";
-import type { SessionWorktreeCreateOptions, SessionWorktreeDaemon } from "../../src/daemon/session-worktree.ts";
-import { tryAcquireWorktreeLock } from "../../src/daemon/worktree-lock.ts";
+import {
+	closeLocalSessionManager,
+	restoreLocalSessionWorktree,
+	type SessionWorktreeCreateOptions,
+	type SessionWorktreeDaemon,
+} from "../../src/daemon/session-worktree.ts";
+import { isWorktreeLocked, tryAcquireWorktreeLock } from "../../src/daemon/worktree-lock.ts";
 import { getWorktreesRoot } from "../../src/daemon/worktree-manager.ts";
 import { createTestResourceLoader } from "../utilities.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
@@ -303,6 +308,9 @@ function toolResults(harness: Harness): Array<{ toolName: string; text: string; 
 			: [],
 	);
 }
+
+/** What an enter result says when another conversation uses the worktree too. */
+const SHARED_NOTICE = "Another conversation, for example a pull request review, is using this worktree too";
 
 describe("worktree tool", () => {
 	it("moves the conversation's tools into an existing worktree within the same turn, keeping its system prompt", async () => {
@@ -601,6 +609,39 @@ describe("worktree tool", () => {
 		});
 	});
 
+	it("does not take the conversation's own work in a worktree for another conversation's", async () => {
+		const { home, worktree } = repository();
+		const shell = waitingShell();
+		useShell(shell.operations);
+		const harness = await harnessIn(home);
+		harness.setResponses([
+			fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), { stopReason: "toolUse" }),
+			// Only the lock of the conversation itself is on the worktree here.
+			fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: join("packages", "app") }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("bash", { command: "npm test", background: true }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" }),
+			// Only its background job keeps the lock here.
+			fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), { stopReason: "toolUse" }),
+			fauxAssistantMessage("done"),
+		]);
+
+		await harness.session.prompt("test the app in the worktree, leave, and come back");
+
+		await shell.started;
+		expect(shell.cwds).toEqual([join(worktree, "packages", "app")]);
+		const entered = toolResults(harness).filter((result) => result.text.includes("now works in"));
+		expect(entered.map((result) => result.isError)).toEqual([false, false, false]);
+		for (const result of entered) expect(result.text).not.toContain(SHARED_NOTICE);
+		expect(harness.session.workDirectory).toBe(worktree);
+
+		shell.finish();
+		await harness.session.work.waitForIdle();
+	});
+
 	it("refuses a move called beside other tools, which still run where the conversation works", async () => {
 		const { home, worktree } = repository();
 		const harness = await harnessIn(home);
@@ -846,6 +887,58 @@ describe("worktree tool", () => {
 				`Kept the worktree ${worktree}: this conversation did not create it.`,
 			);
 			expect(daemon.removed).toEqual([]);
+		});
+
+		it("tells the agent when another conversation uses the worktree it enters", async () => {
+			const { home, root } = repository();
+			const agentDir = join(root, "agent");
+			// First, so the worktrees root is spelled the same before and after (Windows short names).
+			mkdirSync(agentDir);
+			const worktree = join(getWorktreesRoot(agentDir), "repo", "shared");
+			git(home, "worktree", "add", "-q", "-b", "shared", worktree);
+			const harness = await harnessIn(home, { agentDir });
+			const enter = () =>
+				fauxAssistantMessage(fauxToolCall("worktree", { action: "enter", path: worktree }), {
+					stopReason: "toolUse",
+				});
+			// A conversation that opened in the worktree, as one opens on a pull request review.
+			const occupant = SessionManager.inMemory(worktree);
+			try {
+				await restoreLocalSessionWorktree(occupant, agentDir);
+				expect(isWorktreeLocked(agentDir, worktree)).toBe(true);
+				harness.setResponses([enter(), fauxAssistantMessage("entered")]);
+				await harness.session.prompt("visit the shared worktree");
+
+				const [entered] = harness.session.messages.filter((message) => message.role === "toolResult");
+				expect(entered).toMatchObject({ toolName: "worktree", isError: false });
+				expect(getMessageText(entered)).toContain(SHARED_NOTICE);
+				expect(getMessageText(entered)).toContain("Create a new worktree instead");
+				expect(entered?.details).toEqual({
+					action: "enter",
+					path: worktree,
+					worktreeRoot: worktree,
+					branch: "shared",
+					created: false,
+					managed: true,
+				});
+				expect(harness.session.workDirectory).toBe(worktree);
+
+				harness.setResponses([
+					fauxAssistantMessage(fauxToolCall("worktree", { action: "exit" }), { stopReason: "toolUse" }),
+					fauxAssistantMessage("left"),
+				]);
+				await harness.session.prompt("leave");
+			} finally {
+				await closeLocalSessionManager(occupant);
+			}
+
+			harness.setResponses([enter(), fauxAssistantMessage("entered")]);
+			await harness.session.prompt("visit it again");
+
+			const again = toolResults(harness).at(-1);
+			expect(again).toMatchObject({ toolName: "worktree", isError: false });
+			expect(again?.text).toContain(`now works in ${worktree}`);
+			expect(again?.text).not.toContain(SHARED_NOTICE);
 		});
 
 		it("needs the daemon to create one", async () => {

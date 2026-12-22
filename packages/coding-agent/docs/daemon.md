@@ -923,6 +923,10 @@ open for clients to view, until `worktree exit` closes it or the conversation th
 started it closes. An `edit` or `write` that lands in the starting checkout instead
 of the worktree says so in its result.
 
+Entering a worktree another conversation uses, such as an open pull request
+review, is allowed, and the result tells the agent that both share one checkout.
+A subagent still open there counts as another conversation.
+
 The daemon records which conversation created each managed worktree.
 `worktree exit` removes the managed worktrees this conversation created: the
 one it leaves, and any it moved away from earlier (entering another worktree

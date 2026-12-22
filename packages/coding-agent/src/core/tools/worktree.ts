@@ -6,6 +6,7 @@ import { type Static, Type } from "typebox";
 import type { ControlWorktreeStatus } from "../../daemon/control-protocol.ts";
 import type { SessionWorktreeDaemon } from "../../daemon/session-worktree.ts";
 import { isPathInside } from "../../daemon/workspace-directory.ts";
+import { isWorktreeLocked } from "../../daemon/worktree-lock.ts";
 import { isPathUnderWorktreesRoot } from "../../daemon/worktree-manager.ts";
 import { canonicalizePath } from "../../utils/paths.ts";
 import type { AgentToolResult, ToolDefinition } from "../extensions/types.ts";
@@ -138,7 +139,11 @@ function workPathIn(worktreeRoot: string, home: GitWorktreeLocation, homeDirecto
 	return isDirectory(counterpart) ? counterpart : worktreeRoot;
 }
 
-function enterResult(details: Extract<WorktreeToolDetails, { action: "enter" }>): AgentToolResult<WorktreeToolDetails> {
+/** The result of an `enter` call; `shared` when another conversation uses the worktree too. */
+function enterResult(
+	details: Extract<WorktreeToolDetails, { action: "enter" }>,
+	shared = false,
+): AgentToolResult<WorktreeToolDetails> {
 	const where = `${details.path}${details.branch ? ` (branch ${details.branch})` : ""}`;
 	const lines = details.unchanged
 		? [`This conversation already works in ${where}.`]
@@ -147,6 +152,11 @@ function enterResult(details: Extract<WorktreeToolDetails, { action: "enter" }>)
 				"Relative paths in read, edit, write, grep, find, and ls, and bash commands, now resolve there, and so do the Git status and language servers. Do not prefix commands with cd to reach it.",
 				"Project instructions (AGENTS.md), settings, permissions, extensions, and trust stay with the directory the conversation started in; this worktree's own copies are not loaded.",
 				"Use worktree exit to move back when the work here is done.",
+				...(shared
+					? [
+							"Another conversation, for example a pull request review, is using this worktree too: its edits and yours share one checkout. Create a new worktree instead (worktree enter without path) unless sharing is meant.",
+						]
+					: []),
 			];
 	return { content: [{ type: "text", text: lines.join("\n") }], details };
 }
@@ -214,6 +224,12 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 		// One spelling of the path, as the worktrees root resolves the agent directory (Windows short names included).
 		const managed = isPathUnderWorktreesRoot(host.agentDir, canonicalizePath(location.worktreeRoot));
 		const record = managed ? await managedRecord(host, homeDirectory, location.worktreeRoot) : undefined;
+		// Before the move, which takes the conversation's own lock. While it works there already, or its commands,
+		// jobs, or reviews run there, it holds the lock itself, so the lock tells nothing of another conversation.
+		const shared =
+			(current?.worktreeRoot === undefined || !samePath(current.worktreeRoot, location.worktreeRoot)) &&
+			host.holders(location.worktreeRoot) === 0 &&
+			isWorktreeLocked(host.agentDir, location.worktreeRoot);
 		await host.move({
 			path,
 			worktreeRoot: location.worktreeRoot,
@@ -221,7 +237,7 @@ async function enter(host: WorktreeToolHost, params: WorktreeToolInput): Promise
 			...(record?.id === undefined ? {} : { worktreeId: record.id }),
 			...(record?.baseRef === undefined ? {} : { baseRef: record.baseRef }),
 		});
-		return enterResult({ action: "enter", ...base, created: false, managed });
+		return enterResult({ action: "enter", ...base, created: false, managed }, shared);
 	}
 
 	const daemon = host.daemon();
