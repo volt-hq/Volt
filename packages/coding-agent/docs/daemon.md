@@ -914,8 +914,11 @@ worktree with the starting directory's project too.
 While the conversation works in a worktree, Volt holds a shared lock on it, so
 `worktree remove` and automatic reclamation wait. Background `bash` jobs and
 `!` commands started there keep holding it after the conversation leaves,
-until they finish, and so does a review started there. An `edit` or `write` that
-lands in the starting checkout instead of the worktree says so in its result.
+until they finish, and so does a review started there. A subagent working there
+holds it too, and can keep holding it once it finished: its conversation may stay
+open for clients to view, until `worktree exit` closes it or the conversation that
+started it closes. An `edit` or `write` that lands in the starting checkout instead
+of the worktree says so in its result.
 
 The daemon records which conversation created each managed worktree.
 `worktree exit` removes the managed worktrees this conversation created: the
@@ -927,6 +930,12 @@ conversation started there is still running, and the agent did not pass
 conversation (a fork of this one included) or the user created, and one Volt
 does not manage are always kept; the result says which and why. Removal keeps
 the branch.
+
+Before it removes a worktree, `worktree exit` closes the conversation's finished
+subagents there, including those its subagents started. Their logs stay, and
+clients can still open them from the conversation. While one of them is running,
+or a client is viewing one, none closes and the worktree stays; a later
+`worktree exit` removes it.
 
 A worktree the conversation created and never removed is not kept forever:
 once the conversation is idle, `retention` (see Cleanup policies above)

@@ -95,6 +95,7 @@ import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
 import { admitRemoteIntent } from "../remote-intents.ts";
 import { type ResolvedSessionTargetWithManager, resolveIrohRemoteSessionTarget } from "../session-target.ts";
+import type { SessionWorktreeDaemon } from "../session-worktree.ts";
 import { holdWorkerGate } from "../worker-gate.ts";
 import type { WorkerExit, WorkerExitReason, WorkerLaunchRequest } from "../worker-launcher.ts";
 import { isPathInside } from "../workspace-directory.ts";
@@ -323,6 +324,16 @@ function canReopen(spec: TerminalOpen, agentDir: string, session: ReadonlyMap<st
 	}
 }
 
+/** What the worker does with the subagents of the conversations it opens. */
+interface WorkerSubagents {
+	/** Claim and host the conversation of one that starts. */
+	readonly register: (
+		event: IrohRemoteSubagentRuntimeCreatedEvent,
+	) => ReturnType<WorkerConversations["registerChild"]>;
+	/** Close those a conversation leaves finished in a worktree. */
+	readonly close: NonNullable<SessionWorktreeDaemon["closeSubagents"]>;
+}
+
 /**
  * Open a top-level conversation in a host of its own: a stored log, for a TUI's `--no-session` one in memory, or
  * for a TUI's new one a log created once its project trust is decided.
@@ -332,9 +343,7 @@ async function openConversation(
 	agentDir: string,
 	client: WorkerDaemonClient,
 	lock: { readonly retryMs: number; readonly signal: AbortSignal },
-	onSubagentRuntimeCreated: (
-		event: IrohRemoteSubagentRuntimeCreatedEvent,
-	) => ReturnType<WorkerConversations["registerChild"]>,
+	subagents: WorkerSubagents,
 	/** The project trust decided for each TUI's conversations here, by client key, then project. */
 	trustSessions: Map<string, Map<string, boolean>>,
 ): Promise<IrohRemoteAgentRuntime> {
@@ -431,13 +440,14 @@ async function openConversation(
 					},
 				}),
 		validateCwd: (cwd) => assertInsideRoot(spec.root, cwd),
-		onSubagentRuntimeCreated,
+		onSubagentRuntimeCreated: subagents.register,
 		// Managed checkouts are restored by the daemon over the worker's own connection.
 		worktreeDaemon: {
 			restore: (sessionRef, cwd) => client.restoreWorktree(sessionRef, cwd),
 			create: (cwd, options) => client.createWorktree(cwd, options),
 			list: (cwd) => client.listWorktrees(cwd),
 			remove: (cwd, id) => client.removeWorktree(cwd, id),
+			closeSubagents: subagents.close,
 		},
 	});
 	return runtime;
@@ -532,6 +542,15 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	const trustSessions = new Map<string, Map<string, boolean>>();
 
 	const active = (): boolean => conversations?.active() ?? false;
+
+	/** The subagents of the conversations `hosted` opens: none closes while a client the worker serves shows it. */
+	const subagentsOf = (hosted: WorkerConversations): WorkerSubagents => ({
+		register: (event) => hosted.registerChild(event),
+		close: (sessionId, root) =>
+			hosted.closeSubagents(sessionId, root, (conversation) =>
+				[...served.values()].some((connection) => connection.observes(conversation)),
+			),
+	});
 
 	/** End the streams serving the conversations of `hosted`. */
 	const endStreams = async (hosted: readonly WorkerConversation[], shutdown: boolean): Promise<void> => {
@@ -701,7 +720,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 					request.agentDir,
 					client,
 					{ retryMs: lockRetryMs, signal: AbortSignal.any([halted.signal, abort.signal]) },
-					(event) => hosted.registerChild(event),
+					subagentsOf(hosted),
 					trustSessions,
 				);
 			} catch (error) {
@@ -900,7 +919,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				request.agentDir,
 				client,
 				{ retryMs: lockRetryMs, signal: halted.signal },
-				(event) => hosted.registerChild(event),
+				subagentsOf(hosted),
 				trustSessions,
 			);
 			if (stopping) {

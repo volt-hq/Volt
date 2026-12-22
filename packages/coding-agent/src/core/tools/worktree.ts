@@ -307,7 +307,17 @@ async function cleanUp(
 	}
 	const daemon = host.daemon();
 	if (daemon?.remove === undefined) return { removed: false, kept: "the volt daemon is not reachable to remove it" };
+	const sessionId = host.sessionId();
 	try {
+		// A finished subagent stays open for clients to view, and keeps its worktree busy until it closes.
+		const subagents = sessionId === undefined ? 0 : ((await daemon.closeSubagents?.(sessionId, worktreeRoot)) ?? 0);
+		if (subagents > 0) {
+			const kept =
+				subagents === 1
+					? "a subagent of this conversation is running there, or a client is viewing it"
+					: `${subagents} subagents of this conversation are running there, or a client is viewing them`;
+			return { removed: false, kept };
+		}
 		await daemon.remove(host.homeDirectory(), worktree.id);
 	} catch (error) {
 		return { removed: false, kept: `the daemon refused to remove it (${daemonError(error)})` };

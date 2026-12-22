@@ -29,8 +29,10 @@ import { HostReviewDiscussionService, type ReviewDiscussionService } from "../..
 import { ReviewSourceUnavailableError } from "../../core/review-links.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
 import type { SubagentRuntimeRegistration } from "../../core/subagents/index.ts";
+import { canonicalizePath } from "../../utils/paths.ts";
 import type { ControlRequest, WorkerHostKind, WorkerSpawnSpec } from "../control-protocol.ts";
 import type { DaemonLogger } from "../log.ts";
+import { isPathInside } from "../workspace-directory.ts";
 import { observeCompactionFailures } from "./compaction-failure-log.ts";
 import type { IrohRemoteAgentRuntime, IrohRemoteSubagentRuntimeCreatedEvent } from "./conversation-factory.ts";
 import { type WorkerDaemonClient, WorkerRequestError } from "./daemon-client.ts";
@@ -50,6 +52,8 @@ export interface WorkerConversation {
 	readonly kind: "conversation" | WorkerHostKind;
 	/** The top-level conversation whose group it is in (its own id for one). */
 	readonly top: string;
+	/** The conversations a subagent was started under, its parent first; undefined for any other conversation. */
+	readonly startedUnder?: readonly string[];
 }
 
 const worktreeValidator = Compile(RpcSessionWorktreeSchema);
@@ -254,13 +258,45 @@ export class WorkerConversations {
 		if (errors.length > 1) throw new AggregateError(errors, "The worker's conversations did not close");
 	}
 
+	/**
+	 * Close the subagents started under `sessionId`, at any depth, that work in
+	 * the worktree at `root`, and wait for their release, so the daemon can
+	 * remove it. One that is active, has a client, or is `viewed` keeps the
+	 * worktree: then none closes. Resolves with how many keep it.
+	 */
+	async closeSubagents(
+		sessionId: string,
+		root: string,
+		viewed: (conversation: HostedConversation) => boolean,
+	): Promise<number> {
+		const worktreeRoot = canonicalizePath(root);
+		const subagents = [...this.hosted.values()].filter(
+			({ conversation, startedUnder }) =>
+				startedUnder?.includes(sessionId) &&
+				[conversation.cwd, conversation.session.workDirectoryState?.worktreeRoot].some(
+					(path) => path !== undefined && isPathInside(worktreeRoot, canonicalizePath(path)),
+				),
+		);
+		const kept = subagents.filter(
+			({ host, conversation }) =>
+				!conversation.closed &&
+				(conversation.isActive() || host.clientsOf(conversation).length > 0 || viewed(conversation)),
+		);
+		if (kept.length === 0) await this.closeAndRelease(subagents);
+		return kept.length;
+	}
+
 	/** Close the conversations `head`'s group claimed, and wait for their release. */
 	private async closeMembers(head: WorkerConversation): Promise<void> {
-		const members = [...this.hosted.values()].filter((entry) => entry.top === head.top && entry !== head);
+		await this.closeAndRelease([...this.hosted.values()].filter((entry) => entry.top === head.top && entry !== head));
+	}
+
+	/** Close `entries`, those already closing only waited for, and wait for their release. Never rejects. */
+	private async closeAndRelease(entries: readonly WorkerConversation[]): Promise<void> {
 		await Promise.allSettled(
-			members.map((entry) => (entry.conversation.closed ? undefined : entry.host.close(entry.conversation))),
+			entries.map((entry) => (entry.conversation.closed ? undefined : entry.host.close(entry.conversation))),
 		);
-		await Promise.allSettled(members.map((entry) => this.releases.get(entry.conversation.id)));
+		await Promise.allSettled(entries.map((entry) => this.releases.get(entry.conversation.id)));
 	}
 
 	reviewDiscussions(conversation: HostedConversation): ReviewDiscussionService {
@@ -381,8 +417,9 @@ export class WorkerConversations {
 
 	/**
 	 * A subagent of a hosted conversation created its child: claim it, so a
-	 * phone opening the child reaches this worker. The child stays open until
-	 * the worker stops.
+	 * phone opening the child reaches this worker. The child stays open once it
+	 * finished, until its group closes or a conversation it was started under
+	 * leaves the worktree it works in (`closeSubagents`).
 	 */
 	async registerChild(event: IrohRemoteSubagentRuntimeCreatedEvent): Promise<SubagentRuntimeRegistration> {
 		const parent = this.hosted.get(event.parentSessionId);
@@ -401,7 +438,13 @@ export class WorkerConversations {
 			commit: () => {
 				if (state !== "prepared") return;
 				state = "committed";
-				this.track({ host: event.host, conversation: event.conversation, kind: "child", top: parent.top });
+				this.track({
+					host: event.host,
+					conversation: event.conversation,
+					kind: "child",
+					top: parent.top,
+					startedUnder: [event.parentSessionId, ...(parent.startedUnder ?? [])],
+				});
 			},
 			rollback: async () => {
 				if (state === "rolled-back") return;
