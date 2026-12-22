@@ -4,11 +4,13 @@
  * of recovering the same facts from the text the model gets, which is joined,
  * bounded, and possibly rewritten by hooks. The model never sees it.
  */
+import { isDeepStrictEqual } from "node:util";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { type Static, Type } from "typebox";
 import { omitUndefined } from "../../utils/json.ts";
 import { ellipsize, isRecord } from "../tools/present-utils.ts";
 import { stripTerminalControls } from "../ui/ansi-tokens.ts";
+import { MCP_DIRECT_TOOL_PREFIX } from "./config.ts";
 import type { McpGatewayInput, McpSearchMatch } from "./types.ts";
 
 const LABEL_MAX_CHARS = 240;
@@ -182,6 +184,24 @@ export function summarizeMcpResult(action: McpGatewayInput["action"], result: un
 export function summarizeMcpError(message: string): McpResultSummary {
 	const label = labelOf(message);
 	return label === undefined ? {} : { label };
+}
+
+/**
+ * `after`, what an extension hook made of `toolName`'s result `before`, without a summary that no longer tells what
+ * the result says. The summary quotes the original, so once a hook changed the text and left the summary, it could show
+ * what the hook removed. Other tools' details are their own.
+ */
+export function withoutStaleMcpSummary<T extends { readonly content: unknown; readonly details?: unknown }>(
+	toolName: string,
+	before: { readonly content: unknown; readonly details?: unknown },
+	after: T,
+): T {
+	if (toolName !== "mcp" && !toolName.startsWith(MCP_DIRECT_TOOL_PREFIX)) return after;
+	if (!isRecord(before.details) || !isRecord(after.details) || after.details.summary === undefined) return after;
+	if (isDeepStrictEqual(before.content, after.content)) return after;
+	if (!isDeepStrictEqual(before.details.summary, after.details.summary)) return after;
+	const { summary: _stale, ...details } = after.details;
+	return { ...after, details };
 }
 
 function cacheOf(result: Record<string, unknown>): { cacheId?: string } {

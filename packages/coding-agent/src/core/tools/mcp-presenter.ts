@@ -421,22 +421,25 @@ function presentCall(input: ToolPresentInput, shownArgs: Args): ToolPresentation
  */
 export const presentMcp: ToolPresenter = (input) => presentCall(input, {});
 
-/** The server tool a direct tool's result names. Throws without one: the call then gets the generic presentation. */
-function recordedTarget(input: ToolPresentInput): { server: string; tool: string } {
+/** The server tool a direct tool's result names, if it does: one that ran it does. */
+function recordedTarget(input: ToolPresentInput): { server: string; tool: string } | undefined {
 	const details = input.result?.details;
 	if (isRecord(details) && typeof details.server === "string" && typeof details.tool === "string") {
 		return { server: details.server, tool: details.tool };
 	}
-	throw new Error("The result names no MCP tool");
+	return undefined;
 }
 
 /**
- * A direct tool: the gateway's card for a call of `target`, with the call's arguments, which are the server tool's
- * own. Without `target`, for a tool that is no longer registered, its result says what it called.
+ * A direct tool: the gateway's card for a call of the server tool, with the call's arguments, which are that tool's own.
+ * The result says what it called, because server tools with similar names can have had the same direct tool's name. A
+ * call without such a result is one of `registered`; for a tool that no longer is, it throws and presents generically.
  */
-export function presentMcpTool(target?: { readonly server: string; readonly tool: string }): HostToolPresenter {
+export function presentMcpTool(registered?: { readonly server: string; readonly tool: string }): HostToolPresenter {
 	return (input) => {
-		const { server, tool } = target ?? recordedTarget(input);
+		const target = recordedTarget(input) ?? registered;
+		if (target === undefined) throw new Error("The result names no MCP tool");
+		const { server, tool } = target;
 		return presentCall({ ...input, args: { action: "call", server, tool } }, input.shownArgs ?? {});
 	};
 }

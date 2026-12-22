@@ -12,7 +12,7 @@
  */
 
 import { ProjectionCache } from "../protocol/projection/cache.ts";
-import { builtinToolPresenter } from "../tools/presenters.ts";
+import { BUILTIN_TOOL_PRESENTERS, builtinToolPresenter } from "../tools/presenters.ts";
 import { BUILTIN_MESSAGE_PRESENTERS, HOST_CUSTOM_MESSAGE_TYPES } from "../ui/message-presenters.ts";
 import type { UiActionPolicy } from "../ui/normalize.ts";
 import {
@@ -64,8 +64,10 @@ export class SessionPresenters implements PresenterSet {
 		const policy = tool?.extensionId === undefined ? HOST_UI_POLICY : this.extensionPolicy(tool.extensionId);
 		if (tool?.present !== undefined) return { present: tool.present, policy };
 		// An extension's tool of a built-in's name presents as the built-in, binding only what the extension may:
-		// its results are the extension's, so the actions they name are too.
-		const builtin = builtinToolPresenter(toolName);
+		// its results are the extension's, so the actions they name are too. One named like an MCP direct tool is not
+		// one: it presents generically, with its arguments.
+		const builtin =
+			tool?.extensionId === undefined ? builtinToolPresenter(toolName) : BUILTIN_TOOL_PRESENTERS.get(toolName);
 		return builtin === undefined ? undefined : { present: builtin, policy };
 	}
 

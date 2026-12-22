@@ -106,20 +106,20 @@ Tool rendering:
 - Collapsed, a finished call shows at most one line about its result, plus a warning when output was truncated. The warning gives the cache id for `read_cache`, if the output could be stored.
 - Expanded, it shows the exact target and the complete result the model received. Terminal colors are removed, and text inside other control sequences, such as window titles, stays visible. Only the [presentation size limit](extensions.md#tool-presentation) cuts it, and a cut ends in `…`.
 
-[Direct tools](#token-budget-strategy) use the same card, titled by the server's tool instead of the `mcp__` name. Expanded, it also shows the start of the call's arguments. A paired device sees them only while the call runs; its transcript leaves them out, because arguments can hold a secret. A result keeps its card when its tool is no longer offered, for example after `directTools` changes.
+[Direct tools](#token-budget-strategy) use the same card, titled by the server's tool instead of the `mcp__` name. Expanded, it also shows the start of the call's arguments. In a paired device's transcript, a finished call's card leaves that part out, because arguments can hold a secret; a result or error that quotes them still shows them. A result the tool returned keeps its card when the tool is no longer offered, for example after `directTools` changes.
 
 Each part of a finished call comes from one place:
 
 | Part | Source |
 |---|---|
-| Action and target | The call's arguments, or the server tool a direct tool calls |
+| Action and target | The call's arguments, or the server tool a direct tool's result records |
 | Success or failure | The final result's `isError` |
 | Counts, a single returned match, warnings, and the collapsed line | `details.summary`, which the gateway or direct tool records and the model does not see |
 | Expanded result | The final result's text |
 
 A search that returns a single match names it in the title. Other tools may match too: a search returns at most `limit` matches.
 
-The gateway records no summary for a call that is blocked, cancelled, or invalid, and an extension's [`tool_result` hook](extensions.md#tool_result) can remove a summary or make it invalid. The title then uses only the arguments, a failed call shows the first line of its error text (unless that text is JSON), and the expanded result is still complete.
+There is no summary for a call that is blocked, cancelled, or invalid. Volt also removes it when an extension's [`tool_result`](extensions.md#tool_result) or `message_end` hook changes the result's text without setting another summary, because it can quote what the hook removed. The title then uses only the action and target, a failed call shows the first line of its error text (unless that text is JSON), and the expanded result is still complete.
 
 ### Print, JSON, and RPC modes
 

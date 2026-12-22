@@ -230,6 +230,17 @@ describe("MCP direct tool card", () => {
 		expectCompleteBody(largeArguments, result);
 	});
 
+	it("names the tool a result records, not one registered since under the same name", () => {
+		const recorded = { server: "my-server", tool: "list-issues" };
+		const present = presentMcpTool({ server: "my_server", tool: "list_issues" });
+		const card = mcpCard({}, { content: [text(result)], details: recorded }, undefined, present);
+		expect(plainText(card.title)).toBe("List issues · my-server");
+		expect(codeOf(card.body, "target")).toBe("Server: my-server\nTool: list-issues");
+		// A call that never ran records nothing.
+		const blocked = mcpCard({}, { content: [text("Blocked")], details: {}, isError: true }, undefined, present);
+		expect(codeOf(blocked.body, "target")).toBe("Server: my_server\nTool: list_issues");
+	});
+
 	it("takes the target of a tool that is no longer registered from its result, and only from a direct tool's", () => {
 		const answer = { content: [text(result)], details };
 		const present = presentMcpTool();
@@ -260,7 +271,8 @@ describe("MCP card sources", () => {
 
 	it.each([
 		{ hook: "nothing", collapsed: "Note text" },
-		{ hook: "content", content: "Rewritten", collapsed: "Note text" },
+		// The session then drops the summary: mcp-result-hooks.test.ts.
+		{ hook: "content", content: "Rewritten", details: { result: details.result }, collapsed: undefined },
 		{ hook: "details, without a summary", details: { owner: "hook" }, collapsed: undefined },
 		{
 			hook: "details, with an invalid summary",

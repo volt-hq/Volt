@@ -1888,8 +1888,10 @@ describe("MCP support", () => {
 			expect(viaDirect.details).toMatchObject({ ...target, summary });
 			expect(viaDirect.details.summary).toEqual(summary);
 			expect(viaDirect.isError === true).toBe(isError === true);
-			// The card holds all of the result, whichever tool made the call.
+			// What the model reads names the server tool, also when the call threw.
 			const [block] = viaDirect.content;
+			expect(JSON.parse(block.type === "text" ? block.text : "")).toMatchObject({ action: "call", ...target });
+			// The card holds all of the result, whichever tool made the call.
 			const card = mcpCard({ path: "a.md" }, viaDirect, undefined, definition.present as HostToolPresenter);
 			expectCompleteBody(card, block.type === "text" ? block.text : "");
 			expect(plainText(card.title)).toBe(isError ? "Failed: Read note" : "Read note · fake");

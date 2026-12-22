@@ -199,6 +199,22 @@ describe("presentations of projected entries", () => {
 		}
 	});
 
+	test("presents an extension's own mcp__ tool as the extension's, with its arguments", async () => {
+		const name = "mcp__docs__read_note";
+		const { session, id } = await call(name, { path: "a.md" }, "ok", { server: "docs", tool: "read_note" });
+		const generic = view(session, id, presenters({ [name]: { extensionId: "bridge" } }))?.presentation;
+		expect(generic).toMatchObject({ title: name });
+		expect(JSON.stringify(generic)).toContain("a.md");
+	});
+
+	test("gives an extension's presenter the documented input only", async () => {
+		const { session, id } = await call("demo", { target: "x" }, "ok");
+		const present = vi.fn(demoPresenter);
+		view(session, id, presenters({ demo: { present, extensionId: "demo" } }));
+		expect(present.mock.calls).toEqual([[expect.any(Object)]]);
+		expect(Object.keys(present.mock.calls[0][0]).sort()).toEqual(["args", "argsComplete", "cwd", "result", "state"]);
+	});
+
 	test("presents custom messages with their type's presenter on the local profile only", async () => {
 		const session = SessionManager.inMemory(PROJECT);
 		const id = await session.logWriter.appendCustomMessageEntry("demo-note", "plain text", true, { level: 3 });

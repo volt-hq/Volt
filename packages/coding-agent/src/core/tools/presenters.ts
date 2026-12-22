@@ -658,8 +658,9 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 const presentUnregisteredMcpTool = presentMcpTool();
 
 /**
- * The presenter of calls of `toolName` when no registered tool presents them: a built-in tool's, or that of an MCP
- * direct tool, which leaves the registry with its server's metadata while its results stay in the log.
+ * The presenter of calls of `toolName`, a tool of the host's or one no longer registered, without a presenter of its
+ * own: a built-in tool's, or that of an MCP direct tool, which leaves the registry with its server's metadata while its
+ * results stay in the log.
  */
 export function builtinToolPresenter(toolName: string): HostToolPresenter | undefined {
 	return (
