@@ -56,10 +56,12 @@
  * forced stop (then aborts it; a stop for lost authority aborts it at once),
  * ends its clients' streams, closes its conversations
  * (`session_shutdown{quit}`), has the daemon end the processes descended from
- * it (`worker_exit`), and exits. Losing its daemon connection stops it the
- * same way, without the daemon: a worker never outlives its daemon. A crash
- * takes every conversation it hosts with it; their clients reconnect, and
- * spawn a replacement.
+ * it (`worker_exit`), and exits. A stop or a close for lost authority that
+ * arrives while it stops for another reason aborts at once the turns it
+ * covers: every one, or the closed group's. Losing its daemon connection
+ * stops it the same way, without the daemon: a worker never outlives its
+ * daemon. A crash takes every conversation it hosts with it; their clients
+ * reconnect, and spawn a replacement.
  *
  * A worker spawned for a TUI's trust preflight hosts nothing: it decides the
  * project trust of a conversation in the TUI's directory as an open would,
@@ -665,13 +667,16 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 	};
 
 	const onClose = (event: WorkerCloseEvent): void => {
+		// Lost authority stops the group's turns at once.
+		const authority = event.force && event.reason === "authority";
 		void (async () => {
 			// A conversation still opening closes once it opened (or failed to); a forced close stops its open.
 			if (event.force) openAborts.get(event.sessionId)?.abort();
 			await opening.get(event.sessionId)?.catch(() => undefined);
 			const hosted = conversations;
 			if (stopping || !hosted || hosted.top(event.sessionId) === undefined) {
-				// Closed already, or the worker stops: nothing of it serves on.
+				// Closed already, or the worker stops: nothing of it serves on. A stop may leave its turns their time.
+				if (stopping && authority) abortTurns(hosted?.group(event.sessionId) ?? []);
 				await client.closeResult(event.closeId, "closed").catch(() => undefined);
 				return;
 			}
@@ -682,9 +687,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				return;
 			}
 			await client.closeResult(event.closeId, "closed").catch(() => undefined);
-			// Lost authority stops the group's turns at once.
-			const capMs = !event.force ? undefined : event.reason === "authority" ? 0 : WORKER_TURN_CAP_MS;
-			await closeGroup(event.sessionId, capMs);
+			await closeGroup(event.sessionId, authority ? 0 : event.force ? WORKER_TURN_CAP_MS : undefined);
 		})();
 	};
 

@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type AssistantMessage, fauxAssistantMessage } from "@hansjm10/volt-ai";
+import { type AssistantMessage, type FauxResponseFactory, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -162,6 +162,90 @@ function changedCatalogs(client: ProtocolClient): string[] {
 		if (frame.type === "changed") catalogs.push(frame.catalog);
 	});
 	return catalogs;
+}
+
+/** A turn whose model call lasts until it is aborted, or the test answers it. */
+interface HeldTurn {
+	readonly client: ProtocolClient;
+	readonly sessionId: string;
+	/** The abort signal of the turn's model call. */
+	readonly signal: AbortSignal;
+	readonly answer: (text: string) => void;
+}
+
+/**
+ * A worker hosts `sessionId`, whose close after the TTL hangs in an extension
+ * until `releaseShutdowns`, and `count` conversations beside it that each run
+ * a turn. The close went out; `retire` has its time limit pass.
+ */
+async function hangingClose(count: number) {
+	const harness = await createDaemonHarness({
+		detachedRuntimeTtlMs: 300,
+		workerExtensions: [HELD_SHUTDOWN_EXTENSION_PATH],
+	});
+	cleanups.push(() => harness.dispose());
+	const calls: Array<Pick<HeldTurn, "signal" | "answer">> = [];
+	harness.faux.setResponses(
+		Array.from(
+			{ length: count },
+			(): FauxResponseFactory => (_context, options) => {
+				if (!options?.signal) throw new Error("A turn's model call has no abort signal");
+				const reply = Promise.withResolvers<AssistantMessage>();
+				const answer = (text: string) => reply.resolve(fauxAssistantMessage(text));
+				options.signal.addEventListener("abort", () => answer("aborted"), { once: true });
+				calls.push({ signal: options.signal, answer });
+				return reply.promise;
+			},
+		),
+	);
+	const tui = await harness.connect("tui");
+	const open = (target: ConversationOpenRequest["target"]) =>
+		openTui(tui, { target, spawn: spawnOptions(harness.workspacePath), clientKey: "tui-1" });
+	const stuck = await open({ kind: "new" });
+	const sessionId = stuck.opened.sessionId;
+	const neighbours: Array<Awaited<ReturnType<typeof open>>> = [];
+	for (let index = 0; index < count; index++) neighbours.push(await open({ kind: "new" }));
+	const [worker] = harness.workers.list();
+	expect(worker?.sessionIds).toEqual([sessionId, ...neighbours.map(({ opened }) => opened.sessionId)]);
+	const releaseShutdowns = holdShutdowns();
+	cleanups.push(async () => {
+		releaseShutdowns();
+		for (const call of calls) call.answer("the test ended");
+	});
+	// One turn after the other, so each model call is matched to its conversation.
+	const turns: HeldTurn[] = [];
+	for (const { opened, client } of neighbours) {
+		await client.prompt("take your time");
+		await vi.waitFor(() => expect(calls).toHaveLength(turns.length + 1), { timeout: 10_000 });
+		turns.push({ client, sessionId: opened.sessionId, ...calls[turns.length] });
+	}
+
+	// The retention timer and the limits run on a fake clock; sockets stay real.
+	vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+	await stuck.client.stop();
+	await vi.waitFor(
+		() =>
+			expect(harness.audit()).toContainEqual(
+				expect.objectContaining({
+					type: "worker_close",
+					details: expect.objectContaining({ sessionId, reason: "retention", force: false }),
+				}),
+			),
+		{ timeout: 10_000 },
+	);
+	const retire = async () => {
+		await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS);
+		expect(harness.workers.list()).toMatchObject([{ workerId: worker?.workerId, state: "retiring" }]);
+		await vi.waitFor(() =>
+			expect(harness.audit()).toContainEqual(
+				expect.objectContaining({
+					type: "worker_stop",
+					details: expect.objectContaining({ workerId: worker?.workerId, reason: "retention", force: true }),
+				}),
+			),
+		);
+	};
+	return { harness, open, worker, sessionId, turns, retire, releaseShutdowns };
 }
 
 describe("conversations TUIs open in workers", () => {
@@ -527,57 +611,16 @@ describe("conversations TUIs open in workers", () => {
 	}, 60_000);
 
 	it("opens a conversation again whose close after the TTL hangs: its worker is retired, and its neighbour's running turn still finishes (#1490)", async () => {
-		const harness = await createDaemonHarness({
-			detachedRuntimeTtlMs: 300,
-			workerExtensions: [HELD_SHUTDOWN_EXTENSION_PATH],
-		});
-		cleanups.push(() => harness.dispose());
-		const reply = Promise.withResolvers<AssistantMessage>();
-		harness.faux.setResponses([() => reply.promise]);
-		const tui = await harness.connect("tui");
-		const spawn = spawnOptions(harness.workspacePath);
-		const stuck = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
-		const neighbour = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
-		const sessionId = stuck.opened.sessionId;
-		const [worker] = harness.workers.list();
-		expect(worker?.sessionIds).toEqual([sessionId, neighbour.opened.sessionId]);
-		const releaseShutdowns = holdShutdowns();
-		cleanups.push(async () => {
-			releaseShutdowns();
-			reply.resolve(fauxAssistantMessage("the test ended"));
-		});
-		await neighbour.client.prompt("take your time");
-
-		// The retention timer and the limits run on a fake clock; sockets stay real.
-		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
-		await stuck.client.stop();
-		await vi.waitFor(
-			() =>
-				expect(harness.audit()).toContainEqual(
-					expect.objectContaining({
-						type: "worker_close",
-						details: expect.objectContaining({ sessionId, reason: "retention", force: false }),
-					}),
-				),
-			{ timeout: 10_000 },
-		);
-		const reopening = openTui(tui, { target: { kind: "session", sessionId }, spawn, clientKey: "tui-1" });
+		const { harness, open, worker, sessionId, turns, retire, releaseShutdowns } = await hangingClose(1);
+		const [neighbour] = turns;
+		const reopening = open({ kind: "session", sessionId });
 		// A failure before it is awaited below is that assertion's to report.
 		reopening.catch(() => undefined);
 
-		await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS);
-		expect(harness.workers.list()).toMatchObject([{ workerId: worker?.workerId, state: "retiring" }]);
-		await vi.waitFor(() =>
-			expect(harness.audit()).toContainEqual(
-				expect.objectContaining({
-					type: "worker_stop",
-					details: expect.objectContaining({ workerId: worker?.workerId, reason: "retention", force: true }),
-				}),
-			),
-		);
+		await retire();
 		// The neighbour's turn may still finish.
 		await vi.advanceTimersByTimeAsync(30_000);
-		reply.resolve(fauxAssistantMessage("finished in time"));
+		neighbour.answer("finished in time");
 		await vi.waitFor(() => expect(assistantTexts(neighbour.client)).toEqual(["finished in time"]), {
 			timeout: 10_000,
 		});
@@ -600,6 +643,43 @@ describe("conversations TUIs open in workers", () => {
 		const hosts = harness.workers.list().filter((candidate) => candidate.sessionIds.includes(sessionId));
 		expect(hosts).toHaveLength(1);
 		expect(hosts[0]?.workerId).not.toBe(worker?.workerId);
+	}, 60_000);
+
+	it("stops the turn of a conversation that loses its authority at once while its worker retires for another, whose neighbour's turn still finishes (#1495)", async () => {
+		const { harness, turns, retire, releaseShutdowns } = await hangingClose(2);
+		const [lost, neighbour] = turns;
+		await retire();
+		expect(turns.map(({ signal }) => signal.aborted)).toEqual([false, false]);
+
+		const closing = harness.workers.closeConversation("ws", lost.sessionId, "authority");
+		await vi.waitFor(() => expect(lost.signal.aborted).toBe(true), { timeout: 10_000 });
+		// Not the 60 s cap, which stops every turn: the neighbour's runs on.
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(neighbour.signal.aborted).toBe(false);
+		neighbour.answer("finished in time");
+		await vi.waitFor(() => expect(assistantTexts(neighbour.client)).toEqual(["finished in time"]), {
+			timeout: 10_000,
+		});
+
+		releaseShutdowns();
+		await closing;
+		expect(harness.workers.hosts("ws", lost.sessionId)).toBe(false);
+	}, 60_000);
+
+	it("stops every turn of a worker at once when its workspace is fenced while it retires for another reason (#1495)", async () => {
+		const { harness, turns, retire, releaseShutdowns } = await hangingClose(2);
+		await retire();
+		expect(turns.map(({ signal }) => signal.aborted)).toEqual([false, false]);
+
+		const fence = harness.workers.fenceWorkspace("ws", { all: true });
+		// The wait is shorter than the 60 s cap, which would stop them too.
+		await vi.waitFor(() => expect(turns.map(({ signal }) => signal.aborted)).toEqual([true, true]), {
+			timeout: 10_000,
+		});
+
+		releaseShutdowns();
+		await fence;
+		expect(harness.workers.list()).toEqual([]);
 	}, 60_000);
 
 	it("closes one conversation without the option to refuse and leaves its neighbour attached (D11)", async () => {

@@ -44,14 +44,17 @@
  * client left for `EXCLUSIVE_WORKER_RETENTION_MS` (its client reconnects
  * within it after a move). A fenced workspace closes admission for that
  * workspace and retires its workers without the option to refuse, until
- * their exit is observed. A worker's exit, however it happens, removes its
- * record and fails the opens that waited for its conversations. A worker
- * opening a TUI's conversation may ask the TUI whose open opens it
- * (`worker_host_request`: its project trust prompts, P7-8b); the wait for
- * that conversation's `worker_ready` pauses while the TUI is asked, and
- * starts over once it answered. A TUI's new conversation may be created by
- * its worker once that decided its project trust (#1127): its `worker_ready`
- * reports the log, which the registry keeps as the conversation's.
+ * their exit is observed. Authority lost while a worker retires for another
+ * reason still reaches it, and stops at once the turns it covers: one group's,
+ * or for a fence every one, within the time limit that already runs. A
+ * worker's exit, however it happens, removes its record and fails the opens
+ * that waited for its conversations. A worker opening a TUI's conversation
+ * may ask the TUI whose open opens it (`worker_host_request`: its project
+ * trust prompts, P7-8b); the wait for that conversation's `worker_ready`
+ * pauses while the TUI is asked, and starts over once it answered. A TUI's
+ * new conversation may be created by its worker once that decided its project
+ * trust (#1127): its `worker_ready` reports the log, which the registry keeps
+ * as the conversation's.
  *
  * A TUI's trust preflight spawns a worker of its own that hosts nothing: it
  * is never routed into, asks that TUI as an open would, reports what it
@@ -316,8 +319,12 @@ interface WorkerRecord {
 	readonly exclusiveTo: string | undefined;
 	launched: LaunchedWorker | undefined;
 	connectionId: string | undefined;
-	/** Its key's generation was fenced, or it is being stopped without the option to refuse. */
-	forced: boolean;
+	/**
+	 * Why it is being stopped without the option to refuse, undefined while it
+	 * is not: `authority` once its key's generation was fenced, also when it
+	 * was stopping for another reason already.
+	 */
+	forced: WorkerStopReason | undefined;
 	/** The hosted conversations the worker last reported active. */
 	active: Set<string>;
 	readonly attachments: Map<number, { readonly kind: WorkerClientKind; readonly sessionId: string }>;
@@ -648,7 +655,7 @@ export class WorkerRegistry {
 			exclusiveTo,
 			launched: undefined,
 			connectionId: undefined,
-			forced: false,
+			forced: undefined,
 			active: new Set(),
 			attachments: new Map(),
 			stop: undefined,
@@ -1757,12 +1764,15 @@ export class WorkerRegistry {
 	 * (the retire listeners), then it stops, aborting a turn still running
 	 * after 60 s. A worker that has not exited by the forced-stop timeout (its
 	 * event loop is blocked) is killed after the processes descended from it,
-	 * so no fence waits for it forever.
+	 * so no fence waits for it forever. Authority lost while it retires for
+	 * another reason sends one more stop, which aborts its turns at once; the
+	 * forced-stop timeout keeps running from the first. Any other later call
+	 * only waits.
 	 * Resolves once it exited.
 	 */
 	private retire(record: WorkerRecord, reason: WorkerStopReason): Promise<WorkerExit> {
 		if (!record.forced) {
-			record.forced = true;
+			record.forced = reason;
 			this.beginRetiring(record);
 			const sessionIds = [...record.hosts.keys()];
 			for (const listener of [...this.retireListeners]) listener(record.workerId, reason, sessionIds);
@@ -1776,6 +1786,9 @@ export class WorkerRegistry {
 			}, WORKER_FORCED_STOP_TIMEOUT_MS);
 			timer.unref?.();
 			void record.exited.promise.then(() => clearTimeout(timer));
+		} else if (reason === "authority" && record.forced !== "authority") {
+			record.forced = reason;
+			this.sendStop(record, reason, true);
 		}
 		return record.exited.promise;
 	}
@@ -1811,15 +1824,19 @@ export class WorkerRegistry {
 	 * Close the conversation hosting `sessionId` of `workspaceName` without the
 	 * option to refuse (its client lost its authority, its worktree is being
 	 * removed, a phone's fresh pairing replaces it): its group closes in its worker, and the
-	 * worker's other groups keep serving. A worker that is starting, or not
-	 * live, retires instead. Resolves once the group was released or the
-	 * worker exited; at once when no worker hosts it.
+	 * worker's other groups keep serving. A worker already stopping without
+	 * the option to refuse, for another reason than lost authority, is told of
+	 * the close too, and its other groups keep the time that stop left them. A
+	 * worker that is starting, or otherwise not live, retires instead.
+	 * Resolves once the group was released or the worker exited; at once when
+	 * no worker hosts it.
 	 */
 	async closeConversation(workspaceName: string, sessionId: string, reason: WorkerStopReason): Promise<void> {
 		const record = this.hostOf(sessionId);
 		if (!record || record.workspaceName !== workspaceName) return;
 		const top = this.topOf(record, sessionId);
-		if (record.state !== "live" || record.forced || !top) {
+		const closable = record.forced ? record.forced !== "authority" : record.state === "live";
+		if (!closable || !top) {
 			await this.retire(record, reason);
 			return;
 		}

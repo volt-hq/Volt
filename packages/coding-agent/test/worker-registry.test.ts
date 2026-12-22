@@ -1248,6 +1248,59 @@ describe("worker registry", () => {
 			await vi.advanceTimersByTimeAsync(1);
 			expect(stops(worker)).toMatchObject([{ reason: "retention", force: true }]);
 		});
+
+		/** The worker never finished that close, and has been retiring for it for `sinceMs`. */
+		async function retiringForRetention(sinceMs: number) {
+			const h = await closingAfterTtl();
+			await h.answer("closed");
+			await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS);
+			expect(h.stops(h.worker)).toMatchObject([{ reason: "retention", force: true }]);
+			await vi.advanceTimersByTimeAsync(sinceMs);
+			/** The limit runs from the retention stop, whatever the worker was told since. */
+			const expectKilledOnTime = async () => {
+				await vi.advanceTimersByTimeAsync(WORKER_FORCED_STOP_TIMEOUT_MS - sinceMs - 1);
+				expect(h.killed).toEqual([]);
+				await vi.advanceTimersByTimeAsync(1);
+				expect(h.killed).toEqual([h.worker.request.workerId]);
+				await vi.advanceTimersByTimeAsync(WORKER_FORCED_STOP_TIMEOUT_MS);
+				expect(h.killed).toHaveLength(1);
+			};
+			return { ...h, expectKilledOnTime };
+		}
+
+		it("tells the worker retiring for it which conversation lost its authority, once, within the same limit (#1495)", async () => {
+			const { registry, worker, closes, stops, expectKilledOnTime } = await retiringForRetention(30_000);
+			const closing = [
+				registry.closeConversation("ws", "s1", "authority"),
+				registry.closeConversation("ws", "s1", "authority"),
+			];
+			const told = [
+				{ sessionId: "s2", reason: "retention", force: false },
+				{ sessionId: "s1", reason: "authority", force: true },
+			];
+			expect(closes(worker)).toMatchObject(told);
+			await expectKilledOnTime();
+			// No other conversation of the worker is told to stop at once.
+			expect(closes(worker)).toMatchObject(told);
+			expect(stops(worker)).toMatchObject([{ reason: "retention", force: true }]);
+			worker.exit({ reason: "crashed", error: "signal SIGKILL" });
+			await Promise.all(closing);
+		});
+
+		it("tells the worker retiring for it that its workspace was fenced, once, within the same limit (#1495)", async () => {
+			const { registry, worker, closes, stops, expectKilledOnTime } = await retiringForRetention(30_000);
+			const fences = [registry.fenceWorkspace("ws", { all: true }), registry.fenceWorkspace("ws", { all: true })];
+			const told = [
+				{ reason: "retention", force: true },
+				{ reason: "authority", force: true },
+			];
+			expect(stops(worker)).toMatchObject(told);
+			await expectKilledOnTime();
+			expect(stops(worker)).toMatchObject(told);
+			expect(closes(worker)).toHaveLength(1);
+			worker.exit({ reason: "crashed", error: "signal SIGKILL" });
+			await Promise.all(fences);
+		});
 	});
 
 	it("asks only the open that opens a conversation, pausing its ready wait until the answer", async () => {
