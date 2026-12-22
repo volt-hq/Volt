@@ -32,8 +32,9 @@
  * TTL (`detachedRuntimeTtlMs` in the daemon's state settings) runs only while
  * the group is open, detached, and idle (the worker's last `worker_activity`);
  * when it fires, the worker is asked to close the group and may refuse because
- * it turned active. A worker that hosts nothing after a release retires
- * (`worker_stop`).
+ * it turned active. A worker that neither refuses a close nor finishes it
+ * within `WORKER_CLOSE_TIMEOUT_MS` is stuck, and retires without the option to
+ * refuse. A worker that hosts nothing after a release retires (`worker_stop`).
  * One conversation can be closed without the option to refuse (a revoked
  * client, a removed worktree, a phone's fresh pairing), leaving the worker's
  * other groups serving. A worker a TUI spawned for a conversation without a
@@ -84,11 +85,11 @@ import { splitWorkerEnvironment, type WorkerCompatibility, workerCompatibilityKe
 export const WORKER_FORCED_STOP_TIMEOUT_MS = 75_000;
 
 /**
- * How long a forced close of one conversation may take before the daemon
- * retires its worker: the 60 s turn cap, the 15 s its head's release waits
- * for the group's pending claims, and margin.
+ * How long a close of one conversation, forced or not, may take before the
+ * daemon retires its worker: a forced close's 60 s turn cap, the 15 s its
+ * head's release waits for the group's pending claims, and margin.
  */
-export const WORKER_FORCED_CLOSE_TIMEOUT_MS = 90_000;
+export const WORKER_CLOSE_TIMEOUT_MS = 90_000;
 
 /** How long a worker may take to open a conversation (a replacement retries a held lock for 75 s). */
 export const WORKER_READY_TIMEOUT_MS = 90_000;
@@ -1622,7 +1623,15 @@ export class WorkerRegistry {
 		return true;
 	}
 
-	/** Ask the worker to close the group of `top` (`worker_close`); no open reaches the group meanwhile. */
+	/**
+	 * Ask the worker to close the group of `top` (`worker_close`); no open
+	 * reaches the group meanwhile. A worker that has neither refused the close
+	 * nor released the group by the close timeout is stuck (a `session_shutdown`
+	 * handler that never settles): it retires without the option to refuse, its
+	 * other conversations' turns getting the 60 s cap (never aborted at once for
+	 * this group's lost authority). A close that replaces this one has a timeout
+	 * of its own.
+	 */
 	private sendClose(
 		record: WorkerRecord,
 		top: string,
@@ -1653,6 +1662,23 @@ export class WorkerRegistry {
 				force,
 			});
 		}
+		const timer = setTimeout(() => {
+			if (
+				conversation.close !== close ||
+				record.conversations.get(top) !== conversation ||
+				this.workers.get(record.workerId) !== record
+			) {
+				return;
+			}
+			this.options.log?.("warn", "worker did not close a conversation in time; retiring it", {
+				workerId: record.workerId,
+				sessionId: top,
+				force,
+			});
+			void this.retire(record, "retention");
+		}, WORKER_CLOSE_TIMEOUT_MS);
+		timer.unref?.();
+		void close.done.promise.then(() => clearTimeout(timer));
 		return close;
 	}
 
@@ -1660,11 +1686,8 @@ export class WorkerRegistry {
 	 * Close the group of `top` without the option to refuse: the retire
 	 * listeners hear its sessions first (their relays close), then the worker
 	 * closes it, aborting a turn still running after 60 s (at once for lost
-	 * authority). A worker that has not released it by the forced-close timeout
-	 * is stuck: it retires without the option to refuse, its other
-	 * conversations' turns getting the 60 s cap (never aborted at once for this
-	 * group's lost authority). Resolves once the group's head was released, or
-	 * the worker exited.
+	 * authority). Resolves once the group's head was released, or the worker
+	 * exited, which a stuck one does after the close timeout (`sendClose`).
 	 */
 	private async closeTop(
 		record: WorkerRecord,
@@ -1677,18 +1700,8 @@ export class WorkerRegistry {
 			conversation.retention = undefined;
 			const sessionIds = this.groupOf(record, top);
 			for (const listener of [...this.retireListeners]) listener(record.workerId, reason, sessionIds);
-			const close = this.sendClose(record, top, conversation, reason, true);
+			this.sendClose(record, top, conversation, reason, true);
 			this.notifyChanged(record);
-			const timer = setTimeout(() => {
-				if (record.conversations.get(top) !== conversation || this.workers.get(record.workerId) !== record) return;
-				this.options.log?.("warn", "worker did not close a conversation after a forced close; retiring it", {
-					workerId: record.workerId,
-					sessionId: top,
-				});
-				void this.retire(record, "retention");
-			}, WORKER_FORCED_CLOSE_TIMEOUT_MS);
-			timer.unref?.();
-			void close.done.promise.then(() => clearTimeout(timer));
 		}
 		await Promise.race([conversation.close?.done.promise, record.exited.promise]);
 	}

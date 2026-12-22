@@ -192,7 +192,11 @@ it, no work runs (a background job, a subagent, a review, an approved host
 action, or extension work), and no operation, such as a review discussion
 start, holds it open. When the timer fires, the worker closes the conversation
 (its extensions receive `session_shutdown`), unless it turned active in the
-meantime. Work suspended since a restart and host actions still waiting for
+meantime. If the conversation has not closed after 90 seconds, for example
+because an extension's `session_shutdown` handler hangs, the daemon stops its
+worker. Other conversations in that worker get up to 60 seconds to finish a
+running turn, and their clients reconnect. The conversation can then be opened
+again. Work suspended since a restart and host actions still waiting for
 approval keep nothing alive: they stay in the log and the conversation closes
 as any idle one does; a suspended subagent resumes once a client asks after the
 conversation opens again, and a pending approval ends with the conversation.

@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fauxAssistantMessage } from "@hansjm10/volt-ai";
+import { type AssistantMessage, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -35,12 +35,16 @@ import { AuthStorage } from "../src/core/auth-storage.ts";
 import { getDefaultSessionDirPath, SessionManager } from "../src/core/session-manager.ts";
 import type { DaemonClient } from "../src/daemon/control-client.ts";
 import type { WorkerSpawnOptions } from "../src/daemon/control-protocol.ts";
-import { WorkerOpenError } from "../src/daemon/worker-registry.ts";
+import { WORKER_CLOSE_TIMEOUT_MS, WorkerOpenError } from "../src/daemon/worker-registry.ts";
+import { holdShutdowns } from "./fixtures/held-shutdown-extension.ts";
 import { spawnFlagRecord } from "./fixtures/spawn-flag-extension.ts";
 import { createDaemonHarness, type DaemonHarness } from "./suite/daemon-harness.ts";
 
 const SPAWN_FLAG_EXTENSION_PATH = realpathSync.native(
 	fileURLToPath(new URL("./fixtures/spawn-flag-extension.ts", import.meta.url)),
+);
+const HELD_SHUTDOWN_EXTENSION_PATH = realpathSync.native(
+	fileURLToPath(new URL("./fixtures/held-shutdown-extension.ts", import.meta.url)),
 );
 
 const cleanups: Array<() => Promise<unknown>> = [];
@@ -53,6 +57,7 @@ const PHONE_COMPATIBILITY = {
 } as const;
 
 afterEach(async () => {
+	vi.useRealTimers();
 	vi.restoreAllMocks();
 	vi.unstubAllEnvs();
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => undefined);
@@ -519,6 +524,82 @@ describe("conversations TUIs open in workers", () => {
 				}),
 			),
 		);
+	}, 60_000);
+
+	it("opens a conversation again whose close after the TTL hangs: its worker is retired, and its neighbour's running turn still finishes (#1490)", async () => {
+		const harness = await createDaemonHarness({
+			detachedRuntimeTtlMs: 300,
+			workerExtensions: [HELD_SHUTDOWN_EXTENSION_PATH],
+		});
+		cleanups.push(() => harness.dispose());
+		const reply = Promise.withResolvers<AssistantMessage>();
+		harness.faux.setResponses([() => reply.promise]);
+		const tui = await harness.connect("tui");
+		const spawn = spawnOptions(harness.workspacePath);
+		const stuck = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
+		const neighbour = await openTui(tui, { target: { kind: "new" }, spawn, clientKey: "tui-1" });
+		const sessionId = stuck.opened.sessionId;
+		const [worker] = harness.workers.list();
+		expect(worker?.sessionIds).toEqual([sessionId, neighbour.opened.sessionId]);
+		const releaseShutdowns = holdShutdowns();
+		cleanups.push(async () => {
+			releaseShutdowns();
+			reply.resolve(fauxAssistantMessage("the test ended"));
+		});
+		await neighbour.client.prompt("take your time");
+
+		// The retention timer and the limits run on a fake clock; sockets stay real.
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+		await stuck.client.stop();
+		await vi.waitFor(
+			() =>
+				expect(harness.audit()).toContainEqual(
+					expect.objectContaining({
+						type: "worker_close",
+						details: expect.objectContaining({ sessionId, reason: "retention", force: false }),
+					}),
+				),
+			{ timeout: 10_000 },
+		);
+		const reopening = openTui(tui, { target: { kind: "session", sessionId }, spawn, clientKey: "tui-1" });
+		// A failure before it is awaited below is that assertion's to report.
+		reopening.catch(() => undefined);
+
+		await vi.advanceTimersByTimeAsync(WORKER_CLOSE_TIMEOUT_MS);
+		expect(harness.workers.list()).toMatchObject([{ workerId: worker?.workerId, state: "retiring" }]);
+		await vi.waitFor(() =>
+			expect(harness.audit()).toContainEqual(
+				expect.objectContaining({
+					type: "worker_stop",
+					details: expect.objectContaining({ workerId: worker?.workerId, reason: "retention", force: true }),
+				}),
+			),
+		);
+		// The neighbour's turn may still finish.
+		await vi.advanceTimersByTimeAsync(30_000);
+		reply.resolve(fauxAssistantMessage("finished in time"));
+		await vi.waitFor(() => expect(assistantTexts(neighbour.client)).toEqual(["finished in time"]), {
+			timeout: 10_000,
+		});
+
+		// The worker exits although its conversations still hang. Once it is gone the clock is no longer
+		// advanced in steps, so its replacement meets no limit.
+		const retired = () => harness.workers.list().every((candidate) => candidate.workerId !== worker?.workerId);
+		await vi.waitFor(
+			async () => {
+				if (!retired()) await vi.advanceTimersByTimeAsync(5_000);
+				expect(retired()).toBe(true);
+			},
+			{ timeout: 15_000 },
+		);
+		// A worker process frees the log's lock by exiting. This one runs in the test's process, and holds it
+		// until the handler settles.
+		releaseShutdowns();
+		const reopened = await reopening;
+		expect(reopened.opened).toMatchObject({ sessionId, selection: "resumed", spawned: true });
+		const hosts = harness.workers.list().filter((candidate) => candidate.sessionIds.includes(sessionId));
+		expect(hosts).toHaveLength(1);
+		expect(hosts[0]?.workerId).not.toBe(worker?.workerId);
 	}, 60_000);
 
 	it("closes one conversation without the option to refuse and leaves its neighbour attached (D11)", async () => {
