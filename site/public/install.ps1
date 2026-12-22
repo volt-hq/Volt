@@ -127,6 +127,21 @@ function Install-BinaryVolt {
             Fail "SHA-256 verification failed for $asset"
         }
 
+        # Only the published v0.9.5 SHA256SUMS identifies the six single-executable archives.
+        $v095Sums = "4fe75b15e63f8b552c9932cf81c3dd0d53e04bb23218576e8ecf2c3eb940f3ca"
+        $sums = (Get-FileHash -Algorithm SHA256 -LiteralPath $checksumsPath).Hash
+        $executables = @("volt.exe")
+        if ($sums -eq $v095Sums) {
+            if ($version -ne "latest" -and $version.TrimStart('v') -ne "0.9.5") {
+                Fail "v0.9.5 checksums do not match $version"
+            }
+        } else {
+            if ($version.TrimStart('v') -eq "0.9.5") {
+                Fail "SHA256SUMS does not match the published v0.9.5 release"
+            }
+            $executables += "volt-runtime.exe"
+        }
+
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($archivePath)
         try {
@@ -147,18 +162,27 @@ function Install-BinaryVolt {
                     Fail "release archive contains an unsafe path or link"
                 }
             }
-            $entries = @($archive.Entries | Where-Object { $_.FullName -eq "volt.exe" -and $_.Name -eq "volt.exe" })
-            if ($entries.Count -ne 1) {
-                Fail "release archive must contain exactly one root volt.exe"
+            foreach ($executable in $executables) {
+                $entries = @($archive.Entries | Where-Object { $_.FullName -eq $executable })
+                if ($entries.Count -ne 1 -or $entries[0].FullName -cne $executable) {
+                    Fail "release archive must contain exactly one root $executable"
+                }
+                $entry = $entries[0]
+                $unixFileType = (($entry.ExternalAttributes -shr 16) -band 0xF000)
+                if (
+                    $entry.Length -eq 0 -or
+                    $unixFileType -notin @(0, 0x8000) -or
+                    ($entry.ExternalAttributes -band [IO.FileAttributes]::Directory) -ne 0
+                ) {
+                    Fail "invalid executable $executable"
+                }
             }
         } finally {
             $archive.Dispose()
         }
         [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractedDirectory)
 
-        $requiredFiles = @(
-            "volt.exe",
-            "volt-runtime.exe",
+        $requiredFiles = $executables + @(
             "package.json",
             "image-resize-worker.cjs",
             "binary-metafile.json",

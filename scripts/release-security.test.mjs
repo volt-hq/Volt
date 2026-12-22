@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -1999,6 +1999,9 @@ test("pre-tag standalone candidates build the exact main commit without publishi
 	assert.doesNotMatch(workflow, /contents: write|npm publish|publish\.mjs|gh release|secrets\./);
 });
 
+// SHA-256 of the raw https://github.com/volt-hq/Volt/releases/download/v0.9.5/SHA256SUMS asset.
+const V095_SUMS_SHA256 = "4fe75b15e63f8b552c9932cf81c3dd0d53e04bb23218576e8ecf2c3eb940f3ca";
+
 test("installers use the published package and verify binary checksums before exact extraction", () => {
 	const shellInstaller = readFileSync("site/public/install.sh", "utf8");
 	const windowsInstaller = readFileSync("site/public/install.ps1", "utf8");
@@ -2006,6 +2009,7 @@ test("installers use the published package and verify binary checksums before ex
 		assert.match(installer, /@hansjm10\/volt-coding-agent/);
 		assert.doesNotMatch(installer, /@hansjm10\/volt-cli/);
 		assert.match(installer, /SHA256SUMS/);
+		assert.ok(installer.includes(V095_SUMS_SHA256));
 		assert.match(installer, /SHA-256 verification failed/);
 		assert.match(installer, /local CLI\/TUI only/i);
 	}
@@ -2015,7 +2019,7 @@ test("installers use the published package and verify binary checksums before ex
 	assert.match(shellInstaller, /standalone-file-manifest\.json/);
 	assert.match(shellInstaller, /release_tag="v\$\{VERSION#v\}"/);
 	assert.doesNotMatch(shellInstaller, /find .* -name volt/);
-	assert.match(windowsInstaller, /FullName -eq "volt\.exe"/);
+	assert.match(windowsInstaller, /FullName -eq \$executable/);
 	assert.match(windowsInstaller, /ExtractToDirectory/);
 	assert.match(windowsInstaller, /standalone-file-manifest\.json/);
 	assert.match(windowsInstaller, /\$releaseTag = "v\$\(\$version\.TrimStart\('v'\)\)"/);
@@ -2420,23 +2424,57 @@ test("release notes link to the canonical GitHub repository", () => {
 	}
 });
 
-test("Unix binary installer verifies a pinned archive before installing its exact executable", () => {
-	const directory = mkdtempSync(join(tmpdir(), "volt-installer-test-"));
-	try {
-		const payload = join(directory, "payload");
-		const fixtures = join(directory, "fixtures");
-		const fakeBin = join(directory, "fake-bin");
-		const home = join(directory, "home");
-		mkdirSync(payload);
-		mkdirSync(fixtures);
-		mkdirSync(fakeBin);
-		mkdirSync(home);
-		writeFileSync(join(payload, "volt"), "#!/bin/sh\nprintf 'fixture volt\\n'\n", { mode: 0o755 });
-		writeFileSync(join(payload, "volt-runtime"), "fixture runtime\n", { mode: 0o755 });
-		for (const directory of ["LICENSES", "theme", "export-html"]) {
-			mkdirSync(join(payload, directory));
+// Build malformed entries directly so we can exercise checks the release archiver enforces too.
+function writeInstallerArchive(path, names, { link, empty, directory } = {}) {
+	execPython([
+		"-c",
+		`import io, json, stat, sys, tarfile, warnings, zipfile
+path, spec = sys.argv[1], json.loads(sys.argv[2])
+windows = path.endswith(".zip")
+with (zipfile.ZipFile(path, "w") if windows else tarfile.open(path, "w:gz")) as archive:
+    for name in spec["names"]:
+        data = b"" if name == spec.get("empty") else name.encode()
+        link = name == spec.get("link")
+        directory = name == spec.get("directory")
+        if windows:
+            entry = zipfile.ZipInfo(name)
+            mode = stat.S_IFLNK if link else stat.S_IFDIR if directory else stat.S_IFREG
+            entry.external_attr = (mode | 0o644) << 16
+            with warnings.catch_warnings():
+                warnings.filterwarnings("ignore", message="Duplicate name:")
+                archive.writestr(entry, data)
+        else:
+            entry = tarfile.TarInfo("volt/" + name)
+            if link:
+                entry.type = tarfile.SYMTYPE
+                entry.linkname = "/tmp"
+            elif directory:
+                entry.type = tarfile.DIRTYPE
+            else:
+                entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+`,
+		path,
+		JSON.stringify({ names, link, empty, directory }),
+	]);
+	return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
+for (const windows of [false, true]) {
+	test(`${windows ? "Windows" : "Unix"} binary installer only permits the published v0.9.5 single executable`, (t) => {
+		const powershell = isWindows ? "powershell.exe" : "pwsh";
+		if (windows && !isWindows && spawnSync(powershell, ["-Version"]).error?.code === "ENOENT") {
+			return t.skip("PowerShell is unavailable");
 		}
-		for (const file of [
+		const directory = mkdtempSync(join(tmpdir(), "volt-installer-test-"));
+		t.after(() => rmSync(directory, { force: true, recursive: true }));
+		const home = join(directory, "home");
+		const bin = join(home, ".volt", "bin");
+		mkdirSync(home);
+		const launcher = windows ? "volt.exe" : "volt";
+		const runtime = windows ? "volt-runtime.exe" : "volt-runtime";
+		const files = [
+			launcher,
 			"package.json",
 			"image-resize-worker.cjs",
 			"session-store-worker.cjs",
@@ -2444,116 +2482,103 @@ test("Unix binary installer verifies a pinned archive before installing its exac
 			"binary-license-manifest.json",
 			"standalone-build-manifest.json",
 			"standalone-file-manifest.json",
-		]) {
-			writeFileSync(join(payload, file), `${file}\n`);
-		}
-		writeFileSync(join(payload, "LICENSES", "node-v22.23.1-LICENSE.txt"), "node license\n");
-		writeFileSync(join(payload, "theme", "dark.json"), "{}\n");
-		writeFileSync(join(payload, "export-html", "template.html"), "<html></html>\n");
-		const asset = "volt-linux-x64.tar.gz";
-		const archive = join(fixtures, asset);
-		execPython([
-			"scripts/create-release-archive.py",
-			"--input",
-			payload,
-			"--output",
-			archive,
-			"--format",
-			"tar.gz",
-			"--root",
-			"volt",
-		]);
-		const checksum = createHash("sha256").update(readFileSync(archive)).digest("hex");
-		writeFileSync(join(fixtures, "SHA256SUMS"), `${checksum}  ${asset}\n`);
-
-		const env = {
-			...process.env,
-			HOME: home,
-			PATH: prependPath(fakeBin),
-			VOLT_INSTALL_FIXTURES: fixtures,
-			VOLT_INSTALL_METHOD: "binary",
-			VOLT_INSTALL_URL_LOG: join(directory, "download-urls.log"),
-			VOLT_VERSION: "1.2.3",
-		};
-		const runInstaller = (environment) =>
-			spawnSync(
-				posixShell,
-				[
-					"-c",
-					`curl() {
-    output=""
-    url=""
+			"LICENSES/node-v22.23.1-LICENSE.txt",
+			"theme/dark.json",
+			"export-html/template.html",
+		];
+		const split = [...files, runtime];
+		const asset = windows ? `volt-windows-${process.arch}.zip` : "volt-linux-x64.tar.gz";
+		const archive = join(directory, asset);
+		const checksum = (names, options) => `${writeInstallerArchive(archive, names, options)}  ${asset}\n`;
+		const singleSums = checksum(files);
+		const singleBytes = readFileSync(archive);
+		const installer = windows ? "install.ps1" : "install.sh";
+		const production = readFileSync(join("site/public", installer), "utf8");
+		// Only this private copy trusts the fixture. Neither installer exposes a pin override.
+		const fixturePin = createHash("sha256").update(singleSums).digest("hex");
+		writeFileSync(join(directory, installer), production.replace(V095_SUMS_SHA256, fixturePin));
+		const shell = `curl() {
     while [ "$#" -gt 0 ]; do
-        if [ "$1" = "-o" ]; then
-            output="$2"
-            shift 2
-        else
-            url="$1"
-            shift
-        fi
+        if [ "$1" = "-o" ]; then output="$2"; shift 2; else url="$1"; shift; fi
     done
-    cp "$VOLT_INSTALL_FIXTURES/\${url##*/}" "$output"
-    printf '%s\\n' "$url" >> "$VOLT_INSTALL_URL_LOG"
+    cp "\${url##*/}" "$output"
 }
 uname() {
     [ "$1" = "-s" ] && printf 'Linux\\n' || printf 'x86_64\\n'
 }
-. site/public/install.sh`,
-				],
-				{ encoding: "utf8", env: environment },
-			);
-		const installed = runInstaller(env);
-		assert.equal(installed.status, 0, installed.stderr);
-		assert.equal(readFileSync(join(home, ".volt", "bin", "volt"), "utf8"), readFileSync(join(payload, "volt"), "utf8"));
-		assert.equal(readFileSync(join(home, ".volt", "bin", "volt-runtime"), "utf8"), "fixture runtime\n");
-		assert.deepEqual(
-			readFileSync(join(home, ".volt", "bin", "image-resize-worker.cjs")),
-			readFileSync(join(payload, "image-resize-worker.cjs")),
-		);
-		assert.deepEqual(
-			readFileSync(join(home, ".volt", "bin", "session-store-worker.cjs")),
-			readFileSync(join(payload, "session-store-worker.cjs")),
-		);
-		assert.deepEqual(
-			readFileSync(join(home, ".volt", "bin", "LICENSES", "node-v22.23.1-LICENSE.txt")),
-			readFileSync(join(payload, "LICENSES", "node-v22.23.1-LICENSE.txt")),
-		);
-		assert.match(installed.stdout, /Installed verified standalone release/);
-		assert.match(readFileSync(env.VOLT_INSTALL_URL_LOG, "utf8"), /\/releases\/download\/v1\.2\.3\/volt-linux-x64\.tar\.gz/);
+. ./install.sh`;
+		const ps = `$ErrorActionPreference = "Stop"
+Set-Variable -Name HOME -Scope Global -Value $env:HOME -Force
+if ($HOME -ne (Join-Path $PWD "home")) { throw "Expected an isolated home" }
+function Invoke-WebRequest {
+    param([switch]$UseBasicParsing, [uri]$Uri, [string]$OutFile)
+    Copy-Item -LiteralPath $Uri.Segments[-1] -Destination $OutFile
+}
+& ./install.ps1
+exit $LASTEXITCODE`;
+		const run = (version, sums) => {
+			writeFileSync(join(directory, "SHA256SUMS"), sums);
+			const env = { ...process.env, HOME: home, VOLT_INSTALL_METHOD: "binary", VOLT_VERSION: version };
+			// Windows PowerShell 5.1 cannot load PowerShell 7's modules when invoked from pwsh.
+			if (windows && isWindows) delete env.PSModulePath;
+			const options = { cwd: directory, encoding: "utf8", env };
+			const result = windows
+				? spawnSync(powershell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps], options)
+				: spawnSync(posixShell, ["-c", shell], options);
+			assert.ifError(result.error);
+			return { status: result.status, output: result.stdout + result.stderr };
+		};
+		const install = (version, sums, required) => {
+			const { status, output } = run(version, sums);
+			assert.equal(status, 0, output);
+			assert.match(output, /Installed verified standalone release/);
+			const route = version === "latest" ? "latest/download" : `download/v${version.replace(/^v/, "")}`;
+			assert.ok(output.includes(`/releases/${route}/${asset}`), output);
+			for (const file of required) assert.equal(readFileSync(join(bin, file), "utf8"), file);
+			assert.equal(existsSync(join(bin, runtime)), required.includes(runtime));
+			if (!isWindows && !windows) {
+				for (const path of [bin, join(bin, launcher), ...(required.includes(runtime) ? [join(bin, runtime)] : [])]) {
+					assert.equal(statSync(path).mode & 0o777, 0o700);
+				}
+			}
+		};
+		const reject = (version, sums, message) => {
+			const { status, output } = run(version, sums);
+			assert.equal(status, 1, output);
+			assert.match(output, message);
+			assert.equal(readFileSync(join(bin, "previous"), "utf8"), "keep");
+			assert.equal(readFileSync(join(bin, launcher), "utf8"), launcher);
+			assert.equal(readFileSync(join(bin, runtime), "utf8"), runtime);
+		};
 
-		writeFileSync(join(fixtures, "SHA256SUMS"), `${"0".repeat(64)}  ${asset}\n`);
-		const secondHome = join(directory, "unverified-home");
-		mkdirSync(secondHome);
-		const rejected = runInstaller({ ...env, HOME: secondHome });
-		assert.notEqual(rejected.status, 0);
-		assert.match(rejected.stderr, /SHA-256 verification failed/);
-		assert.throws(() => readFileSync(join(secondHome, ".volt", "bin", "volt")));
+		install("latest", singleSums, files);
+		const splitSums = checksum(split);
+		install("latest", splitSums, split);
+		install("1.2.3", splitSums, split);
+		writeFileSync(join(bin, "previous"), "keep");
+		reject("0.9.5", splitSums, /does not match the published v0\.9\.5/);
+		reject("latest", splitSums.repeat(2), /exactly one checksum/);
+		reject("latest", splitSums.replace(asset, "other-platform"), /exactly one checksum/);
+		reject("latest", `${"0".repeat(64)}  ${asset}\n`, /SHA-256 verification failed/);
+		reject("latest", singleSums, /SHA-256 verification failed/);
+		reject("latest", checksum([...files, `nested/${runtime}`]), /exactly one root .*volt-runtime/);
+		reject("latest", checksum([...split, runtime]), /exactly one root .*volt-runtime/);
+		reject("latest", checksum([...split, launcher]), /exactly one root .*volt/);
+		reject("latest", checksum(split, { directory: runtime }), /exactly one root|invalid executable/);
+		reject("latest", checksum(split, { empty: runtime }), /invalid executable/);
+		reject("latest", checksum(split, { link: runtime }), /only regular files|unsafe path or link/);
+		reject("latest", checksum([...split, "../escape"]), /non-canonical path|unsafe path or link/);
+		reject("latest", checksum(split.filter((name) => name !== "standalone-build-manifest.json")), /missing .*standalone-build/);
 
-		execPython([
-			"-c",
-			`import sys
-import tarfile
-
-with tarfile.open(sys.argv[1], "w:gz") as archive:
-    link = tarfile.TarInfo("volt/unsafe-link")
-    link.type = tarfile.SYMTYPE
-    link.linkname = "/tmp"
-    archive.addfile(link)
-`,
-			archive,
-		]);
-		const unsafeChecksum = createHash("sha256").update(readFileSync(archive)).digest("hex");
-		writeFileSync(join(fixtures, "SHA256SUMS"), `${unsafeChecksum}  ${asset}\n`);
-		const unsafeHome = join(directory, "unsafe-home");
-		mkdirSync(unsafeHome);
-		const unsafe = runInstaller({ ...env, HOME: unsafeHome });
-		assert.notEqual(unsafe.status, 0);
-		assert.match(unsafe.stderr, /only regular files and directories/);
-		assert.equal(existsSync(join(unsafeHome, ".volt", "bin")), false);
-	} finally {
-		rmSync(directory, { force: true, recursive: true });
-	}
-});
+		writeFileSync(archive, singleBytes);
+		reject("1.2.3", singleSums, /v0\.9\.5 checksums do not match/);
+		reject("v0.9.5", singleSums + "\n", /does not match the published v0\.9\.5/);
+		reject("latest", singleSums + "\n", /exactly one root .*volt-runtime/);
+		install("v0.9.5", singleSums, files);
+		assert.equal(existsSync(join(bin, "previous")), false);
+		install("0.9.5", singleSums, files);
+	});
+}
 
 test("fixture git commands are insulated from a hook's inherited GIT_DIR", () => {
 	const directory = mkdtempSync(join(tmpdir(), "volt-git-env-scrub-"));
