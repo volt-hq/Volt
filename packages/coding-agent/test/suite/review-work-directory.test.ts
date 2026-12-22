@@ -271,23 +271,20 @@ describe("a review started in a worktree", () => {
 		const client = await createLoopbackClient(harness.host, source);
 		cleanups.push(() => client.stop());
 
-		const started = await client.intent("review", { target: "uncommitted", engine: LOOK });
-		const workId = (started as { result: { workId: string } }).result.workId;
-		await vi.waitFor(() => expect(getReviewRun(source.session.sessionManager, workId)?.status).toBe("completed"));
+		const record = await completedReview(client, source, { target: "uncommitted", engine: LOOK });
 
 		// The engine saw the worktree's change, not the home checkout's.
 		expect(real(runs[0]!.cwd)).toBe(real(worktree));
 		expect(real(runs[0]!.target.root)).toBe(real(worktree));
 		expect(runs).toHaveLength(1);
-		const record = getReviewRun(source.session.sessionManager, workId)!;
 		expect(record.target.files.map((file) => file.path)).toEqual(["src/feature.ts"]);
 		expect(record.workDirectory).toMatchObject({ managed: false });
 		expect(real(record.workDirectory!.worktreeRoot!)).toBe(real(worktree));
 		// Clients never see the host path.
-		const result = await client.query("review.result", { runId: workId });
+		const result = await client.query("review.result", { runId: record.runId });
 		expect(result).not.toHaveProperty("workDirectory");
 
-		await client.intent("review_open_session", { runId: workId });
+		await client.intent("review_open_session", { runId: record.runId });
 		await vi.waitFor(() => expect(client.conversation).not.toBe(source.id));
 		const fix = harness.host.list().find((conversation) => conversation.id === client.conversation);
 		expect(fix).toBeDefined();
