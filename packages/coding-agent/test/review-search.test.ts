@@ -66,7 +66,8 @@ function locations(matches: ReviewSnapshotSearchMatch[]): string[] {
 
 /**
  * Put a `git` ahead of the real one on `PATH` that logs its arguments and, for `git grep`, obeys the mode file:
- * `fail-once` fails that one command, and `delay` waits before running it. It logs `term` when it is asked to stop.
+ * `fail-once` fails that one command, and `delay` waits before running it. It logs `term` when it is asked to stop,
+ * and its arguments only once it can, so a test that has seen them may stop it.
  */
 function installGitShim(directory: string, realGit: string, modeFile: string, logFile: string): void {
 	const source = join(directory, "fake-git.mjs");
@@ -76,7 +77,6 @@ function installGitShim(directory: string, realGit: string, modeFile: string, lo
 import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 const args = process.argv.slice(2);
-appendFileSync(${JSON.stringify(logFile)}, "args " + JSON.stringify(args) + "\\n");
 const mode = existsSync(${JSON.stringify(modeFile)}) ? readFileSync(${JSON.stringify(modeFile)}, "utf8").trim() : "";
 let terminating = false;
 process.on("SIGTERM", () => {
@@ -88,6 +88,7 @@ process.on("SIGTERM", () => {
 		process.exit(143);
 	}, 100);
 });
+appendFileSync(${JSON.stringify(logFile)}, "args " + JSON.stringify(args) + "\\n");
 if (args[0] === "grep" && mode === "fail-once") {
 	rmSync(${JSON.stringify(modeFile)}, { force: true });
 	process.stderr.write("injected grep failure\\n");
