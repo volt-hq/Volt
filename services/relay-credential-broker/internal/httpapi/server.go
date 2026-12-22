@@ -224,9 +224,10 @@ func newRequestBudget(limit int, now func() time.Time) *requestBudget {
 }
 
 func (b *requestBudget) take() (bool, int) {
-	now := b.now()
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
+	// Read under the mutex, so that times are read in the order requests are counted.
+	now := b.now()
 	if b.windowStart.IsZero() || now.Before(b.windowStart) || !now.Before(b.windowStart.Add(time.Minute)) {
 		b.windowStart = now
 		b.count = 0
