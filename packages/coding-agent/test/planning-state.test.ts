@@ -22,7 +22,6 @@ import {
 	PLAN_MAX_SERIALIZED_BYTES,
 	type PlanState,
 	parsePlanningState,
-	StalePlanRevisionError,
 } from "../src/core/planning.ts";
 import { DefaultResourceLoader } from "../src/core/resource-loader.ts";
 import { createAgentSession } from "../src/core/sdk.ts";
@@ -987,7 +986,7 @@ describe("native planning state", () => {
 				title: "Implement native planning",
 				summary: "Wire the shared state through every surface.",
 			}),
-		).rejects.toThrow(StalePlanRevisionError);
+		).rejects.toMatchObject({ code: "stale_revision" });
 
 		const ready = await session.submitPlan({
 			planId: draft.id,
