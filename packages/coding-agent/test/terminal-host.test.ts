@@ -16,7 +16,10 @@ import {
 	TUI_KEYBINDINGS,
 } from "@hansjm10/volt-tui";
 import { describe, expect, it, vi } from "vitest";
+import { parseArgs } from "../src/cli/args.ts";
+import { processFileArguments } from "../src/cli/file-processor.ts";
 import { terminalGroup, ticketProof } from "../src/cli/terminal-launcher.ts";
+import { interactiveLaunch, resolveAppMode } from "../src/cli/terminal-route.ts";
 import { getCurrentThemeName, initTheme, onThemeChange, setTheme, theme } from "../src/core/theme/state.ts";
 import { acceptTicket, attachTerminal, runInTerminalView } from "../src/modes/interactive/terminal-host.ts";
 import { terminalView } from "../src/modes/interactive/terminal-view.ts";
@@ -26,7 +29,102 @@ function proof(key: string, time: number) {
 	return { nonce, hello: Buffer.from(nonce + ticketProof(key, "terminal", nonce)) };
 }
 
+describe("terminal routing", () => {
+	it("keeps pipes and commands in the original CLI", () => {
+		for (const [input, output] of [
+			[true, false],
+			[false, true],
+			[false, false],
+		]) {
+			expect(resolveAppMode(parseArgs([]), input, output)).toBe("print");
+		}
+		for (const argv of [
+			["--version"],
+			["--help"],
+			["--list-models"],
+			["--export", "file"],
+			["--print"],
+			["--mode", "json"],
+			["--mode", "rpc"],
+			["--profile", "foo", "daemon", "worker"],
+			["remote"],
+			["config"],
+			["store"],
+			["mcp"],
+			["install"],
+			["remove"],
+			["uninstall"],
+			["update"],
+			["list"],
+			["lsp", "audit"],
+			["--api-key", "example"],
+			["--api-key=example"],
+			["--session-id", "foo", "--resume"],
+			["--fork", "foo", "--continue"],
+			["--profile"],
+			["--name", " "],
+		])
+			expect(interactiveLaunch(argv), argv.join(" ")).toBeUndefined();
+	});
+
+	it("preserves session, trust, prompt, extension and file arguments", () => {
+		for (const argv of [
+			[],
+			["--resume"],
+			["-c"],
+			["--fork", "target"],
+			["--session", "a path"],
+			["--session-id", "new"],
+			["--no-session"],
+			["--approve"],
+			["--no-approve"],
+		]) {
+			expect(interactiveLaunch(argv)).toEqual(parseArgs(argv));
+		}
+		const argv = ["--profile", "work", "--offline", "--model", "example", "--custom=yes", "@a file", "test prompt"];
+		const parsed = interactiveLaunch(argv);
+		expect(parsed).toMatchObject({
+			profile: "work",
+			offline: true,
+			model: "example",
+			messages: ["test prompt"],
+			fileArgs: ["a file"],
+		});
+		expect(parsed?.unknownFlags.get("custom")).toBe("yes");
+	});
+});
+
 describe("native terminal host", () => {
+	it("acknowledges a view before a local session error and reports its exit status", async () => {
+		const key = randomBytes(32).toString("hex");
+		const server = createServer((socket) => attachTerminal(socket, key, new Set(), () => {}));
+		server.listen(0, "127.0.0.1");
+		await once(server, "listening");
+		const address = server.address();
+		if (!address || typeof address === "string") throw new Error("No listener");
+		const socket = connect(address.port, "127.0.0.1");
+		try {
+			const { hello, nonce } = proof(key, Date.now());
+			socket.write(hello);
+			const [response] = await once(socket, "data");
+			expect(response.toString()).toBe(ticketProof(key, "host", nonce));
+			const args = Buffer.from(JSON.stringify({ ids: {}, argv: ["--session-id", "../invalid"] }));
+			const header = Buffer.from([65, 0, 0, 0, 0, 0, 80, 0, 24]);
+			header.writeUInt32BE(args.length + 4, 1);
+			const replies: Buffer[] = [];
+			socket.on("data", (chunk) => replies.push(chunk));
+			socket.write(Buffer.concat([header, args]));
+			await once(socket, "end");
+			const bytes = Buffer.concat(replies);
+			expect(bytes.subarray(0, 5)).toEqual(Buffer.from([65, 0, 0, 0, 0]));
+			expect(bytes.toString()).toContain("Volt:");
+			expect(bytes.subarray(-6)).toEqual(Buffer.from([81, 0, 0, 0, 1, 1]));
+		} finally {
+			socket.destroy();
+			server.close();
+		}
+	});
+
 	it("splits incompatible launch environments and ignores key ordering", () => {
 		const a = { VOLT_PROFILE: "work", EDITOR: "vim" };
 		expect(terminalGroup(a)).toBe(terminalGroup({ EDITOR: "vim", VOLT_PROFILE: "work" }));
@@ -106,6 +204,9 @@ describe("native terminal host", () => {
 						output.emit("resize");
 						await new Promise((resolve) => setTimeout(resolve, 25));
 						expect(terminalView()).toBe(view);
+						await expect(processFileArguments([`missing-${randomBytes(12).toString("hex")}`])).rejects.toThrow(
+							"File not found",
+						);
 						expect(typed).toEqual(["x"]);
 						expect(resize).toHaveBeenCalledTimes(1);
 						expect(terminal.columns).toBe(80 + index);

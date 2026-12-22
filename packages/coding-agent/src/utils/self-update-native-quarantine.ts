@@ -50,13 +50,18 @@ function getQuarantineRoot(packageDir: string): string | undefined {
 	}
 }
 
-/** Every regular `.node` file below `directory`. Symlinks and junctions are not followed. */
+/** Native addons and the Windows launcher can both be locked during an update. Symlinks and junctions are not followed. */
 function findNativeAddons(directory: string, found: string[] = []): string[] {
 	for (const entry of readdirSync(directory, { withFileTypes: true })) {
 		const entryPath = join(directory, entry.name);
 		if (entry.isDirectory()) {
 			findNativeAddons(entryPath, found);
-		} else if (entry.isFile() && entry.name.toLowerCase().endsWith(".node")) {
+		} else if (
+			entry.isFile() &&
+			(entry.name.toLowerCase().endsWith(".node") ||
+				(entry.name === "volt-ui.exe" &&
+					directory.endsWith(join("dist", "core", "npm", "terminal", `win32-${process.arch}`))))
+		) {
 			found.push(entryPath);
 		}
 	}
@@ -112,7 +117,7 @@ export function cleanupSelfUpdateQuarantine(packageDir: string): void {
 }
 
 /**
- * Moves every native addon out of the installed package and puts a copy back in its place.
+ * Moves native addons and the Windows UI launcher out of the installed package and puts a copy back in its place.
  *
  * Other volt processes (a daemon for another agent directory, open sessions) can hold these
  * files open. Deleting an open file fails on Windows and leaves `.fuse_hidden*` or `.nfs*`

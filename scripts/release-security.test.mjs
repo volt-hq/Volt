@@ -1886,6 +1886,8 @@ test("publisher is dispatch-only, tag-bound, approval-bound, and cannot replace 
 
 	assert.match(publishJob, /needs: assemble/);
 	assert.match(publishJob, /environment: npm-publish/);
+	assert.match(publishJob, /scripts\/assemble-terminal-adapters\.py/);
+	assert.ok(publishJob.indexOf("assemble-terminal-adapters.py") < publishJob.indexOf("node scripts/publish.mjs"));
 	assert.match(publishJob, /permissions:\s+contents: read\s+id-token: write/);
 	assert.match(publishJob, /mkdir -p \/tmp\/ws/);
 	assert.equal(publishJob.match(/^\s+run: npm test$/gm)?.length, 1);
@@ -1960,6 +1962,9 @@ test("pre-tag standalone candidates build the exact main commit without publishi
 	assert.match(workflow, /npm run check:release-security/);
 	assert.match(workflow, /VOLT_REQUIRE_CLEAN_SOURCE: '1'/);
 	assert.match(workflow, /runs-on: \$\{\{ matrix\.runner \}\}/);
+	assert.match(buildJob, /rustup toolchain install 1\.97\.1/);
+	assert.match(buildJob, /VOLT_TERMINAL_MUSL=1/);
+	assert.match(buildJob, /terminal-install-smoke\.py/);
 	assert.match(workflow, /\.\/scripts\/build-binaries\.sh --skip-install --skip-build --platform/);
 	for (const [target, runner] of [
 		["darwin-arm64", "macos-15"],
@@ -2427,6 +2432,7 @@ test("Unix binary installer verifies a pinned archive before installing its exac
 		mkdirSync(fakeBin);
 		mkdirSync(home);
 		writeFileSync(join(payload, "volt"), "#!/bin/sh\nprintf 'fixture volt\\n'\n", { mode: 0o755 });
+		writeFileSync(join(payload, "volt-runtime"), "fixture runtime\n", { mode: 0o755 });
 		for (const directory of ["LICENSES", "theme", "export-html"]) {
 			mkdirSync(join(payload, directory));
 		}
@@ -2499,6 +2505,7 @@ uname() {
 		const installed = runInstaller(env);
 		assert.equal(installed.status, 0, installed.stderr);
 		assert.equal(readFileSync(join(home, ".volt", "bin", "volt"), "utf8"), readFileSync(join(payload, "volt"), "utf8"));
+		assert.equal(readFileSync(join(home, ".volt", "bin", "volt-runtime"), "utf8"), "fixture runtime\n");
 		assert.deepEqual(
 			readFileSync(join(home, ".volt", "bin", "image-resize-worker.cjs")),
 			readFileSync(join(payload, "image-resize-worker.cjs")),

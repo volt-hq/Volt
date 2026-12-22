@@ -1,7 +1,8 @@
-//! Opt-in TTY owner. The bootstrap child exits before the first frame.
+//! Foreground TTY owner for both installed distributions. The bootstrap child exits before the first frame.
 //! No project code or terminal input is interpreted as a command here.
 use std::{
     env,
+    ffi::OsString,
     io::{self, IsTerminal, Read, Write},
     net::{Ipv4Addr, TcpStream},
     path::PathBuf,
@@ -40,27 +41,109 @@ fn receive(stream: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     Ok((header[0], data))
 }
 
-fn connect() -> io::Result<(TcpStream, Vec<u8>)> {
-    let mut args = env::args_os().skip(1);
-    let Some(program) = args.next() else {
-        return Err(io::Error::other(
-            "usage: volt-ui <absolute path to volt> OR volt-ui <node> <path to cli.js>",
-        ));
-    };
-    let mut child = Command::new(PathBuf::from(program).canonicalize()?);
-    if let Some(cli) = args.next() {
-        child.arg(std::path::absolute(cli)?);
+struct Runtime {
+    program: PathBuf,
+    entry: Option<PathBuf>,
+    args: Vec<OsString>,
+}
+
+impl Runtime {
+    fn locate() -> io::Result<Self> {
+        let launcher = env::current_exe()?;
+        let mut args = env::args_os().skip(1);
+        // The packaged npm adapter receives absolute paths from the JS bin. A
+        // standalone launcher never takes its executable from the environment.
+        let (program, entry) = if launcher.file_stem() == Some("volt-ui".as_ref()) {
+            let mut path = || {
+                args.next()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_absolute())
+                    .ok_or_else(|| io::Error::other("missing absolute npm runtime path"))
+            };
+            (path()?, Some(path()?))
+        } else {
+            let runtime = launcher.with_file_name(if cfg!(windows) {
+                "volt-runtime.exe"
+            } else {
+                "volt-runtime"
+            });
+            if !runtime.symlink_metadata()?.is_file() {
+                return Err(io::Error::other("invalid Volt runtime"));
+            }
+            (runtime, None)
+        };
+        Ok(Self {
+            program,
+            entry,
+            args: args.collect(),
+        })
     }
-    if args.next().is_some() {
-        return Err(io::Error::other(
-            "the shared UI opens a new interactive session",
-        ));
+
+    fn command(&self) -> Command {
+        let mut child = Command::new(&self.program);
+        if let Some(cli) = &self.entry {
+            child.arg(cli);
+        }
+        child
     }
-    let output = child
+
+    fn direct(&self) -> io::Result<u8> {
+        let mut child = self.command();
+        if self.entry.is_some() {
+            child.arg("--terminal-direct");
+        }
+        child.args(&self.args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            Err(child.exec())
+        }
+        #[cfg(windows)]
+        {
+            tty::wait_for_child()?;
+            std::process::exit(child.status()?.code().unwrap_or(1))
+        }
+    }
+
+    fn request(&self) -> Option<Vec<u8>> {
+        if !io::stdin().is_terminal()
+            || !io::stdout().is_terminal()
+            || env::var_os("VOLT_SHARED_UI").as_deref() == Some("0".as_ref())
+            || env::var_os("VOLT_STARTUP_BENCHMARK").is_some()
+            || env::var_os("NODE_OPTIONS").is_some()
+        {
+            return None;
+        }
+        #[cfg(windows)]
+        if tty::elevated() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        for arg in &self.args {
+            bytes.extend_from_slice(arg.to_str()?.as_bytes());
+            bytes.push(0);
+            if bytes.len() > 120000 {
+                return None;
+            }
+        }
+        Some(bytes)
+    }
+}
+
+fn connect(runtime: &Runtime, request: &[u8]) -> io::Result<Option<(TcpStream, Vec<u8>)>> {
+    let mut child = runtime
+        .command()
         .arg("--terminal-adapter")
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .output()?;
+        .spawn()?;
+    let written = child.stdin.take().unwrap().write_all(request);
+    let output = child.wait_with_output()?;
+    written?;
+    if output.stdout == b"direct" && output.status.success() {
+        return Ok(None);
+    }
     if !output.status.success() {
         return Err(io::Error::other("terminal bootstrap failed"));
     }
@@ -87,8 +170,7 @@ fn connect() -> io::Result<(TcpStream, Vec<u8>)> {
     if expected != proof {
         return Err(io::Error::other("unrecognized terminal host"));
     }
-    stream.set_read_timeout(None)?;
-    Ok((stream, payload.to_vec()))
+    Ok(Some((stream, payload.to_vec())))
 }
 
 fn edit(draft: &[u8]) -> bool {
@@ -114,15 +196,29 @@ fn edit(draft: &[u8]) -> bool {
 }
 
 fn run() -> io::Result<u8> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        return Err(io::Error::other("interactive terminal required"));
-    }
-    let (mut stream, payload) = connect()?;
-    let mut input = tty::Terminal::open()?;
+    let runtime = Runtime::locate()?;
+    let Some(request) = runtime.request() else {
+        return runtime.direct();
+    };
+    // A host can retire between discovery and connect. Retry only before
+    // sending an attach. Never automatically repeat a conversation open.
+    let result = match connect(&runtime, &request) {
+        Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => connect(&runtime, &request),
+        other => other,
+    }?;
+    let Some((mut stream, payload)) = result else {
+        return runtime.direct();
+    };
+    let mut input = tty::Terminal::open()?; // Only after mutual authentication.
     let mut size = input.size()?;
     let mut attach = size.to_vec();
     attach.extend(payload);
     frame(&mut stream, b'A', &attach)?;
+    let (tag, data) = receive(&mut stream)?;
+    if tag != b'A' || !data.is_empty() {
+        return Err(io::Error::other("invalid terminal attachment"));
+    }
+    stream.set_read_timeout(None)?;
     let mut reader = stream.try_clone()?;
     let (tx, rx) = mpsc::sync_channel(4);
     thread::spawn(move || {
@@ -137,6 +233,8 @@ fn run() -> io::Result<u8> {
     let mut last_input = Instant::now();
     loop {
         // Only this thread reads the TTY. No background read can race the editor.
+        #[cfg(unix)]
+        input.signals()?;
         let bytes = input.read()?;
         if !bytes.is_empty() {
             frame(&mut stream, b'I', &bytes)?;
@@ -184,7 +282,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            eprintln!("volt-ui: {e}");
+            eprintln!("volt: {e}");
             ExitCode::FAILURE
         }
     }

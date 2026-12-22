@@ -149,7 +149,7 @@ install_binary() {
     tar -xzf "$tmp/$asset" -C "$tmp/extract"
     release_dir="$tmp/extract/volt"
     for required in \
-        volt package.json image-resize-worker.cjs binary-metafile.json \
+        volt volt-runtime package.json image-resize-worker.cjs binary-metafile.json \
         binary-license-manifest.json standalone-build-manifest.json \
         standalone-file-manifest.json LICENSES/node-v22.23.1-LICENSE.txt; do
         [ -f "$release_dir/$required" ] || fail "release archive is missing volt/$required"
@@ -163,7 +163,7 @@ install_binary() {
     rm -rf "$staged" "$backup"
     mkdir "$staged"
     cp -R "$release_dir/." "$staged/"
-    chmod 700 "$staged" "$staged/volt" 2>/dev/null || true
+    chmod 700 "$staged" "$staged/volt" "$staged/volt-runtime" || fail "cannot make Volt executable"
 
     if [ -e "$bin_dir" ] || [ -L "$bin_dir" ]; then
         [ ! -L "$bin_dir" ] || fail "refusing symlink install directory: $bin_dir"

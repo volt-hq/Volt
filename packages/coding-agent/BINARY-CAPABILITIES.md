@@ -1,9 +1,16 @@
 # Standalone Binary Capabilities
 
-The prebuilt executable is a local Volt CLI/TUI distribution built as a
-Node.js 22.23.1 Single Executable Application. It supports local interactive
-and print-mode agent sessions. Interactive sessions run in the conversation
-workers of its daemon, which the binary starts by re-executing itself.
+Keep the native `volt` launcher and `volt-runtime` together, including their
+`.exe` extensions on Windows. The runtime is a Node.js 22.23.1 Single Executable
+Application. It starts the daemon and conversation workers directly.
+
+Ordinary interactive terminals share a renderer when the installation, user,
+directory, profile and environment match. Each keeps its own input, display,
+session and trust prompts. Closing a terminal leaves its siblings running.
+If the renderer crashes, all its views close and unsent drafts can be lost.
+Use `volt --resume` for persisted conversations. Set `VOLT_SHARED_UI=0` before
+launching Volt for a separate UI process. This also works for npm installations.
+Pipes, print mode and administrative commands run directly.
 
 It does **not** include the required `@hansjm10/volt-iroh` wrapper or any native
 Iroh binding and cannot provide remote/iOS access: `volt daemon` runs for local

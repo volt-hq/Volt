@@ -1,4 +1,4 @@
-import { terminalLocal } from "./terminal-context.ts";
+import { terminalEnv, terminalLocal } from "./terminal-context.ts";
 
 /**
  * Keyboard input handling for terminal applications.
@@ -714,7 +714,7 @@ function matchesModifyOtherKeys(data: string, expectedKeycode: number, expectedM
 }
 
 function isWindowsTerminalSession(): boolean {
-	const { WT_SESSION, SSH_CONNECTION, SSH_CLIENT, SSH_TTY } = process.env;
+	const { WT_SESSION, SSH_CONNECTION, SSH_CLIENT, SSH_TTY } = terminalEnv();
 	return Boolean(WT_SESSION) && !SSH_CONNECTION && !SSH_CLIENT && !SSH_TTY;
 }
 

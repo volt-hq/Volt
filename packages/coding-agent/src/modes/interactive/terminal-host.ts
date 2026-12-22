@@ -3,11 +3,12 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type Socket } from "node:net";
 import { PassThrough, Writable } from "node:stream";
 import { ProcessTerminal, withTerminalContext } from "@hansjm10/volt-tui";
-import { parseArgs } from "../../cli/args.ts";
 import { isTruthyEnvFlag } from "../../cli/startup.ts";
 import { terminalIds, ticketProof } from "../../cli/terminal-launcher.ts";
+import { interactiveLaunch } from "../../cli/terminal-route.ts";
 import { getAgentDir } from "../../config.ts";
 import { applyHttpProxySettings, deferHttpDispatcher } from "../../core/http-dispatcher.ts";
+import { assertValidSessionId } from "../../core/session-manager.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { withViewTheme } from "../../core/theme/active.ts";
 import { runInteractive } from "../../main-interactive.ts";
@@ -46,12 +47,22 @@ function send(socket: Socket, tag: string, data: Buffer): void {
 	socket.write(Buffer.concat([header, data]));
 }
 
-function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) => void {
-	const { ids, resume } = JSON.parse(payload.subarray(4).toString("utf8")) as {
+function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) => PassThrough | undefined {
+	const { ids, resume, argv } = JSON.parse(payload.subarray(4).toString("utf8")) as {
 		ids: Record<string, unknown>;
+		argv: unknown;
 		resume?: unknown;
 	};
 	if (resume !== undefined && typeof resume !== "string") throw new Error("Invalid resume token");
+	if (!Array.isArray(argv) || !argv.every((arg): arg is string => typeof arg === "string" && !arg.includes("\0")))
+		throw new Error("Invalid terminal arguments");
+	const parsed = interactiveLaunch(argv);
+	if (
+		!parsed ||
+		(parsed.profile !== undefined && parsed.profile.trim() !== process.env.VOLT_PROFILE) ||
+		(parsed.offline && !isTruthyEnvFlag(process.env.VOLT_OFFLINE))
+	)
+		throw new Error("Incompatible terminal arguments");
 	const env = { ...process.env };
 	for (const name of terminalIds) {
 		const value = ids[name];
@@ -106,18 +117,24 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 			projectTrusted: false,
 			profile: requestedProfile,
 		});
-		void runInteractive(
-			parseArgs([]),
-			{
-				cwd,
-				agentDir,
-				startupSettingsManager,
-				requestedProfile,
-				requestedSessionName: undefined,
-				extensionFactories: undefined,
-			},
-			resume,
-		)
+		// After this acknowledgement an attach must never be replayed, even if the host exits.
+		send(socket, "A", Buffer.alloc(0));
+		void Promise.resolve()
+			.then(() => {
+				if (parsed.sessionId !== undefined) assertValidSessionId(parsed.sessionId);
+				return runInteractive(
+					parsed,
+					{
+						cwd,
+						agentDir,
+						startupSettingsManager,
+						requestedProfile,
+						requestedSessionName: parsed.name?.trim(),
+						extensionFactories: undefined,
+					},
+					resume,
+				);
+			})
 			.catch((error) => {
 				exitCode = 1;
 				terminal.write(`Volt: ${error instanceof Error ? error.message : String(error)}\r\n`);
@@ -130,7 +147,7 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 		// The socket was accepted outside this view. Re-enter its context for each event.
 		return AsyncLocalStorage.bind((tag: string, data: Buffer) => {
 			if (tag === "I") {
-				if (!input.write(data)) socket.destroy();
+				if (!input.write(data)) return input;
 			} else if (tag === "R" && data.length === 4) {
 				output.columns = data.readUInt16BE(0);
 				output.rows = data.readUInt16BE(2);
@@ -139,6 +156,7 @@ function openView(socket: Socket, payload: Buffer): (tag: string, data: Buffer) 
 				foreground(data[0] === 1);
 				foreground = undefined;
 			} else socket.destroy();
+			return undefined;
 		});
 	});
 }
@@ -150,7 +168,9 @@ export function attachTerminal(socket: Socket, key: string, used: Set<string>, a
 	let authenticated = false;
 	let receive: ReturnType<typeof openView> | undefined;
 	let header: Buffer | undefined;
-	socket.on("readable", () => {
+	let blocked = false;
+	const consume = () => {
+		if (blocked) return;
 		try {
 			if (!authenticated) {
 				const hello: Buffer | null = socket.read(112);
@@ -169,8 +189,18 @@ export function attachTerminal(socket: Socket, key: string, used: Set<string>, a
 				const data: Buffer | null = socket.read(size);
 				if (!data) return;
 				header = undefined;
-				if (receive) receive(tag, data);
-				else {
+				if (receive) {
+					// Backpressure belongs to this socket alone, including pastes during startup.
+					const input = receive(tag, data);
+					if (input) {
+						blocked = true;
+						input.once("drain", () => {
+							blocked = false;
+							consume();
+						});
+						return;
+					}
+				} else {
 					if (tag !== "A" || data.length < 5) return void socket.destroy();
 					socket.setTimeout(0);
 					attached();
@@ -180,7 +210,8 @@ export function attachTerminal(socket: Socket, key: string, used: Set<string>, a
 		} catch {
 			socket.destroy();
 		}
-	});
+	};
+	socket.on("readable", consume);
 }
 
 export async function serveTerminals(): Promise<void> {

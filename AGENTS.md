@@ -23,7 +23,7 @@
 - Inline single-line helpers that have only one call site.
 - Check node_modules for external API types; don't guess.
 - **No inline imports** (`await import()`, `import("pkg").Type`, dynamic type imports). Top-level imports only. Exceptions, each a literal specifier with a comment saying why, so esbuild keeps it a lazy initializer in the standalone binary and a chunk in the npm bundle:
-  - `packages/coding-agent/src/cli.ts` selects the application or the native terminal launcher after the version, daemon environment and compile cache paths.
+  - `packages/coding-agent/src/cli.ts` selects the application, npm terminal adapter or the native terminal launcher after the version, daemon environment and compile cache paths.
   - `packages/coding-agent/src/cli/terminal-launcher.ts` loads the renderer only inside the detached UI host.
   - `packages/coding-agent/src/modes/interactive/interactive-mode.ts` loads the remote control center and its QR encoder when opened.
   - `packages/coding-agent/src/utils/{clipboard-image,image-convert,image-resize-core}.ts` load the image codecs when decoding is required.

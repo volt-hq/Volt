@@ -157,7 +157,7 @@ function isKeyboardProtocolNegotiationSequencePrefix(sequence: string): boolean 
 }
 
 export function isAppleTerminalSession(): boolean {
-	const { TERM_PROGRAM } = process.env;
+	const { TERM_PROGRAM } = terminalEnv();
 	return process.platform === "darwin" && TERM_PROGRAM === "Apple_Terminal";
 }
 
@@ -506,7 +506,8 @@ export class ProcessTerminal implements Terminal {
 		}
 		if (!this.inputHandler) return;
 		const shouldDetectNativeShiftEnter =
-			sequence === "\r" && (isAppleTerminalSession() || process.platform === "win32");
+			sequence === "\r" &&
+			(isAppleTerminalSession() || (this.input === process.stdin && process.platform === "win32"));
 		const input = normalizeNativeShiftEnterInput(
 			sequence,
 			shouldDetectNativeShiftEnter,

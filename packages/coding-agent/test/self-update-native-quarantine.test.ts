@@ -59,6 +59,7 @@ function failCopyBack(relativePath: string): void {
 }
 
 const ADDONS = {
+	launcher: join("dist", "core", "npm", "terminal", `win32-${process.arch}`, "volt-ui.exe"),
 	workspaceFs: join("native", "workspace-fs", "prebuilds", "linux-x64-gnu", "workspace-fs.node"),
 	iroh: join("node_modules", "@scope", "dep", "dep.linux-x64-gnu.node"),
 	upperCase: join("node_modules", "@scope", "dep", "prebuilds", "Upper.NODE"),

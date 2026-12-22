@@ -139,6 +139,7 @@ function Install-BinaryVolt {
 
         $requiredFiles = @(
             "volt.exe",
+            "volt-runtime.exe",
             "package.json",
             "image-resize-worker.cjs",
             "binary-metafile.json",
