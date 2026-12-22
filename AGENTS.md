@@ -82,6 +82,7 @@ GitHub identity:
 - Where the `volt-agent` wrapper is installed, agents act on GitHub as `volt-agent[bot]`, a GitHub App installed on every `volt-hq` repository. Run every command that commits or talks to GitHub through it, for example `volt-agent git commit ...`, `volt-agent git push ...`, and `volt-agent gh pr create ...`. It supplies a short-lived token and the bot's commit identity.
 - Do not use the maintainer's personal `gh` or git credentials for agent work while the wrapper is available.
 - The bot cannot change repository settings, rulesets, secrets, environments, or releases. If a task needs one of those, ask the maintainer.
+- GitHub lets no pull request that touches a path in `.github/CODEOWNERS` merge without the maintainer's approval, and a later push that changes the diff withdraws it. Say what needs approving and why, and wait. Do not split or move a change to avoid it.
 
 Committing and pushing:
 
