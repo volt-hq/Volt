@@ -683,6 +683,36 @@ func TestEnrollmentRequestBudgetsFailClosedAndReset(t *testing.T) {
 	}
 }
 
+func TestRequestBudgetReadsClockInCountingOrder(t *testing.T) {
+	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	var budget *requestBudget
+	budget = newRequestBudget(1, func() time.Time {
+		if budget.mutex.TryLock() {
+			budget.mutex.Unlock()
+			t.Error("request budget read its clock without holding its mutex")
+		}
+		return now
+	})
+
+	for _, step := range []struct {
+		name       string
+		advance    time.Duration
+		allowed    bool
+		retryAfter int
+	}{
+		{name: "first request", allowed: true},
+		{name: "over the budget", retryAfter: 60},
+		{name: "clock set back", advance: -time.Second, allowed: true},
+		{name: "over the budget after the clock was set back", retryAfter: 60},
+	} {
+		now = now.Add(step.advance)
+		allowed, retryAfter := budget.take()
+		if allowed != step.allowed || retryAfter != step.retryAfter {
+			t.Fatalf("%s: take() = (%t, %d), want (%t, %d)", step.name, allowed, retryAfter, step.allowed, step.retryAfter)
+		}
+	}
+}
+
 type countingNotificationVerifier struct {
 	testAppStoreVerifier
 	calls int
