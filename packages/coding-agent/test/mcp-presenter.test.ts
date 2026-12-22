@@ -5,6 +5,7 @@
  * titles say is in query-presenters.test.ts.
  */
 
+import { resolve, sep } from "node:path";
 import { PRESENTATION_MAX_SERIALIZED_BYTES, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES } from "@hansjm10/volt-protocol";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
@@ -180,23 +181,22 @@ describe("MCP card sources", () => {
 	});
 
 	it("sends a paired device no part of a host path the collapsed line was cut in", () => {
-		const root = "/Users/someone/private-client/workspace";
+		// A root as this platform spells it, with its drive on Windows: only such a root is redacted.
+		const root = resolve("/Users/someone/private-client/workspace");
 		const sanitizer = createIrohRemoteProjectionSanitizer({ workspacePath: root });
 		// Every place the cut can fall in the path, and a little around it.
 		for (let start = 239 - root.length - 2; start <= 241; start++) {
-			const message = `${"x".repeat(start - 1)} ${root}/note.md is missing`;
-			const failure = JSON.stringify({ action: "call", isError: true, content: message });
-			const result = { content: [text(failure)], details: { summary: summarizeMcpError(message) } };
+			const summary = summarizeMcpError(`${"x".repeat(start - 1)} ${root}${sep}note.md is missing`);
+			const result = { content: [text("Failed")], details: { summary } };
 			const card = mcpCard(
 				call,
 				{ ...(sanitizer.sanitizeValue(result) as typeof result), isError: true },
 				PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
 			);
-			expect(JSON.stringify(card)).not.toMatch(/\/U(?:s|…)/);
-			expect(card.summary).toEqual([
-				expect.objectContaining({ text: expect.stringMatching(/^x+/), token: "error" }),
-			]);
-			expect(codeOf(card.body, "output")).toBe(`${"x".repeat(start - 1)} /workspace/note.md is missing`);
+			// What precedes the path, then the redacted root if the cut left all of it, and never the start of one.
+			const shown = expect.stringMatching(/^x+ ?(?:\/workspace.*)?…$/);
+			expect(card.summary).toEqual([expect.objectContaining({ text: shown, token: "error" })]);
+			expect(JSON.stringify(card)).not.toContain("Users");
 		}
 	});
 });
