@@ -1,7 +1,7 @@
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
 import type { ToolDefinition } from "../src/core/extensions/types.ts";
-import { StalePlanRevisionError } from "../src/core/planning.ts";
+import { PlanConflictError } from "../src/core/planning.ts";
 import {
 	isCorrectableRejection,
 	TOOL_REJECTIONS_SHOWN_FROM,
@@ -58,7 +58,7 @@ describe("tool rejections", () => {
 		};
 		await expect(call()).rejects.toThrow("disk full");
 		behave = () => {
-			throw new StalePlanRevisionError();
+			throw new PlanConflictError("stale_revision", { id: "plan", revision: 2, phase: "active" });
 		};
 		// A subclass is a rejection too, and continues the count.
 		expect(await call()).toMatchObject({ details: { rejection: { consecutive: 3 } }, isError: true });

@@ -268,12 +268,28 @@ export function assertPlanningStateWithinBounds(state: PlanningState): void {
 	}
 }
 
-export class StalePlanRevisionError extends ToolRejectionError {
-	readonly code = "stale_plan_revision";
+/**
+ * A call that names another plan, or another revision, than the current one. The model sees only the message, so it
+ * carries what the retry needs.
+ */
+export class PlanConflictError extends ToolRejectionError {
+	readonly code: "plan_id_mismatch" | "stale_revision";
+	/** The plan the call was checked against, or null when there was none. */
+	readonly current: { planId: string; revision: number; phase: PlanPhase } | null;
 
-	constructor() {
-		super("Plan changed; apply the latest planning state and retry");
-		this.name = "StalePlanRevisionError";
+	constructor(code: PlanConflictError["code"], plan: Pick<PlanState, "id" | "revision" | "phase"> | null) {
+		const outcome = `(${code}); nothing was changed.`;
+		const state = plan && `Current plan: planId ${plan.id}, revision ${plan.revision}, phase ${plan.phase}.`;
+		super(
+			state === null
+				? `There is no current plan ${outcome} Create a plan first.`
+				: code === "plan_id_mismatch"
+					? `That planId is not the current plan's ${outcome} ${state} Copy that planId exactly and retry.`
+					: `The plan is at another revision ${outcome} ${state} Apply the latest planning state and retry with its revision.`,
+		);
+		this.name = "PlanConflictError";
+		this.code = code;
+		this.current = plan && { planId: plan.id, revision: plan.revision, phase: plan.phase };
 	}
 }
 
@@ -282,9 +298,9 @@ export function assertPlanRevision(
 	planId: string,
 	expectedRevision: number,
 ): asserts state is PlanningState & { plan: PlanState } {
-	if (!state.plan || state.plan.id !== planId || state.plan.revision !== expectedRevision) {
-		throw new StalePlanRevisionError();
-	}
+	const { plan } = state;
+	if (plan?.id !== planId) throw new PlanConflictError("plan_id_mismatch", plan);
+	if (plan.revision !== expectedRevision) throw new PlanConflictError("stale_revision", plan);
 }
 
 /**

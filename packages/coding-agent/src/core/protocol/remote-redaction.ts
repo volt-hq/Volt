@@ -711,12 +711,7 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	 * value, at its end or before more text) losing the start of a root the
 	 * cut left.
 	 */
-	const withoutCutRoots = (text: string): string => {
-		if (!text.includes("…")) return text;
-		const parts = text.split("…");
-		const rest = parts.pop() ?? "";
-		return `${parts.map((part) => sanitizer.sanitizeCutText(`${part}…`)).join("")}${rest}`;
-	};
+	const withoutCutRoots = (text: string): string => (text.includes("…") ? sanitizer.sanitizeCutText(text) : text);
 
 	/**
 	 * `value` with each string the host cut losing the start of a root the cut

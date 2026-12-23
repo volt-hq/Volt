@@ -459,7 +459,7 @@ describe("sequential approved-plan progress", () => {
 			),
 		);
 		expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
-		expect(results[1]).toMatchObject({ reason: { code: "stale_plan_revision" } });
+		expect(results[1]).toMatchObject({ reason: { code: "stale_revision" } });
 		expect(harness.session.planningState.plan!.revision).toBe(plan.revision + 1);
 	});
 

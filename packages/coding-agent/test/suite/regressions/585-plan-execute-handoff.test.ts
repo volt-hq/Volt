@@ -233,7 +233,9 @@ describe("regression #585: executing a plan in a new session hands it off throug
 			expect(target.messages.filter((message) => message.role === "user")).toEqual([]);
 			expect(existsSync(output)).toBe(false);
 			expect(harness.faux.getPendingResponseCount()).toBe(2);
-			await expect(tui.executePlan(ready.id, ready.revision, "retain_context")).rejects.toThrow("Plan changed");
+			await expect(tui.executePlan(ready.id, ready.revision, "retain_context")).rejects.toMatchObject({
+				code: "stale_revision",
+			});
 
 			await tui.executePlan(revised.id, revised.revision, "retain_context");
 			await target.waitForIdle();

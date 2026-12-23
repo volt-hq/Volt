@@ -314,10 +314,32 @@ export function transcriptClientMessageId(entry: CommittedSessionEntry, projecti
 }
 
 /**
+ * The projection's source of `entry`, which its view and its `content` parts
+ * are made from. The text of an `mcp` result is JSON that holds descriptions
+ * the host cut to a bound, so a transcript projection also drops the start of
+ * a root each cut left. That is done to the raw text: on Windows, redaction
+ * can turn backslashes into slashes, which hides such a start.
+ */
+export function transcriptSource(entry: CommittedSessionEntry, projection: Projection): CommittedSessionEntry {
+	if (
+		projection.fidelity !== "transcript" ||
+		entry.type !== "message" ||
+		entry.message.role !== "toolResult" ||
+		entry.message.toolName !== "mcp"
+	) {
+		return projection.source(entry);
+	}
+	const content = entry.message.content.map((block) =>
+		block.type === "text" ? { ...block, text: projection.sourceCut(block.text) } : block,
+	);
+	return projection.source({ ...entry, message: { ...entry.message, content } });
+}
+
+/**
  * The transcript view of a message-like entry, or none for an entry no
  * transcript shows. The view is projected from the projection's source of
- * the entry, so the remote projection's paths are redacted before any text
- * is cut.
+ * the entry (`transcriptSource`), so the remote projection's paths are
+ * redacted before any text is cut.
  */
 export function projectTranscriptItem(
 	entry: CommittedSessionEntry,
@@ -325,7 +347,7 @@ export function projectTranscriptItem(
 	projection: Projection,
 ): TranscriptItem | undefined {
 	const notice = transcriptWorkNoticeText(entry, projection);
-	if (notice === undefined) return viewOf(entry, projection.source(entry), source, projection);
+	if (notice === undefined) return viewOf(entry, transcriptSource(entry, projection), source, projection);
 	const text = boundScalars(notice, projection.textScalars);
 	return { role: customRole(WORK_NOTICE_CUSTOM_TYPE), text: text.text, truncated: text.truncated };
 }
