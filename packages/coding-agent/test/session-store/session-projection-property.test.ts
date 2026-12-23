@@ -46,24 +46,34 @@ type GeneratedStatefulOperation =
 	| { kind: "branch_summary" }
 	| { kind: "rollback" };
 
+/** ASCII text that now and then holds half an emoji, as text cut in the middle of one does. */
+const generatedText = (maxLength: number): fc.Arbitrary<string> =>
+	fc.string({
+		unit: fc.oneof(
+			{ weight: 19, arbitrary: fc.string({ minLength: 1, maxLength: 1 }) },
+			{ weight: 1, arbitrary: fc.constantFrom("\ud83d", "\ude00") },
+		),
+		maxLength,
+	});
+
 const generatedOperation: fc.Arbitrary<GeneratedOperation> = fc.oneof(
 	fc.record({
 		kind: fc.constant("user" as const),
-		text: fc.string({ maxLength: 30 }),
+		text: generatedText(30),
 		timestamp: fc.integer({ min: 1_700_000_000_000, max: 1_700_100_000_000 }),
 	}),
 	fc.record({
 		kind: fc.constant("assistant" as const),
-		text: fc.string({ maxLength: 30 }),
+		text: generatedText(30),
 		timestamp: fc.integer({ min: 1_700_000_000_000, max: 1_700_100_000_000 }),
 	}),
 	fc.record({
 		kind: fc.constant("custom_message" as const),
-		text: fc.string({ maxLength: 30 }),
+		text: generatedText(30),
 		display: fc.boolean(),
 	}),
-	fc.record({ kind: fc.constant("custom" as const), value: fc.string({ maxLength: 30 }) }),
-	fc.record({ kind: fc.constant("name" as const), name: fc.string({ maxLength: 30 }) }),
+	fc.record({ kind: fc.constant("custom" as const), value: generatedText(30) }),
+	fc.record({ kind: fc.constant("name" as const), name: generatedText(30) }),
 	fc.record({ kind: fc.constant("planning" as const), mode: fc.constantFrom("build" as const, "plan" as const) }),
 );
 
@@ -72,10 +82,10 @@ const generatedStatefulOperation: fc.Arbitrary<GeneratedStatefulOperation> = fc.
 	fc.constant({ kind: "reset" as const }),
 	fc.record({
 		kind: fc.constant("label_first" as const),
-		label: fc.string({ maxLength: 20 }),
+		label: generatedText(20),
 		clear: fc.boolean(),
 	}),
-	fc.record({ kind: fc.constant("client_input" as const), message: fc.string({ maxLength: 20 }) }),
+	fc.record({ kind: fc.constant("client_input" as const), message: generatedText(20) }),
 	fc.constant({ kind: "starting_git_null" as const }),
 	fc.record({ kind: fc.constant("subagent" as const), suffix: fc.stringMatching(/^[A-Za-z0-9]{1,8}$/) }),
 	fc.constant({ kind: "compaction" as const }),
