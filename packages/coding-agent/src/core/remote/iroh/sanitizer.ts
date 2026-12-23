@@ -87,10 +87,11 @@ interface IrohRemoteOutboundSanitizerContext {
 	remoteWorkspacePath: string;
 	workspacePath: string;
 	/**
-	 * Every redacted root's occurrences, longest root first; on Windows, also
-	 * where JSON escaped the root's backslashes. A root ends where no name
-	 * character follows: `/root-old` is another directory, `/root|x` is the
-	 * root.
+	 * Every redacted root's occurrences, longest root first: its names, with any
+	 * run of slashes and backslashes between them; on Windows, with a separator
+	 * as Windows or JSON spells it. A root ends where no name character follows:
+	 * `/root-old` is another directory, `/root|x` is the root. A root without
+	 * names, `/`, has none.
 	 */
 	workspacePathOccurrences: RegExp[];
 	/**
@@ -140,13 +141,17 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 	const longestFirst = [...new Set(redactedRoots.flatMap((root) => [root.normalize("NFC"), root.normalize("NFD")]))]
 		.filter((value) => value.length > 0)
 		.sort((left, right) => right.length - left.length);
-	// On Windows, match either separator so mixed paths cannot bypass redaction, and a backslash also as JSON escapes it
-	// once or, in JSON inside JSON, twice.
-	const separatorPattern = sep === "\\" ? "(?:/|\\\\{1,4})" : "/";
-	const workspacePathOccurrences = longestFirst.map((root) => {
+	const workspacePathOccurrences = longestFirst.flatMap((root) => {
+		if (sep === "/") {
+			const pieces = rootPieces(root);
+			return pieces.length > 0 ? [new RegExp(pieces.join(""), "g")] : [];
+		}
+		// Match either separator so mixed paths cannot bypass redaction, and a backslash also as JSON escapes it once or, in
+		// JSON inside JSON, twice.
+		const separatorPattern = "(?:/|\\\\{1,4})";
 		// A share resolves with a separator at its end (`\\nas\repo\`), which text that names it need not have.
 		const name = root.replace(/^(\\\\.+)\\$/, "$1");
-		return new RegExp(`${createWorkspacePathPattern(name, separatorPattern)}(?![\\w-])`, sep === "\\" ? "gi" : "g");
+		return [new RegExp(`${createWorkspacePathPattern(name, separatorPattern)}(?![\\w-])`, "gi")];
 	});
 	const rootForms = [
 		...new Set(
@@ -165,6 +170,23 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 		workspacePathOccurrences,
 		rootForms,
 	};
+}
+
+/**
+ * The pieces of the expression that finds `root` in text on macOS and Linux: its names, and between two of them any run
+ * of slashes and backslashes, since JSON may write `/` as `\/`. Exactly one slash before the first name belongs to the
+ * root: `ci//home/bob/repo` keeps its first. None for `/`, which has no names.
+ */
+function rootPieces(root: string): string[] {
+	const names = root.split(/[\\/]+/).filter((name) => name.length > 0);
+	if (names.length === 0) return [];
+	// A name holds no separator, so only a whole run can lead to the next one: the lookahead gives no part of it back.
+	const separators = "[\\\\/]+(?![\\\\/])";
+	return [
+		...names.flatMap((name, index) => [index === 0 ? "/" : separators, escapeRegExp(name)]),
+		// `/root-old` is another directory.
+		"(?![\\w-])",
+	];
 }
 
 function realRoot(root: string): string {
