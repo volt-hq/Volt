@@ -86,6 +86,8 @@ export interface IrohRemoteProjectionSanitizer {
 interface IrohRemoteOutboundSanitizerContext {
 	remoteWorkspacePath: string;
 	workspacePath: string;
+	/** Every redacted root, NFC and NFD, the longest first. */
+	roots: readonly string[];
 	/**
 	 * Finds every redacted root, whole, in text: its names, with any run of
 	 * slashes and backslashes between them. Of two roots that start at one
@@ -139,17 +141,17 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 	const longestFirst = [...new Set(redactedRoots.flatMap((root) => [root.normalize("NFC"), root.normalize("NFD")]))]
 		.filter((value) => value.length > 0)
 		.sort((left, right) => right.length - left.length);
-	const roots: string[] = [];
+	const wholeRoots: string[] = [];
 	// A root ends where no name character follows: `/root-old` is another directory, `/root|x` is the root. A longer root
 	// may also follow directly, as `D:\work\repo` does in `D:\workD:\work\repo`: both are replaced.
 	let end = "(?![\\w-])";
 	for (const root of longestFirst) {
 		const names = rootPieces(root).join("");
 		if (names === "") continue;
-		roots.push(`${names}(?=${end})`);
+		wholeRoots.push(`${names}(?=${end})`);
 		end = `(?:${names})?${end}`;
 	}
-	const whole = new RegExp(roots.join("|") || "(?!)", sep === "\\" ? "gi" : "g");
+	const whole = new RegExp(wholeRoots.join("|") || "(?!)", sep === "\\" ? "gi" : "g");
 	const rootForms = [
 		...new Set(
 			redactedRoots.flatMap((root) =>
@@ -164,6 +166,7 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 	return {
 		remoteWorkspacePath: redaction.remoteWorkspacePath,
 		workspacePath,
+		roots: longestFirst,
 		whole,
 		rootForms,
 	};
@@ -310,21 +313,28 @@ function sanitizePathField(value: string, context: IrohRemoteOutboundSanitizerCo
 	if (hasPathListSeparator(value)) {
 		return redactPathOccurrences(value, context, "text");
 	}
-	const normalized = normalizeWorkspacePath(value, context);
-	if (normalized) {
-		return normalized;
+	const belowWorkspace = normalizeWorkspacePath(value, [context.workspacePath], context);
+	if (belowWorkspace) {
+		return belowWorkspace;
 	}
-	if (isRemoteWorkspacePath(value, context)) {
+	// `/workspace/../srv/repo` is no remote path: it climbs out of the remote workspace, and may reach a root.
+	if (
+		isRemoteWorkspacePath(value, context) &&
+		normalizeWorkspacePath(value, [context.remoteWorkspacePath.normalize("NFC")], context)
+	) {
 		return value;
 	}
-	if (isBashOutputPath(value)) {
-		return IROH_REMOTE_REDACTED_BASH_OUTPUT_PATH;
+	const placeholder = hostFilePlaceholder(value);
+	if (placeholder) {
+		return placeholder;
 	}
-	if (isSessionFilePath(value)) {
-		return IROH_REMOTE_REDACTED_SESSION_FILE;
-	}
-	if (isExportPath(value)) {
-		return IROH_REMOTE_REDACTED_EXPORT_PATH;
+	// A value that holds a second path is text: resolved as one path, it would show the root of the second.
+	const holdsSecondPath = [...value.matchAll(context.whole)].some(
+		({ index }) => index > 0 && isPathPrefixBoundary(value, index),
+	);
+	const belowRoot = holdsSecondPath ? undefined : normalizeWorkspacePath(value, context.roots, context);
+	if (belowRoot) {
+		return belowRoot;
 	}
 	if (isTildePath(value)) {
 		return sanitizePathToken(value, context);
@@ -367,20 +377,28 @@ function hasOwnEntry(value: object, key: string): boolean {
 	return Object.hasOwn(value, key);
 }
 
-function normalizeWorkspacePath(value: string, context: IrohRemoteOutboundSanitizerContext): string | undefined {
+/** The path `value` below the first of `roots` that holds it, as the remote path it stands for, with forward slashes. */
+function normalizeWorkspacePath(
+	value: string,
+	roots: readonly string[],
+	context: IrohRemoteOutboundSanitizerContext,
+): string | undefined {
 	// An escaped share path resolves to no share: it would be read against the drive or share the process runs in.
 	if (!isAbsolute(value) || isEscapedWindowsUncPath(value)) {
 		return undefined;
 	}
 	const candidatePath = resolve(value).normalize("NFC");
-	const relativePath = relative(context.workspacePath, candidatePath);
-	if (relativePath === "") {
-		return context.remoteWorkspacePath;
+	for (const root of roots) {
+		const relativePath = relative(root, candidatePath);
+		if (relativePath === "") {
+			return context.remoteWorkspacePath;
+		}
+		if (relativePath.startsWith(`..${sep}`) || relativePath === ".." || isAbsolute(relativePath)) {
+			continue;
+		}
+		return `${context.remoteWorkspacePath}/${toPosixPath(relativePath)}`;
 	}
-	if (relativePath.startsWith(`..${sep}`) || relativePath === ".." || isAbsolute(relativePath)) {
-		return undefined;
-	}
-	return `${context.remoteWorkspacePath}/${toPosixPath(relativePath)}`;
+	return undefined;
 }
 
 function normalizeWorkspacePathOccurrences(value: string, context: IrohRemoteOutboundSanitizerContext): string {
@@ -486,21 +504,16 @@ function sanitizePathToken(value: string, context: IrohRemoteOutboundSanitizerCo
 	if (path === "/") {
 		return `${path}${suffix}`;
 	}
-	const normalizedPath = normalizeWorkspacePath(path, context);
+	const normalizedPath = normalizeWorkspacePath(path, [context.workspacePath], context);
 	if (normalizedPath) {
 		return `${normalizedPath}${suffix}`;
 	}
 	if (isRemoteWorkspacePath(path, context)) {
 		return `${path}${suffix}`;
 	}
-	if (isBashOutputPath(path)) {
-		return `${IROH_REMOTE_REDACTED_BASH_OUTPUT_PATH}${suffix}`;
-	}
-	if (isSessionFilePath(path)) {
-		return `${IROH_REMOTE_REDACTED_SESSION_FILE}${suffix}`;
-	}
-	if (isExportPath(path)) {
-		return `${IROH_REMOTE_REDACTED_EXPORT_PATH}${suffix}`;
+	const placeholder = hostFilePlaceholder(path);
+	if (placeholder) {
+		return `${placeholder}${suffix}`;
 	}
 	if (
 		isAbsolute(path) ||
@@ -533,16 +546,18 @@ function isRemoteWorkspacePath(value: string, context: IrohRemoteOutboundSanitiz
 	return value === context.remoteWorkspacePath || value.startsWith(`${context.remoteWorkspacePath}/`);
 }
 
-function isBashOutputPath(value: string): boolean {
-	return /(?:^|[/\\])volt-bash-[A-Za-z0-9_-]+\.log$/.test(value);
-}
-
-function isSessionFilePath(value: string): boolean {
-	return /[/\\]sessions[/\\].+\.jsonl$/.test(value);
-}
-
-function isExportPath(value: string): boolean {
-	return /(?:^|[/\\])Volt-session-[^/\\]+\.html$/.test(value);
+/** What stands for the path of a file the host keeps for itself: a command log, a session file, or an export. */
+function hostFilePlaceholder(value: string): string | undefined {
+	if (/(?:^|[/\\])volt-bash-[A-Za-z0-9_-]+\.log$/.test(value)) {
+		return IROH_REMOTE_REDACTED_BASH_OUTPUT_PATH;
+	}
+	if (/[/\\]sessions[/\\].+\.jsonl$/.test(value)) {
+		return IROH_REMOTE_REDACTED_SESSION_FILE;
+	}
+	if (/(?:^|[/\\])Volt-session-[^/\\]+\.html$/.test(value)) {
+		return IROH_REMOTE_REDACTED_EXPORT_PATH;
+	}
+	return undefined;
 }
 
 function startsFileUrlAt(value: string, index: number): boolean {
@@ -747,8 +762,8 @@ function shouldConsumePlainPathContinuation(
 ): boolean {
 	const combined = `${prefix} ${stripTrailingPathPunctuation(segment)}`;
 	const baseAllowed =
-		normalizeWorkspacePath(prefix, context) === undefined &&
-		normalizeWorkspacePath(combined, context) === undefined &&
+		normalizeWorkspacePath(prefix, [context.workspacePath], context) === undefined &&
+		normalizeWorkspacePath(combined, [context.workspacePath], context) === undefined &&
 		looksLikeIncompletePathName(prefix) &&
 		looksLikePlainPathNameSegment(segment) &&
 		!isProsePathContinuationWord(stripTrailingPathPunctuation(segment));
@@ -772,7 +787,7 @@ function shouldContinuePathAcrossWhitespace(
 	context: IrohRemoteOutboundSanitizerContext,
 ): boolean {
 	return (
-		normalizeWorkspacePath(prefix, context) === undefined &&
+		normalizeWorkspacePath(prefix, [context.workspacePath], context) === undefined &&
 		looksLikeIncompletePathName(prefix) &&
 		looksLikePathContinuationSegment(segment)
 	);

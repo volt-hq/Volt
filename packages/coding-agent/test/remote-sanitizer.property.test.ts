@@ -3,7 +3,8 @@
  * slashes and backslashes between them. However JSON text spells a path below
  * a root, a paired phone reads every value as it was, with `/workspace` for
  * the root. On Windows (#1551) it sees no name of a root, whichever separators
- * the path is written with.
+ * the path is written with. A field that is one path (#1552) is resolved, `..`
+ * included, below whichever root holds it, and has forward slashes.
  */
 
 import type * as Fs from "node:fs";
@@ -274,5 +275,116 @@ describe("a redacted root in text on Windows", () => {
 		expect(sanitizeText(String.raw`a.ts${ON_DRIVE.workspace}${ON_DRIVE.additional}\src`)).toBe(
 			"a.ts/workspace/workspace/src",
 		);
+	});
+});
+
+interface FieldRoots {
+	readonly kind: string;
+	readonly platform: "posix" | "win32";
+	/** The working directory: a Windows path without its drive is on this one's. */
+	readonly cwd: string;
+	readonly workspace: string;
+	readonly additional: string;
+	/** Further ways to write src/a.ts below the additional root. */
+	readonly spellings: readonly string[];
+}
+
+const FIELD_ROOTS: readonly FieldRoots[] = [
+	{
+		kind: "macOS and Linux",
+		platform: "posix",
+		cwd: "/work",
+		workspace: WORKSPACE,
+		additional: PARENT_CHECKOUT,
+		spellings: [
+			"/srv/other/../build box/checkout/src/a.ts",
+			"/srv/build box/../build box/checkout/src/a.ts",
+			"/workspace/../srv/build box/checkout/src/a.ts",
+		],
+	},
+	{
+		...ON_DRIVE,
+		platform: "win32",
+		cwd: "D:\\work",
+		spellings: [
+			String.raw`D:\other\..\build box\checkout\src\a.ts`,
+			String.raw`D:\build box\other\..\checkout\src\a.ts`,
+			String.raw`D:/build box/checkout\src\a.ts`,
+			String.raw`\build box\checkout\src\a.ts`,
+		],
+	},
+	{
+		...ON_SHARE,
+		platform: "win32",
+		cwd: "C:\\work",
+		// The server and the share are one name to resolve: `..` cannot climb above them.
+		spellings: [
+			String.raw`\\nas\build box\other\..\checkout\src\a.ts`,
+			String.raw`\\nas\build box\checkout\..\checkout\src\a.ts`,
+			String.raw`//nas/build box/checkout\src\a.ts`,
+		],
+	},
+];
+
+describe("a field that is one path", () => {
+	describe.each(FIELD_ROOTS)("on $kind", ({ platform, cwd, workspace, additional, spellings }) => {
+		const below = (root: string, ...names: string[]) => [root, ...names].join(platform === "posix" ? "/" : "\\");
+		const redacted = (path: string) =>
+			createIrohRemoteProjectionSanitizer({
+				workspacePath: workspace,
+				additionalRedactedPaths: [additional],
+			}).sanitizeValue({ path });
+
+		beforeEach(() => {
+			rules.platform = platform;
+			vi.spyOn(process, "cwd").mockReturnValue(cwd);
+		});
+
+		afterEach(() => {
+			rules.platform = "posix";
+			vi.restoreAllMocks();
+		});
+
+		it.each([below(workspace, "src", "a.ts"), below(additional, "src", "a.ts"), ...spellings])(
+			"is resolved below the root that holds it: %s",
+			(path) => {
+				expect(redacted(path)).toEqual({ path: "/workspace/src/a.ts" });
+			},
+		);
+
+		it("stays below a sibling whose name starts with the root's", () => {
+			const path = below(`${additional}-old`, "src", "a.ts");
+			expect(redacted(path)).toEqual({ path });
+		});
+
+		it.each([
+			[["sessions", "project", "session.jsonl"], "[redacted session file]"],
+			[["volt-bash-deadbeef.log"], "[redacted bash output path]"],
+			[["Volt-session-1.html"], "[redacted export path]"],
+		])("is a placeholder for a file of the host's own: %j", (names, placeholder) => {
+			expect(redacted(below(additional, ...names))).toEqual({ path: placeholder });
+		});
+
+		it("is text when it holds a second path", () => {
+			const paths = ["a.ts", "b.ts"].map((name) => below(additional, "src", name)).join("\n");
+			expect(redacted(paths)).toEqual({ path: "/workspace/src/a.ts\n/workspace/src/b.ts" });
+		});
+	});
+
+	it("stays when it is a remote path already, also below a root", () => {
+		const { sanitizeValue } = createIrohRemoteProjectionSanitizer({
+			remoteWorkspacePath: "/workspace/pkg",
+			workspacePath: WORKSPACE,
+			additionalRedactedPaths: ["/workspace"],
+		});
+		expect(sanitizeValue({ path: "/workspace/pkg/a.ts" })).toEqual({ path: "/workspace/pkg/a.ts" });
+	});
+
+	it("keeps a folder below the root that has the root's name", () => {
+		const { sanitizeValue } = createIrohRemoteProjectionSanitizer({
+			workspacePath: WORKSPACE,
+			additionalRedactedPaths: ["/app"],
+		});
+		expect(sanitizeValue({ path: "/app/app/a.ts" })).toEqual({ path: "/workspace/app/a.ts" });
 	});
 });
