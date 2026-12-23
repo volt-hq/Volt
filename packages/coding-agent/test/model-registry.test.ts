@@ -276,6 +276,29 @@ describe("ModelRegistry", () => {
 			expect(registry.getError()).toContain("baseUrl");
 		});
 
+		test("custom model cost keeps its tiers, and a tier without its threshold is an error", () => {
+			const base = { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 0 };
+			const tier = { inputTokensAbove: 272_000, input: 2, output: 20 };
+			const writeCost = (cost: object) =>
+				writeRawModelsJson({
+					"my-custom-provider": {
+						baseUrl: "https://custom.test/v1",
+						apiKey: "test-key",
+						api: "openai-completions",
+						models: [{ id: "my-model", cost }],
+					},
+				});
+
+			writeCost({ ...base, tiers: [tier] });
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("my-custom-provider", "my-model")?.cost).toEqual({ ...base, tiers: [tier] });
+
+			writeCost({ ...base, tiers: [{ input: 2 }] });
+			registry.refresh();
+			expect(registry.getError()).toContain("models.0.cost.tiers.0.inputTokensAbove");
+		});
+
 		test("custom provider with same name as built-in merges with built-in models", () => {
 			writeModelsJson({
 				anthropic: providerConfig("https://my-proxy.example.com/v1", [{ id: "claude-custom" }]),
@@ -829,6 +852,22 @@ describe("ModelRegistry", () => {
 			expect(sonnet?.cost.output).toBeGreaterThan(0);
 		});
 
+		test("model override can add cost tiers", () => {
+			const builtIn = ModelRegistry.create(authStorage, modelsJsonPath).find(
+				"openrouter",
+				"anthropic/claude-sonnet-4.5",
+			);
+			const tiers = [{ inputTokensAbove: 200_000, input: 6, output: 22.5 }];
+			writeRawModelsJson({
+				openrouter: { modelOverrides: { "anthropic/claude-sonnet-4.5": { cost: { tiers } } } },
+			});
+
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+
+			expect(registry.getError()).toBeUndefined();
+			expect(registry.find("openrouter", "anthropic/claude-sonnet-4.5")?.cost).toEqual({ ...builtIn?.cost, tiers });
+		});
+
 		test("model override can add headers at request time", async () => {
 			writeRawModelsJson({
 				openrouter: {
@@ -1162,6 +1201,42 @@ describe("ModelRegistry", () => {
 					error instanceof Error && error.message === "custom streamSimple override";
 			}
 			expect(threwCustomOverrideAfterUnregister).toBe(false);
+		});
+
+		test("registerProvider keeps a model's cost tiers", () => {
+			const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+
+			registry.registerProvider("tiered", {
+				baseUrl: "https://tiered.test/v1",
+				apiKey: "test-key",
+				api: "openai-completions",
+				models: [
+					{
+						id: "tiered-1",
+						name: "Tiered 1",
+						reasoning: false,
+						input: ["text"],
+						// Written in place, so the type checker rejects `tiers` if the config's type does not have it.
+						cost: {
+							input: 1,
+							output: 10,
+							cacheRead: 0.1,
+							cacheWrite: 0,
+							tiers: [{ inputTokensAbove: 272_000, input: 2, output: 20 }],
+						},
+						contextWindow: 1_000_000,
+						maxTokens: 8000,
+					},
+				],
+			});
+
+			expect(registry.find("tiered", "tiered-1")?.cost).toEqual({
+				input: 1,
+				output: 10,
+				cacheRead: 0.1,
+				cacheWrite: 0,
+				tiers: [{ inputTokensAbove: 272_000, input: 2, output: 20 }],
+			});
 		});
 
 		describe("dynamic provider override persistence", () => {

@@ -48,13 +48,29 @@ export function getModels<TProvider extends KnownProvider>(
 	return models ? (Array.from(models.values()) as Model<ModelApi<TProvider, keyof (typeof MODELS)[TProvider]>>[]) : [];
 }
 
+/** A price table's long-context tiers, highest first, with the base price for each price a tier leaves out. */
+function resolveTiers(prices: Model<Api>["cost"]) {
+	return (prices.tiers ?? [])
+		.map((tier) => ({
+			inputTokensAbove: tier.inputTokensAbove,
+			input: tier.input ?? prices.input,
+			output: tier.output ?? prices.output,
+			cacheRead: tier.cacheRead ?? prices.cacheRead,
+			cacheWrite: tier.cacheWrite ?? prices.cacheWrite,
+		}))
+		.sort((a, b) => b.inputTokensAbove - a.inputTokensAbove);
+}
+
 /**
- * Version identifier of a price table: an FNV-1a hash of its per-million-token rates, so it changes when
- * any rate changes, for built-in and custom models alike. A stored cost whose `priceVersion` differs
- * from the model's current one was priced with other rates.
+ * Version identifier of a price table: an FNV-1a hash of its per-million-token rates and its tiers, so it
+ * changes when any rate or tier threshold changes, for built-in and custom models alike. A stored cost whose
+ * `priceVersion` differs from the model's current one was priced with other rates.
  */
 export function getPriceVersion(prices: Model<Api>["cost"]): string {
-	const key = `${prices.input}/${prices.output}/${prices.cacheRead}/${prices.cacheWrite}`;
+	let key = `${prices.input}/${prices.output}/${prices.cacheRead}/${prices.cacheWrite}`;
+	for (const tier of resolveTiers(prices)) {
+		key += `/${tier.inputTokensAbove}/${tier.input}/${tier.output}/${tier.cacheRead}/${tier.cacheWrite}`;
+	}
 	let hash = 0x811c9dc5;
 	for (let i = 0; i < key.length; i++) {
 		hash = Math.imul(hash ^ key.charCodeAt(i), 0x01000193);
@@ -67,13 +83,15 @@ export function calculateCost(
 	model: Pick<Model<Api>, "cost">,
 	usage: Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "cacheWrite1h">,
 ): Usage["cost"] {
-	// Anthropic charges 2x base input for 1h cache writes.
+	const inputTokens = usage.input + usage.cacheRead + usage.cacheWrite;
+	const prices = resolveTiers(model.cost).find((tier) => inputTokens > tier.inputTokensAbove) ?? model.cost;
+	// Anthropic charges 2x the input price for 1h cache writes.
 	const longWrite = usage.cacheWrite1h ?? 0;
 	const shortWrite = usage.cacheWrite - longWrite;
-	const input = (model.cost.input / 1000000) * usage.input;
-	const output = (model.cost.output / 1000000) * usage.output;
-	const cacheRead = (model.cost.cacheRead / 1000000) * usage.cacheRead;
-	const cacheWrite = (model.cost.cacheWrite * shortWrite + model.cost.input * 2 * longWrite) / 1000000;
+	const input = (prices.input / 1000000) * usage.input;
+	const output = (prices.output / 1000000) * usage.output;
+	const cacheRead = (prices.cacheRead / 1000000) * usage.cacheRead;
+	const cacheWrite = (prices.cacheWrite * shortWrite + prices.input * 2 * longWrite) / 1000000;
 	return {
 		input,
 		output,

@@ -841,6 +841,18 @@ export interface Model<TApi extends Api> {
 		output: number; // $/million tokens
 		cacheRead: number; // $/million tokens
 		cacheWrite: number; // $/million tokens
+		/**
+		 * Long-context prices. A request whose whole input (input plus cache reads and writes) is strictly above
+		 * `inputTokensAbove` pays the tier's prices for all of its tokens, output included. The highest tier passed
+		 * applies, and a price it leaves out is the base price.
+		 */
+		tiers?: {
+			inputTokensAbove: number;
+			input?: number;
+			output?: number;
+			cacheRead?: number;
+			cacheWrite?: number;
+		}[];
 	};
 	contextWindow: number;
 	maxTokens: number;

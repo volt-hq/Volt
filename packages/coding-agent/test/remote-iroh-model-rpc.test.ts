@@ -8,6 +8,7 @@ import type { SubscriptionUsageResult } from "@hansjm10/volt-ai";
 import { createFauxProvider } from "@hansjm10/volt-ai";
 import { type HostFrame, REMOTE_CAPABILITIES, type RemoteGrant } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, test, vi } from "vitest";
+import type { ProviderModelConfig } from "../src/core/extensions/types.ts";
 import type { HostedConversation } from "../src/core/host/hosted-conversation.ts";
 import { serveIrohRemoteConnection } from "../src/core/remote/iroh/connection.ts";
 import { createHostHarness, type HostHarness, type HostHarnessOptions } from "./suite/host-harness.ts";
@@ -88,6 +89,7 @@ describe("Iroh remote model RPC", () => {
 				{ id: "model-two", reasoning: true, input: ["text", "image"] },
 			],
 		});
+		const baseCost = { input: 1, output: 10, cacheRead: 0.1, cacheWrite: 0 };
 		const { harness, conversation } = await setup({
 			extension: (volt) => {
 				volt.registerProvider("acme", {
@@ -95,16 +97,18 @@ describe("Iroh remote model RPC", () => {
 					apiKey: "acme-key",
 					api: acme.api,
 					streamSimple: acme.streamSimple,
-					models: acme.models.map((model) => ({
-						id: model.id,
-						name: model.name,
-						api: model.api,
-						reasoning: model.reasoning,
-						input: model.input,
-						cost: model.cost,
-						contextWindow: model.contextWindow,
-						maxTokens: model.maxTokens,
-					})),
+					models: acme.models.map(
+						(model): ProviderModelConfig => ({
+							id: model.id,
+							name: model.name,
+							api: model.api,
+							reasoning: model.reasoning,
+							input: model.input,
+							cost: { ...baseCost, tiers: [{ inputTokensAbove: 272_000, input: 2, output: 20 }] },
+							contextWindow: model.contextWindow,
+							maxTokens: model.maxTokens,
+						}),
+					),
 				});
 				volt.registerProvider("openai-codex", {
 					baseUrl: "https://chatgpt.com/backend-api",
@@ -144,6 +148,8 @@ describe("Iroh remote model RPC", () => {
 						availableThinkingLevels: catalogLevels,
 						supportsFastMode: false,
 						input: ["text"],
+						// The long-context tiers stay on the host.
+						cost: baseCost,
 					}),
 					expect.objectContaining({
 						provider: "acme",
