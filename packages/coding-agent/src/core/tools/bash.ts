@@ -134,8 +134,9 @@ export interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
 	/**
-	 * The exit code of a command that ran to completion, or null when a signal ended it. Absent when the command
-	 * was aborted, timed out, or killed as hung.
+	 * The exit code of a command that ran to completion, or 128 plus the signal's number when a signal ended it.
+	 * Null only when custom operations report no code. Absent when the command was aborted, timed out, or killed
+	 * as hung.
 	 */
 	exitCode?: number | null;
 	/** Set for a command that ran to completion without output; its text shows `BASH_NO_OUTPUT_TEXT` instead. */
@@ -160,7 +161,8 @@ export interface BashOperations {
 	 * @param command The command to execute
 	 * @param cwd Working directory
 	 * @param options Execution options
-	 * @returns Promise resolving to exit code (null if killed)
+	 * @returns Promise resolving to the exit code, or 128 plus the signal's number when a signal ended the command
+	 * (null only from custom operations that have no code to report)
 	 */
 	exec: (
 		command: string,

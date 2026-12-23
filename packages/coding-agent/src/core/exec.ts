@@ -30,6 +30,7 @@ export interface ExecOptions {
 export interface ExecResult {
 	stdout: string;
 	stderr: string;
+	/** The exit code, or 128 plus the signal's number when a signal ended the command (139 after SIGSEGV). */
 	code: number;
 	killed: boolean;
 	/** True when stdout exceeded the output limit; `stdout` is then only its start. Absent otherwise. */
@@ -160,7 +161,7 @@ export async function execCommand(
 				if (options?.signal) {
 					options.signal.removeEventListener("abort", killProcess);
 				}
-				resolve(result(code ?? 0));
+				resolve(result(code));
 			})
 			.catch((_err) => {
 				if (timeoutId) clearTimeout(timeoutId);

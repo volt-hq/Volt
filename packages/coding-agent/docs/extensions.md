@@ -2167,6 +2167,8 @@ const result = await volt.exec("git", ["status"], { signal: ctx.signal, timeout:
 // result.stdout, result.stderr, result.code, result.killed
 ```
 
+`code` is the command's exit code, or 128 plus the signal's number when a signal ended the command: 139 after a crash with SIGSEGV, for example. A command that `volt.exec` stopped with SIGTERM, at its `timeout` or through `signal`, has `killed: true` and normally `code: 143`.
+
 Each of `stdout` and `stderr` keeps at most `maxOutputBytes` bytes (default 10 MiB). Output past the limit is discarded while the command keeps running, and the result then has `stdoutTruncated: true` or `stderrTruncated: true`. Pass a larger `maxOutputBytes` for a command known to print more.
 
 ### volt.getActiveTools() / volt.getAllTools() / volt.setActiveTools(names)
