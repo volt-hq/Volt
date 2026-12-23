@@ -447,9 +447,10 @@ export const QUERY_SCHEMAS = {
 	 */
 	repositories: { params: EmptyInputSchema, result: RpcListRepositoriesResponseSchema },
 	/**
-	 * The base branches a `review` in a checkout could name: what the intent's `base` completions list for a
-	 * conversation there, without one. `truncated` means more branches exist than are listed; any failure's
-	 * message is `review_refs_failed`.
+	 * The base branches and recent commits a `review` in a checkout could name: what the intent's `base` and `ref`
+	 * completions list for a conversation there, without one. `commits` is empty, as the `ref` completions are, for a
+	 * client without `conversation.control.v1` or in a project the host does not trust. `truncated` means more
+	 * branches exist than are listed, and says nothing of commits; any failure's message is `review_refs_failed`.
 	 */
 	review_refs: { params: RpcReviewRefsRequestSchema, result: RpcReviewRefsResponseSchema },
 	/**

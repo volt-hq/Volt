@@ -12,7 +12,12 @@ import type {
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
-import { type IntentContext, IntentRejectedError, WorkspaceIntentError } from "../core/protocol/intents/types.ts";
+import {
+	type IntentContext,
+	IntentRejectedError,
+	type IntentReviewSource,
+	WorkspaceIntentError,
+} from "../core/protocol/intents/types.ts";
 import type { AuthorityLoss, ProtocolConnection } from "../core/protocol/server/connection.ts";
 import type { IrohBiStreamLike } from "../core/protocol/transport/iroh-transport.ts";
 import {
@@ -3687,6 +3692,24 @@ class IrohDaemonService {
 	}
 
 	/**
+	 * The project a phone conversation in the workspace, or its checkout `worktree`, would load: the root its
+	 * resources come from, whichever folder it runs in, and whether they are trusted.
+	 */
+	private phoneConversationProject(
+		workspace: IrohRemoteWorkspace,
+		worktree: IrohRemoteWorkspaceWorktree | undefined,
+	): { readonly root: string; readonly projectTrusted: boolean } {
+		const root = getConversationProject(workspace, worktree, worktree?.path ?? workspace.path).projectCwd;
+		return {
+			root,
+			projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, {
+				resourcesRoot: root,
+				trustStore: this.trustStore,
+			}),
+		};
+	}
+
+	/**
 	 * What a phone conversation in the device's workspace, or its worktree checkout `worktreeId`, would load:
 	 * evaluated in the root such a conversation loads its project resources from, with the trust and profile it
 	 * would run with.
@@ -3702,20 +3725,13 @@ class IrohDaemonService {
 		if (!admission) throw new Error("host is shutting down");
 		try {
 			const workspace = authorization.workspace;
-			let root = workspace.path;
-			if (worktreeId !== undefined) {
-				const worktree = await this.requireWorktreeCheckout(workspace.name, worktreeId);
-				root = getConversationProject(workspace, worktree, worktree.path).projectCwd;
-			}
+			const worktree =
+				worktreeId === undefined ? undefined : await this.requireWorktreeCheckout(workspace.name, worktreeId);
 			return await inventories.get(
 				{
 					workspaceName: workspace.name,
 					workspaceGeneration: authorization.workspaceGeneration ?? 0,
-					root,
-					projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, {
-						resourcesRoot: root,
-						trustStore: this.trustStore,
-					}),
+					...this.phoneConversationProject(workspace, worktree),
 					...(this.profile === undefined ? {} : { profile: this.profile }),
 				},
 				signal === undefined ? admission.signal : AbortSignal.any([admission.signal, signal]),
@@ -3735,21 +3751,27 @@ class IrohDaemonService {
 		return worktree;
 	}
 
-	/** The directory a phone conversation opened at the source (the workspace, a folder of it, or a worktree) runs in. */
+	/**
+	 * The directory a phone conversation opened at the source (the workspace, a folder of it, or a worktree) runs in,
+	 * and whether the project it would load is trusted.
+	 */
 	private async getReviewSource(
 		workspace: IrohRemoteWorkspace,
 		request: ReviewRefsRequest,
-	): Promise<{ readonly cwd: string }> {
+	): Promise<IntentReviewSource> {
 		const admission = this.admission.tryAcquire();
 		if (!admission) throw new Error("host is shutting down");
 		try {
 			if (request.sourceWorktreeId !== undefined) {
-				return { cwd: (await this.requireWorktreeCheckout(workspace.name, request.sourceWorktreeId)).path };
+				const worktree = await this.requireWorktreeCheckout(workspace.name, request.sourceWorktreeId);
+				const { projectTrusted } = this.phoneConversationProject(workspace, worktree);
+				return { cwd: worktree.path, projectTrusted };
 			}
 			// The root is validated too: a workspace whose folder is gone fails instead of reading as outside Git.
 			const resolved = await this.worktrees.validateWorkingDirectory(workspace, request.workingDirectory);
 			if (!resolved.ok) throw new WorkspaceIntentError(resolved.error);
-			return { cwd: resolved.directory.absolutePath };
+			const { projectTrusted } = this.phoneConversationProject(workspace, undefined);
+			return { cwd: resolved.directory.absolutePath, projectTrusted };
 		} finally {
 			admission.release();
 		}

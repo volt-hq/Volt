@@ -510,7 +510,7 @@ export const repositoriesQuery = defineQuery({
 	run: (ctx) => workspaceService(ctx, "listRepositories").operation(),
 });
 
-/** What the `review` intent's `base` completions list at a checkout, before a conversation exists there. */
+/** What the `review` intent's `base` and `ref` completions list at a checkout, before a conversation exists there. */
 export const reviewRefsQuery = defineQuery({
 	name: "review_refs",
 	scope: "host",
@@ -519,8 +519,7 @@ export const reviewRefsQuery = defineQuery({
 	async run(ctx, params) {
 		const { name, operation } = workspaceService(ctx, "reviewSource");
 		try {
-			const { cwd } = await operation(params);
-			return { workspaceName: name, ...(await listReviewRefs(cwd)) };
+			return { workspaceName: name, ...(await listReviewRefs(await operation(params), ctx.profile)) };
 		} catch {
 			// The client sees a stable code: what failed can name host paths.
 			throw new WorkspaceIntentError("review_refs_failed");

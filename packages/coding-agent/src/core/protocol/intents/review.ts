@@ -6,7 +6,12 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import { type IntentOption, REVIEW_REFS_BASE_BRANCH_MAX_ITEMS, type ReviewRefsResponse } from "@hansjm10/volt-protocol";
+import {
+	type IntentOption,
+	REVIEW_REFS_BASE_BRANCH_MAX_ITEMS,
+	REVIEW_REFS_COMMIT_MAX_ITEMS,
+	type ReviewRefsResponse,
+} from "@hansjm10/volt-protocol";
 import { parseCodeHostPullRequestUrl } from "../../code-host/identity.ts";
 import { findGitMarker } from "../../git-repository.ts";
 import { openReviewFindings, openReviewFindingsChat } from "../../host/review-handoff.ts";
@@ -46,8 +51,10 @@ import {
 	INTENT_ENABLED,
 	type IntentAvailability,
 	type IntentContext,
+	type IntentProfile,
 	IntentRejectedError,
 	type IntentReviewOptions,
+	type IntentReviewSource,
 	type IntentView,
 	missingCapability,
 } from "./types.ts";
@@ -266,18 +273,22 @@ async function completeBaseBranches(ctx: IntentContext, prefix: string): Promise
 }
 
 /**
- * What the `base` completions offer a conversation in `cwd`, without one.
- * Only a folder outside Git has no branches to read: a repository Git cannot
- * read throws.
+ * What the `base` and `ref` completions offer `profile` in a conversation at
+ * `source`, without one. Only a folder outside Git has no branches to read: a
+ * repository Git cannot read throws.
  */
-export async function listReviewRefs(cwd: string): Promise<Omit<ReviewRefsResponse, "workspaceName">> {
-	const branches = await readBaseBranches(cwd);
+export async function listReviewRefs(
+	source: IntentReviewSource,
+	profile: IntentProfile,
+): Promise<Omit<ReviewRefsResponse, "workspaceName">> {
+	const branches = await readBaseBranches(source.cwd);
 	if (!Array.isArray(branches)) {
-		if (findGitMarker(cwd) === null) return { baseBranches: [], truncated: false };
+		if (findGitMarker(source.cwd) === null) return { baseBranches: [], commits: [], truncated: false };
 		throw new Error(branches.error);
 	}
 	return {
 		baseBranches: branches.slice(0, REVIEW_REFS_BASE_BRANCH_MAX_ITEMS),
+		commits: mayReadWorkspace(profile, () => source.projectTrusted) ? await readRecentCommits(source.cwd) : [],
 		truncated: branches.length > REVIEW_REFS_BASE_BRANCH_MAX_ITEMS,
 	};
 }
@@ -307,7 +318,30 @@ function readsPerCwd<T>(ttlMs: number, read: (cwd: string) => Promise<T>): (cwd:
 	return (cwd) => reads(cwd, () => read(cwd));
 }
 
-const recentCommits = readsPerCwd(5_000, (cwd) => listRecentCommits(cwd).catch(() => ({ error: "git log failed" })));
+const recentCommits = readsPerCwd(5_000, (cwd) =>
+	listRecentCommits(cwd, REVIEW_REFS_COMMIT_MAX_ITEMS).catch(() => ({ error: "git log failed" })),
+);
+
+/**
+ * Recent commits of the checkout at `cwd` (the TUI picker's list), newest
+ * first, bounded for display. None when Git lists none: outside a repository,
+ * or before its first commit.
+ */
+async function readRecentCommits(cwd: string): Promise<ReviewRefsResponse["commits"]> {
+	const commits = await recentCommits(cwd);
+	if (!Array.isArray(commits)) return [];
+	// Git also prints a commit's signature check, with `log.showSignature`: those lines name no commit.
+	const listed = commits.filter((commit) => /^[0-9a-f]+$/.test(commit.sha));
+	return listed.map((commit) => {
+		const subject = boundedDisplayString(commit.subject, MAX_INTENT_LABEL_LENGTH);
+		const date = boundedDisplayString(commit.date, MAX_INTENT_LABEL_LENGTH);
+		return {
+			sha: commit.sha,
+			...(subject === undefined ? {} : { subject }),
+			...(date === undefined ? {} : { date }),
+		};
+	});
+}
 
 /** The current branch's pull request, probed through the code host at most every 30 seconds. */
 const currentPullRequest = readsPerCwd(30_000, (cwd) => probeCurrentBranchPullRequest(cwd).catch(() => undefined));
@@ -335,39 +369,33 @@ async function currentBranchPullRequest(ctx: IntentContext): Promise<CurrentBran
 }
 
 /**
- * Whether completing may read the workspace's Git history or code host for
- * the client: a remote client only with the capabilities a review start
- * needs, in a trusted project, as a remote review requires.
+ * Whether the workspace's Git history or code host may be read for a client:
+ * for a remote one only with the capabilities a review start needs, in a
+ * trusted project, as a remote review requires.
  */
-function readsWorkspace(ctx: IntentContext): boolean {
-	if (ctx.profile.name === "local") return true;
-	return (
-		missingCapability(ctx.profile.grant, control) === undefined &&
-		targetOf(ctx).session.settingsManager.isProjectTrusted()
-	);
+function mayReadWorkspace(profile: IntentProfile, isProjectTrusted: () => boolean): boolean {
+	if (profile.name === "local") return true;
+	return missingCapability(profile.grant, control) === undefined && isProjectTrusted();
 }
 
-/**
- * Recent commits of the workspace (the TUI picker's list), newest first, by
- * abbreviated hash prefix, bounded. Not a git repository: no candidates.
- */
+/** Whether completing may read the conversation's workspace for the client. */
+function readsWorkspace(ctx: IntentContext): boolean {
+	return mayReadWorkspace(ctx.profile, () => targetOf(ctx).session.settingsManager.isProjectTrusted());
+}
+
+/** The workspace's recent commits, by abbreviated hash prefix. */
 async function completeCommits(ctx: IntentContext, prefix: string): Promise<IntentOption[]> {
 	if (!readsWorkspace(ctx)) return [];
-	const commits = await recentCommits(targetOf(ctx).session.sessionManager.getCwd());
-	if (!Array.isArray(commits)) return [];
+	const commits = await readRecentCommits(targetOf(ctx).session.sessionManager.getCwd());
 	const normalizedPrefix = prefix.toLowerCase();
 	return commits
-		.filter((commit) => /^[0-9a-f]+$/i.test(commit.sha) && commit.sha.toLowerCase().startsWith(normalizedPrefix))
+		.filter((commit) => commit.sha.startsWith(normalizedPrefix))
 		.slice(0, MAX_INTENT_COMPLETIONS)
-		.map((commit) => {
-			const label = boundedDisplayString(commit.subject, MAX_INTENT_LABEL_LENGTH);
-			const description = boundedDisplayString(commit.date, MAX_INTENT_LABEL_LENGTH);
-			return {
-				value: commit.sha,
-				...(label === undefined ? {} : { label }),
-				...(description === undefined ? {} : { description }),
-			};
-		});
+		.map(({ sha, subject, date }) => ({
+			value: sha,
+			...(subject === undefined ? {} : { label: subject }),
+			...(date === undefined ? {} : { description: date }),
+		}));
 }
 
 /** The current branch's pull request (the TUI picker's first choice), when its number starts with `prefix`. */

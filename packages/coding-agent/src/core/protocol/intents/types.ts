@@ -144,6 +144,13 @@ export class WorkspaceIntentError extends Error {
 	}
 }
 
+/** Where a conversation opened at a review source would run. The path stays on the host. */
+export interface IntentReviewSource {
+	readonly cwd: string;
+	/** Whether the host trusts the project that conversation would load. */
+	readonly projectTrusted: boolean;
+}
+
 export interface IntentWorktreeRemoval {
 	readonly stoppedRuntimeCount: number;
 	readonly closedStreamCount: number;
@@ -176,8 +183,8 @@ export interface IntentWorkspaceServices {
 	listIssues?(request: IssueListRequest): Promise<IssueListResponse>;
 	/** The workspace's checkouts on a registered code host, each a `listPullRequests` and `listIssues` source. */
 	listRepositories?(): Promise<RepositoryListResponse>;
-	/** The directory a conversation opened at the source would run in. The path stays on the host. */
-	reviewSource?(request: ReviewRefsRequest): Promise<{ readonly cwd: string }>;
+	/** Where a conversation opened at the source would run, to list what a review there could name. */
+	reviewSource?(request: ReviewRefsRequest): Promise<IntentReviewSource>;
 	/** What a new conversation in the workspace, or its worktree checkout `worktreeId`, would load. */
 	extensionInventory?(worktreeId: string | undefined): Promise<RpcExtensionInventory>;
 	preparePrReview?(request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;

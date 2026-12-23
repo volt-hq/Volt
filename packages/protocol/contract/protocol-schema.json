@@ -20028,6 +20028,7 @@
 			"required": [
 				"workspaceName",
 				"baseBranches",
+				"commits",
 				"truncated"
 			],
 			"properties": {
@@ -20046,6 +20047,35 @@
 						"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
 					},
 					"maxItems": 50
+				},
+				"commits": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"sha"
+						],
+						"properties": {
+							"sha": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 64,
+								"pattern": "^[0-9a-f]+$(?![\\s\\S])"
+							},
+							"subject": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 80
+							},
+							"date": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 80
+							}
+						},
+						"additionalProperties": false
+					},
+					"maxItems": 30
 				},
 				"truncated": {
 					"type": "boolean"

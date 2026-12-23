@@ -65,6 +65,7 @@ import {
 	type IntentKeepAwakeService,
 	type IntentPushTargetService,
 	type IntentRelayAccessService,
+	type IntentReviewSource,
 	type IntentServices,
 	type IntentWebSearchKeyService,
 	type IntentWorkspaceServices,
@@ -136,13 +137,13 @@ export interface RemoteIntentHost {
 		signal?: AbortSignal,
 	): Promise<ExtensionInventory>;
 	/**
-	 * The directory a conversation of the device opened at the source would run in; absent when the daemon does not
-	 * say. A source that is not there throws.
+	 * Where a conversation of the device opened at the source would run, and whether its project is trusted; absent
+	 * when the daemon does not say. A source that is not there throws.
 	 */
 	reviewSource?(
 		authorization: IrohRemoteClientAuthorizationSuccess,
 		request: ReviewRefsRequest,
-	): Promise<{ readonly cwd: string }>;
+	): Promise<IntentReviewSource>;
 	/** Whether a client is on each session a worker of the workspace hosts, and whether it runs. */
 	listRuntimeStates?(workspaceName: string): ReadonlyMap<string, RemoteSessionRuntime>;
 	/** The daemon's change and pull request association of a session. */

@@ -1,25 +1,38 @@
 /**
- * #1390: a phone lists a checkout's base branches before any conversation
- * exists. The `review_refs` query on a `review` workspace stream reads the
- * directory a conversation opened at the source would run in, and lists what
- * the `review` intent's `base` completions list there.
+ * #1390, #1569: a phone lists a checkout's base branches and recent commits
+ * before any conversation exists. The `review_refs` query on a `review`
+ * workspace stream reads the directory a conversation opened at the source
+ * would run in, and lists what the `review` intent's `base` and `ref`
+ * completions list there: commits only for a phone that may start a review, in
+ * a trusted project.
  */
 
 import { execFileSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { uuidv7 } from "@hansjm10/volt-agent-core";
-import { QUERY_SCHEMAS, type QueryResult } from "@hansjm10/volt-protocol";
+import { type IntentOption, QUERY_SCHEMAS, type QueryResult } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
 import { afterEach, describe, expect, it } from "vitest";
+import { ProjectTrustStore } from "../../../src/core/trust-manager.ts";
+import type { ExtensionInventoryProbeOutput } from "../../../src/daemon/extension-inventory.ts";
 import { createIrohDaemonService } from "../../../src/daemon/iroh-service.ts";
+import type {
+	ExtensionInventoryLaunchRequest,
+	LaunchedExtensionInventory,
+	WorkerLauncher,
+} from "../../../src/daemon/worker-launcher.ts";
 import { nativeIrohAvailable, type PairedPhone, pairPhone } from "../../utilities/daemon-phone.ts";
 import type { RemotePhone } from "../../utilities/remote-phone.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
+import { InProcessWorkerLauncher } from "../in-process-worker-launcher.ts";
 
 type ReviewRefs = QueryResult<"review_refs">;
 
 const ANSWER = Compile(QUERY_SCHEMAS.review_refs.result);
+
+/** When every commit here was made: past five years, Git's relative date is whole years, the same in every read. */
+const COMMIT_DATE = "2015-03-01T12:00:00Z";
 
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => {
@@ -30,26 +43,49 @@ function git(cwd: string, args: readonly string[], input?: string): string {
 	return execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], {
 		cwd,
 		encoding: "utf8",
+		env: { ...process.env, GIT_AUTHOR_DATE: COMMIT_DATE, GIT_COMMITTER_DATE: COMMIT_DATE },
 		...(input === undefined ? {} : { input }),
 		stdio: ["pipe", "pipe", "pipe"],
 	}).trim();
 }
 
-/** A repository at `path` without a remote: one commit on `main`, which `refs` (full names) are at too. */
-function repository(path: string, refs: readonly string[] = []): string {
+/** Commit at `path` with `subject` as the whole message, before a first read there: reads are kept for 5 seconds. */
+function commit(path: string, subject: string): void {
+	const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false"];
+	git(path, [...identity, "commit", "-q", "--allow-empty", "--allow-empty-message", "-F", "-"], subject);
+}
+
+/**
+ * A repository at `path` without a remote: a commit for each of `subjects`, oldest first, on `main`, which `refs`
+ * (full names) are at too.
+ */
+function repository(path: string, refs: readonly string[] = [], subjects: readonly string[] = ["base"]): string {
 	mkdirSync(path, { recursive: true });
 	git(path, ["init", "-q", "--initial-branch=main"]);
-	writeFileSync(join(path, "file.txt"), "content\n");
-	git(path, ["add", "file.txt"]);
-	const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false"];
-	git(path, [...identity, "commit", "-qm", "base"]);
-	const head = git(path, ["rev-parse", "HEAD"]);
-	git(path, ["update-ref", "--stdin"], refs.map((ref) => `create ${ref} ${head}\n`).join(""));
+	for (const subject of subjects) commit(path, subject);
+	git(path, ["update-ref", "--stdin"], refs.map((ref) => `create ${ref} HEAD\n`).join(""));
 	return path;
 }
 
-async function daemon(): Promise<DaemonHarness> {
-	const harness = await createDaemonHarness({ extensions: [createIrohDaemonService({ relayMode: "disabled" })] });
+/** The settings that make the project at `path` need trust. */
+function projectSettings(path: string): void {
+	mkdirSync(join(path, ".volt"));
+	writeFileSync(join(path, ".volt", "settings.json"), "{}\n");
+}
+
+/** Hosts conversations in this process, and answers an inventory with the trust the daemon decided for it. */
+class TrustEchoLauncher extends InProcessWorkerLauncher {
+	launchExtensionInventory({ projectTrusted }: ExtensionInventoryLaunchRequest): LaunchedExtensionInventory {
+		const output: ExtensionInventoryProbeOutput = { ok: true, projectTrusted, extensions: [], reviewEngines: [] };
+		return { result: Promise.resolve(output), kill: () => {} };
+	}
+}
+
+async function daemon(workerLauncher?: WorkerLauncher): Promise<DaemonHarness> {
+	const harness = await createDaemonHarness({
+		extensions: [createIrohDaemonService({ relayMode: "disabled" })],
+		...(workerLauncher === undefined ? {} : { workerLauncher }),
+	});
 	cleanups.push(() => harness.dispose());
 	return harness;
 }
@@ -83,25 +119,36 @@ async function reviewRefs(phone: RemotePhone, source?: object): Promise<ReviewRe
 	return outcome.data as ReviewRefs;
 }
 
-/** A new conversation at `placement`, and what its `review` intent completes an empty `base` with. */
+/** A new conversation at `placement`, and what its `review` intent completes an empty `base` and `ref` with. */
 async function conversationAt(
 	paired: PairedPhone,
 	placement: { workingDirectory?: string; worktreeId?: string } = {},
-): Promise<{ phone: RemotePhone; baseCompletions: string[] }> {
+): Promise<{ phone: RemotePhone; baseCompletions: string[]; refCompletions: IntentOption[] }> {
 	const stream = await paired.openConversation({ target: "new", sessionId: uuidv7(), ...placement });
 	expect(stream.handshake).toMatchObject({ success: true });
 	const phone = stream.phone!;
 	await phone.hello();
-	const outcome = await phone.query("intent_completions", { intent: "review", field: "base", prefix: "" });
-	if (outcome.type !== "result") throw new Error(`No completions: ${JSON.stringify(outcome.reason)}`);
-	const { completions } = outcome.data as QueryResult<"intent_completions">;
-	return { phone, baseCompletions: completions.map((completion) => completion.value) };
+	const complete = async (field: "base" | "ref"): Promise<IntentOption[]> => {
+		const outcome = await phone.query("intent_completions", { intent: "review", field, prefix: "" });
+		if (outcome.type !== "result") throw new Error(`No completions: ${JSON.stringify(outcome.reason)}`);
+		return (outcome.data as QueryResult<"intent_completions">).completions;
+	};
+	const baseCompletions = (await complete("base")).map((completion) => completion.value);
+	return { phone, baseCompletions, refCompletions: await complete("ref") };
 }
 
-/** A managed worktree of the repository at `workingDirectory`, created as a phone does. */
-async function createWorktree(paired: PairedPhone, worktreeName: string, workingDirectory: string): Promise<string> {
+/** The `ref` completions that name `commits`. */
+const asCompletions = (commits: ReviewRefs["commits"]) =>
+	commits.map(({ sha, subject, date }) => ({ value: sha, label: subject, description: date }));
+
+/** A managed worktree of the repository at `workingDirectory` (the workspace root's without), created as a phone does. */
+async function createWorktree(paired: PairedPhone, worktreeName: string, workingDirectory?: string): Promise<string> {
 	const phone = await workspaceStream(paired, "workspaceManagement", "manage_worktrees");
-	const created = await phone.intent("create_worktree", { worktreeName, workingDirectory, baseRef: "main" });
+	const created = await phone.intent("create_worktree", {
+		worktreeName,
+		baseRef: "main",
+		...(workingDirectory === undefined ? {} : { workingDirectory }),
+	});
 	expect(created).toMatchObject({ type: "accepted" });
 	return (created as { result: { worktree: { branch: string } } }).result.worktree.branch;
 }
@@ -110,10 +157,16 @@ const unavailable = { type: "query_error", reason: { code: "unavailable" } };
 const failed = { type: "query_error", reason: { code: "failed", message: "review_refs_failed" } };
 
 describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace stream", () => {
-	it("lists each source's base branches as a conversation there completes them, and opens none", async () => {
+	it("lists each source's branches and commits as a conversation there completes them, and opens none", async () => {
 		const harness = await daemon();
-		repository(harness.workspacePath, ["refs/heads/zeta", "refs/heads/root-only"]);
-		repository(join(harness.workspacePath, "nested"), [
+		// One more than an answer carries, so the oldest is left out.
+		const changes = Array.from({ length: 28 }, (_, index) => `change ${index + 1}`);
+		repository(
+			harness.workspacePath,
+			["refs/heads/zeta", "refs/heads/root-only"],
+			[...changes, `long ${"x".repeat(100)}`, "read /srv/app/config.json first", ""],
+		);
+		const nestedPath = repository(join(harness.workspacePath, "nested"), [
 			"refs/heads/develop",
 			"refs/heads/nested-only",
 			"refs/remotes/origin/develop",
@@ -121,6 +174,9 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 		]);
 		const paired = await pair(harness);
 		const worktreeBranch = await createWorktree(paired, "fix-login", "nested");
+		commit(nestedPath, "after the worktree");
+		// A conversation in a folder loads the workspace root's project, so what the folder holds needs no trust.
+		projectSettings(nestedPath);
 
 		const phone = await reviewStream(paired);
 		const root = await reviewRefs(phone);
@@ -130,13 +186,25 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 		expect(root).toEqual({
 			workspaceName: harness.workspaceName,
 			baseBranches: ["main", "root-only", "zeta"],
+			commits: expect.any(Array),
 			truncated: false,
 		});
+		expect(root.commits.map((listed) => listed.sha)).toEqual(
+			git(harness.workspacePath, ["log", "-n", "30", "--format=%h"]).split("\n"),
+		);
+		expect(root.commits.map((listed) => listed.subject)).toEqual([
+			undefined,
+			"read [redacted path] first",
+			`long ${"x".repeat(72)}...`,
+			...changes.slice(1).reverse(),
+		]);
+		for (const { date } of root.commits) expect(date).toMatch(/^\d+ years ago$/);
 		expect(nested.workspaceName).toBe(harness.workspaceName);
 		// The local `develop` stands for its origin twin too.
 		expect(nested.baseBranches).toEqual(["main", "develop", "nested-only", worktreeBranch, "origin/release/2026.12"]);
-		// A worktree has its repository's branches, not those of the workspace root.
-		expect(worktree).toEqual(nested);
+		expect(nested.commits.map((listed) => listed.subject)).toEqual(["after the worktree", "base"]);
+		// A worktree has its repository's branches, not those of the workspace root, and its own checkout's commits.
+		expect(worktree).toEqual({ ...nested, commits: nested.commits.slice(1) });
 
 		// The other purposes serve no `review_refs`, and none of this opened a conversation.
 		for (const [mode, purpose] of [
@@ -156,6 +224,7 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 		]) {
 			const conversation = await conversationAt(paired, placement);
 			expect(conversation.baseCompletions, JSON.stringify(placement)).toEqual(refs.baseBranches);
+			expect(conversation.refCompletions, JSON.stringify(placement)).toEqual(asCompletions(refs.commits));
 			expect(await conversation.phone.query("review_refs")).toMatchObject(unavailable);
 		}
 	}, 120_000);
@@ -169,13 +238,56 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 		expect((await conversationAt(paired)).baseCompletions).toEqual(baseBranches);
 	}, 120_000);
 
-	it("answers an empty list outside Git only: a source it cannot read fails with one code and no host path", async () => {
+	it("reads commits only where the project a conversation there would load is trusted", async () => {
+		const harness = await daemon(new TrustEchoLauncher());
+		repository(harness.workspacePath);
+		const paired = await pair(harness);
+		await createWorktree(paired, "fetched");
+		const checkout = (await harness.services.stateManager.listWorktrees(harness.workspaceName))[0]!.path;
+		projectSettings(checkout);
+		const inventories = await workspaceStream(paired, "workspaceDiscovery", "extensions");
+		const inventoryTrust = async (params: object): Promise<boolean> => {
+			const outcome = await inventories.query("extension_inventory", params);
+			if (outcome.type !== "result") throw new Error(`No inventory: ${JSON.stringify(outcome.reason)}`);
+			return (outcome.data as QueryResult<"extension_inventory">).projectTrusted;
+		};
+		const source = { sourceWorktreeId: "fetched" };
+		const phone = await reviewStream(paired);
+
+		// Nothing in the workspace itself needs trust.
+		expect(await inventoryTrust({})).toBe(true);
+		expect((await reviewRefs(phone)).commits.map((listed) => listed.subject)).toEqual(["base"]);
+
+		expect(await inventoryTrust({ worktreeId: "fetched" })).toBe(false);
+		expect((await conversationAt(paired, { worktreeId: "fetched" })).refCompletions).toEqual([]);
+		const withheld = await reviewRefs(phone, source);
+		expect(withheld).toMatchObject({ baseBranches: ["main", expect.any(String)], commits: [] });
+
+		// Had the withheld answer read the commits, the next would still be that read, without the new one.
+		commit(checkout, "after the withheld answer");
+		new ProjectTrustStore(harness.agentDir).set(harness.workspacePath, true);
+		const listed = await reviewRefs(phone, source);
+		expect(listed.commits.map(({ subject }) => subject)).toEqual(["after the withheld answer", "base"]);
+		expect(listed.baseBranches).toEqual(withheld.baseBranches);
+		expect(await inventoryTrust({ worktreeId: "fetched" })).toBe(true);
+	}, 120_000);
+
+	it("answers empty lists where there is nothing to list: a source it cannot read fails with one code and no host path", async () => {
 		const harness = await daemon();
 		const paired = await pair(harness);
 		const outside = await reviewStream(paired);
 		expect(await reviewRefs(outside)).toEqual({
 			workspaceName: harness.workspaceName,
 			baseBranches: [],
+			commits: [],
+			truncated: false,
+		});
+		// A repository without a commit yet.
+		repository(join(harness.workspacePath, "unborn"), [], []);
+		expect(await reviewRefs(outside, { workingDirectory: "unborn" })).toEqual({
+			workspaceName: harness.workspaceName,
+			baseBranches: [],
+			commits: [],
 			truncated: false,
 		});
 
@@ -212,7 +324,7 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 		}
 	}, 120_000);
 
-	it("lists 50 branches and says when there are more, to a phone that may only observe", async () => {
+	it("lists 50 branches and says when there are more, and no commits to a phone that may only observe", async () => {
 		const harness = await daemon();
 		const topics = Array.from({ length: 50 }, (_, index) => `topic-${String(index).padStart(2, "0")}`);
 		// A name the completions leave out is not one more branch to tell of.
@@ -225,6 +337,7 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 		expect(await reviewRefs(await reviewStream(paired))).toEqual({
 			workspaceName: harness.workspaceName,
 			baseBranches: ["main", ...topics.slice(0, 49)],
+			commits: [{ sha: expect.any(String), subject: "base", date: expect.any(String) }],
 			truncated: true,
 		});
 
@@ -243,6 +356,7 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 		expect(await reviewRefs(await reviewStream(paired))).toEqual({
 			workspaceName: harness.workspaceName,
 			baseBranches: ["main", ...topics.slice(1)],
+			commits: [],
 			truncated: false,
 		});
 	}, 120_000);
