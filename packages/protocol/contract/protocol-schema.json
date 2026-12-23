@@ -8833,6 +8833,9 @@
 					"$ref": "#/$defs/Frame.query.repositories"
 				},
 				{
+					"$ref": "#/$defs/Frame.query.review_refs"
+				},
+				{
 					"$ref": "#/$defs/Frame.query.extension_inventory"
 				},
 				{
@@ -10041,6 +10044,36 @@
 				},
 				"params": {
 					"$ref": "#/$defs/QueryParams.review.runs"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.query.review_refs": {
+			"type": "object",
+			"required": [
+				"type",
+				"queryId",
+				"query"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "query"
+				},
+				"queryId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"query": {
+					"type": "string",
+					"const": "review_refs"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"params": {
+					"$ref": "#/$defs/QueryParams.pull_requests"
 				}
 			},
 			"additionalProperties": false
@@ -18081,6 +18114,7 @@
 				"pull_requests",
 				"issues",
 				"repositories",
+				"review_refs",
 				"extension_inventory",
 				"mcp.capabilities",
 				"mcp.servers",
@@ -18531,6 +18565,30 @@
 				}
 			},
 			"additionalProperties": false
+		},
+		"QueryParams.review_refs": {
+			"type": "object",
+			"properties": {
+				"workingDirectory": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 4096,
+					"pattern": "^(?![A-Za-z]:)(?!.*(?:^|/)(?:\\.{1,2}|\\.[gG][iI][tT])(?:/|$))[^/\\\\\\u0000-\\u001f\\u007f]+(?:/[^/\\\\\\u0000-\\u001f\\u007f]+)*$(?![\\s\\S])"
+				},
+				"sourceWorktreeId": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 64,
+					"pattern": "^[a-z0-9][a-z0-9._-]{0,63}$(?![\\s\\S])"
+				}
+			},
+			"additionalProperties": false,
+			"not": {
+				"required": [
+					"workingDirectory",
+					"sourceWorktreeId"
+				]
+			}
 		},
 		"QueryParams.session_contexts": {
 			"type": "object",
@@ -19964,6 +20022,36 @@
 		},
 		"QueryResult.review.runs": {
 			"$ref": "#/$defs/RpcReviewWorkflowListResponse"
+		},
+		"QueryResult.review_refs": {
+			"type": "object",
+			"required": [
+				"workspaceName",
+				"baseBranches",
+				"truncated"
+			],
+			"properties": {
+				"workspaceName": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 255,
+					"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+				},
+				"baseBranches": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 80,
+						"pattern": "^[^\\u0000-\\u001f\\u007f]+$(?![\\s\\S])"
+					},
+					"maxItems": 50
+				},
+				"truncated": {
+					"type": "boolean"
+				}
+			},
+			"additionalProperties": false
 		},
 		"QueryResult.session_contexts": {
 			"type": "object",

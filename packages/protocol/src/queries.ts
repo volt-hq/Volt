@@ -48,6 +48,8 @@ import {
 	RpcPrReviewSourceRequestSchema,
 	RpcPullRequestListRequestSchema,
 	RpcResolvePrReviewResponseSchema,
+	RpcReviewRefsRequestSchema,
+	RpcReviewRefsResponseSchema,
 } from "./pr-review.ts";
 import { RpcConversationIdentifierSchema, RpcQueueModeSchema } from "./primitives.ts";
 import { ProjectedEntrySchema } from "./projected.ts";
@@ -444,6 +446,12 @@ export const QUERY_SCHEMAS = {
 	 * once, from Git configuration alone. Each names a `pull_requests` and `issues` source.
 	 */
 	repositories: { params: EmptyInputSchema, result: RpcListRepositoriesResponseSchema },
+	/**
+	 * The base branches a `review` in a checkout could name: what the intent's `base` completions list for a
+	 * conversation there, without one. `truncated` means more branches exist than are listed; any failure's
+	 * message is `review_refs_failed`.
+	 */
+	review_refs: { params: RpcReviewRefsRequestSchema, result: RpcReviewRefsResponseSchema },
 	/**
 	 * What a new conversation in the workspace (or its worktree checkout `worktreeId`) would load: its
 	 * extensions and the review engines they register, predicted without opening a conversation.

@@ -3,7 +3,12 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
-import type { ControlRelayFrame, ControlRelayOutcome, RpcRelayAccessClaim } from "@hansjm10/volt-protocol";
+import type {
+	ControlRelayFrame,
+	ControlRelayOutcome,
+	ReviewRefsRequest,
+	RpcRelayAccessClaim,
+} from "@hansjm10/volt-protocol";
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
@@ -1628,6 +1633,7 @@ class IrohDaemonService {
 							signal?: AbortSignal,
 						) => this.getExtensionInventory(authorization, worktreeId, signal),
 					}),
+			reviewSource: (authorization, request) => this.getReviewSource(authorization.workspace, request),
 			listRuntimeStates: (workspaceName) => this.workers.runtimeStates(workspaceName),
 			getChangeContext: (workspaceName, workspaceGeneration, sessionId) =>
 				this.services.changes.getChangeContext(workspaceName, workspaceGeneration, sessionId),
@@ -3698,8 +3704,7 @@ class IrohDaemonService {
 			const workspace = authorization.workspace;
 			let root = workspace.path;
 			if (worktreeId !== undefined) {
-				const worktree = await this.worktrees.findWorktree(workspace.name, worktreeId);
-				if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
+				const worktree = await this.requireWorktreeCheckout(workspace.name, worktreeId);
 				root = getConversationProject(workspace, worktree, worktree.path).projectCwd;
 			}
 			return await inventories.get(
@@ -3715,6 +3720,36 @@ class IrohDaemonService {
 				},
 				signal === undefined ? admission.signal : AbortSignal.any([admission.signal, signal]),
 			);
+		} finally {
+			admission.release();
+		}
+	}
+
+	/** A managed worktree of the workspace whose checkout is on disk; `worktree_not_found` otherwise. */
+	private async requireWorktreeCheckout(
+		workspaceName: string,
+		worktreeId: string,
+	): Promise<IrohRemoteWorkspaceWorktree> {
+		const worktree = await this.worktrees.findWorktree(workspaceName, worktreeId);
+		if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
+		return worktree;
+	}
+
+	/** The directory a phone conversation opened at the source (the workspace, a folder of it, or a worktree) runs in. */
+	private async getReviewSource(
+		workspace: IrohRemoteWorkspace,
+		request: ReviewRefsRequest,
+	): Promise<{ readonly cwd: string }> {
+		const admission = this.admission.tryAcquire();
+		if (!admission) throw new Error("host is shutting down");
+		try {
+			if (request.sourceWorktreeId !== undefined) {
+				return { cwd: (await this.requireWorktreeCheckout(workspace.name, request.sourceWorktreeId)).path };
+			}
+			// The root is validated too: a workspace whose folder is gone fails instead of reading as outside Git.
+			const resolved = await this.worktrees.validateWorkingDirectory(workspace, request.workingDirectory);
+			if (!resolved.ok) throw new WorkspaceIntentError(resolved.error);
+			return { cwd: resolved.directory.absolutePath };
 		} finally {
 			admission.release();
 		}

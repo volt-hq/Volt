@@ -6,8 +6,9 @@
 
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
-import type { IntentOption } from "@hansjm10/volt-protocol";
+import { type IntentOption, REVIEW_REFS_BASE_BRANCH_MAX_ITEMS, type ReviewRefsResponse } from "@hansjm10/volt-protocol";
 import { parseCodeHostPullRequestUrl } from "../../code-host/identity.ts";
+import { findGitMarker } from "../../git-repository.ts";
 import { openReviewFindings, openReviewFindingsChat } from "../../host/review-handoff.ts";
 import {
 	type CurrentBranchPullRequest,
@@ -241,23 +242,44 @@ const reviewStart = {
 } as const;
 
 /**
- * Logical base branches from the workspace (the same collapsed local and
- * upstream set as the TUI picker), prefix-filtered and bounded. Not a git
- * repository: no candidates.
+ * Logical base branches of the checkout at `cwd` (the same collapsed local
+ * and upstream set as the TUI picker), or Git's error, which may name host
+ * paths.
  */
+async function readBaseBranches(cwd: string): Promise<string[] | { error: string }> {
+	const branches = await listBaseBranches(cwd);
+	if (!Array.isArray(branches)) return branches;
+	// Keep only names that survive display bounding unchanged: a truncated or
+	// redacted one would name no branch.
+	return branches.filter((branch) => boundedDisplayString(branch, MAX_INTENT_LABEL_LENGTH) === branch);
+}
+
+/** The workspace's base branches, prefix-filtered and bounded. Not a git repository: no candidates. */
 async function completeBaseBranches(ctx: IntentContext, prefix: string): Promise<IntentOption[]> {
-	const branches = await listBaseBranches(targetOf(ctx).session.sessionManager.getCwd());
+	const branches = await readBaseBranches(targetOf(ctx).session.sessionManager.getCwd());
 	if (!Array.isArray(branches)) return [];
 	const normalizedPrefix = prefix.toLowerCase();
-	return (
-		branches
-			.filter((branch) => branch.toLowerCase().startsWith(normalizedPrefix))
-			// Keep only values that survive display bounding unchanged: a truncated or
-			// redacted name would be an invalid completion value.
-			.filter((branch) => boundedDisplayString(branch, MAX_INTENT_LABEL_LENGTH) === branch)
-			.slice(0, MAX_INTENT_COMPLETIONS)
-			.map((branch) => ({ value: branch }))
-	);
+	return branches
+		.filter((branch) => branch.toLowerCase().startsWith(normalizedPrefix))
+		.slice(0, MAX_INTENT_COMPLETIONS)
+		.map((branch) => ({ value: branch }));
+}
+
+/**
+ * What the `base` completions offer a conversation in `cwd`, without one.
+ * Only a folder outside Git has no branches to read: a repository Git cannot
+ * read throws.
+ */
+export async function listReviewRefs(cwd: string): Promise<Omit<ReviewRefsResponse, "workspaceName">> {
+	const branches = await readBaseBranches(cwd);
+	if (!Array.isArray(branches)) {
+		if (findGitMarker(cwd) === null) return { baseBranches: [], truncated: false };
+		throw new Error(branches.error);
+	}
+	return {
+		baseBranches: branches.slice(0, REVIEW_REFS_BASE_BRANCH_MAX_ITEMS),
+		truncated: branches.length > REVIEW_REFS_BASE_BRANCH_MAX_ITEMS,
+	};
 }
 
 /**

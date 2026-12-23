@@ -75,6 +75,9 @@ export const ISSUE_ASSIGNEE_MAX_ITEMS = 10;
 /** Most repositories one `repositories` answer carries. */
 export const REPOSITORY_LIST_MAX_ITEMS = 32;
 
+/** Most base branches one `review_refs` answer carries. */
+export const REVIEW_REFS_BASE_BRANCH_MAX_ITEMS = 50;
+
 // JavaScript's $ also matches before a final newline; the lookahead requires actual end of input.
 const workspaceName = Type.String({
 	minLength: 1,
@@ -377,6 +380,17 @@ export const RpcListRepositoriesResponseSchema = Type.Object(
 	},
 	{ additionalProperties: false },
 );
+export const RpcReviewRefsRequestSchema = Type.Object(repositorySource, sourceOptions);
+export const RpcReviewRefsResponseSchema = Type.Object(
+	{
+		workspaceName,
+		/** In the order the `review` intent completes `base` with; empty for a folder outside Git. */
+		baseBranches: Type.Array(displayText(80), { maxItems: REVIEW_REFS_BASE_BRANCH_MAX_ITEMS }),
+		/** More base branches exist than the list carries. */
+		truncated: Type.Boolean(),
+	},
+	{ additionalProperties: false },
+);
 export const RpcPreparePrReviewResponseSchema = Type.Object(
 	{
 		workspaceName,
@@ -407,3 +421,5 @@ export type IssueListResponse = Static<typeof RpcListIssuesResponseSchema>;
 export type CodeHostDescription = Static<typeof RpcCodeHostSchema>;
 export type WorkspaceRepository = Static<typeof RpcWorkspaceRepositorySchema>;
 export type RepositoryListResponse = Static<typeof RpcListRepositoriesResponseSchema>;
+export type ReviewRefsRequest = Static<typeof RpcReviewRefsRequestSchema>;
+export type ReviewRefsResponse = Static<typeof RpcReviewRefsResponseSchema>;

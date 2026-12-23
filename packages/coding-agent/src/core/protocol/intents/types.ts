@@ -33,6 +33,7 @@ import type {
 	RemoteCapability,
 	RemoteGrant,
 	RepositoryListResponse,
+	ReviewRefsRequest,
 	RpcAgentOptionsSchema,
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
@@ -175,6 +176,8 @@ export interface IntentWorkspaceServices {
 	listIssues?(request: IssueListRequest): Promise<IssueListResponse>;
 	/** The workspace's checkouts on a registered code host, each a `listPullRequests` and `listIssues` source. */
 	listRepositories?(): Promise<RepositoryListResponse>;
+	/** The directory a conversation opened at the source would run in. The path stays on the host. */
+	reviewSource?(request: ReviewRefsRequest): Promise<{ readonly cwd: string }>;
 	/** What a new conversation in the workspace, or its worktree checkout `worktreeId`, would load. */
 	extensionInventory?(worktreeId: string | undefined): Promise<RpcExtensionInventory>;
 	preparePrReview?(request: PrReviewPrepareRequest): Promise<PrReviewPrepareResponse>;
