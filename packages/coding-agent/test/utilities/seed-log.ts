@@ -300,16 +300,24 @@ export class LogSeed {
 		);
 	}
 
-	/** A custom message, which enters the model context; `display` says whether transcripts show it. */
+	/**
+	 * A custom message, which enters the model context; `display` says whether transcripts show it, and `startsRun`
+	 * that it started a run.
+	 */
 	customMessage(
 		customType: string,
 		content: string,
 		display: boolean,
-		options: { readonly id?: string; readonly details?: JsonValue } = {},
+		options: { readonly id?: string; readonly details?: JsonValue; readonly startsRun?: true } = {},
 	): this {
 		const details = options.details === undefined ? {} : { details: options.details };
 		return this.add(
-			{ type: "custom_message", visibility: "public", payload: { customType, content, display, ...details } },
+			{
+				type: "custom_message",
+				visibility: "public",
+				...(options.startsRun === undefined ? {} : { startsRun: options.startsRun }),
+				payload: { customType, content, display, ...details },
+			},
 			options.id,
 		);
 	}

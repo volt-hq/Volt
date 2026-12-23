@@ -96,6 +96,11 @@ export const TranscriptItemSchema = Type.Object(
 		stopReason: Type.Optional(StopReasonSchema),
 		/** A tool item's `ToolPresentation`, or a presented custom message's `MessagePresentation`. */
 		presentation: Type.Optional(Type.Union([ToolPresentationSchema, MessagePresentationSchema])),
+		/**
+		 * Marks the first item a transcript profile shows of a run: the message that started it, or the next message
+		 * shown when that one stays on the host. The local profile sends the mark in the starting entry's payload.
+		 */
+		startsRun: CORE_LOG_ENTRY_TYPES.message.schema.properties.startsRun,
 	},
 	closed,
 );
