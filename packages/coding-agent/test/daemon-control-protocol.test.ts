@@ -432,7 +432,10 @@ const STATUS_RESULT: Extract<ControlResponse, { type: "status_result" }> = {
 	phoneConnections: 1,
 	remoteTransport: { state: "ready", wrapperVersion: "1.1.1-volt.2" },
 	relayCredential: { state: "subscription_inactive", expiresAt: 2_000, nextRefreshAt: 3_000 },
-	workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: ["read", "bash"] }],
+	workspaces: [
+		{ name: "volt", path: "/tmp/volt" },
+		{ name: "blocked", path: "/tmp/blocked", toolsBlocked: true },
+	],
 	clients: [
 		{
 			clientNodeId: "n-1",
@@ -577,6 +580,8 @@ const INVALID_RESPONSES: { [K in ControlResponse["type"]]?: Array<Record<string,
 		{ remoteTransport: { state: "unavailable", reasonCode: "secret" } },
 		{ keepAwake: undefined },
 		{ revokedClients: undefined },
+		{ workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: ["read"] }] },
+		{ workspaces: [{ name: "volt", path: "/tmp/volt", toolsBlocked: false }] },
 		{ remotePolicy: undefined },
 		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, allowTools: ["read"] } },
 		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, denyTools: undefined } },

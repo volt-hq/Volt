@@ -202,23 +202,20 @@ export interface IrohRemoteRuntimeToolPolicy {
 export interface ResolveIrohRemoteRuntimeToolPolicyOptions {
 	/** Persisted pair-time grant. This is always the maximum authority. */
 	clientAllowTools: string;
-	/** Optional workspace ceiling. Missing means no additional restriction. */
-	workspaceAllowTools?: string;
-	/** Allow no tools at all, extension tools included, whatever the grants say. */
+	/** Allow no tools at all, extension tools included, whatever the grant says. */
 	denyAll?: boolean;
-	/** Tool names taken away from what the layers allow. Missing or empty denies nothing. */
+	/** Tool names taken away from what the grant allows. Missing or empty denies nothing. */
 	denyTools?: readonly string[];
 	/** Default grant to resolve against; tests inject alternate defaults here. */
 	defaultAllowTools?: string;
 }
 
 /**
- * Compose daemon-owned runtime policy without letting a host or workspace
- * policy widen the grant persisted for a paired client.
+ * Compose daemon-owned runtime policy without letting a host policy widen the
+ * grant persisted for a paired client.
  *
  * Default grants permit extension tools that are not known until resource
- * loading. That wildcard applies only to non-default tool names, and survives
- * only when every present policy layer has default-grant semantics.
+ * loading. That wildcard applies only to non-default tool names.
  *
  * Denied names are removed from the listed tools and also travel with the
  * policy: under the wildcard, an extension's tool of that name would otherwise
@@ -227,37 +224,15 @@ export interface ResolveIrohRemoteRuntimeToolPolicyOptions {
 export function resolveIrohRemoteRuntimeToolPolicy(
 	options: ResolveIrohRemoteRuntimeToolPolicyOptions,
 ): IrohRemoteRuntimeToolPolicy {
-	const defaultAllowTools = options.defaultAllowTools ?? DEFAULT_IROH_REMOTE_ALLOW_TOOLS;
-	const defaultTools = new Set(parseIrohRemoteAllowToolNames(defaultAllowTools));
-	const layers: Array<{ tools: string[]; toolSet: Set<string>; allowUnlistedExtensionTools: boolean }> = [];
-	const addStringLayer = (allowTools: string): void => {
-		const tools = uniqueIrohRemoteAllowToolNames(parseIrohRemoteAllowTools(allowTools, defaultAllowTools));
-		layers.push({
-			tools,
-			toolSet: new Set(tools),
-			allowUnlistedExtensionTools: usesDefaultIrohRemoteAllowTools(allowTools, defaultAllowTools),
-		});
-	};
-
-	addStringLayer(options.clientAllowTools);
-	if (options.workspaceAllowTools !== undefined) {
-		addStringLayer(options.workspaceAllowTools);
-	}
-	if (options.denyAll) {
-		layers.push({ tools: [], toolSet: new Set(), allowUnlistedExtensionTools: false });
-	}
-
-	const candidates = uniqueIrohRemoteAllowToolNames(layers.flatMap((layer) => layer.tools));
+	const { clientAllowTools, defaultAllowTools } = options;
+	const denyAll = options.denyAll === true;
 	const denyTools = uniqueIrohRemoteAllowToolNames(options.denyTools ?? []);
+	const grantedTools = denyAll
+		? []
+		: uniqueIrohRemoteAllowToolNames(parseIrohRemoteAllowTools(clientAllowTools, defaultAllowTools));
 	return {
-		tools: candidates.filter(
-			(tool) =>
-				!denyTools.includes(tool) &&
-				layers.every(
-					(layer) => layer.toolSet.has(tool) || (layer.allowUnlistedExtensionTools && !defaultTools.has(tool)),
-				),
-		),
-		allowUnlistedExtensionTools: layers.every((layer) => layer.allowUnlistedExtensionTools),
+		tools: grantedTools.filter((tool) => !denyTools.includes(tool)),
+		allowUnlistedExtensionTools: !denyAll && usesDefaultIrohRemoteAllowTools(clientAllowTools, defaultAllowTools),
 		...(denyTools.length === 0 ? {} : { denyTools }),
 	};
 }

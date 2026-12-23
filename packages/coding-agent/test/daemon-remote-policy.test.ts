@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { createDaemonClient } from "../src/daemon/control-client.ts";
+import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
 import { runVoltDaemon, type VoltdRuntimeServices } from "../src/daemon/main.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import { type DaemonProbeResult, probeDaemon } from "../src/daemon/spawn.ts";
@@ -29,6 +29,23 @@ describe("voltd remote tool policy settings", () => {
 		return status;
 	}
 
+	function connect(probe: DaemonProbeResult): DaemonClient {
+		return createDaemonClient({
+			socketPath: probe.socketPath,
+			client: "cli",
+			version: "test",
+			authToken: probe.authToken,
+			reconnect: false,
+		});
+	}
+
+	/** Write the state file the next daemon starts from: an empty state with `sections` in it. */
+	function seedState(sections: object): void {
+		const { statePath } = getDaemonPaths(agentDir);
+		mkdirSync(dirname(statePath), { recursive: true });
+		writeFileSync(statePath, JSON.stringify({ ...createEmptyVoltdState(), ...sections }));
+	}
+
 	it(
 		"reports its remote tool policy, also while another process holds the settings lock",
 		{
@@ -39,14 +56,7 @@ describe("voltd remote tool policy settings", () => {
 			writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`);
 			mkdirSync(join(agentDir, "settings.json.lock"));
 			const daemon = runVoltDaemon({ agentDir, foreground: false });
-			const probe = await waitForHealthy();
-			const client = createDaemonClient({
-				socketPath: probe.socketPath,
-				client: "cli",
-				version: "test",
-				authToken: probe.authToken,
-				reconnect: false,
-			});
+			const client = connect(await waitForHealthy());
 
 			const status = await client.request({ type: "status" });
 			expect(status).toMatchObject({
@@ -61,8 +71,8 @@ describe("voltd remote tool policy settings", () => {
 	);
 
 	/**
-	 * The remote tool policy a daemon with `settings` holds once it serves, and its state file read then: shutting
-	 * down writes the file again. The daemon has shut down cleanly when this resolves.
+	 * The remote tool policy a daemon with `settings` holds once it serves, the workspaces its status lists, and its
+	 * state file read then: shutting down writes the file again. The daemon has shut down cleanly when this resolves.
 	 */
 	async function serve(settings: object) {
 		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`);
@@ -73,11 +83,14 @@ describe("voltd remote tool policy settings", () => {
 				return {};
 			},
 		]);
-		await waitForHealthy();
+		const client = connect(await waitForHealthy());
 		const state = readFileSync(getDaemonPaths(agentDir).statePath, "utf8");
+		const status = await client.request({ type: "status" });
+		if (status.type !== "status_result") throw new Error(`Unexpected ${status.type}`);
+		await client.close();
 		services?.requestShutdown("cli");
 		await expect(daemon).resolves.toBe(0);
-		return { policy: services?.remoteToolPolicy, state };
+		return { policy: services?.remoteToolPolicy, workspaces: status.workspaces, state };
 	}
 
 	it.each([
@@ -179,18 +192,43 @@ describe("voltd remote tool policy settings", () => {
 	);
 
 	it("rewrites a state file that still holds an old tool list without it", { timeout: 30_000 }, async () => {
-		const { statePath } = getDaemonPaths(agentDir);
-		const empty = createEmptyVoltdState();
-		mkdirSync(dirname(statePath), { recursive: true });
-		writeFileSync(
-			statePath,
-			JSON.stringify({
-				...empty,
-				settings: { ...empty.settings, detachedRuntimeTtlMs: 60_000, allowTools: ["read"] },
-			}),
-		);
+		seedState({
+			settings: { ...createEmptyVoltdState().settings, detachedRuntimeTtlMs: 60_000, allowTools: ["read"] },
+		});
 		const { policy, state } = await serve({});
 		expect(policy).toEqual({ denyTools: [], toolsBlockedBy: [] });
 		expect(JSON.parse(state).settings).toEqual({ detachedRuntimeTtlMs: 60_000 });
+	});
+
+	it("blocks a workspace stored with a tool list at every start, and names it", { timeout: 30_000 }, async () => {
+		const listed = { name: "listed", path: join(agentDir, "listed") };
+		const plain = { name: "plain", path: join(agentDir, "plain") };
+		const workspaceGenerations = [
+			{ workspaceName: "listed", generation: 1 },
+			{ workspaceName: "plain", generation: 2 },
+		];
+		seedState({
+			workspaceGenerationCounter: 2,
+			workspaceGenerations,
+			workspaces: [{ ...listed, allowedTools: "read" }, plain],
+		});
+		const blocked = [{ ...listed, toolsBlocked: true }, plain];
+
+		for (const starts of [1, 2]) {
+			const { workspaces, state } = await serve({});
+			expect(JSON.parse(state)).toMatchObject({ workspaceGenerationCounter: 2, workspaceGenerations });
+			expect(JSON.parse(state).workspaces).toStrictEqual(blocked);
+			expect(workspaces).toStrictEqual(blocked);
+
+			const log = readFileSync(getDaemonPaths(agentDir).logPath, "utf8").split("\n");
+			const warnings = log.filter((line) => line.includes("still had a tool list of its own"));
+			expect(warnings).toHaveLength(starts);
+			for (const warning of warnings) {
+				expect(warning).toContain(" warn daemon Workspace `listed` ");
+				expect(warning).toContain("`remote.denyTools`");
+				expect(warning).toContain("`volt remote workspace remove`");
+				expect(warning).toContain("`volt remote workspace add`");
+			}
+		}
 	});
 });

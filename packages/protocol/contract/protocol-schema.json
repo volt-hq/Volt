@@ -5142,11 +5142,9 @@
 				"path": {
 					"type": "string"
 				},
-				"allowedTools": {
-					"type": "array",
-					"items": {
-						"type": "string"
-					}
+				"toolsBlocked": {
+					"type": "boolean",
+					"const": true
 				},
 				"localOnly": {
 					"type": "boolean",

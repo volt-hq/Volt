@@ -88,8 +88,8 @@ export interface ConversationOpenServices {
 	readonly workspaceSessions: WorkspaceSessions;
 	readonly profile?: string;
 	/**
-	 * The phone's tool policy: its grant ∩ the workspace ceiling (D9), less the names in `remote.denyTools`. It has no
-	 * tools while the settings still hold a `remote.allowTools`.
+	 * The phone's tool policy: its grant (D9), less the names in `remote.denyTools`. It has no tools in a workspace
+	 * whose tools are blocked, or while the settings still hold a `remote.allowTools`.
 	 */
 	toolPolicy(authorization: IrohRemoteClientAuthorizationSuccess): IrohRemoteRuntimeToolPolicy;
 	/** The project trust of a conversation in `workspace` loading its project resources from `root`. */

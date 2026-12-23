@@ -38,10 +38,13 @@ import {
 	type ControlEvent,
 	type ControlRelayCredentialStatus,
 	type ControlResponse,
-	type DaemonRemotePolicyStatus,
 	isRemoteTransportPairingAvailable,
 } from "../../../daemon/control-protocol.ts";
-import { describeLeftoverRemoteAllowTools, formatDeniedPhoneTools } from "../../../daemon/remote-tool-status.ts";
+import {
+	describeBlockedWorkspace,
+	describeLeftoverRemoteAllowTools,
+	formatDeniedPhoneTools,
+} from "../../../daemon/remote-tool-status.ts";
 import type { DaemonProbeState } from "../../../daemon/spawn.ts";
 import {
 	findRecoverableVoltdStateBackup,
@@ -497,12 +500,6 @@ function workspaceForPath(status: RemoteStatus, path: string): RemoteStatus["wor
 			return pathFromWorkspace === "" || (!pathFromWorkspace.startsWith("..") && !isAbsolute(pathFromWorkspace));
 		})
 		.sort((left, right) => right.path.length - left.path.length)[0];
-}
-
-function policyTools(policy: DaemonRemotePolicyStatus, workspaceTools?: string[]): string {
-	if (policy.toolsBlockedBy.length > 0) return "none";
-	if (workspaceTools !== undefined) return workspaceTools.join(", ") || "none";
-	return "per-device grant";
 }
 
 function supportsInlinePairingQr(): boolean {
@@ -1463,12 +1460,8 @@ export class RemoteControlCenterComponent implements Component {
 				: []),
 			{ text: "HEADLESS POLICY", tone: "accent" },
 			{
-				text: `Tools: ${policyTools(remotePolicy, currentWorkspace?.allowedTools)}`,
+				text: `Tools: ${remotePolicy.toolsBlockedBy.length > 0 || currentWorkspace?.toolsBlocked ? "none" : "per-device grant"}`,
 				tone: "text",
-			},
-			{
-				text: `Source: ${remotePolicy.toolsBlockedBy.length > 0 ? "leftover remote.allowTools" : currentWorkspace?.allowedTools ? `workspace ${currentWorkspace.name}` : "paired device grant"}`,
-				tone: "dim",
 			},
 			...(remotePolicy.denyTools.length > 0
 				? [{ text: `Denied: ${formatDeniedPhoneTools(remotePolicy.denyTools)}`, tone: "text" as const, wrap: true }]
@@ -1517,8 +1510,8 @@ export class RemoteControlCenterComponent implements Component {
 				text: `${workspace.name === currentWorkspace?.name ? "Current · " : ""}${workspace.name} · ${workspace.path}`,
 				tone: workspace.name === currentWorkspace?.name ? "accent" : "text",
 			});
-			if (workspace.allowedTools)
-				rows.push({ text: `  Tools: ${workspace.allowedTools.join(", ") || "none"}`, tone: "dim" });
+			if (workspace.toolsBlocked)
+				rows.push({ text: describeBlockedWorkspace(workspace.name), tone: "warning", wrap: true });
 		}
 		rows.push({ text: "WORKERS", tone: "accent" });
 		if (status.workers.length === 0) rows.push({ text: "No conversation workers.", tone: "muted" });

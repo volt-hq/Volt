@@ -70,7 +70,7 @@ import {
 } from "./paths.ts";
 import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./pidfile.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
-import { describeLeftoverRemoteAllowTools } from "./remote-tool-status.ts";
+import { describeBlockedWorkspace, describeLeftoverRemoteAllowTools } from "./remote-tool-status.ts";
 import { resolveWorktreeCleanupPolicy, VoltdStateStore } from "./state.ts";
 import { TuiConversations } from "./tui-conversations.ts";
 import { waitForWorkerGate } from "./worker-gate.ts";
@@ -389,6 +389,9 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	}
 	const remoteToolPolicy = { denyTools, toolsBlockedBy: settingsManager.getLeftoverRemoteAllowTools() };
 	for (const path of remoteToolPolicy.toolsBlockedBy) log("warn", describeLeftoverRemoteAllowTools(path));
+	for (const workspace of state.state.workspaces) {
+		if (workspace.toolsBlocked === true) log("warn", describeBlockedWorkspace(workspace.name));
+	}
 	if (remoteSettings.pullRequestDiscovery !== undefined && typeof remoteSettings.pullRequestDiscovery !== "boolean") {
 		log("error", "invalid remote.pullRequestDiscovery setting: expected a boolean");
 		return finishBeforeServing(1);
@@ -753,14 +756,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					name: workspace.name,
 					path: workspace.path,
 					...(workspace.localOnly === true ? { localOnly: true as const } : {}),
-					...(workspace.allowedTools === undefined
-						? {}
-						: {
-								allowedTools: workspace.allowedTools
-									.split(",")
-									.map((tool) => tool.trim())
-									.filter((tool) => tool.length > 0),
-							}),
+					...(workspace.toolsBlocked === true ? { toolsBlocked: true as const } : {}),
 				}));
 				let phoneConnections = 0;
 				let relayCredential: ControlRelayCredentialStatus | undefined;
@@ -831,7 +827,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 						?.generation;
 				const previousGeneration = generationOf();
 				// An explicit registration shares the workspace, a local-only one included (D17).
-				await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, undefined, "shared");
+				await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, "shared");
 				// A replace fences the old authority: its workers retire before the replace is reported (W4).
 				if (previousGeneration !== undefined && generationOf() !== previousGeneration) {
 					await workers.fenceWorkspace(request.name);

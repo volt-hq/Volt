@@ -24,7 +24,7 @@ function createGrantedHostState(): IrohRemoteHostState {
 		hostSecretKey: [...SECRET_KEY_BYTES],
 		workspaceGenerationCounter: 7,
 		workspaceGenerations: [{ workspaceName: "volt", generation: 7 }],
-		workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: undefined }],
+		workspaces: [{ name: "volt", path: "/tmp/volt" }],
 		clients: [
 			{
 				nodeId: "n-phone",

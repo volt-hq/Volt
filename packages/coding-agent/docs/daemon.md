@@ -767,7 +767,7 @@ Key behaviors:
   session→worktree binding so resumes (a phone reattaching, a daemon restart,
   a TUI resuming the session) land back in the worktree checkout.
 - **Policy inheritance.** A worktree conversation uses exactly the parent
-  workspace's trust decision and tool allowlist — never wider. Trust is never
+  workspace's trust decision and tool policy — never wider. Trust is never
   prompted for or persisted on worktree paths. A pull-request review checkout
   loads its project resources from the workspace's repository instead of the
   checkout (see [App-started pull-request reviews](#app-started-pull-request-reviews)).

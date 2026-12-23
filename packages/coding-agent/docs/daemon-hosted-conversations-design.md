@@ -254,7 +254,7 @@ The worker also takes over the runtime-hosting duties of `src/daemon/integrated-
 Each worker's effective tool set is fixed at spawn by its spawner:
 
 - **Opened by a TUI:** the local tool set from settings and CLI flags, as today.
-- **Opened by a phone:** the intersection of client grant and workspace ceiling, less the tools `remote.denyTools` names.
+- **Opened by a phone:** the client grant, less the tools `remote.denyTools` names.
 
 Attach policy keeps both current decisions exactly. A phone attaching to a TUI-opened worker drives it with that worker's tool set, as #50 reconfirmed. A phone attaching to a phone-opened worker whose tools exceed its grant gets `conversation_in_use`. Local TUI clients can always attach.
 

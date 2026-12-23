@@ -6,7 +6,8 @@
  * the phone keeps its grant, which still follows the default, and a
  * conversation a terminal opened keeps its tools. It replaces
  * `remote.allowTools`: while one is left in the settings, conversations a
- * phone opens get no tools, rather than more than the old list allowed.
+ * phone opens get no tools, rather than more than the old list allowed. The
+ * same holds in a workspace that was stored with a tool list of its own.
  */
 
 import { randomUUID } from "node:crypto";
@@ -18,6 +19,7 @@ import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDaemonConversation } from "../../../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../../../src/client/protocol-client.ts";
+import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS, parseIrohRemoteHostState } from "../../../src/core/remote/iroh/index.ts";
 import { NATIVE_PLAN_TOOL_NAMES } from "../../../src/core/tools/planning.ts";
 import { createIrohDaemonService } from "../../../src/daemon/iroh-service.ts";
 import { nativeIrohAvailable, pairPhone } from "../../utilities/daemon-phone.ts";
@@ -143,6 +145,21 @@ async function phoneTools(
 	return { conversation, subagent, nodeId };
 }
 
+/** What a new conversation of a newly paired phone offers the model, without Volt's own planning tools, which every conversation has. */
+async function phonePromptTools(harness: DaemonHarness): Promise<string[]> {
+	const { prompt } = await openPhone(harness);
+	let offered: OfferedTools | undefined;
+	harness.faux.setResponses([
+		(context) => {
+			offered = offeredIn(context);
+			return fauxAssistantMessage(DONE);
+		},
+	]);
+	await prompt("hi");
+	if (!offered) throw new Error("Expected a request of the phone's conversation");
+	return names(offered, NATIVE_PLAN_TOOL_NAMES);
+}
+
 /** What a new conversation a terminal opens offers the model. */
 async function terminalTools(harness: DaemonHarness): Promise<OfferedTools> {
 	const { transport } = await openDaemonConversation(await harness.connect("tui"), {
@@ -197,21 +214,37 @@ describe.runIf(nativeIrohAvailable)("#158 remote.denyTools", () => {
 
 	it("gives a phone's conversation no tools while a remote.allowTools is left over, and a terminal's all of its own", async () => {
 		const harness = await startHarness({ allowTools: ["read"] });
-		const { prompt } = await openPhone(harness);
-		let offered: OfferedTools | undefined;
-		harness.faux.setResponses([
-			(context) => {
-				offered = offeredIn(context);
-				return fauxAssistantMessage(DONE);
-			},
-		]);
-		await prompt("hi");
-		if (!offered) throw new Error("Expected a request of the phone's conversation");
-		// Every conversation is offered Volt's own planning tools.
-		expect(names(offered, NATIVE_PLAN_TOOL_NAMES)).toEqual([]);
-
+		expect(await phonePromptTools(harness)).toEqual([]);
 		expect(names(await terminalTools(harness))).toEqual(
 			expect.arrayContaining(["bash", "deploy", "keep_tool", "read"]),
 		);
+	}, 120_000);
+
+	it("gives a phone's conversation no tools in a workspace stored with a tool list, until it is removed and added again", async () => {
+		const harness = await startHarness();
+		const { control, workspaceName: name, workspacePath: path } = harness;
+		const { state } = harness.services;
+		const stored = state.getHostState();
+		// As the daemon reads such a record from its state file. Even the default list blocks.
+		state.setHostState(
+			parseIrohRemoteHostState({
+				...stored,
+				workspaces: stored.workspaces.map((workspace) => ({
+					...workspace,
+					allowedTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+				})),
+			}),
+		);
+		const all = expect.arrayContaining(["bash", "deploy", "keep_tool", "read"]);
+
+		expect(await phonePromptTools(harness)).toEqual([]);
+		expect(names(await terminalTools(harness))).toEqual(all);
+
+		expect(await control.request({ type: "workspace_register", name, path })).toMatchObject({ type: "ok" });
+		expect(await phonePromptTools(harness)).toEqual([]);
+
+		expect(await control.request({ type: "workspace_unregister", name })).toMatchObject({ type: "ok" });
+		expect(await control.request({ type: "workspace_register", name, path })).toMatchObject({ type: "ok" });
+		expect(await phonePromptTools(harness)).toEqual(all);
 	}, 120_000);
 });
