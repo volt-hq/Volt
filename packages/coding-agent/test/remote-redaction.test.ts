@@ -633,7 +633,9 @@ describe("remote redaction of local-only live values", () => {
 				live(2, [{ type: "patch", key: "bash", ops: [{ op: "append_lines", path: ["output"], lines: ["more"] }] }]),
 			),
 		).toBeUndefined();
-		expect(redactor.redact(live(3, [{ type: "clear", key: "bash" }]))).toBeUndefined();
+		const ended = { ...bash, exitCode: 0, durationMs: 2_000 };
+		expect(redactor.redact(live(3, [{ type: "set", key: "bash", value: ended }]))).toBeUndefined();
+		expect(redactor.redact(live(4, [{ type: "clear", key: "bash" }]))).toBeUndefined();
 	});
 
 	it("never sends the conversation's work directory to a client that did not ask for it, as a strict app build cannot read it", () => {

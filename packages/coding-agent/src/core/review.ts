@@ -367,7 +367,7 @@ export async function listBaseBranches(cwd: string): Promise<string[] | { error:
 	);
 }
 
-export async function listRecentCommits(cwd: string, limit = 30): Promise<RecentCommit[] | { error: string }> {
+export async function listRecentCommits(cwd: string, limit: number): Promise<RecentCommit[] | { error: string }> {
 	const result = await runCommand("git", ["log", "-n", String(limit), "--pretty=format:%h%x09%cr%x09%s"], cwd);
 	if (!result.ok) return { error: `git log failed: ${result.stderr.trim()}` };
 	return result.stdout.split("\n").flatMap((line) => {

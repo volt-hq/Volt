@@ -1958,7 +1958,7 @@ describe("workspaceStreamRedaction", () => {
 			{ purpose: "list_sessions", worktrees: false },
 			{ purpose: "agent_options", worktrees: false },
 			{ purpose: "session_contexts", worktrees: false },
-			{ purpose: "review", worktrees: false },
+			{ purpose: "review", worktrees: true },
 			{ purpose: "extensions", worktrees: true },
 			{ purpose: "unregister_workspace", worktrees: false },
 			{ purpose: "list_workspace_directories", worktrees: false },
@@ -1987,7 +1987,7 @@ describe("remoteStreamAllows", () => {
 			{
 				scope: { kind: "discovery", purpose: "review" },
 				intents: [],
-				queries: ["pr_review", "pull_requests", "issues", "repositories"],
+				queries: ["pr_review", "pull_requests", "issues", "repositories", "review_refs"],
 			},
 			{ scope: { kind: "discovery", purpose: "extensions" }, intents: [], queries: ["extension_inventory"] },
 			{

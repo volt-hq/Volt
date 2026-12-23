@@ -9,7 +9,10 @@
  * presentation, which changes at most every 100 ms as patches of the one the
  * live state holds (presentation-state.ts); a call whose arguments still
  * stream is presented as they stand, as often. A call's start and end carry
- * the host's time, so clients time it by the host's clock.
+ * the host's time, so clients time it by the host's clock. A streamed piece
+ * that ends in the first half of a surrogate pair keeps that half back for the
+ * block's next piece, so every client receives an emoji split between two
+ * pieces whole; a block's end carries its whole text.
  *
  * The feed also raises the host's own notices (source `host`): a compaction
  * cancelled or failed, retries that gave up, and an Anthropic subscription
@@ -200,6 +203,21 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			// A stream event that does not fit the live lane is dropped; the committed entry follows.
 		}
 	};
+	/** The first half of a surrogate pair each streaming block's last piece ended in, by content index. */
+	const heldHalves = new Map<number, string>();
+	/** `event` with the half its block held in front of its piece, and without a first half that ends it, now held. */
+	const holdHalf = (event: SlimAssistantEvent): SlimAssistantEvent => {
+		const held = heldHalves.get(event.contentIndex) ?? "";
+		heldHalves.delete(event.contentIndex);
+		if (event.type !== "text_delta" && event.type !== "thinking_delta" && event.type !== "toolcall_delta")
+			return event;
+		let piece = held + (event.type === "toolcall_delta" ? event.argsTextDelta : event.delta);
+		if (/[\ud800-\udbff]/.test(piece.slice(-1))) {
+			heldHalves.set(event.contentIndex, piece.slice(-1));
+			piece = piece.slice(0, -1);
+		}
+		return event.type === "toolcall_delta" ? { ...event, argsTextDelta: piece } : { ...event, delta: piece };
+	};
 	const presentations = new ToolPresentationState({
 		presenters: () => session.presenters,
 		cwd: () => session.sessionManager.getCwd(),
@@ -257,6 +275,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			case "message_start":
 				if (event.message.role === "assistant") {
 					argumentPresentations.clear();
+					heldHalves.clear();
 					stream([{ type: "assistant_start", message: event.message }]);
 				}
 				return;
@@ -264,7 +283,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				if (event.message.role !== "assistant") return;
 				const assistantEvent = event.assistantMessageEvent;
 				const slim = slimAssistantEvent(assistantEvent);
-				if (slim) stream([{ type: "assistant_delta", event: slim }]);
+				if (slim) stream([{ type: "assistant_delta", event: holdHalf(slim) }]);
 				if (
 					assistantEvent.type === "toolcall_start" ||
 					assistantEvent.type === "toolcall_delta" ||

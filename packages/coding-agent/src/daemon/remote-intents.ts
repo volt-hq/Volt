@@ -34,6 +34,7 @@ import type {
 	PullRequestMergeRequest,
 	PullRequestMergeResponse,
 	RepositoryListResponse,
+	ReviewRefsRequest,
 	RpcExtensionInventory,
 	RpcKeepAwakeStatus,
 	RpcPushDeliveryState,
@@ -64,6 +65,7 @@ import {
 	type IntentKeepAwakeService,
 	type IntentPushTargetService,
 	type IntentRelayAccessService,
+	type IntentReviewSource,
 	type IntentServices,
 	type IntentWebSearchKeyService,
 	type IntentWorkspaceServices,
@@ -134,6 +136,14 @@ export interface RemoteIntentHost {
 		worktreeId: string | undefined,
 		signal?: AbortSignal,
 	): Promise<ExtensionInventory>;
+	/**
+	 * Where a conversation of the device opened at the source would run, and whether its project is trusted; absent
+	 * when the daemon does not say. A source that is not there throws.
+	 */
+	reviewSource?(
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		request: ReviewRefsRequest,
+	): Promise<IntentReviewSource>;
 	/** Whether a client is on each session a worker of the workspace hosts, and whether it runs. */
 	listRuntimeStates?(workspaceName: string): ReadonlyMap<string, RemoteSessionRuntime>;
 	/** The daemon's change and pull request association of a session. */
@@ -173,7 +183,7 @@ const PURPOSE_FRAMES: Readonly<Record<string, { intents: readonly string[]; quer
 	list_sessions: { intents: [], queries: ["sessions"] },
 	agent_options: { intents: [], queries: ["agent_options"] },
 	session_contexts: { intents: [], queries: ["session_contexts"] },
-	review: { intents: [], queries: ["pr_review", "pull_requests", "issues", "repositories"] },
+	review: { intents: [], queries: ["pr_review", "pull_requests", "issues", "repositories", "review_refs"] },
 	extensions: { intents: [], queries: ["extension_inventory"] },
 	unregister_workspace: { intents: ["unregister_workspace"], queries: [] },
 	list_workspace_directories: { intents: [], queries: ["workspace_directories"] },
@@ -182,12 +192,13 @@ const PURPOSE_FRAMES: Readonly<Record<string, { intents: readonly string[]; quer
 };
 
 /** The purposes whose answers can come from a managed worktree checkout, outside the workspace's own root. */
-const WORKTREE_PURPOSES: ReadonlySet<string> = new Set(["manage_worktrees", "extensions"]);
+const WORKTREE_PURPOSES: ReadonlySet<string> = new Set(["manage_worktrees", "extensions", "review"]);
 
 /**
  * The roots a workspace stream of `purpose` redacts from every frame: the workspace's, and for a purpose whose
  * answers can come from a worktree checkout (worktree management; an extension inventory evaluated there, whose
- * load errors name the checkout), the managed worktrees root too, as a conversation in a worktree redacts it.
+ * load errors name the checkout; the review refs read there), the managed worktrees root too, as a conversation in a
+ * worktree redacts it.
  */
 export function workspaceStreamRedaction(
 	purpose: Extract<RemoteStreamScope, { kind: "discovery" | "management" }>["purpose"],
@@ -784,6 +795,7 @@ export function remoteIntentServices(
 					if (!INVENTORY_RESPONSE.Check(answer)) throw new WorkspaceIntentError("extension_inventory_failed");
 					return answer;
 				};
+	const reviewSource = host.reviewSource?.bind(host);
 	const listDirectories: IntentWorkspaceServices["listDirectories"] = async (path) => {
 		const listed = await listWorkspaceDirectories(authorization.workspace.path, path);
 		if (!listed.ok) throw new WorkspaceIntentError(listed.error);
@@ -833,6 +845,9 @@ export function remoteIntentServices(
 					listPullRequests,
 					listIssues,
 					listRepositories,
+					...(reviewSource === undefined
+						? {}
+						: { reviewSource: (request) => reviewSource(authorization, request) }),
 					...(extensionInventory === undefined ? {} : { extensionInventory }),
 				},
 			};

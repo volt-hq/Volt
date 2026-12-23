@@ -195,63 +195,55 @@ export function canonicalizePersistedIrohRemoteAllowTools(
 export interface IrohRemoteRuntimeToolPolicy {
 	tools: string[];
 	allowUnlistedExtensionTools: boolean;
+	/** Tool names denied even where allowUnlistedExtensionTools would permit them. Present only when non-empty. */
+	denyTools?: string[];
 }
 
 export interface ResolveIrohRemoteRuntimeToolPolicyOptions {
 	/** Persisted pair-time grant. This is always the maximum authority. */
 	clientAllowTools: string;
-	/** Optional workspace ceiling. Missing means no additional restriction. */
-	workspaceAllowTools?: string;
-	/** Exact daemon ceiling. Null means unrestricted; an empty array denies every tool. */
-	daemonAllowTools: readonly string[] | null;
+	/** Allow no tools at all, extension tools included, whatever the grant says. */
+	denyAll?: boolean;
+	/** Tool names taken away from what the grant allows. Missing or empty denies nothing. */
+	denyTools?: readonly string[];
 	/** Default grant to resolve against; tests inject alternate defaults here. */
 	defaultAllowTools?: string;
 }
 
 /**
- * Compose daemon-owned runtime policy without letting a host or workspace
- * policy widen the grant persisted for a paired client.
+ * Compose daemon-owned runtime policy without letting a host policy widen the
+ * grant persisted for a paired client.
  *
  * Default grants permit extension tools that are not known until resource
- * loading. That wildcard applies only to non-default tool names, and survives
- * only when every present policy layer has default-grant semantics.
+ * loading. That wildcard applies only to non-default tool names.
+ *
+ * Denied names are removed from the listed tools and also travel with the
+ * policy: under the wildcard, an extension's tool of that name would otherwise
+ * get through.
  */
 export function resolveIrohRemoteRuntimeToolPolicy(
 	options: ResolveIrohRemoteRuntimeToolPolicyOptions,
 ): IrohRemoteRuntimeToolPolicy {
-	const defaultAllowTools = options.defaultAllowTools ?? DEFAULT_IROH_REMOTE_ALLOW_TOOLS;
-	const defaultTools = new Set(parseIrohRemoteAllowToolNames(defaultAllowTools));
-	const layers: Array<{ tools: string[]; toolSet: Set<string>; allowUnlistedExtensionTools: boolean }> = [];
-	const addStringLayer = (allowTools: string): void => {
-		const tools = uniqueIrohRemoteAllowToolNames(parseIrohRemoteAllowTools(allowTools, defaultAllowTools));
-		layers.push({
-			tools,
-			toolSet: new Set(tools),
-			allowUnlistedExtensionTools: usesDefaultIrohRemoteAllowTools(allowTools, defaultAllowTools),
-		});
-	};
-
-	addStringLayer(options.clientAllowTools);
-	if (options.workspaceAllowTools !== undefined) {
-		addStringLayer(options.workspaceAllowTools);
-	}
-	if (options.daemonAllowTools !== null) {
-		const tools = uniqueIrohRemoteAllowToolNames(options.daemonAllowTools);
-		layers.push({ tools, toolSet: new Set(tools), allowUnlistedExtensionTools: false });
-	}
-
-	const candidates = uniqueIrohRemoteAllowToolNames(layers.flatMap((layer) => layer.tools));
+	const { clientAllowTools, defaultAllowTools } = options;
+	const denyAll = options.denyAll === true;
+	const denyTools = uniqueIrohRemoteAllowToolNames(options.denyTools ?? []);
+	const grantedTools = denyAll
+		? []
+		: uniqueIrohRemoteAllowToolNames(parseIrohRemoteAllowTools(clientAllowTools, defaultAllowTools));
 	return {
-		tools: candidates.filter((tool) =>
-			layers.every(
-				(layer) => layer.toolSet.has(tool) || (layer.allowUnlistedExtensionTools && !defaultTools.has(tool)),
-			),
-		),
-		allowUnlistedExtensionTools: layers.every((layer) => layer.allowUnlistedExtensionTools),
+		tools: grantedTools.filter((tool) => !denyTools.includes(tool)),
+		allowUnlistedExtensionTools: !denyAll && usesDefaultIrohRemoteAllowTools(clientAllowTools, defaultAllowTools),
+		...(denyTools.length === 0 ? {} : { denyTools }),
 	};
 }
 
-/** Return whether every tool permitted by policy is also permitted by ceiling. */
+/**
+ * Return whether every tool permitted by policy is also permitted by ceiling.
+ *
+ * A tool the ceiling denies is outside it, even where the ceiling's wildcard
+ * would accept the name. A policy with the wildcard could load any of those
+ * tools from an extension, so it must itself deny every name the ceiling denies.
+ */
 export function isIrohRemoteRuntimeToolPolicyWithin(
 	policy: IrohRemoteRuntimeToolPolicy,
 	ceiling: IrohRemoteRuntimeToolPolicy,
@@ -260,10 +252,16 @@ export function isIrohRemoteRuntimeToolPolicyWithin(
 	if (policy.allowUnlistedExtensionTools && !ceiling.allowUnlistedExtensionTools) {
 		return false;
 	}
+	const ceilingDenyTools = ceiling.denyTools ?? [];
+	if (policy.allowUnlistedExtensionTools && !ceilingDenyTools.every((tool) => policy.denyTools?.includes(tool))) {
+		return false;
+	}
 	const defaultTools = new Set(parseIrohRemoteAllowToolNames(defaultAllowTools));
 	const ceilingTools = new Set(ceiling.tools);
 	return policy.tools.every(
-		(tool) => ceilingTools.has(tool) || (ceiling.allowUnlistedExtensionTools && !defaultTools.has(tool)),
+		(tool) =>
+			!ceilingDenyTools.includes(tool) &&
+			(ceilingTools.has(tool) || (ceiling.allowUnlistedExtensionTools && !defaultTools.has(tool))),
 	);
 }
 

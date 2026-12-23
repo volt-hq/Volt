@@ -8,7 +8,7 @@ import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getShellConfig,
 	getShellEnv,
-	terminateProcessTree,
+	stopChildProcess,
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
@@ -134,8 +134,9 @@ export interface BashToolDetails {
 	truncation?: TruncationResult;
 	fullOutputPath?: string;
 	/**
-	 * The exit code of a command that ran to completion, or null when a signal ended it. Absent when the command
-	 * was aborted, timed out, or killed as hung.
+	 * The exit code of a command that ran to completion, or 128 plus the signal's number when a signal ended it.
+	 * Null only when custom operations report no code. Absent when the command was aborted, timed out, or killed
+	 * as hung.
 	 */
 	exitCode?: number | null;
 	/** Set for a command that ran to completion without output; its text shows `BASH_NO_OUTPUT_TEXT` instead. */
@@ -160,7 +161,8 @@ export interface BashOperations {
 	 * @param command The command to execute
 	 * @param cwd Working directory
 	 * @param options Execution options
-	 * @returns Promise resolving to exit code (null if killed)
+	 * @returns Promise resolving to the exit code, or 128 plus the signal's number when a signal ended the command
+	 * (null only from custom operations that have no code to report)
 	 */
 	exec: (
 		command: string,
@@ -212,19 +214,13 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 			const backgroundCleanup = createBackgroundCleanupReceipt();
 			let timedOut = false;
 			let timeoutHandle: NodeJS.Timeout | undefined;
-			// Lets the teardown skip its SIGKILL escalation once the shell is gone,
-			// so a recycled pid is never signalled.
-			let exited = false;
-			child.once("exit", () => {
-				exited = true;
-			});
 			// The wall timeout and an abort can both fire; without this guard each
 			// would run its own process-table sweep and signal rounds.
 			let tornDown = false;
 			const teardown = () => {
-				if (tornDown || exited || !child.pid) return;
+				if (tornDown) return;
 				tornDown = true;
-				const termination = terminateProcessTree(child.pid, () => exited);
+				const termination = stopChildProcess(child);
 				if (backgroundCleanup) backgroundCleanup.track(termination);
 				else void termination;
 			};

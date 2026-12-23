@@ -10,6 +10,7 @@ import {
 	type StdioNull,
 	type StdioPipe,
 } from "node:child_process";
+import { constants } from "node:os";
 import type { Readable } from "node:stream";
 import crossSpawn from "cross-spawn";
 import { conversationEnvironment, terminalEnvironment } from "./conversation-environment.ts";
@@ -42,8 +43,15 @@ export function spawnProcessSync(
 	return process.platform === "win32" ? crossSpawn.sync(command, args, launch) : nodeSpawnSync(command, args, launch);
 }
 
+/** The status a shell reports for an ended process. Node gives a signal in place of the exit code, never neither. */
+function shellExitCode(code: number | null, signal: NodeJS.Signals | null): number {
+	return code ?? 128 + constants.signals[signal as NodeJS.Signals];
+}
+
 /**
  * Wait for a child process to terminate without hanging on inherited stdio handles.
+ * Answers what a shell would: the exit code, or 128 plus the signal's number when a
+ * signal ended the process.
  *
  * A short-lived child can `exit` while a detached descendant keeps its stdout/stderr
  * pipe open. We must not resolve and destroy the streams on a fixed deadline measured
@@ -53,11 +61,12 @@ export function spawnProcessSync(
  * us reading, while a quiet inherited handle (e.g. a Windows daemonized descendant
  * that never lets `close` fire) still releases us after the grace elapses.
  */
-export function waitForChildProcess(child: ChildProcess): Promise<number | null> {
+export function waitForChildProcess(child: ChildProcess): Promise<number> {
 	return new Promise((resolve, reject) => {
 		let settled = false;
 		let exited = false;
-		let exitCode: number | null = null;
+		// Read only once `exited`.
+		let exitCode = 0;
 		let postExitTimer: NodeJS.Timeout | undefined;
 		let stdoutEnded = child.stdout === null;
 		let stderrEnded = child.stderr === null;
@@ -76,7 +85,7 @@ export function waitForChildProcess(child: ChildProcess): Promise<number | null>
 			child.stderr?.removeListener("data", onData);
 		};
 
-		const finalize = (code: number | null) => {
+		const finalize = (code: number) => {
 			if (settled) return;
 			settled = true;
 			cleanup();
@@ -120,17 +129,17 @@ export function waitForChildProcess(child: ChildProcess): Promise<number | null>
 			reject(err);
 		};
 
-		const onExit = (code: number | null) => {
+		const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
 			exited = true;
-			exitCode = code;
+			exitCode = shellExitCode(code, signal);
 			maybeFinalizeAfterExit();
 			if (!settled) {
 				armIdleTimer();
 			}
 		};
 
-		const onClose = (code: number | null) => {
-			finalize(code);
+		const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+			finalize(shellExitCode(code, signal));
 		};
 
 		child.stdout?.once("end", onStdoutEnd);

@@ -11,10 +11,21 @@ function getEntryTypes(harness: Harness): string[] {
 	return harness.sessionManager.getEntries().map((entry) => entry.type);
 }
 
+/** Operations whose command takes `ms` of the faked `Date`, then ends as `end` does. */
+function timedOperations(ms: number, end: () => { exitCode: number | null }): BashOperations {
+	return {
+		exec: async () => {
+			vi.setSystemTime(Date.now() + ms);
+			return end();
+		},
+	};
+}
+
 describe("AgentSession bash and persistence characterization", () => {
 	const harnesses: Harness[] = [];
 
 	afterEach(async () => {
+		vi.useRealTimers();
 		while (harnesses.length > 0) {
 			await harnesses.pop()?.cleanup();
 		}
@@ -29,6 +40,42 @@ describe("AgentSession bash and persistence characterization", () => {
 		expect(harness.session.hasPendingBashMessages).toBe(false);
 		expect(harness.session.messages[harness.session.messages.length - 1]?.role).toBe("bashExecution");
 		expect(getEntryTypes(harness)).toContain("message");
+	});
+
+	it.each([
+		["succeeded", 0],
+		["failed", 3],
+	])("records how long a command that %s ran", async (_outcome, exitCode) => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		vi.useFakeTimers({ toFake: ["Date"] });
+
+		await harness.session.runUserBash("work", { operations: timedOperations(2_000, () => ({ exitCode })) });
+
+		expect(harness.session.messages.at(-1)).toMatchObject({
+			role: "bashExecution",
+			exitCode,
+			cancelled: false,
+			durationMs: 2_000,
+		});
+	});
+
+	it("records how long a cancelled command ran", async () => {
+		const harness = await createHarness();
+		harnesses.push(harness);
+		vi.useFakeTimers({ toFake: ["Date"] });
+		const operations = timedOperations(2_000, () => {
+			harness.session.abortBash();
+			throw new Error("aborted");
+		});
+
+		await harness.session.runUserBash("work", { operations });
+
+		expect(harness.session.messages.at(-1)).toMatchObject({
+			role: "bashExecution",
+			cancelled: true,
+			durationMs: 2_000,
+		});
 	});
 
 	it("defers bash results while streaming and flushes them before the next prompt", async () => {
@@ -68,16 +115,24 @@ describe("AgentSession bash and persistence characterization", () => {
 
 		const firstPrompt = harness.session.prompt("start");
 		await sawToolStart;
-		await harness.session.runUserBash("echo hi", { operations: bashResultOperations({ output: "hi", exitCode: 0 }) });
+		vi.useFakeTimers({ toFake: ["Date"] });
+		await harness.session.runUserBash("work", { operations: timedOperations(2_000, () => ({ exitCode: 0 })) });
 
 		expect(harness.session.hasPendingBashMessages).toBe(true);
 		expect(harness.session.messages.some((message) => message.role === "bashExecution")).toBe(false);
+		// The live value says how long the command ran, and the wait for the turn adds nothing.
+		expect(harness.session.liveState.get("bash")).toMatchObject({ exitCode: 0, durationMs: 2_000 });
+		vi.setSystemTime(Date.now() + 60_000);
+		expect(harness.session.liveState.get("bash")).toMatchObject({ exitCode: 0, durationMs: 2_000 });
 
 		releaseToolExecution?.();
 		await firstPrompt;
 
 		expect(harness.session.hasPendingBashMessages).toBe(false);
-		expect(harness.session.messages.some((message) => message.role === "bashExecution")).toBe(true);
+		expect(harness.session.messages.find((message) => message.role === "bashExecution")).toMatchObject({
+			exitCode: 0,
+			durationMs: 2_000,
+		});
 
 		await harness.session.prompt("next turn");
 
