@@ -961,6 +961,7 @@ describe("remote intent services over protocol frames", () => {
 			id: "fix-login",
 			branch: "volt/fix-login",
 			baseRef: "main",
+			repositoryPath: "Volt",
 			createdAt: 1,
 			sessionIds: ["s-1"],
 		};
