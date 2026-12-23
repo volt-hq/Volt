@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { clampThinkingLevel, getModel, getModels, getProviders, getSupportedThinkingLevels } from "../src/models.ts";
+import {
+	builtInModels,
+	calculateCost,
+	clampThinkingLevel,
+	getModel,
+	getModels,
+	getProviders,
+	getSupportedThinkingLevels,
+} from "../src/models.ts";
 import type { Api, Model, SimpleStreamOptions } from "../src/types.ts";
 import { streamSimple } from "./test-client.ts";
 
@@ -338,6 +346,65 @@ describe("OpenAI Codex catalog", () => {
 			expect(getModel("openai-codex", id).contextWindow).toBe(272_000);
 		},
 	);
+});
+
+// https://developers.openai.com/api/docs/pricing
+// https://developers.openai.com/api/docs/models/gpt-5.5
+// Verified 2026-12-23: above 272,000 input tokens, cached ones included, a request pays the long-context rates.
+describe("long-context price tiers", () => {
+	it.each([
+		"gpt-5.4",
+		"gpt-5.4-pro",
+		"gpt-5.5",
+		"gpt-5.5-pro",
+		"gpt-5.6",
+		"gpt-5.6-sol",
+		"gpt-5.6-terra",
+		"gpt-5.6-luna",
+		"gpt-6-astra",
+		"gpt-6-sol",
+		"gpt-6-luna",
+		"gpt-6.1-sol",
+		"gpt-6.1-terra",
+		"gpt-6.2-astra",
+		"gpt-6.2-sol",
+		"gpt-6.3-astra",
+	] as const)("prices %s above 272,000 input tokens on OpenAI and Azure", (id) => {
+		const { tiers } = getModel("openai", id).cost;
+		expect(tiers?.map((tier) => tier.inputTokensAbove)).toEqual([272_000]);
+		expect(getModel("azure-openai-responses", id).cost.tiers).toEqual(tiers);
+	});
+
+	it("charges gpt-5.5 its base prices up to the threshold and its tier prices above it", () => {
+		const model = getModel("openai", "gpt-5.5");
+		expect(model.cost).toEqual({
+			input: 5,
+			output: 30,
+			cacheRead: 0.5,
+			cacheWrite: 0,
+			tiers: [{ inputTokensAbove: 272_000, input: 10, output: 45, cacheRead: 1 }],
+		});
+
+		const usage = { input: 172_000, output: 10_000, cacheRead: 100_000, cacheWrite: 0 };
+		expect(calculateCost(model, usage).total).toBeCloseTo(0.86 + 0.3 + 0.05, 10);
+		expect(calculateCost(model, { ...usage, input: 172_001 }).total).toBeCloseTo(1.72001 + 0.45 + 0.1, 10);
+	});
+
+	it("gives no Codex model tiers, since ChatGPT sign-in has no long-context surcharge", () => {
+		const models = getModels("openai-codex");
+		expect(models).not.toHaveLength(0);
+		expect(models.filter((model) => "tiers" in model.cost)).toEqual([]);
+	});
+
+	it("lists tiers in ascending order, and leaves the field out of a model without any", () => {
+		const tiered = builtInModels().filter((model) => "tiers" in model.cost);
+		expect(tiered).not.toHaveLength(0);
+		for (const model of tiered) {
+			const thresholds = model.cost.tiers?.map((tier) => tier.inputTokensAbove) ?? [];
+			expect(thresholds, `${model.provider}/${model.id}`).not.toHaveLength(0);
+			expect(thresholds, `${model.provider}/${model.id}`).toEqual([...new Set(thresholds)].sort((a, b) => a - b));
+		}
+	});
 });
 
 // https://api-docs.deepseek.com/api/list-models/
