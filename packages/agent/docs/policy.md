@@ -31,6 +31,8 @@ Runs before the first request of a turn and after every completed request. `cont
 
 At each decision the kernel selects every pending prompt, then steering input by the steer queue mode. Follow-ups are selected, by their queue mode, only when nothing else is, and only when the turn would otherwise stop (or at the first decision of a turn whose context ends with an assistant message).
 
+`context` is the turn's own, not a copy: it shares its messages with the log and changes as the turn goes on. Copy what the hook wants to edit or keep.
+
 Return `undefined` to keep the suggestion. Any returned action is an explicit override:
 
 - `request` may attach `deliveries`. Each runs through `messageEnd` and `prepareDelivery` with kind `"policy"` and commits like queued input.
@@ -95,6 +97,8 @@ Runs immediately before a turn request is sent, after its input committed and it
 - `cause`: `input`, `tools`, `continuation`, or `retry`;
 - `batch`: the newest committed batch of client-input deliveries, with their `clientMessageId`s, never inferred from transcript text; `newInput` is true for the first request after it;
 - `requestAuthority`, `basisOrdinal` (the ordinal the request builds on), and a fresh `attemptId`.
+
+`context` is not a copy: its messages are the ones the request sends. Copy them before editing.
 
 Return request-local `messages` with an `authorization`. The kernel appends the messages to this request only, never to the log, and only when `authorization.isCurrent()` still holds after the hook's last await and the input batch is unchanged. It calls `authorization.settle(included)` exactly once. If the context or configuration changes while the hook runs, its result is settled as not included and the hook runs again on the rebuilt context. Both callbacks must be synchronous.
 

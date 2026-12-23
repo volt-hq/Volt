@@ -1228,6 +1228,25 @@ describe.skipIf(!nativeAvailable)("voltd iroh service (loopback)", () => {
 		).fromString(payload.irohTicket);
 		const connection = await phone.connect(endpointTicket.endpointAddr(), ALPN);
 		expect(connection.remoteId().toString()).toBe(payload.nodeId);
+
+		// A later protocol version dials the same ALPN and is told what the host accepts; the secret stays unused.
+		const laterVersionStream = await connection.openBi();
+		await writeJsonLine(laterVersionStream, {
+			type: "volt_iroh_hello",
+			protocol: "volt/2",
+			workspace: "ws",
+			secret: payload.secret,
+			workspaceDiscovery: { purpose: "list_sessions" },
+		});
+		expect((await readJsonLine(laterVersionStream)).value).toEqual({
+			type: "volt_iroh_handshake",
+			success: false,
+			outcome: "protocol_mismatch",
+			hostNodeId: payload.nodeId,
+			supportedProtocols: ["volt/1"],
+			error: "unsupported protocol: volt/2",
+		});
+
 		const stream = await connection.openBi();
 		await writeJsonLine(stream, {
 			type: "volt_iroh_hello",
@@ -2613,7 +2632,7 @@ describe.skipIf(!nativeAvailable)("voltd managed relay credential startup", () =
 				reconnect: false,
 			});
 			await expectIrohEndpointReady(control);
-			await expect.poll(() => onlineStarted, { timeout: 5_000 }).toBe(true);
+			expect(onlineStarted).toBe(false);
 			await expect.poll(() => refreshRequests, { timeout: 5_000 }).toBeGreaterThanOrEqual(1);
 			await expect
 				.poll(() => Date.now(), { timeout: 5_000 })
@@ -2652,9 +2671,6 @@ describe.skipIf(!nativeAvailable)("voltd managed relay credential startup", () =
 			daemonStopped = true;
 			expect(Date.now() - shutdownStartedAt).toBeLessThan(2_000);
 			expect(endpointCloseCalls).toBe(1);
-			expect(readFileSync(getDaemonPaths(agentDir).logPath, "utf8")).toContain(
-				"extension dispose deadline exceeded after 50ms",
-			);
 			expect(onlineReleased).toBe(false);
 		} finally {
 			brokerAvailable = true;
@@ -2812,16 +2828,23 @@ describe.skipIf(!nativeAvailable)("voltd iroh startup ownership", () => {
 		}
 	}, 30_000);
 
-	it("bounds a native online tail without holding the durable quiesce barrier", async () => {
-		const agentDir = mkdtempSync(join(tmpdir(), "voltd-iroh-startup-"));
-		const onlineGate = createDeferred();
-		let onlineStarted = false;
-		let daemonStopped = false;
-		let control: DaemonClient | undefined;
-		const daemon = runVoltDaemon({ agentDir, foreground: false, extensionDisposeTimeoutMs: 50 }, [
-			createIrohDaemonService(
-				{ relayMode: "development" },
-				{
+	it.each([
+		{ relay: "Volt's relays without a credential", config: {}, transport: "ready" },
+		{
+			relay: "a custom relay that cannot be reached",
+			config: { relayUrls: ["https://127.0.0.1:1"] },
+			transport: "starting",
+		},
+	])(
+		"stops without waiting for an endpoint that never comes online: $relay",
+		async ({ config, transport }) => {
+			const agentDir = mkdtempSync(join(tmpdir(), "voltd-iroh-never-online-"));
+			const onlineGate = createDeferred();
+			let onlineStarted = false;
+			let daemonStopped = false;
+			let control: DaemonClient | undefined;
+			const daemon = runVoltDaemon({ agentDir, foreground: false }, [
+				createIrohDaemonService(config, {
 					decorateEndpoint: (endpoint) =>
 						withStalledOnline(
 							endpoint,
@@ -2830,51 +2853,58 @@ describe.skipIf(!nativeAvailable)("voltd iroh startup ownership", () => {
 							},
 							onlineGate.promise,
 						),
-				},
-			),
-		]);
+				}),
+			]);
 
-		try {
-			let status: DaemonProbeResult = await probeDaemon(agentDir);
-			for (let attempt = 0; !status.healthy && attempt < 100; attempt++) {
-				await new Promise((resolve) => setTimeout(resolve, 100));
-				status = await probeDaemon(agentDir);
-			}
-			expect(status.healthy).toBe(true);
-			control = createDaemonClient({
-				socketPath: status.socketPath,
-				client: "cli",
-				version: "test",
-				authToken: status.authToken,
-				reconnect: false,
-			});
-			await expect.poll(() => onlineStarted, { timeout: 15_000 }).toBe(true);
-
-			const shutdownResponse = await control.request({ type: "shutdown" });
-			expect(shutdownResponse.type).toBe("ok");
-			await expect(daemon).resolves.toBe(0);
-			daemonStopped = true;
-
-			const paths = getDaemonPaths(agentDir);
-			expect(existsSync(paths.pidfilePath)).toBe(false);
-			expect(existsSync(paths.socketPath)).toBe(false);
-			expect(readFileSync(paths.logPath, "utf8")).toContain("extension dispose deadline exceeded after 50ms");
-		} finally {
-			onlineGate.resolve();
-			if (!daemonStopped && control !== undefined) {
-				await control.request({ type: "shutdown" }).catch(() => {});
-				await daemon;
-			}
-			await control?.close();
-			const logPath = getDaemonPaths(agentDir).logPath;
-			if (existsSync(logPath)) {
+			try {
+				const healthy = await waitForHealthyDaemon(agentDir);
+				control = createDaemonClient({
+					socketPath: healthy.socketPath,
+					client: "cli",
+					version: "test",
+					authToken: healthy.authToken,
+					reconnect: false,
+				});
+				if (transport === "starting") {
+					await expect.poll(() => onlineStarted, { timeout: 15_000 }).toBe(true);
+				}
 				await expect
-					.poll(() => readFileSync(logPath, "utf8").includes("iroh service stopped"), { timeout: 5_000 })
-					.toBe(true);
+					.poll(
+						async () => {
+							const status = await control?.request({ type: "status" });
+							return status?.type === "status_result" ? status.remoteTransport.state : undefined;
+						},
+						{ timeout: 15_000 },
+					)
+					.toBe(transport);
+
+				expect((await control.request({ type: "shutdown" })).type).toBe("ok");
+				await expect(daemon).resolves.toBe(0);
+				daemonStopped = true;
+
+				const paths = getDaemonPaths(agentDir);
+				expect(existsSync(paths.pidfilePath)).toBe(false);
+				expect(existsSync(paths.socketPath)).toBe(false);
+				expect(readFileSync(paths.logPath, "utf8")).not.toContain("extension dispose deadline exceeded");
+				const shutdownAudit = readFileSync(paths.auditPath, "utf8")
+					.trim()
+					.split("\n")
+					.map((line) => JSON.parse(line) as { type: string; success: boolean; details?: Record<string, unknown> })
+					.filter((line) => line.type === "daemon_shutdown")
+					.at(-1);
+				expect(shutdownAudit).toMatchObject({ success: true, details: { extensionDisposalTimedOut: false } });
+			} finally {
+				onlineGate.resolve();
+				if (!daemonStopped) {
+					await control?.request({ type: "shutdown" }).catch(() => {});
+					await daemon;
+				}
+				await control?.close();
+				rmSync(agentDir, { recursive: true, force: true });
 			}
-			rmSync(agentDir, { recursive: true, force: true });
-		}
-	}, 30_000);
+		},
+		30_000,
+	);
 });
 
 describe.skipIf(!nativeAvailable)("voltd iroh pairing storage recovery", () => {

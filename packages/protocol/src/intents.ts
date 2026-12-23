@@ -117,7 +117,7 @@ export const IntentCancelledSchema = Type.Object(
 
 /**
  * The output of `review_open_findings_chat` when the device's findings chat for the review was deleted or is out of
- * its reach: the client stays where it is, and the host never replaces the chat on its own.
+ * its reach: the client stays where it is. The host replaces the chat only when the device names it in `replaces`.
  */
 export const ReviewFindingsChatUnavailableSchema = Type.Object(
 	{ unavailable: Type.Literal(true), conversation: LogSessionIdSchema },
@@ -135,7 +135,7 @@ export const RpcBashResultSchema = Type.Object(
 	{
 		/** Combined stdout + stderr output (sanitized, possibly truncated) */
 		output: Type.String(),
-		/** Process exit code (absent if killed/cancelled) */
+		/** Process exit code (absent if cancelled, or if custom operations reported none) */
 		exitCode: Type.Optional(Type.Number()),
 		cancelled: Type.Boolean(),
 		truncated: Type.Boolean(),
@@ -626,11 +626,13 @@ export const INTENT_SCHEMAS = {
 	 * later call, with any intent id and after a host restart, moves the client to that same conversation without
 	 * seeding it again or starting a turn. The chat belongs to the device's pairing, its workspace, and the review's
 	 * canonical run; the run's General and its finding discussions stay apart from it. A chat that was deleted or is
-	 * out of reach answers `{unavailable: true, conversation}` and is never replaced: `review_open_session` opens a
-	 * fresh session instead. Only paired devices have findings chats.
+	 * out of reach answers `{unavailable: true, conversation}`, and is replaced only when the device names it: with
+	 * `replaces: conversation`, the host creates a new chat in its place, if the device's chat is still that one and
+	 * still unavailable. Otherwise `replaces` changes nothing, and the intent opens the chat the device has now. The
+	 * replaced chat is never deleted. Only paired devices have findings chats.
 	 */
 	review_open_findings_chat: {
-		input: Type.Object({ runId }, closed),
+		input: Type.Object({ runId, replaces: Type.Optional(LogSessionIdSchema) }, closed),
 		output: Type.Union([IntentCancelledSchema, ReviewFindingsChatUnavailableSchema]),
 	},
 	review_acknowledge: { input: Type.Object({ runId }, closed), output: RpcReviewAcknowledgmentResponseSchema },

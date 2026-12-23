@@ -19,6 +19,7 @@ import type { ExtensionContext, ToolDefinition } from "./types.ts";
 
 type Listener = (event: Extract<ReviewUpdate, { kind: "sessionEvent" }>["event"]) => void;
 type Load = (name: string) => unknown;
+type Phase = NonNullable<Extract<ReviewAction, { op: "open" }>["phase"]>;
 
 export async function executeReview(
 	start: ReviewStart,
@@ -28,6 +29,7 @@ export async function executeReview(
 ) {
 	const sessions = new Map<number, ToolDefinition[]>();
 	const passes = new WeakMap<object, number>();
+	const phases = new WeakMap<object, Phase>();
 	const checkouts = new Map<string, number>();
 	const fileDefs = new Map<number, ReviewTool[]>();
 	type Operations = Partial<Record<FileOperation, (path: string) => unknown>>;
@@ -87,6 +89,16 @@ export async function executeReview(
 			update({ kind: "checkpoint", args }),
 		output: (text: string) => update({ kind: "output", text }),
 		pass,
+		// No function crosses the thread: this one only stands for its phase, which the host checks as a session opens.
+		inferenceAccounting: (phase: Phase) => {
+			const marker = () => {
+				throw new Error(
+					"The host accounts an isolated engine's sessions: pass ctx.inferenceAccounting(phase) to createAgentSession",
+				);
+			};
+			phases.set(marker, phase);
+			return marker;
+		},
 		changedFiles: () => call({ op: "inventory" }),
 		checkout: async () => {
 			const { id, path, files } = await call<{ id: number; path: string; files: ReviewTool[] }>({ op: "checkout" });
@@ -111,6 +123,12 @@ export async function executeReview(
 		const checkout = options.cwd && checkouts.get(options.cwd);
 		if (!checkout || !options.model || !options.disableMcp || !options.resourceLoader)
 			throw new Error("Expected an isolated review session");
+		const accounting = options.inferenceAccounting;
+		const phase = accounting && phases.get(accounting);
+		if (accounting !== undefined && phase === undefined)
+			throw new Error(
+				"An isolated engine's session takes its inferenceAccounting from ctx.inferenceAccounting(phase)",
+			);
 		const session = ++next;
 		const local: ToolDefinition[] = [];
 		const tools: ReviewTool[] = [];
@@ -133,6 +151,7 @@ export async function executeReview(
 			thinking: options.thinkingLevel,
 			tools,
 			pass: passId,
+			phase,
 			bash: options.tools?.includes("bash") ?? false,
 			systemPrompt: options.resourceLoader.getSystemPrompt() ?? "",
 			agentsFiles: options.resourceLoader.getAgentsFiles().agentsFiles,

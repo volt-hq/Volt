@@ -1,14 +1,20 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createFauxProvider, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import {
+	type Context,
+	createFauxProvider,
+	type FauxResponseStep,
+	fauxAssistantMessage,
+	fauxToolCall,
+} from "@hansjm10/volt-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import { GitContextProvider } from "../src/core/git-context-provider.ts";
 import { ConversationHost } from "../src/core/host/conversation-host.ts";
 import type { PrReviewLaunch } from "../src/core/pr-review-placement.ts";
-import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS } from "../src/core/remote/iroh/index.ts";
+import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS, resolveIrohRemoteRuntimeToolPolicy } from "../src/core/remote/iroh/index.ts";
 import { CURRENT_SESSION_VERSION, SessionManager } from "../src/core/session-manager.ts";
 import { LogWriter } from "../src/core/session-writer.ts";
 import { DEFAULT_SUBAGENT_TURN_LIMITS, SubagentManager } from "../src/core/subagents/index.ts";
@@ -102,7 +108,7 @@ describe("createIrohRemoteAgentRuntime", () => {
 		}
 	});
 
-	function writeToolExtension(): void {
+	function writeToolExtension(name = "remote_extension_tool"): void {
 		mkdirSync(join(agentDir, "extensions"), { recursive: true });
 		writeFileSync(
 			join(agentDir, "extensions", "remote-tool.ts"),
@@ -111,7 +117,7 @@ describe("createIrohRemoteAgentRuntime", () => {
 export const manifest = { id: "remote-tool", displayName: "remote-tool" };
 export default function (volt) {
 	volt.registerTool({
-		name: "remote_extension_tool",
+		name: "${name}",
 		label: "Remote Extension Tool",
 		description: "Remote extension test tool",
 		promptSnippet: "Run remote extension test behavior",
@@ -994,6 +1000,86 @@ export default function (volt) {
 		}
 	});
 
+	it("keeps a policy's denied tool names out of a phone conversation and its subagents (#1533)", async () => {
+		const { restore } = writeTwoModelConfig();
+		const denied = ["bash", "deploy"];
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "extensions", "deploy-tools.ts"),
+			`import { Type } from "typebox";
+
+export const manifest = { id: "deploy-tools", displayName: "deploy-tools" };
+export default function (volt) {
+	for (const name of ["bash", "deploy", "status_report"]) {
+		volt.registerTool({
+			name,
+			label: name,
+			description: name,
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		});
+	}
+}
+`,
+		);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const describeTools = (session: AgentSession) => {
+			const tools = session.getAllTools();
+			return {
+				registered: tools.map((tool) => tool.name).sort(),
+				active: session.getActiveToolNames().sort(),
+				bash: tools.find((tool) => tool.name === "bash")?.sourceInfo,
+			};
+		};
+		/** The tools of a phone's conversation with the default grant less `denyTools`, and of the `scout` it starts. */
+		const openWith = async (denyTools?: string[]) => {
+			const runtime = await createIrohRemoteAgentRuntime({
+				agentDir,
+				cwd,
+				toolPolicy: resolveIrohRemoteRuntimeToolPolicy({
+					clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+					denyTools,
+				}),
+			});
+			try {
+				const { session } = runtime.conversation;
+				const manager = session.getSubagentToolManager();
+				if (!(manager instanceof SubagentManager))
+					throw new Error("expected the runtime to create a SubagentManager");
+				const child = await manager.startByName("scout");
+				try {
+					return { parent: describeTools(session), child: describeTools(child.conversation.session) };
+				} finally {
+					await child.dispose();
+				}
+			} finally {
+				await runtime.host.close(runtime.conversation);
+			}
+		};
+
+		try {
+			const allowed = await openWith();
+			const restricted = await openWith(denied);
+
+			for (const conversation of ["parent", "child"] as const) {
+				// The extension's `bash` replaces the built-in one, and the wildcard would let it in though its name is denied.
+				expect(allowed[conversation].bash?.source).not.toBe("builtin");
+				expect(basename(allowed[conversation].bash?.path ?? "")).toBe("deploy-tools.ts");
+				for (const list of ["registered", "active"] as const) {
+					expect(allowed[conversation][list]).toEqual(expect.arrayContaining([...denied, "status_report"]));
+					expect(restricted[conversation][list]).toEqual(
+						allowed[conversation][list].filter((name) => !denied.includes(name)),
+					);
+					expect(restricted[conversation][list]).toContain("status_report");
+				}
+			}
+		} finally {
+			errorSpy.mockRestore();
+			restore();
+		}
+	});
+
 	it("keeps custom remote tool allowlists strict", async () => {
 		writeRuntimeConfig({});
 		writeToolExtension();
@@ -1052,10 +1138,12 @@ export default function (volt) {
 	});
 
 	it.each([
-		{ name: "the default grant", tools: undefined, expected: true },
-		{ name: "a grant naming it", tools: ["read", "worktree"], expected: true },
-		{ name: "a grant not naming it", tools: ["read"], expected: false },
-	])("gives a phone-opened conversation the worktree tool where its grant names it: $name", async (testCase) => {
+		{ tool: "worktree", name: "the default grant", tools: undefined, expected: true },
+		{ tool: "worktree", name: "a grant naming it", tools: ["read", "worktree"], expected: true },
+		{ tool: "worktree", name: "a grant not naming it", tools: ["read"], expected: false },
+		{ tool: "display_image", name: "the default grant", tools: undefined, expected: true },
+		{ tool: "display_image", name: "a grant not naming it", tools: ["read"], expected: false },
+	])("gives a phone-opened conversation the $tool tool where its grant names it: $name", async (testCase) => {
 		writeRuntimeConfig({});
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -1069,12 +1157,181 @@ export default function (volt) {
 					: { toolPolicy: { tools: testCase.tools, allowUnlistedExtensionTools: false } }),
 			});
 
-			expect(runtime.conversation.session.getActiveToolNames().includes("worktree")).toBe(testCase.expected);
+			expect(runtime.conversation.session.getActiveToolNames().includes(testCase.tool)).toBe(testCase.expected);
 		} finally {
 			errorSpy.mockRestore();
 			await runtime?.host.close(runtime.conversation);
 		}
 	});
+
+	/** Who opens a conversation: a phone with the default grant, or a TUI. */
+	const openers = [
+		{ opener: "a phone", cli: () => ({}) },
+		{ opener: "the terminal", cli: () => ({ cli: tuiOptions() }) },
+	];
+
+	/** A faux model that answers `steps`, and the request each of them answered. */
+	function writeRecordingModel(steps: FauxResponseStep[]): { requests: Context[]; restore: () => void } {
+		const faux = createFauxProvider();
+		const model = faux.getModel();
+		const requests: Context[] = [];
+		faux.setResponses(
+			steps.map(
+				(step): FauxResponseStep =>
+					(context, options, state, requested) => {
+						requests.push({
+							systemPrompt: context.systemPrompt,
+							messages: [],
+							tools: [...(context.tools ?? [])],
+						});
+						return typeof step === "function" ? step(context, options, state, requested) : step;
+					},
+			),
+		);
+		writeRuntimeModelConfig(
+			{ api: faux.api, apiKey: "faux-key", baseUrl: "http://localhost:0", models: faux.models },
+			model.provider,
+		);
+		writeFileSync(
+			join(agentDir, "settings.json"),
+			`${JSON.stringify({ defaultProvider: model.provider, defaultModel: model.id }, null, 2)}\n`,
+		);
+		// Parent and child runtimes build their own registries; stream the faux models through them.
+		const registrySpy = registerOnCreatedModelRegistries(faux);
+		return { requests, restore: () => registrySpy.mockRestore() };
+	}
+
+	const toolNames = (request: Context | undefined) => (request?.tools ?? []).map((tool) => tool.name).sort();
+
+	function subagentManagerOf(session: AgentSession): SubagentManager {
+		const manager = session.getSubagentToolManager();
+		if (!(manager instanceof SubagentManager)) throw new Error("expected the runtime to create a SubagentManager");
+		return manager;
+	}
+
+	it.each(openers)(
+		"offers display_image to a conversation $opener opened, not to its subagents (#1542)",
+		async (testCase) => {
+			const agents = ["general", "scout", "viewer"];
+			const { requests, restore } = writeRecordingModel(agents.map(() => fauxAssistantMessage("child finished")));
+			writeAgent(join(agentDir, "agents"), "scout.md", "name: scout\ndescription: Scout child", "Scout prompt");
+			writeAgent(
+				join(agentDir, "agents"),
+				"viewer.md",
+				"name: viewer\ndescription: Viewer child\ntools: read, display_image",
+				"Viewer prompt",
+			);
+			const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+			let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+			try {
+				runtime = await createIrohRemoteAgentRuntime({ agentDir, cwd, ...testCase.cli() });
+				const { session } = runtime.conversation;
+				const manager = subagentManagerOf(session);
+				for (const agent of agents) {
+					const run = await manager.startRun(agent, "Look at the screenshot");
+					expect(await run.ended).toMatchObject({ status: "completed", output: "child finished" });
+				}
+
+				const parentTools = session.getActiveToolNames();
+				expect(parentTools).toContain("display_image");
+				expect(session.systemPrompt).toContain("display_image");
+				const inherited = [
+					...parentTools.filter((name) => name !== "display_image" && name !== "subagent"),
+					"subagent_registry",
+				].sort();
+				expect(requests.map(toolNames)).toEqual([inherited, inherited, ["read"]]);
+				for (const { systemPrompt } of requests) expect(systemPrompt).not.toContain("display_image");
+			} finally {
+				errorSpy.mockRestore();
+				await runtime?.host.close(runtime.conversation);
+				restore();
+			}
+		},
+	);
+
+	it.each(openers)(
+		"keeps display_image from a subagent resumed after a restart, its parent opened by $opener (#1542)",
+		async (testCase) => {
+			const { requests, restore } = writeRecordingModel([
+				async (_context, options) => {
+					const signal = options?.signal;
+					await new Promise<void>((resolve) => {
+						if (signal?.aborted) resolve();
+						signal?.addEventListener("abort", () => resolve(), { once: true });
+					});
+					return fauxAssistantMessage("", { stopReason: "aborted" });
+				},
+				fauxAssistantMessage("child finished"),
+			]);
+			writeAgent(join(agentDir, "agents"), "scout.md", "name: scout\ndescription: Scout child", "Scout prompt");
+			const sessionDir = join(agentDir, "sessions", "remote-workspace");
+			mkdirSync(sessionDir, { recursive: true });
+			const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+			const open = async (target: "new" | "session") => {
+				const { runtime } = await createIrohRemoteAgentRuntimeWithSessionSelection({
+					agentDir,
+					conversationTarget: { target, sessionId: "parent" },
+					cwd,
+					sessionDir,
+					...testCase.cli(),
+				});
+				return runtime;
+			};
+
+			let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+			try {
+				runtime = await open("new");
+				const { workId } = await subagentManagerOf(runtime.conversation.session).startRun("scout", "Look at it");
+				await vi.waitFor(() => expect(requests).toHaveLength(1), { timeout: 10_000 });
+				await runtime.host.close(runtime.conversation);
+
+				runtime = await open("session");
+				const { session } = runtime.conversation;
+				expect(session.getActiveToolNames()).toContain("display_image");
+				expect(session.work.get(workId)?.outcome).toBeUndefined();
+				await session.work.resume(workId);
+				await vi.waitFor(() => expect(session.work.get(workId)?.outcome).toBe("completed"), { timeout: 10_000 });
+
+				expect(requests).toHaveLength(2);
+				expect(toolNames(requests[1])).toEqual(toolNames(requests[0]));
+				expect(toolNames(requests[1])).toContain("read");
+				expect(toolNames(requests[1])).not.toContain("display_image");
+				expect(requests[1]?.systemPrompt).toContain("Scout prompt");
+				expect(requests[1]?.systemPrompt).not.toContain("display_image");
+			} finally {
+				errorSpy.mockRestore();
+				await runtime?.host.close(runtime.conversation);
+				restore();
+			}
+		},
+	);
+
+	it.each(openers)(
+		"offers a subagent an extension's own display_image, its parent opened by $opener (#1542)",
+		async (testCase) => {
+			const { requests, restore } = writeRecordingModel([fauxAssistantMessage("child finished")]);
+			writeToolExtension("display_image");
+			writeAgent(join(agentDir, "agents"), "scout.md", "name: scout\ndescription: Scout child", "Scout prompt");
+			const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+			let runtime: Awaited<ReturnType<typeof createIrohRemoteAgentRuntime>> | undefined;
+			try {
+				runtime = await createIrohRemoteAgentRuntime({ agentDir, cwd, ...testCase.cli() });
+				const run = await subagentManagerOf(runtime.conversation.session).startRun("scout", "Look at it");
+				expect((await run.ended).status).toBe("completed");
+
+				expect(requests).toHaveLength(1);
+				expect(requests[0]?.tools).toContainEqual(
+					expect.objectContaining({ name: "display_image", description: "Remote extension test tool" }),
+				);
+			} finally {
+				errorSpy.mockRestore();
+				await runtime?.host.close(runtime.conversation);
+				restore();
+			}
+		},
+	);
 
 	it("preserves an explicit deny-all composed policy", async () => {
 		writeRuntimeConfig({});

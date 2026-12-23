@@ -21,7 +21,24 @@ For user-facing setup, start the background daemon with `volt daemon start` (see
 - Host feature: `agent_options.v1`
 - Host feature: `work_directory.v1`
 
-The URL prefix selects protocol v1. The `alpn` ticket field and `protocol` hello field must be exactly `volt/1`. A client that dials with another ALPN does not connect; there is no compatibility with the command wire earlier hosts spoke (`volt-rpc/0`).
+The URL prefix selects protocol v1. The `alpn` ticket field and `protocol` hello field must be exactly `volt/1`.
+
+Every protocol version, later ones included, dials the ALPN `volt/1`; the hello's `protocol` names the version. A client that dials with another ALPN does not connect: it fails before its hello, where no message can reach it. A client that names a version the host does not accept connects and is told so with [`protocol_mismatch`](#protocol-version-mismatch). There is no compatibility with the command wire earlier hosts spoke (`volt-rpc/0`).
+
+### Protocol version mismatch
+
+The host checks `protocol` before the workspace, the stream mode, and the pairing secret, so a refused hello uses up no secret:
+
+```json
+{"type":"volt_iroh_handshake","success":false,"outcome":"protocol_mismatch","hostNodeId":"<authoritative-host-node-id>","supportedProtocols":["volt/1"],"error":"unsupported protocol: volt/2"}
+```
+
+The host says what it accepts, not who has to update. The client compares the number in each `volt/<n>` with the version it sent:
+
+- Every listed version is older: the host is behind. The user updates Volt on the computer, and restarts its [daemon](daemon.md) if that still runs the old version.
+- Every listed version is newer: the app is behind. The user updates the app.
+
+Pairing again does not help in either direction, because the version is checked before the pairing. This outcome answers the handshake line. The `fatal` frame with code `protocol_mismatch` ([RPC mode](rpc.md)) is another message: it ends a stream whose handshake succeeded and whose protocol `hello` frame named another version.
 
 ## Ticket
 
@@ -80,7 +97,7 @@ Fields:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `type` | yes | Must be `volt_iroh_hello`. |
-| `protocol` | yes | Must be `volt/1`. |
+| `protocol` | yes | The protocol version. Must be `volt/1`; any other value, or none, is refused with `protocol_mismatch`. |
 | `workspace` | yes | Registered workspace name requested by the client. |
 | `conversation` | one mode required | Conversation stream target: `{ "target": "last" }`, `{ "target": "new", "sessionId": "..." }`, or `{ "target": "session", "sessionId": "..." }`. A `new` target may include a `worktreeId` on `worktrees.v1` hosts and/or `workingDirectory` on `working_directories.v1` hosts. |
 | `workspaceDiscovery` | one mode required | Utility stream target: `{ "purpose": "list_sessions" }`, `{ "purpose": "session_contexts" }`, `{ "purpose": "review" }`, `{ "purpose": "extensions" }`, or, on `agent_options.v1` hosts, `{ "purpose": "agent_options" }`. |
@@ -113,13 +130,14 @@ On success, `hostNodeId` is the host's authoritative Iroh node ID and `clientNod
 {"type":"volt_iroh_handshake","success":true,"workspace":"volt","hostNodeId":"<authoritative-host-node-id>","clientNodeId":"<authoritative-client-node-id>","features":["multi_streams.v1","conversation_streams.v1","working_directories.v1"],"workspaceDiscovery":{"purpose":"list_sessions"}}
 ```
 
-`child` is an implementation label of the host side and may be omitted. Failure responses include `hostNodeId` when the host identity is known and may include `workspace`, `sessionId`, and `retryAfterMs`. A present `retryAfterMs` is a pacing hint: wait at least that long before the next automatic dial. Its absence on outcomes that cannot self-heal (for example `workspace_missing`) means automatic redialing will not help. `error` is diagnostic text and should not drive app state.
+`child` is an implementation label of the host side and may be omitted. Failure responses include `hostNodeId` when the host identity is known and may include `workspace`, `sessionId`, and `retryAfterMs`. A present `retryAfterMs` is a pacing hint: wait at least that long before the next automatic dial. Its absence on outcomes that cannot self-heal (for example `workspace_missing`) means automatic redialing will not help. `supportedProtocols` lists the `protocol` values the host accepts, as a non-empty array, and comes with `protocol_mismatch` only. `error` is diagnostic text and should not drive app state.
 
 Host handshake failure outcomes:
 
 | Outcome | Meaning |
 | --- | --- |
 | `host_storage_full` | The host could not durably commit authorization because computer storage or quota is exhausted. Preserve pairing/selection/transcript authority, do not auto-redial, and offer manual Retry after the user frees space. |
+| `protocol_mismatch` | The hello's `protocol` is missing or names a version the host does not accept. Carries `supportedProtocols`. Keep the saved host, do not auto-redial, and tell the user [which side to update](#protocol-version-mismatch). |
 | `invalid_workspace` | The workspace field is malformed. |
 | `invalid_conversation_target` | The stream mode, target, purpose, or session ID syntax is malformed or unsupported. |
 | `conversation_streams_unsupported` | Reserved for hosts that cannot provide conversation-bound mobile streams. Current daemon builds are conversation-only. |
@@ -141,7 +159,7 @@ Client-local reconnect outcomes are not sent by the host: `host_unreachable` mea
 
 `client_revoked` remains authoritative for a revoked client node ID. A generic new pairing ticket does not let that same node silently return. The desktop host must first approve re-pair for the revoked node ID, then issue a fresh active pairing ticket; successful re-pair creates a new active client record and clears the revocation tombstone.
 
-A successful pairing stores the client as authorized for the workstation represented by the host state file. That paired client can use any registered workspace name in that state file, including workspaces registered later, without scanning another QR. Revocation blocks that client node ID from every registered workspace. The client's persisted `allowedTools` value is an **agent tool grant** that applies to the conversations the client opens, across all selected workspaces; registering a workspace does not add built-in tools. The default built-in grant is `read,bash,edit,write,image_gen,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree`; `run_code` is active only while the host's [`codeMode.enabled`](code-mode.md#enabling-code-mode) setting is on. `worktree` moves the conversation's work into a Git worktree of the same repository and back, creating and removing only daemon-managed worktrees (see [The agent's `worktree` tool](daemon.md#the-agents-worktree-tool)). The Codex-only `image_gen` tool can read and upload local reference images and write generated PNG files on the host. When the persisted grant is the default built-in list, the host also exposes active tools registered by loaded extensions in the selected workspace. A conversation a desktop TUI opened keeps the TUI's full local tool set for every client attached to it; `review` and `chat` pairing presets do not narrow it (see [Conversation workers](daemon.md#conversation-workers)).
+A successful pairing stores the client as authorized for the workstation represented by the host state file. That paired client can use any registered workspace name in that state file, including workspaces registered later, without scanning another QR. Revocation blocks that client node ID from every registered workspace. The client's persisted `allowedTools` value is an **agent tool grant** that applies to the conversations the client opens, across all selected workspaces; registering a workspace does not add built-in tools. The default built-in grant is `read,bash,edit,write,image_gen,display_image,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree`; `run_code` is active only while the host's [`codeMode.enabled`](code-mode.md#enabling-code-mode) setting is on. `worktree` moves the conversation's work into a Git worktree of the same repository and back, creating and removing only daemon-managed worktrees (see [The agent's `worktree` tool](daemon.md#the-agents-worktree-tool)). The Codex-only `image_gen` tool can read and upload local reference images and write generated PNG files on the host. When the persisted grant is the default built-in list, the host also exposes active tools registered by loaded extensions in the selected workspace. A conversation a desktop TUI opened keeps the TUI's full local tool set for every client attached to it; `review` and `chat` pairing presets do not narrow it (see [Conversation workers](daemon.md#conversation-workers)).
 
 A paired client may open multiple conversation streams, including multiple sessions in the same registered workspace. The identity key is authoritative client node ID, workspace name, and resolved session ID. If the same authoritative client opens the same workspace/session twice on one live Iroh connection, the host rejects the new stream and preserves the existing stream:
 
@@ -167,7 +185,7 @@ If the duplicate is the first conversation stream on a new Iroh connection from 
 
 Configured-agent creation remains an app-owned sequence over ordinary primitives: optional deterministic `create_worktree`, retry-safe `target:"new"` attach with a stable session ID, then the session-scoped `set_model`, `set_thinking_level`, `set_fast_mode`, and `set_agent_mode` intents before the first prompt. The host opens the conversation in a conversation worker like any other open and durably records caller-named sessions through `SessionManager`. Concurrent same-ID attempts wait for the same open and converge; after a daemon restart the same request resumes the durable session after validating its stored cwd and worktree binding. Ordinary configured-agent creation has no launch record, receipt, cleanup transaction, or rollback across resources. Prepared PR reviews additionally retain host-owned placement metadata as described below. A worktree created before a later failure remains for explicit retry or removal, and a configuration failure leaves an empty resumable session; clients must not send the prompt until all configuration intents are accepted.
 
-Missing stream features, `conversation_streams_unsupported`, `host_storage_full`, `workspace_unavailable`, `workspace_missing`, `workspace_unregistered`, `workspace_has_worktrees`, `workspace_authorization_removed`, `session_unavailable`, `duplicate_conversation_connection`, `conversation_in_use`, and `conversation_locked` are not QR re-pair requirements by themselves. `workspace_has_worktrees` means the user must explicitly remove each child worktree first; it is not an authorization or connectivity failure. `host_storage_full` is a Retry-only capacity state that keeps the saved relationship but does not automatically redial. Ordinary `host_unreachable` recovery is bounded to five attempts on a 0/1/2/5/10-second cycle before manual Retry, with a fresh cycle permitted after a later network/foreground event. `host_identity_mismatch`, malformed saved-host data, `client_unknown`, and `client_revoked` still require explicit Pair Again or Forget Host style UX.
+Missing stream features, `conversation_streams_unsupported`, `host_storage_full`, `protocol_mismatch`, `workspace_unavailable`, `workspace_missing`, `workspace_unregistered`, `workspace_has_worktrees`, `workspace_authorization_removed`, `session_unavailable`, `duplicate_conversation_connection`, `conversation_in_use`, and `conversation_locked` are not QR re-pair requirements by themselves. `workspace_has_worktrees` means the user must explicitly remove each child worktree first; it is not an authorization or connectivity failure. `host_storage_full` is a Retry-only capacity state that keeps the saved relationship but does not automatically redial. Ordinary `host_unreachable` recovery is bounded to five attempts on a 0/1/2/5/10-second cycle before manual Retry, with a fresh cycle permitted after a later network/foreground event. `host_identity_mismatch`, malformed saved-host data, `client_unknown`, and `client_revoked` still require explicit Pair Again or Forget Host style UX.
 
 ## Reconnect and session selection
 
@@ -242,6 +260,7 @@ All post-handshake traffic is protocol 1 JSONL:
 
 - Each frame is one JSON object encoded as UTF-8 and terminated by LF (`\n`).
 - Split only on LF byte `0x0a`. Do not treat CR, Unicode line separator U+2028, or Unicode paragraph separator U+2029 as frame terminators.
+- No line the host writes contains an escape for an unpaired surrogate (such as `\ud83d`, half an emoji), in a value or an object key: U+FFFD stands in its place.
 - Bytes after the hello LF are preserved as the stream's first frames. Clients may pipeline `hello` (and their first subscription) immediately after the handshake line.
 - A frame in either direction is at most 4 MiB minus the LF (`DEFAULT_IROH_RPC_MAX_LINE_BYTES`). The host measures an inbound line's bytes before it parses any: a longer line ends the stream with `fatal{code: "frame_too_large"}`. The host bounds what it writes to the same limit (below).
 - Overlong or unterminated handshake lines are rejected before any frame is read.
@@ -263,7 +282,7 @@ Every stream a paired device opens is served on the remote profile, chosen by th
 
 | Capability | Intents | Queries |
 |---|---|---|
-| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `issues`, `repositories`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.files`, `review.general`, `review.result`, `review.runs` |
+| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `issues`, `repositories`, `review_refs`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.files`, `review.general`, `review.result`, `review.runs` |
 | `conversation.control.v1` | `prompt`, `steer`, `follow_up`, `abort`, `set_fast_mode`, `set_agent_mode`, `plan_execute`, `plan_change`, `plan_discard`, `discard_client_input`, `new_session`, `switch_session`, `cancel_work`, `set_auto_compaction`, `set_compaction_threshold`, `review`, `review_rerun`, `review_open_session`, `review_open_findings_chat`, `open_work`, `resume_work`, `review_acknowledge`, `review_record_finding_outcome`, `review_publish`, `review_start_discussions`, `review_reset_discussion`, and the dynamic `extension.command.*` (only commands registered `remoteSafe: true`), `extension.intent.*` (only intents registered `remote: true`, with the capabilities they `require`), `prompt.template.*`, and `skill.*` intents | `editor_completions` (only completion providers registered `remote: true`) |
 | `model.select.v1` | `set_model`, `set_thinking_level` (the bound session only) | `models`, `agent_options` |
 | `model.select.v1` + `host.manage.v1` | `set_default_model`, `set_default_thinking_level` (host defaults) | |
@@ -300,7 +319,7 @@ A workspace stream (hello `workspaceDiscovery` or `workspaceManagement`) is a pr
 | `workspaceDiscovery: list_sessions` | `sessions` query |
 | `workspaceDiscovery: agent_options` | `agent_options` query (`agent_options.v1`) |
 | `workspaceDiscovery: session_contexts` | `session_contexts{sessionIds}` query |
-| `workspaceDiscovery: review` | `pr_review`, `pull_requests`, `issues` and `repositories` queries |
+| `workspaceDiscovery: review` | `pr_review`, `pull_requests`, `issues`, `repositories` and `review_refs` queries |
 | `workspaceDiscovery: extensions` | `extension_inventory{worktreeId?}` query |
 | `workspaceManagement: unregister_workspace` | `unregister_workspace{workspaceName}` intent |
 | `workspaceManagement: list_workspace_directories` | `workspace_directories{path?}` query |
@@ -620,6 +639,51 @@ not signed in), or `issue_list_failed`. A host that predates the query answers
 `unavailable` without `reason.retryAfterMs`, or `unknown_query`, as an older
 host does for `pull_requests`.
 
+## Listing a checkout's base branches and commits
+
+To let the user choose the base of a branch review, or the commit of a commit
+review, before a conversation exists, run the `review_refs` query on the same
+`workspaceDiscovery:{"purpose":"review"}` stream. It takes the optional
+`workingDirectory` or `sourceWorktreeId` of `pull_requests` (both together are
+`invalid_input`) and reads the directory a conversation opened there would run
+in: the workspace root, the folder, or the worktree's checkout.
+
+```json
+{"type":"query","queryId":"refs-1","query":"review_refs","params":{"workingDirectory":"api"}}
+{"type":"result","queryId":"refs-1","data":{"workspaceName":"projects","baseBranches":["main","develop","origin/release/2026.12"],"commits":[{"sha":"1f0c9ab","subject":"Fix the login redirect","date":"2 hours ago"},{"sha":"77d2e01","subject":"Add the login page","date":"3 days ago"}],"truncated":false}}
+```
+
+`baseBranches` holds what the `review` intent's `base` completions list for an
+empty prefix in a conversation there, in the same order: `main` or `master`
+first, and a branch that is both local and on its remote listed once. Pass one
+as `review`'s `base`. At most 50 are listed; `truncated` is true when there are
+more. A name the completions leave out (longer than 80 characters, or one that
+reads as a path) is left out here too and does not set `truncated`, so keep
+free text beside the list. The branches come from the checkout's own refs: the
+host fetches nothing, needs no remote, and creates no conversation. Listing
+requires `conversation.observe.v1`.
+
+`commits` holds what the `review` intent's `ref` completions list there: the
+checkout's 30 most recent commits, newest first. Pass a `sha`, which is
+abbreviated, as `review`'s `ref`. `subject` and `date` (Git's relative text)
+are for display: at most 80 characters, with paths redacted, and `subject` is
+absent when the commit has none. Older commits do not set `truncated`, which
+speaks of branches only.
+
+Reading commits takes what starting a review takes: `conversation.control.v1`,
+in a project the host trusts. Trust is decided for the project a conversation
+there would load, as `extension_inventory`'s `projectTrusted` is: the workspace
+root for the root and any folder of it, and for a worktree its checkout, or the
+repository it was made from once it has held a pull request review. When either
+is missing, the host reads no commits and `commits` is empty. It is also empty
+before a repository's first commit and outside Git. The answer does not say
+which, so keep free text beside this list too.
+
+A folder outside Git answers empty lists. Any other failure (an unknown
+worktree, one whose checkout is gone, an invalid folder, or a repository Git
+cannot read) is `query_error{code:"failed"}` with the message
+`review_refs_failed`.
+
 ## Merging a pull request
 
 A device whose grant holds `code_host.write.v1` merges a listed pull request
@@ -761,13 +825,14 @@ A missing observe grant returns `not_allowed`, malformed parameters return `inva
 
 ### Review findings chats
 
-`review_open_findings_chat{runId}` (control capability) gives the device one chat with every finding of a completed review run. Send it from the run's source conversation or a conversation the run was handed off to, the chat included:
+`review_open_findings_chat{runId, replaces?}` (control capability) gives the device one chat with every finding of a completed review run. Send it from the run's source conversation or a conversation the run was handed off to, the chat included:
 
 - The first open creates the chat: like `review_open_session` without `findingIds`, it is seeded with every finding and the source's work directory, and the run is acknowledged. The client moves there: `accepted{conversation}`, then `ended{moved}`.
 - Every later open moves the client to the same conversation. It is not seeded again and no turn starts. Sent from the chat itself, the intent answers `accepted{conversation}` and the client stays.
-- When that chat was deleted, or no longer lives in the source's working directory, the intent answers `accepted` with `result: {unavailable: true, conversation}` and the client stays. No replacement is created.
+- When that chat was deleted, or no longer lives in the source's working directory, the intent answers `accepted` with `result: {unavailable: true, conversation}` and the client stays. Nothing is created until the device asks for a replacement.
+- To replace an unavailable chat, send the intent again with `replaces` set to that `conversation`. The host creates a new chat in its place, as at the first open, and moves the client there. It does so only while the device's chat is still the one `replaces` names and is still unavailable. Otherwise the intent answers as without `replaces`: it opens the chat the device has now, or answers `unavailable` with the conversation that one is. The replaced chat is never deleted: one that lives in another directory stays there unchanged.
 
-The daemon keeps each chat in its state, per pairing, workspace registration, run, and the run's source log. A retry with a new `intentId`, an open from another connection of the device, and an open after a daemon or worker restart all return the same conversation. The daemon reserves the chat's conversation id before the chat is written and links it before the client moves. One open of a chat at a time holds the reservation; another waits for it and is rejected `busy` after 30 seconds. An open interrupted before the link left a chat nobody was told about: the next open deletes it and writes it again under the same id. Revoking the device forgets its chats, and a device paired again starts over. A device keeps at most 256 chats; past that the oldest link is forgotten, and its conversation stays.
+The daemon keeps each chat in its state, per pairing, workspace registration, run, and the run's source log. A retry with a new `intentId`, an open from another connection of the device, and an open after a daemon or worker restart all return the same conversation. The daemon reserves the chat's conversation id before the chat is written and links it before the client moves. One open of a chat at a time holds the reservation; another waits for it and is rejected `busy` after 30 seconds. An open interrupted before the link left a chat nobody was told about: the next open deletes it and writes it again under the same id. A replacement works the same way: a repeated `replaces` returns to the new chat and never creates a third, and one interrupted before the link is finished by the next open, with or without `replaces`. Revoking the device forgets its chats, and a device paired again starts over. A device keeps at most 256 chats; past that the oldest link is forgotten, and its conversation stays.
 
 The run's General and finding discussions (`review_start_discussions`) stay separate conversations, and `review_open_session` still opens a new session every time. Only paired devices have findings chats: other clients are rejected `unavailable`.
 
@@ -794,6 +859,15 @@ Pairing snapshots either an explicit agent-tool/capability selection or one immu
 Every frame a remote stream writes passes through that stream's redactor once, at the send; nothing reaches the stream around it. The redactor normalizes remote-meaningful workspace paths and keeps generic host paths intact:
 
 - Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root.
+- In text, a root is found however the text spells it, plain or in JSON nested to any depth:
+  - with any run of slashes between its names, each escaped or not (`\/`), and on Windows any run of slashes and backslashes;
+  - with composed or decomposed letters, and on Windows in upper or lower case;
+  - with a shell's backslashes and quotes (`/Users/bob/My\ Project`, `/Users/bob/"My Project"`), as `\u` escapes, or percent-encoded, as in a `file:` link;
+  - through `.` and `..`, before and between its names;
+  - on Windows also as Git Bash, WSL and Cygwin name its drive (`/c/`, `/mnt/c/`, `/cygdrive/c/`), and without its drive or share when the host process runs there.
+- In text, only the root is replaced, from its first to its last character, with any folder that a `..` leaves again. What follows stays as the host wrote it, `.` and `..` included: `/workspace\src\a.ts` from a Windows host.
+- A field that is one path is resolved, `.` and `..` included, below whichever root holds it, and is sent with forward slashes. A field that holds more than one path is handled as text.
+- A root without folder names, `/` or a whole Windows drive such as `D:\`, is replaced in path fields only: text that names a path on it stays as it is.
 - A multi-stream host applies this mapping independently per stream; sibling workspace paths are not rewritten to `/workspace` unless they are the selected workspace for that stream.
 - Host-local paths outside the workspace are left unchanged; Volt does not emit a generic placeholder for them.
 - Export paths are redacted when recognized with `[redacted export path]`.

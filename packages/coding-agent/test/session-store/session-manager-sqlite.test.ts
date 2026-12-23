@@ -13,7 +13,7 @@ import {
 } from "../../src/core/session-store/index.ts";
 import { createHarness } from "../suite/harness.ts";
 import { createDirectorySymlinkSync } from "../symlink-utils.ts";
-import { seedSession } from "../utilities/seed-log.ts";
+import { seedReadTurns, seedSession } from "../utilities/seed-log.ts";
 
 const roots: string[] = [];
 const managers: SessionManager[] = [];
@@ -107,6 +107,39 @@ describe("SQLite-backed SessionManager", () => {
 
 	it.each([
 		{
+			column: "entries.payload_json",
+			append: "UPDATE entries SET payload_json = payload_json || ' ' WHERE session_id = ? AND ordinal = 1",
+			code: "session_store_entry_integrity",
+			message: "Session store canonical entries are invalid or inconsistent",
+		},
+		{
+			column: "client_inputs.input_json",
+			append: "UPDATE client_inputs SET input_json = input_json || ' ' WHERE session_id = ?",
+			code: "session_store_projection_integrity",
+			message: "Session store client_inputs projection does not match canonical entries",
+		},
+	])("rejects $column that holds the same value in a non-canonical form", async ({ append, code, message }) => {
+		const { cwd, sessionDir } = fixture();
+		const manager = await own(SessionManager.create(cwd, sessionDir));
+		await seedSession(manager, (seed) =>
+			seed.user("hello").clientInput("client-spaced", "prompt", { message: "pending" }),
+		);
+		const ref = manager.getSessionRef();
+		if (!ref) throw new Error("Expected a session reference");
+		await manager.closePersistence();
+
+		const database = new DatabaseSync(join(sessionDir, SESSION_STORE_DATABASE_FILENAME));
+		try {
+			expect(database.prepare(append).run(ref.sessionId).changes).toBe(1);
+		} finally {
+			database.close();
+		}
+
+		await expect(SessionManager.open(ref)).rejects.toMatchObject({ code, message });
+	});
+
+	it.each([
+		{
 			component: "summary",
 			corrupt(database: DatabaseSync, sessionId: string) {
 				database.prepare("UPDATE sessions SET name = 'corrupt' WHERE id = ?").run(sessionId);
@@ -172,6 +205,33 @@ describe("SQLite-backed SessionManager", () => {
 			unchanged.close();
 		}
 	});
+
+	it("reopens a session of 400 turns with the entries, branch and derived state its writer had", async () => {
+		const { cwd, sessionDir } = fixture();
+		const writer = await own(SessionManager.create(cwd, sessionDir));
+		await seedSession(writer, (seed) => {
+			seed.sessionName("Long session");
+			seedReadTurns(seed, { turns: 400, resultBytes: 8 * 1024, keptTurns: 10 });
+		});
+		const ref = writer.getSessionRef();
+		if (!ref) throw new Error("Expected a session reference");
+		await writer.closePersistence();
+
+		const reopened = await own(SessionManager.open(ref));
+
+		// The name, four entries for each turn, and the compaction.
+		expect(reopened.getEntries()).toHaveLength(1 + 1_601);
+		expect(reopened.getEntries()).toEqual(writer.getEntries());
+		expect(reopened.getLeafId()).toBe(writer.getLeafId());
+		expect(reopened.getBranch()).toEqual(writer.getBranch());
+		expect(reopened.getSessionEntrySummary()).toEqual(writer.getSessionEntrySummary());
+		expect(reopened.getSessionName()).toBe("Long session");
+		const { context, branch, work } = reopened.getConversationState();
+		const written = writer.getConversationState();
+		expect(context).toEqual(written.context);
+		expect(branch).toEqual(written.branch);
+		expect(work).toEqual(written.work);
+	}, 120_000);
 
 	it("continues a WAL-only accepted receipt for an exact client retry", async () => {
 		const { cwd, sessionDir } = fixture();

@@ -7,7 +7,7 @@
  */
 
 import { Buffer } from "node:buffer";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import {
 	type HostFrame,
@@ -183,7 +183,7 @@ describe("protocol server on the remote profile", () => {
 		// Message entries carry their transcript view only.
 		for (const entry of messages) expect(entry.payload).toBeUndefined();
 		expect(messages.map((entry) => entry.view?.text)).toEqual([
-			"Read /workspace/README.md",
+			`Read /workspace${sep}README.md`,
 			"Edited /workspace/src/file.ts",
 		]);
 		const wire = JSON.stringify(device.frames);
@@ -632,8 +632,9 @@ describe("protocol server on the remote profile", () => {
 		await vi.waitFor(() => expect(requests(limited).map((value) => value.request.kind)).toEqual(["select"]));
 		const select = requests(limited)[0]!;
 		if (select.request.kind !== "select") throw new Error("Expected a select request");
-		expect(select.request.options).toEqual(["/workspace/a.ts", "other"]);
-		limited.send({ type: "host_response", requestId: select.requestId, response: { value: "/workspace/a.ts" } });
+		const shown = `/workspace${sep}a.ts`;
+		expect(select.request.options).toEqual([shown, "other"]);
+		limited.send({ type: "host_response", requestId: select.requestId, response: { value: shown } });
 		expect(await answer).toMatchObject({ status: "answered", response: { value: option } });
 		await conversation.liveState.close();
 		await approval;

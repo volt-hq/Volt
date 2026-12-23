@@ -11,7 +11,7 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
 	type ControlRelayFrame,
 	type ControlRelayOutcome,
@@ -459,7 +459,7 @@ describe("listRemoteWorkspaceSessions", () => {
 			authorizationFor(cutWorkspace),
 		);
 		expect(cut?.firstMessage).toContain(" /workspace/");
-		expect(cut?.sessionName).toContain(" /workspace/");
+		expect(cut?.sessionName).toContain(` /workspace${sep}`);
 		// Without redaction first, the cut would have left the first half of each root.
 		expect(JSON.stringify(cut)).not.toContain(cutWorkspace.slice(0, Math.floor(cutWorkspace.length / 2)));
 		expect(JSON.stringify(cut)).not.toContain(checkout.slice(0, Math.floor(checkout.length / 2)));
@@ -1958,7 +1958,7 @@ describe("workspaceStreamRedaction", () => {
 			{ purpose: "list_sessions", worktrees: false },
 			{ purpose: "agent_options", worktrees: false },
 			{ purpose: "session_contexts", worktrees: false },
-			{ purpose: "review", worktrees: false },
+			{ purpose: "review", worktrees: true },
 			{ purpose: "extensions", worktrees: true },
 			{ purpose: "unregister_workspace", worktrees: false },
 			{ purpose: "list_workspace_directories", worktrees: false },
@@ -1987,7 +1987,7 @@ describe("remoteStreamAllows", () => {
 			{
 				scope: { kind: "discovery", purpose: "review" },
 				intents: [],
-				queries: ["pr_review", "pull_requests", "issues", "repositories"],
+				queries: ["pr_review", "pull_requests", "issues", "repositories", "review_refs"],
 			},
 			{ scope: { kind: "discovery", purpose: "extensions" }, intents: [], queries: ["extension_inventory"] },
 			{

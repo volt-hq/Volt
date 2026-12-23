@@ -419,6 +419,30 @@ export async function seedSession(
 	);
 }
 
+/**
+ * Seed a long session that reads a file in every turn: a user message, a `read`
+ * call, its result of `resultBytes`, and a closing reply. A compaction then
+ * keeps the last `keptTurns` turns.
+ */
+export function seedReadTurns(
+	seed: LogSeed,
+	options: { readonly turns: number; readonly resultBytes: number; readonly keptTurns: number },
+): void {
+	const { turns, resultBytes, keptTurns } = options;
+	if (keptTurns < 1 || keptTurns > turns) throw new Error("A session keeps between one and all of its turns");
+	let firstKeptEntryId = "";
+	for (let turn = 0; turn < turns; turn += 1) {
+		seed.user(`Read file ${turn}`);
+		if (turn === turns - keptTurns) firstKeptEntryId = seed.lastId;
+		const id = `read-${turn}`;
+		seed
+			.assistant("", { toolCalls: [{ type: "toolCall", id, name: "read", arguments: { path: `file-${turn}.ts` } }] })
+			.toolResult(id, `${turn}\n`.padEnd(resultBytes, "x"))
+			.assistant(`File ${turn} is read`);
+	}
+	seed.compaction({ firstKeptEntryId });
+}
+
 /** The leaf of the log's existing entries: the newest leaf move or conversation entry. */
 async function activeLeaf(log: ConversationLog, head: number): Promise<string | null> {
 	let leafId: string | null = null;

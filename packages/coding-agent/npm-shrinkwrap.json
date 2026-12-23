@@ -1595,14 +1595,14 @@
 			}
 		},
 		"node_modules/dom-serializer": {
-			"version": "3.1.1",
-			"resolved": "https://registry.npmjs.org/dom-serializer/-/dom-serializer-3.1.1.tgz",
-			"integrity": "sha512-4MEa38/QexBob6gFNwu+EGdWvhJ1OKuNwdYY3Y3NyeWDQfnGeDYQUDfIRzWu5B5gsv03so2Uxd28YC6zrsx3Lw==",
+			"version": "3.2.0",
+			"resolved": "https://registry.npmjs.org/dom-serializer/-/dom-serializer-3.2.0.tgz",
+			"integrity": "sha512-qSwy2wBIDAEcElArdIvo2TIarfWJuyKrtmNFPQ43l3ADeEdvXxTcmjFKb+Xw+1ryolATMQLCsecVnypTnFeHKg==",
 			"license": "MIT",
 			"dependencies": {
 				"domelementtype": "^3.0.0",
 				"domhandler": "^6.0.0",
-				"entities": "^8.0.0"
+				"entities": "^9.0.0"
 			},
 			"engines": {
 				"node": ">=20.19.0"
@@ -1610,18 +1610,6 @@
 			"funding": {
 				"type": "github",
 				"url": "https://github.com/cheeriojs/dom-serializer?sponsor=1"
-			}
-		},
-		"node_modules/dom-serializer/node_modules/entities": {
-			"version": "8.0.0",
-			"resolved": "https://registry.npmjs.org/entities/-/entities-8.0.0.tgz",
-			"integrity": "sha512-zwfzJecQ/Uej6tusMqwAqU/6KL2XaB2VZ2Jg54Je6ahNBGNH6Ek6g3jjNCF0fG9EWQKGZNddNjU5F1ZQn/sBnA==",
-			"license": "BSD-2-Clause",
-			"engines": {
-				"node": ">=20.19.0"
-			},
-			"funding": {
-				"url": "https://github.com/fb55/entities?sponsor=1"
 			}
 		},
 		"node_modules/domelementtype": {
@@ -1656,12 +1644,12 @@
 			}
 		},
 		"node_modules/domutils": {
-			"version": "4.0.2",
-			"resolved": "https://registry.npmjs.org/domutils/-/domutils-4.0.2.tgz",
-			"integrity": "sha512-qI4JLRKnSzqFqr7hAlS5xQDusBCjKSEG4t4+7aNrIQMHBcsC2TGEhuyABJdYkgSewL57PNLYEiibY2iPKhKpaA==",
+			"version": "4.1.2",
+			"resolved": "https://registry.npmjs.org/domutils/-/domutils-4.1.2.tgz",
+			"integrity": "sha512-oSgrKh9KaGyxAsJSThQksmgAExC1H+pns6jiR63KYshmOIO96L5mt77RwcjsVT9SyRH/AyjLOVqORK49HQ+XAg==",
 			"license": "BSD-2-Clause",
 			"dependencies": {
-				"dom-serializer": "^3.0.0",
+				"dom-serializer": "^3.2.0",
 				"domelementtype": "^3.0.0",
 				"domhandler": "^6.0.0"
 			},
@@ -1709,6 +1697,18 @@
 			"license": "MIT",
 			"engines": {
 				"node": ">= 0.8"
+			}
+		},
+		"node_modules/entities": {
+			"version": "9.0.0",
+			"resolved": "https://registry.npmjs.org/entities/-/entities-9.0.0.tgz",
+			"integrity": "sha512-oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg==",
+			"license": "BSD-2-Clause",
+			"engines": {
+				"node": ">=20.19.0"
+			},
+			"funding": {
+				"url": "https://github.com/fb55/entities?sponsor=1"
 			}
 		},
 		"node_modules/es-define-property": {
@@ -2182,9 +2182,9 @@
 			}
 		},
 		"node_modules/hono": {
-			"version": "4.13.23",
-			"resolved": "https://registry.npmjs.org/hono/-/hono-4.13.23.tgz",
-			"integrity": "sha512-OS90dj7dcsftEEWCOef8jRbnHE5lbrOq0hNRqjSyPsOnaGZvvfof1KS05hQNb4kUOCfDq1mG3PmHoX37DMnHQg==",
+			"version": "4.13.27",
+			"resolved": "https://registry.npmjs.org/hono/-/hono-4.13.27.tgz",
+			"integrity": "sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ==",
 			"license": "MIT",
 			"engines": {
 				"node": ">=16.9.0"

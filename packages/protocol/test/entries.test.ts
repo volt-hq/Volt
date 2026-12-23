@@ -299,6 +299,16 @@ describe("log entry envelope", () => {
 				timestamp: 3,
 			},
 			{ role: "bashExecution", command: "pwd", output: "/", cancelled: false, truncated: false, timestamp: 4 },
+			{
+				role: "bashExecution",
+				command: "sleep 2",
+				output: "",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: 4,
+				durationMs: 2_000,
+			},
 			{ role: "custom", customType: "notice", content: "hi", display: false, timestamp: 5 },
 		];
 		for (const message of messages) {

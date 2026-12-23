@@ -234,6 +234,7 @@ describe("the TUI's input as intents", () => {
 		await vi.waitFor(() =>
 			expect(session.messages.at(-1)).toMatchObject({ role: "bashExecution", command: "sleep 5", cancelled: true }),
 		);
+		expect(session.messages.at(-1)).not.toHaveProperty("exitCode");
 		await waitForScreen(tui, "[cancelled]");
 		expect(tui.store.value("bash")).toBeUndefined();
 	});
@@ -309,6 +310,45 @@ describe("the TUI's input as intents", () => {
 		expect(shown.indexOf("the reply")).toBeLessThan(shown.indexOf("$ printf"));
 		expect(shown.split("$ printf").length - 1).toBe(1);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"shows a shell command that a signal ended as failed, and runs the next one while the turn goes on",
+		async () => {
+			const { harness, tui, session } = await start();
+			submit(tui, `!"${process.execPath}" -e 'process.kill(process.pid, "SIGSEGV"); setInterval(() => {}, 1000)'`);
+			await waitForScreen(tui, "[failure]", "Exit code: 139");
+
+			const turn = heldTurn("the reply");
+			harness.faux.setResponses([turn.response]);
+			submit(tui, "keep going");
+			await turn.started;
+			await runsTurn(tui);
+			try {
+				submit(tui, "!sleep 0.2; kill -9 $$");
+				const failed = await waitForScreen(tui, "$ sleep 0.2; kill -9 $$", "Exit code: 137");
+				expect(failed.split("[failure]").length - 1).toBe(2);
+				expect(failed).not.toContain("[running]");
+				expect(tui.store.phase?.operation).toBe("turn");
+
+				submit(tui, "!printf 'second\\n'");
+				await vi.waitFor(
+					() => expect(tui.store.value("bash")).toMatchObject({ command: "printf 'second\\n'", exitCode: 0 }),
+					{ timeout: 5_000 },
+				);
+				expect(await waitForScreen(tui, "$ printf", "[success]")).not.toContain("already running");
+				expect(tui.store.phase?.operation).toBe("turn");
+			} finally {
+				turn.release();
+			}
+			await vi.waitFor(() =>
+				expect(
+					session.messages.flatMap((message) => (message.role === "bashExecution" ? [message.exitCode] : [])),
+				).toEqual([139, 137, 0]),
+			);
+			expect(session.messages.find((message) => message.role === "assistant")).toMatchObject({ stopReason: "stop" });
+			expect(lastAssistantText(session)).toBe("the reply");
+		},
+	);
 
 	it("attaches the images a prompt names when the conversation's model takes images", async () => {
 		const { harness, tui, session } = await start();

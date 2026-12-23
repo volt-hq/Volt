@@ -62,12 +62,17 @@ export async function createFindingsChatKeeper(
 		},
 		service(authorization, owner = "worker-1") {
 			return {
-				async open(run) {
-					const opened = await keeper.chats.open(owner, authorization, {
-						runId: run.runId,
-						sourceSessionId: run.source.sessionId,
-						sourceSessionGeneration: run.source.sessionGeneration,
-					});
+				async open(run, replaces) {
+					const opened = await keeper.chats.open(
+						owner,
+						authorization,
+						{
+							runId: run.runId,
+							sourceSessionId: run.source.sessionId,
+							sourceSessionGeneration: run.source.sessionGeneration,
+						},
+						replaces,
+					);
 					if (!opened.ok) {
 						if (opened.code === "busy") return { state: "busy" };
 						throw opened.code === "revoked"

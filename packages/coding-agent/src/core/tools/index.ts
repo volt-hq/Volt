@@ -146,6 +146,7 @@ export {
 	type SubagentToolTaskInput,
 	type SubagentToolUsageDetails,
 } from "./subagent.ts";
+export { allToolNames, type CoreToolName, type ToolName } from "./tool-names.ts";
 export {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -223,6 +224,7 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import { createMcpToolDefinition, type McpGatewayToolOptions } from "../mcp/gateway-tool.ts";
 import { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
 import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
+import { createDisplayImageToolDefinition, type DisplayImageToolOptions } from "./display-image.ts";
 import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
 import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";
 import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
@@ -240,6 +242,7 @@ import {
 	type SubagentRegistryToolOptions,
 	type SubagentToolOptions,
 } from "./subagent.ts";
+import type { CoreToolName } from "./tool-names.ts";
 import { createWebFetchTool, createWebFetchToolDefinition, type WebFetchToolOptions } from "./web-fetch.ts";
 import { createWebSearchTool, createWebSearchToolDefinition, type WebSearchToolOptions } from "./web-search.ts";
 import { createWorktreeToolDefinition, type WorktreeToolOptions } from "./worktree.ts";
@@ -247,23 +250,6 @@ import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } fro
 
 export type Tool = AgentTool<any, any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type CoreToolName =
-	| "read"
-	| "bash"
-	| "edit"
-	| "write"
-	| "image_gen"
-	| "web_search"
-	| "web_fetch"
-	| "grep"
-	| "find"
-	| "ls"
-	| "inspect"
-	| "lsp"
-	| "jobs"
-	| "request_user_input"
-	| "worktree";
-export type ToolName = CoreToolName | "subagent" | typeof SUBAGENT_REGISTRY_TOOL_NAME | "mcp" | "run_code";
 export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"request_user_input",
 	"jobs",
@@ -272,6 +258,7 @@ export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"edit",
 	"write",
 	"image_gen",
+	"display_image",
 	"web_search",
 	"web_fetch",
 	"worktree",
@@ -285,27 +272,6 @@ export const READ_ONLY_TOOL_NAMES: readonly CoreToolName[] = [
 	"ls",
 	"inspect",
 ];
-export const allToolNames: Set<ToolName> = new Set([
-	"request_user_input",
-	"jobs",
-	"read",
-	"bash",
-	"edit",
-	"write",
-	"image_gen",
-	"web_search",
-	"web_fetch",
-	"grep",
-	"find",
-	"ls",
-	"inspect",
-	"lsp",
-	"subagent",
-	SUBAGENT_REGISTRY_TOOL_NAME,
-	"mcp",
-	"run_code",
-	"worktree",
-]);
 
 export interface ToolsOptions {
 	requestUserInput?: RequestUserInputToolOptions;
@@ -321,6 +287,7 @@ export interface ToolsOptions {
 	ls?: LsToolOptions;
 	inspect?: InspectionToolOptions;
 	imageGen?: ImageGenToolOptions;
+	displayImage?: DisplayImageToolOptions;
 	lsp?: LspToolOptions;
 	subagent?: SubagentToolOptions;
 	subagentRegistry?: SubagentRegistryToolOptions;
@@ -342,6 +309,7 @@ export function createAllToolDefinitions(
 		edit: createEditToolDefinition(cwd, options?.edit),
 		write: createWriteToolDefinition(cwd, options?.write),
 		image_gen: createImageGenToolDefinition(cwd, options?.imageGen),
+		display_image: createDisplayImageToolDefinition(cwd, options?.displayImage),
 		web_search: createWebSearchToolDefinition(cwd, options?.webSearch),
 		web_fetch: createWebFetchToolDefinition(cwd, options?.webFetch),
 		grep: createGrepToolDefinition(cwd, options?.grep),

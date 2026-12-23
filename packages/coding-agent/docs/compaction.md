@@ -116,7 +116,7 @@ Before a checkpoint commits, built-in or extension-provided, Volt estimates the 
 
 The response reserve counts at most half the context window. A refused checkpoint commits nothing; its error ends with `original context was kept`.
 
-When built-in summary generation fails or is cancelled, or a compaction is refused before a request or at admission, Volt writes a failure record to `~/.volt/agent/debug/compaction-latest.json` (or the configured agent directory), replacing the previous record. It contains the session ID, error, active step (`preflight` and `admission` for refusals), elapsed time, deadlines, thinking level, every dispatched request's record as described below (including Codex request diagnostics when enabled), the token counts the strategy or admission decision used (`budget`), and why the native or chunked strategy ran (`strategyReason`: `native`, `preflight_overflow`, or `provider_overflow`). It contains no prompts or summary text. Writing it never changes the compaction outcome.
+When built-in summary generation fails or is cancelled, or a compaction is refused before a request or at admission, Volt writes a failure record to `~/.volt/agent/debug/compaction-latest.json` (or the configured agent directory), replacing the previous record. It contains the session ID, error, active step (`preflight` and `admission` for refusals), elapsed time, deadlines, thinking level, every dispatched request's record as described below (including Codex request diagnostics), the token counts the strategy or admission decision used (`budget`), and why the native or chunked strategy ran (`strategyReason`: `native`, `preflight_overflow`, or `provider_overflow`). It contains no prompts or summary text. Writing it never changes the compaction outcome.
 
 ### Compaction Outcome and Request Records
 
@@ -137,7 +137,7 @@ To check prefix-cache reuse, run `/compact` shortly after a normal reply without
 
 #### Codex Request Diagnostics
 
-For an OpenAI Codex cache investigation, enable redacted request diagnostics **before starting Volt**:
+OpenAI Codex responses record the `transport`, `continuationReason` and, for WebSocket, `connectionReused` of each request by default. For a cache investigation, add the configured transport, `requestMode`, `attempt`, item counts, and redacted hashes to these records by setting `VOLT_CODEX_REQUEST_DIAGNOSTICS` **before starting Volt**:
 
 ```bash
 VOLT_CODEX_REQUEST_DIAGNOSTICS=1 volt --session <session-id>
@@ -150,21 +150,25 @@ $env:VOLT_CODEX_REQUEST_DIAGNOSTICS = "1"
 volt --session <session-id>
 ```
 
-Use the updated runtime. Interactive sessions run in the daemon's conversation workers, which read the variable from their own environment: a worker the TUI starts gets the TUI's environment, but a session already open in a worker keeps that worker's, and sessions phones open use the daemon's environment, so run `volt daemon restart` with the variable set to cover them. Setting the variable in a bash tool invocation does not enable it in the already-running parent process. Only the exact value `1` enables capture; a provider-scoped environment override takes precedence. Unset it or set it to `0` when finished.
+Use the updated runtime. Interactive sessions run in the daemon's conversation workers, which read the variable from their own environment: a worker the TUI starts gets the TUI's environment, but a session already open in a worker keeps that worker's, and sessions phones open use the daemon's environment, so run `volt daemon restart` with the variable set to cover them. Setting the variable in a bash tool invocation does not enable it in the already-running parent process. Only the exact value `1` enables capture of these additional fields; a provider-scoped environment override takes precedence. Unset it or set it to `0` when finished.
 
-Normal responses save `codex_request` records in `message.diagnostics`. Successful built-in compactions copy them into `details.requests[].diagnostics`, alongside each summarization request's usage. Records contain:
+Normal responses save `codex_request` records in `message.diagnostics`. Successful built-in compactions copy them into `details.requests[].diagnostics`, alongside each summarization request's usage. WebSocket send failures, subsequent SSE fallback, and SSE retries retain separate records. Connection failures before a send do not create a request record. Every record contains:
 
-- Actual `transport` (`websocket` or `sse`), configured transport, and `requestMode` (`full` or `delta`).
+- Actual `transport` (`websocket` or `sse`).
 - `continuationReason`: `eligible`, `no_previous_response`, `non_input_changed`, `input_shorter`, `input_prefix_changed`, or `missing_response_id`; disabled/unavailable continuation reports `cache_disabled`, `transport_not_cached`, or `connection_not_cached`. SSE reports `sse_requested` or `websocket_fallback`.
 - `connectionReused` for WebSocket dispatches only. This does not assert a provider cache hit.
-- A one-based dispatch `attempt` within that provider invocation. WebSocket send failures, subsequent SSE fallback, and SSE retries retain separate records; this counter is independent of the outer compaction request's `attempt`. Connection failures before a send do not create a request record.
+
+With the variable set, records also contain:
+
+- Configured transport and `requestMode` (`full` or `delta`).
+- A one-based dispatch `attempt` within that provider invocation, independent of the outer compaction request's `attempt`.
 - Full and wire input-item counts, plus SHA-256 `hashes` for the cache key, instructions, tools, non-input `configuration`, ordered full-context `inputItems`, actual `wireInput`, and `previousResponseId`. Missing scalar fields hash JSON `null`. The configuration fingerprint excludes the WebSocket envelope's `type`, `input`, and `previous_response_id`.
 
 Fingerprints use serialized post-hook payload snapshots, preserving property order without re-evaluating hook-owned getters or `toJSON`. Full requests use the actual wire snapshot. For delta requests, `inputItems` describes the already-serialized full context before transport selection, while `wireInput` describes the actual transmitted suffix. WebSocket dispatch decisions are captured after full/delta selection, unlike `onPayload`, which sees the full request before that selection. Per-item hashes cover the first 2,048 items, with `inputItemsTruncated` indicating a longer input; the full wire-input hash is not truncated. If hashing fails or does not finish within 250 ms, `hashesAvailable` is false and the request continues with transport metadata only. Hashing is not awaited before request dispatch; terminal diagnostics may wait for that bounded hashing interval.
 
 Capture a normal reply and promptly run `/compact` without changing settings. Compare the records' configuration fingerprints and ordered input hashes, then their full/delta decisions and cache-hit usage. The native request keeps the full conversation and appends a checkpoint instruction, so an eligible cached WebSocket can send just that appended instruction. If continuation is unavailable, a full replay may still hit the provider's prompt cache; these records do not identify server-side routing, eviction, or cache-breakpoint decisions.
 
-These diagnostics are off by default and contain no raw prompts, tool definitions, credentials, cache keys, or response IDs. Hashes are comparison fingerprints, not anonymization. Enabled records are session metadata and travel with session snapshots and metadata-bearing events/results; review them before sharing. Built-in provider conversion does not send them to the model, and they do not enter compaction summaries, footer totals, or request payloads. No extra diagnostic transcript lines are displayed. Failed overall compactions still install no entry.
+The additional fields are off by default. No record contains raw prompts, tool definitions, credentials, cache keys, or response IDs. Hashes are comparison fingerprints, not anonymization. All records, including the default ones, are session metadata and travel with session snapshots and metadata-bearing events/results; review them before sharing. Built-in provider conversion does not send them to the model, and they do not enter compaction summaries, footer totals, or request payloads. No extra diagnostic transcript lines are displayed. Failed overall compactions still install no entry.
 
 ### Split Turns
 

@@ -217,14 +217,10 @@ export class IrohRemoteHostStateManager {
 		return this.runExclusive(async () => cloneHostState(await this.loadUnlocked()));
 	}
 
-	async upsertWorkspace(
-		workspace: IrohRemoteWorkspace,
-		allowTools?: string,
-		visibility?: "shared",
-	): Promise<IrohRemoteWorkspace> {
+	async upsertWorkspace(workspace: IrohRemoteWorkspace, visibility?: "shared"): Promise<IrohRemoteWorkspace> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
-			const savedWorkspace = upsertIrohRemoteWorkspace(state, workspace, allowTools, visibility);
+			const savedWorkspace = upsertIrohRemoteWorkspace(state, workspace, visibility);
 			await this.saveUnlocked(state);
 			return cloneWorkspace(savedWorkspace);
 		});
@@ -669,14 +665,17 @@ export class IrohRemoteHostStateManager {
 
 	/**
 	 * The authorized device's findings chat of review run `run` in its workspace registration: the one it has, or
-	 * else a reservation of the conversation id `sessionId`, durable before it resolves. The device's chats of the
-	 * workspace's earlier registrations are dropped, and past {@link IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX} its
-	 * oldest are forgotten. Fails when the authorization is no longer current, or the device was paired again.
+	 * else a reservation of the conversation id `sessionId`, durable before it resolves. A chat linked to the
+	 * conversation `replaces` gives way to such a reservation; a chat linked to another, or only reserved, is
+	 * returned as it is. The device's chats of the workspace's earlier registrations are dropped, and past
+	 * {@link IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX} its oldest are forgotten. Fails when the authorization is no
+	 * longer current, or the device was paired again.
 	 */
 	async openReviewFindingsChat(
 		authorization: IrohRemoteClientAuthorizationSuccess,
 		run: IrohRemoteReviewFindingsChatRun,
 		sessionId: string,
+		replaces?: string,
 		now = Date.now(),
 	): Promise<IrohRemoteReviewFindingsChatOpenResult> {
 		return this.runExclusive(async () => {
@@ -686,7 +685,9 @@ export class IrohRemoteHostStateManager {
 				return { ok: false, reason: "authorization_changed" };
 			}
 			const existing = client.reviewFindingsChats?.find((chat) => isFindingsChatOf(chat, authorization, run));
-			if (existing) return { ok: true, chat: { ...existing } };
+			if (existing && (existing.sessionGeneration === undefined || existing.sessionId !== replaces)) {
+				return { ok: true, chat: { ...existing } };
+			}
 			const previousState = cloneHostState(state);
 			const chat: IrohRemoteReviewFindingsChat = {
 				workspace: authorization.workspace.name,
@@ -697,10 +698,13 @@ export class IrohRemoteHostStateManager {
 				sessionId,
 				createdAt: now,
 			};
-			const kept = (client.reviewFindingsChats ?? []).filter((entry) =>
-				state.workspaceGenerations.some(
-					(record) => record.workspaceName === entry.workspace && record.generation === entry.workspaceGeneration,
-				),
+			const kept = (client.reviewFindingsChats ?? []).filter(
+				(entry) =>
+					entry !== existing &&
+					state.workspaceGenerations.some(
+						(record) =>
+							record.workspaceName === entry.workspace && record.generation === entry.workspaceGeneration,
+					),
 			);
 			client.reviewFindingsChats = [...kept, chat].slice(-IROH_REMOTE_REVIEW_FINDINGS_CHATS_MAX);
 			try {
@@ -1039,7 +1043,6 @@ function isAuthorizationCurrentInState(
 		client.allowedTools === authorization.client.allowedTools &&
 		isIrohRemoteClientAllowedForWorkspace(client, authorization.workspace.name, state.workspaces) &&
 		workspace?.path === authorization.workspace.path &&
-		workspace.allowedTools === authorization.workspace.allowedTools &&
 		workspaceGeneration === authorization.workspaceGeneration
 	);
 }
