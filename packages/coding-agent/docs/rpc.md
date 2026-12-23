@@ -26,7 +26,8 @@ The process ends when stdin closes, on `SIGTERM` or `SIGHUP`, when an extension 
 Every frame is one JSON object on one line. Lines end with LF (`\n`) only:
 
 - split records on `\n` only, and accept `\r\n` by stripping a trailing `\r`;
-- do not use line readers that also split on Unicode separators. Node `readline` splits on `U+2028` and `U+2029`, which are valid inside JSON strings.
+- do not use line readers that also split on Unicode separators. Node `readline` splits on `U+2028` and `U+2029`, which are valid inside JSON strings;
+- no line the host writes contains an escape for an unpaired surrogate (such as `\ud83d`, half an emoji), in a value or an object key: `U+FFFD` stands in its place.
 
 A line that is not a JSON object with a string `type`, or a frame that does not fit its schema, ends the connection with `fatal{code: "invalid_frame"}`.
 
