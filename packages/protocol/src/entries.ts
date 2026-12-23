@@ -34,6 +34,7 @@ import { RpcPlanningStateSchema } from "./planning.ts";
 import {
 	RpcClientMessageIdSchema,
 	RpcConversationInputImagesSchema,
+	RpcSafeNonNegativeIntegerSchema,
 	RpcStreamingBehaviorSchema,
 	RpcThinkingLevelSchema,
 } from "./primitives.ts";
@@ -185,6 +186,8 @@ export const BashExecutionMessageSchema = Type.Object(
 		truncated: Type.Boolean(),
 		fullOutputPath: Type.Optional(Type.String()),
 		timestamp: Type.Number(),
+		/** How long the command ran, in milliseconds, when the host ran it. */
+		durationMs: Type.Optional(RpcSafeNonNegativeIntegerSchema),
 		excludeFromContext: Type.Optional(Type.Boolean()),
 	},
 	closed,

@@ -188,6 +188,9 @@
 				"timestamp": {
 					"type": "number"
 				},
+				"durationMs": {
+					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+				},
 				"excludeFromContext": {
 					"type": "boolean"
 				}
@@ -14604,6 +14607,9 @@
 				},
 				"truncated": {
 					"type": "boolean"
+				},
+				"durationMs": {
+					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
 				}
 			},
 			"additionalProperties": false
