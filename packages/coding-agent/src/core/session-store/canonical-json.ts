@@ -99,9 +99,9 @@ export function parseCanonicalSessionStoreJson(text: string, description: string
 	} catch (error) {
 		throw new TypeError(`${description} is not valid JSON`, { cause: error });
 	}
-	const canonical = stringifyCanonicalSessionStoreJson(parsed, description);
-	if (canonical !== text) throw new TypeError(`${description} is not encoded as canonical JSON`);
-	return cloneCanonicalSessionStoreJson(parsed, description);
+	const value = cloneCanonicalSessionStoreJson(parsed, description);
+	if (JSON.stringify(value) !== text) throw new TypeError(`${description} is not encoded as canonical JSON`);
+	return value;
 }
 
 export function digestSessionStoreTransactionPayload(payload: SessionStoreTransactionPayload): string {
