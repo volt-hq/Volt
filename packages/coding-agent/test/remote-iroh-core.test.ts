@@ -842,6 +842,7 @@ describe("Iroh remote core helpers", () => {
 		expect(Array.from(IROH_REMOTE_OUTCOMES)).toEqual([
 			"host_unreachable",
 			"host_storage_full",
+			"protocol_mismatch",
 			"invalid_workspace",
 			"invalid_conversation_target",
 			"conversation_streams_unsupported",
@@ -863,6 +864,7 @@ describe("Iroh remote core helpers", () => {
 		]);
 		expect(Array.from(IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES)).toEqual([
 			"host_storage_full",
+			"protocol_mismatch",
 			"invalid_workspace",
 			"invalid_conversation_target",
 			"conversation_streams_unsupported",

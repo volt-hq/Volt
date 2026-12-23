@@ -77,6 +77,12 @@ A host may add fields to what it sends, values to open enums, and new host frame
 
 Everything else needs a new protocol version: removing or renaming a field, changing a field's type or meaning, adding a value to a closed enum, making a client frame field required, or tightening what a host accepts from clients.
 
+### Supported protocol versions
+
+A host accepts a protocol version for as long as a build in [`.github/ios-app-baseline.json`](https://github.com/volt-hq/Volt/blob/main/.github/ios-app-baseline.json) uses it. A release that adds protocol 2 therefore keeps accepting protocol 1 until the last listed build that uses it is removed.
+
+A phone whose version the host does not accept gets the handshake outcome `protocol_mismatch` with the versions the host does accept, and works out which side to update. Every version dials the same ALPN, so that this answer can reach it. See [Version and ALPN](https://github.com/volt-hq/Volt/blob/main/packages/coding-agent/docs/iroh-remote-protocol.md#version-and-alpn).
+
 ## License
 
 MIT

@@ -1199,7 +1199,9 @@ describe("Iroh remote hello admission", () => {
 			return result.error instanceof IrohRemoteHandshakeError ? result.error.outcome : undefined;
 		};
 		expect(outcomeOf({ ...base, type: "wrong", conversation: { target: "last" } })).toBeUndefined();
-		expect(outcomeOf({ ...base, protocol: "volt-rpc/0", conversation: { target: "last" } })).toBeUndefined();
+		expect(outcomeOf({ ...base, protocol: "volt-rpc/0", conversation: { target: "last" } })).toBe(
+			"protocol_mismatch",
+		);
 		expect(outcomeOf({ ...base, workspace: "bad\nworkspace", conversation: { target: "last" } })).toBe(
 			"invalid_workspace",
 		);

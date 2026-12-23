@@ -3064,6 +3064,7 @@
 					"type": "string",
 					"enum": [
 						"host_storage_full",
+						"protocol_mismatch",
 						"invalid_workspace",
 						"invalid_conversation_target",
 						"conversation_streams_unsupported",
@@ -20697,6 +20698,16 @@
 					"type": "number",
 					"x-volt-expected": "be a finite number"
 				},
+				"supportedProtocols": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"minLength": 1,
+						"x-volt-expected": "be a non-empty string"
+					},
+					"minItems": 1,
+					"x-volt-expected": "be a non-empty array of protocol versions"
+				},
 				"error": {
 					"type": "string",
 					"minLength": 1,
@@ -20926,6 +20937,7 @@
 			"enum": [
 				"host_unreachable",
 				"host_storage_full",
+				"protocol_mismatch",
 				"invalid_workspace",
 				"invalid_conversation_target",
 				"conversation_streams_unsupported",
