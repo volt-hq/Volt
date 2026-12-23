@@ -20,6 +20,7 @@ import type { ExtensionAPI, ToolResultEvent } from "../../src/core/extensions/in
 import type { ConversationHost } from "../../src/core/host/conversation-host.ts";
 import { KeybindingsManager } from "../../src/core/keybindings.ts";
 import { type IntentContext, intentRegistry, LOCAL_INTENT_PROFILE } from "../../src/core/protocol/intents/index.ts";
+import { queryRegistry } from "../../src/core/protocol/queries/index.ts";
 import { stopThemeWatcher } from "../../src/core/theme/runtime.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import * as nativeTools from "../../src/core/tools/index.ts";
@@ -117,6 +118,81 @@ async function startJob(harness: Harness, command = "controlled work"): Promise<
 		.reverse()
 		.find((message) => message.role === "toolResult" && message.toolName === "bash");
 	return jobOf(result);
+}
+
+/** What a local client's intents and queries run on. */
+function localClient(harness: Harness): IntentContext {
+	return {
+		target: {
+			session: harness.session,
+			conversation: createFakeConversation(harness.session).conversation,
+			host: {} as ConversationHost,
+			client: { id: "tui", move: { kind: "in_place", onMoved: () => {} } },
+		},
+		services: {},
+		profile: LOCAL_INTENT_PROFILE,
+	};
+}
+
+/** What the command of a job these tests stop prints. */
+const PRINTED = "line 1\nline 2\nline 3\n";
+/** The recorded output of such a job once it is cancelled. */
+const STOPPED_OUTPUT = /^line 1\nline 2\nline 3\n+Command aborted$/;
+/** The recorded output of a job its conversation closed on. */
+const CLOSED_OUTPUT = "The output was not kept: the conversation closed before it could be processed.";
+
+/** An extension that rewrites bash results once `held` resolved, and what its hook was called with. */
+function rewritingExtension(held: Promise<void> = Promise.resolve()) {
+	const called = deferred();
+	const calls: Array<{ text: string; aborted: boolean | undefined }> = [];
+	const extension = (volt: ExtensionAPI) => {
+		volt.on("tool_result", async (event, ctx) => {
+			if (event.toolName !== "bash") return;
+			calls.push({ text: getMessageText(event), aborted: ctx.signal?.aborted });
+			called.resolve();
+			await held;
+			return { content: [{ type: "text", text: "rewritten output" }] };
+		});
+	};
+	return { extension, calls, called: called.promise };
+}
+
+/** The ways a running job is stopped while its conversation stays open. */
+const STOPS: ReadonlyArray<[string, (harness: Harness, id: string) => unknown]> = [
+	[
+		"the cancel_work intent",
+		(harness, id) => intentRegistry.invoke(localClient(harness), "cancel_work", { workId: id }),
+	],
+	["jobs cancel", (harness, id) => jobsTool(harness).execute("cancel", { action: "cancel", id })],
+	["a session abort", (harness) => harness.session.abort()],
+	["withdrawing bash", (harness) => harness.session.setActiveToolsByName(["jobs"])],
+	["withdrawing jobs", (harness) => harness.session.setActiveToolsByName(["bash"])],
+];
+
+/** The ways a conversation closes: its session's disposal alone, or its work first, as its host closes it. */
+const CLOSES: ReadonlyArray<[string, (harness: Harness) => Promise<void>]> = [
+	[
+		"its session's disposal",
+		async (harness) => {
+			harness.session.dispose();
+			await harness.session.waitForClosed();
+		},
+	],
+	[
+		"its host",
+		async (harness) => {
+			await harness.session.work.cancelAll("closed");
+			harness.session.dispose();
+			await harness.session.waitForClosed();
+		},
+	],
+];
+
+const HOOKS = ["no extension", "a rewriting extension"] as const;
+
+/** The entry that finished a job, as the log keeps it. */
+function finishedEntry(harness: Harness) {
+	return harness.sessionManager.committedEntriesAfter(0).find((entry) => entry.type === "work_finished");
 }
 
 /** The job once every executor stopped: its result is recorded by then. */
@@ -576,18 +652,11 @@ describe("AgentSession background jobs", () => {
 		await harness.session.waitForIdle();
 	});
 
-	it("aborting cancels running jobs, joins their cleanup, and runs no late result hooks", async () => {
+	it("aborting cancels running jobs and joins their cleanup and result hooks", async () => {
 		const backend = controlledBash(true);
-		const completed = vi.fn();
-		const harness = await setup({
-			extensionFactories: [
-				(volt) => {
-					volt.on("tool_result", (event) => {
-						if (event.toolName === "bash") completed();
-					});
-				},
-			],
-		});
+		const releaseHook = deferred();
+		const { extension, calls, called } = rewritingExtension(releaseHook.promise);
+		const harness = await setup({ extensionFactories: [extension] });
 		const job = await startJob(harness);
 		let aborted = false;
 		const abort = harness.session.abort().then(() => {
@@ -600,15 +669,106 @@ describe("AgentSession background jobs", () => {
 			expect(jobOf(await jobsTool(harness).execute("read-cancelling", { action: "read", id: job.id })).status).toBe(
 				"cancelling",
 			);
+			expect(calls).toEqual([]);
+			backend.finish.resolve();
+			await called;
+			await new Promise((resolve) => setImmediate(resolve));
+			expect(aborted).toBe(false);
+			expect(harness.session.work.busy()).toBe(true);
 		} finally {
 			backend.finish.resolve();
+			releaseHook.resolve();
 		}
 		await abort;
 		expect(harness.session.work.busy()).toBe(false);
 		expect(harness.session.jobs.get(job.id).status).toBe("cancelled");
-		expect(completed).not.toHaveBeenCalled();
+		expect(calls).toMatchObject([{ aborted: true }]);
 		expect(noticeInputs(harness)).toEqual([]);
 		expect(harness.faux.state.callCount).toBe(2);
+	});
+
+	it.each(STOPS.flatMap(([name, stop]) => HOOKS.map((hooks) => [name, hooks, stop] as const)))(
+		"keeps what a job stopped by %s printed, with %s",
+		async (_name, hooks, stop) => {
+			const backend = controlledBash(false, 0, PRINTED);
+			const { extension, calls } = rewritingExtension();
+			const rewrites = hooks === "a rewriting extension";
+			const harness = await setup(rewrites ? { extensionFactories: [extension] } : {});
+			const { id } = await startJob(harness);
+			await backend.started.promise;
+			await stop(harness, id);
+			await harness.session.work.waitForIdle();
+			// The jobs tool reads the job again also where its grant, or bash's, was withdrawn.
+			harness.session.setActiveToolsByName(["bash", "jobs"]);
+
+			const record = harness.session.work.get(id);
+			const output = record?.result?.output?.text ?? "";
+			expect(record?.outcome).toBe("cancelled");
+			if (rewrites) {
+				expect(output).toBe("rewritten output");
+				expect(calls).toEqual([{ text: expect.stringMatching(STOPPED_OUTPUT), aborted: true }]);
+			} else {
+				expect(output).toMatch(STOPPED_OUTPUT);
+			}
+			const read = await jobsTool(harness).execute("read", { action: "read", id });
+			const waited = await jobsTool(harness).execute("wait", { action: "wait", ids: [id] });
+			for (const result of [read, waited]) {
+				expect(getMessageText(result)).toContain(output);
+				expect(getMessageText(result)).not.toContain("stale session generation");
+			}
+			// What /work and the phone read.
+			expect(await queryRegistry.run(localClient(harness), "work_output", { workId: id })).toMatchObject({
+				text: output,
+				final: true,
+			});
+			// It notifies nobody and wakes no turn.
+			await harness.session.waitForIdle();
+			expect(noticeInputs(harness)).toEqual([]);
+			expect(harness.faux.state.callCount).toBe(2);
+		},
+	);
+
+	it("keeps what a cancelled job printed when an extension throws on its result, and reports the error", async () => {
+		const backend = controlledBash(false, 0, PRINTED);
+		const harness = await setup({
+			extensionFactories: [
+				(volt) => {
+					volt.on("tool_result", (event) => {
+						if (event.toolName === "bash") throw new Error("The result hook failed");
+					});
+				},
+			],
+		});
+		const reported = vi.fn();
+		harness.session.extensionRunner.onError(reported);
+		const job = await startJob(harness);
+		await backend.started.promise;
+		await harness.session.jobs.cancel(job.id);
+		expect(await settled(harness, job.id)).toMatchObject({
+			status: "cancelled",
+			output: expect.stringMatching(STOPPED_OUTPUT),
+		});
+		expect(reported).toHaveBeenCalledOnce();
+		expect(reported).toHaveBeenCalledWith(
+			expect.objectContaining({ event: "tool_result", error: "The result hook failed" }),
+		);
+	});
+
+	it("keeps no output of a job whose conversation changed its branch, and says so", async () => {
+		const backend = controlledBash(false, 0, PRINTED);
+		const { extension, calls } = rewritingExtension();
+		const harness = await setup({ extensionFactories: [extension] });
+		const job = await startJob(harness);
+		await backend.started.promise;
+		// The session refuses /tree while a job runs: only its kernel moves the branch now.
+		await harness.control.conversation.navigate(userMessagesForForking(harness.session)[0]!.entryId);
+		harness.appendResponses([fauxAssistantMessage("Noticed.")]);
+		backend.finish.resolve();
+		expect((await settled(harness, job.id)).output).toBe(
+			"The output was not kept: the conversation's branch changed before it could be processed.",
+		);
+		expect(calls).toEqual([]);
+		await harness.session.waitForIdle();
 	});
 
 	it.each(["background", "foreground"] as const)(
@@ -736,6 +896,47 @@ describe("AgentSession background jobs", () => {
 		expect(finished).toMatchObject({ workId: job.id, outcome: "interrupted" });
 		harnesses.splice(harnesses.indexOf(harness), 1);
 	});
+
+	it.each(CLOSES.flatMap(([name, close]) => HOOKS.map((hooks) => [name, hooks, close] as const)))(
+		"keeps no output of a job its conversation closed on, and says so (by %s, with %s)",
+		async (_name, hooks, close) => {
+			const backend = controlledBash(false, 0, PRINTED);
+			const { extension, calls } = rewritingExtension();
+			const harness = await setup(hooks === "a rewriting extension" ? { extensionFactories: [extension] } : {});
+			const job = await startJob(harness);
+			await backend.started.promise;
+			await close(harness);
+			expect(finishedEntry(harness)).toMatchObject({
+				workId: job.id,
+				outcome: "interrupted",
+				result: { output: { text: CLOSED_OUTPUT } },
+			});
+			expect(calls).toEqual([]);
+		},
+	);
+
+	it.each(CLOSES)(
+		"keeps no output of a cancelled job closed on while its result hook runs (by %s)",
+		async (_name, close) => {
+			const backend = controlledBash(false, 0, PRINTED);
+			const releaseHook = deferred();
+			const { extension, calls, called } = rewritingExtension(releaseHook.promise);
+			const harness = await setup({ extensionFactories: [extension] });
+			const job = await startJob(harness);
+			await backend.started.promise;
+			await harness.session.jobs.cancel(job.id);
+			await called;
+			const closing = close(harness);
+			releaseHook.resolve();
+			await closing;
+			expect(finishedEntry(harness)).toMatchObject({
+				workId: job.id,
+				outcome: "interrupted",
+				result: { output: { text: CLOSED_OUTPUT } },
+			});
+			expect(calls).toHaveLength(1);
+		},
+	);
 
 	it.each(["bash", "jobs"])("cancels jobs when the %s grant is removed", async (revoked) => {
 		const backend = controlledBash();

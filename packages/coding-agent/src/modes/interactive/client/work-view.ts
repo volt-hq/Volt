@@ -153,17 +153,16 @@ export class ConversationWork implements WorkSource {
 	 * it again when it may have changed. The listeners hear of the end of every
 	 * read; one that failed keeps the text held before.
 	 *
-	 * The record of cancelled or interrupted work holds the reason it stopped,
-	 * not what it printed. So text held of such work stays: it is not read
-	 * again, and a final answer replaces it only once the work is known to have
-	 * completed or failed.
+	 * The record of interrupted work holds nothing it printed. So text held of
+	 * such work stays: it is not read again, and a final answer replaces it only
+	 * once the work is known to have ended another way.
 	 */
 	newestOutput(view: WorkItemView): string | undefined {
 		const { workId, outcome } = view.item;
 		const key = outputKey(view);
 		const held = this.outputs.get(workId);
 		if (held?.key === key || held?.reading) return held.text;
-		if (held?.text !== undefined && (outcome === "cancelled" || outcome === "interrupted")) return held.text;
+		if (held?.text !== undefined && outcome === "interrupted") return held.text;
 		const reading = { ...held, key, reading: true };
 		this.outputs.set(workId, reading);
 		const end = (text: string | undefined): void => {
@@ -174,7 +173,7 @@ export class ConversationWork implements WorkSource {
 		void this.output(workId).then(
 			(tail) => {
 				const latest = this.item(workId)?.outcome;
-				const keep = tail.final && held?.text !== undefined && latest !== "completed" && latest !== "failed";
+				const keep = tail.final && held?.text !== undefined && (latest === undefined || latest === "interrupted");
 				end(keep ? held.text : tail.text);
 			},
 			() => end(held?.text),

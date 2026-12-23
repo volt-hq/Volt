@@ -812,6 +812,11 @@ export class WorkRegistry {
 		return [...this.active.keys()].flatMap((workId) => this.get(workId) ?? []);
 	}
 
+	/** Whether the conversation closed: true before the closing aborts any executor. */
+	get isClosed(): boolean {
+		return this.closed;
+	}
+
 	/**
 	 * Whether work runs here: an executor attached to work that does not await
 	 * approval. Work awaiting approval and suspended work keep nothing alive.
