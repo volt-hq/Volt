@@ -134,7 +134,6 @@ import { type CustomMessage, convertToLlm as convertRuntimeMessages } from "./me
 import {
 	cloneAgentMessages,
 	cloneNextAction,
-	cloneNextActionContext,
 	cloneStreamOptions,
 	createAbortedAssistantStream,
 	createFailureMessage,
@@ -1622,7 +1621,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		const hook = this.policy.nextAction;
 		if (!hook) return { action: cloneNextAction(suggested), policyOverride: false };
 		// Clone a synchronous result before yielding, so later mutation by the host cannot leak in.
-		const pending = hook(cloneNextActionContext(context, suggested), run.signal);
+		const pending = hook({ ...context, defaultAction: suggested }, run.signal);
 		const result = pending instanceof Promise ? await pending : pending;
 		return result === undefined
 			? { action: cloneNextAction(suggested), policyOverride: false }
@@ -2000,7 +1999,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 								attemptId: `conversation-request:${this.createId()}`,
 								basisOrdinal: state.ordinal,
 							},
-							{ ...admitted, messages: structuredClone(admitted.messages) },
+							admitted,
 							signal,
 						);
 						if (signal?.aborted) return createAbortedAssistantStream(admittedModel);
