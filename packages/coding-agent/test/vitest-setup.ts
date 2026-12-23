@@ -12,3 +12,10 @@ vi.waitFor = (callback, options) =>
 	waitFor(callback, typeof options === "number" ? options : { timeout: WAIT_TIMEOUT_MS, ...options });
 vi.waitUntil = (callback, options) =>
 	waitUntil(callback, typeof options === "number" ? options : { timeout: WAIT_TIMEOUT_MS, ...options });
+
+/**
+ * How long a hook gets when it does not say: as long as a test, from `testTimeout` in vitest.config.ts. Many hooks stop
+ * a daemon and its workers, which can take a busy machine longer than vitest's ten seconds. Keep this below the 60 s a
+ * stopping worker gives a running turn (`WORKER_TURN_CAP_MS`), so that a worker which waits those out fails its test.
+ */
+vi.setConfig({ hookTimeout: 30_000 });
