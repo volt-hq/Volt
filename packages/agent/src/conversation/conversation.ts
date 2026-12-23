@@ -1434,7 +1434,7 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				? {}
 				: {
 						transformContext: async (messages: AgentMessage[], signal?: AbortSignal) =>
-							await transformContext(cloneAgentMessages(messages), signal),
+							await transformContext(messages, signal),
 					}),
 			toolCallOrigin: (toolCallIndex) => {
 				const assistantEntryId = run.lastAssistantEntryId;

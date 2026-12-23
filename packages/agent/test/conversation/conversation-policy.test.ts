@@ -195,8 +195,11 @@ describe("Conversation next-action policy", () => {
 
 	it("decides and admits every request of a turn without copying a saved message", async () => {
 		const nextAction = vi.fn(() => undefined);
+		const transformContext = vi.fn((messages: AgentMessage[]) => messages);
 		const requestBoundary = vi.fn(async () => undefined);
-		const { conversation, faux } = await openConversation({ policy: { nextAction, requestBoundary } });
+		const { conversation, faux } = await openConversation({
+			policy: { nextAction, transformContext, requestBoundary },
+		});
 		const saved: AgentMessage[] = [
 			{ role: "user", content: "saved question", timestamp: 1 },
 			fauxAssistantMessage("saved answer", { timestamp: 2 }),
@@ -219,6 +222,7 @@ describe("Conversation next-action policy", () => {
 
 		expect(faux.state.callCount).toBe(4);
 		expect(nextAction).toHaveBeenCalledTimes(5);
+		expect(transformContext).toHaveBeenCalledTimes(4);
 		expect(requestBoundary).toHaveBeenCalledTimes(4);
 		expect(copied).toEqual([]);
 	});

@@ -245,7 +245,10 @@ export interface ConversationPreparedDelivery {
  * that turn with an error assistant message.
  */
 export interface ConversationPolicy {
-	/** Rewrites the branch messages before conversion for each request. */
+	/**
+	 * Returns the messages to convert for each request, in place of the branch messages. The array is the
+	 * turn's own and shares its messages with the log: copy what you edit.
+	 */
 	readonly transformContext?: (
 		messages: AgentMessage[],
 		signal?: AbortSignal,
