@@ -480,4 +480,38 @@ Run on macOS with Node 26.4.0.
 
 Not verified: the deployed Firebase function, which keeps the `semver` it was deployed with until it is deployed again. Reachability was read from the code for [#1473](https://github.com/volt-hq/Volt/issues/1473) and not tested.
 
+## Recheck 2026-12-23
+
+Done because the [2026-12-23 scheduled run](https://github.com/volt-hq/Volt/actions/runs/51364344137) failed with new findings, on `03ea627c9`. **No graph reports an advisory after it.** No deployment or publication was performed.
+
+### Updates taken
+
+| Package | Before | After | Graphs | Advisories no longer reported |
+| --- | --- | --- | --- | --- |
+| `domutils` (through `htmlparser2`) | 4.0.2 | 4.1.2 | root, shrinkwrap | [GHSA-42h4-gpjh-8xhf](https://github.com/advisories/GHSA-42h4-gpjh-8xhf), [GHSA-67qx-9g9r-35qr](https://github.com/advisories/GHSA-67qx-9g9r-35qr), [GHSA-qx47-vpjg-465w](https://github.com/advisories/GHSA-qx47-vpjg-465w), [GHSA-f3vc-4w2g-4762](https://github.com/advisories/GHSA-f3vc-4w2g-4762), [GHSA-5pwf-qwq7-cwxj](https://github.com/advisories/GHSA-5pwf-qwq7-cwxj), [GHSA-pvqx-4ghw-x6gp](https://github.com/advisories/GHSA-pvqx-4ghw-x6gp) |
+| `domutils` (through `svgo`, by a new parent-scoped override of `css-select` 6.0.0 → 7.0.0) | 3.2.2 | 4.1.2 | site | the same six |
+| `hono` (through `@modelcontextprotocol/sdk`) | 4.13.23 | 4.13.27 | root, shrinkwrap | [GHSA-fchq-xxfc-3c5m](https://github.com/advisories/GHSA-fchq-xxfc-3c5m) |
+| `postcss-selector-parser` (through `postcss-nested`) | 6.1.5 | 6.1.6 | site | [GHSA-67xj-gfww-g738](https://github.com/advisories/GHSA-67xj-gfww-g738) |
+
+- **The released v0.9.5 ships `domutils` 4.0.2 and `hono` 4.13.23.** No way to reach either fault through Volt was found by reading the code: `web-fetch.ts` uses only the `Parser` of `htmlparser2`, which does not call `domutils`, and the `hono` advisory is about its AWS Lambda adapters. The fix reaches users with the next release.
+- **The `css-select` override is temporary.** No `domutils` 3.x is patched, and `svgo` 4.1.0, the latest release, needs `css-select ^6`. Version 7 is the one made for `css-what` 8, which is overridden already. Drop both when `svgo` moves to them.
+- **`hono` 4.13.28 was a day old,** and `min-release-age=2` holds it back. The advisory does not need it.
+- **What else moves:** `dom-serializer` to 3.2.0 and `entities` 9.0.0 with `domutils` in every graph. In the site also `domhandler` 6.0.1, `domelementtype` 3.0.0, and `boolbase` 2.0.0 and `nth-check` 3.0.1 under `css-select`; `cssesc` is gone. No package is new to a graph's names, and none has an install script.
+
+### Go
+
+The run reported six advisories in the standard library of Go 1.27.4 for the relay credential broker, all fixed in 1.27.5. The image has been built with 1.27.5 since the recheck above. The audit asked for `1.27.x` and got the release the runner had. It now reads the version from the broker's `Dockerfile`, so it scans what ships.
+
+### Verification
+
+Run on macOS with Node 26.4.0 and npm 11.17.0.
+
+- `node scripts/audit-dependencies.mjs`: all eight graphs `ok`. Before, root, shrinkwrap and site had findings.
+- `node scripts/audit-go-dependencies.mjs` with Go 1.27.5: **212 modules, 0 advisories**.
+- `node scripts/generate-coding-agent-shrinkwrap.mjs`, then `--check`: passed, **278 packages, including 11 platform entries**.
+- The 80 `coding-agent` test files that name `web_fetch` or MCP: **1,592** tests passed.
+- Site: `npm ci --ignore-scripts`, `npm run build` (44 pages, 12 tests) and `npm run check` passed. The built site is byte-for-byte the one built before the update.
+- The site does not turn on `svgo`, so it was also run directly. Before and after, it gave the same output for 3 SVG files and 18 style selectors under 3 configurations each.
+- `npm run check` and `npm run check:release-security`: passed.
+
 Recheck when the scheduled audit fails. It has no known findings left, so a failure now means a new one.
