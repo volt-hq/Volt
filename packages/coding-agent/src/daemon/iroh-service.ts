@@ -2866,12 +2866,12 @@ class IrohDaemonService {
 				return;
 			}
 			// Everything after this boundary is native/publication work. Quiesce may
-			// now close core state without waiting for bind/online transport tails;
-			// dispose owns and bounds those tasks instead.
+			// now close core state without waiting for native transport tails: dispose
+			// owns and bounds the bind and close work. Nothing waits for online(), which
+			// may never settle, even after the endpoint closes.
 			releaseStartupAdmission();
 			if (this.relayMode !== "disabled" && !isManagedRelayEndpoint) {
 				const onlineTask = Promise.resolve(endpoint.online());
-				this.trackNativeLifecycleTask(onlineTask);
 				const online = await waitUntilAdmissionCancelled(
 					onlineTask.then(() => true),
 					startupAdmission.signal,
@@ -2914,18 +2914,6 @@ class IrohDaemonService {
 			this.ensureRelayRecoveryMonitor();
 			this.startManagedRelayCredentialExchange();
 			this.scheduleManagedRelayCredentialRefresh();
-			if (this.relayMode !== "disabled" && isManagedRelayEndpoint) {
-				const publishedEndpoint = endpoint;
-				const onlineTask = Promise.resolve().then(() => publishedEndpoint.online());
-				this.trackNativeLifecycleTask(
-					onlineTask.catch((error: unknown) => {
-						if (!this.admission.isOpen) return;
-						this.log("warn", "Iroh endpoint initial online wait failed before managed relay activation", {
-							error: error instanceof Error ? error.message : String(error),
-						});
-					}),
-				);
-			}
 			this.remoteTransport = {
 				state: "ready",
 				...(this.wrapperVersion === undefined ? {} : { wrapperVersion: this.wrapperVersion }),
@@ -5678,11 +5666,16 @@ class IrohDaemonService {
 				}
 				let opened: Awaited<ReturnType<ReviewFindingsChats["open"]>>;
 				try {
-					opened = await this.findingsChats.open(connection.connectionId, authorization, {
-						runId: request.runId,
-						sourceSessionId: request.source.sessionId,
-						sourceSessionGeneration: request.source.sessionGeneration,
-					});
+					opened = await this.findingsChats.open(
+						connection.connectionId,
+						authorization,
+						{
+							runId: request.runId,
+							sourceSessionId: request.source.sessionId,
+							sourceSessionGeneration: request.source.sessionGeneration,
+						},
+						request.replaces,
+					);
 				} catch {
 					return refuse("failed", "the findings chat could not be recorded");
 				}

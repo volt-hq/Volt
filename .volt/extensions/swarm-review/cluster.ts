@@ -169,6 +169,7 @@ export async function clusterWave(
 	try {
 		await runPass(setup, {
 			label: `Swarm review clustering (wave ${wave})`,
+			phase: "discovery",
 			model: setup.workerModel,
 			thinking: "low",
 			systemPrompt: CLUSTER_SYSTEM_PROMPT,

@@ -2639,6 +2639,7 @@ export class InteractiveMode {
 					? (live?.progress?.text ?? item.progress?.text)
 					: (item.error ?? item.result?.summary);
 			const detail = live?.detail ?? item.detail;
+			// This may start a read, so whether one is under way is asked after it.
 			const output = this.work.newestOutput(view);
 			return {
 				workId: item.workId,
@@ -2650,6 +2651,7 @@ export class InteractiveMode {
 				...(text === undefined ? {} : { text }),
 				...(detail === undefined ? {} : { detail }),
 				...(output ? { output } : {}),
+				...(this.work.readingOutput(item.workId) ? { reading: true } : {}),
 			};
 		});
 	}

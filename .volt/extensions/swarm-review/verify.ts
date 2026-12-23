@@ -228,6 +228,7 @@ export async function verifyClusters(setup: SwarmSetup, state: SwarmState): Prom
 			const checkout = privateCheckout?.path ?? target.checkout;
 			await runPass(setup, {
 				label: `Swarm review verifier ${cluster.id}.${slot + 1}`,
+				phase: "verification",
 				model: setup.verifierModel,
 				thinking: options.verifierThinking,
 				systemPrompt,

@@ -413,13 +413,12 @@ export class SessionTurnPolicy {
 		return this.host.tools().registeredEntry(toolName)?.extensionId !== undefined;
 	}
 
-	/** The registered turn policies' next-action policies. */
+	/** The registered turn policies' next-action policies; a policy without one costs no copy of the context. */
 	private *nextActionPolicies(): Generator<NextActionPolicy> {
 		for (const registration of this.workToolPolicies) {
-			yield (context, signal) => {
-				const snapshot = registration.policy;
-				return withoutExtensionServices(() => snapshot.nextAction?.(context, signal));
-			};
+			const snapshot = registration.policy;
+			if (!snapshot.nextAction) continue;
+			yield (context, signal) => withoutExtensionServices(() => snapshot.nextAction?.(context, signal));
 		}
 	}
 

@@ -243,6 +243,7 @@ const REQUESTS: ByType<ControlRequest> = {
 		relayId: "rl-1",
 		runId: "review:one",
 		source: { sessionId: "s-1", sessionGeneration: "gen-1" },
+		replaces: "s-2",
 	},
 	worker_findings_chat_commit: {
 		type: "worker_findings_chat_commit",
@@ -408,6 +409,7 @@ const INVALID_REQUESTS: { [K in ControlRequest["type"]]?: Array<Record<string, u
 		{ runId: "r".repeat(257) },
 		{ source: { sessionId: "s-1" } },
 		{ source: { sessionId: "s 1", sessionGeneration: "gen-1" } },
+		{ replaces: "s 1" },
 		{ relayId: undefined },
 	],
 	worker_findings_chat_commit: [{ leaseId: "l".repeat(65) }, { sessionGeneration: "" }],

@@ -753,6 +753,10 @@ export async function runInProcess(parsed: Args, appMode: AppMode, context: Star
 				settingsManager,
 			);
 			diagnostics.push(...sessionOptionDiagnostics);
+			// Text output is only the reply's text: the user would not see an image the model shows.
+			if (appMode === "print") {
+				sessionOptions.excludeTools = [...(sessionOptions.excludeTools ?? []), "display_image"];
+			}
 
 			if (parsed.apiKey) {
 				if (!sessionOptions.model) {
