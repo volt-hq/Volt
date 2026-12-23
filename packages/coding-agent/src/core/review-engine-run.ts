@@ -5,7 +5,8 @@
  * incomplete with the result the engine submitted, failed when the engine threw or submitted nothing, and
  * cancelled when the work was. A review that follows an earlier run first has the host decide the earlier
  * findings the engine left undecided, so every engine's rounds converge as the built-in pipeline's do. The record
- * carries what that pass used, never as a complete total: the host cannot see what the engine's own sessions used.
+ * carries what the engine's sessions reported and what that pass used. When the engine reported nothing, the pass is
+ * never given as a complete total: the host cannot see what an engine's sessions used unless they report it.
  * The host disposes the snapshot after the engine returns.
  */
 
@@ -164,6 +165,7 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 			target,
 			controls,
 			cwd: options.cwd,
+			accounting,
 			...(followUp === undefined
 				? {}
 				: {
@@ -195,11 +197,15 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 					output: (text) => work.output(text),
 				}),
 			);
+			// An engine may take an accounting failure for a session's own and go on: the host's pass must not start then.
+			accounting.assertHealthy();
 		} catch (error) {
 			failure = error instanceof Error ? error : new Error(String(error));
 		} finally {
 			run.end();
 		}
+		// Read before the host's own pass adds to it.
+		const engineReported = accounting.snapshot().attempts.length > 0;
 		try {
 			const pending = failure || work.signal.aborted ? undefined : run.pendingPreviousFindings();
 			let host: PreviousFindingDecisions | undefined;
@@ -244,10 +250,14 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 			let usage: ReviewUsageAccounting | undefined;
 			try {
 				// The host's pass answers `uncertain` when its accounting fails, so the failure shows only here.
-				accounting.assertHealthy();
-				const snapshot = accounting.snapshot();
-				// Not finished: that would claim the engine's own sessions used nothing.
-				if (snapshot.attempts.length > 0) usage = snapshot;
+				if (engineReported) {
+					usage = await accounting.finish();
+				} else {
+					accounting.assertHealthy();
+					const snapshot = accounting.snapshot();
+					// Not finished: that would claim the engine's own sessions used nothing.
+					if (snapshot.attempts.length > 0) usage = snapshot;
+				}
 			} catch (error) {
 				failure ??= error instanceof Error ? error : new Error(String(error));
 			}
