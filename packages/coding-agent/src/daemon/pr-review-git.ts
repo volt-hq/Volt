@@ -36,6 +36,8 @@ export const runPrReviewGit: WorktreeGitRunner = async (args, cwd, options = {})
 		let failed = false;
 		let settled = false;
 		const terminate = () => {
+			// Git prints on until the process list has been read: one stop is enough.
+			if (failed) return;
 			failed = true;
 			if (child.pid) void terminateProcessTree(child.pid);
 			else child.kill();

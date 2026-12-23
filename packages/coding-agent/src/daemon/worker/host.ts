@@ -130,8 +130,11 @@ export const WORKER_TURN_CAP_MS = 60_000;
 export const WORKER_LOCK_RETRY_MS = 75_000;
 /** Past the turn cap, how long closing the conversations may take before a stopping worker exits anyway. */
 const EXIT_DEADLINE_MARGIN_MS = 10_000;
-/** How long a worker that exits waits for the daemon to end its descendants (`worker_exit`). */
-const EXIT_ANSWER_TIMEOUT_MS = 5_000;
+/**
+ * How long a worker that exits waits for the daemon to end its descendants (`worker_exit`): longer than the daemon's
+ * two reads of the process list, of up to 5 s each, and the 200 ms between them.
+ */
+const EXIT_ANSWER_TIMEOUT_MS = 11_000;
 const LOCK_RETRY_FIRST_DELAY_MS = 50;
 const LOCK_RETRY_MAX_DELAY_MS = 2_000;
 

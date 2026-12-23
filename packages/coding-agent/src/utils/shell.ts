@@ -3,7 +3,7 @@ import { delimiter } from "node:path";
 import { type ChildProcess, spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
 import { conversationEnvironment } from "./conversation-environment.ts";
-import { descendantsIn, type ProcessTable, readProcessTableSync } from "./process-table.ts";
+import { descendantsIn, type ProcessTable, readProcessTable, readProcessTableSync } from "./process-table.ts";
 
 export interface ShellConfig {
 	shell: string;
@@ -179,15 +179,23 @@ export function untrackDetachedChildPid(pid: number): void {
 	trackedDetachedChildPids.delete(pid);
 }
 
+/**
+ * The processes whose stop still reads the process list, so that nothing has been signalled yet. An exit in that
+ * time kills their trees.
+ */
+const unsignalledStopPids = new Set<number>();
+let killsUnsignalledStopsOnExit = false;
+
+function killUnsignalledStops(): void {
+	killProcessTrees(unsignalledStopPids);
+	unsignalledStopPids.clear();
+}
+
+/** Kill the tracked children, and the commands whose stop has signalled nothing yet. */
 export function killTrackedDetachedChildren(): void {
-	// One process-table read shared across every tracked child: this runs from
-	// shutdown signal handlers, and a snapshot per child would multiply the
-	// blocking cost by the number of in-flight commands.
-	const table = readProcessTableSync();
-	for (const pid of trackedDetachedChildPids) {
-		killProcessTree(pid, table);
-	}
+	killProcessTrees(new Set([...trackedDetachedChildPids, ...unsignalledStopPids]));
 	trackedDetachedChildPids.clear();
+	unsignalledStopPids.clear();
 }
 
 /** Grace period between SIGTERM and SIGKILL when tearing down a process tree. */
@@ -232,22 +240,20 @@ function isProcessAlive(pid: number): boolean {
  * This must run BEFORE anything is killed: once an intermediate parent dies its
  * children are reparented to init and the ppid trail back to us is gone.
  *
- * One read of the whole table (`table`, or a fresh one) rather than a
- * `pgrep -P` per node: this runs on abort, timeout, and shutdown signal
- * handlers, and a per-node walk costs ~18ms each, which on a large build tree
- * blocks the event loop for seconds.
+ * Walks one read of the whole table rather than a `pgrep -P` per node: this
+ * runs on abort, timeout, and shutdown signal handlers, and a per-node walk
+ * costs ~18ms each, which on a large build tree takes seconds.
  */
-function collectDescendantPids(pid: number, table?: ProcessTable): number[] {
-	const processes = table ?? readProcessTableSync();
+function collectDescendantPids(pid: number, table: ProcessTable | undefined): number[] {
 	// No usable process table: fall back to group-only signalling, i.e. the
 	// behavior that predated the sweep.
-	if (!processes) return [];
+	if (!table) return [];
 	// Deliberately uncapped. A breadth-first cap truncates whole levels, which
 	// would drop exactly the deep escaped descendants the group kill cannot
 	// reach — the failure this sweep exists to prevent, reappearing on any tree
 	// large enough to hit the limit. `seen` bounds the walk to each pid once,
 	// and the table is already in memory, so the traversal is map lookups.
-	return descendantsIn(processes, [pid]);
+	return descendantsIn(table, [pid]);
 }
 
 function killWindowsTree(pid: number): void {
@@ -299,23 +305,37 @@ function signalProcessTree(pid: number, descendants: number[], signal: NodeJS.Si
 }
 
 /**
+ * Kill each process with its children, synchronously, from one read of the
+ * process table: a read can block for up to a second, also when it fails.
+ */
+function killProcessTrees(pids: Iterable<number>): void {
+	const roots = [...pids].filter(isSignalablePid);
+	if (roots.length === 0) return;
+	if (process.platform === "win32") {
+		for (const pid of roots) killWindowsTree(pid);
+		return;
+	}
+	const table = readProcessTableSync();
+	for (const pid of roots) signalProcessTree(pid, collectDescendantPids(pid, table), "SIGKILL");
+}
+
+/**
  * Kill a process and all its children (cross-platform), synchronously.
  *
  * Stays synchronous because shutdown signal handlers cannot await; use
  * {@link terminateProcessTree} anywhere a graceful stop can be awaited.
  */
-export function killProcessTree(pid: number, table?: ProcessTable): void {
-	if (!isSignalablePid(pid)) return;
-	if (process.platform === "win32") {
-		killWindowsTree(pid);
-		return;
-	}
-	signalProcessTree(pid, collectDescendantPids(pid, table), "SIGKILL");
+export function killProcessTree(pid: number): void {
+	killProcessTrees([pid]);
 }
 
 /**
  * Kill a process tree, giving it a brief chance to exit on SIGTERM first so it
  * can remove temp files and reap its own children before being force-killed.
+ *
+ * On macOS and Linux nothing is signalled yet when this returns its promise:
+ * the process table is read first, which can take seconds on a busy Mac. If
+ * this process exits meanwhile, the tree is killed then.
  */
 export async function terminateProcessTree(pid: number, isExited?: () => boolean): Promise<void> {
 	if (!isSignalablePid(pid)) return;
@@ -324,7 +344,15 @@ export async function terminateProcessTree(pid: number, isExited?: () => boolean
 		return;
 	}
 
-	const descendants = collectDescendantPids(pid);
+	if (!killsUnsignalledStopsOnExit) {
+		killsUnsignalledStopsOnExit = true;
+		process.on("exit", killUnsignalledStops);
+	}
+	unsignalledStopPids.add(pid);
+	const table = await readProcessTable();
+	unsignalledStopPids.delete(pid);
+	// Also when the process exited meanwhile: what it left running is still in its group or in the table.
+	const descendants = collectDescendantPids(pid, table);
 	signalProcessTree(pid, descendants, "SIGTERM");
 
 	await new Promise((resolve) => setTimeout(resolve, SIGKILL_ESCALATION_MS));
@@ -366,14 +394,14 @@ export async function stopChildProcess(child: ChildProcess): Promise<void> {
  */
 export async function terminateDescendants(pid: number): Promise<void> {
 	if (process.platform === "win32" || !isSignalablePid(pid)) return;
-	const descendants = collectDescendantPids(pid);
+	const descendants = collectDescendantPids(pid, await readProcessTable());
 	for (const descendant of descendants) signalPid(descendant, "SIGTERM");
 
 	await new Promise((resolve) => setTimeout(resolve, SIGKILL_ESCALATION_MS));
 
 	// Those still running, and whatever they and `pid` started meanwhile.
 	const remaining = new Set(descendants.filter(isProcessAlive));
-	const table = readProcessTableSync();
+	const table = await readProcessTable();
 	if (table) for (const descendant of descendantsIn(table, [pid, ...remaining])) remaining.add(descendant);
 	for (const descendant of remaining) signalPid(descendant, "SIGKILL");
 }
@@ -381,5 +409,5 @@ export async function terminateDescendants(pid: number): Promise<void> {
 /** End the processes still descended from `pid` at once (SIGKILL), for exits that cannot wait; never `pid`. */
 export function killDescendants(pid: number): void {
 	if (process.platform === "win32" || !isSignalablePid(pid)) return;
-	for (const descendant of collectDescendantPids(pid)) signalPid(descendant, "SIGKILL");
+	for (const descendant of collectDescendantPids(pid, readProcessTableSync())) signalPid(descendant, "SIGKILL");
 }
