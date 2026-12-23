@@ -1,10 +1,11 @@
 import type * as ChildProcess from "node:child_process";
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PROMPT_CACHE_AUDIT_DIRECTORY, PromptCacheAudit } from "../src/core/prompt-cache-audit.ts";
+import { readRecords } from "./utilities/prompt-cache-audit.ts";
 
 vi.mock("node:child_process", async (importOriginal) => ({
 	...(await importOriginal<typeof ChildProcess>()),
@@ -42,16 +43,6 @@ function agentDir(): string {
 	const directory = mkdtempSync(join(tmpdir(), "volt-cache-audit-"));
 	directories.push(directory);
 	return directory;
-}
-
-function readRecords(directory: string): Array<Record<string, unknown>> {
-	const auditDirectory = join(directory, PROMPT_CACHE_AUDIT_DIRECTORY);
-	return readdirSync(auditDirectory).flatMap((name) =>
-		readFileSync(join(auditDirectory, name), "utf8")
-			.trim()
-			.split("\n")
-			.map((line) => JSON.parse(line) as Record<string, unknown>),
-	);
 }
 
 describe("PromptCacheAudit", () => {

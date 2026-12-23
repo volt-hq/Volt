@@ -203,6 +203,18 @@ export type AgentSessionEvent =
 	 */
 	| { type: "work_directory_changed"; path: string; worktreeRoot?: string; worktreeId?: string }
 	| { type: "prompt_cache_changed"; promptCache: PromptCacheStatus | null }
+	| {
+			/**
+			 * The last `requests` requests read no more from the prompt cache while the context grew, and sent
+			 * `uncachedTokens` uncached. Emitted once per streak; `cacheRead` is the latest request's.
+			 */
+			type: "prompt_cache_flatline";
+			requests: number;
+			uncachedTokens: number;
+			cacheRead: number;
+			/** The latest request's continuation reason, on OpenAI Codex. */
+			continuationReason?: string;
+	  }
 	| { type: "fast_mode_changed"; enabled: boolean }
 	| {
 			type: "compaction_end";
