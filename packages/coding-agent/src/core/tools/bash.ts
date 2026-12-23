@@ -8,7 +8,7 @@ import { waitForChildProcess } from "../../utils/child-process.ts";
 import {
 	getShellConfig,
 	getShellEnv,
-	terminateProcessTree,
+	stopChildProcess,
 	trackDetachedChildPid,
 	untrackDetachedChildPid,
 } from "../../utils/shell.ts";
@@ -214,19 +214,13 @@ export function createLocalBashOperations(options?: { shellPath?: string }): Bas
 			const backgroundCleanup = createBackgroundCleanupReceipt();
 			let timedOut = false;
 			let timeoutHandle: NodeJS.Timeout | undefined;
-			// Lets the teardown skip its SIGKILL escalation once the shell is gone,
-			// so a recycled pid is never signalled.
-			let exited = false;
-			child.once("exit", () => {
-				exited = true;
-			});
 			// The wall timeout and an abort can both fire; without this guard each
 			// would run its own process-table sweep and signal rounds.
 			let tornDown = false;
 			const teardown = () => {
-				if (tornDown || exited || !child.pid) return;
+				if (tornDown) return;
 				tornDown = true;
-				const termination = terminateProcessTree(child.pid, () => exited);
+				const termination = stopChildProcess(child);
 				if (backgroundCleanup) backgroundCleanup.track(termination);
 				else void termination;
 			};

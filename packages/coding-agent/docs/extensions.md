@@ -2167,7 +2167,11 @@ const result = await volt.exec("git", ["status"], { signal: ctx.signal, timeout:
 // result.stdout, result.stderr, result.code, result.killed
 ```
 
-`code` is the command's exit code, or 128 plus the signal's number when a signal ended the command: 139 after a crash with SIGSEGV, for example. A command that `volt.exec` stopped with SIGTERM, at its `timeout` or through `signal`, has `killed: true` and normally `code: 143`.
+`code` is the command's exit code, or 128 plus the signal's number when a signal ended the command: 139 after a crash with SIGSEGV, for example.
+
+A stop, at `timeout` or through `signal`, ends the command and everything it started, and the result has `killed: true`. On macOS and Linux they get SIGTERM, and what still runs 200 ms later is killed: `code` is normally 143, or 137 for a command that ignored SIGTERM. On Windows they are ended at once, normally with `code: 1`. If the command's own process had already exited, the call only stops reading: the result keeps that exit code, and what the command left running is not ended.
+
+When `signal` is already cancelled, nothing starts, and the result has `code: 143`, `killed: true` and empty output. In an extension that runs in a [worker thread](#worker-threads), a call whose signal is cancelled, before or while the command runs, rejects with the signal's reason instead of returning a result.
 
 Each of `stdout` and `stderr` keeps at most `maxOutputBytes` bytes (default 10 MiB). Output past the limit is discarded while the command keeps running, and the result then has `stdoutTruncated: true` or `stderrTruncated: true`. Pass a larger `maxOutputBytes` for a command known to print more.
 
