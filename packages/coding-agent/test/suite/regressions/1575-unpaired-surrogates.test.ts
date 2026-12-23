@@ -227,7 +227,8 @@ describe("regression #1575: a phone can read every message about cut text", () =
 		writeFileSync(join(conversation.cwd, "long.txt"), `${"needle ".padEnd(499, "x")}${EMOJI} tail\n`);
 		conversation.session.setActiveToolsByName(["grep"]);
 		harness.faux.setResponses([
-			fauxAssistantMessage(fauxToolCall("grep", { pattern: "needle" }), { stopReason: "toolUse" }),
+			// Only this file: the session store is in the same folder, and grep fails on its lock, unreadable on Windows.
+			fauxAssistantMessage(fauxToolCall("grep", { pattern: "needle", path: "long.txt" }), { stopReason: "toolUse" }),
 			fauxAssistantMessage("done"),
 		]);
 		const live = await connectClient(opened);
