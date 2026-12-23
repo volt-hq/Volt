@@ -312,15 +312,13 @@ function sanitizePathField(value: string, context: IrohRemoteOutboundSanitizerCo
 	const belowWorkspace = normalizeWorkspacePath(path, [context.workspacePath], context);
 	if (belowWorkspace) return belowWorkspace;
 	// `/workspace/../srv/repo` is no remote path: it climbs out of the remote workspace, and may reach a root.
-	if (
-		isRemoteWorkspacePath(value, context) &&
-		normalizeWorkspacePath(value, [context.remoteWorkspacePath.normalize("NFC")], context)
-	) {
+	if (isRemoteWorkspacePath(value, context) && normalizeWorkspacePath(value, [context.remoteWorkspacePath], context)) {
 		return value;
 	}
+	const otherRoots = context.roots.filter((root) => root !== context.workspacePath);
 	return (
 		hostFilePlaceholder(value) ??
-		normalizeWorkspacePath(path, context.roots, context) ??
+		normalizeWorkspacePath(path, otherRoots, context) ??
 		sanitizeRemoteText(value, context)
 	);
 }
@@ -370,13 +368,13 @@ function normalizeWorkspacePath(
 	context: IrohRemoteOutboundSanitizerContext,
 ): string | undefined {
 	// An escaped share path resolves to no share: it would be read against the drive or share the process runs in.
-	if (!isAbsolute(value) || /^\\{4}[^\\]+\\\\[^\\]/.test(value)) return undefined;
+	if (roots.length === 0 || !isAbsolute(value) || /^\\{4}[^\\]+\\\\[^\\]/.test(value)) return undefined;
 	const candidatePath = resolve(value).normalize("NFC");
 	for (const root of roots) {
-		const relativePath = relative(root, candidatePath);
+		const relativePath = relative(root.normalize("NFC"), candidatePath);
 		if (relativePath === "") return context.remoteWorkspacePath;
-		const names = relativePath.split(sep);
-		if (names[0] !== ".." && !isAbsolute(relativePath)) return [context.remoteWorkspacePath, ...names].join("/");
+		const isBelow = relativePath.split(sep, 1)[0] !== ".." && !isAbsolute(relativePath);
+		if (isBelow) return `${context.remoteWorkspacePath}/${relativePath.replaceAll(sep, "/")}`;
 	}
 	return undefined;
 }
@@ -718,23 +716,23 @@ function read(value: string, separators = false): Reading {
 		let end = at + 1;
 		while (value.charCodeAt(end) === BACKSLASH) end++;
 		const next = value.charAt(end);
-		const unicode = value.slice(end, end + 5).match(/^u([0-9a-f]{4})/i)?.[1];
-		const isEscape = unicode !== undefined || SHELL_SPECIAL.test(next);
-		const isPartial = /^(?:u[0-9a-f]{0,3})?$/i.test(value.slice(end, end + 5));
+		const isUnicode = !separators && /^u[0-9a-f]{4}$/i.test(value.slice(end, end + 5));
+		const isEscape = !separators && (isUnicode || SHELL_SPECIAL.test(next));
+		const isPartial = !separators && /^(?:u[0-9a-f]{0,3})?$/i.test(value.slice(end, end + 5));
 		if (isEscape || isPartial) ambiguous = windows;
-		if (isPartial && !separators) settle();
+		if (isPartial) settle();
 		let code = BACKSLASH;
 		let start = at;
 		if (next === "/") {
 			code = SLASH;
 			end++;
-		} else if (!windows || (isEscape && !separators)) {
+		} else if (!windows || isEscape) {
 			if (next === "") return end;
-			if (unicode !== undefined) {
+			if (isUnicode) {
 				// `Users\\\u00c9ric` in JSON: the first two are the text's.
 				start = end - escapeLength(end - at);
 				if (start > at) character(BACKSLASH, at, start);
-				code = Number.parseInt(unicode, 16);
+				code = Number.parseInt(value.slice(end + 1, end + 5), 16);
 				end += 5;
 			} else if (isEscape || next in CONTROLS) {
 				code = (CONTROLS[next] ?? next).charCodeAt(0);
@@ -749,9 +747,11 @@ function read(value: string, separators = false): Reading {
 		URL_CHARACTER.lastIndex = at;
 		PARTIAL_URL_CHARACTER.lastIndex = at;
 		const bytes = URL_CHARACTER.exec(value)?.[0] ?? "";
-		const decoded = Buffer.from(bytes.replace(/%(?:25)*(?=[0-9a-f]{2})/gi, ""), "hex").toString();
+		// One byte is the character's code. Text may be full of them, and a buffer for each takes far longer.
+		let text = bytes && String.fromCharCode(Number.parseInt(bytes.slice(-2), 16));
+		if (bytes.lastIndexOf("%") > 0) text = Buffer.from(bytes.replace(/%(?:25)*/g, ""), "hex").toString();
 		// What is no character in UTF-8 has this one in its place.
-		const text = decoded === "" || decoded.includes("\ufffd") ? "" : decoded;
+		if (text.includes("\ufffd")) text = "";
 		if ((text === "" || text === "%") && PARTIAL_URL_CHARACTER.test(value)) settle();
 		const end = at + (text === "" ? 1 : bytes.length);
 		for (const unit of (text || "%").split("")) character(unit.charCodeAt(0), at, end);
