@@ -28,7 +28,7 @@ import {
 } from "./spawn.ts";
 import { inspectVoltdStateFiles, regenerateInvalidVoltdState } from "./state.ts";
 
-const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS; // 60s drain cap + margin
+const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS;
 const STOP_SIGNAL_GRACE_TIMEOUT_MS = 5_000;
 const DEFAULT_LOG_TAIL_LINES = 200;
 

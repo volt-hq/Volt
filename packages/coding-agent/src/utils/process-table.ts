@@ -13,7 +13,7 @@ import { readdir, readFile } from "node:fs/promises";
 /** The limit of `readProcessTableSync`: it blocks the event loop, for exits that cannot wait. */
 const PS_SYNC_TIMEOUT_MS = 1000;
 /** The limit of `readProcessTable`: it blocks nothing, so it outlasts a `ps` that a busy machine slows down. */
-const PS_TIMEOUT_MS = 5000;
+export const PS_TIMEOUT_MS = 5000;
 const PS_ARGS = ["-Ao", "pid=,ppid=,stat="];
 /** Past its limit `ps` is killed: Node waits for it to exit, which one that ignores SIGTERM would never do. */
 const PS_OPTIONS = { encoding: "utf8", killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 } as const;

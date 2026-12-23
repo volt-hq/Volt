@@ -357,11 +357,13 @@ from a launcher that exits first. On macOS and Linux, start that launcher
 On macOS and Linux the process list comes from `/proc` (Linux) or `ps`
 (macOS).
 
-If the daemon itself dies in the moment between pausing a worker whose stop
-timed out and killing it, the worker stays paused. It still holds the worker
-gate, so every later daemon start waits 75 seconds and exits with code 7.
-`ps` shows the paused worker in state `T` (its log names its pid); kill it
-with `kill -KILL <pid>`.
+A daemon that exits between pausing a worker whose stop timed out and killing
+it, for example on a second signal, first kills the worker and what it can
+still find of its descendants. Only a daemon that is itself killed with
+SIGKILL, or crashes, in that moment leaves the worker paused. The worker then
+still holds the worker gate, so every later daemon start waits 75 seconds and
+exits with code 7. `ps` shows the paused worker in state `T` (its log names
+its pid); kill it with `kill -KILL <pid>`.
 
 ### Idle exit
 

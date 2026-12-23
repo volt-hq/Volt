@@ -15,7 +15,14 @@ const SPAWN_HEALTH_TIMEOUT_MS = 60_000;
 const SPAWN_HEALTH_POLL_MS = 100;
 const SPAWN_HEALTH_PROBE_TIMEOUT_MS = 500;
 const DAEMON_NODE_ARGS = ["--optimize-for-size"] as const;
-export const DAEMON_SHUTDOWN_TIMEOUT_MS = 75_000;
+/**
+ * How long a command waits for a daemon that stops, before it signals it: longer than all the daemon allows itself,
+ * which is 86 s for its workers (`WORKERS_STOP_TIMEOUT_MS`), then 5 s to dispose its extensions
+ * (`VOLTD_EXTENSION_DISPOSE_TIMEOUT_MS`). A signal that comes earlier cuts the kill of a stuck worker short. Not
+ * derived from those, which would load the daemon's modules into every command: `1616-stuck-worker-stop.test.ts`
+ * holds the order.
+ */
+export const DAEMON_SHUTDOWN_TIMEOUT_MS = 95_000;
 const DAEMON_EXIT_POLL_MS = 200;
 
 export type DaemonProbeState =

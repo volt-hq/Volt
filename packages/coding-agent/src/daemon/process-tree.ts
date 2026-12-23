@@ -12,7 +12,8 @@
  * and Linux the process's group, which also holds orphans of its plain children and misses its detached
  * descendants; on Windows its tree, walked from the held process, as every time it exits. The process also ends
  * its own descendants on the exits it performs (`endOwnDescendants`, `killOwnDescendants`,
- * `exitOnUncaughtError`): those are actions, never claims the daemon trusts.
+ * `exitOnUncaughtError`): those are actions, never claims the daemon trusts. A daemon that exits while it ends a
+ * process kills that process and what it can find of its tree first (`killEndingTrees`).
  *
  * macOS and Linux walk parent ids in the process table (`src/utils/process-table.ts`); a live process's id is
  * never reused, and an exited one that is not reaped yet (a zombie) has lost its children to reparenting.
@@ -22,11 +23,14 @@
  */
 
 import { loadWorkspaceFsNativeAddon, type NativeProcessTree } from "../core/workspace-fs/native-loader.ts";
-import { descendantsIn, type ProcessTable, readProcessTable } from "../utils/process-table.ts";
+import { descendantsIn, type ProcessTable, PS_TIMEOUT_MS, readProcessTable } from "../utils/process-table.ts";
 import { killDescendants, terminateDescendants } from "../utils/shell.ts";
 
 /** Grace period between SIGTERM and SIGKILL when the daemon ends a tree. */
 const SIGKILL_ESCALATION_MS = 200;
+
+/** The longest the daemon takes to end a tree: two reads of the process list, the grace period between, and margin. */
+export const TREE_SWEEP_TIMEOUT_MS = 2 * PS_TIMEOUT_MS + SIGKILL_ESCALATION_MS + 800;
 
 /** Hold process `pid` on Windows; undefined when it cannot be held (it is gone, or the addon is unavailable). */
 function holdWindowsTree(pid: number): NativeProcessTree | undefined {
@@ -130,21 +134,27 @@ const systemEnvironment: TreeSweepEnvironment = {
  * `isRootExited` (whether its exit was observed, after which its id may be reused) stayed false. A root that died
  * meanwhile, or had died already (a zombie, its exit not yet observed), had its children reparented out of the
  * walk's reach. Without a first read, nothing is signalled.
+ *
+ * `remaining` holds the descendants found and not yet known to have ended, for a caller whose exit interrupts the
+ * sweep: one that ignored SIGTERM is out of the walk's reach once its parent ended.
  */
 export async function sweepProcessTree(
 	root: number,
 	isRootExited: () => boolean,
 	freeze: boolean,
 	environment: TreeSweepEnvironment = systemEnvironment,
+	remaining: Set<number> = new Set(),
 ): Promise<boolean> {
 	if (isRootExited()) return false;
 	if (freeze) environment.signal(root, "SIGSTOP");
 	const first = await environment.readProcessTable();
 	if (first === undefined || isRootExited() || !first.runs(root)) return false;
-	const descendants = descendantsIn(first, [root]);
-	for (const pid of descendants) environment.signal(pid, "SIGTERM");
+	for (const pid of descendantsIn(first, [root])) {
+		remaining.add(pid);
+		environment.signal(pid, "SIGTERM");
+	}
 	await environment.wait(SIGKILL_ESCALATION_MS);
-	const remaining = new Set(descendants.filter((pid) => environment.isAlive(pid)));
+	for (const pid of remaining) if (!environment.isAlive(pid)) remaining.delete(pid);
 	const second = await environment.readProcessTable();
 	const rootRuns = second !== undefined && !isRootExited() && second.runs(root);
 	if (second) {
@@ -152,6 +162,27 @@ export async function sweepProcessTree(
 	}
 	for (const pid of remaining) environment.signal(pid, "SIGKILL");
 	return rootRuns;
+}
+
+/** A tree that {@link ProcessTreeHold.end} is ending: its root is stopped (SIGSTOP), and not killed yet. */
+interface EndingTree {
+	readonly root: number;
+	readonly isRootExited: () => boolean;
+	/** The descendants its sweep found and has not ended yet. */
+	readonly remaining: Set<number>;
+}
+
+const endingTrees = new Set<EndingTree>();
+let killsEndingTreesOnExit = false;
+
+/**
+ * This process exits while it ends trees: kill what is left of them now, from one read of the process list, and
+ * their roots also when it cannot be read. A root left stopped would never run again, nor exit.
+ */
+function killEndingTrees(): void {
+	const pids = [...endingTrees].flatMap((tree) => (tree.isRootExited() ? [] : [tree.root, ...tree.remaining]));
+	killDescendants(...pids);
+	for (const pid of pids) systemEnvironment.signal(pid, "SIGKILL");
 }
 
 /**
@@ -196,16 +227,23 @@ export class ProcessTreeHold {
 	 * End the process and its descendants (a forced stop that timed out, an inventory's stop). On macOS and Linux
 	 * the process is stopped (SIGSTOP), so that it starts nothing meanwhile, its descendants are ended as
 	 * {@link endDescendants} ends them, and the process is killed. On Windows the process is terminated first and
-	 * its exit ends its descendants ({@link exited}): the hold keeps its id, so its tree is still walked. Does
-	 * nothing once called.
+	 * its exit ends its descendants ({@link exited}): the hold keeps its id, so its tree is still walked. If the
+	 * daemon exits meanwhile, it kills the process and its descendants then. Does nothing once called.
 	 */
 	end(): Promise<void> {
 		this.ending ??= (async () => {
+			const tree: EndingTree = { root: this.pid, isRootExited: this.isExited, remaining: new Set() };
 			if (process.platform !== "win32") {
-				this.swept = await sweepProcessTree(this.pid, this.isExited, true, this.environment);
+				if (!killsEndingTreesOnExit) {
+					killsEndingTreesOnExit = true;
+					process.on("exit", killEndingTrees);
+				}
+				endingTrees.add(tree);
+				this.swept = await sweepProcessTree(this.pid, this.isExited, true, this.environment, tree.remaining);
 			}
 			// Its id is its own until its exit is observed: Node reaps it then, and on Windows the hold keeps it.
 			if (!this.isExited()) this.environment.signal(this.pid, "SIGKILL");
+			endingTrees.delete(tree);
 		})();
 		return this.ending;
 	}

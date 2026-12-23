@@ -222,7 +222,9 @@ TUI streams go through the daemon relay rather than to a socket the worker expos
 >
 > Extension inventory processes ([daemon.md](daemon.md#extension-inventories)) follow the same rule. The daemon's stop, once the answer is in or the evaluation is stopped, is step 2. Every exit the inventory performs by itself (past its deadline, on a bad request, on an uncaught error, or by an extension's `process.exit`) is followed by step 3; the inventory ends its own descendants first when it can.
 >
-> Known gap: if the daemon dies between stopping a process in step 2 and killing it (200 ms and two reads of the process list), the process stays stopped. Its process group is orphaned from the start (it leads a session of its own), so the kernel never resumes it. A stopped worker keeps its share of the worker gate, and every later daemon start waits 75 s for the gate and exits with code 7 until the worker is killed (`ps` shows it in state `T`). Step 1 never stops the worker, so this window opens only on a forced stop that timed out, or on an inventory's stop (an inventory holds no share of the gate).
+> A daemon that exits between stopping a process in step 2 and killing it (200 ms and two reads of the process list), on a second signal for example, first kills the process and what it can still find of its descendants, from one more read that blocks for at most 1 s; without that read it kills the process alone. The commands that stop a daemon wait longer than step 2 can take before they signal it.
+>
+> Known gap: if the daemon is itself killed with SIGKILL, or crashes, in that time, the process stays stopped. Its process group is orphaned from the start (it leads a session of its own), so the kernel never resumes it. A stopped worker keeps its share of the worker gate, and every later daemon start waits 75 s for the gate and exits with code 7 until the worker is killed (`ps` shows it in state `T`). Step 1 never stops the worker, so this window opens only on a forced stop that timed out, or on an inventory's stop (an inventory holds no share of the gate).
 >
 > | | macOS and Linux | Windows |
 > |---|---|---|

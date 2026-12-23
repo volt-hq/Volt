@@ -406,8 +406,13 @@ export async function terminateDescendants(pid: number): Promise<void> {
 	for (const descendant of remaining) signalPid(descendant, "SIGKILL");
 }
 
-/** End the processes still descended from `pid` at once (SIGKILL), for exits that cannot wait; never `pid`. */
-export function killDescendants(pid: number): void {
-	if (process.platform === "win32" || !isSignalablePid(pid)) return;
-	for (const descendant of collectDescendantPids(pid, readProcessTableSync())) signalPid(descendant, "SIGKILL");
+/**
+ * End the processes still descended from `pids` at once (SIGKILL), for exits that cannot wait; never one of `pids`.
+ * One read of the process table serves them all: it can block for up to a second.
+ */
+export function killDescendants(...pids: number[]): void {
+	const roots = pids.filter(isSignalablePid);
+	if (process.platform === "win32" || roots.length === 0) return;
+	const table = readProcessTableSync();
+	if (table) for (const descendant of descendantsIn(table, roots)) signalPid(descendant, "SIGKILL");
 }
