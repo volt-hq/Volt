@@ -281,7 +281,7 @@ Every stream a paired device opens is served on the remote profile, chosen by th
 
 | Capability | Intents | Queries |
 |---|---|---|
-| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `issues`, `repositories`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.files`, `review.general`, `review.result`, `review.runs` |
+| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `issues`, `repositories`, `review_refs`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.files`, `review.general`, `review.result`, `review.runs` |
 | `conversation.control.v1` | `prompt`, `steer`, `follow_up`, `abort`, `set_fast_mode`, `set_agent_mode`, `plan_execute`, `plan_change`, `plan_discard`, `discard_client_input`, `new_session`, `switch_session`, `cancel_work`, `set_auto_compaction`, `set_compaction_threshold`, `review`, `review_rerun`, `review_open_session`, `review_open_findings_chat`, `open_work`, `resume_work`, `review_acknowledge`, `review_record_finding_outcome`, `review_publish`, `review_start_discussions`, `review_reset_discussion`, and the dynamic `extension.command.*` (only commands registered `remoteSafe: true`), `extension.intent.*` (only intents registered `remote: true`, with the capabilities they `require`), `prompt.template.*`, and `skill.*` intents | `editor_completions` (only completion providers registered `remote: true`) |
 | `model.select.v1` | `set_model`, `set_thinking_level` (the bound session only) | `models`, `agent_options` |
 | `model.select.v1` + `host.manage.v1` | `set_default_model`, `set_default_thinking_level` (host defaults) | |
@@ -318,7 +318,7 @@ A workspace stream (hello `workspaceDiscovery` or `workspaceManagement`) is a pr
 | `workspaceDiscovery: list_sessions` | `sessions` query |
 | `workspaceDiscovery: agent_options` | `agent_options` query (`agent_options.v1`) |
 | `workspaceDiscovery: session_contexts` | `session_contexts{sessionIds}` query |
-| `workspaceDiscovery: review` | `pr_review`, `pull_requests`, `issues` and `repositories` queries |
+| `workspaceDiscovery: review` | `pr_review`, `pull_requests`, `issues`, `repositories` and `review_refs` queries |
 | `workspaceDiscovery: extensions` | `extension_inventory{worktreeId?}` query |
 | `workspaceManagement: unregister_workspace` | `unregister_workspace{workspaceName}` intent |
 | `workspaceManagement: list_workspace_directories` | `workspace_directories{path?}` query |
@@ -637,6 +637,51 @@ issues turned off), `issue_list_not_authenticated` (the host's GitHub CLI is
 not signed in), or `issue_list_failed`. A host that predates the query answers
 `unavailable` without `reason.retryAfterMs`, or `unknown_query`, as an older
 host does for `pull_requests`.
+
+## Listing a checkout's base branches and commits
+
+To let the user choose the base of a branch review, or the commit of a commit
+review, before a conversation exists, run the `review_refs` query on the same
+`workspaceDiscovery:{"purpose":"review"}` stream. It takes the optional
+`workingDirectory` or `sourceWorktreeId` of `pull_requests` (both together are
+`invalid_input`) and reads the directory a conversation opened there would run
+in: the workspace root, the folder, or the worktree's checkout.
+
+```json
+{"type":"query","queryId":"refs-1","query":"review_refs","params":{"workingDirectory":"api"}}
+{"type":"result","queryId":"refs-1","data":{"workspaceName":"projects","baseBranches":["main","develop","origin/release/2026.12"],"commits":[{"sha":"1f0c9ab","subject":"Fix the login redirect","date":"2 hours ago"},{"sha":"77d2e01","subject":"Add the login page","date":"3 days ago"}],"truncated":false}}
+```
+
+`baseBranches` holds what the `review` intent's `base` completions list for an
+empty prefix in a conversation there, in the same order: `main` or `master`
+first, and a branch that is both local and on its remote listed once. Pass one
+as `review`'s `base`. At most 50 are listed; `truncated` is true when there are
+more. A name the completions leave out (longer than 80 characters, or one that
+reads as a path) is left out here too and does not set `truncated`, so keep
+free text beside the list. The branches come from the checkout's own refs: the
+host fetches nothing, needs no remote, and creates no conversation. Listing
+requires `conversation.observe.v1`.
+
+`commits` holds what the `review` intent's `ref` completions list there: the
+checkout's 30 most recent commits, newest first. Pass a `sha`, which is
+abbreviated, as `review`'s `ref`. `subject` and `date` (Git's relative text)
+are for display: at most 80 characters, with paths redacted, and `subject` is
+absent when the commit has none. Older commits do not set `truncated`, which
+speaks of branches only.
+
+Reading commits takes what starting a review takes: `conversation.control.v1`,
+in a project the host trusts. Trust is decided for the project a conversation
+there would load, as `extension_inventory`'s `projectTrusted` is: the workspace
+root for the root and any folder of it, and for a worktree its checkout, or the
+repository it was made from once it has held a pull request review. When either
+is missing, the host reads no commits and `commits` is empty. It is also empty
+before a repository's first commit and outside Git. The answer does not say
+which, so keep free text beside this list too.
+
+A folder outside Git answers empty lists. Any other failure (an unknown
+worktree, one whose checkout is gone, an invalid folder, or a repository Git
+cannot read) is `query_error{code:"failed"}` with the message
+`review_refs_failed`.
 
 ## Merging a pull request
 

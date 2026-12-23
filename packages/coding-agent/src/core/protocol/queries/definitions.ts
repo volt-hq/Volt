@@ -25,9 +25,9 @@ import type { WorkOutput } from "../../work/registry.ts";
 import { targetOf } from "../intents/conversation.ts";
 import { mcpManagerOf, workspaceService } from "../intents/host.ts";
 import { intentRegistry } from "../intents/index.ts";
-import { runReviewDiscussion } from "../intents/review.ts";
+import { listReviewRefs, runReviewDiscussion } from "../intents/review.ts";
 import { intentStateOf } from "../intents/state.ts";
-import { type IntentContext, missingCapability } from "../intents/types.ts";
+import { type IntentContext, missingCapability, WorkspaceIntentError } from "../intents/types.ts";
 import { conversationInfoQuery, resourcesQuery, toolsQuery } from "./conversation.ts";
 import {
 	editorCompletionsQuery,
@@ -510,6 +510,23 @@ export const repositoriesQuery = defineQuery({
 	run: (ctx) => workspaceService(ctx, "listRepositories").operation(),
 });
 
+/** What the `review` intent's `base` and `ref` completions list at a checkout, before a conversation exists there. */
+export const reviewRefsQuery = defineQuery({
+	name: "review_refs",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	async run(ctx, params) {
+		const { name, operation } = workspaceService(ctx, "reviewSource");
+		try {
+			return { workspaceName: name, ...(await listReviewRefs(await operation(params), ctx.profile)) };
+		} catch {
+			// The client sees a stable code: what failed can name host paths.
+			throw new WorkspaceIntentError("review_refs_failed");
+		}
+	},
+});
+
 /** What a new conversation in the workspace would load, on hosts that evaluate it without one (the daemon). */
 export const extensionInventoryQuery = defineQuery({
 	name: "extension_inventory",
@@ -725,6 +742,7 @@ export const BUILTIN_QUERIES = {
 	pull_requests: pullRequestsQuery,
 	issues: issuesQuery,
 	repositories: repositoriesQuery,
+	review_refs: reviewRefsQuery,
 	extension_inventory: extensionInventoryQuery,
 	"mcp.capabilities": mcpCapabilitiesQuery,
 	"mcp.servers": mcpServersQuery,
