@@ -46,8 +46,6 @@ export interface VoltdStateFileV1 {
 	settings: {
 		/** Detached headless runtime retention TTL. */
 		detachedRuntimeTtlMs: number;
-		/** Tool allowlist applied ONLY to daemon-owned headless runtimes. */
-		allowTools: string[] | null;
 		/** Active daemon theme (theme_set); undefined falls back to the default theme. */
 		themeName?: string;
 		/** Push sanitized resolved theme tokens to capable phones (§9.5); OFF by default. */
@@ -211,7 +209,6 @@ export function createEmptyVoltdState(): VoltdStateFileV1 {
 		pairingSecretTombstones: [],
 		settings: {
 			detachedRuntimeTtlMs: DEFAULT_DETACHED_RUNTIME_TTL_MS,
-			allowTools: null,
 		},
 	};
 }
@@ -269,9 +266,6 @@ export function parseVoltdState(value: unknown): VoltdStateFileV1 {
 		settingsRecord.detachedRuntimeTtlMs > 0
 			? settingsRecord.detachedRuntimeTtlMs
 			: DEFAULT_DETACHED_RUNTIME_TTL_MS;
-	const allowTools = Array.isArray(settingsRecord.allowTools)
-		? settingsRecord.allowTools.filter((tool): tool is string => typeof tool === "string")
-		: null;
 	const themeName = typeof settingsRecord.themeName === "string" ? settingsRecord.themeName : undefined;
 	const themeTokenPush = settingsRecord.themeTokenPush === true;
 	const keepAwakeEnabled = settingsRecord.keepAwakeEnabled === true;
@@ -302,7 +296,6 @@ export function parseVoltdState(value: unknown): VoltdStateFileV1 {
 			: undefined;
 	return hostStateToVoltdState(hostState, {
 		detachedRuntimeTtlMs,
-		allowTools,
 		...(themeName === undefined ? {} : { themeName }),
 		...(themeTokenPush ? { themeTokenPush } : {}),
 		...(keepAwakeEnabled ? { keepAwakeEnabled } : {}),

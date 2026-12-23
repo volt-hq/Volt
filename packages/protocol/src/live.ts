@@ -41,7 +41,11 @@ import { RpcGitContextSchema } from "./git-context.ts";
 import { stringEnum } from "./helpers.ts";
 import { IntentAvailabilitySchema } from "./intents.ts";
 import { ToolPresentationPatchSchema, ToolPresentationSchema } from "./presentation.ts";
-import { RpcConversationIdentifierSchema, RpcEpochMillisecondsSchema } from "./primitives.ts";
+import {
+	RpcConversationIdentifierSchema,
+	RpcEpochMillisecondsSchema,
+	RpcSafeNonNegativeIntegerSchema,
+} from "./primitives.ts";
 import {
 	RpcActiveAgentRunSchema,
 	RpcActiveCompactionSchema,
@@ -442,7 +446,7 @@ export const LiveWorkValueSchema = Type.Object(
  * output so far: set when it starts and cleared once its `bashExecution` entry
  * commits; `output` grows by `append_lines` patches. It has an `exitCode` or
  * `cancelled` once the command ended, while its entry waits for the running
- * turn.
+ * turn, and the `durationMs` it ran for when the host ran it.
  */
 export const LiveBashValueSchema = Type.Object(
 	{
@@ -453,6 +457,7 @@ export const LiveBashValueSchema = Type.Object(
 		exitCode: Type.Optional(Type.Integer()),
 		cancelled: Type.Optional(Type.Boolean()),
 		truncated: Type.Optional(Type.Boolean()),
+		durationMs: Type.Optional(RpcSafeNonNegativeIntegerSchema),
 	},
 	closed,
 );

@@ -92,8 +92,8 @@ export const ControlWorkspaceStatusSchema = Type.Object(
 	{
 		name: Type.String(),
 		path: Type.String(),
-		/** Workspace-specific headless tool grant, when configured. */
-		allowedTools: Type.Optional(Type.Array(Type.String())),
+		/** Conversations phones open here get no tools: the stored workspace still had a tool list of its own. */
+		toolsBlocked: Type.Optional(Type.Literal(true)),
 		/** Local to this host: paired devices neither see nor reach it unless their grant names it (D17). */
 		localOnly: Type.Optional(Type.Literal(true)),
 	},
@@ -130,7 +130,7 @@ export const ControlClientStatusSchema = Type.Object(
 		label: Type.Optional(Type.String()),
 		pairedAtMs: RpcEpochMillisecondsSchema,
 		lastSeenAtMs: Type.Optional(RpcEpochMillisecondsSchema),
-		/** Resolved device grant, before workspace and daemon ceilings apply. */
+		/** Resolved device grant, before the daemon's remote policy and a workspace's blocked tools apply. */
 		allowedTools: Type.Array(Type.String()),
 		/** True when the device has no customized grant and tracks the daemon's current default. */
 		usesDefaultTools: Type.Boolean(),
@@ -157,8 +157,10 @@ export type ControlRevokedClientStatus = Static<typeof ControlRevokedClientStatu
 
 export const DaemonRemotePolicyStatusSchema = Type.Object(
 	{
-		/** Daemon-wide override; null delegates to workspace and device grants. */
-		allowTools: Type.Union([Type.Array(Type.String()), Type.Null()]),
+		/** Tool names taken away from conversations phones open, as `remote.denyTools` lists them. */
+		denyTools: Type.Array(Type.String()),
+		/** Setting paths of leftover `remote.allowTools`; any of them leaves conversations phones open no tools. */
+		toolsBlockedBy: Type.Array(Type.String()),
 		/** Retention window for idle, detached daemon-owned runtimes. */
 		detachedRuntimeTtlMs: Type.Number(),
 	},
@@ -510,7 +512,12 @@ export const WorkerSpawnSpecSchema = Type.Union([
 			session: SessionReferenceSchema,
 			/** Fixed for the worker's lifetime (D9). */
 			toolPolicy: Type.Object(
-				{ tools: Type.Array(Type.String()), allowUnlistedExtensionTools: Type.Boolean() },
+				{
+					tools: Type.Array(Type.String()),
+					allowUnlistedExtensionTools: Type.Boolean(),
+					/** Names taken away even where the wildcard would let an extension's tool through. */
+					denyTools: Type.Optional(Type.Array(Type.String())),
+				},
 				closed,
 			),
 			projectTrusted: Type.Boolean(),

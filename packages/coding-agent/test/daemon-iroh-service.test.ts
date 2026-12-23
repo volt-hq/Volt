@@ -1228,6 +1228,25 @@ describe.skipIf(!nativeAvailable)("voltd iroh service (loopback)", () => {
 		).fromString(payload.irohTicket);
 		const connection = await phone.connect(endpointTicket.endpointAddr(), ALPN);
 		expect(connection.remoteId().toString()).toBe(payload.nodeId);
+
+		// A later protocol version dials the same ALPN and is told what the host accepts; the secret stays unused.
+		const laterVersionStream = await connection.openBi();
+		await writeJsonLine(laterVersionStream, {
+			type: "volt_iroh_hello",
+			protocol: "volt/2",
+			workspace: "ws",
+			secret: payload.secret,
+			workspaceDiscovery: { purpose: "list_sessions" },
+		});
+		expect((await readJsonLine(laterVersionStream)).value).toEqual({
+			type: "volt_iroh_handshake",
+			success: false,
+			outcome: "protocol_mismatch",
+			hostNodeId: payload.nodeId,
+			supportedProtocols: ["volt/1"],
+			error: "unsupported protocol: volt/2",
+		});
+
 		const stream = await connection.openBi();
 		await writeJsonLine(stream, {
 			type: "volt_iroh_hello",

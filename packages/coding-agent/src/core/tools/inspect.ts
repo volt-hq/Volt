@@ -2,12 +2,7 @@ import { spawn } from "node:child_process";
 import type { AgentTool } from "@hansjm10/volt-agent-core";
 import { type Static, Type } from "typebox";
 import { waitForChildProcess } from "../../utils/child-process.ts";
-import {
-	getShellEnv,
-	terminateProcessTree,
-	trackDetachedChildPid,
-	untrackDetachedChildPid,
-} from "../../utils/shell.ts";
+import { getShellEnv, stopChildProcess, trackDetachedChildPid, untrackDetachedChildPid } from "../../utils/shell.ts";
 import type { ToolDefinition } from "../extensions/types.ts";
 import { outputLines, resultText, type ToolPresenter } from "../ui/presentation.ts";
 import { OutputAccumulator } from "./output-accumulator.ts";
@@ -745,16 +740,12 @@ export function createLocalInspectionOperations(): InspectionOperations {
 				windowsHide: true,
 			});
 			if (child.pid) trackDetachedChildPid(child.pid);
-			let exited = false;
 			let timedOut = false;
 			let tornDown = false;
-			child.once("exit", () => {
-				exited = true;
-			});
 			const teardown = () => {
-				if (tornDown || exited || !child.pid) return;
+				if (tornDown) return;
 				tornDown = true;
-				void terminateProcessTree(child.pid, () => exited);
+				void stopChildProcess(child);
 			};
 			const timeoutHandle = setTimeout(() => {
 				timedOut = true;

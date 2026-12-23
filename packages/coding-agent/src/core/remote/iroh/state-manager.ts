@@ -217,14 +217,10 @@ export class IrohRemoteHostStateManager {
 		return this.runExclusive(async () => cloneHostState(await this.loadUnlocked()));
 	}
 
-	async upsertWorkspace(
-		workspace: IrohRemoteWorkspace,
-		allowTools?: string,
-		visibility?: "shared",
-	): Promise<IrohRemoteWorkspace> {
+	async upsertWorkspace(workspace: IrohRemoteWorkspace, visibility?: "shared"): Promise<IrohRemoteWorkspace> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
-			const savedWorkspace = upsertIrohRemoteWorkspace(state, workspace, allowTools, visibility);
+			const savedWorkspace = upsertIrohRemoteWorkspace(state, workspace, visibility);
 			await this.saveUnlocked(state);
 			return cloneWorkspace(savedWorkspace);
 		});
@@ -1039,7 +1035,6 @@ function isAuthorizationCurrentInState(
 		client.allowedTools === authorization.client.allowedTools &&
 		isIrohRemoteClientAllowedForWorkspace(client, authorization.workspace.name, state.workspaces) &&
 		workspace?.path === authorization.workspace.path &&
-		workspace.allowedTools === authorization.workspace.allowedTools &&
 		workspaceGeneration === authorization.workspaceGeneration
 	);
 }

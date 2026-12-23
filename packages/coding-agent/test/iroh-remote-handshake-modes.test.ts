@@ -3,9 +3,11 @@ import { describe, expect, test } from "vitest";
 import type { IrohBytes, IrohRecvStreamLike } from "../src/core/protocol/transport/index.ts";
 import {
 	createEmptyIrohRemoteHostState,
+	createIrohRemoteHandshakeFailure,
 	createIrohRemoteHandshakeSuccess,
 	IROH_REMOTE_ALPN,
 	IROH_REMOTE_HOST_FEATURES,
+	IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES,
 	IROH_REMOTE_SESSION_RUNTIME_STATE_FEATURE,
 	type IrohRemoteHello,
 	IrohRemoteHostEngine,
@@ -244,6 +246,64 @@ describe("Iroh remote handshake stream modes", () => {
 		]) {
 			expect(() => parseIrohRemoteHandshakeResponseLine(invalid)).toThrow();
 		}
+	});
+
+	test("host engine refuses another protocol version with the versions it accepts and keeps the pairing secret", async () => {
+		const hostEngine = await createPairedHostEngine();
+		const hello = {
+			type: "volt_iroh_hello",
+			protocol: IROH_REMOTE_ALPN,
+			workspace: "volt",
+			secret: "secret",
+			clientLabel: "phone",
+			conversation: { target: "last" },
+		};
+		const { protocol: _protocol, ...helloWithoutProtocol } = hello;
+
+		for (const [refused, named] of [
+			[{ ...hello, protocol: "volt/2" }, "volt/2"],
+			// A later version's hello may share nothing else with this one.
+			[{ type: "volt_iroh_hello", protocol: "volt/2" }, "volt/2"],
+			[helloWithoutProtocol, "<missing>"],
+			[{ ...hello, protocol: 2 }, "<missing>"],
+			[{ ...hello, protocol: null }, "<missing>"],
+		] as const) {
+			const result = await readHandshakeForHello(hostEngine, refused);
+			expect(result.ok, JSON.stringify(refused)).toBe(false);
+			expect(result.response, JSON.stringify(refused)).toEqual({
+				type: "volt_iroh_handshake",
+				success: false,
+				outcome: "protocol_mismatch",
+				supportedProtocols: ["volt/1"],
+				hostNodeId: "host-node",
+				error: `unsupported protocol: ${named}`,
+			});
+			expect(parseIrohRemoteHandshakeResponseLine(JSON.stringify(result.response))).toEqual(result.response);
+		}
+
+		expect(await readHandshakeForHello(hostEngine, hello)).toMatchObject({
+			ok: true,
+			authorization: { paired: true },
+			response: { success: true },
+		});
+	});
+
+	test("only a protocol mismatch carries the supported protocols, and parsing keeps a later host's list", () => {
+		for (const outcome of [undefined, ...IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES]) {
+			expect(createIrohRemoteHandshakeFailure("refused", { outcome }).supportedProtocols, outcome).toEqual(
+				outcome === "protocol_mismatch" ? ["volt/1"] : undefined,
+			);
+		}
+
+		const laterHostFailure = {
+			type: "volt_iroh_handshake",
+			success: false,
+			outcome: "protocol_mismatch",
+			hostNodeId: "host-node",
+			supportedProtocols: ["volt/2", "volt/3"],
+			error: "unsupported protocol: volt/1",
+		};
+		expect(parseIrohRemoteHandshakeResponseLine(JSON.stringify(laterHostFailure))).toEqual(laterHostFailure);
 	});
 
 	test("host engine returns stable mode success and malformed-mode failure responses", async () => {

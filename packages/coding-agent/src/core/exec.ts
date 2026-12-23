@@ -3,6 +3,7 @@
  */
 
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
+import { stopChildProcess } from "../utils/shell.ts";
 
 /** The most bytes kept from each of stdout and stderr unless `maxOutputBytes` says otherwise. */
 export const DEFAULT_EXEC_MAX_OUTPUT_BYTES: number = 10 * 1024 * 1024;
@@ -30,6 +31,7 @@ export interface ExecOptions {
 export interface ExecResult {
 	stdout: string;
 	stderr: string;
+	/** The exit code, or 128 plus the signal's number when a signal ended the command (139 after SIGSEGV). */
 	code: number;
 	killed: boolean;
 	/** True when stdout exceeded the output limit; `stdout` is then only its start. Absent otherwise. */
@@ -90,6 +92,8 @@ export async function execCommand(
 	cwd: string,
 	options?: ExecOptions,
 ): Promise<ExecResult> {
+	// Nothing starts for a cancelled call, which answers as if SIGTERM had ended the command.
+	if (options?.signal?.aborted) return { stdout: "", stderr: "", code: 143, killed: true };
 	return new Promise((resolve) => {
 		const proc = spawnProcess(command, args, {
 			cwd,
@@ -118,24 +122,12 @@ export async function execCommand(
 		const killProcess = () => {
 			if (!killed) {
 				killed = true;
-				proc.kill("SIGTERM");
-				// Force kill after 5 seconds if SIGTERM doesn't work
-				setTimeout(() => {
-					if (!proc.killed) {
-						proc.kill("SIGKILL");
-					}
-				}, 5000);
+				void stopChildProcess(proc);
 			}
 		};
 
 		// Handle abort signal
-		if (options?.signal) {
-			if (options.signal.aborted) {
-				killProcess();
-			} else {
-				options.signal.addEventListener("abort", killProcess, { once: true });
-			}
-		}
+		options?.signal?.addEventListener("abort", killProcess, { once: true });
 
 		// Handle timeout
 		if (options?.timeout && options.timeout > 0) {
@@ -160,7 +152,7 @@ export async function execCommand(
 				if (options?.signal) {
 					options.signal.removeEventListener("abort", killProcess);
 				}
-				resolve(result(code ?? 0));
+				resolve(result(code));
 			})
 			.catch((_err) => {
 				if (timeoutId) clearTimeout(timeoutId);
