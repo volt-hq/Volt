@@ -540,6 +540,7 @@ export const reviewOpenFindingsChatIntent = defineIntent({
 		return await openReviewFindingsChat(
 			{ host, client, sessionManager: session.sessionManager },
 			input.runId,
+			input.replaces,
 			chats,
 			ctx.assertCurrent,
 		);

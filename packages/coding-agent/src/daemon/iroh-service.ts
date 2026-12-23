@@ -5621,11 +5621,16 @@ class IrohDaemonService {
 				}
 				let opened: Awaited<ReturnType<ReviewFindingsChats["open"]>>;
 				try {
-					opened = await this.findingsChats.open(connection.connectionId, authorization, {
-						runId: request.runId,
-						sourceSessionId: request.source.sessionId,
-						sourceSessionGeneration: request.source.sessionGeneration,
-					});
+					opened = await this.findingsChats.open(
+						connection.connectionId,
+						authorization,
+						{
+							runId: request.runId,
+							sourceSessionId: request.source.sessionId,
+							sourceSessionGeneration: request.source.sessionGeneration,
+						},
+						request.replaces,
+					);
 				} catch {
 					return refuse("failed", "the findings chat could not be recorded");
 				}

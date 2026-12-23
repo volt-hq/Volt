@@ -105,8 +105,11 @@ export interface RelayedPhoneDaemon {
 	revalidate?(): Promise<boolean>;
 	/** Whether the relay's workspace owns the stored session `sessionId`, as the phone's `sessions` query lists it. */
 	ownsSession?(sessionId: string): Promise<boolean>;
-	/** The phone's findings chat for a review run, which the daemon keeps for its pairing and workspace. */
-	openFindingsChat?(run: ReviewFindingsChatRun): Promise<ReviewFindingsChatSlot>;
+	/**
+	 * The phone's findings chat for a review run, which the daemon keeps for its pairing and workspace; reserved anew
+	 * while it is linked to the conversation `replaces`.
+	 */
+	openFindingsChat?(run: ReviewFindingsChatRun, replaces?: string): Promise<ReviewFindingsChatSlot>;
 	/** The phone's accepted `unregister_workspace` was answered and its stream ended. */
 	unregistered?(): Promise<void>;
 }
@@ -213,8 +216,8 @@ export async function servePhoneRelay(options: ServePhoneRelayOptions): Promise<
 					? {}
 					: {
 							reviewFindingsChats: {
-								open: (run: ReviewFindingsChatRun) =>
-									openFindingsChat.call(daemon, run).catch((error: unknown) => {
+								open: (run: ReviewFindingsChatRun, replaces?: string) =>
+									openFindingsChat.call(daemon, run, replaces).catch((error: unknown) => {
 										throw findingsChatRefusal(error);
 									}),
 							},
