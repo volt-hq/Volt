@@ -447,7 +447,7 @@ describe("the daemon connector against a daemon of another version (D7)", () => 
 							workspaces: [],
 							clients: [],
 							revokedClients: [],
-							remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+							remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 							keepAwake: { enabled: false, state: "disabled" },
 							workers: Array.from({ length: workers }, (_, index) => ({
 								workerId: `w-${index}`,
@@ -552,7 +552,7 @@ describe("the daemon connector's wait for a daemon that has not finished startin
 						workspaces: [],
 						clients: [],
 						revokedClients: [],
-						remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+						remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 						keepAwake: { enabled: false, state: "disabled" },
 						workers: [],
 					});

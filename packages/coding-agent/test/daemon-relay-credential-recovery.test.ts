@@ -564,7 +564,7 @@ describe("managed relay credential recovery", () => {
 			clients: [],
 			revokedClients: [],
 			remoteTransport: { state: "ready" },
-			remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+			remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 			keepAwake: { enabled: false, state: "disabled" },
 			workers: [],
 		};

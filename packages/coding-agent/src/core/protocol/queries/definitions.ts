@@ -1,4 +1,3 @@
-import { stripVTControlCharacters } from "node:util";
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Api, Model } from "@hansjm10/volt-ai";
 import {
@@ -21,13 +20,14 @@ import { getCanonicalReviewRun, listCanonicalReviewRuns } from "../../review-sta
 import { createReviewFileMetadata } from "../../review-target-metadata.ts";
 import { activeReviewFiles } from "../../review-work.ts";
 import type { SubscriptionUsageReport } from "../../subscription-usage.ts";
+import { plainOutput } from "../../ui/ansi-tokens.ts";
 import type { WorkOutput } from "../../work/registry.ts";
 import { targetOf } from "../intents/conversation.ts";
 import { mcpManagerOf, workspaceService } from "../intents/host.ts";
 import { intentRegistry } from "../intents/index.ts";
-import { runReviewDiscussion } from "../intents/review.ts";
+import { listReviewRefs, runReviewDiscussion } from "../intents/review.ts";
 import { intentStateOf } from "../intents/state.ts";
-import { type IntentContext, missingCapability } from "../intents/types.ts";
+import { type IntentContext, missingCapability, WorkspaceIntentError } from "../intents/types.ts";
 import { conversationInfoQuery, resourcesQuery, toolsQuery } from "./conversation.ts";
 import {
 	editorCompletionsQuery,
@@ -371,9 +371,7 @@ export const workOutputQuery = defineQuery({
 		}
 		if (!output) throw new QueryRejectedError("invalid_input", `Unknown work ${JSON.stringify(params.workId)}`);
 		// Plain text, its paths redacted for the subscriber before it is cut into chunks.
-		let plain = stripVTControlCharacters(output.text)
-			.replace(/\r\n?/g, "\n")
-			.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+		let plain = plainOutput(output.text, output.final);
 		if (output.truncated && ctx.subscriber?.projection.fidelity === "transcript") {
 			// The kept tail starts mid-line, where a root may have been cut: a transcript projection starts at the next line.
 			const lineEnd = plain.indexOf("\n");
@@ -510,6 +508,23 @@ export const repositoriesQuery = defineQuery({
 	remote: "safe",
 	requires: observe,
 	run: (ctx) => workspaceService(ctx, "listRepositories").operation(),
+});
+
+/** What the `review` intent's `base` and `ref` completions list at a checkout, before a conversation exists there. */
+export const reviewRefsQuery = defineQuery({
+	name: "review_refs",
+	scope: "host",
+	remote: "safe",
+	requires: observe,
+	async run(ctx, params) {
+		const { name, operation } = workspaceService(ctx, "reviewSource");
+		try {
+			return { workspaceName: name, ...(await listReviewRefs(await operation(params), ctx.profile)) };
+		} catch {
+			// The client sees a stable code: what failed can name host paths.
+			throw new WorkspaceIntentError("review_refs_failed");
+		}
+	},
 });
 
 /** What a new conversation in the workspace would load, on hosts that evaluate it without one (the daemon). */
@@ -727,6 +742,7 @@ export const BUILTIN_QUERIES = {
 	pull_requests: pullRequestsQuery,
 	issues: issuesQuery,
 	repositories: repositoriesQuery,
+	review_refs: reviewRefsQuery,
 	extension_inventory: extensionInventoryQuery,
 	"mcp.capabilities": mcpCapabilitiesQuery,
 	"mcp.servers": mcpServersQuery,

@@ -275,6 +275,7 @@ async function fixture(grant = capabilities) {
 		state,
 		stateManager,
 		lanDiscoveryActive: false,
+		remoteToolPolicy: { denyTools: [], toolsBlockedBy: [] },
 		paths: getDaemonPaths(agentDir),
 		logger: { log, child: () => log },
 		auditLogger: new IrohRemoteAuditLogger(),
@@ -392,7 +393,6 @@ const mutations = [
 	"workspace access removed",
 	"workspace replaced",
 	"client tools changed",
-	"workspace tools changed",
 ] as const;
 function invalidate(f: Fixture, kind: (typeof mutations)[number]) {
 	const state = structuredClone(f.state.getHostState());
@@ -404,7 +404,6 @@ function invalidate(f: Fixture, kind: (typeof mutations)[number]) {
 		state.workspaceGenerations = [{ workspaceName: "project", generation: 2 }];
 	}
 	if (kind === "client tools changed") state.clients[0].allowedTools = "";
-	if (kind === "workspace tools changed") state.workspaces[0].allowedTools = "read";
 	// Deliberately do not close/abort the stream: only the live daemon callback can fence these effects.
 	f.state.setHostState(state);
 }

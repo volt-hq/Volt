@@ -235,7 +235,7 @@ export class IrohRemoteHostEngine {
 			const createdAt = this.now();
 			const expiresAt =
 				options.expiresAt ?? createdAt + (options.ttlMs ?? DEFAULT_IROH_REMOTE_PAIRING_TICKET_TTL_MS);
-			const requestedAllowTools = options.allowTools ?? workspace.allowedTools ?? this.allowTools;
+			const requestedAllowTools = options.allowTools ?? this.allowTools;
 			// Tickets carry customization intent, not a resolved snapshot: a
 			// default-grant ticket stays default even if the default changes
 			// between mint and consume.

@@ -44,6 +44,8 @@ export interface BashExecutionMessage {
 	truncated: boolean;
 	fullOutputPath?: string;
 	timestamp: number;
+	/** How long the command ran, in milliseconds, when the host ran it. */
+	durationMs?: number;
 	/** If true, this message is excluded from LLM context (!! prefix) */
 	excludeFromContext?: boolean;
 }

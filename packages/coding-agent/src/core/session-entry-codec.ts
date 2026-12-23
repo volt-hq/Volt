@@ -270,7 +270,7 @@ function validateAgentMessage(value: unknown, path: string): asserts value is Ag
 			message,
 			path,
 			["role", "command", "output", "cancelled", "truncated", "timestamp"],
-			["exitCode", "fullOutputPath", "excludeFromContext"],
+			["exitCode", "fullOutputPath", "durationMs", "excludeFromContext"],
 		);
 		stringValue(message.command, `${path}.command`);
 		stringValue(message.output, `${path}.output`);
@@ -278,6 +278,7 @@ function validateAgentMessage(value: unknown, path: string): asserts value is Ag
 		booleanValue(message.cancelled, `${path}.cancelled`);
 		booleanValue(message.truncated, `${path}.truncated`);
 		if (message.fullOutputPath !== undefined) stringValue(message.fullOutputPath, `${path}.fullOutputPath`);
+		if (message.durationMs !== undefined) nonNegativeSafeInteger(message.durationMs, `${path}.durationMs`);
 		if (message.excludeFromContext !== undefined) {
 			booleanValue(message.excludeFromContext, `${path}.excludeFromContext`);
 		}

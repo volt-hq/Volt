@@ -29,7 +29,7 @@ export interface BashExecutorOptions {
 export interface BashResult {
 	/** Combined stdout + stderr output (sanitized, possibly truncated) */
 	output: string;
-	/** Process exit code (undefined if killed/cancelled) */
+	/** Process exit code (undefined if cancelled, or if custom operations reported none) */
 	exitCode: number | undefined;
 	/** Whether the command was cancelled via signal */
 	cancelled: boolean;

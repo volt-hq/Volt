@@ -124,6 +124,7 @@ describe("protocol transcript view", () => {
 			cancelled: false,
 			truncated: false,
 			timestamp: 60,
+			durationMs: 2_000,
 		};
 		await session.logWriter.appendMessage(bashMessage);
 
@@ -173,6 +174,7 @@ describe("protocol transcript view", () => {
 				truncated: false,
 				toolName: "bash",
 				status: "completed",
+				durationMs: 2_000,
 				presentation: expect.objectContaining({ title: expect.any(Array) }),
 			},
 		]);
@@ -191,6 +193,7 @@ describe("protocol transcript view", () => {
 			"toolCallId",
 			"toolName",
 			"status",
+			"durationMs",
 			"imageCount",
 			"presentation",
 		]);
@@ -202,6 +205,7 @@ describe("protocol transcript view", () => {
 			remoteProfile({ grant: OBSERVE_GRANT, redaction: { workspacePath: "/Users/jordan/project" } }),
 		);
 		expect(remote[5]).toMatchObject({ role: "tool", toolName: "edit" });
+		expect(remote[6]).toMatchObject({ role: "tool", toolName: "bash", durationMs: 2_000 });
 		expect(remote[2]?.text).not.toContain("/Users/jordan");
 		// Presentations present the redacted entry: no host path reaches the remote profile.
 		expect(JSON.stringify(remote.map((item) => item.presentation))).not.toContain("/Users/jordan");

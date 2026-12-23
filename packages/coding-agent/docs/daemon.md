@@ -246,7 +246,7 @@ Abort is non-destructive: stopping a turn never closes streams or
 conversations.
 
 A phone attached to a conversation a TUI opened uses the tools of that
-conversation's worker, which are the TUI's local tool set; `remote.allowTools`
+conversation's worker, which are the TUI's local tool set; `remote.denyTools`
 applies only to conversations a phone opened. A phone attaching to a
 conversation another phone opened with tools beyond its own grant is refused
 with `conversation_in_use`. See [Security](security.md).
@@ -284,8 +284,9 @@ Each worker watches the global and project `settings.json`, `auth.json`, and
 `models.json`. A change written by any process, such as `/settings` or
 `/login` in another terminal, reaches the conversations of every live worker:
 their settings reload (extensions see `settings_changed`) and their
-credentials and model lists refresh. The daemon reads `remote.allowTools`,
-`remote.lanDiscovery` and `remote.pullRequestDiscovery` from the global settings when it starts.
+credentials and model lists refresh. The daemon reads `remote.denyTools`,
+`remote.lanDiscovery` and `remote.pullRequestDiscovery` from the global
+settings when it starts.
 
 ### Crashes, restarts, and stopping
 
@@ -766,7 +767,7 @@ Key behaviors:
   session→worktree binding so resumes (a phone reattaching, a daemon restart,
   a TUI resuming the session) land back in the worktree checkout.
 - **Policy inheritance.** A worktree conversation uses exactly the parent
-  workspace's trust decision and tool allowlist — never wider. Trust is never
+  workspace's trust decision and tool policy — never wider. Trust is never
   prompted for or persisted on worktree paths. A pull-request review checkout
   loads its project resources from the workspace's repository instead of the
   checkout (see [App-started pull-request reviews](#app-started-pull-request-reviews)).
@@ -893,8 +894,8 @@ creates a new managed worktree (`name`, `branch`, `baseRef`; this needs the
 daemon, so it is available in conversations the daemon hosts). `worktree exit`
 moves the conversation back to where it started. Plan mode does not offer the
 tool. Conversations a paired device opens have it under the default remote
-tool grant (the `coding` and `full` presets); a custom `remote.allowTools` list
-must name `worktree`. A `worktree` call must be the only tool call in its message: one made
+tool grant (the `coding` and `full` presets) unless `remote.denyTools` names
+it. A `worktree` call must be the only tool call in its message: one made
 alongside other calls is refused, because those calls still run where the
 conversation works.
 

@@ -171,9 +171,10 @@ export function parseIrohRemoteHelloLine(line: string): IrohRemoteHello {
 
 /**
  * Admit a phone hello against the contract schema for its stream mode. A
- * rejection names the first failing stage in a fixed order: envelope,
- * workspace (`invalid_workspace`), stream mode and target
- * (`invalid_conversation_target`), then the optional client strings.
+ * rejection names the first failing stage in a fixed order: envelope type,
+ * protocol version (`protocol_mismatch`), workspace (`invalid_workspace`),
+ * stream mode and target (`invalid_conversation_target`), then the optional
+ * client strings.
  */
 export function parseIrohRemoteHello(value: unknown): IrohRemoteHello {
 	if (!isRecord(value)) {
@@ -223,7 +224,10 @@ function rejectIrohRemoteHello(value: unknown, mode: StreamMode | undefined): Er
 		return new Error("unexpected handshake type");
 	}
 	if (value.protocol !== IROH_REMOTE_ALPN) {
-		return new Error(`unsupported protocol: ${typeof value.protocol === "string" ? value.protocol : "<missing>"}`);
+		return new IrohRemoteHandshakeError(
+			"protocol_mismatch",
+			`unsupported protocol: ${typeof value.protocol === "string" ? value.protocol : "<missing>"}`,
+		);
 	}
 	if (!getHandshakeValidators().workspaceName.Check(value.workspace)) {
 		return new IrohRemoteHandshakeError("invalid_workspace", describeWorkspaceName(value.workspace));
@@ -331,6 +335,7 @@ export function parseIrohRemoteHandshakeResponse(value: unknown): IrohRemoteHand
 			...(failure.workspace === undefined ? {} : { workspace: failure.workspace }),
 			...(failure.sessionId === undefined ? {} : { sessionId: failure.sessionId }),
 			...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
+			...(failure.supportedProtocols === undefined ? {} : { supportedProtocols: [...failure.supportedProtocols] }),
 		};
 	}
 	throw new Error("handshake response success must be a boolean");
@@ -494,6 +499,7 @@ export function createIrohRemoteHandshakeFailure(
 		...(options.workspace === undefined ? {} : { workspace: options.workspace }),
 		...(options.sessionId === undefined ? {} : { sessionId: options.sessionId }),
 		...(options.retryAfterMs === undefined ? {} : { retryAfterMs: options.retryAfterMs }),
+		...(options.outcome === "protocol_mismatch" ? { supportedProtocols: [IROH_REMOTE_ALPN] } : {}),
 		error,
 	};
 }
