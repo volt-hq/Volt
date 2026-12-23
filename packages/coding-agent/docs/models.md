@@ -338,6 +338,7 @@ Behavior notes:
 - Unknown model IDs are ignored.
 - You can combine provider-level `baseUrl`/`headers` with `modelOverrides`.
 - Overriding `name` changes model matching and secondary detail text only; the footer and primary model lists continue to show the model `id`.
+- A `cost` override without `tiers` removes the model's built-in [long-context prices](#long-context-prices). To keep them, repeat them in the override.
 - If `models` is also defined for a provider, custom models are merged after built-in overrides. A custom model with the same `id` replaces the overridden built-in model entry.
 
 ## Prompt Cache Metadata

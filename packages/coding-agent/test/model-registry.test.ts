@@ -868,6 +868,22 @@ describe("ModelRegistry", () => {
 			expect(registry.find("openrouter", "anthropic/claude-sonnet-4.5")?.cost).toEqual({ ...builtIn?.cost, tiers });
 		});
 
+		test("model override of the cost drops or replaces built-in tiers, and any other override keeps them", () => {
+			const builtIn = ModelRegistry.create(authStorage, modelsJsonPath).find("openai", "gpt-5.5")?.cost;
+			expect(builtIn?.tiers).toHaveLength(1);
+			const costWith = (override: Record<string, unknown>) => {
+				writeRawModelsJson({ openai: { modelOverrides: { "gpt-5.5": override } } });
+				const registry = ModelRegistry.create(authStorage, modelsJsonPath);
+				expect(registry.getError()).toBeUndefined();
+				return registry.find("openai", "gpt-5.5")?.cost;
+			};
+			const tiers = [{ inputTokensAbove: 100_000, input: 7 }];
+
+			expect(costWith({ cost: { input: 3 } })).toEqual({ ...builtIn, input: 3, tiers: undefined });
+			expect(costWith({ cost: { tiers } })).toEqual({ ...builtIn, tiers });
+			expect(costWith({ name: "Renamed" })).toEqual(builtIn);
+		});
+
 		test("model override can add headers at request time", async () => {
 			writeRawModelsJson({
 				openrouter: {
