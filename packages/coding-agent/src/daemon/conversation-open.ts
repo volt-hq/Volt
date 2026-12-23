@@ -87,7 +87,7 @@ export interface ConversationOpenServices {
 	/** The stored sessions each workspace owns: a phone opens only its workspace's. */
 	readonly workspaceSessions: WorkspaceSessions;
 	readonly profile?: string;
-	/** The phone's tool policy: its grant ∩ the workspace ceiling ∩ `remote.allowTools` (D9). */
+	/** The phone's tool policy: its grant ∩ the workspace ceiling ∩ `remote.allowTools` (D9), less its denied names. */
 	toolPolicy(authorization: IrohRemoteClientAuthorizationSuccess): IrohRemoteRuntimeToolPolicy;
 	/** The project trust of a conversation in `workspace` loading its project resources from `root`. */
 	projectTrusted(workspace: IrohRemoteWorkspace, root: string): boolean;
@@ -305,7 +305,7 @@ export async function resolveConversationOpen(
 	const toolPolicy = services.toolPolicy(authorization);
 	const compatibility = {
 		origin: "phone" as const,
-		toolPolicy: { tools: [...toolPolicy.tools], allowUnlistedExtensionTools: toolPolicy.allowUnlistedExtensionTools },
+		toolPolicy: { ...toolPolicy, tools: [...toolPolicy.tools] },
 		projectTrusted: services.projectTrusted(workspace, projectRoot),
 		...(services.profile === undefined ? {} : { profile: services.profile }),
 	};

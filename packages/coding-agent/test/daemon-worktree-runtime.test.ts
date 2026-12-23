@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
 import type { IrohRemoteClientAuthorizationSuccess } from "../src/core/remote/iroh/authorization.ts";
 import type { IrohRemoteHello } from "../src/core/remote/iroh/handshake.ts";
+import type { IrohRemoteRuntimeToolPolicy } from "../src/core/remote/iroh/protocol.ts";
 import type { IrohRemoteWorkspaceWorktree } from "../src/core/remote/iroh/state.ts";
 import { getDefaultSessionDir, SessionManager } from "../src/core/session-manager.ts";
 import {
@@ -99,6 +100,7 @@ describe("worktree conversation placement (conversation open)", () => {
 		resolveWorktree?: ConversationOpenServices["resolveWorktree"];
 		resolveWorkingDirectory?: ConversationOpenServices["resolveWorkingDirectory"];
 		bindWorktreeSession?: ConversationOpenServices["bindWorktreeSession"];
+		toolPolicy?: IrohRemoteRuntimeToolPolicy;
 	}) {
 		const preparations: Array<{ published: boolean; released: boolean }> = [];
 		const prepareWorktreeRuntime = vi.fn(async (): Promise<WorktreeRuntimePreparation> => {
@@ -121,7 +123,7 @@ describe("worktree conversation placement (conversation open)", () => {
 				workspaces: () => [authorization.workspace],
 				worktrees: async () => [worktree],
 			}),
-			toolPolicy: () => TOOL_POLICY,
+			toolPolicy: () => options.toolPolicy ?? TOOL_POLICY,
 			projectTrusted,
 			resolveWorktree: options.resolveWorktree ?? (async () => undefined),
 			resolveWorkingDirectory:
@@ -282,6 +284,16 @@ describe("worktree conversation placement (conversation open)", () => {
 		});
 		expect(bindWorktreeSession).not.toHaveBeenCalled();
 		expect(prepareWorktreeRuntime).not.toHaveBeenCalled();
+	});
+
+	it("carries the tool names the phone's policy denies to the worker's compatibility and spawn", async () => {
+		const toolPolicy = { tools: ["read"], allowUnlistedExtensionTools: true, denyTools: ["publish", "deploy"] };
+		const { services } = createServices({ toolPolicy });
+
+		const opened = await resolveConversationOpen(createConversationHello({ target: "new" }), authorization, services);
+
+		expect(opened.compatibility.toolPolicy).toEqual(toolPolicy);
+		expect(await opened.prepare(1)).toHaveProperty("toolPolicy", toolPolicy);
 	});
 
 	it("non-worktree new can run from a selected workspace-relative subfolder while keeping projectCwd at the root", async () => {

@@ -4818,6 +4818,12 @@
 								},
 								"allowUnlistedExtensionTools": {
 									"type": "boolean"
+								},
+								"denyTools": {
+									"type": "array",
+									"items": {
+										"type": "string"
+									}
 								}
 							},
 							"additionalProperties": false

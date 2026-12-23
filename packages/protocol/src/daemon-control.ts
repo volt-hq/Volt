@@ -510,7 +510,12 @@ export const WorkerSpawnSpecSchema = Type.Union([
 			session: SessionReferenceSchema,
 			/** Fixed for the worker's lifetime (D9). */
 			toolPolicy: Type.Object(
-				{ tools: Type.Array(Type.String()), allowUnlistedExtensionTools: Type.Boolean() },
+				{
+					tools: Type.Array(Type.String()),
+					allowUnlistedExtensionTools: Type.Boolean(),
+					/** Names taken away even where the wildcard would let an extension's tool through. */
+					denyTools: Type.Optional(Type.Array(Type.String())),
+				},
 				closed,
 			),
 			projectTrusted: Type.Boolean(),

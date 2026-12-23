@@ -751,6 +751,23 @@ describe("daemon control contract", () => {
 		checkFamily(EVENTS, INVALID_EVENTS, (value) => ControlValidators.event.Check(value), { correlated: false });
 	});
 
+	it("spawns a phone's worker with the tool names its policy denies, however many", () => {
+		const { spec } = EVENTS.worker_open;
+		if (spec.origin !== "phone") throw new Error("expected a phone's spawn");
+		const denying = (denyTools: unknown) => ({
+			type: "worker_open",
+			spec: { ...spec, toolPolicy: { ...spec.toolPolicy, denyTools } },
+		});
+		for (const denyTools of [[], ["deploy", "publish"], Array.from({ length: 300 }, (_, i) => `tool-${i}`)]) {
+			const decoded = roundTrip(denying(denyTools));
+			expect(decoded).toEqual(denying(denyTools));
+			expect(ControlValidators.event.Check(decoded), `${denyTools.length} names`).toBe(true);
+		}
+		for (const denyTools of ["deploy", ["deploy", 1]]) {
+			expect(ControlValidators.event.Check(roundTrip(denying(denyTools))), JSON.stringify(denyTools)).toBe(false);
+		}
+	});
+
 	it("offers a worker a TUI's stream without a phone's identity, and spawns a TUI's worker with its options", () => {
 		const offer = {
 			type: "relay_offer",
