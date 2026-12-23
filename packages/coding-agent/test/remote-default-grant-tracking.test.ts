@@ -397,6 +397,26 @@ describe("default grant tracking: cross-default upgrades", () => {
 		expect(pinned.allowUnlistedExtensionTools).toBe(false);
 	});
 
+	it("a denied tool stays away while a tool added to the default reaches a tracking grant", () => {
+		const resolveTracking = (defaultAllowTools: string) =>
+			resolveIrohRemoteRuntimeToolPolicy({
+				clientAllowTools: defaultAllowTools,
+				daemonAllowTools: null,
+				denyTools: ["grep"],
+				defaultAllowTools,
+			});
+		expect(resolveTracking(DEFAULT_A)).toEqual({
+			tools: ["read", "ls"],
+			allowUnlistedExtensionTools: true,
+			denyTools: ["grep"],
+		});
+		expect(resolveTracking(DEFAULT_B)).toEqual({
+			tools: ["read", "ls", "inspect"],
+			allowUnlistedExtensionTools: true,
+			denyTools: ["grep"],
+		});
+	});
+
 	it("a default-intent ticket minted under default A grants default B when consumed under B", async () => {
 		const manager = new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() });
 		await manager.upsertWorkspace({ ...WORKSPACE });
@@ -572,6 +592,34 @@ describe("default grant tracking: runtime policy semantics", () => {
 		});
 		expect(policy.allowUnlistedExtensionTools).toBe(false);
 		expect(policy.tools).toEqual(["read", "grep"]);
+	});
+
+	it("carries cleaned denied names beside the wildcard and does not list them as tools", () => {
+		const policy = resolveIrohRemoteRuntimeToolPolicy({
+			clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+			daemonAllowTools: null,
+			denyTools: [" grep ", "", "grep", "deploy"],
+		});
+		expect(policy).toEqual({
+			tools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(",").filter((tool) => tool !== "grep"),
+			allowUnlistedExtensionTools: true,
+			denyTools: ["grep", "deploy"],
+		});
+	});
+
+	it("denies nothing for an empty or missing list of denied names", () => {
+		for (const denyTools of [[], undefined]) {
+			const policy = resolveIrohRemoteRuntimeToolPolicy({
+				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+				daemonAllowTools: null,
+				denyTools,
+			});
+			expect(policy).toEqual({
+				tools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(","),
+				allowUnlistedExtensionTools: true,
+			});
+			expect(policy).not.toHaveProperty("denyTools");
+		}
 	});
 
 	it("keeps deny-all denying every tool", () => {

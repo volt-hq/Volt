@@ -51,6 +51,7 @@ import {
 	type IrohRemoteTicketPayload,
 	type IrohRemoteWorkspace,
 	isIrohRemoteClientAllowedForWorkspace,
+	isIrohRemoteRuntimeToolPolicyWithin,
 	listenIrohRemoteControlServer,
 	normalizeIrohRemoteAllowTools,
 	parseIrohRemoteAllowTools,
@@ -1186,6 +1187,46 @@ describe("Iroh remote core helpers", () => {
 			tools: ["read", "bash", "edit", "write", "web_search", "grep", "find", "ls", "subagent"],
 			allowUnlistedExtensionTools: false,
 		});
+	});
+
+	test("takes denied tool names away from what a daemon tool list allows", () => {
+		expect(
+			resolveIrohRemoteRuntimeToolPolicy({
+				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+				daemonAllowTools: ["read", "bash"],
+				denyTools: ["bash"],
+			}),
+		).toEqual({ tools: ["read"], allowUnlistedExtensionTools: false, denyTools: ["bash"] });
+	});
+
+	test("keeps a running tool policy that offers a denied tool outside the ceiling", () => {
+		// "deploy" is no default tool, so without the denial the ceiling's wildcard would accept it.
+		const tools = parseIrohRemoteAllowTools(undefined);
+		const ceiling = { tools, allowUnlistedExtensionTools: true, denyTools: ["deploy"] };
+
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin(
+				{ tools: ["read", "deploy"], allowUnlistedExtensionTools: false },
+				ceiling,
+			),
+		).toBe(false);
+		expect(isIrohRemoteRuntimeToolPolicyWithin({ tools, allowUnlistedExtensionTools: true }, ceiling)).toBe(false);
+
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin(
+				{ tools, allowUnlistedExtensionTools: true, denyTools: ["deploy"] },
+				ceiling,
+			),
+		).toBe(true);
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin(
+				{ tools, allowUnlistedExtensionTools: true, denyTools: ["publish", "deploy"] },
+				ceiling,
+			),
+		).toBe(true);
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin({ tools: ["read"], allowUnlistedExtensionTools: false }, ceiling),
+		).toBe(true);
 	});
 
 	test("selects and upserts workspace definitions", async () => {
