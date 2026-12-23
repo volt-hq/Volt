@@ -196,7 +196,8 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 			const websocketConnectTimeoutMs = normalizeTimeoutMs(options.websocketConnectTimeoutMs);
 			const transport = options.transport || "auto";
 			const diagnosticsEnabled = options.requestDiagnostics === true;
-			const requestDiagnostics: Promise<AssistantMessageDiagnostic | undefined>[] = [];
+			const requestDiagnostics: (AssistantMessageDiagnostic | Promise<AssistantMessageDiagnostic | undefined>)[] =
+				[];
 			let websocketAttempted = false;
 			let transportFailed = false;
 			let cleanupResponseSignal: (() => void) | undefined;
@@ -222,19 +223,19 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 				},
 				async send(body, { signal, index }) {
 					const bodyJson = JSON.stringify(body);
-					const recordRequest = diagnosticsEnabled
-						? (wireJson: string, dispatch: CodexRequestDispatch): void => {
-								requestDiagnostics.push(
-									createCodexRequestDiagnostic(
+					const recordRequest = (wireJson: string, dispatch: CodexRequestDispatch): void => {
+						requestDiagnostics.push(
+							diagnosticsEnabled
+								? createCodexRequestDiagnostic(
 										bodyJson,
 										wireJson,
 										transport,
 										requestDiagnostics.length + 1,
 										dispatch,
-									).catch(() => undefined),
-								);
-							}
-						: undefined;
+									).catch(() => undefined)
+								: { type: "codex_request", timestamp: Date.now(), details: { ...dispatch } },
+						);
+					};
 
 					// Only the first attempt tries the WebSocket; retries and fallbacks use SSE.
 					if (transport !== "sse" && index === 0 && !websocketAttempted) {
@@ -285,7 +286,7 @@ export const streamOpenAICodexResponses: StreamFunction<"openai-codex-responses"
 					cleanupResponseSignal = combinedSignal.cleanup;
 					let response: Response;
 					try {
-						recordRequest?.(bodyJson, {
+						recordRequest(bodyJson, {
 							transport: "sse",
 							continuationReason: transport === "sse" ? "sse_requested" : "websocket_fallback",
 						});
@@ -1277,7 +1278,7 @@ async function openWebSocketStream(
 	cacheSessionId: string | undefined,
 	exchange: Pick<CodexWebSocketExchange, "transportSessionId" | "configuredTransport" | "requestBytes">,
 	options: OpenAICodexResponsesOptions & { signal: AbortSignal },
-	recordRequest?: (wireJson: string, dispatch: CodexRequestDispatch) => void,
+	recordRequest: (wireJson: string, dispatch: CodexRequestDispatch) => void,
 ): Promise<ProviderSendResult<CodexStreamBody>> {
 	const { socket, entry, reused, release } = await acquireWebSocket(
 		url,
@@ -1325,16 +1326,14 @@ async function openWebSocketStream(
 	}
 	try {
 		const wireJson = JSON.stringify({ type: "response.create", ...requestBody });
-		if (recordRequest) {
-			try {
-				recordRequest(wireJson, {
-					transport: "websocket",
-					continuationReason: selection.reason,
-					connectionReused: reused,
-				});
-			} catch {
-				// Diagnostic snapshotting must not change request dispatch or fallback.
-			}
+		try {
+			recordRequest(wireJson, {
+				transport: "websocket",
+				continuationReason: selection.reason,
+				connectionReused: reused,
+			});
+		} catch {
+			// Diagnostic snapshotting must not change request dispatch or fallback.
 		}
 		socket.send(wireJson);
 		const events = mapCodexEvents(parseWebSocket(socket, options.signal, idleTimeoutMs));

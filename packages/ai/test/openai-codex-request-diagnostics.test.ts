@@ -786,8 +786,15 @@ describe("Codex redacted request diagnostics", () => {
 				expect(result.stopReason).toBe("stop");
 				expect(mock.websocketBodies).toHaveLength(1);
 				const body = mock.websocketBodies[0];
-				if (enabled) expectHashes(onlyRequestDiagnostic(result).details, body.input, body);
-				else expect(requestDiagnostics(result)).toEqual([]);
+				const { details } = onlyRequestDiagnostic(result);
+				if (enabled) expectHashes(details, body.input, body);
+				else {
+					expect(details).toStrictEqual({
+						transport: "websocket",
+						continuationReason: "no_previous_response",
+						connectionReused: false,
+					});
+				}
 				outcomes.push({ evaluations, body });
 			}
 			expect(outcomes[1]).toEqual(outcomes[0]);
@@ -899,6 +906,19 @@ describe("Codex redacted request diagnostics", () => {
 		expect(JSON.stringify(records)).toBe(saved);
 	});
 
+	it("records a failed WebSocket dispatch and its SSE fallback in order with diagnostics off", async () => {
+		mockTransports({ failWebSocketSend: true });
+		const result = await streamOpenAICodexResponses(model, context(), {
+			...options,
+			requestDiagnostics: false,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(requestDiagnostics(result).map((record) => record.details)).toStrictEqual([
+			{ transport: "websocket", continuationReason: "no_previous_response", connectionReused: false },
+			{ transport: "sse", continuationReason: "websocket_fallback" },
+		]);
+	});
+
 	it.each([
 		["cache disabled", { cacheRetention: "none" }, "cache_disabled", false],
 		["uncached transport", { transport: "websocket" }, "transport_not_cached", true],
@@ -938,11 +958,14 @@ describe("Codex redacted request diagnostics", () => {
 		"respects requestDiagnostics %s, ignores VOLT_CODEX_REQUEST_DIAGNOSTICS=%s, and keeps the body",
 		async (requested, processFlag, enabled) => {
 			const mock = mockTransports();
+			const digest = vi.spyOn(webcrypto.subtle, "digest");
+			const dispatchOnly = { transport: "sse", continuationReason: "sse_requested" };
 			const baseline = await streamOpenAICodexResponses(model, context(), {
 				...options,
 				transport: "sse",
 				requestDiagnostics: false,
 			}).result();
+			expect(digest).not.toHaveBeenCalled();
 			vi.stubEnv("VOLT_CODEX_REQUEST_DIAGNOSTICS", processFlag);
 			const result = await streamOpenAICodexResponses(model, context(), {
 				...options,
@@ -952,8 +975,14 @@ describe("Codex redacted request diagnostics", () => {
 			expect([baseline.stopReason, result.stopReason]).toEqual(["stop", "stop"]);
 			expect(mock.sseBodyJson).toHaveLength(2);
 			expect(mock.sseBodyJson[1]).toBe(mock.sseBodyJson[0]);
-			expect(requestDiagnostics(baseline)).toEqual([]);
-			expect(requestDiagnostics(result)).toHaveLength(enabled ? 1 : 0);
+			expect(onlyRequestDiagnostic(baseline).details).toStrictEqual(dispatchOnly);
+			const { details } = onlyRequestDiagnostic(result);
+			if (enabled) {
+				expectHashes(details, mock.sseBodies[1].input, mock.sseBodies[1]);
+			} else {
+				expect(details).toStrictEqual(dispatchOnly);
+				expect(digest).not.toHaveBeenCalled();
+			}
 		},
 	);
 
@@ -980,9 +1009,23 @@ describe("Codex redacted request diagnostics", () => {
 					},
 					settings,
 				).result();
-				for (const message of [first, second, compaction]) {
-					expect(message.stopReason).toBe("stop");
-					expect(requestDiagnostics(message)).toHaveLength(enabled ? 1 : 0);
+				const messages = [first, second, compaction];
+				expect(messages.map((message) => message.stopReason)).toEqual(["stop", "stop", "stop"]);
+				const details = messages.map((message) => onlyRequestDiagnostic(message).details);
+				if (!enabled) {
+					expect(details).toStrictEqual(
+						transport === "sse"
+							? messages.map(() => ({ transport: "sse", continuationReason: "sse_requested" }))
+							: [
+									{
+										transport: "websocket",
+										continuationReason: "no_previous_response",
+										connectionReused: false,
+									},
+									{ transport: "websocket", continuationReason: "eligible", connectionReused: true },
+									{ transport: "websocket", continuationReason: "input_shorter", connectionReused: true },
+								],
+					);
 				}
 				sequences.push(transport === "sse" ? mock.sseBodies : mock.websocketBodies);
 			}

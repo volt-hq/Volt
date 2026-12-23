@@ -137,8 +137,9 @@ export interface StreamOptions {
 	 */
 	cacheRetention?: CacheRetention;
 	/**
-	 * Record redacted diagnostics of each request sent, for providers that support them
-	 * (OpenAI Codex). Providers that do not support this option ignore it. Default: false.
+	 * Add redacted fingerprints to the diagnostic record of each request sent, for providers
+	 * that support them (OpenAI Codex). OpenAI Codex records the transport and continuation
+	 * reason without it. Providers that do not support this option ignore it. Default: false.
 	 */
 	requestDiagnostics?: boolean;
 	/**
