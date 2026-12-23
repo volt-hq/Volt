@@ -204,18 +204,24 @@ describe("regression #1575: a line never holds half an emoji", () => {
 	});
 
 	it("costs linear time in backslashes and spelled escapes", () => {
-		const unit = `${"\\".repeat(1_021)}${SPELLED}`;
-		const value = unit.repeat(Math.ceil((4 * 1024 * 1024) / (JSON.stringify(unit).length - 2)));
-		const best = (write: () => string): number =>
-			Math.min(
+		/** The best of five times to write a line of 4 MiB whose backslashes come in runs of `length`. */
+		const cost = (length: number): number => {
+			const run = "\\".repeat(length);
+			// A run that ends in no escape is the one a quadratic pattern reads again from each of its backslashes.
+			const unit = `${run}x${run}${SPELLED}`;
+			const value = unit.repeat(Math.ceil((4 * 1024 * 1024) / (JSON.stringify(unit).length - 2)));
+			expect(serializeJsonLine(value)).toBe(`${JSON.stringify(value)}\n`);
+			return Math.min(
 				...Array.from({ length: 5 }, () => {
 					const started = performance.now();
-					write();
+					serializeJsonLine(value);
 					return performance.now() - started;
 				}),
 			);
-		expect(serializeJsonLine(value)).toBe(`${JSON.stringify(value)}\n`);
-		expect(best(() => serializeJsonLine(value)) - best(() => JSON.stringify(value))).toBeLessThan(100);
+		};
+		// Compared with short runs and not in milliseconds, which a slow machine exceeds: long runs cost about twice as
+		// much in linear time, and some fifty times as much in quadratic time.
+		expect(cost(1_021)).toBeLessThan(10 * cost(1));
 	});
 });
 
