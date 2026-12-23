@@ -21,7 +21,24 @@ For user-facing setup, start the background daemon with `volt daemon start` (see
 - Host feature: `agent_options.v1`
 - Host feature: `work_directory.v1`
 
-The URL prefix selects protocol v1. The `alpn` ticket field and `protocol` hello field must be exactly `volt/1`. A client that dials with another ALPN does not connect; there is no compatibility with the command wire earlier hosts spoke (`volt-rpc/0`).
+The URL prefix selects protocol v1. The `alpn` ticket field and `protocol` hello field must be exactly `volt/1`.
+
+Every protocol version, later ones included, dials the ALPN `volt/1`; the hello's `protocol` names the version. A client that dials with another ALPN does not connect: it fails before its hello, where no message can reach it. A client that names a version the host does not accept connects and is told so with [`protocol_mismatch`](#protocol-version-mismatch). There is no compatibility with the command wire earlier hosts spoke (`volt-rpc/0`).
+
+### Protocol version mismatch
+
+The host checks `protocol` before the workspace, the stream mode, and the pairing secret, so a refused hello uses up no secret:
+
+```json
+{"type":"volt_iroh_handshake","success":false,"outcome":"protocol_mismatch","hostNodeId":"<authoritative-host-node-id>","supportedProtocols":["volt/1"],"error":"unsupported protocol: volt/2"}
+```
+
+The host says what it accepts, not who has to update. The client compares the number in each `volt/<n>` with the version it sent:
+
+- Every listed version is older: the host is behind. The user updates Volt on the computer, and restarts its [daemon](daemon.md) if that still runs the old version.
+- Every listed version is newer: the app is behind. The user updates the app.
+
+Pairing again does not help in either direction, because the version is checked before the pairing. This outcome answers the handshake line. The `fatal` frame with code `protocol_mismatch` ([RPC mode](rpc.md)) is another message: it ends a stream whose handshake succeeded and whose protocol `hello` frame named another version.
 
 ## Ticket
 
@@ -80,7 +97,7 @@ Fields:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `type` | yes | Must be `volt_iroh_hello`. |
-| `protocol` | yes | Must be `volt/1`. |
+| `protocol` | yes | The protocol version. Must be `volt/1`; any other value, or none, is refused with `protocol_mismatch`. |
 | `workspace` | yes | Registered workspace name requested by the client. |
 | `conversation` | one mode required | Conversation stream target: `{ "target": "last" }`, `{ "target": "new", "sessionId": "..." }`, or `{ "target": "session", "sessionId": "..." }`. A `new` target may include a `worktreeId` on `worktrees.v1` hosts and/or `workingDirectory` on `working_directories.v1` hosts. |
 | `workspaceDiscovery` | one mode required | Utility stream target: `{ "purpose": "list_sessions" }`, `{ "purpose": "session_contexts" }`, `{ "purpose": "review" }`, `{ "purpose": "extensions" }`, or, on `agent_options.v1` hosts, `{ "purpose": "agent_options" }`. |
@@ -113,13 +130,14 @@ On success, `hostNodeId` is the host's authoritative Iroh node ID and `clientNod
 {"type":"volt_iroh_handshake","success":true,"workspace":"volt","hostNodeId":"<authoritative-host-node-id>","clientNodeId":"<authoritative-client-node-id>","features":["multi_streams.v1","conversation_streams.v1","working_directories.v1"],"workspaceDiscovery":{"purpose":"list_sessions"}}
 ```
 
-`child` is an implementation label of the host side and may be omitted. Failure responses include `hostNodeId` when the host identity is known and may include `workspace`, `sessionId`, and `retryAfterMs`. A present `retryAfterMs` is a pacing hint: wait at least that long before the next automatic dial. Its absence on outcomes that cannot self-heal (for example `workspace_missing`) means automatic redialing will not help. `error` is diagnostic text and should not drive app state.
+`child` is an implementation label of the host side and may be omitted. Failure responses include `hostNodeId` when the host identity is known and may include `workspace`, `sessionId`, and `retryAfterMs`. A present `retryAfterMs` is a pacing hint: wait at least that long before the next automatic dial. Its absence on outcomes that cannot self-heal (for example `workspace_missing`) means automatic redialing will not help. `supportedProtocols` lists the `protocol` values the host accepts, as a non-empty array, and comes with `protocol_mismatch` only. `error` is diagnostic text and should not drive app state.
 
 Host handshake failure outcomes:
 
 | Outcome | Meaning |
 | --- | --- |
 | `host_storage_full` | The host could not durably commit authorization because computer storage or quota is exhausted. Preserve pairing/selection/transcript authority, do not auto-redial, and offer manual Retry after the user frees space. |
+| `protocol_mismatch` | The hello's `protocol` is missing or names a version the host does not accept. Carries `supportedProtocols`. Keep the saved host, do not auto-redial, and tell the user [which side to update](#protocol-version-mismatch). |
 | `invalid_workspace` | The workspace field is malformed. |
 | `invalid_conversation_target` | The stream mode, target, purpose, or session ID syntax is malformed or unsupported. |
 | `conversation_streams_unsupported` | Reserved for hosts that cannot provide conversation-bound mobile streams. Current daemon builds are conversation-only. |
@@ -167,7 +185,7 @@ If the duplicate is the first conversation stream on a new Iroh connection from 
 
 Configured-agent creation remains an app-owned sequence over ordinary primitives: optional deterministic `create_worktree`, retry-safe `target:"new"` attach with a stable session ID, then the session-scoped `set_model`, `set_thinking_level`, `set_fast_mode`, and `set_agent_mode` intents before the first prompt. The host opens the conversation in a conversation worker like any other open and durably records caller-named sessions through `SessionManager`. Concurrent same-ID attempts wait for the same open and converge; after a daemon restart the same request resumes the durable session after validating its stored cwd and worktree binding. Ordinary configured-agent creation has no launch record, receipt, cleanup transaction, or rollback across resources. Prepared PR reviews additionally retain host-owned placement metadata as described below. A worktree created before a later failure remains for explicit retry or removal, and a configuration failure leaves an empty resumable session; clients must not send the prompt until all configuration intents are accepted.
 
-Missing stream features, `conversation_streams_unsupported`, `host_storage_full`, `workspace_unavailable`, `workspace_missing`, `workspace_unregistered`, `workspace_has_worktrees`, `workspace_authorization_removed`, `session_unavailable`, `duplicate_conversation_connection`, `conversation_in_use`, and `conversation_locked` are not QR re-pair requirements by themselves. `workspace_has_worktrees` means the user must explicitly remove each child worktree first; it is not an authorization or connectivity failure. `host_storage_full` is a Retry-only capacity state that keeps the saved relationship but does not automatically redial. Ordinary `host_unreachable` recovery is bounded to five attempts on a 0/1/2/5/10-second cycle before manual Retry, with a fresh cycle permitted after a later network/foreground event. `host_identity_mismatch`, malformed saved-host data, `client_unknown`, and `client_revoked` still require explicit Pair Again or Forget Host style UX.
+Missing stream features, `conversation_streams_unsupported`, `host_storage_full`, `protocol_mismatch`, `workspace_unavailable`, `workspace_missing`, `workspace_unregistered`, `workspace_has_worktrees`, `workspace_authorization_removed`, `session_unavailable`, `duplicate_conversation_connection`, `conversation_in_use`, and `conversation_locked` are not QR re-pair requirements by themselves. `workspace_has_worktrees` means the user must explicitly remove each child worktree first; it is not an authorization or connectivity failure. `host_storage_full` is a Retry-only capacity state that keeps the saved relationship but does not automatically redial. Ordinary `host_unreachable` recovery is bounded to five attempts on a 0/1/2/5/10-second cycle before manual Retry, with a fresh cycle permitted after a later network/foreground event. `host_identity_mismatch`, malformed saved-host data, `client_unknown`, and `client_revoked` still require explicit Pair Again or Forget Host style UX.
 
 ## Reconnect and session selection
 
