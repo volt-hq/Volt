@@ -226,7 +226,7 @@ function largeProgress(
 	return done({ mode: "build", plan } satisfies PlanningState, progressArgs(updates));
 }
 
-/** Every planning card, of a plan too large for it and with a maximal summary; a replan's reason is Latin text. */
+/** Every planning card, of a plan too large for it and with a maximal summary; a replan's reason in Latin and CJK text. */
 const LARGE_CARDS: ReadonlyArray<{
 	readonly card: string;
 	present(shape: LargePlanShape, maxBytes: number): Partial<ToolPresentation> | undefined;
@@ -280,13 +280,13 @@ const LARGE_CARDS: ReadonlyArray<{
 				maxBytes,
 			),
 	},
-	{
-		card: "request_replan",
-		present: (shape, maxBytes) => {
+	...["r", "語"].map((char) => ({
+		card: `request_replan with a reason of ${char}`,
+		present: (shape: LargePlanShape, maxBytes: number) => {
 			const plan = largePlan(shape, 41, "draft");
-			return presented("request_replan", done({ mode: "plan", plan }, { reason: "r".repeat(2_000) }), maxBytes);
+			return presented("request_replan", done({ mode: "plan", plan }, { reason: char.repeat(2_000) }), maxBytes);
 		},
-	},
+	})),
 	{
 		card: "execution message",
 		present: (shape, maxBytes) => {
@@ -751,6 +751,18 @@ describe("planning tool presenters", () => {
 				"### Readable planning tools\n\nReplace serialized state with semantic rendering and retain the complete expanded summary.",
 		});
 		expect(texts(replan.body)).toContain("Checklist · 1/3 complete");
+	});
+
+	it.each([
+		{ script: "Latin", reason: "r".repeat(2_000), shown: "r".repeat(2_000) },
+		// 3 KiB of UTF-8: 1,023 characters of three bytes, and the three of the ellipsis.
+		{ script: "CJK", reason: "語".repeat(2_000), shown: `${"語".repeat(1_023)}…` },
+	])("shows a replan's longest $script reason up to its byte limit, cut at a character", ({ reason, shown }) => {
+		const input = done({ mode: "plan", plan: createPlan("draft") }, { reason });
+		const replan = presented("request_replan", input, PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES);
+		const node = { type: "text", key: "reason", text: shown };
+		expect(replan.summary).toEqual([node]);
+		expect(replan.body?.[0]).toEqual(node);
 	});
 
 	it("shows a draft's title and summary as Markdown only for a submitted or replanned plan", () => {

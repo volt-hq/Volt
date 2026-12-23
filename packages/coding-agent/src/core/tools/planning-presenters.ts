@@ -66,8 +66,9 @@ const PLAN_TITLE_MAX_CHARS = 300;
 const PLAN_SUMMARY_MAX_CHARS = 2_000;
 /** Longest synopsis of a submitted plan's summary a collapsed card shows. */
 const SYNOPSIS_MAX_CHARS = 300;
-/** Longest replan reason shown. */
+/** Longest replan reason shown, and its most serialized bytes: a card holds it twice, in its summary and its body. */
 const REASON_MAX_CHARS = 2_000;
+const REASON_MAX_BYTES = 3 * 1024;
 /** Longest error a failed call shows. */
 const ERROR_MAX_CHARS = 2_000;
 /**
@@ -123,9 +124,9 @@ function bytesOf(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
-/** A note clipped to NOTE_LINE_MAX_CHARS, then to `maxBytes` serialized bytes, cut between characters. */
-function clipNote(note: string, maxBytes: number): string {
-	const text = clip(note, NOTE_LINE_MAX_CHARS);
+/** `value` clipped to `maxChars`, then to `maxBytes` serialized bytes, cut between characters. */
+function clipToBytes(value: string, maxChars: number, maxBytes: number): string {
+	const text = clip(value, maxChars);
 	// bytesOf counts the two quotes JSON wraps a string in.
 	if (bytesOf(text) - 2 <= maxBytes) return text;
 	let room = maxBytes - Buffer.byteLength("…", "utf8");
@@ -571,7 +572,7 @@ function transitionNodes(changes: readonly NumberedLeaf[]): UiNode[] {
 		const { detail: _note, ...row } = changeStep(leaf);
 		nodes.push({ type: "progress", kind: "steps", key: `change:${leaf.key}`, steps: [row] });
 		if (leaf.item.note) {
-			nodes.push(textNode(`note:${leaf.key}`, clipNote(leaf.item.note, noteBytes), "muted"));
+			nodes.push(textNode(`note:${leaf.key}`, clipToBytes(leaf.item.note, NOTE_LINE_MAX_CHARS, noteBytes), "muted"));
 		}
 		const last = !changes.slice(index + 1).some((other) => other.outcome === leaf.outcome);
 		if (completesOutcome(leaf) && last) nodes.push(milestoneNode(leaf));
@@ -651,7 +652,7 @@ function presentProgress(args: Args, plan: PlanState): DonePresentation {
 function presentReplan(args: Args, plan: PlanState): DonePresentation {
 	const { completed, total } = progressOf(plan);
 	const reason = stringArg(args, "reason")?.trim();
-	const summary = reason ? [textNode("reason", clip(reason, REASON_MAX_CHARS))] : [];
+	const summary = reason ? [textNode("reason", clipToBytes(reason, REASON_MAX_CHARS, REASON_MAX_BYTES))] : [];
 	return {
 		title: [
 			{ text: TOOL_LABELS.request_replan, bold: true },
