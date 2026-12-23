@@ -2,4 +2,4 @@
 "@hansjm10/volt-coding-agent": patch
 ---
 
-improvement: Opening a long conversation now allocates less memory. ([#1465](https://github.com/volt-hq/Volt/issues/1465))
+improvement: Opening a long conversation now takes less memory and time while its history loads. ([#1462](https://github.com/volt-hq/Volt/issues/1462))
