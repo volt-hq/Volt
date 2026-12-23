@@ -188,7 +188,7 @@ test("scheduled/manual audit jobs remain independent, read-only, bounded and ret
 			if (step.uses) assert.match(step.uses, /@[a-f0-9]{40}$/);
 			if (step.uses?.startsWith("actions/checkout@")) assert.equal(step.with["persist-credentials"], false);
 			if (step.uses?.startsWith("actions/setup-node@")) assert.equal(step.with["node-version"], "22.23.1");
-			if (step.uses?.startsWith("actions/setup-go@")) assert.equal(step.with["go-version"], "1.27.x");
+			if (step.uses?.startsWith("actions/setup-go@")) assert.equal(step.with["go-version"], "${{ steps.broker-go.outputs.version }}");
 			if (step.run?.includes("npm install")) assert.equal(step.run, "npm install -g npm@11.17.0 --ignore-scripts");
 		}
 	}
@@ -203,6 +203,25 @@ test("scheduled/manual audit jobs remain independent, read-only, bounded and ret
 	assert(scanIndex > contractIndex);
 	assert.equal(broker[scanIndex].if, undefined);
 	assert.equal(broker.find((step) => step.uses?.startsWith("actions/upload-artifact@")).with.path, "${{ runner.temp }}/broker-govulncheck/");
+});
+
+test("the broker is scanned with the one Go version its image is built with", (t) => {
+	const steps = workflow.jobs.broker.steps;
+	const read = steps.find((step) => step.id === "broker-go");
+	assert(steps.indexOf(read) < steps.findIndex((step) => step.uses?.startsWith("actions/setup-go@")));
+	const { temporaryDirectory } = fixture(t);
+	const output = join(temporaryDirectory, "output.txt");
+	const run = (cwd) => {
+		writeFileSync(output, "");
+		const env = { ...process.env, GITHUB_OUTPUT: output.replaceAll("\\", "/") };
+		return spawnSync("bash", ["-eo", "pipefail", "-c", read.run], { cwd, encoding: "utf8", env });
+	};
+	const shipped = run(repoRoot);
+	assert.equal(shipped.status, 0, shipped.stderr);
+	const [, version] = /^version=(\d+\.\d+\.\d+)\n$/.exec(readFileSync(output, "utf8")) ?? [];
+	const dockerfile = readFileSync(join(repoRoot, "services/relay-credential-broker/Dockerfile"), "utf8");
+	assert(version !== undefined && dockerfile.startsWith(`FROM golang:${version}-`));
+	assert.notEqual(run(temporaryDirectory).status, 0, "a Dockerfile that names no version stops the job");
 });
 
 for (const [id, command, reportName] of [
