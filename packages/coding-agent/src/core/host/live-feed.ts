@@ -15,10 +15,11 @@
  * pieces whole; a block's end carries its whole text.
  *
  * The feed also raises the host's own notices (source `host`): a compaction
- * cancelled or failed, retries that gave up, and an Anthropic subscription
- * login on a model the conversation changed to (once per conversation). A
- * `models.json` error names the agent directory, so only the local-only
- * `resources` query reports it.
+ * cancelled or failed, retries that gave up, prompt-cache reads that stay flat
+ * while the context grows (`prompt_cache_flatline`, once per streak), and an
+ * Anthropic subscription login on a model the conversation changed to (once per
+ * conversation). A `models.json` error names the agent directory, so only the
+ * local-only `resources` query reports it.
  */
 
 import type { AssistantMessageEvent, DeepReadonly } from "@hansjm10/volt-ai";
@@ -440,6 +441,18 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			case "prompt_cache_changed":
 				update("prompt_cache", () => ({ kind: "prompt_cache", promptCache: event.promptCache }));
 				return;
+			case "prompt_cache_flatline": {
+				const requests = event.requests.toLocaleString("en-US");
+				const cacheRead = event.cacheRead.toLocaleString("en-US");
+				const uncachedTokens = event.uncachedTokens.toLocaleString("en-US");
+				const continuation =
+					event.continuationReason === undefined ? "" : ` Last Codex continuation: ${event.continuationReason}.`;
+				notice(
+					"warning",
+					`Prompt cache reads have not grown for ${requests} requests while the context did: the last request read ${cacheRead} tokens from the cache, and the ${requests} requests sent ${uncachedTokens} tokens uncached.${continuation}`,
+				);
+				return;
+			}
 			case "thinking_level_changed":
 			case "planning_state_changed":
 			case "fast_mode_changed":

@@ -188,7 +188,9 @@ After each real request, Volt sends at most as many refreshes as cost less toget
 
 Refresh costs appear in the footer totals and session stats. While the idle window runs, the footer shows `cache warm 12m`. When it ends, the footer counts down to expiry and, if `terminal.turnDoneAlert` is on, Volt sends the same bell or notification as a finished turn while the terminal is unfocused.
 
-Volt records metadata-only prompt-cache audit logs (request token counts and gaps, refresh outcomes and costs, keepalive stops; never prompt or response content) as JSONL batches in `~/.volt/agent/prompt-cache-audit/`, keeping the newest 200 files up to 50 MB. Set `VOLT_PROMPT_CACHE_AUDIT=0` to turn them off.
+Volt warns when the prompt cache stops growing with the conversation: at least 5 requests in a row had a larger context than the one before but read no more tokens from the cache, and together they sent at least 50,000 tokens uncached. The warning appears once per streak, and the audit log gets one `flatline` record. A compaction, a model or branch change, or reopening the conversation starts over. Models whose provider has reported no cache read since the conversation was opened never warn.
+
+Volt records metadata-only prompt-cache audit logs (request token counts and gaps, refresh outcomes and costs, keepalive stops, flatlines; never prompt or response content) as JSONL batches in `~/.volt/agent/prompt-cache-audit/`, keeping the newest 200 files up to 50 MB. Set `VOLT_PROMPT_CACHE_AUDIT=0` to turn them off.
 
 ```json
 {

@@ -19,7 +19,7 @@ export interface PromptCacheAuditUsage {
 	costTotal: number;
 }
 
-interface PromptCacheAuditCommon {
+export interface PromptCacheAuditCommon {
 	provider: string;
 	model: string;
 	/** Documented TTL of the active retention tier, when published. */
@@ -56,6 +56,17 @@ export type PromptCacheAuditEvent =
 			reason: PromptCacheKeepAliveStop;
 			/** Milliseconds until the documented expiry when keepalive stopped. */
 			expiresInMs?: number;
+	  })
+	| (PromptCacheAuditCommon & {
+			kind: "flatline";
+			/** Requests in a row whose cache reads did not grow while their context did. */
+			requests: number;
+			/** Tokens those requests sent uncached. */
+			uncachedTokens: number;
+			/** Cache read of the latest of them. */
+			cacheRead: number;
+			/** Why the latest OpenAI Codex request did or did not continue the one before it. */
+			continuationReason?: string;
 	  });
 
 export function promptCacheAuditUsage(usage: Usage): PromptCacheAuditUsage {
@@ -101,8 +112,8 @@ function auditEnabledByEnvironment(): boolean {
 }
 
 /**
- * Metadata-only JSONL audit of prompt-cache requests, refreshes, and keepalive stops, for
- * comparing cache policies over time. Records never contain prompt or response content. Batches
+ * Metadata-only JSONL audit of prompt-cache requests, refreshes, keepalive stops, and flatlines,
+ * for comparing cache policies over time. Records never contain prompt or response content. Batches
  * are written off the caller's stack; a write failure disables the audit without affecting the
  * session.
  */

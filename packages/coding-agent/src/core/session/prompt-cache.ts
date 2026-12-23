@@ -2,7 +2,9 @@
  * The session's prompt cache: the documented retention of the active branch's
  * reusable prompt prefix, keepalive refreshes that renew it while the session
  * idles, and the audit of requests and refreshes. Its status is published as
- * `prompt_cache_changed` whenever it changes.
+ * `prompt_cache_changed` whenever it changes. A streak of requests whose cache
+ * reads stay flat while the context grows is audited and published once, as
+ * `prompt_cache_flatline`.
  */
 
 import type {
@@ -19,7 +21,7 @@ import {
 	resolvePromptCacheRetention,
 } from "@hansjm10/volt-ai";
 import type { AgentSessionEvent } from "../agent-session.ts";
-import { PromptCacheAudit, promptCacheAuditUsage } from "../prompt-cache-audit.ts";
+import { PromptCacheAudit, type PromptCacheAuditCommon, promptCacheAuditUsage } from "../prompt-cache-audit.ts";
 import {
 	PROMPT_CACHE_REFRESH_ENTRY_TYPE,
 	PromptCacheKeepAlive,
@@ -38,6 +40,24 @@ import {
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionWriter } from "../session-writer.ts";
 import type { SettingsManager } from "../settings-manager.ts";
+
+/** A flatline is published once its streak has at least this many flat requests... */
+const FLATLINE_MIN_REQUESTS = 5;
+/** ...which together sent at least this many tokens uncached. */
+const FLATLINE_MIN_UNCACHED_TOKENS = 50_000;
+
+/** Requests in a row whose cache reads did not grow while their context did. */
+interface FlatlineStreak {
+	/** The compaction or model change the requests follow, and the branch switch: another one starts over. */
+	readonly scope: string;
+	/** Prompt tokens and cache read of the latest request. */
+	readonly contextTokens: number;
+	readonly cacheRead: number;
+	/** Flat requests and the tokens they sent uncached; the request the streak starts from counts in neither. */
+	readonly requests: number;
+	readonly uncachedTokens: number;
+	readonly warned: boolean;
+}
 
 export interface SessionPromptCacheHost {
 	/** Global config directory the audit writes under. */
@@ -92,6 +112,9 @@ export class SessionPromptCache {
 	 * was handed a retained status still hears when it becomes absent.
 	 */
 	private published: { status: PromptCacheStatus | undefined } | undefined;
+	private flatline: FlatlineStreak | undefined;
+	/** `provider/model` of each model whose provider reported a cache read since the session opened. */
+	private readonly modelsWithCacheReads = new Set<string>();
 
 	constructor(host: SessionPromptCacheHost) {
 		this.host = host;
@@ -178,7 +201,7 @@ export class SessionPromptCache {
 		return model !== undefined && message.provider === model.provider && message.model === model.id;
 	}
 
-	private auditCommon(model: Model<Api>) {
+	private auditCommon(model: Model<Api>): PromptCacheAuditCommon {
 		const keepAlive = this.host.settingsManager.getPromptCacheKeepAlive();
 		const retention = resolvePromptCacheRetention(model, this.host.cacheRetention());
 		const ttlSeconds = retention === "none" ? undefined : model.promptCache?.retention[retention]?.ttlSeconds;
@@ -244,7 +267,7 @@ export class SessionPromptCache {
 
 	/**
 	 * A provider request ended: confirm its renewal once the provider read the prompt, publish the
-	 * resulting status, and audit it.
+	 * resulting status, audit it, and count it towards a flatline.
 	 */
 	requestEnded(message: AssistantMessage): void {
 		const basis = this.requestBasis;
@@ -262,15 +285,56 @@ export class SessionPromptCache {
 		if (!this.isCurrentModelMessage(message)) return;
 		const model = this.host.model();
 		if (!model) return;
+		const common = this.auditCommon(model);
 		this.audit.record({
 			kind: "request",
-			...this.auditCommon(model),
+			...common,
 			stopReason: message.stopReason,
 			precededBy: basis.precededBy,
 			...(basis.previousAt === undefined ? {} : { gapMs: message.timestamp - basis.previousAt }),
 			...(basis.prefixTokens === undefined ? {} : { prefixTokens: basis.prefixTokens }),
 			usage: promptCacheAuditUsage(usage),
 		});
+		this.trackFlatline(common, message);
+	}
+
+	/**
+	 * Extend the flatline streak with a request that ended, or start over from it. A streak that reaches
+	 * both limits is audited and published once.
+	 */
+	private trackFlatline(common: PromptCacheAuditCommon, message: AssistantMessage): void {
+		const { input, cacheRead, cacheWrite } = message.usage;
+		const modelKey = `${common.provider}/${common.model}`;
+		if (cacheRead > 0) this.modelsWithCacheReads.add(modelKey);
+		const contextTokens = input + cacheRead + cacheWrite;
+		const boundary = this.host.sessionManager
+			.getBranch()
+			.findLast((entry) => entry.type === "compaction" || entry.type === "model_change");
+		const scope = `${boundary?.id}:${this.host.conversation().state.branchSwitchOrdinal}`;
+		const previous = this.flatline;
+		if (previous?.scope !== scope || cacheRead > previous.cacheRead || contextTokens <= previous.contextTokens) {
+			this.flatline = { scope, contextTokens, cacheRead, requests: 0, uncachedTokens: 0, warned: false };
+			return;
+		}
+		const requests = previous.requests + 1;
+		const uncachedTokens = previous.uncachedTokens + input + cacheWrite;
+		const warn =
+			!previous.warned &&
+			requests >= FLATLINE_MIN_REQUESTS &&
+			uncachedTokens >= FLATLINE_MIN_UNCACHED_TOKENS &&
+			this.modelsWithCacheReads.has(modelKey);
+		this.flatline = { scope, contextTokens, cacheRead, requests, uncachedTokens, warned: previous.warned || warn };
+		if (!warn) return;
+		const continuationReason = message.diagnostics?.findLast((diagnostic) => diagnostic.type === "codex_request")
+			?.details?.continuationReason;
+		const flatline = {
+			requests,
+			uncachedTokens,
+			cacheRead,
+			...(typeof continuationReason === "string" ? { continuationReason } : {}),
+		};
+		this.audit.record({ kind: "flatline", ...common, ...flatline });
+		this.host.emit({ type: "prompt_cache_flatline", ...flatline });
 	}
 
 	private async refresh(reason: PromptCacheRefreshReason): Promise<boolean> {
