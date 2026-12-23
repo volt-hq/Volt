@@ -80,7 +80,11 @@ The delivery commits as one batch: a client input's `started` transition, the pr
 transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
 ```
 
-Rewrites a copy of the branch messages before conversion, for one request. The result is never committed. When the log changes between request preparation and admission, the kernel rebuilds the context with `buildContext`, which applies this hook again.
+Returns the messages to convert for one request, in place of the branch messages.
+
+`messages` is the turn's own, not a copy: it shares its messages with the log. Copy what the hook wants to edit, for example with `structuredClone`, and return the messages to send.
+
+The result is never committed. When the log changes between request preparation and admission, the kernel rebuilds the context with `buildContext`, which applies this hook again.
 
 ## requestBoundary
 

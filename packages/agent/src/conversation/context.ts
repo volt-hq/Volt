@@ -10,7 +10,10 @@ import type { ConversationState } from "./fold.ts";
 import { isCoreLogEntry } from "./log.ts";
 
 export interface BuildContextOptions {
-	/** Rewrites the branch messages before conversion. It receives a copy it may change freely. */
+	/**
+	 * Returns the messages to convert in place of the branch messages. It receives the state's own messages:
+	 * copy what you edit.
+	 */
 	readonly transformContext?: (
 		messages: AgentMessage[],
 		signal?: AbortSignal,
@@ -25,9 +28,7 @@ export interface BuildContextOptions {
 /** The provider messages for the fold's active branch. Never changes `state`. */
 export async function buildContext(state: ConversationState, options: BuildContextOptions): Promise<Message[]> {
 	const source = options.thinkingLevels ? withThinkingLevels(state) : [...state.context.messages];
-	const messages = options.transformContext
-		? await options.transformContext(structuredClone(source), options.signal)
-		: source;
+	const messages = options.transformContext ? await options.transformContext(source, options.signal) : source;
 	return applyReplayPolicy(await options.convertToLlm(messages));
 }
 
