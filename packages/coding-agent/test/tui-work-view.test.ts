@@ -166,6 +166,67 @@ describe("the TUI's work from its client", () => {
 		]);
 	});
 
+	it.each([
+		["cancelled", "printed"],
+		["interrupted", "printed"],
+		["completed", "recorded"],
+		["failed", "recorded"],
+	] as const)(
+		"keeps printed output until its work is known to have completed or failed (%s)",
+		async (outcome, shown) => {
+			let state = stateWith([item("w1")]);
+			let answer = { text: "printed", final: false };
+			const query = vi.fn(async () => ({
+				workId: "w1",
+				offset: 0,
+				nextOffset: null,
+				totalScalars: answer.text.length,
+				truncated: false,
+				...answer,
+			}));
+			const options = {
+				client: () => ({ query }) as unknown as ProtocolClient,
+				holder: {
+					get state() {
+						return state;
+					},
+					live: emptyLiveFold(),
+					subscribe: () => () => undefined,
+				},
+			};
+			const work = new ConversationWork(options);
+			const heard = vi.fn();
+			work.subscribe(heard);
+			const newest = (from = work) => from.newestOutput(from.items()[0]!);
+			expect(newest()).toBeUndefined();
+			await vi.waitFor(() => expect(newest()).toBe("printed"));
+
+			// The host's record answers before the fold holds the outcome.
+			state = stateWith([item("w1", { state: "cancelling" })]);
+			answer = { text: "recorded", final: true };
+			const version = work.outputVersion("w1");
+			heard.mockClear();
+			expect(newest()).toBe("printed");
+			expect(work.readingOutput("w1")).toBe(true);
+			await vi.waitFor(() => expect(work.readingOutput("w1")).toBe(false));
+			expect(newest()).toBe("printed");
+			expect(work.outputVersion("w1")).not.toBe(version);
+			expect(heard).toHaveBeenCalledOnce();
+			expect(query).toHaveBeenCalledTimes(2);
+
+			state = stateWith([item("w1", { state: "cancelling", outcome, finishedOrdinal: 5 })]);
+			expect(newest()).toBe("printed");
+			expect(query).toHaveBeenCalledTimes(shown === "printed" ? 2 : 3);
+			await vi.waitFor(() => expect(newest()).toBe(shown));
+			expect(work.readingOutput("w1")).toBe(false);
+
+			// Without printed output, as after reopening the conversation, the record shows.
+			const reopened = new ConversationWork(options);
+			expect(newest(reopened)).toBeUndefined();
+			await vi.waitFor(() => expect(newest(reopened)).toBe("recorded"));
+		},
+	);
+
 	it("opens a linked conversation observed, and pages its older entries when its snapshot is bounded", async () => {
 		const tail = [
 			message(50, "e49", "user", "the newest question"),
