@@ -1,7 +1,8 @@
 /**
  * #183: `/review tools` offered every tool of the conversation but the workspace file tools, though a review's
  * passes run in sessions of their own that have only extension tools and the built-ins they create. The host now
- * marks the tools a review can be given, and the terminal's picker and its saved names follow it.
+ * marks the tools a review can be given, and the terminal's picker and its saved names follow it. A review started
+ * by a client's `review` intent or an extension's `ctx.reviews.start` is refused the other tools by name.
  */
 
 import { execFileSync } from "node:child_process";
@@ -14,7 +15,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient } from "../../../src/client/protocol-client.ts";
 import type { AgentSession } from "../../../src/core/agent-session.ts";
 import { AuthStorage } from "../../../src/core/auth-storage.ts";
-import type { ToolDefinition } from "../../../src/core/extensions/index.ts";
+import type { ExtensionContext, ToolDefinition } from "../../../src/core/extensions/index.ts";
 import {
 	createEmptyMcpMergedConfig,
 	finalizeMcpConfig,
@@ -41,6 +42,16 @@ import { createHostHarness } from "../host-harness.ts";
 import { createTuiHarness, type TuiHarnessOptions, waitForScreen } from "../tui-harness.ts";
 
 const SDK_TOOL = "sdk_deploy";
+
+const scoutPath = join(tmpdir(), "volt-183-agents", "scout.md");
+const scout: SubagentDefinition = {
+	name: "scout",
+	description: "scout description",
+	systemPrompt: "scout system prompt",
+	source: "project",
+	sourceInfo: createSyntheticSourceInfo(scoutPath, { source: "local", scope: "project" }),
+	filePath: scoutPath,
+};
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -266,17 +277,69 @@ describe("a review given an extension's version of bash", () => {
 	});
 });
 
-describe("the terminal's review tools", () => {
-	const scoutPath = join(tmpdir(), "volt-183-agents", "scout.md");
-	const scout: SubagentDefinition = {
-		name: "scout",
-		description: "scout description",
-		systemPrompt: "scout system prompt",
-		source: "project",
-		sourceInfo: createSyntheticSourceInfo(scoutPath, { source: "local", scope: "project" }),
-		filePath: scoutPath,
-	};
+describe("a review started with tools it cannot use", () => {
+	const refused = ["subagent", "worktree", "request_user_input", "read", "mcp", SDK_TOOL];
 
+	/** A conversation that has the refused tools, with a change to review, a client, and an extension's context. */
+	async function setup() {
+		let extension: ExtensionContext | undefined;
+		const harness = await createHostHarness({
+			customTools: [tool(SDK_TOOL)],
+			subagents: [scout],
+			permissions: ["exec"],
+			extension: (volt) => {
+				volt.on("session_start", (_event, ctx) => {
+					extension = ctx;
+				});
+			},
+			// The working directory is the agent directory too. A lazy server starts no process.
+			beforeCreate: (sessionManager) =>
+				writeFileSync(
+					join(sessionManager.getCwd(), "mcp.json"),
+					JSON.stringify({ servers: { unused: { command: "unused-mcp-server", lifecycle: "lazy" } } }),
+				),
+		});
+		cleanups.push(() => harness.cleanup());
+		const conversation = await harness.openStartup();
+		reviewRepository(conversation.cwd);
+		// A conversation offers request_user_input only while a client answers it.
+		const client = await createLoopbackClient(harness.host, conversation, {
+			anchor: false,
+			hostRequests: ["user_input"],
+		});
+		cleanups.push(() => client.stop());
+		const { session } = conversation;
+		// The conversation has them, so it is the review that is refused them.
+		expect(session.getAllTools().map(({ name }) => name)).toEqual(expect.arrayContaining(refused));
+		return {
+			client,
+			extension: extension!,
+			reviews: () => session.work.list().filter(({ kind }) => kind === "review"),
+		};
+	}
+
+	it("is refused them by name through the review intent, before anything starts", async () => {
+		const { client, reviews } = await setup();
+		await expect(
+			client.intent("review", { target: "uncommitted", tools: ["bash", ...refused] }),
+		).rejects.toMatchObject({
+			reason: { code: "invalid_input", message: `Not available to reviews: ${refused.join(", ")}` },
+		});
+		expect(reviews()).toEqual([]);
+	});
+
+	it("is refused them by name through ctx.reviews.start, before anything starts", async () => {
+		const { extension, reviews } = await setup();
+		await expect(
+			extension.reviews.start({ target: { kind: "uncommitted" }, tools: ["bash", ...refused] }),
+		).rejects.toMatchObject({
+			message: `ctx.reviews.start: tools not available to reviews: ${refused.join(", ")}`,
+		});
+		expect(reviews()).toEqual([]);
+	});
+});
+
+describe("the terminal's review tools", () => {
 	async function start(options: TuiHarnessOptions = {}) {
 		const harness = await createTuiHarness({
 			extension: (volt) => volt.registerTool(tool("review_note")),

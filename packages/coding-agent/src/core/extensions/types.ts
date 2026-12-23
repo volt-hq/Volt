@@ -541,8 +541,9 @@ export interface ExtensionReviewStartOptions {
 	/**
 	 * Tools of the conversation the review may use beside its read-only
 	 * snapshot tools, such as `bash` to run checks and tests, on any engine:
-	 * they run in disposable checkouts of the reviewed head. The workspace file
-	 * tools (read, grep, find, ls, edit, write) are refused.
+	 * they run in disposable checkouts of the reviewed head. A tool a review
+	 * cannot provide is refused by name, such as a workspace file tool (read,
+	 * grep, find, ls, edit, write) or an MCP, subagent, or SDK tool.
 	 */
 	readonly tools?: readonly string[];
 	/**

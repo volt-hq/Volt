@@ -125,7 +125,6 @@ import type { WorkContext, WorkExecution, WorkRegistry } from "./work/registry.t
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 export { createReviewSeedMessage } from "./review-presentation.ts";
-export { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "./review-tool-policy.ts";
 export type { ParsedReview, ReviewCoverage, ReviewFinding, ReviewTarget };
 export type ResolvedReview = ReviewSnapshot;
 
