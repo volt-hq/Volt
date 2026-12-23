@@ -85,9 +85,6 @@ type InteractiveTestAccess = {
 /** The tool call that launched the fixture's job. */
 const LAUNCH_CALL = "live-background-launch";
 
-/** What the record of the fixture's job keeps as its output once it was cancelled. */
-const CANCELLED_RECORD = "The completion of the cancelled job was dropped";
-
 const fixtures: Array<{ mode: InteractiveMode; harnesses: Harness[]; runtime: TestJobRuntime; finish: () => void }> =
 	[];
 
@@ -266,12 +263,10 @@ async function createFixture(
 		tool: "bash",
 		toolCallId: LAUNCH_CALL,
 		label: "Run focused integration checks",
-		run: async (signal, onUpdate) => {
+		run: async (_signal, onUpdate) => {
 			update = onUpdate;
 			onUpdate({ content: [{ type: "text", text: "first live output" }] });
 			await pending;
-			// As a session's job ends: the completion of a cancelled one is not taken.
-			if (signal.aborted) throw new Error(CANCELLED_RECORD);
 			return { content: [{ type: "text", text: "final output" }], isError: outcome === "failed" };
 		},
 	});
@@ -1060,7 +1055,7 @@ describe("interactive background jobs", () => {
 		});
 	});
 
-	it("keeps what a cancelled job printed when the read under way answers with its record", async () => {
+	it("writes the card of a cancelled job to scrollback once it shows its recorded output", async () => {
 		const { terminal, jobs, job, finish, draw, query, hold, scrollback } = await launchAboveRows();
 		const answers = hold();
 		await jobs.cancel(job.id);
@@ -1068,35 +1063,53 @@ describe("interactive background jobs", () => {
 		expect(query).toHaveBeenCalled();
 		finish();
 		await jobs.wait([job.id]);
-		expect(jobs.get(job.id).output).toBe(CANCELLED_RECORD);
 		await draw();
 		expect(terminal.getViewport().join("\n")).toContain("Cancelled · Run focused integration checks");
+		expect(terminal.getViewport().join("\n")).toContain("first live output");
 		expect(scrollback()).toEqual([]);
 
 		answers.resolve();
 		await vi.waitFor(async () => {
 			await draw();
-			expectCommitted(scrollback(), "Cancelled", "first live output");
+			expectCommitted(scrollback(), "Cancelled", "final output");
 		});
 	});
 
-	it("writes the card of a cancelled job to scrollback without reading its record", async () => {
-		const { jobs, job, finish, draw, query, hold, scrollback } = await launchAboveRows();
-		await jobs.cancel(job.id);
-		await draw();
-		expect(query).toHaveBeenCalled();
-		await Promise.all(query.mock.results.map((result) => result.value));
-		await draw();
+	it("writes the card of an interrupted job to scrollback with what it printed, without reading its record", async () => {
+		const { runtime, jobs, job, finish, draw, hold, scrollback } = await launchAboveRows();
 		// No answer comes from here on.
 		hold();
+		const closing = runtime.close();
 		finish();
-		await jobs.wait([job.id]);
-		expect(jobs.get(job.id).output).toBe(CANCELLED_RECORD);
+		await closing;
+		expect(jobs.get(job.id).status).toBe("interrupted");
 		await vi.waitFor(async () => {
 			await draw();
-			expectCommitted(scrollback(), "Cancelled", "first live output");
+			expectCommitted(scrollback(), "Interrupted", "first live output");
 		});
 	});
+
+	it.each(["regular", "fullscreen"] as const)(
+		"shows the recorded output of a cancelled job on its card, also once drawn afresh (%s)",
+		async (tuiMode) => {
+			const fixture = await createFixture(tuiMode);
+			const { access, terminal, jobs, job, finish } = fixture;
+			await acknowledgeLaunch(fixture);
+			await jobs.cancel(job.id);
+			finish();
+			await jobs.wait([job.id]);
+			const expectCard = () =>
+				vi.waitFor(async () => {
+					access.workRowsCoalescer.flush();
+					await terminal.waitForRender();
+					expect(terminal.getViewport().join("\n")).toContain("Cancelled · Run focused integration checks");
+					expect(terminal.getViewport().join("\n")).toContain("final output");
+				});
+			await expectCard();
+			access.transcript.rebuild();
+			await expectCard();
+		},
+	);
 
 	it("writes the card to scrollback with what it last had when its output cannot be read", async () => {
 		const { terminal, jobs, job, finish, draw, hold, scrollback } = await launchAboveRows();

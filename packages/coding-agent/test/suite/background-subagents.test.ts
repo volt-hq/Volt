@@ -748,6 +748,28 @@ describe("native background subagents", () => {
 		}
 	});
 
+	it("records what the subagent tool reports when its job is cancelled", async () => {
+		const context = await setup();
+		try {
+			const params = { agent: "general", task: "independent task", background: true };
+			const job = jobSnapshot(await startSubagent(context, params));
+			await vi.waitFor(() => expect(context.signals).toHaveLength(1));
+			await context.session.jobs.cancel(job.id);
+			await context.session.work.settled(job.id);
+			// The tool reports the reason its delegation was stopped for.
+			expect(context.session.work.get(job.id)).toMatchObject({
+				outcome: "cancelled",
+				result: { output: { text: "Work cancelled" } },
+			});
+			const jobs = context.session.state.tools.find((tool) => tool.name === "jobs")!;
+			const read = jobSnapshot(await jobs.execute("read", { action: "read", id: job.id }));
+			expect(read.output).toContain("Work cancelled");
+			expect(read.output).not.toContain("stale session generation");
+		} finally {
+			await context.cleanup();
+		}
+	});
+
 	it("records a delegated child as subagent work of the conversation, with its report", async () => {
 		const context = await setup();
 		try {
