@@ -260,6 +260,7 @@ All post-handshake traffic is protocol 1 JSONL:
 
 - Each frame is one JSON object encoded as UTF-8 and terminated by LF (`\n`).
 - Split only on LF byte `0x0a`. Do not treat CR, Unicode line separator U+2028, or Unicode paragraph separator U+2029 as frame terminators.
+- No line the host writes contains an escape for an unpaired surrogate (such as `\ud83d`, half an emoji), in a value or an object key: U+FFFD stands in its place.
 - Bytes after the hello LF are preserved as the stream's first frames. Clients may pipeline `hello` (and their first subscription) immediately after the handshake line.
 - A frame in either direction is at most 4 MiB minus the LF (`DEFAULT_IROH_RPC_MAX_LINE_BYTES`). The host measures an inbound line's bytes before it parses any: a longer line ends the stream with `fatal{code: "frame_too_large"}`. The host bounds what it writes to the same limit (below).
 - Overlong or unterminated handshake lines are rejected before any frame is read.
