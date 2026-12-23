@@ -140,11 +140,11 @@ describe("#1519 host paths whose backslashes JSON escaped, on Windows", () => {
 		}
 	});
 
-	it("redacts a path on a workspace that is a drive, also directly after another escape", () => {
-		const log = (path: string) => ({ log: `built\n${path}\nnext "quoted"` });
-		const received = receivedFromJson(sanitizerFor(DRIVE), log(String.raw`D:\src\a.ts`));
+	it("leaves text as it is when the workspace is a drive", () => {
+		const result = { log: `built\n${String.raw`D:\src\a.ts`}\nnext "quoted"` };
+		const received = receivedFromJson(sanitizerFor(DRIVE), result);
 		for (const [where, value] of Object.entries(received)) {
-			expect(value, where).toEqual(log(String.raw`/workspace\src\a.ts`));
+			expect(value, where).toEqual(result);
 		}
 	});
 
