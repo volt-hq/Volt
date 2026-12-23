@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 
@@ -91,8 +92,9 @@ interface IrohRemoteOutboundSanitizerContext {
 	/**
 	 * Finds every redacted root, whole, in text: its names, each as the root has
 	 * it, in NFC or in NFD, with any run of slashes and backslashes between them.
-	 * Of two roots that start at one place it finds the longer. A root without
-	 * names, `/`, is never found.
+	 * Any character of a name may be escaped as in JSON or percent-encoded. Of two
+	 * roots that start at one place it finds the longer. A root without names,
+	 * `/`, is never found.
 	 */
 	whole: RegExp;
 	/**
@@ -174,7 +176,7 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 /**
  * The pieces of the expression that finds `root` in text: its names, each as it is here, in NFC or in NFD, and between
  * two of them any run of slashes and backslashes, since JSON may write `/` as `\/` and doubles a backslash each time it
- * holds the text. What comes before the first name is the root's too:
+ * holds the text. `spelledName` says how a name may be written. What comes before the first name is the root's too:
  * - `/home/bob/repo`: exactly one slash. `ci//home/bob/repo` keeps its first.
  * - `D:\repo`: nothing.
  * - `\\nas\repo`, a network share: a whole run of two or more.
@@ -184,7 +186,7 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
  */
 function rootPieces(root: string): string[] {
 	if (/^[a-z]:\\$/i.test(root)) {
-		return [`(?:(?<![a-z])|(?<=\\\\(?:[bfnrt]|u[0-9a-f]{4})))${root.slice(0, 2)}(?=[\\\\/])`];
+		return [`(?:(?<![a-z])|(?<=\\\\(?:[bfnrt]|u[0-9a-f]{4})))${spelledName(root.slice(0, 2), true)}(?=[\\\\/])`];
 	}
 	const names = root.split(/[\\/]+/).filter((name) => name.length > 0);
 	if (names.length === 0) return [];
@@ -193,8 +195,42 @@ function rootPieces(root: string): string[] {
 	const separators = "[\\\\/]+(?![\\\\/])";
 	return names.flatMap((name, index) => {
 		const forms = new Set([name, name.normalize("NFC"), name.normalize("NFD")]);
-		return [index === 0 ? start : separators, `(?:${[...forms].map(escapeRegExp).join("|")})`];
+		const before = index === 0 ? start : separators;
+		return [before, `(?:${[...forms].map((form) => spelledName(form, before === "")).join("|")})`];
 	});
+}
+
+/**
+ * The expression that finds `name` with each character written in any of these ways:
+ * - as itself;
+ * - as JSON escapes it: `\"`, `\n`, or `\u00e9` for each UTF-16 unit, after any number of backslashes, since JSON inside
+ *   JSON multiplies them. The separators before the character may have taken them all: one stands before it then;
+ * - percent-encoded, as in a `file:` link: `%C3%A9`, its UTF-8 bytes.
+ *
+ * On Windows an escape may be that of the other case, as the character itself may.
+ *
+ * A `name` that `leads`, as a drive does, has nothing before it in the expression. The backslashes before its first
+ * character are a whole run: tried from each backslash of a long one, the search would take quadratic time.
+ */
+function spelledName(name: string, leads: boolean): string {
+	const backslashes = "\\\\*(?<=\\\\)";
+	const eitherCase = (hex: string) => hex.replace(/[a-f]/g, (digit) => `[${digit}${digit.toUpperCase()}]`);
+	return Array.from(name, (character, index) => {
+		const cases = sep === "\\" ? [character, character.toLowerCase(), character.toUpperCase()] : [character];
+		// Not `SS` for `ß`.
+		const forms = [...new Set(cases)].filter((form) => form.length === character.length);
+		const escapes = forms.map((form) =>
+			form
+				.split("")
+				.map((unit) => `u${eitherCase(unit.charCodeAt(0).toString(16).padStart(4, "0"))}`)
+				.join(backslashes),
+		);
+		const shortEscape = /^"\\([^u])"$/.exec(JSON.stringify(character))?.[1];
+		if (shortEscape !== undefined) escapes.push(shortEscape);
+		const encoded = forms.map((form) => eitherCase(Buffer.from(form).toString("hex").replace(/../g, "%$&")));
+		const escaped = `${leads && index === 0 ? "(?<!\\\\)\\\\+" : backslashes}(?:${escapes.join("|")})`;
+		return `(?:${[escapeRegExp(character), escaped, ...encoded].join("|")})`;
+	}).join("");
 }
 
 function realRoot(root: string): string {
@@ -498,9 +534,10 @@ function resolveToRoot(path: string, before: string, context: IrohRemoteOutbound
 	const root = result.search(context.whole);
 	if (root === -1) return path;
 	// The drive is part of the root that starts there, unless the text has it already, as in `\nD:/repo` in JSON. It is
-	// none of a root further on, as in `/p:OutDir=D:\repo`.
-	const beforeAdded = before.slice(before.length - added.length).toLowerCase();
-	return root === 0 && beforeAdded !== added.toLowerCase() ? result : result.slice(added.length);
+	// none of a root further on, as in `/p:OutDir=D:\repo`. No drive before a path is written longer than `\u0044:`: a
+	// path starts after a `:`, but not after `%3A` or `\u003a`.
+	const drive = new RegExp(`${spelledName(added, true)}$`, "i");
+	return root === 0 && !drive.test(before.slice(-"\\u0044:".length)) ? result : result.slice(added.length);
 }
 
 function splitTrailingPathPunctuation(value: string): { path: string; suffix: string } {

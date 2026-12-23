@@ -1,11 +1,13 @@
 /**
  * How a redacted root is found in text (#1529): by its names, with any run of
- * slashes and backslashes between them (#1551). However JSON text spells a path
- * below a root, a paired phone reads every value as it was, with `/workspace`
- * for the root and what follows it as the host wrote it (#1553). A path in text
- * that reaches a root through `.` or `..`, or on Windows without its drive, is
- * resolved only as far as that takes. A field that is one path (#1552) is
- * resolved whole, below whichever root holds it, and has forward slashes.
+ * slashes and backslashes between them (#1551) and each character of a name as
+ * itself, as JSON escapes it or percent-encoded (#1554). However JSON text or a
+ * `file:` link spells a path below a root, a paired phone reads every value as
+ * it was, with `/workspace` for the root and what follows it as the host wrote
+ * it (#1553). A path in text that reaches a root through `.` or `..`, or on
+ * Windows without its drive, is resolved only as far as that takes. A field that
+ * is one path (#1552) is resolved whole, below whichever root holds it, and has
+ * forward slashes.
  */
 
 import type * as Fs from "node:fs";
@@ -62,9 +64,52 @@ function swapped(text: string, from: string, to: string, flags: readonly boolean
 	return text.replaceAll(from, () => (flags[index++] ? to : from));
 }
 
-/** `value` as JSON text, once for each of `depths`, which say of every `/` in turn whether it is written `\/` there. */
-function written(value: string, depths: readonly (readonly boolean[])[]): string {
-	return depths.reduce((text, escaped) => swapped(JSON.stringify(text), "/", String.raw`\/`, escaped), value);
+/** Which characters are written in hex digits, and whether those are in upper case. The flags are read in turn, over and over. */
+interface HexSpelling {
+	readonly flags: readonly boolean[];
+	readonly upper: boolean;
+}
+
+const hexSpelling = fc.record({
+	flags: fc.array(fc.boolean(), { minLength: 1, maxLength: 16 }),
+	upper: fc.boolean(),
+});
+
+const hex = (code: number, digits: number, upper: boolean): string => {
+	const text = code.toString(16).padStart(digits, "0");
+	return upper ? text.toUpperCase() : text;
+};
+
+/** `\uXXXX` in one JSON text of several, that of the depth `at`. */
+interface UnicodeEscapes extends HexSpelling {
+	readonly at: number;
+}
+
+/** Where private use characters start: one stands for a character until the depth that escapes it. */
+const PRIVATE_USE = 0xe000;
+
+/**
+ * `value` as JSON text, once for each of `depths`, which say of every `/` in turn whether it is written `\/` there. At one
+ * depth `unicode` writes further characters `\uXXXX`: none that JSON escapes itself, no `/`, and nothing percent-encoded.
+ */
+function written(value: string, depths: readonly (readonly boolean[])[], unicode?: UnicodeEscapes): string {
+	let index = 0;
+	const marked = (character: string) =>
+		character.length === 1 && unicode?.flags[index++ % unicode.flags.length]
+			? String.fromCharCode(PRIVATE_USE + character.charCodeAt(0))
+			: character;
+	const start =
+		unicode !== undefined && unicode.at < depths.length
+			? value.replace(/%[0-9a-f]{2}|[^\p{Cc}"/\\]/giu, marked)
+			: value;
+	return depths.reduce((text, escaped, depth) => {
+		const json = swapped(JSON.stringify(text), "/", String.raw`\/`, escaped);
+		if (unicode?.at !== depth) return json;
+		return json.replace(
+			/[\ue000-\uf8ff]/g,
+			(mark) => `\\u${hex(mark.charCodeAt(0) - PRIVATE_USE, 4, unicode.upper)}`,
+		);
+	}, start);
 }
 
 function parsed(text: string, depth: number): string {
@@ -93,7 +138,13 @@ const FILLERS = [
 	"\n",
 	`\t${String.raw`C:\other\b.ts`}\n`,
 ];
-const filler = fc.constantFrom(...FILLERS);
+/** A piece of a text, and what a paired phone reads in its place. */
+type Piece = readonly [text: string, shown: string];
+
+const unchanged = (text: string): Piece => [text, text];
+const joined = (pieces: readonly Piece[], part: 0 | 1): string => pieces.map((piece) => piece[part]).join("");
+
+const filler = fc.constantFrom(...FILLERS).map(unchanged);
 
 /** Names below a root, "café" both composed and decomposed. An empty one at the end leaves a separator there. */
 const namesFrom = (...names: string[]): fc.Arbitrary<string[]> =>
@@ -104,38 +155,92 @@ const namesFrom = (...names: string[]): fc.Arbitrary<string[]> =>
 		)
 		.map((parts) => parts.flat());
 
-const path = fc.tuple(
-	fc.constantFrom(...ROOTS),
-	namesFrom(String.raw`back\slash`).map((names) => names.map((name) => `/${name}`).join("")),
-);
+/** `path` as in a `file:` link: what is not safe in a URL is percent-encoded, and other characters as `spelling` says. */
+function percentEncoded(path: string, { flags, upper }: HexSpelling): string {
+	let index = 0;
+	return path.replace(/[^/]/gu, (character) =>
+		flags[index++ % flags.length] || !/^[\w.~:-]$/.test(character)
+			? [...new TextEncoder().encode(character)].map((byte) => `%${hex(byte, 2, upper)}`).join("")
+			: character,
+	);
+}
 
-/** Up to three paths with text between them, each root a piece of its own. */
-const piecesOf = (path: fc.Arbitrary<string[]>): fc.Arbitrary<string[]> =>
+/** The path `below` a `root`, plainly, or percent-encoded in a link that starts with `scheme`. The root is a piece of its own. */
+function pathPieces(root: string, below: string, scheme: string, link: HexSpelling | undefined): Piece[] {
+	if (link === undefined) return [[root, "/workspace"], unchanged(below)];
+	return [unchanged(scheme), [percentEncoded(root, link), "/workspace"], unchanged(percentEncoded(below, link))];
+}
+
+const path = fc
+	.tuple(fc.constantFrom(...ROOTS), namesFrom(String.raw`back\slash`), fc.option(hexSpelling, { nil: undefined }))
+	.map(([root, names, link]) => pathPieces(root, names.map((name) => `/${name}`).join(""), "file://", link));
+
+/** Up to three paths with text between them. */
+const piecesOf = (path: fc.Arbitrary<Piece[]>): fc.Arbitrary<Piece[]> =>
 	fc
 		.tuple(
-			fc.option(filler, { nil: "" }),
+			fc.option(filler, { nil: unchanged("") }),
 			path,
 			fc.array(fc.tuple(filler, path), { maxLength: 2 }),
-			fc.option(filler, { nil: "" }),
+			fc.option(filler, { nil: unchanged("") }),
 		)
-		.map(([before, first, more, after]) => [before, ...first, ...more.flat(2), after]);
+		.map(([before, first, more, after]) => [
+			before,
+			...first,
+			...more.flatMap(([between, next]) => [between, ...next]),
+			after,
+		]);
 
-/** The most slashes a path can hold: four in a root, a network share's, three below it, and one at its end. */
-const PATH_SLASHES = 8;
+/** The most slashes a path can hold: the three of `file:///`, two in a root on a drive, three below it, and one at its end. */
+const PATH_SLASHES = 9;
 const SLASHES = 3 * PATH_SLASHES;
 const depths = fc.array(fc.array(fc.boolean(), { minLength: SLASHES, maxLength: SLASHES }), { maxLength: 3 });
+const unicode = fc.option(
+	fc.tuple(hexSpelling, fc.nat(2)).map(([spelling, at]): UnicodeEscapes => ({ ...spelling, at })),
+	{ nil: undefined },
+);
 
 describe("a redacted root in text", () => {
-	it("is replaced however JSON spells its path, and every value stays otherwise as it was", () => {
+	it("is replaced however JSON or a link spells its path, and every value stays otherwise as it was", () => {
 		fc.assert(
-			fc.property(piecesOf(path), depths, (pieces, depths) => {
-				const redacted = sanitizer.sanitizeText(written(pieces.join(""), depths));
-				expect(parsed(redacted, depths.length)).toBe(
-					pieces.map((piece) => (ROOTS.includes(piece) ? "/workspace" : piece)).join(""),
-				);
+			fc.property(piecesOf(path), depths, unicode, (pieces, depths, unicode) => {
+				const redacted = sanitizer.sanitizeText(written(joined(pieces, 0), depths, unicode));
+				expect(parsed(redacted, depths.length)).toBe(joined(pieces, 1));
 			}),
 			{ numRuns: 2_000 },
 		);
+	});
+
+	const QUOTED = '/srv/R&D "beta"/repo';
+	it.each([
+		[WORKSPACE, String.raw`/home/jos\u00e9/my repo`],
+		[WORKSPACE, String.raw`/home/jos\u00E9/my repo`],
+		[WORKSPACE, "/home/jos%C3%A9/my%20repo"],
+		[WORKSPACE, "/home/jos%c3%a9/my%20repo"],
+		[WORKSPACE, "/home/jos%c3%A9/my%20repo"],
+		[QUOTED, QUOTED],
+		[QUOTED, String.raw`/srv/R&D \"beta\"/repo`],
+		[QUOTED, String.raw`/srv/R\u0026D \u0022beta\u0022/repo`],
+		[QUOTED, "/srv/R%26D%20%22beta%22/repo"],
+		[QUOTED, "/srv/R&D%20%22beta%22/repo"],
+		["/srv/two\nlines/repo", String.raw`/srv/two\nlines/repo`],
+		["/srv/two\nlines/repo", String.raw`/srv/two\u000alines/repo`],
+		["/srv/two\nlines/repo", "/srv/two%0Alines/repo"],
+		["/srv/\u{1f600}/repo", String.raw`/srv/\ud83d\ude00/repo`],
+		["/srv/\u{1f600}/repo", "/srv/%F0%9F%98%80/repo"],
+		["/srv/caf\u00e9/repo", String.raw`/srv/cafe\u0301/repo`],
+		["/srv/caf\u00e9/repo", "/srv/cafe%CC%81/repo"],
+		["/srv/cafe\u0301/repo", String.raw`/srv/caf\u00e9/repo`],
+	])("is replaced when characters of its names are escaped: %j as %s", (workspacePath, path) => {
+		const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath });
+		for (const before of ["see ", "see file://"]) {
+			const value = `${before}${path}/src/a.ts`;
+			for (const [depth, text] of [value, ...jsonOneToThreeDeep(value)].entries()) {
+				expect(parsed(sanitizeText(text), depth), text).toBe(`${before}/workspace/src/a.ts`);
+			}
+			const sibling = `${before}${path}-old/src/a.ts`;
+			expect(sanitizeText(sibling)).toBe(sibling);
+		}
 	});
 
 	it.each(plainAndJson(`see ${WORKSPACE}-old/src/a.ts`))("is not a sibling whose name starts with its: %s", (text) => {
@@ -254,17 +359,21 @@ const ON_SHARE: WindowsRoots = {
 	additional: String.raw`\\nas\build box\checkout`,
 };
 
-/** A path below a root, with each separator a `\` or a `/`. The root is a piece of its own. */
-const windowsPath = ({ workspace, additional }: WindowsRoots): fc.Arbitrary<string[]> =>
+/** A path below a root, with each separator a `\` or a `/`, or in a link, which has a `/` for each. */
+const windowsPath = ({ workspace, additional }: WindowsRoots): fc.Arbitrary<Piece[]> =>
 	fc
 		.tuple(
 			fc.constantFrom(workspace, additional),
 			namesFrom(),
 			fc.array(fc.boolean(), { minLength: PATH_SLASHES, maxLength: PATH_SLASHES }),
+			fc.option(hexSpelling, { nil: undefined }),
 		)
-		.map(([root, names, forward]) => {
-			const path = swapped([root, ...names].join("\\"), "\\", "/", forward);
-			return [path.slice(0, root.length), path.slice(root.length)];
+		.map(([root, names, forward, link]) => {
+			const plain = [root, ...names].join("\\");
+			const path = link === undefined ? swapped(plain, "\\", "/", forward) : plain.replaceAll("\\", "/");
+			// The `//` before the server of a share is the share's own.
+			const scheme = root.startsWith("\\\\") ? "file:" : "file:///";
+			return pathPieces(path.slice(0, root.length), path.slice(root.length), scheme, link);
 		});
 
 describe("a redacted root in text on Windows", () => {
@@ -275,18 +384,15 @@ describe("a redacted root in text on Windows", () => {
 
 		it("is replaced however its path is written, and every value stays otherwise as it was", () => {
 			const sanitizer = sanitizerFor(roots);
-			const isRoot = (piece: string) => [roots.workspace, roots.additional].includes(piece.replaceAll("/", "\\"));
 			const names = `${roots.workspace}\\${roots.additional}`.toLowerCase().split(/\\+/).filter(Boolean);
 			fc.assert(
-				fc.property(piecesOf(windowsPath(roots)), depths, (pieces, depths) => {
-					const redacted = sanitizer.sanitizeText(written(pieces.join(""), depths));
+				fc.property(piecesOf(windowsPath(roots)), depths, unicode, (pieces, depths, unicode) => {
+					const redacted = sanitizer.sanitizeText(written(joined(pieces, 0), depths, unicode));
 					expect(
 						names.filter((name) => redacted.toLowerCase().includes(name)),
 						redacted,
 					).toEqual([]);
-					expect(parsed(redacted, depths.length)).toBe(
-						pieces.map((piece) => (isRoot(piece) ? "/workspace" : piece)).join(""),
-					);
+					expect(parsed(redacted, depths.length)).toBe(joined(pieces, 1));
 				}),
 				{ numRuns: 2_000 },
 			);
@@ -330,6 +436,40 @@ describe("a redacted root in text on Windows", () => {
 			expect(parsed(sanitizeText(text), depth), text).toBe("built\n/workspace/src/a.ts");
 		}
 	});
+
+	it.each([
+		String.raw`D:\J\u00D6RG\my repo`,
+		String.raw`d:/j\u00f6rg/\u004dY REPO`,
+		String.raw`\u0044:\jörg\my repo`,
+		String.raw`\u0064\u003A/jörg/my repo`,
+		"d%3A/J%C3%96RG/my%20repo",
+		"%44:/j%c3%b6rg/%4Dy%20repo",
+	])("is replaced when characters of its names are escaped, in either case: %s", (path) => {
+		const { sanitizeText } = sanitizerFor(ON_DRIVE);
+		for (const before of ["see ", "see file:///"]) {
+			const value = `${before}${path}/src/a.ts`;
+			for (const [depth, text] of [value, ...jsonOneToThreeDeep(value)].entries()) {
+				expect(parsed(sanitizeText(text), depth), text).toBe(`${before}/workspace/src/a.ts`);
+			}
+		}
+	});
+
+	it.each([String.raw`C:\work`, String.raw`D:\work`])(
+		"is replaced when it is a drive with its letter or colon escaped, but not at the end of a word: in %s",
+		(cwd) => {
+			vi.spyOn(process, "cwd").mockReturnValue(cwd);
+			const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath: "D:\\" });
+			for (const [value, expected] of [
+				["see D%3A/src", "see /workspace/src"],
+				[String.raw`see \u0064:/src`, "see /workspace/src"],
+				[String.raw`see i\u0064:/x`, String.raw`see i\u0064:/x`],
+			]) {
+				for (const [depth, text] of [value, ...jsonOneToThreeDeep(value)].entries()) {
+					expect(parsed(sanitizeText(text), depth), text).toBe(expected);
+				}
+			}
+		},
+	);
 
 	it("leaves the line breaks around it in JSON when it is a drive", () => {
 		const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath: "D:\\" });
@@ -377,6 +517,8 @@ describe("a redacted root in text on Windows", () => {
 		["msbuild /p:OutDir=D:\\build box\\checkout\\bin", "msbuild /p:OutDir=/workspace\\bin"],
 		["GET /api/files?path=D:\\build box\\checkout\\a.ts", "GET /api/files?path=/workspace\\a.ts"],
 		["error:/build box/checkout/src", "error:/workspace/src"],
+		[String.raw`see \u0044:/build box/checkout/src`, "see /workspace/src"],
+		["see %44:/build%20box/checkout/src", "see /workspace/src"],
 		["built\nD:/build box/checkout/src/a.ts", "built\n/workspace/src/a.ts"],
 		["built\nD:/jörg/my repo/src/a.ts", "built\n/workspace/src/a.ts"],
 	])("is replaced without a drive added to the text around it: %j", (value, expected) => {
