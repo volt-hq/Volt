@@ -858,7 +858,7 @@ Pairing snapshots either an explicit agent-tool/capability selection or one immu
 
 Every frame a remote stream writes passes through that stream's redactor once, at the send; nothing reaches the stream around it. The redactor normalizes remote-meaningful workspace paths and keeps generic host paths intact:
 
-- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root.
+- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root. In text, a root is recognized by its names, with any run of slashes and backslashes between them.
 - A multi-stream host applies this mapping independently per stream; sibling workspace paths are not rewritten to `/workspace` unless they are the selected workspace for that stream.
 - Host-local paths outside the workspace are left unchanged; Volt does not emit a generic placeholder for them.
 - Export paths are redacted when recognized with `[redacted export path]`.

@@ -2,17 +2,31 @@
  * How a redacted root is found in text (#1529): by its names, with any run of
  * slashes and backslashes between them. However JSON text spells a path below
  * a root, a paired phone reads every value as it was, with `/workspace` for
- * the root.
+ * the root. On Windows (#1551) it sees no name of a root, whichever separators
+ * the path is written with.
  */
 
 import type * as Fs from "node:fs";
 import type * as Path from "node:path";
 import fc from "fast-check";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createIrohRemoteProjectionSanitizer } from "../src/core/remote/iroh/sanitizer.ts";
 
-// The path rules of macOS and Linux on every platform. No root is looked up: none exists.
-vi.mock("node:path", async (importOriginal) => (await importOriginal<typeof Path>()).posix);
+// The path rules of macOS and Linux on every platform, or those of Windows while a test asks for them. No root is
+// looked up: none exists.
+const rules = vi.hoisted(() => ({ platform: "posix" as "posix" | "win32" }));
+vi.mock("node:path", async (importOriginal) => {
+	const path = await importOriginal<typeof Path>();
+	return {
+		...path,
+		isAbsolute: (value: string) => path[rules.platform].isAbsolute(value),
+		relative: (from: string, to: string) => path[rules.platform].relative(from, to),
+		resolve: (...paths: string[]) => path[rules.platform].resolve(...paths),
+		get sep() {
+			return path[rules.platform].sep;
+		},
+	};
+});
 vi.mock("node:fs", async (importOriginal) => ({
 	...(await importOriginal<typeof Fs>()),
 	realpathSync: (path: string) => path,
@@ -27,12 +41,15 @@ const sanitizer = createIrohRemoteProjectionSanitizer({
 	additionalRedactedPaths: [PARENT_CHECKOUT],
 });
 
+/** `text` with `to` for every `from` where `flags`, read in turn, say so. */
+function swapped(text: string, from: string, to: string, flags: readonly boolean[]): string {
+	let index = 0;
+	return text.replaceAll(from, () => (flags[index++] ? to : from));
+}
+
 /** `value` as JSON text, once for each of `depths`, which say of every `/` in turn whether it is written `\/` there. */
 function written(value: string, depths: readonly (readonly boolean[])[]): string {
-	return depths.reduce((text, escaped) => {
-		let slash = 0;
-		return JSON.stringify(text).replaceAll("/", () => (escaped[slash++] ? String.raw`\/` : "/"));
-	}, value);
+	return depths.reduce((text, escaped) => swapped(JSON.stringify(text), "/", String.raw`\/`, escaped), value);
 }
 
 function parsed(text: string, depth: number): string {
@@ -44,10 +61,8 @@ const plainAndJson = (value: string): string[] => [value, JSON.stringify(value).
 
 // The text between paths holds no name of a root and no `/`. It starts with neither a letter, a digit, `_` nor `-`:
 // directly after a root, one of those would make it the name of another directory.
-const filler = fc.constantFrom(
+const FILLERS = [
 	" ",
-	"\t",
-	"\n",
 	String.raw` matched \d+\s `,
 	`\n${String.raw`matched \d+\s`}\n`,
 	' "quoted" ',
@@ -55,8 +70,10 @@ const filler = fc.constantFrom(
 	": ",
 	"|",
 	String.raw` C:\other\b.ts `,
-	`\t${String.raw`C:\other\b.ts`}\n`,
-);
+];
+/** After a path, each starts the next one directly after a line break or a tab that itself directly follows a path. */
+const BREAKS = ["\t", "\n", `\t${String.raw`C:\other\b.ts`}\n`];
+const filler = fc.constantFrom(...FILLERS, ...BREAKS);
 
 // A path below the workspace is still resolved, which would take a separator off its end, take out `.` and `..`, and
 // compose its letters: no path here ends in a separator or has such a segment, and all of it is NFC.
@@ -68,23 +85,25 @@ const path = fc.tuple(
 );
 
 /** Up to three paths with text between them, each root a piece of its own. */
-const pieces = fc
-	.tuple(
-		fc.option(filler, { nil: "" }),
-		path,
-		fc.array(fc.tuple(filler, path), { maxLength: 2 }),
-		fc.option(filler, { nil: "" }),
-	)
-	.map(([before, first, more, after]) => [before, ...first, ...more.flat(2), after]);
+const piecesOf = (path: fc.Arbitrary<string[]>, between = filler): fc.Arbitrary<string[]> =>
+	fc
+		.tuple(
+			fc.option(filler, { nil: "" }),
+			path,
+			fc.array(fc.tuple(between, path), { maxLength: 2 }),
+			fc.option(filler, { nil: "" }),
+		)
+		.map(([before, first, more, after]) => [before, ...first, ...more.flat(2), after]);
 
-/** The most slashes `pieces` can hold: three in a root and three below it, three times. */
-const SLASHES = 18;
+/** The most slashes a path can hold: four in a root, a network share's, and three below it. */
+const PATH_SLASHES = 7;
+const SLASHES = 3 * PATH_SLASHES;
 const depths = fc.array(fc.array(fc.boolean(), { minLength: SLASHES, maxLength: SLASHES }), { maxLength: 3 });
 
 describe("a redacted root in text", () => {
 	it("is replaced however JSON spells its path, and every value stays otherwise as it was", () => {
 		fc.assert(
-			fc.property(pieces, depths, (pieces, depths) => {
+			fc.property(piecesOf(path), depths, (pieces, depths) => {
 				const redacted = sanitizer.sanitizeText(written(pieces.join(""), depths));
 				expect(parsed(redacted, depths.length)).toBe(
 					pieces.map((piece) => (ROOTS.includes(piece) ? "/workspace" : piece)).join(""),
@@ -124,5 +143,136 @@ describe("a redacted root in text", () => {
 		expect(redactedCut(`/home${run}josé/my repo/src…`)).toBe("/workspace/src…");
 		expect(redacted(`/home${run}other/src`)).toBe("/home[run]other/src");
 		expect(redactedCut(`/home${run}other/src…`)).toBe("/home[run]other/src…");
+	});
+});
+
+interface WindowsRoots {
+	readonly kind: string;
+	readonly workspace: string;
+	readonly additional: string;
+	/** The text that may stand between two paths. */
+	readonly between: readonly string[];
+}
+
+const ON_DRIVE: WindowsRoots = {
+	kind: "a drive",
+	workspace: String.raw`D:\jörg\my repo`,
+	additional: String.raw`D:\build box\checkout`,
+	between: [...FILLERS, ...BREAKS],
+};
+const ON_SHARE: WindowsRoots = {
+	kind: "a network share",
+	workspace: String.raw`\\nas\jörg\my repo`,
+	additional: String.raw`\\nas\build box\checkout`,
+	// A path below the workspace is resolved together with a share's path directly after such a break, which takes away one
+	// of the two separators the share starts with. The part of #1529 "Leave the text after a hidden host path as it was
+	// written" ends that, and adds the breaks here.
+	between: FILLERS,
+};
+
+const windowsSanitizer = ({ workspace, additional }: WindowsRoots) =>
+	createIrohRemoteProjectionSanitizer({ workspacePath: workspace, additionalRedactedPaths: [additional] });
+
+/** A path below a root, with each separator a `\` or a `/`. */
+const windowsPath = ({ workspace, additional }: WindowsRoots): fc.Arbitrary<string[]> =>
+	fc
+		.tuple(
+			fc.constantFrom(workspace, additional),
+			fc.array(fc.constantFrom("src", "a.ts", "two words", "café"), { maxLength: 3 }),
+			fc.array(fc.boolean(), { minLength: PATH_SLASHES, maxLength: PATH_SLASHES }),
+		)
+		.map(([root, names, forward]) => [swapped([root, ...names].join("\\"), "\\", "/", forward)]);
+
+/** `value` as JSON text one, two and three deep, with every `/` written `\/` each time. */
+const jsonOneToThreeDeep = (value: string): string[] =>
+	[1, 2, 3].map((depth) => written(value, Array(depth).fill(Array(100).fill(true))));
+
+describe("a redacted root in text on Windows", () => {
+	beforeEach(() => {
+		rules.platform = "win32";
+		vi.spyOn(process, "cwd").mockReturnValue(String.raw`C:\work`);
+	});
+
+	afterEach(() => {
+		rules.platform = "posix";
+		vi.restoreAllMocks();
+	});
+
+	describe.each([ON_DRIVE, ON_SHARE])("on $kind", (roots) => {
+		it("shows none of its names, however its path is written", () => {
+			const sanitizer = windowsSanitizer(roots);
+			const names = `${roots.workspace}\\${roots.additional}`.toLowerCase().split(/\\+/).filter(Boolean);
+			fc.assert(
+				fc.property(piecesOf(windowsPath(roots), fc.constantFrom(...roots.between)), depths, (pieces, depths) => {
+					const redacted = sanitizer.sanitizeText(written(pieces.join(""), depths)).toLowerCase();
+					expect(
+						names.filter((name) => redacted.includes(name)),
+						redacted,
+					).toEqual([]);
+				}),
+				{ numRuns: 2_000 },
+			);
+		});
+
+		it("is not a sibling whose name starts with its", () => {
+			const { sanitizeText } = windowsSanitizer(roots);
+			for (const text of plainAndJson(String.raw`see ${roots.workspace}-old\src\a.ts`)) {
+				expect(sanitizeText(text)).toBe(text);
+			}
+		});
+
+		it.each(["/", "\\"])("is looked for in linear time after a long run of %s", (separator) => {
+			const sanitizer = windowsSanitizer(roots);
+			const run = separator.repeat(200_000);
+			// The run by a short name, so that a failure does not print it.
+			const redacted = (text: string) => sanitizer.sanitizeText(text).replace(run, "[run]");
+			const redactedCut = (text: string) => sanitizer.sanitizeCutText(text).replace(run, "[run]");
+			for (const root of [roots.workspace, roots.additional]) {
+				const [, first, rest] = root.match(/^(\\*[^\\]+)\\(.+)$/) ?? [];
+				expect(redacted(`${first}${run}${rest}/src`)).toBe("/workspace/src");
+				expect(redactedCut(`${first}${run}${rest}/src…`)).toBe("/workspace/src…");
+				expect(redacted(`${first}${run}other/src`)).toBe(`${first}[run]other/src`);
+				expect(redactedCut(`${first}${run}other/src…`)).toBe(`${first}[run]other/src…`);
+			}
+		});
+	});
+
+	it.each([
+		["a folder on a drive", ON_DRIVE.workspace, "D:/jörg/my repo/src/a.ts"],
+		["a folder on a network share", ON_SHARE.workspace, "//nas/jörg/my repo/src/a.ts"],
+		["a drive", "D:\\", "D:/src/a.ts"],
+	])("is replaced in JSON that escapes the slashes of its path, for %s", (_name, workspacePath, path) => {
+		const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath });
+		for (const [index, text] of jsonOneToThreeDeep(`built\n${path}`).entries()) {
+			expect(parsed(sanitizeText(text), index + 1), text).toBe("built\n/workspace/src/a.ts");
+		}
+	});
+
+	it("leaves the line breaks around it in JSON when it is a drive", () => {
+		const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath: "D:\\" });
+		for (const [index, text] of jsonOneToThreeDeep("built\nD:\\\nnext").entries()) {
+			expect(parsed(sanitizeText(text), index + 1), text).toBe("built\n/workspace/\nnext");
+		}
+	});
+
+	it("is replaced directly after a line break that JSON spells by its code when it is a drive", () => {
+		const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath: "D:\\" });
+		let text = JSON.stringify("built\nD:\\src\\a.ts").replace(String.raw`\n`, String.raw`\u000a`);
+		for (const depth of [1, 2, 3]) {
+			expect(parsed(sanitizeText(text), depth), text).toBe("built\n/workspace/src/a.ts");
+			text = JSON.stringify(text);
+		}
+	});
+
+	it("is not the end of a longer word when it is a drive", () => {
+		const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath: "D:\\" });
+		expect(sanitizeText("id:/x")).toBe("id:/x");
+	});
+
+	it("is replaced where a longer root directly follows it", () => {
+		const { sanitizeText } = windowsSanitizer(ON_DRIVE);
+		expect(sanitizeText(String.raw`a.ts${ON_DRIVE.workspace}${ON_DRIVE.additional}\src`)).toBe(
+			"a.ts/workspace/workspace/src",
+		);
 	});
 });
