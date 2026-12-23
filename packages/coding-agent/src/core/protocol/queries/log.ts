@@ -17,7 +17,7 @@ import {
 	projectEntry,
 	sessionProjectionSource,
 } from "../projection/entries.ts";
-import { toolResultContent, transcriptWorkNoticeText } from "../projection/transcript.ts";
+import { toolResultContent, transcriptSource, transcriptWorkNoticeText } from "../projection/transcript.ts";
 import { defineQuery, QueryRejectedError } from "./types.ts";
 
 const observe = ["conversation.observe.v1"] as const;
@@ -142,7 +142,7 @@ export const contentQuery = defineQuery({
 		const notice = transcriptWorkNoticeText(entry, profile.projection);
 		const parts: ContentPart[] =
 			notice === undefined
-				? contentParts(profile.projection.source(entry), profile.projection)
+				? contentParts(transcriptSource(entry, profile.projection), profile.projection)
 				: [{ type: "text", text: notice }];
 		const index = params.part ?? 0;
 		const part = parts[index];

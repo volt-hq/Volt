@@ -239,15 +239,16 @@ interface ClosestMatch {
  * Find the region of content that most closely resembles oldText, so a failed
  * edit can report what the file actually contains. Uses a sliding token-bag
  * window with Dice similarity, which tolerates re-indentation and line wrapping
- * (e.g. a formatter splitting one line across several).
+ * (e.g. a formatter splitting one line across several). fuzzyContent is content
+ * after normalizeForFuzzyMatch, passed in so a batch normalizes the file once.
  */
-export function findClosestMatch(content: string, oldText: string): ClosestMatch | undefined {
+export function findClosestMatch(content: string, fuzzyContent: string, oldText: string): ClosestMatch | undefined {
 	const target = tokenizeWithLines(normalizeForFuzzyMatch(oldText)).tokens;
 	if (target.length === 0) {
 		return undefined;
 	}
 	// Line numbers are stable across fuzzy normalization: it never adds or removes newlines.
-	const { tokens, lines } = tokenizeWithLines(normalizeForFuzzyMatch(content));
+	const { tokens, lines } = tokenizeWithLines(fuzzyContent);
 	if (tokens.length === 0 || tokens.length > CLOSEST_MATCH_MAX_TOKENS) {
 		return undefined;
 	}
@@ -358,7 +359,9 @@ function getNoChangeError(path: string, totalEdits: number): Error {
  * All edits are matched against the same original content. Replacements are
  * then applied in reverse order so offsets remain stable. Fuzzy matching may
  * tolerate small whitespace/Unicode differences in the targeted text, but only
- * the matched original ranges are replaced.
+ * the matched original ranges are replaced. Nothing is applied unless every edit
+ * is valid; all edits whose oldText is empty, missing or not unique are reported
+ * together in one error.
  */
 export function applyEditsToNormalizedContent(
 	normalizedContent: string,
@@ -370,29 +373,31 @@ export function applyEditsToNormalizedContent(
 		newText: normalizeToLF(edit.newText),
 	}));
 
-	for (let i = 0; i < normalizedEdits.length; i++) {
-		if (normalizedEdits[i].oldText.length === 0) {
-			throw getEmptyOldTextError(path, i, normalizedEdits.length);
-		}
-	}
-
 	const baseContent = normalizedContent;
 	let fuzzyContent: FuzzyNormalizedText | undefined;
 	const matchedEdits: MatchedEdit[] = [];
+	const errors: Error[] = [];
 	for (let i = 0; i < normalizedEdits.length; i++) {
 		const edit = normalizedEdits[i];
+		if (edit.oldText.length === 0) {
+			errors.push(getEmptyOldTextError(path, i, normalizedEdits.length));
+			continue;
+		}
 
 		// Exact matching first: a unique exact match always wins, even when fuzzy
 		// normalization would make additional regions look identical.
 		const exactIndices = findOccurrences(baseContent, edit.oldText);
 		if (exactIndices.length > 1) {
-			throw getDuplicateError(
-				path,
-				i,
-				normalizedEdits.length,
-				exactIndices.length,
-				lineNumbersFor(baseContent, exactIndices),
+			errors.push(
+				getDuplicateError(
+					path,
+					i,
+					normalizedEdits.length,
+					exactIndices.length,
+					lineNumbersFor(baseContent, exactIndices),
+				),
 			);
+			continue;
 		}
 		if (exactIndices.length === 1) {
 			matchedEdits.push({
@@ -409,26 +414,33 @@ export function applyEditsToNormalizedContent(
 		const fuzzyOldText = normalizeForFuzzyMatch(edit.oldText);
 		const fuzzyIndices = fuzzyOldText.length === 0 ? [] : findOccurrences(fuzzyContent.text, fuzzyOldText);
 		if (fuzzyIndices.length === 0) {
-			throw getNotFoundError(path, i, normalizedEdits.length, findClosestMatch(baseContent, edit.oldText));
+			const closest = findClosestMatch(baseContent, fuzzyContent.text, edit.oldText);
+			errors.push(getNotFoundError(path, i, normalizedEdits.length, closest));
+			continue;
 		}
 		if (fuzzyIndices.length > 1) {
 			const originalIndices = fuzzyIndices
 				.map((index) => fuzzyContent!.ranges[index]?.start)
 				.filter((start): start is number => start !== undefined);
-			throw getDuplicateError(
-				path,
-				i,
-				normalizedEdits.length,
-				fuzzyIndices.length,
-				lineNumbersFor(baseContent, originalIndices),
+			errors.push(
+				getDuplicateError(
+					path,
+					i,
+					normalizedEdits.length,
+					fuzzyIndices.length,
+					lineNumbersFor(baseContent, originalIndices),
+				),
 			);
+			continue;
 		}
 
 		const fuzzyIndex = fuzzyIndices[0];
 		const start = fuzzyContent.ranges[fuzzyIndex];
 		const end = fuzzyContent.ranges[fuzzyIndex + fuzzyOldText.length - 1];
 		if (!start || !end) {
-			throw getNotFoundError(path, i, normalizedEdits.length, findClosestMatch(baseContent, edit.oldText));
+			const closest = findClosestMatch(baseContent, fuzzyContent.text, edit.oldText);
+			errors.push(getNotFoundError(path, i, normalizedEdits.length, closest));
+			continue;
 		}
 		matchedEdits.push({
 			editIndex: i,
@@ -436,6 +448,14 @@ export function applyEditsToNormalizedContent(
 			matchLength: end.end - start.start,
 			newText: edit.newText,
 		});
+	}
+
+	if (errors.length === 1) {
+		throw errors[0];
+	}
+	if (errors.length > 1) {
+		const summary = `None of the ${normalizedEdits.length} edits were applied to ${path}: ${errors.length} are invalid.`;
+		throw new Error([summary, ...errors.map((error) => error.message)].join("\n\n"));
 	}
 
 	matchedEdits.sort((a, b) => a.matchIndex - b.matchIndex);

@@ -75,9 +75,10 @@ export interface IrohRemoteProjectionSanitizer {
 	 */
 	rootPrefixSuffix(value: string): number;
 	/**
-	 * Text redaction of text the host cut to a bound, ending in "…": where the
-	 * cut fell may have left the start of a root, which is dropped too. A root
-	 * left whole is redacted, also when its own end reads as such a start.
+	 * Text redaction of text that holds values the host cut to a bound, each
+	 * cut marked "…", anywhere in the text: where a cut fell may have left the
+	 * start of a root, which is dropped too. A root left whole is redacted, also
+	 * when its own end reads as such a start.
 	 */
 	sanitizeCutText(value: string): string;
 }
@@ -91,7 +92,13 @@ interface IrohRemoteOutboundSanitizerContext {
 	 * is the root.
 	 */
 	workspacePathOccurrences: RegExp[];
-	/** Every redacted root as text may spell it: NFC and NFD, and on Windows with either separator. */
+	/** The same occurrences in text the host cut: on Windows, also of a root whose backslashes JSON escaped. */
+	cutTextOccurrences: RegExp[];
+	/**
+	 * Every redacted root as text may spell it: NFC and NFD, and on Windows with
+	 * either separator, or with its backslashes escaped by JSON once or, in JSON
+	 * inside JSON, twice.
+	 */
 	rootForms: string[];
 }
 
@@ -131,18 +138,24 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 	// NFC, and match embedded occurrences against both NFC and NFD forms.
 	const workspacePath = redaction.workspacePath.normalize("NFC");
 	const redactedRoots = redaction.roots;
-	// On Windows, match either separator so mixed paths cannot bypass redaction.
-	const workspacePathOccurrences = [
-		...new Set(redactedRoots.flatMap((root) => [root.normalize("NFC"), root.normalize("NFD")])),
-	]
+	const longestFirst = [...new Set(redactedRoots.flatMap((root) => [root.normalize("NFC"), root.normalize("NFD")]))]
 		.filter((value) => value.length > 0)
-		.sort((left, right) => right.length - left.length)
-		.map((root) => new RegExp(`${createWorkspacePathPattern(root)}(?![\\w-])`, sep === "\\" ? "gi" : "g"));
+		.sort((left, right) => right.length - left.length);
+	const occurrences = (separatorPattern: string): RegExp[] =>
+		longestFirst.map(
+			(root) =>
+				new RegExp(`${createWorkspacePathPattern(root, separatorPattern)}(?![\\w-])`, sep === "\\" ? "gi" : "g"),
+		);
+	// On Windows, match either separator so mixed paths cannot bypass redaction.
+	const workspacePathOccurrences = occurrences(sep === "\\" ? "[\\\\/]" : "/");
+	const cutTextOccurrences = sep === "\\" ? occurrences("(?:/|\\\\{1,4})") : workspacePathOccurrences;
 	const rootForms = [
 		...new Set(
 			redactedRoots.flatMap((root) =>
 				[root.normalize("NFC"), root.normalize("NFD")].flatMap((form) =>
-					sep === "\\" ? [form, form.replaceAll("\\", "/")] : [form],
+					sep === "\\"
+						? [form, ...["/", "\\\\", "\\\\\\\\"].map((separator) => form.replaceAll("\\", separator))]
+						: [form],
 				),
 			),
 		),
@@ -151,6 +164,7 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 		remoteWorkspacePath: redaction.remoteWorkspacePath,
 		workspacePath,
 		workspacePathOccurrences,
+		cutTextOccurrences,
 		rootForms,
 	};
 }
@@ -185,16 +199,19 @@ function rootPrefixSuffix(value: string, context: IrohRemoteOutboundSanitizerCon
 }
 
 function sanitizeCutText(value: string, context: IrohRemoteOutboundSanitizerContext): string {
-	if (!value.endsWith("…")) return sanitizeRemoteText(value, context);
-	const kept = value.slice(0, -1);
-	let end = kept.length - rootPrefixSuffix(kept, context);
-	// `/home/bob/home` ends as it begins: what is dropped must not start inside a whole root and leave the rest of it.
-	for (const occurrences of context.workspacePathOccurrences) {
-		for (const { index, 0: root } of kept.matchAll(occurrences)) {
-			if (index < end) end = Math.max(end, index + root.length);
+	const parts = value.split("…");
+	const rest = parts.pop() ?? "";
+	const cut = parts.map((kept) => {
+		let end = kept.length - rootPrefixSuffix(kept, context);
+		// `/home/bob/home` ends as it begins: what is dropped must not start inside a whole root and leave the rest of it.
+		for (const occurrences of context.cutTextOccurrences) {
+			for (const { index, 0: root } of kept.matchAll(occurrences)) {
+				if (index < end) end = Math.max(end, index + root.length);
+			}
 		}
-	}
-	return `${sanitizeRemoteText(kept.slice(0, end), context)}…`;
+		return `${sanitizeRemoteText(kept.slice(0, end), context)}…`;
+	});
+	return `${cut.join("")}${sanitizeRemoteText(rest, context)}`;
 }
 
 function sanitizeValue(
@@ -900,8 +917,7 @@ function toPosixPath(value: string): string {
 	return value.split(sep).join("/");
 }
 
-function createWorkspacePathPattern(value: string): string {
-	const separatorPattern = sep === "\\" ? "[\\\\/]" : "/";
+function createWorkspacePathPattern(value: string, separatorPattern: string): string {
 	return value.split(sep).map(escapeRegExp).join(separatorPattern);
 }
 

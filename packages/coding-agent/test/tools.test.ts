@@ -1037,7 +1037,57 @@ describe("edit tool fuzzy matching", () => {
 					{ oldText: "missing\n", newText: "MISSING\n" },
 				],
 			}),
-		).rejects.toThrow(/Could not find edits\[1\]/);
+		).rejects.toThrow(/^Could not find edits\[1\]/);
+	});
+
+	it("should report every invalid edit of a batch in one error and leave the file unchanged", async () => {
+		const testFile = join(testDir, "multi-invalid.txt");
+		const original = [
+			"alpha",
+			"beta",
+			"gamma",
+			"target",
+			"delta",
+			"target",
+			"say(\u201Chi\u201D);",
+			"say(\u201Chi\u201D);",
+			"function greet(name) {",
+			'\tconsole.log("hi " + name);',
+			"\treturn name;",
+			"}",
+			"",
+		].join("\n");
+		writeFileSync(testFile, original);
+
+		const error: unknown = await editTool
+			.execute("test-multi-invalid-1", {
+				path: testFile,
+				edits: [
+					// Valid anchors that overlap each other: neither may be reported while others are invalid.
+					{ oldText: "alpha\nbeta\n", newText: "ALPHA\n" },
+					{ oldText: "beta\ngamma\n", newText: "GAMMA\n" },
+					{ oldText: "target\n", newText: "TARGET\n" },
+					{ oldText: 'say("hi");', newText: 'say("bye");' },
+					{
+						oldText: 'function greet(name) {\n\tconsole.log("hello " + name);\n\treturn name;\n}',
+						newText: "function greet(name) {\n\treturn name;\n}",
+					},
+					{ oldText: "", newText: "inserted\n" },
+				],
+			})
+			.catch((reason: unknown) => reason);
+
+		if (!(error instanceof Error)) throw new Error("Expected the edit call to fail");
+		const { message } = error;
+		expect(message.split("\n")[0]).toMatch(/^None of the 6 edits were applied to .*: 4 are invalid\.$/);
+		expect(Array.from(message.matchAll(/edits\[(\d+)\]/g), (match) => Number(match[1]))).toEqual([2, 3, 4, 5]);
+		expect(message).toMatch(/^Found 2 occurrences of edits\[2\] in .* \(lines 4, 6\)/m);
+		expect(message).toMatch(/^Found 2 occurrences of edits\[3\] in .* \(lines 7, 8\)/m);
+		expect(message).toMatch(/^Could not find edits\[4\] in /m);
+		expect(message).toContain("closest match in the file starts at line 8 ");
+		expect(message).toContain('\tconsole.log("hi " + name);\n');
+		expect(message).toMatch(/^edits\[5\]\.oldText must not be empty in /m);
+		expect(readFileSync(testFile, "utf-8")).toBe(original);
 	});
 
 	it("should support fuzzy matching in multi-edit mode", async () => {
