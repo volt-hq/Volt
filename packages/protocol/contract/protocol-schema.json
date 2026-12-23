@@ -1853,22 +1853,22 @@
 		"Control.RemotePolicyStatus": {
 			"type": "object",
 			"required": [
-				"allowTools",
+				"denyTools",
+				"toolsBlockedBy",
 				"detachedRuntimeTtlMs"
 			],
 			"properties": {
-				"allowTools": {
-					"anyOf": [
-						{
-							"type": "array",
-							"items": {
-								"type": "string"
-							}
-						},
-						{
-							"type": "null"
-						}
-					]
+				"denyTools": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"toolsBlockedBy": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
 				},
 				"detachedRuntimeTtlMs": {
 					"type": "number"
@@ -4822,6 +4822,12 @@
 								},
 								"allowUnlistedExtensionTools": {
 									"type": "boolean"
+								},
+								"denyTools": {
+									"type": "array",
+									"items": {
+										"type": "string"
+									}
 								}
 							},
 							"additionalProperties": false
@@ -5140,11 +5146,9 @@
 				"path": {
 					"type": "string"
 				},
-				"allowedTools": {
-					"type": "array",
-					"items": {
-						"type": "string"
-					}
+				"toolsBlocked": {
+					"type": "boolean",
+					"const": true
 				},
 				"localOnly": {
 					"type": "boolean",

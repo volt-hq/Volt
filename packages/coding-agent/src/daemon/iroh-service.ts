@@ -3741,7 +3741,6 @@ class IrohDaemonService {
 					!isIrohRemoteClientAllowedForWorkspace(client, authorization.workspace.name, state.workspaces) ||
 					client.allowedTools !== authorization.client.allowedTools ||
 					workspace?.path !== authorization.workspace.path ||
-					workspace.allowedTools !== authorization.workspace.allowedTools ||
 					generation !== authorization.workspaceGeneration
 				) {
 					throw new PrReviewPreparationError("review_preparation_failed");
@@ -4217,8 +4216,10 @@ class IrohDaemonService {
 			toolPolicy: (authorization) =>
 				resolveIrohRemoteRuntimeToolPolicy({
 					clientAllowTools: authorization.allowTools,
-					workspaceAllowTools: authorization.workspace.allowedTools,
-					daemonAllowTools: this.services.state.state.settings.allowTools,
+					denyAll:
+						this.services.remoteToolPolicy.toolsBlockedBy.length > 0 ||
+						authorization.workspace.toolsBlocked === true,
+					denyTools: this.services.remoteToolPolicy.denyTools,
 				}),
 			projectTrusted: (workspace, root) =>
 				resolveIrohRemoteWorkspaceProjectTrusted(workspace, { resourcesRoot: root, trustStore: this.trustStore }),

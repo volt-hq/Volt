@@ -6,7 +6,6 @@ import type {
 	IrohRemoteWorkspaceStatus,
 } from "@hansjm10/volt-protocol/workspace";
 import { isIrohRemoteWorkspaceName } from "./handshake.ts";
-import { normalizeIrohRemoteAllowTools } from "./protocol.ts";
 import {
 	allocateIrohRemoteWorkspaceGeneration,
 	type IrohRemoteClient,
@@ -62,12 +61,12 @@ export async function getIrohRemoteWorkspaceAvailabilityStatus(
 /**
  * Register or update `workspace`. A new workspace is local-only when
  * `workspace.localOnly` says so; an existing one keeps its visibility unless
- * `visibility` changes it (`shared`: an explicit registration shares it).
+ * `visibility` changes it (`shared`: an explicit registration shares it), and
+ * it keeps `toolsBlocked`, which no registration sets.
  */
 export function upsertIrohRemoteWorkspace(
 	state: IrohRemoteHostState,
 	workspace: IrohRemoteWorkspace,
-	allowTools?: string,
 	visibility?: "shared",
 ): IrohRemoteWorkspace {
 	assertIrohRemoteWorkspaceName(workspace.name);
@@ -78,11 +77,9 @@ export function upsertIrohRemoteWorkspace(
 	if (aliasConflict) {
 		throw new Error(`Workspace name collides with existing registered workspace: ${aliasConflict.name}`);
 	}
-	const savedAllowedTools = allowTools ?? workspace.allowedTools;
 	const savedWorkspace: IrohRemoteWorkspace = {
 		name: workspace.name,
 		path: workspace.path,
-		...(savedAllowedTools === undefined ? {} : { allowedTools: normalizeIrohRemoteAllowTools(savedAllowedTools) }),
 		...(workspace.localOnly === true ? { localOnly: true } : {}),
 	};
 	const existing = state.workspaces.find((entry) => entry.name === workspace.name);
@@ -94,15 +91,9 @@ export function upsertIrohRemoteWorkspace(
 	// Sharing widens who may reach the workspace: nothing to fence.
 	if (visibility === "shared") delete existing.localOnly;
 
-	const nextAllowedTools = savedWorkspace.allowedTools ?? existing.allowedTools;
-	if (existing.path === savedWorkspace.path && existing.allowedTools === nextAllowedTools) {
-		return existing;
-	}
+	if (existing.path === savedWorkspace.path) return existing;
 	allocateIrohRemoteWorkspaceGeneration(state, workspace.name);
 	existing.path = savedWorkspace.path;
-	if (savedWorkspace.allowedTools !== undefined) {
-		existing.allowedTools = savedWorkspace.allowedTools;
-	}
 	return existing;
 }
 
@@ -185,19 +176,12 @@ export function findIrohRemoteWorkspace(
 export function selectIrohRemoteWorkspace(
 	state: IrohRemoteHostState,
 	workspaceSpec: string | undefined,
-	allowTools?: string,
 	cwd = process.cwd(),
 ): IrohRemoteWorkspace {
 	if (workspaceSpec) {
-		return upsertIrohRemoteWorkspace(state, parseIrohRemoteWorkspaceSpec(workspaceSpec, cwd), allowTools);
+		return upsertIrohRemoteWorkspace(state, parseIrohRemoteWorkspaceSpec(workspaceSpec, cwd));
 	}
 	const cwdWorkspace = parseIrohRemoteWorkspaceSpec(undefined, cwd);
 	const workspace = state.workspaces.find((entry) => entry.path === cwdWorkspace.path);
-	if (workspace) {
-		if (allowTools !== undefined) {
-			workspace.allowedTools = allowTools;
-		}
-		return workspace;
-	}
-	return upsertIrohRemoteWorkspace(state, cwdWorkspace, allowTools);
+	return workspace ?? upsertIrohRemoteWorkspace(state, cwdWorkspace);
 }
