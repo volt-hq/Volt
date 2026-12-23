@@ -204,8 +204,8 @@ export interface ResolveIrohRemoteRuntimeToolPolicyOptions {
 	clientAllowTools: string;
 	/** Optional workspace ceiling. Missing means no additional restriction. */
 	workspaceAllowTools?: string;
-	/** Exact daemon ceiling. Null means unrestricted; an empty array denies every tool. */
-	daemonAllowTools: readonly string[] | null;
+	/** Allow no tools at all, extension tools included, whatever the grants say. */
+	denyAll?: boolean;
 	/** Tool names taken away from what the layers allow. Missing or empty denies nothing. */
 	denyTools?: readonly string[];
 	/** Default grant to resolve against; tests inject alternate defaults here. */
@@ -243,9 +243,8 @@ export function resolveIrohRemoteRuntimeToolPolicy(
 	if (options.workspaceAllowTools !== undefined) {
 		addStringLayer(options.workspaceAllowTools);
 	}
-	if (options.daemonAllowTools !== null) {
-		const tools = uniqueIrohRemoteAllowToolNames(options.daemonAllowTools);
-		layers.push({ tools, toolSet: new Set(tools), allowUnlistedExtensionTools: false });
+	if (options.denyAll) {
+		layers.push({ tools: [], toolSet: new Set(), allowUnlistedExtensionTools: false });
 	}
 
 	const candidates = uniqueIrohRemoteAllowToolNames(layers.flatMap((layer) => layer.tools));

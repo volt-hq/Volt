@@ -41,6 +41,7 @@ import {
 	type DaemonRemotePolicyStatus,
 	isRemoteTransportPairingAvailable,
 } from "../../../daemon/control-protocol.ts";
+import { describeLeftoverRemoteAllowTools, formatDeniedPhoneTools } from "../../../daemon/remote-tool-status.ts";
 import type { DaemonProbeState } from "../../../daemon/spawn.ts";
 import {
 	findRecoverableVoltdStateBackup,
@@ -498,9 +499,9 @@ function workspaceForPath(status: RemoteStatus, path: string): RemoteStatus["wor
 		.sort((left, right) => right.path.length - left.path.length)[0];
 }
 
-function policyTools(policy: DaemonRemotePolicyStatus, fallback?: string[]): string {
-	if (policy.allowTools !== null) return policy.allowTools.join(", ") || "none";
-	if (fallback !== undefined) return fallback.join(", ") || "none";
+function policyTools(policy: DaemonRemotePolicyStatus, workspaceTools?: string[]): string {
+	if (policy.toolsBlockedBy.length > 0) return "none";
+	if (workspaceTools !== undefined) return workspaceTools.join(", ") || "none";
 	return "per-device grant";
 }
 
@@ -1466,9 +1467,17 @@ export class RemoteControlCenterComponent implements Component {
 				tone: "text",
 			},
 			{
-				text: `Source: ${remotePolicy.allowTools !== null ? "daemon override" : currentWorkspace?.allowedTools ? `workspace ${currentWorkspace.name}` : "paired device grant"}`,
+				text: `Source: ${remotePolicy.toolsBlockedBy.length > 0 ? "leftover remote.allowTools" : currentWorkspace?.allowedTools ? `workspace ${currentWorkspace.name}` : "paired device grant"}`,
 				tone: "dim",
 			},
+			...(remotePolicy.denyTools.length > 0
+				? [{ text: `Denied: ${formatDeniedPhoneTools(remotePolicy.denyTools)}`, tone: "text" as const, wrap: true }]
+				: []),
+			...remotePolicy.toolsBlockedBy.map((path) => ({
+				text: describeLeftoverRemoteAllowTools(path),
+				tone: "warning" as const,
+				wrap: true,
+			})),
 			{
 				text: `Detached runtime retention: ${formatDuration(remotePolicy.detachedRuntimeTtlMs, { wholeSeconds: true })}`,
 				tone: "text",

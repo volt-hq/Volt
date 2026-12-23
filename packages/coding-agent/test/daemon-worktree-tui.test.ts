@@ -194,7 +194,7 @@ describe("resolveDaemonWorkspaceForCwd (§5.2.2)", () => {
 					workspaces: handlers.workspaces,
 					clients: [],
 					revokedClients: [],
-					remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+					remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 					keepAwake: { enabled: false, state: "disabled" },
 					workers: [],
 				};
@@ -303,7 +303,7 @@ function statusResult(id: string, workspaces: Array<{ name: string; path: string
 		workspaces,
 		clients: [],
 		revokedClients: [],
-		remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+		remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 		keepAwake: { enabled: false, state: "disabled" },
 		workers: [],
 	};

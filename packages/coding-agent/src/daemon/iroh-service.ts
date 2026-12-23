@@ -4218,7 +4218,7 @@ class IrohDaemonService {
 				resolveIrohRemoteRuntimeToolPolicy({
 					clientAllowTools: authorization.allowTools,
 					workspaceAllowTools: authorization.workspace.allowedTools,
-					daemonAllowTools: this.services.state.state.settings.allowTools,
+					denyAll: this.services.remoteToolPolicy.toolsBlockedBy.length > 0,
 					denyTools: this.services.remoteToolPolicy.denyTools,
 				}),
 			projectTrusted: (workspace, root) =>

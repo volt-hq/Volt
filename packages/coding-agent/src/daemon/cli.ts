@@ -11,6 +11,7 @@ import { runDaemonPrintEnv } from "./print-env.ts";
 import { verifyPidfileProcess } from "./process-identity.ts";
 import { endOwnDescendants } from "./process-tree.ts";
 import { formatRelayAccessStatus, isPhoneTransportAbsent, isRemoteAccessReady } from "./relay-access-status.ts";
+import { describeLeftoverRemoteAllowTools, formatDeniedPhoneTools } from "./remote-tool-status.ts";
 import { installDaemonService, refreshDaemonService, uninstallDaemonService } from "./service-install.ts";
 import {
 	classifyPublishedDaemonGeneration,
@@ -376,6 +377,9 @@ async function daemonStatus(agentDir: string, json: boolean): Promise<void> {
 	if (status.remoteTransport.relayConnection)
 		console.error(`relay connection: ${status.remoteTransport.relayConnection}`);
 	console.error(`phone connections: ${status.phoneConnections}`);
+	const { denyTools, toolsBlockedBy } = status.remotePolicy;
+	if (denyTools.length > 0) console.error(`denied phone tools: ${formatDeniedPhoneTools(denyTools)}`);
+	for (const path of toolsBlockedBy) console.error(describeLeftoverRemoteAllowTools(path));
 	console.error(`workspaces: ${status.workspaces.length}`);
 	for (const workspace of status.workspaces) {
 		console.error(`  ${workspace.name} -> ${workspace.path}${workspace.localOnly ? " (local only)" : ""}`);

@@ -13,6 +13,7 @@ import {
 	type ControlRelayCredentialStatus,
 	type ControlRequest,
 	type ControlResponse,
+	type DaemonRemotePolicyStatus,
 	REMOTE_TRANSPORT_REASON_MESSAGES,
 	type RemoteTransportHealth,
 	STANDALONE_REMOTE_TRANSPORT_MESSAGE,
@@ -22,6 +23,7 @@ import type * as Spawn from "../src/daemon/spawn.ts";
 const mockDaemon = vi.hoisted(() => ({
 	remoteTransport: { state: "ready" } as RemoteTransportHealth,
 	relayCredential: undefined as ControlRelayCredentialStatus | undefined,
+	remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 } as DaemonRemotePolicyStatus,
 }));
 
 vi.mock("../src/daemon/spawn.ts", async (importOriginal) => {
@@ -59,7 +61,7 @@ vi.mock("../src/daemon/control-client.ts", () => ({
 				workspaces: [],
 				clients: [],
 				revokedClients: [],
-				remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+				remotePolicy: mockDaemon.remotePolicy,
 				remoteTransport: mockDaemon.remoteTransport,
 				...(mockDaemon.relayCredential === undefined ? {} : { relayCredential: mockDaemon.relayCredential }),
 				keepAwake: { enabled: false, state: "disabled" },
@@ -185,6 +187,7 @@ describe("status exit codes", () => {
 		process.exitCode = originalExitCode;
 		mockDaemon.remoteTransport = { state: "ready" };
 		mockDaemon.relayCredential = undefined;
+		mockDaemon.remotePolicy = { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 };
 	});
 
 	async function exitCodeOf(run: () => Promise<boolean>): Promise<number> {
@@ -215,5 +218,29 @@ describe("status exit codes", () => {
 		const shown = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
 		expect(shown).toContain("remote transport: unavailable · wrapper 1.1.1-volt.2 · native_binding_missing");
 		expect(shown).toContain(REMOTE_TRANSPORT_REASON_MESSAGES.native_binding_missing);
+	});
+
+	it("shows denied phone tools and leftover allowlists only when there are any, and still exits 0", async () => {
+		const shownLines = async (policy: Partial<DaemonRemotePolicyStatus>): Promise<unknown[]> => {
+			mockDaemon.remotePolicy = { ...mockDaemon.remotePolicy, ...policy };
+			errorSpy.mockClear();
+			expect(await exitCodeOf(() => handleDaemonCommand(["daemon", "status"], { agentDir: "/unused" }))).toBe(0);
+			return errorSpy.mock.calls
+				.map(([line]) => line)
+				.filter((line) => /denied phone tools|remote\.(allow|deny)Tools/.test(String(line)));
+		};
+		expect(await shownLines({})).toEqual([]);
+		expect(await shownLines({ denyTools: ["bash", "deploy"] })).toEqual([
+			"denied phone tools: bash, deploy (not a built-in tool)",
+		]);
+		expect(
+			await shownLines({
+				denyTools: [],
+				toolsBlockedBy: ["remote.allowTools", "profiles.away.remote.allowTools"],
+			}),
+		).toEqual([
+			"`remote.allowTools` is no longer supported and blocks every tool in conversations phones open: remove it from settings.json, list the tools phones must not have in `remote.denyTools`, then run `volt daemon restart`.",
+			"`profiles.away.remote.allowTools` is no longer supported and blocks every tool in conversations phones open: remove it from settings.json, list the tools phones must not have in `remote.denyTools`, then run `volt daemon restart`.",
+		]);
 	});
 });

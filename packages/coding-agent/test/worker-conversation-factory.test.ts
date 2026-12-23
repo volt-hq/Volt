@@ -1033,7 +1033,6 @@ export default function (volt) {
 				cwd,
 				toolPolicy: resolveIrohRemoteRuntimeToolPolicy({
 					clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-					daemonAllowTools: null,
 					denyTools,
 				}),
 			});

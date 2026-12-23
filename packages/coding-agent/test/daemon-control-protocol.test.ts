@@ -447,7 +447,11 @@ const STATUS_RESULT: Extract<ControlResponse, { type: "status_result" }> = {
 	revokedClients: [
 		{ clientNodeId: "n-2", label: "old phone", pairedAtMs: 1, lastSeenAtMs: 2, revokedAtMs: 3, rpcGrant: RPC_GRANT },
 	],
-	remotePolicy: { allowTools: ["read", "bash"], detachedRuntimeTtlMs: 1_800_000 },
+	remotePolicy: {
+		denyTools: ["bash", "deploy"],
+		toolsBlockedBy: ["profiles.away.remote.allowTools"],
+		detachedRuntimeTtlMs: 1_800_000,
+	},
 	keepAwake: { enabled: true, state: "active", method: "caffeinate" },
 	workers: [
 		{
@@ -574,6 +578,9 @@ const INVALID_RESPONSES: { [K in ControlResponse["type"]]?: Array<Record<string,
 		{ keepAwake: undefined },
 		{ revokedClients: undefined },
 		{ remotePolicy: undefined },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, allowTools: ["read"] } },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, denyTools: undefined } },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, toolsBlockedBy: undefined } },
 		{ capabilities: ["pair_cancel"] },
 		{ environment: { source: "magic" } },
 		{ leases: [] },

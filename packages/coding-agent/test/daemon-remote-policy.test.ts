@@ -1,11 +1,12 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDaemonClient } from "../src/daemon/control-client.ts";
 import { runVoltDaemon, type VoltdRuntimeServices } from "../src/daemon/main.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import { type DaemonProbeResult, probeDaemon } from "../src/daemon/spawn.ts";
+import { createEmptyVoltdState } from "../src/daemon/state.ts";
 
 describe("voltd remote tool policy settings", () => {
 	let agentDir: string;
@@ -28,44 +29,42 @@ describe("voltd remote tool policy settings", () => {
 		return status;
 	}
 
-	it.each([
-		{ title: "syncs remote.allowTools into daemon state without collapsing deny-all", allowTools: [], locked: false },
+	it(
+		"reports its remote tool policy, also while another process holds the settings lock",
 		{
-			title: "starts with remote.allowTools while another process holds the settings lock",
-			allowTools: ["read"],
-			locked: true,
+			timeout: 30_000,
 		},
-	])("$title", { timeout: 30_000 }, async ({ allowTools, locked }) => {
-		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify({ remote: { allowTools } }, null, 2)}\n`);
-		if (locked) mkdirSync(join(agentDir, "settings.json.lock"));
-		const daemon = runVoltDaemon({ agentDir, foreground: false });
-		const probe = await waitForHealthy();
-		const client = createDaemonClient({
-			socketPath: probe.socketPath,
-			client: "cli",
-			version: "test",
-			authToken: probe.authToken,
-			reconnect: false,
-		});
+		async () => {
+			const settings = { remote: { denyTools: ["bash"] }, profiles: { away: { remote: { allowTools: ["read"] } } } };
+			writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`);
+			mkdirSync(join(agentDir, "settings.json.lock"));
+			const daemon = runVoltDaemon({ agentDir, foreground: false });
+			const probe = await waitForHealthy();
+			const client = createDaemonClient({
+				socketPath: probe.socketPath,
+				client: "cli",
+				version: "test",
+				authToken: probe.authToken,
+				reconnect: false,
+			});
 
-		const status = await client.request({ type: "status" });
-		expect(status).toMatchObject({
-			type: "status_result",
-			remotePolicy: { allowTools },
-		});
+			const status = await client.request({ type: "status" });
+			expect(status).toMatchObject({
+				type: "status_result",
+				remotePolicy: { denyTools: ["bash"], toolsBlockedBy: ["profiles.away.remote.allowTools"] },
+			});
 
-		await client.request({ type: "shutdown" });
-		await client.close();
-		await expect(daemon).resolves.toBe(0);
+			await client.request({ type: "shutdown" });
+			await client.close();
+			await expect(daemon).resolves.toBe(0);
+		},
+	);
 
-		const persisted = JSON.parse(readFileSync(getDaemonPaths(agentDir).statePath, "utf8")) as {
-			settings?: { allowTools?: string[] | null };
-		};
-		expect(persisted.settings?.allowTools).toEqual(allowTools);
-	});
-
-	/** The denied names a daemon with `settings` holds once it serves; it has shut down cleanly when this resolves. */
-	async function servedDenyTools(settings: object): Promise<readonly string[] | undefined> {
+	/**
+	 * The remote tool policy a daemon with `settings` holds once it serves, and its state file read then: shutting
+	 * down writes the file again. The daemon has shut down cleanly when this resolves.
+	 */
+	async function serve(settings: object) {
 		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`);
 		let services: VoltdRuntimeServices | undefined;
 		const daemon = runVoltDaemon({ agentDir, foreground: false }, [
@@ -75,9 +74,10 @@ describe("voltd remote tool policy settings", () => {
 			},
 		]);
 		await waitForHealthy();
+		const state = readFileSync(getDaemonPaths(agentDir).statePath, "utf8");
 		services?.requestShutdown("cli");
 		await expect(daemon).resolves.toBe(0);
-		return services?.remoteToolPolicy.denyTools;
+		return { policy: services?.remoteToolPolicy, state };
 	}
 
 	it.each([
@@ -121,14 +121,76 @@ describe("voltd remote tool policy settings", () => {
 			denied: ["bash"],
 		},
 	])("$title", { timeout: 30_000 }, async ({ settings, denied }) => {
-		expect(await servedDenyTools(settings)).toEqual(denied);
+		expect((await serve(settings)).policy).toEqual({ denyTools: denied, toolsBlockedBy: [] });
 	});
 
 	it("keeps remote.denyTools out of the daemon state", { timeout: 30_000 }, async () => {
-		expect(await servedDenyTools({ remote: { denyTools: ["deploy_site"] } })).toEqual(["deploy_site"]);
-		const persisted = readFileSync(getDaemonPaths(agentDir).statePath, "utf8");
-		expect(persisted).toContain("allowTools");
-		expect(persisted).not.toContain("denyTools");
-		expect(persisted).not.toContain("deploy_site");
+		const { policy, state } = await serve({ remote: { denyTools: ["deploy_site"] } });
+		expect(policy?.denyTools).toEqual(["deploy_site"]);
+		expect(state).toContain("detachedRuntimeTtlMs");
+		expect(state).not.toContain("denyTools");
+		expect(state).not.toContain("deploy_site");
+	});
+
+	it.each([
+		{ title: "a list", settings: { remote: { allowTools: ["read"] } }, blockedBy: ["remote.allowTools"] },
+		{ title: "an empty list", settings: { remote: { allowTools: [] } }, blockedBy: ["remote.allowTools"] },
+		{ title: "null", settings: { remote: { allowTools: null } }, blockedBy: ["remote.allowTools"] },
+		{ title: "a string", settings: { remote: { allowTools: "read" } }, blockedBy: ["remote.allowTools"] },
+		{ title: "an object", settings: { remote: { allowTools: {} } }, blockedBy: ["remote.allowTools"] },
+		{
+			title: "null in the active profile",
+			settings: { defaultProfile: "away", profiles: { away: { remote: { allowTools: null } } } },
+			blockedBy: ["profiles.away.remote.allowTools"],
+		},
+		{
+			title: "a list in an inactive profile",
+			settings: { profiles: { away: { remote: { allowTools: ["read"] } } } },
+			blockedBy: ["profiles.away.remote.allowTools"],
+		},
+		{
+			title: "one in the base settings and one in a profile",
+			settings: {
+				remote: { allowTools: ["read"] },
+				profiles: { home: { remote: { denyTools: [] } }, away: { remote: { allowTools: [] } } },
+			},
+			blockedBy: ["remote.allowTools", "profiles.away.remote.allowTools"],
+		},
+		{
+			title: "nothing without the setting",
+			settings: { remote: { lanDiscovery: false }, profiles: { home: { remote: { denyTools: [] } } } },
+			blockedBy: [],
+		},
+	])(
+		"blocks phone tools and warns for a leftover remote.allowTools: $title",
+		{ timeout: 30_000 },
+		async ({ settings, blockedBy }) => {
+			expect((await serve(settings)).policy).toEqual({ denyTools: [], toolsBlockedBy: blockedBy });
+			const warnings = readFileSync(getDaemonPaths(agentDir).logPath, "utf8")
+				.split("\n")
+				.filter((line) => line.includes("remote.allowTools"));
+			expect(warnings).toHaveLength(blockedBy.length);
+			for (const [index, path] of blockedBy.entries()) {
+				expect(warnings[index]).toContain(` warn daemon \`${path}\` is no longer supported`);
+				expect(warnings[index]).toContain("`remote.denyTools`");
+				expect(warnings[index]).toContain("`volt daemon restart`");
+			}
+		},
+	);
+
+	it("rewrites a state file that still holds an old tool list without it", { timeout: 30_000 }, async () => {
+		const { statePath } = getDaemonPaths(agentDir);
+		const empty = createEmptyVoltdState();
+		mkdirSync(dirname(statePath), { recursive: true });
+		writeFileSync(
+			statePath,
+			JSON.stringify({
+				...empty,
+				settings: { ...empty.settings, detachedRuntimeTtlMs: 60_000, allowTools: ["read"] },
+			}),
+		);
+		const { policy, state } = await serve({});
+		expect(policy).toEqual({ denyTools: [], toolsBlockedBy: [] });
+		expect(JSON.parse(state).settings).toEqual({ detachedRuntimeTtlMs: 60_000 });
 	});
 });

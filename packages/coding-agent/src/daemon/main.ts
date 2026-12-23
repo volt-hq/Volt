@@ -70,6 +70,7 @@ import {
 } from "./paths.ts";
 import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./pidfile.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
+import { describeLeftoverRemoteAllowTools } from "./remote-tool-status.ts";
 import { resolveWorktreeCleanupPolicy, VoltdStateStore } from "./state.ts";
 import { TuiConversations } from "./tui-conversations.ts";
 import { waitForWorkerGate } from "./worker-gate.ts";
@@ -163,7 +164,11 @@ export interface VoltdRuntimeServices {
 	/** Global policy and the last durably saved active client set. */
 	readonly lanDiscoveryActive: boolean;
 	/** What the global settings take away from conversations a phone opens, as read when the daemon started. */
-	readonly remoteToolPolicy: { readonly denyTools: readonly string[] };
+	readonly remoteToolPolicy: {
+		readonly denyTools: string[];
+		/** Paths of leftover `remote.allowTools` settings; any of them leaves those conversations no tools. */
+		readonly toolsBlockedBy: string[];
+	};
 	changes: ChangeAssociationService;
 	auditLogger: IrohRemoteAuditLogger;
 	controlServer: ControlServer;
@@ -375,11 +380,6 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		return finishBeforeServing(1);
 	}
 	const remoteSettings = settingsManager.getRemoteSettings() as Record<string, unknown>;
-	const allowTools = remoteSettings.allowTools === undefined ? null : parseToolNames(remoteSettings.allowTools);
-	if (allowTools === undefined) {
-		log("error", "invalid remote.allowTools setting: expected an array of tool names");
-		return finishBeforeServing(1);
-	}
 	// Not from `remoteSettings`, which merges the active profile: a profile must not lift a denial.
 	const configuredDenyTools = settingsManager.getRemoteDenyTools();
 	const denyTools = configuredDenyTools === undefined ? [] : parseToolNames(configuredDenyTools);
@@ -387,6 +387,8 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		log("error", "invalid remote.denyTools setting: expected an array of tool names");
 		return finishBeforeServing(1);
 	}
+	const remoteToolPolicy = { denyTools, toolsBlockedBy: settingsManager.getLeftoverRemoteAllowTools() };
+	for (const path of remoteToolPolicy.toolsBlockedBy) log("warn", describeLeftoverRemoteAllowTools(path));
 	if (remoteSettings.pullRequestDiscovery !== undefined && typeof remoteSettings.pullRequestDiscovery !== "boolean") {
 		log("error", "invalid remote.pullRequestDiscovery setting: expected a boolean");
 		return finishBeforeServing(1);
@@ -397,11 +399,11 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	}
 	const lanDiscoveryEnabled = remoteSettings.lanDiscovery !== false && process.env.VOLT_DISABLE_LAN_DISCOVERY !== "1";
 	let paired = state.state.clients.length > 0;
-	state.updateSettings({ allowTools });
+	// Written back at every start, so a setting the daemon no longer keeps leaves the file.
 	try {
 		await state.flush();
 	} catch (error) {
-		log("error", `failed to persist remote policy: ${error instanceof Error ? error.message : String(error)}`);
+		log("error", `failed to persist state: ${error instanceof Error ? error.message : String(error)}`);
 		return finishBeforeServing(1);
 	}
 
@@ -790,7 +792,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					clients: toClientStatuses(),
 					revokedClients: toRevokedClientStatuses(),
 					remotePolicy: {
-						allowTools: state.state.settings.allowTools,
+						...remoteToolPolicy,
 						detachedRuntimeTtlMs: state.state.settings.detachedRuntimeTtlMs,
 					},
 					keepAwake: keepAwake.status,
@@ -1218,7 +1220,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		get lanDiscoveryActive() {
 			return lanDiscoveryEnabled && paired;
 		},
-		remoteToolPolicy: { denyTools },
+		remoteToolPolicy,
 		changes,
 		auditLogger,
 		controlServer,

@@ -1134,54 +1134,41 @@ describe("Iroh remote core helpers", () => {
 		});
 	});
 
-	test("intersects daemon runtime tool policies with the persisted client grant", () => {
+	test("intersects a workspace's tool list with the persisted client grant", () => {
 		expect(
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: "read",
 				workspaceAllowTools: "read,bash",
-				daemonAllowTools: null,
 			}),
 		).toEqual({ tools: ["read"], allowUnlistedExtensionTools: false });
 		expect(
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
 				workspaceAllowTools: "read,workspace_extension",
-				daemonAllowTools: null,
 			}),
 		).toEqual({ tools: ["read", "workspace_extension"], allowUnlistedExtensionTools: false });
 		expect(
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: "read,client_extension",
 				workspaceAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: ["read", "client_extension", "daemon_extension"],
 			}),
 		).toEqual({ tools: ["read", "client_extension"], allowUnlistedExtensionTools: false });
 		expect(
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
 				workspaceAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: null,
 			}),
 		).toEqual({
 			tools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(","),
 			allowUnlistedExtensionTools: true,
 		});
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: [],
-			}),
-		).toEqual({ tools: [], allowUnlistedExtensionTools: false });
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: "",
-				daemonAllowTools: null,
-			}),
-		).toEqual({ tools: [], allowUnlistedExtensionTools: false });
+		expect(resolveIrohRemoteRuntimeToolPolicy({ clientAllowTools: "" })).toEqual({
+			tools: [],
+			allowUnlistedExtensionTools: false,
+		});
 		expect(
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: "read,read,bash,edit,write,web_search,grep,find,ls,subagent",
-				daemonAllowTools: null,
 			}),
 		).toEqual({
 			tools: ["read", "bash", "edit", "write", "web_search", "grep", "find", "ls", "subagent"],
@@ -1189,14 +1176,33 @@ describe("Iroh remote core helpers", () => {
 		});
 	});
 
-	test("takes denied tool names away from what a daemon tool list allows", () => {
+	test("takes denied tool names away from what a workspace's tool list allows", () => {
 		expect(
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: ["read", "bash"],
+				workspaceAllowTools: "read,bash",
 				denyTools: ["bash"],
 			}),
 		).toEqual({ tools: ["read"], allowUnlistedExtensionTools: false, denyTools: ["bash"] });
+	});
+
+	test("allows no tools and no extension wildcard when every tool is denied", () => {
+		const grants = {
+			clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+			workspaceAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+		};
+		expect(resolveIrohRemoteRuntimeToolPolicy({ ...grants, denyAll: true })).toEqual({
+			tools: [],
+			allowUnlistedExtensionTools: false,
+		});
+		expect(resolveIrohRemoteRuntimeToolPolicy({ ...grants, denyAll: true, denyTools: ["deploy"] })).toEqual({
+			tools: [],
+			allowUnlistedExtensionTools: false,
+			denyTools: ["deploy"],
+		});
+		expect(resolveIrohRemoteRuntimeToolPolicy({ ...grants, denyAll: false })).toEqual(
+			resolveIrohRemoteRuntimeToolPolicy(grants),
+		);
 	});
 
 	test("keeps a running tool policy that offers a denied tool outside the ceiling", () => {

@@ -1850,22 +1850,22 @@
 		"Control.RemotePolicyStatus": {
 			"type": "object",
 			"required": [
-				"allowTools",
+				"denyTools",
+				"toolsBlockedBy",
 				"detachedRuntimeTtlMs"
 			],
 			"properties": {
-				"allowTools": {
-					"anyOf": [
-						{
-							"type": "array",
-							"items": {
-								"type": "string"
-							}
-						},
-						{
-							"type": "null"
-						}
-					]
+				"denyTools": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"toolsBlockedBy": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
 				},
 				"detachedRuntimeTtlMs": {
 					"type": "number"

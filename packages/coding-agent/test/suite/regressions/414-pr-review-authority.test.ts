@@ -275,7 +275,7 @@ async function fixture(grant = capabilities) {
 		state,
 		stateManager,
 		lanDiscoveryActive: false,
-		remoteToolPolicy: { denyTools: [] },
+		remoteToolPolicy: { denyTools: [], toolsBlockedBy: [] },
 		paths: getDaemonPaths(agentDir),
 		logger: { log, child: () => log },
 		auditLogger: new IrohRemoteAuditLogger(),

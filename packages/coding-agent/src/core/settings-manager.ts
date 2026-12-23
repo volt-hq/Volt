@@ -240,8 +240,6 @@ export interface ScratchSettings {
 }
 
 export interface RemoteSettings {
-	/** Tool allowlist for daemon-owned headless runtimes only. */
-	allowTools?: string[];
 	/** Exact tool names taken away from conversations a phone opens. Global only: profiles and projects are ignored. */
 	denyTools?: string[];
 	/** Discover exact pull-request associations for trusted Work sessions. Default: true. */
@@ -1687,6 +1685,26 @@ export class SettingsManager {
 	/** `remote.denyTools` as the global settings hold it, unvalidated: the daemon refuses to start on an invalid value. */
 	getRemoteDenyTools(): unknown {
 		return this.globalSettings.remote?.denyTools;
+	}
+
+	/**
+	 * The path of every `remote.allowTools` left in the global settings and their profiles, active or not and
+	 * whatever its value. The setting is gone; the daemon gives phones no tools while one remains.
+	 */
+	getLeftoverRemoteAllowTools(): string[] {
+		const profiles: unknown = this.globalSettings.profiles;
+		const holders: Array<[path: string, settings: unknown]> = [["", this.globalSettings]];
+		for (const [name, profile] of Object.entries(isSettingsRecord(profiles) ? profiles : {})) {
+			holders.push([`profiles.${name}.`, profile]);
+		}
+		return holders
+			.filter(
+				([, settings]) =>
+					isSettingsRecord(settings) &&
+					isSettingsRecord(settings.remote) &&
+					Object.hasOwn(settings.remote, "allowTools"),
+			)
+			.map(([path]) => `${path}remote.allowTools`);
 	}
 
 	getShellCommandPrefix(): string | undefined {

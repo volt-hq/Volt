@@ -130,7 +130,7 @@ export const ControlClientStatusSchema = Type.Object(
 		label: Type.Optional(Type.String()),
 		pairedAtMs: RpcEpochMillisecondsSchema,
 		lastSeenAtMs: Type.Optional(RpcEpochMillisecondsSchema),
-		/** Resolved device grant, before workspace and daemon ceilings apply. */
+		/** Resolved device grant, before the workspace ceiling and the daemon's remote policy apply. */
 		allowedTools: Type.Array(Type.String()),
 		/** True when the device has no customized grant and tracks the daemon's current default. */
 		usesDefaultTools: Type.Boolean(),
@@ -157,8 +157,10 @@ export type ControlRevokedClientStatus = Static<typeof ControlRevokedClientStatu
 
 export const DaemonRemotePolicyStatusSchema = Type.Object(
 	{
-		/** Daemon-wide override; null delegates to workspace and device grants. */
-		allowTools: Type.Union([Type.Array(Type.String()), Type.Null()]),
+		/** Tool names taken away from conversations phones open, as `remote.denyTools` lists them. */
+		denyTools: Type.Array(Type.String()),
+		/** Setting paths of leftover `remote.allowTools`; any of them leaves conversations phones open no tools. */
+		toolsBlockedBy: Type.Array(Type.String()),
 		/** Retention window for idle, detached daemon-owned runtimes. */
 		detachedRuntimeTtlMs: Type.Number(),
 	},

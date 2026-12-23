@@ -55,7 +55,7 @@ describe("#418 explicit current-directory registration", () => {
 			workspaces: [structuredClone(parent)],
 			clients: [],
 			revokedClients: [],
-			remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+			remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 			keepAwake: { enabled: false, state: "disabled" },
 			workers: structuredClone(initialWorkers),
 		};

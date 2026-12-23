@@ -382,7 +382,6 @@ describe("default grant tracking: cross-default upgrades", () => {
 	it("runtime policy follows the injected default for tracking grants and freezes pinned ones", () => {
 		const tracking = resolveIrohRemoteRuntimeToolPolicy({
 			clientAllowTools: DEFAULT_B,
-			daemonAllowTools: null,
 			defaultAllowTools: DEFAULT_B,
 		});
 		expect(tracking.tools).toEqual(DEFAULT_B.split(","));
@@ -390,7 +389,6 @@ describe("default grant tracking: cross-default upgrades", () => {
 
 		const pinned = resolveIrohRemoteRuntimeToolPolicy({
 			clientAllowTools: DEFAULT_A,
-			daemonAllowTools: null,
 			defaultAllowTools: DEFAULT_B,
 		});
 		expect(pinned.tools).toEqual(DEFAULT_A.split(","));
@@ -401,7 +399,6 @@ describe("default grant tracking: cross-default upgrades", () => {
 		const resolveTracking = (defaultAllowTools: string) =>
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: defaultAllowTools,
-				daemonAllowTools: null,
 				denyTools: ["grep"],
 				defaultAllowTools,
 			});
@@ -569,7 +566,6 @@ describe("default grant tracking: runtime policy semantics", () => {
 		// research surface and image generation must not require a separate grant.
 		const policy = resolveIrohRemoteRuntimeToolPolicy({
 			clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-			daemonAllowTools: null,
 		});
 		expect(policy.tools).toContain("inspect");
 		expect(policy.tools).toContain("lsp");
@@ -579,7 +575,6 @@ describe("default grant tracking: runtime policy semantics", () => {
 	it("keeps the extension-tool wildcard for tracking clients", () => {
 		const policy = resolveIrohRemoteRuntimeToolPolicy({
 			clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-			daemonAllowTools: null,
 		});
 		expect(policy.allowUnlistedExtensionTools).toBe(true);
 		expect(policy.tools).toEqual(DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(","));
@@ -588,7 +583,6 @@ describe("default grant tracking: runtime policy semantics", () => {
 	it("enforces an exact list without the wildcard for customized clients", () => {
 		const policy = resolveIrohRemoteRuntimeToolPolicy({
 			clientAllowTools: "read,grep",
-			daemonAllowTools: null,
 		});
 		expect(policy.allowUnlistedExtensionTools).toBe(false);
 		expect(policy.tools).toEqual(["read", "grep"]);
@@ -597,7 +591,6 @@ describe("default grant tracking: runtime policy semantics", () => {
 	it("carries cleaned denied names beside the wildcard and does not list them as tools", () => {
 		const policy = resolveIrohRemoteRuntimeToolPolicy({
 			clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-			daemonAllowTools: null,
 			denyTools: [" grep ", "", "grep", "deploy"],
 		});
 		expect(policy).toEqual({
@@ -611,7 +604,6 @@ describe("default grant tracking: runtime policy semantics", () => {
 		for (const denyTools of [[], undefined]) {
 			const policy = resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: null,
 				denyTools,
 			});
 			expect(policy).toEqual({
@@ -625,7 +617,6 @@ describe("default grant tracking: runtime policy semantics", () => {
 	it("keeps deny-all denying every tool", () => {
 		const policy = resolveIrohRemoteRuntimeToolPolicy({
 			clientAllowTools: "",
-			daemonAllowTools: null,
 		});
 		expect(policy.allowUnlistedExtensionTools).toBe(false);
 		expect(policy.tools).toEqual([]);

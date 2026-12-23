@@ -4,7 +4,9 @@
  * every active extension tool, so a denied name must hold for those too, and
  * for an extension's tool that replaces a built-in one. Nothing else changes:
  * the phone keeps its grant, which still follows the default, and a
- * conversation a terminal opened keeps its tools.
+ * conversation a terminal opened keeps its tools. It replaces
+ * `remote.allowTools`: while one is left in the settings, conversations a
+ * phone opens get no tools, rather than more than the old list allowed.
  */
 
 import { randomUUID } from "node:crypto";
@@ -16,7 +18,7 @@ import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { openDaemonConversation } from "../../../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../../../src/client/protocol-client.ts";
-import type { RemoteSettings } from "../../../src/core/settings-manager.ts";
+import { NATIVE_PLAN_TOOL_NAMES } from "../../../src/core/tools/planning.ts";
 import { createIrohDaemonService } from "../../../src/daemon/iroh-service.ts";
 import { nativeIrohAvailable, pairPhone } from "../../utilities/daemon-phone.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
@@ -56,7 +58,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => undefined);
 });
 
-async function startHarness(remote?: RemoteSettings): Promise<DaemonHarness> {
+async function startHarness(remote?: object): Promise<DaemonHarness> {
 	const harness = await createDaemonHarness({
 		extensions: [createIrohDaemonService({ relayMode: "disabled" })],
 		workerExtensions: [extensionPath],
@@ -73,8 +75,9 @@ function offeredIn(context: Context): OfferedTools {
 	return new Map((context.tools ?? []).map((tool) => [tool.name, tool.description]));
 }
 
-function names(tools: OfferedTools, without: readonly string[] = []): string[] {
-	return [...tools.keys()].filter((name) => !without.includes(name)).sort();
+function names(tools: OfferedTools, without: Iterable<string> = []): string[] {
+	const left = new Set(without);
+	return [...tools.keys()].filter((name) => !left.has(name)).sort();
 }
 
 /** The confirmation token the subagent tool answered last in `context`. */
@@ -87,10 +90,8 @@ function confirmation(context: Parameters<FauxResponseFactory>[0]): string {
 	return token;
 }
 
-/** What a new conversation of a newly paired phone, and the `general` subagent it starts, offer the model. */
-async function phoneTools(
-	harness: DaemonHarness,
-): Promise<{ conversation: OfferedTools; subagent: OfferedTools; nodeId: string }> {
+/** A new conversation of a newly paired phone; `prompt` resolves once the conversation has answered `DONE`. */
+async function openPhone(harness: DaemonHarness): Promise<{ prompt(message: string): Promise<void>; nodeId: string }> {
 	const paired = await pairPhone(harness, { access: "full" });
 	cleanups.push(() => paired.close());
 	const sessionId = randomUUID();
@@ -99,7 +100,23 @@ async function phoneTools(
 	if (!phone) throw new Error("The phone's conversation did not open");
 	await phone.hello();
 	await phone.subscribe(sessionId);
+	return {
+		nodeId: paired.nodeId,
+		prompt: async (message) => {
+			expect(await phone.intent("prompt", { message })).toMatchObject({ type: "accepted" });
+			await phone.waitFor(
+				(frame): frame is HostFrame => frame.type === "entry" && JSON.stringify(frame).includes(DONE),
+				{ timeout: 30_000 },
+			);
+		},
+	};
+}
 
+/** What a new conversation of a newly paired phone, and the `general` subagent it starts, offer the model. */
+async function phoneTools(
+	harness: DaemonHarness,
+): Promise<{ conversation: OfferedTools; subagent: OfferedTools; nodeId: string }> {
+	const { prompt, nodeId } = await openPhone(harness);
 	let conversation: OfferedTools | undefined;
 	let subagent: OfferedTools | undefined;
 	const start = { agent: "general", task: "survey the workspace" };
@@ -118,15 +135,12 @@ async function phoneTools(
 		},
 		fauxAssistantMessage(DONE),
 	]);
-	expect(await phone.intent("prompt", { message: "delegate" })).toMatchObject({ type: "accepted" });
-	await phone.waitFor((frame): frame is HostFrame => frame.type === "entry" && JSON.stringify(frame).includes(DONE), {
-		timeout: 30_000,
-	});
+	await prompt("delegate");
 	if (!conversation || !subagent) throw new Error("Expected a request of the conversation and one of its subagent");
 	// The third request was the subagent's own: `general` may not delegate, and the conversation did.
 	expect(names(conversation)).toContain("subagent");
 	expect(names(subagent)).not.toContain("subagent");
-	return { conversation, subagent, nodeId: paired.nodeId };
+	return { conversation, subagent, nodeId };
 }
 
 /** What a new conversation a terminal opens offers the model. */
@@ -166,7 +180,7 @@ describe.runIf(nativeIrohAvailable)("#158 remote.denyTools", () => {
 			expect(names(limited[from])).toEqual(expect.arrayContaining(["keep_tool", "read"]));
 		}
 
-		// The phone still has the default grant, not a list of its own, under no daemon ceiling: it follows the default.
+		// The phone still has the default grant, not a list of its own: it follows the default.
 		for (const [harness, { nodeId }] of [
 			[open, allowed],
 			[restricted, limited],
@@ -174,11 +188,30 @@ describe.runIf(nativeIrohAvailable)("#158 remote.denyTools", () => {
 			const client = harness.services.state.getHostState().clients.find((stored) => stored.nodeId === nodeId);
 			expect(client).toBeDefined();
 			expect(client).not.toHaveProperty("allowedTools");
-			expect(harness.services.state.state.settings.allowTools).toBeNull();
 		}
 
 		const terminal = await terminalTools(restricted);
 		expect(terminal.get("bash")).toBe(EXTENSION_BASH);
 		expect(names(terminal)).toEqual(expect.arrayContaining(["deploy", "keep_tool", "read"]));
+	}, 120_000);
+
+	it("gives a phone's conversation no tools while a remote.allowTools is left over, and a terminal's all of its own", async () => {
+		const harness = await startHarness({ allowTools: ["read"] });
+		const { prompt } = await openPhone(harness);
+		let offered: OfferedTools | undefined;
+		harness.faux.setResponses([
+			(context) => {
+				offered = offeredIn(context);
+				return fauxAssistantMessage(DONE);
+			},
+		]);
+		await prompt("hi");
+		if (!offered) throw new Error("Expected a request of the phone's conversation");
+		// Every conversation is offered Volt's own planning tools.
+		expect(names(offered, NATIVE_PLAN_TOOL_NAMES)).toEqual([]);
+
+		expect(names(await terminalTools(harness))).toEqual(
+			expect.arrayContaining(["bash", "deploy", "keep_tool", "read"]),
+		);
 	}, 120_000);
 });

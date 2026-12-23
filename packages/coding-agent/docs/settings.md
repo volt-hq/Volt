@@ -423,7 +423,7 @@ See [LSP Diagnostics](lsp.md) for the full reference, including built-in server 
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `codeMode.enabled` | boolean | `false` | Adds `run_code` to the default active tools. `run_code` runs a sandboxed script that calls the conversation's other active tools and returns only what the script prints or returns; see [Code Mode](code-mode.md). `--tools`, `--exclude-tools`, and `remote.allowTools` apply to it like any other tool |
+| `codeMode.enabled` | boolean | `false` | Adds `run_code` to the default active tools. `run_code` runs a sandboxed script that calls the conversation's other active tools and returns only what the script prints or returns; see [Code Mode](code-mode.md). `--tools`, `--exclude-tools`, and `remote.denyTools` apply to it like any other tool |
 
 ### Remote Access (daemon)
 
@@ -431,10 +431,11 @@ Settings the background daemon reads; see [Background daemon](daemon.md). The da
 
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
-| `remote.allowTools` | string[] | - | Additional tool ceiling for conversations a paired phone opens, intersected with the phone's persisted grant and any workspace ceiling; `[]` denies all tools. A conversation a terminal opened uses that terminal's full tool set, also for phone prompts. |
-| `remote.denyTools` | string[] | `[]` | Exact names of tools, extension tools included, to take away from conversations a paired phone opens and from their subagents, whatever the phone's grant, the workspace ceiling, and `remote.allowTools` allow. Read from the global settings only: a list in a profile or a project is ignored. Run `volt daemon restart` after changing it. Volt's own planning tools (`update_plan`, `submit_plan`, `update_plan_progress`, `request_replan`) cannot be denied. |
+| `remote.denyTools` | string[] | `[]` | Exact names of tools, extension tools included, to take away from conversations a paired phone opens and from their subagents, whatever the phone's grant and the workspace ceiling allow. A conversation a terminal opened uses that terminal's full tool set, also for phone prompts. Read from the global settings only: a list in a profile or a project is ignored. Run `volt daemon restart` after changing it. Volt's own planning tools (`update_plan`, `submit_plan`, `update_plan_progress`, `request_replan`) cannot be denied. |
 | `remote.lanDiscovery` | boolean | `true` | Advertise a paired computer on private IPv4 networks so phones can find a changed address. Nearby devices can see a Volt service. Set `false` globally and restart the daemon to opt out; saved addresses and relay access are unchanged. |
 | `remote.pullRequestDiscovery` | boolean | `true` | Let the daemon use local Git metadata and the code host (the authenticated GitHub CLI, or the Azure DevOps REST API with the credentials [PR review](usage.md#code-review) uses) to discover exact repository + branch + head-OID pull-request associations for trusted sessions. Linked open or draft PRs keep their status refreshed in the background. Set `false` to disable provider calls, including background PR status refresh; existing private Work state remains local. |
+
+`remote.denyTools` replaces `remote.allowTools`, which Volt no longer supports. While a `remote.allowTools` is left anywhere in the global settings, with any value and also in a profile that is not active, conversations a phone opens have no tools except Volt's own planning tools. The daemon log, `volt daemon status`, and `/remote` name each leftover. Remove it, list the tools phones must not have in `remote.denyTools`, and run `volt daemon restart`.
 
 How long a conversation no client is attached to stays open once it is idle (30 minutes by default) is a setting of the daemon itself, not of `settings.json`; see [Background daemon](daemon.md#retention-and-background).
 

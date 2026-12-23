@@ -104,10 +104,17 @@ describe("voltd state", () => {
 	it("round-trips through parseVoltdState including settings", async () => {
 		const store = new VoltdStateStore({ statePath, debounceMs: 1 });
 		await store.load();
-		store.updateSettings({ detachedRuntimeTtlMs: 60_000, allowTools: ["read", "grep"] });
+		store.updateSettings({ detachedRuntimeTtlMs: 60_000, themeName: "dark" });
 		await store.close();
 		const parsed = parseVoltdState(JSON.parse(readFileSync(statePath, "utf8")));
-		expect(parsed.settings).toEqual({ detachedRuntimeTtlMs: 60_000, allowTools: ["read", "grep"] });
+		expect(parsed.settings).toEqual({ detachedRuntimeTtlMs: 60_000, themeName: "dark" });
+	});
+
+	it("drops the tool list an older daemon stored", () => {
+		const empty = createEmptyVoltdState();
+		expect(empty.settings).not.toHaveProperty("allowTools");
+		const old = { ...empty, settings: { ...empty.settings, allowTools: ["read"] } };
+		expect(parseVoltdState(old).settings).toEqual(empty.settings);
 	});
 
 	it("round-trips managed relay authority and rejects malformed persisted credentials", async () => {
