@@ -13,7 +13,16 @@
  * confirms.
  */
 
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
@@ -465,6 +474,9 @@ describe.runIf(nativeIrohAvailable)("a phone's conversation in a worker process"
 			await phone.ended;
 			await vi.waitFor(async () => expect((await harness.status()).workers).toEqual([]), { timeout: 30_000 });
 
+			// The replacement loads its extension and model from settings whose lock another process holds,
+			// or which the killed worker left behind.
+			mkdirSync(join(harness.agentDir, "settings.json.lock"), { recursive: true });
 			const second = await paired.openConversation({ target: "session", sessionId: ref.sessionId });
 			expect(second.handshake, openDiagnostics(harness, second.handshake)).toMatchObject({
 				success: true,

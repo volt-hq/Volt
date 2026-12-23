@@ -1,4 +1,6 @@
 import type { AssistantMessage, UserMessage } from "../types.ts";
+import { repairJson } from "../utils/json-parse.ts";
+import type { JsonObject } from "../utils/json-value.ts";
 
 /** Content-free cause of a rejected JSON argument payload. */
 export interface UnescapedControlCharacter {
@@ -14,7 +16,32 @@ const CONTROL_CHARACTER_ESCAPES: Readonly<Record<number, readonly [name: string,
 	13: ["carriage return", "\\r"],
 };
 
-/** Find the first raw control character inside a JSON string literal. Returns no payload text. */
+/**
+ * Parse a completed argument payload strictly, except that a raw control character inside a JSON string
+ * stands for itself. Returns the distinct code points escaped to parse it, in order of first appearance.
+ * Every other defect throws, including a backslash that starts no valid escape: its intended text is unknown.
+ */
+export function parseToolArguments(raw: string): { value: JsonObject; repairedCodePoints: number[] } {
+	const repaired = new Set<number>();
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		const repairedText = repairJson(raw, (codeUnit) => repaired.add(codeUnit));
+		if (repaired.has(0x5c)) throw new Error("Invalid escape in a JSON string");
+		value = JSON.parse(repairedText);
+	}
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		throw new Error("Expected a JSON object");
+	}
+	return { value: value as JsonObject, repairedCodePoints: [...repaired] };
+}
+
+/**
+ * Find the first raw control character that directly follows an escaping backslash inside a JSON string.
+ * {@link parseToolArguments} admits any other, so only this one can be why a payload was rejected.
+ * Returns no payload text.
+ */
 export function findUnescapedControlCharacter(raw: string): UnescapedControlCharacter | undefined {
 	let inString = false;
 	let escaped = false;
@@ -24,9 +51,10 @@ export function findUnescapedControlCharacter(raw: string): UnescapedControlChar
 			if (code === 0x22) inString = true;
 			continue;
 		}
-		if (code < 0x20) return { reason: "unescaped_control_character", codePoint: code };
-		if (escaped) escaped = false;
-		else if (code === 0x5c) escaped = true;
+		if (escaped) {
+			if (code < 0x20) return { reason: "unescaped_control_character", codePoint: code };
+			escaped = false;
+		} else if (code === 0x5c) escaped = true;
 		else if (code === 0x22) inString = false;
 	}
 	return undefined;

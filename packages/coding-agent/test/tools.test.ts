@@ -1011,6 +1011,53 @@ describe("edit tool fuzzy matching", () => {
 		await expect(promise).rejects.toThrow(/re-read it/);
 	});
 
+	it("should shorten very long lines in the closest-match snippet", async () => {
+		const testFile = join(testDir, "closest-match-long-line.txt");
+		const longLine = `const icon = "data:image/png;base64,${"A".repeat(40 * 1024)}";`;
+		const lineAtLimit = `// ${"b".repeat(497)}`;
+		const block = ["export function render() {", "\treturn icon;", "}"];
+		writeFileSync(testFile, [longLine, ...block, lineAtLimit, ""].join("\n"));
+
+		const error: unknown = await editTool
+			.execute("test-closest-long-1", {
+				path: testFile,
+				edits: [
+					{
+						oldText: "export function render() {\n\treturn image;\n}",
+						newText: "export function render() {\n\treturn null;\n}",
+					},
+				],
+			})
+			.catch((reason: unknown) => reason);
+
+		if (!(error instanceof Error)) throw new Error("Expected the edit call to fail");
+		const snippet = [`${longLine.slice(0, 500)}... [truncated]`, ...block, lineAtLimit].join("\n");
+		expect(lineAtLimit).toHaveLength(500);
+		expect(error.message).toContain(
+			`closest match in the file starts at line 1 and differs from your oldText:\n${snippet}\n\n`,
+		);
+	});
+
+	it("should shorten a very long line for every missing edit of a batch", async () => {
+		const testFile = join(testDir, "closest-match-one-line.json");
+		const line = `{ "name": "volt", "icon": "data:image/png;base64,${"A".repeat(40 * 1024)}", "license": "MIT" }`;
+		writeFileSync(testFile, line);
+
+		const error: unknown = await editTool
+			.execute("test-closest-long-2", {
+				path: testFile,
+				edits: [
+					{ oldText: '"name": "bolt", "icon":', newText: '"name": "nut", "icon":' },
+					{ oldText: '"license": "ISC" }', newText: '"license": "BSD" }' },
+				],
+			})
+			.catch((reason: unknown) => reason);
+
+		if (!(error instanceof Error)) throw new Error("Expected the edit call to fail");
+		expect(error.message.split(`\n${line.slice(0, 500)}... [truncated]\n`)).toHaveLength(3);
+		expect(error.message).not.toContain(line.slice(0, 501));
+	});
+
 	it("should omit the closest-match snippet when nothing is similar", async () => {
 		const testFile = join(testDir, "no-closest-match.txt");
 		writeFileSync(testFile, "completely different content\n");

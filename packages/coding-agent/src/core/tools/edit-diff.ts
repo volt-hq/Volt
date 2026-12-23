@@ -3,6 +3,7 @@
  */
 
 import * as Diff from "diff";
+import { truncateLine } from "./truncate.ts";
 
 export function detectLineEnding(content: string): "\r\n" | "\n" {
 	const crlfIdx = content.indexOf("\r\n");
@@ -300,7 +301,11 @@ export function findClosestMatch(content: string, fuzzyContent: string, oldText:
 		Math.min(lines[bestStart + windowSize - 1] + 1, contentLines.length),
 		startLine + CLOSEST_MATCH_MAX_SNIPPET_LINES - 1,
 	);
-	return { startLine, snippet: contentLines.slice(startLine - 1, endLine).join("\n") };
+	const snippet = contentLines
+		.slice(startLine - 1, endLine)
+		.map((line) => truncateLine(line).text)
+		.join("\n");
+	return { startLine, snippet };
 }
 
 const RE_READ_HINT =

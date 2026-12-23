@@ -10,14 +10,14 @@ import { CONTENT_TEXT_MAX_SCALARS, type ProjectedEntry, type QueryResult } from 
 import type { CommittedSessionEntry, SessionManager } from "../../session-manager.ts";
 import { targetOf } from "../intents/conversation.ts";
 import type { IntentContext } from "../intents/types.ts";
-import type { Profile } from "../profiles.ts";
+import type { Profile, Projection } from "../profiles.ts";
 import {
 	conversationProjectionSource,
 	type ProjectionSource,
 	projectEntry,
 	sessionProjectionSource,
 } from "../projection/entries.ts";
-import { transcriptSource, transcriptWorkNoticeText } from "../projection/transcript.ts";
+import { toolResultContent, transcriptSource, transcriptWorkNoticeText } from "../projection/transcript.ts";
 import { defineQuery, QueryRejectedError } from "./types.ts";
 
 const observe = ["conversation.observe.v1"] as const;
@@ -64,12 +64,13 @@ function blockParts(content: unknown): ContentPart[] {
 	return parts;
 }
 
-/** The content parts of an entry. */
-function contentParts(entry: CommittedSessionEntry): ContentPart[] {
+/** The content parts of `entry`, the projection's source of it, as `projection` shows them. */
+function contentParts(entry: CommittedSessionEntry, projection: Projection): ContentPart[] {
 	switch (entry.type) {
 		case "message": {
 			const message = entry.message;
 			if (message.role === "bashExecution") return [{ type: "text", text: message.output }];
+			if (message.role === "toolResult") return blockParts(toolResultContent(message, projection));
 			return "content" in message ? blockParts(message.content) : [];
 		}
 		case "custom_message":
@@ -141,7 +142,7 @@ export const contentQuery = defineQuery({
 		const notice = transcriptWorkNoticeText(entry, profile.projection);
 		const parts: ContentPart[] =
 			notice === undefined
-				? contentParts(transcriptSource(entry, profile.projection))
+				? contentParts(transcriptSource(entry, profile.projection), profile.projection)
 				: [{ type: "text", text: notice }];
 		const index = params.part ?? 0;
 		const part = parts[index];

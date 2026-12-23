@@ -2185,6 +2185,8 @@ export interface DecidePreviousFindingsOptions {
 	/** The reviewed snapshot. */
 	snapshot: ResolvedReview;
 	controls: ReviewRunControls;
+	/** Where the pass's model requests are accounted; a failure of it is the caller's to check, as the pass hides it. */
+	accounting: ReviewUsageCollector;
 	/** The findings an earlier review of the target left open that this review did not decide. */
 	findings: readonly ReviewFinding[];
 	/**
@@ -2309,7 +2311,7 @@ export async function decidePreviousFindings(
 		const contextFiles = await loadReviewContextFiles(snapshot, options.cwd, options.agentDir);
 		const pass = await runReviewPass({
 			name: "verification",
-			accounting: new ReviewUsageCollector(),
+			accounting: options.accounting,
 			identity: { passId: 1, phase: "verification", purpose: "findings", round: 1 },
 			cwd,
 			agentDir: options.agentDir,

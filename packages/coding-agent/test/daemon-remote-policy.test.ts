@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -28,8 +28,16 @@ describe("voltd remote tool policy settings", () => {
 		return status;
 	}
 
-	it("syncs remote.allowTools into daemon state without collapsing deny-all", async () => {
-		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify({ remote: { allowTools: [] } }, null, 2)}\n`);
+	it.each([
+		{ title: "syncs remote.allowTools into daemon state without collapsing deny-all", allowTools: [], locked: false },
+		{
+			title: "starts with remote.allowTools while another process holds the settings lock",
+			allowTools: ["read"],
+			locked: true,
+		},
+	])("$title", { timeout: 30_000 }, async ({ allowTools, locked }) => {
+		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify({ remote: { allowTools } }, null, 2)}\n`);
+		if (locked) mkdirSync(join(agentDir, "settings.json.lock"));
 		const daemon = runVoltDaemon({ agentDir, foreground: false });
 		const probe = await waitForHealthy();
 		const client = createDaemonClient({
@@ -43,7 +51,7 @@ describe("voltd remote tool policy settings", () => {
 		const status = await client.request({ type: "status" });
 		expect(status).toMatchObject({
 			type: "status_result",
-			remotePolicy: { allowTools: [] },
+			remotePolicy: { allowTools },
 		});
 
 		await client.request({ type: "shutdown" });
@@ -53,6 +61,6 @@ describe("voltd remote tool policy settings", () => {
 		const persisted = JSON.parse(readFileSync(getDaemonPaths(agentDir).statePath, "utf8")) as {
 			settings?: { allowTools?: string[] | null };
 		};
-		expect(persisted.settings?.allowTools).toEqual([]);
-	}, 30_000);
+		expect(persisted.settings?.allowTools).toEqual(allowTools);
+	});
 });

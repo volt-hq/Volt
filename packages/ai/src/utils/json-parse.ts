@@ -30,8 +30,10 @@ function escapeControlCharacter(char: string): string {
  * Text that needs no repair is returned as the same string, without being copied. Streamed tool
  * arguments are parsed again as they grow and almost never need repair, so the common case must
  * not rebuild the string.
+ *
+ * `onRepair` receives the code unit of each character that was escaped or, for a backslash, doubled.
  */
-export function repairJson(json: string): string {
+export function repairJson(json: string, onRepair?: (codeUnit: number) => void): string {
 	/** The repaired text so far, in pieces; empty until the first repair. */
 	const pieces: string[] = [];
 	let copiedUntil = 0;
@@ -39,6 +41,7 @@ export function repairJson(json: string): string {
 	const replace = (index: number, replacement: string): void => {
 		pieces.push(json.slice(copiedUntil, index), replacement);
 		copiedUntil = index + 1;
+		onRepair?.(json.charCodeAt(index));
 	};
 
 	for (let index = 0; index < json.length; index++) {

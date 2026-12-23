@@ -7,15 +7,23 @@
  * plan status above the editor shows the plan's phase and progress, so a card
  * repeats them only where the call changes them. Expanded, a card adds the
  * plan's numbered checklist; a progress update's checklist opens only the
- * outcomes it touched. The checklist is bounded, so a large plan still
- * presents within the remote bound; the plan inspector shows it whole.
+ * outcomes it touched. The checklist takes what the rest of its card leaves of
+ * the remote bound, so a large plan still presents within it; the plan
+ * inspector shows the checklist whole.
  *
  * The host's plan execution message (`volt-plan-execution`) presents the same
  * way: the approved plan it starts, not the model's instructions and ids.
  */
 
 import { Buffer } from "node:buffer";
-import type { ToolPresentation, UiNode, UiNodeStyledText, UiNodeToken } from "@hansjm10/volt-protocol";
+import {
+	type MessagePresentation,
+	PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
+	type ToolPresentation,
+	type UiNode,
+	type UiNodeStyledText,
+	type UiNodeToken,
+} from "@hansjm10/volt-protocol";
 import {
 	getPlanLeafSteps,
 	type PlanItem,
@@ -58,12 +66,18 @@ const PLAN_TITLE_MAX_CHARS = 300;
 const PLAN_SUMMARY_MAX_CHARS = 2_000;
 /** Longest synopsis of a submitted plan's summary a collapsed card shows. */
 const SYNOPSIS_MAX_CHARS = 300;
-/** Longest replan reason shown. */
+/** Longest replan reason shown, and its most serialized bytes: a card holds it twice, in its summary and its body. */
 const REASON_MAX_CHARS = 2_000;
+const REASON_MAX_BYTES = 3 * 1024;
 /** Longest error a failed call shows. */
 const ERROR_MAX_CHARS = 2_000;
-/** Most serialized bytes of a card's summary and checklist together; the rest of the checklist is counted. */
-const CHECKLIST_MAX_BYTES = 10 * 1024;
+/**
+ * Most serialized bytes of a whole card before the checklist items it leaves
+ * out are counted instead. The 1 KiB below the remote bound holds the
+ * checklist's closing lines ("… N more items", "Item details left out…") and
+ * the paths that remote redaction lengthens.
+ */
+const CARD_MAX_BYTES = PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES - 1024;
 /** Most items, and serialized bytes of them, a collapsed list shows; the rest are counted. */
 const LIST_MAX_ITEMS = 8;
 const LIST_MAX_BYTES = 2 * 1024;
@@ -84,13 +98,17 @@ const STATUS_ORDER: readonly PlanStepStatus[] = ["completed", "in_progress", "pe
 
 const SEPARATOR: StyledSpans[number] = { text: " · ", token: "muted" };
 
-type Step = Extract<UiNode, { type: "progress"; kind: "steps" }>["steps"][number];
+type StepsNode = Extract<UiNode, { type: "progress"; kind: "steps" }>;
+type Step = StepsNode["steps"][number];
 
 /** What a completed call shows; its title defaults to the one its arguments give. */
 interface DonePresentation {
 	readonly title?: UiNodeStyledText;
 	readonly summary: UiNode[];
-	readonly body: UiNode[];
+	/** What the body shows before the checklist. */
+	readonly head: UiNode[];
+	/** The outcomes whose substeps the checklist lists; all of them by default. */
+	readonly open?: (outcome: PlanStep) => boolean;
 }
 
 function clip(text: string, max: number): string {
@@ -106,9 +124,9 @@ function bytesOf(value: unknown): number {
 	return Buffer.byteLength(JSON.stringify(value), "utf8");
 }
 
-/** A note clipped to NOTE_LINE_MAX_CHARS, then to `maxBytes` serialized bytes, cut between characters. */
-function clipNote(note: string, maxBytes: number): string {
-	const text = clip(note, NOTE_LINE_MAX_CHARS);
+/** `value` clipped to `maxChars`, then to `maxBytes` serialized bytes, cut between characters. */
+function clipToBytes(value: string, maxChars: number, maxBytes: number): string {
+	const text = clip(value, maxChars);
 	// bytesOf counts the two quotes JSON wraps a string in.
 	if (bytesOf(text) - 2 <= maxBytes) return text;
 	let room = maxBytes - Buffer.byteLength("…", "utf8");
@@ -315,6 +333,11 @@ function checklistNodes(plan: PlanState, budget: number, open: (outcome: PlanSte
 	];
 }
 
+/**
+ * Charges `budget` what the nodes add to a card: the header, each steps node
+ * when it opens, and each step with a comma. The first step of a node has no
+ * comma, which pays for the one before the node.
+ */
 function buildChecklist(
 	plan: PlanState,
 	budget: number,
@@ -324,12 +347,12 @@ function buildChecklist(
 	const leaves = getPlanLeafSteps(plan);
 	const { completed, total } = progressOf(plan);
 	const started = leaves.some((leaf) => leaf.status !== "pending");
-	const nodes: UiNode[] = [
-		textNode("checklist", [
-			{ text: "Checklist", bold: true },
-			{ text: ` · ${started ? `${completed}/${total} complete` : planSize(plan)}`, token: "muted" },
-		]),
-	];
+	const header = textNode("checklist", [
+		{ text: "Checklist", bold: true },
+		{ text: ` · ${started ? `${completed}/${total} complete` : planSize(plan)}`, token: "muted" },
+	]);
+	budget -= bytesOf(header);
+	const nodes: UiNode[] = [header];
 	if (plan.steps.length === 0) {
 		nodes.push(textNode("empty", "No steps yet", "muted"));
 		return { nodes, omitted: 0, described: 0 };
@@ -342,14 +365,20 @@ function buildChecklist(
 		described += 1;
 		return { description };
 	};
-	let run: { key: string; steps: Step[] } | undefined;
+	/** Open a steps node, spending the budget on all of it but its steps. */
+	const openSteps = (key: string, heading: { title?: string; description?: string } = {}): StepsNode => {
+		const node: StepsNode = { type: "progress", kind: "steps", key, ...heading, steps: [] };
+		budget -= bytesOf(node);
+		return node;
+	};
+	let run: StepsNode | undefined;
 	const flush = (): void => {
-		if (run && run.steps.length > 0) nodes.push({ type: "progress", kind: "steps", key: run.key, steps: run.steps });
+		if (run && run.steps.length > 0) nodes.push(run);
 		run = undefined;
 	};
 	/** Spend the budget on `step`, which stands for `leafCount` leaves; false when it is spent. */
 	const fits = (step: Step, leafCount: number): boolean => {
-		const bytes = bytesOf(step);
+		const bytes = bytesOf(step) + 1;
 		if (bytes > budget) return false;
 		budget -= bytes;
 		shown += leafCount;
@@ -358,39 +387,45 @@ function buildChecklist(
 	for (const [index, outcome] of plan.steps.entries()) {
 		if (outcome.substeps === undefined || !open(outcome)) {
 			const presented = { ...outcomeStep(outcome, index), ...descriptionFor(outcome) };
+			run ??= openSteps(`steps:${itemKey(outcome.id, index)}`);
 			if (!fits(presented, outcome.substeps?.length ?? 1)) break;
-			run ??= { key: `steps:${itemKey(outcome.id, index)}`, steps: [] };
 			run.steps.push(presented);
 			continue;
 		}
 		flush();
 		const number = `${index + 1}`;
-		const heading = { title: numbered(number, outcome.text), ...descriptionFor(outcome) };
-		budget -= bytesOf(heading);
-		const steps: Step[] = [];
+		const group = openSteps(`outcome:${itemKey(outcome.id, index)}`, {
+			title: numbered(number, outcome.text),
+			...descriptionFor(outcome),
+		});
 		for (const [subindex, substep] of outcome.substeps.entries()) {
 			const presented = {
 				...stepOf(itemKey(substep.id, subindex), numbered(`${number}.${subindex + 1}`, substep.text), substep),
 				...descriptionFor(substep),
 			};
 			if (!fits(presented, 1)) break;
-			steps.push(presented);
+			group.steps.push(presented);
 		}
-		if (steps.length > 0) {
-			nodes.push({
-				type: "progress",
-				kind: "steps",
-				key: `outcome:${itemKey(outcome.id, index)}`,
-				...heading,
-				steps,
-			});
-		}
-		if (steps.length < outcome.substeps.length) break;
+		if (group.steps.length > 0) nodes.push(group);
+		if (group.steps.length < outcome.substeps.length) break;
 	}
 	flush();
 	const omitted = total - shown;
 	if (omitted > 0) nodes.push(textNode("more", `… ${count(omitted, "more item")}`, "muted"));
 	return { nodes, omitted, described };
+}
+
+/**
+ * A plan's card: `summary` collapsed, and `head` with the plan's checklist
+ * expanded. The checklist gets what CARD_MAX_BYTES leaves beside all the rest.
+ */
+function planCard(
+	plan: PlanState,
+	title: UiNodeStyledText,
+	{ summary, head, open }: DonePresentation,
+): ToolPresentation & MessagePresentation {
+	const card = { title, ...(summary.length === 0 ? {} : { summary }), body: head };
+	return { ...card, body: [...head, ...checklistNodes(plan, CARD_MAX_BYTES - bytesOf(card), open)] };
 }
 
 /** A plan's title and summary, as Markdown. */
@@ -459,8 +494,7 @@ function presentDraft(args: Args, plan: PlanState): DonePresentation {
 				),
 			]
 		: listNodes("added", added, "new item");
-	const bodyHead = created ? head : summary;
-	return { title, summary, body: [...bodyHead, ...checklistNodes(plan, CHECKLIST_MAX_BYTES - bytesOf(bodyHead))] };
+	return { title, summary, head: created ? head : summary };
 }
 
 /** submit_plan: the plan's status and size, and a synopsis of its summary. */
@@ -471,8 +505,7 @@ function presentSubmitted(plan: PlanState): DonePresentation {
 	]);
 	const synopsis = oneLine(plan.summary?.split(/\n\s*\n/, 1)[0] ?? "", SYNOPSIS_MAX_CHARS);
 	const summary = [status, ...(synopsis ? [textNode("synopsis", synopsis)] : [])];
-	const head = [status, ...planTextNode(plan)];
-	return { summary, body: [...head, ...checklistNodes(plan, CHECKLIST_MAX_BYTES - bytesOf(head))] };
+	return { summary, head: [status, ...planTextNode(plan)] };
 }
 
 /** The leaves a progress update moved, finished work first, as the committed plan holds them. */
@@ -539,7 +572,7 @@ function transitionNodes(changes: readonly NumberedLeaf[]): UiNode[] {
 		const { detail: _note, ...row } = changeStep(leaf);
 		nodes.push({ type: "progress", kind: "steps", key: `change:${leaf.key}`, steps: [row] });
 		if (leaf.item.note) {
-			nodes.push(textNode(`note:${leaf.key}`, clipNote(leaf.item.note, noteBytes), "muted"));
+			nodes.push(textNode(`note:${leaf.key}`, clipToBytes(leaf.item.note, NOTE_LINE_MAX_CHARS, noteBytes), "muted"));
 		}
 		const last = !changes.slice(index + 1).some((other) => other.outcome === leaf.outcome);
 		if (completesOutcome(leaf) && last) nodes.push(milestoneNode(leaf));
@@ -612,22 +645,14 @@ function presentProgress(args: Args, plan: PlanState): DonePresentation {
 
 	const summary = changes.length <= 2 ? transitionNodes(changes) : batchNodes(changes);
 	const touched = new Set(changes.map((leaf) => leaf.outcome.id));
-	return {
-		title,
-		summary,
-		body: [
-			...summary,
-			...checklistNodes(plan, CHECKLIST_MAX_BYTES - bytesOf(summary), (outcome) => touched.has(outcome.id)),
-		],
-	};
+	return { title, summary, head: summary, open: (outcome) => touched.has(outcome.id) };
 }
 
 /** request_replan: the return to a draft and how far execution got, and the reason. */
 function presentReplan(args: Args, plan: PlanState): DonePresentation {
 	const { completed, total } = progressOf(plan);
 	const reason = stringArg(args, "reason")?.trim();
-	const summary = reason ? [textNode("reason", clip(reason, REASON_MAX_CHARS))] : [];
-	const head = [...summary, ...planTextNode(plan)];
+	const summary = reason ? [textNode("reason", clipToBytes(reason, REASON_MAX_CHARS, REASON_MAX_BYTES))] : [];
 	return {
 		title: [
 			{ text: TOOL_LABELS.request_replan, bold: true },
@@ -636,7 +661,7 @@ function presentReplan(args: Args, plan: PlanState): DonePresentation {
 			{ text: ` · ${completed}/${total} done`, token: "muted" },
 		],
 		summary,
-		body: [...head, ...checklistNodes(plan, CHECKLIST_MAX_BYTES - bytesOf(head))],
+		head: [...summary, ...planTextNode(plan)],
 	};
 }
 
@@ -681,12 +706,7 @@ export const presentPlanExecution: MessagePresenter = (message) => {
 			token: "muted",
 		},
 	]);
-	const head = [status, ...planTextNode(plan)];
-	return {
-		title,
-		summary: [status],
-		body: [...head, ...checklistNodes(plan, CHECKLIST_MAX_BYTES - bytesOf(head))],
-	};
+	return planCard(plan, title, { summary: [status], head: [status, ...planTextNode(plan)] });
 };
 
 /** The presenter of planning tool `name`. */
@@ -700,11 +720,7 @@ export function presentPlanning(name: PlanningToolName): ToolPresenter {
 		}
 		const plan = planningOf(input.result?.details)?.plan;
 		if (!plan) return { title: pendingTitle, summary: [textNode("status", "No active plan", "muted")] };
-		const { title = pendingTitle, summary, body } = presentDone(name, input.args, plan);
-		return {
-			title,
-			...(summary.length === 0 ? {} : { summary }),
-			...(body.length === 0 ? {} : { body }),
-		};
+		const done = presentDone(name, input.args, plan);
+		return planCard(plan, done.title ?? pendingTitle, done);
 	};
 }

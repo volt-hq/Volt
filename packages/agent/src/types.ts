@@ -396,6 +396,15 @@ export type AgentToolResult<T = unknown> = {
 			: { /** Concrete details guaranteed by this tool. */ details: T });
 
 /**
+ * The `details` of the error result of a call whose arguments failed
+ * validation. The result's text quotes the call's arguments for the model, so
+ * a client that leaves arguments out must leave that text out too.
+ */
+export interface InvalidArgumentsDetails {
+	invalidArguments: true;
+}
+
+/**
  * Callback used by tools to stream partial execution updates.
  *
  * The callback is scoped to the current `execute()` invocation. Calls made after

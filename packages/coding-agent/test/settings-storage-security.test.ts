@@ -1,4 +1,15 @@
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	linkSync,
+	lstatSync,
+	mkdirSync,
+	mkdtempSync,
+	readFileSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -60,11 +71,7 @@ describe("file settings storage security", () => {
 		writeFileSync(settingsPath, "{}", { mode: 0o666 });
 		chmodSync(settingsPath, 0o666);
 
-		storage.withLock("global", (current) => {
-			expect(current).toBe("{}");
-			return undefined;
-		});
-
+		expect(storage.readCurrent("global")).toBe("{}");
 		expect(statSync(settingsPath).mode & 0o777).toBe(0o600);
 	});
 
@@ -80,6 +87,7 @@ describe("file settings storage security", () => {
 		}
 
 		expect(() => storage.withLock("global", () => "{}")).toThrow("non-regular private file");
+		expect(() => storage.readCurrent("global")).toThrow("non-regular private file");
 		expect(readFileSync(referent, "utf8")).toBe('{"secret":true}');
 		expect(usedSymlink ? lstatSync(settingsPath).isSymbolicLink() : lstatSync(settingsPath).isDirectory()).toBe(true);
 	});
@@ -100,5 +108,31 @@ describe("file settings storage security", () => {
 		const otherStorage = new FileSettingsStorage(otherWorkspace, agentDir);
 		expect(() => otherStorage.withLock("project", () => "{}")).toThrow("non-directory project settings");
 		expect(() => statSync(join(target, "settings.json"))).toThrow();
+
+		writeFileSync(join(target, "settings.json"), "{}");
+		expect(() => otherStorage.readCurrent("project")).toThrow("non-directory project settings");
+	});
+
+	test("refuses to read a hard-linked settings file in either scope", () => {
+		const { agentDir, cwd, storage } = createStorage();
+		mkdirSync(agentDir);
+		mkdirSync(join(cwd, ".volt"));
+		const original = join(cwd, "original.json");
+		writeFileSync(original, "{}");
+		linkSync(original, join(agentDir, "settings.json"));
+		linkSync(original, join(cwd, ".volt", "settings.json"));
+
+		expect(() => storage.readCurrent("global")).toThrow("multiply-linked private file");
+		expect(() => storage.readCurrent("project")).toThrow("non-regular project settings file");
+	});
+
+	test("reads missing settings as undefined without creating their directories", () => {
+		const { agentDir, cwd, storage } = createStorage();
+
+		expect(storage.readCurrent("global")).toBeUndefined();
+		expect(storage.readCurrent("project")).toBeUndefined();
+
+		expect(existsSync(agentDir)).toBe(false);
+		expect(existsSync(join(cwd, ".volt"))).toBe(false);
 	});
 });

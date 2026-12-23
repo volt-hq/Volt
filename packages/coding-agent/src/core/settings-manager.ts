@@ -387,6 +387,7 @@ export interface SettingsManagerCreateOptions {
 }
 
 export interface SettingsStorage {
+	readCurrent(scope: SettingsScope): string | undefined;
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void;
 }
 
@@ -412,6 +413,10 @@ export class FileSettingsStorage implements SettingsStorage {
 		const resolvedAgentDir = resolvePath(agentDir);
 		this.globalSettingsPath = join(resolvedAgentDir, "settings.json");
 		this.projectSettingsPath = join(resolvedCwd, CONFIG_DIR_NAME, "settings.json");
+	}
+
+	private settingsPath(scope: SettingsScope): string {
+		return scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
 	}
 
 	private acquireLockSyncWithRetry(path: string): () => void {
@@ -453,13 +458,14 @@ export class FileSettingsStorage implements SettingsStorage {
 		}
 	}
 
-	private readCurrent(scope: SettingsScope, path: string): string | undefined {
+	private readSettingsFile(scope: SettingsScope, path: string): string | undefined {
 		if (!existsSync(path)) return undefined;
 		if (scope === "global") {
 			hardenPrivateRegularFileSync(path);
 		} else {
 			const stat = lstatSync(path);
-			if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) {
+			// A link count of 0 is a file a writer replaced during the check, not a link.
+			if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink > 1) {
 				throw new Error(`Refusing to use non-regular project settings file: ${path}`);
 			}
 		}
@@ -479,8 +485,16 @@ export class FileSettingsStorage implements SettingsStorage {
 		});
 	}
 
+	/** Reads without the lock: a writer replaces the file whole, so this sees the old text or the new one. */
+	readCurrent(scope: SettingsScope): string | undefined {
+		const path = this.settingsPath(scope);
+		if (!existsSync(path)) return undefined;
+		this.prepareDirectory(scope, dirname(path));
+		return this.readSettingsFile(scope, path);
+	}
+
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
-		const path = scope === "global" ? this.globalSettingsPath : this.projectSettingsPath;
+		const path = this.settingsPath(scope);
 		const dir = dirname(path);
 
 		let release: (() => void) | undefined;
@@ -488,7 +502,7 @@ export class FileSettingsStorage implements SettingsStorage {
 			if (existsSync(path)) {
 				this.prepareDirectory(scope, dir);
 				release = this.acquireLockSyncWithRetry(path);
-				const next = fn(this.readCurrent(scope, path));
+				const next = fn(this.readSettingsFile(scope, path));
 				if (next !== undefined) this.writeNext(scope, path, next);
 				return;
 			}
@@ -497,7 +511,7 @@ export class FileSettingsStorage implements SettingsStorage {
 			if (initialNext === undefined) return;
 			this.prepareDirectory(scope, dir);
 			release = this.acquireLockSyncWithRetry(path);
-			const current = this.readCurrent(scope, path);
+			const current = this.readSettingsFile(scope, path);
 			const next = current === undefined ? initialNext : fn(current);
 			if (next !== undefined) this.writeNext(scope, path, next);
 		} finally {
@@ -512,9 +526,12 @@ export class InMemorySettingsStorage implements SettingsStorage {
 	private global: string | undefined;
 	private project: string | undefined;
 
+	readCurrent(scope: SettingsScope): string | undefined {
+		return scope === "global" ? this.global : this.project;
+	}
+
 	withLock(scope: SettingsScope, fn: (current: string | undefined) => string | undefined): void {
-		const current = scope === "global" ? this.global : this.project;
-		const next = fn(current);
+		const next = fn(this.readCurrent(scope));
 		if (next !== undefined) {
 			if (scope === "global") {
 				this.global = next;
@@ -759,12 +776,7 @@ export class SettingsManager {
 			return {};
 		}
 
-		let content: string | undefined;
-		storage.withLock(scope, (current) => {
-			content = current;
-			return undefined;
-		});
-
+		const content = storage.readCurrent(scope);
 		if (!content) {
 			return {};
 		}

@@ -103,7 +103,7 @@ describe("tool response transport recovery", () => {
 		},
 	);
 
-	it("retries a tool call rejected for a raw tab at once with its feedback and the steer queued meanwhile", async () => {
+	it("retries a tool call rejected for a backslash before a raw tab at once with its feedback and the steer queued meanwhile", async () => {
 		const { harness, execute } = await setup();
 		const requests: string[][] = [];
 		const transcript = (messages: readonly { role: string; content: unknown }[]) =>
@@ -125,7 +125,7 @@ describe("tool response transport recovery", () => {
 					init: { api: model.api, provider: model.provider, model: model.id, timestamp: Date.now() },
 				});
 				normalizer.push({ type: "toolcall_start", contentIndex: 0, id: "tabbed", name: "echo" });
-				normalizer.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: '{"text":"a\tb"}' });
+				normalizer.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: '{"text":"a\\\tb"}' });
 				normalizer.push({ type: "toolcall_end", contentIndex: 0 });
 				// A valid parallel call is discarded with it.
 				normalizer.push({ type: "toolcall_start", contentIndex: 1, id: "valid", name: "echo" });
