@@ -54,6 +54,7 @@ describe("regression #5109: exclude tools", () => {
 			expect(allToolNames).toContain("dynamic_tool");
 			expect(harness.session.getActiveToolNames().sort()).toEqual([
 				"bash",
+				"display_image",
 				"dynamic_tool",
 				"edit",
 				"jobs",

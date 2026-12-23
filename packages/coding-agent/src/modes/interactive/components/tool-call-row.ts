@@ -57,7 +57,10 @@ export class ToolCallRow implements Component {
 	private showImages: boolean;
 	private imageWidthCells: number;
 	private card: ToolCard;
-	/** PNG versions of the result's other images, for terminals that place PNG only, by source data. */
+	/**
+	 * What terminals that place PNG only show of the result's other images, by source data: the PNG version, or the
+	 * image itself, which the card then describes in a line, when it does not convert, as WebP does not.
+	 */
 	private readonly converted = new Map<string, ToolCardImage>();
 	private ticker: ReturnType<typeof setInterval> | undefined;
 	/** Image conversions still running: the row shows their images once they finish. */
@@ -209,7 +212,7 @@ export class ToolCallRow implements Component {
 		return state === "running" ? Math.max(0, Date.now() - startedAt) : undefined;
 	}
 
-	/** The result's images the terminal can show: other formats as PNG where it places PNG only. */
+	/** The result's images: where the terminal places PNG only, the other formats once their conversion ended. */
 	private images(): ToolCardImage[] {
 		if (this.current.state !== "done") return [];
 		const pngOnly = getCapabilities().images === "kitty" || getCapabilities().images === "sixel";
@@ -218,8 +221,8 @@ export class ToolCallRow implements Component {
 			if (!pngOnly || block.mimeType === "image/png") {
 				return [{ data: block.data, mimeType: block.mimeType as ToolCardImage["mimeType"] }];
 			}
-			const png = this.converted.get(block.data);
-			return png === undefined ? [] : [png];
+			const converted = this.converted.get(block.data);
+			return converted === undefined ? [] : [converted];
 		});
 	}
 
@@ -233,8 +236,9 @@ export class ToolCallRow implements Component {
 			this.conversions++;
 			void convertToPng(source, block.mimeType)
 				.then((converted) => {
-					if (!converted || this.disposed || converted.mimeType !== "image/png") return;
-					this.converted.set(source, { data: converted.data, mimeType: "image/png" });
+					if (this.disposed) return;
+					const { data, mimeType } = converted ?? block;
+					this.converted.set(source, { data, mimeType: mimeType as ToolCardImage["mimeType"] });
 					this.sync();
 				})
 				.catch(() => {})
