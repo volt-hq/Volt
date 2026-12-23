@@ -18,6 +18,7 @@ import { createFauxProvider, type FauxProvider } from "@hansjm10/volt-ai";
 import { ExtensionPermissionStore, extensionFingerprint } from "../../src/core/extensions/permissions.ts";
 import type { IrohRemoteAuditEvent } from "../../src/core/remote/iroh/audit.ts";
 import { getDefaultSessionDir, SessionManager, type SessionReference } from "../../src/core/session-manager.ts";
+import type { RemoteSettings } from "../../src/core/settings-manager.ts";
 import { createDaemonClient, type DaemonClient } from "../../src/daemon/control-client.ts";
 import type { ControlEvent, ControlResponse, WorkerSpawnSpec } from "../../src/daemon/control-protocol.ts";
 import { runVoltDaemon, type VoltdRuntimeServices, type VoltdServiceExtension } from "../../src/daemon/main.ts";
@@ -46,6 +47,8 @@ export interface DaemonHarnessOptions {
 	readonly detachedRuntimeTtlMs?: number;
 	/** Single-file extensions (absolute paths) the workers' conversations load beside the faux provider; none may declare permissions. */
 	readonly workerExtensions?: readonly string[];
+	/** The global settings' `remote`, which the daemon reads when it starts; none otherwise. */
+	readonly remote?: RemoteSettings;
 }
 
 /** What a harness phone worker opens beside its stored session. */
@@ -105,6 +108,7 @@ export async function createDaemonHarness(options: DaemonHarnessOptions = {}): P
 			defaultProvider: model.provider,
 			defaultModel: model.id,
 			extensionPaths: [FAUX_EXTENSION_PATH, ...(options.workerExtensions ?? [])],
+			...(options.remote === undefined ? {} : { remote: options.remote }),
 		})}\n`,
 	);
 	new ExtensionPermissionStore(agentDir).acknowledge({

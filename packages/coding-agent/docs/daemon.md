@@ -247,9 +247,9 @@ conversations.
 
 A phone attached to a conversation a TUI opened uses the tools of that
 conversation's worker, which are the TUI's local tool set; `remote.allowTools`
-applies only to conversations a phone opened. A phone attaching to a
-conversation another phone opened with tools beyond its own grant is refused
-with `conversation_in_use`. See [Security](security.md).
+and `remote.denyTools` apply only to conversations a phone opened. A phone
+attaching to a conversation another phone opened with tools beyond its own
+grant is refused with `conversation_in_use`. See [Security](security.md).
 
 ### Project trust
 
@@ -285,7 +285,8 @@ Each worker watches the global and project `settings.json`, `auth.json`, and
 `/login` in another terminal, reaches the conversations of every live worker:
 their settings reload (extensions see `settings_changed`) and their
 credentials and model lists refresh. The daemon reads `remote.allowTools`,
-`remote.lanDiscovery` and `remote.pullRequestDiscovery` from the global settings when it starts.
+`remote.denyTools`, `remote.lanDiscovery` and `remote.pullRequestDiscovery`
+from the global settings when it starts.
 
 ### Crashes, restarts, and stopping
 

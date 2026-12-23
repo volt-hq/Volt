@@ -242,6 +242,8 @@ export interface ScratchSettings {
 export interface RemoteSettings {
 	/** Tool allowlist for daemon-owned headless runtimes only. */
 	allowTools?: string[];
+	/** Exact tool names taken away from conversations a phone opens. Global only: profiles and projects are ignored. */
+	denyTools?: string[];
 	/** Discover exact pull-request associations for trusted Work sessions. Default: true. */
 	pullRequestDiscovery?: boolean;
 	/** Advertise a paired host on private IPv4 networks. Global only, default true. */
@@ -1680,6 +1682,11 @@ export class SettingsManager {
 	getScratchRetentionDays(): number {
 		const days = this.globalSettings.scratch?.retentionDays;
 		return typeof days === "number" && Number.isFinite(days) && days >= 0 ? days : DEFAULT_SCRATCH_RETENTION_DAYS;
+	}
+
+	/** `remote.denyTools` as the global settings hold it, unvalidated: the daemon refuses to start on an invalid value. */
+	getRemoteDenyTools(): unknown {
+		return this.globalSettings.remote?.denyTools;
 	}
 
 	getShellCommandPrefix(): string | undefined {

@@ -162,6 +162,8 @@ export interface VoltdRuntimeServices {
 	stateManager: IrohRemoteHostStateManager;
 	/** Global policy and the last durably saved active client set. */
 	readonly lanDiscoveryActive: boolean;
+	/** What the global settings take away from conversations a phone opens, as read when the daemon started. */
+	readonly remoteToolPolicy: { readonly denyTools: readonly string[] };
 	changes: ChangeAssociationService;
 	auditLogger: IrohRemoteAuditLogger;
 	controlServer: ControlServer;
@@ -373,12 +375,16 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		return finishBeforeServing(1);
 	}
 	const remoteSettings = settingsManager.getRemoteSettings() as Record<string, unknown>;
-	const configuredAllowTools = remoteSettings.allowTools;
-	if (
-		configuredAllowTools !== undefined &&
-		(!Array.isArray(configuredAllowTools) || configuredAllowTools.some((tool) => typeof tool !== "string"))
-	) {
+	const allowTools = remoteSettings.allowTools === undefined ? null : parseToolNames(remoteSettings.allowTools);
+	if (allowTools === undefined) {
 		log("error", "invalid remote.allowTools setting: expected an array of tool names");
+		return finishBeforeServing(1);
+	}
+	// Not from `remoteSettings`, which merges the active profile: a profile must not lift a denial.
+	const configuredDenyTools = settingsManager.getRemoteDenyTools();
+	const denyTools = configuredDenyTools === undefined ? [] : parseToolNames(configuredDenyTools);
+	if (denyTools === undefined) {
+		log("error", "invalid remote.denyTools setting: expected an array of tool names");
 		return finishBeforeServing(1);
 	}
 	if (remoteSettings.pullRequestDiscovery !== undefined && typeof remoteSettings.pullRequestDiscovery !== "boolean") {
@@ -391,12 +397,6 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	}
 	const lanDiscoveryEnabled = remoteSettings.lanDiscovery !== false && process.env.VOLT_DISABLE_LAN_DISCOVERY !== "1";
 	let paired = state.state.clients.length > 0;
-	const allowTools =
-		configuredAllowTools === undefined
-			? null
-			: Array.from(
-					new Set((configuredAllowTools as string[]).map((tool) => tool.trim()).filter((tool) => tool.length > 0)),
-				);
 	state.updateSettings({ allowTools });
 	try {
 		await state.flush();
@@ -1218,6 +1218,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		get lanDiscoveryActive() {
 			return lanDiscoveryEnabled && paired;
 		},
+		remoteToolPolicy: { denyTools },
 		changes,
 		auditLogger,
 		controlServer,
@@ -1315,6 +1316,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	await scratchSweep;
 	processLifecycle.removeShutdownSignalHandler(onSignal);
 	return code;
+}
+
+/** The names of a tool list setting, trimmed, without empties or duplicates; undefined unless it is an array of strings. */
+function parseToolNames(value: unknown): string[] | undefined {
+	if (!Array.isArray(value) || !value.every((tool): tool is string => typeof tool === "string")) return undefined;
+	return Array.from(new Set(value.map((tool) => tool.trim()).filter((tool) => tool.length > 0)));
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {

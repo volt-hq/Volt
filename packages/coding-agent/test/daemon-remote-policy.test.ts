@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createDaemonClient } from "../src/daemon/control-client.ts";
-import { runVoltDaemon } from "../src/daemon/main.ts";
+import { runVoltDaemon, type VoltdRuntimeServices } from "../src/daemon/main.ts";
 import { getDaemonPaths } from "../src/daemon/paths.ts";
 import { type DaemonProbeResult, probeDaemon } from "../src/daemon/spawn.ts";
 
@@ -62,5 +62,73 @@ describe("voltd remote tool policy settings", () => {
 			settings?: { allowTools?: string[] | null };
 		};
 		expect(persisted.settings?.allowTools).toEqual(allowTools);
+	});
+
+	/** The denied names a daemon with `settings` holds once it serves; it has shut down cleanly when this resolves. */
+	async function servedDenyTools(settings: object): Promise<readonly string[] | undefined> {
+		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify(settings, null, 2)}\n`);
+		let services: VoltdRuntimeServices | undefined;
+		const daemon = runVoltDaemon({ agentDir, foreground: false }, [
+			(runtime) => {
+				services = runtime;
+				return {};
+			},
+		]);
+		await waitForHealthy();
+		services?.requestShutdown("cli");
+		await expect(daemon).resolves.toBe(0);
+		return services?.remoteToolPolicy.denyTools;
+	}
+
+	it.each([
+		{ title: "a string", denyTools: "bash" },
+		{ title: "a list with a number", denyTools: ["bash", 1] },
+		{ title: "an object", denyTools: {} },
+		{ title: "null", denyTools: null },
+	])("refuses to start when remote.denyTools is $title", { timeout: 30_000 }, async ({ denyTools }) => {
+		writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify({ remote: { denyTools } }, null, 2)}\n`);
+		await expect(runVoltDaemon({ agentDir, foreground: false })).resolves.toBe(1);
+		expect(readFileSync(getDaemonPaths(agentDir).logPath, "utf8")).toContain(
+			"invalid remote.denyTools setting: expected an array of tool names",
+		);
+	});
+
+	it.each([
+		{ title: "denies nothing without remote.denyTools", settings: {}, denied: [] },
+		{ title: "denies nothing for an empty remote.denyTools", settings: { remote: { denyTools: [] } }, denied: [] },
+		{
+			title: "trims the names of remote.denyTools and drops empties and duplicates",
+			settings: { remote: { denyTools: [" bash ", "", "bash", "deploy"] } },
+			denied: ["bash", "deploy"],
+		},
+		{
+			title: "ignores the remote.denyTools of the active profile",
+			settings: { defaultProfile: "away", profiles: { away: { remote: { denyTools: ["bash"] } } } },
+			denied: [],
+		},
+		{
+			title: "ignores the remote.denyTools of an inactive profile",
+			settings: { profiles: { away: { remote: { denyTools: ["bash"] } } } },
+			denied: [],
+		},
+		{
+			title: "keeps the global remote.denyTools under an active profile that empties it",
+			settings: {
+				remote: { denyTools: ["bash"] },
+				defaultProfile: "away",
+				profiles: { away: { remote: { denyTools: [] } } },
+			},
+			denied: ["bash"],
+		},
+	])("$title", { timeout: 30_000 }, async ({ settings, denied }) => {
+		expect(await servedDenyTools(settings)).toEqual(denied);
+	});
+
+	it("keeps remote.denyTools out of the daemon state", { timeout: 30_000 }, async () => {
+		expect(await servedDenyTools({ remote: { denyTools: ["deploy_site"] } })).toEqual(["deploy_site"]);
+		const persisted = readFileSync(getDaemonPaths(agentDir).statePath, "utf8");
+		expect(persisted).toContain("allowTools");
+		expect(persisted).not.toContain("denyTools");
+		expect(persisted).not.toContain("deploy_site");
 	});
 });
