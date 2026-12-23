@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type AssistantMessage, fauxAssistantMessage, fauxToolCall, type Usage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createExtensionRuntime, loadExtensions } from "../../src/core/extensions/loader.ts";
+import { closeExtensionGroup } from "../../src/core/extensions/thread-host.ts";
 import * as review from "../../src/core/review.ts";
 import { REMOTE_REVIEW_FAILURE_MESSAGE, type ReviewCheckoutSetup } from "../../src/core/review.ts";
 import {
@@ -141,9 +143,11 @@ async function reviewCarefully(
 
 describe("review engines", () => {
 	const harnesses: Harness[] = [];
+	const cleanups: Array<() => void> = [];
 
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		for (const cleanup of cleanups.splice(0)) cleanup();
 		for (const harness of harnesses.splice(0)) await harness.cleanup();
 	});
 
@@ -1119,6 +1123,87 @@ describe("review engines", () => {
 				await session.waitForClosed();
 			}
 		};
+		/**
+		 * An engine Volt runs in a worker thread, loaded from files outside the reviewed repository. `body` is what it
+		 * does with `ctx` before it submits; `runsSession(ctx, model, inferenceAccounting)` runs one model session.
+		 */
+		const isolatedEngine = async (body: string): Promise<ReviewEngineDeclaration> => {
+			const directory = mkdtempSync(join(tmpdir(), "volt-isolated-engine-"));
+			const owner = { WT_SESSION: directory };
+			const runtime = createExtensionRuntime();
+			cleanups.push(() => {
+				runtime.invalidate("test complete");
+				closeExtensionGroup(owner);
+				rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+			});
+			const path = join(directory, "index.ts");
+			writeFileSync(
+				path,
+				`export const threadMode = "review-engine";
+export const manifest = { id: "isolated", displayName: "Isolated", description: "Runs in a thread." };
+export default function (volt) {
+	volt.registerReviewEngine("isolated", {
+		label: "Isolated",
+		description: "Runs in a thread.",
+		targets: ["uncommitted"],
+		remoteSafe: false,
+		run: async (ctx) => (await import("./engine.ts")).run(ctx),
+	});
+}
+`,
+			);
+			writeFileSync(
+				join(directory, "engine.ts"),
+				`import { createAgentSession, defineTool } from "@hansjm10/volt-coding-agent";
+import { Type } from "typebox";
+
+const report = defineTool({
+	name: "report",
+	label: "Report",
+	description: "Report the review.",
+	parameters: Type.Object({}),
+	execute: async () => ({ content: [], details: undefined }),
+});
+
+async function runsSession(ctx, model, inferenceAccounting) {
+	const checkout = await ctx.checkout();
+	try {
+		const { session } = await createAgentSession({
+			cwd: checkout.path,
+			model,
+			disableMcp: true,
+			resourceLoader: {
+				getSystemPrompt: () => "You review code.",
+				getAgentsFiles: () => ({ agentsFiles: [] }),
+			},
+			customTools: [report],
+			inferenceAccounting,
+		});
+		try {
+			// A named session makes no automatic naming request.
+			await session.setSessionName("Engine session");
+			await session.prompt("Review the change.");
+		} finally {
+			session.dispose();
+			await session.waitForClosed();
+		}
+	} finally {
+		await checkout.release();
+	}
+}
+
+export async function run(ctx) {
+	${body}
+	const files = await ctx.changedFiles();
+	await ctx.pass().diff(files.flatMap((file) => file.hunks.map((hunk) => hunk.id)), 64 * 1024);
+	await ctx.submit(${JSON.stringify({ candidates: candidates(), verification: verification() })});
+}
+`,
+			);
+			const { errors, extensions } = await loadExtensions([{ path, owner }], directory, undefined, runtime);
+			expect(errors).toEqual([]);
+			return extensions[0]!.reviewEngines.get("isolated")!;
+		};
 		/** A turn of the host's verification that inspects the snapshot before it reports. */
 		const hostInspects = (usage: Usage) =>
 			fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse", usage });
@@ -1458,6 +1543,45 @@ describe("review engines", () => {
 			});
 		});
 
+		it("records a complete total of the sessions an isolated engine reports, a row per phase and model", async () => {
+			const { harness, start } = await fixture({ models: [{ id: "finder" }, { id: "checker" }] });
+			const answers = (usage: Usage) => fauxAssistantMessage("Done.", { usage });
+			harness.setResponses([answers(used(10, 0.25)), answers(used(20, 0.5)), answers(used(40, 1))]);
+			const { runs } = await start(
+				await isolatedEngine(`
+	const checker = ctx.modelRegistry.getAvailable().find((model) => model.id === "checker");
+	await runsSession(ctx, ctx.model, ctx.inferenceAccounting("discovery"));
+	await runsSession(ctx, ctx.model, ctx.inferenceAccounting("discovery"));
+	await runsSession(ctx, checker, ctx.inferenceAccounting("verification"));`),
+			);
+			const record = runs.runs[0]!;
+			expect(record.status, record.errorMessage).toBe("completed");
+			expect(harness.getPendingResponseCount()).toBe(0);
+			expect(record.usage).toMatchObject({
+				finalized: true,
+				summary: {
+					status: "complete",
+					requests: 3,
+					turns: 3,
+					pendingRequests: 0,
+					tokens: { input: 70, output: 6, cacheRead: 9, cacheWrite: 12 },
+					estimatedCost: { input: 1.75, output: 0, cacheRead: 0, cacheWrite: 0, total: 1.75 },
+				},
+			});
+			expect(
+				record.usage!.attempts.map(({ passId, phase, model, requests, tokens }) => ({
+					passId,
+					phase,
+					model,
+					requests,
+					input: tokens?.input,
+				})),
+			).toEqual([
+				{ passId: 2, phase: "discovery", model: "finder", requests: 2, input: 30 },
+				{ passId: 3, phase: "verification", model: "checker", requests: 1, input: 40 },
+			]);
+		}, 60_000);
+
 		it("keeps what an engine that threw had reported, never as complete with a request left open", async () => {
 			const { start } = await fixture();
 			const { runs } = await start(
@@ -1516,6 +1640,35 @@ describe("review engines", () => {
 			expect(runs.runs[0]?.status).toBe("completed");
 			expect(runs.runs[0]?.usage).toBeUndefined();
 		});
+
+		it("opens an isolated engine's session with the context's accounting or none, and refuses any other", async () => {
+			const { harness, start } = await fixture();
+			harness.setResponses([fauxAssistantMessage("Done.", { usage: used(10, 0.25) })]);
+			const { work, workId, runs } = await start(
+				await isolatedEngine(`
+	const refused = [];
+	const refuses = (attempt) => attempt().catch((error) => refused.push(error.message));
+	await refuses(async () => ctx.inferenceAccounting("discovery")(ctx.model));
+	await refuses(() => runsSession(ctx, ctx.model, async () => ({ observe: async () => {} })));
+	await refuses(() => runsSession(ctx, ctx.model, ctx.inferenceAccounting("clustering")));
+	await refuses(() => runsSession(ctx, ctx.model, ctx.inferenceAccounting("")));
+	ctx.output(JSON.stringify(refused));
+	await runsSession(ctx, ctx.model);`),
+			);
+			const unknown = (phase: string) =>
+				`Unknown review accounting phase "${phase}": use discovery, verification, presentation`;
+			expect(work, runs.runs[0]?.errorMessage).toMatchObject({ outcome: "completed" });
+			expect(JSON.parse(harness.session.work.output(workId)!.text)).toEqual([
+				"The host accounts an isolated engine's sessions: pass ctx.inferenceAccounting(phase) to createAgentSession",
+				"An isolated engine's session takes its inferenceAccounting from ctx.inferenceAccounting(phase)",
+				unknown("clustering"),
+				unknown(""),
+			]);
+			// Only the session that opened asked the model.
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(runs.runs[0]).toMatchObject({ status: "completed" });
+			expect(runs.runs[0]?.usage).toBeUndefined();
+		}, 60_000);
 	});
 
 	it("does not report again a finding the user dismissed in the review it follows", async () => {
