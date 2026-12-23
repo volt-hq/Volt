@@ -87,13 +87,12 @@ interface IrohRemoteOutboundSanitizerContext {
 	remoteWorkspacePath: string;
 	workspacePath: string;
 	/**
-	 * Every redacted root's occurrences, longest root first. A root ends where
-	 * no name character follows: `/root-old` is another directory, `/root|x`
-	 * is the root.
+	 * Every redacted root's occurrences, longest root first; on Windows, also
+	 * where JSON escaped the root's backslashes. A root ends where no name
+	 * character follows: `/root-old` is another directory, `/root|x` is the
+	 * root.
 	 */
 	workspacePathOccurrences: RegExp[];
-	/** The same occurrences in text the host cut: on Windows, also of a root whose backslashes JSON escaped. */
-	cutTextOccurrences: RegExp[];
 	/**
 	 * Every redacted root as text may spell it: NFC and NFD, and on Windows with
 	 * either separator, or with its backslashes escaped by JSON once or, in JSON
@@ -141,14 +140,14 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 	const longestFirst = [...new Set(redactedRoots.flatMap((root) => [root.normalize("NFC"), root.normalize("NFD")]))]
 		.filter((value) => value.length > 0)
 		.sort((left, right) => right.length - left.length);
-	const occurrences = (separatorPattern: string): RegExp[] =>
-		longestFirst.map(
-			(root) =>
-				new RegExp(`${createWorkspacePathPattern(root, separatorPattern)}(?![\\w-])`, sep === "\\" ? "gi" : "g"),
-		);
-	// On Windows, match either separator so mixed paths cannot bypass redaction.
-	const workspacePathOccurrences = occurrences(sep === "\\" ? "[\\\\/]" : "/");
-	const cutTextOccurrences = sep === "\\" ? occurrences("(?:/|\\\\{1,4})") : workspacePathOccurrences;
+	// On Windows, match either separator so mixed paths cannot bypass redaction, and a backslash also as JSON escapes it
+	// once or, in JSON inside JSON, twice.
+	const separatorPattern = sep === "\\" ? "(?:/|\\\\{1,4})" : "/";
+	const workspacePathOccurrences = longestFirst.map((root) => {
+		// A share resolves with a separator at its end (`\\nas\repo\`), which text that names it need not have.
+		const name = root.replace(/^(\\\\.+)\\$/, "$1");
+		return new RegExp(`${createWorkspacePathPattern(name, separatorPattern)}(?![\\w-])`, sep === "\\" ? "gi" : "g");
+	});
 	const rootForms = [
 		...new Set(
 			redactedRoots.flatMap((root) =>
@@ -164,7 +163,6 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 		remoteWorkspacePath: redaction.remoteWorkspacePath,
 		workspacePath,
 		workspacePathOccurrences,
-		cutTextOccurrences,
 		rootForms,
 	};
 }
@@ -204,7 +202,7 @@ function sanitizeCutText(value: string, context: IrohRemoteOutboundSanitizerCont
 	const cut = parts.map((kept) => {
 		let end = kept.length - rootPrefixSuffix(kept, context);
 		// `/home/bob/home` ends as it begins: what is dropped must not start inside a whole root and leave the rest of it.
-		for (const occurrences of context.cutTextOccurrences) {
+		for (const occurrences of context.workspacePathOccurrences) {
 			for (const { index, 0: root } of kept.matchAll(occurrences)) {
 				if (index < end) end = Math.max(end, index + root.length);
 			}
@@ -347,7 +345,8 @@ function hasOwnEntry(value: object, key: string): boolean {
 }
 
 function normalizeWorkspacePath(value: string, context: IrohRemoteOutboundSanitizerContext): string | undefined {
-	if (!isAbsolute(value)) {
+	// An escaped share path resolves to no share: it would be read against the drive or share the process runs in.
+	if (!isAbsolute(value) || isEscapedWindowsUncPath(value)) {
 		return undefined;
 	}
 	const candidatePath = resolve(value).normalize("NFC");
@@ -362,15 +361,50 @@ function normalizeWorkspacePath(value: string, context: IrohRemoteOutboundSaniti
 }
 
 function normalizeWorkspacePathOccurrences(value: string, context: IrohRemoteOutboundSanitizerContext): string {
+	if (sep === "\\") return redactWindowsRoots(value, context);
 	let normalized = value;
-	let redacted = false;
 	for (const occurrences of context.workspacePathOccurrences) {
 		// A global expression's `replace` starts from the beginning and leaves `lastIndex` at 0: it is reused.
-		const next = normalized.replace(occurrences, context.remoteWorkspacePath);
-		redacted ||= next !== normalized;
-		normalized = next;
+		normalized = normalized.replace(occurrences, context.remoteWorkspacePath);
 	}
-	return redacted && sep === "\\" ? normalized.replaceAll("\\", "/") : normalized;
+	return normalized;
+}
+
+/**
+ * `value` with every root replaced, by the rules of Windows. The text is split at the roots, so the text after each
+ * is read with that root's own separator: one backslash, or two or four where JSON escaped the path once or twice.
+ */
+function redactWindowsRoots(value: string, context: IrohRemoteOutboundSanitizerContext): string {
+	let parts = [{ text: value, separator: "" }];
+	for (const occurrences of context.workspacePathOccurrences) {
+		parts = parts.flatMap(({ text, separator }) => {
+			const split: typeof parts = [];
+			let from = 0;
+			for (const { index, 0: root } of text.matchAll(occurrences)) {
+				split.push({ text: text.slice(from, index), separator });
+				// A drive root ends in its separator, and the match may stop inside it: the text after starts with all of it.
+				const drive = root.endsWith("\\");
+				from = index + (drive ? "D:".length : root.length);
+				separator =
+					(drive ? text.slice(from).match(/^(?:\\{4}|\\{1,2})/) : root.match(/\\+(?=[^\\]*$)/))?.[0] ?? "";
+			}
+			split.push({ text: text.slice(from), separator });
+			return split;
+		});
+	}
+	return parts.map(({ text, separator }) => withForwardSlashes(text, separator)).join(context.remoteWorkspacePath);
+}
+
+/**
+ * The text after a root with the separators of the root's path as slashes, as far as a Windows path can reach.
+ * Backslashes left over after whole separators are another escape of the JSON text. It stays, and ends the path as the
+ * line break it may stand for does, except `\u`: some writers spell a letter of a name that way.
+ */
+function withForwardSlashes(text: string, separator: string): string {
+	if (separator === "") return text;
+	// Sticky: each match starts where the one before it ended, so the first character that is no part of the path stops it.
+	const pathParts = new RegExp(`[^"<>|:*?\\r\\n\\\\]+|\\\\{${separator.length}}|\\\\+(?=u)`, "gy");
+	return text.replace(pathParts, (part) => (part === separator ? "/" : part));
 }
 
 function redactPathOccurrences(
