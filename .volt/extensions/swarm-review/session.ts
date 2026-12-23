@@ -49,6 +49,8 @@ export interface PassControl {
 
 export interface PassOptions {
 	label: string;
+	/** What the host accounts this pass's requests as: reviewers and clustering discover, verifiers verify. */
+	phase: "discovery" | "verification";
 	model: Model<Api>;
 	thinking: ModelThinkingLevel;
 	systemPrompt: string;
@@ -99,6 +101,7 @@ export async function runPass(setup: SwarmSetup, pass: PassOptions): Promise<voi
 			pass.reportTool.name,
 		],
 		disableMcp: true,
+		inferenceAccounting: setup.engine.inferenceAccounting(pass.phase),
 	});
 	let limitsActive = true;
 	let wrapUpSent = false;

@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall, type Usage } from "@hansjm10/volt-ai";
 import { REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import swarmReview, { manifest as swarmManifest } from "../../../../.volt/extensions/swarm-review/index.ts";
@@ -97,13 +97,14 @@ async function setup(
 	responses: Array<ReturnType<typeof fauxAssistantMessage> | FauxResponseFactory>,
 	isolated = false,
 	modelId = "faux-1",
+	settings: Record<string, unknown> = {},
 ): Promise<Fixture> {
 	const harness = await createHostHarness({
 		whenUnattached: "keep",
 		models: [{ id: modelId, reasoning: false }],
 		extensions: isolated ? [] : [{ manifest: swarmManifest, factory: swarmReview }],
 		// One verifier session at a time, so the faux provider's queue is in order.
-		globalSettings: { extensions: { "swarm-review": { settings: { verifierConcurrency: 1 } } } },
+		globalSettings: { ...settings, extensions: { "swarm-review": { settings: { verifierConcurrency: 1 } } } },
 	});
 	cleanups.push(() => harness.cleanup());
 	const conversation = await harness.openStartup();
@@ -246,6 +247,77 @@ describe("the swarm review as an engine", () => {
 			const output = conversation.session.work.output(workId)?.text ?? "";
 			expect(output).toContain("**Swarm review**");
 			expect(output).toContain("Zero divisor returns the numerator");
+		},
+		60_000,
+	);
+
+	test.each([false, true])(
+		"records what its sessions used, a retried request included, at the cost it reports (isolated %s)",
+		async (isolated) => {
+			const used = (cost: number): Usage => ({
+				availability: "complete",
+				input: 10,
+				output: 2,
+				cacheRead: 3,
+				cacheWrite: 4,
+				totalTokens: 19,
+				cost: { input: cost, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+			});
+			const costing = (message: ReturnType<typeof fauxAssistantMessage>, cost: number) => ({
+				...message,
+				usage: used(cost),
+			});
+			const { client, conversation, harness } = await setup(
+				[
+					// The worker's first request fails and is made again.
+					fauxAssistantMessage("", {
+						stopReason: "error",
+						error: { kind: "network", retryable: true, message: "WebSocket error" },
+						usage: used(8),
+					}),
+					costing(
+						fauxAssistantMessage(fauxToolCall("report_findings", { findings: [finding] }), {
+							stopReason: "toolUse",
+						}),
+						1.25,
+					),
+					costing(
+						fauxAssistantMessage(
+							fauxToolCall("report_clusters", { clusters: [{ title: "Wrong value", claims: ["C1"] }] }),
+							{ stopReason: "toolUse" },
+						),
+						0.5,
+					),
+					costing(verdict(2), 16),
+					costing(verdict(2), 6),
+				],
+				isolated,
+				"faux-1",
+				{ retry: { enabled: true, maxRetries: 1, baseDelayMs: 1 } },
+			);
+			const started = await client.intent("review", {
+				target: "uncommitted",
+				engine: ENGINE,
+				engineParams: SEQUENTIAL,
+			});
+			const { workId } = (started as { result: { workId: string } }).result;
+			await conversation.session.work.settled(workId);
+			const run = getReviewRun(conversation.session.sessionManager, workId)!;
+			expect(run.status, run.errorMessage).toBe("completed");
+			expect(harness.faux.getPendingResponseCount()).toBe(0);
+			expect(run.usage).toMatchObject({
+				finalized: true,
+				summary: { status: "complete", requests: 5, tokens: { input: 50 }, estimatedCost: { total: 31.75 } },
+			});
+			expect(
+				run.usage?.attempts.map(({ phase, requests, estimatedCost }) => [phase, requests, estimatedCost?.total]),
+			).toEqual([
+				["discovery", 3, 9.75],
+				["verification", 2, 22],
+			]);
+			expect(conversation.session.work.output(workId)?.text).toContain(
+				"Estimated cost: $31.75 (workers $9.25 · clustering $0.50 · verifiers $22.00)",
+			);
 		},
 		60_000,
 	);
