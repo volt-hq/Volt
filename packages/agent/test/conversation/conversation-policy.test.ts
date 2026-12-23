@@ -192,6 +192,36 @@ describe("Conversation next-action policy", () => {
 		expect(faux.state.callCount).toBe(2);
 		expect(userTexts(conversation.state.context.messages)).toEqual(["first", "wake"]);
 	});
+
+	it("decides and admits every request of a turn without copying a saved message", async () => {
+		const nextAction = vi.fn(() => undefined);
+		const requestBoundary = vi.fn(async () => undefined);
+		const { conversation, faux } = await openConversation({ policy: { nextAction, requestBoundary } });
+		const saved: AgentMessage[] = [
+			{ role: "user", content: "saved question", timestamp: 1 },
+			fauxAssistantMessage("saved answer", { timestamp: 2 }),
+		];
+		await conversation.append(saved.map((message) => ({ type: "message", payload: { message } })));
+		conversation.setTools([calculateTool]);
+		faux.setResponses([toolCall("call-1"), toolCall("call-2"), toolCall("call-3"), fauxAssistantMessage("done")]);
+
+		const clone = vi.spyOn(globalThis, "structuredClone");
+		let copied: unknown[];
+		try {
+			await promptAndSettle(conversation, "calculate");
+			// A copy keeps its message's timestamp, so a copy of a copy counts too.
+			copied = clone.mock.calls
+				.flatMap(([value]) => value)
+				.filter((value) => saved.some((message) => message.timestamp === (value as AgentMessage).timestamp));
+		} finally {
+			clone.mockRestore();
+		}
+
+		expect(faux.state.callCount).toBe(4);
+		expect(nextAction).toHaveBeenCalledTimes(5);
+		expect(requestBoundary).toHaveBeenCalledTimes(4);
+		expect(copied).toEqual([]);
+	});
 });
 
 describe("Conversation message policy", () => {

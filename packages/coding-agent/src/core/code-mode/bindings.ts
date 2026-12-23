@@ -24,6 +24,8 @@ const BUILTIN_TOOL_ELIGIBILITY = {
 	write: "bindable",
 	bash: "bindable",
 	image_gen: "bindable",
+	// Scripts show images with image(ref).
+	display_image: "never",
 	// Questions for the user belong in the conversation.
 	request_user_input: "never",
 	// Background jobs belong to model turns and their completion wake-ups.

@@ -87,6 +87,47 @@ describe("the daemon's findings chats", () => {
 		expect([third.sessionId, fourth.sessionId]).toEqual([first.sessionId, first.sessionId]);
 	});
 
+	it("swaps exactly the link a replace names for a new reservation, durable and leased like the first", async () => {
+		const { statePath, keeper: chats } = await keeper();
+		const authorization = await chats.authorization();
+		const stored = async () => (await readIrohRemoteHostState(statePath)).clients[0]?.reviewFindingsChats;
+		const old = reserved(await chats.chats.open("worker-1", authorization, RUN));
+		await chats.chats.commit("worker-1", old.leaseId, "old-gen");
+		const other = reserved(await chats.chats.open("worker-1", authorization, { ...RUN, runId: "review:other" }));
+		await chats.chats.commit("worker-1", other.leaseId, "other-gen");
+		const [, otherLink] = (await stored())!;
+
+		const first = reserved(await chats.chats.open("worker-1", authorization, RUN, old.sessionId));
+		expect(first.sessionId).not.toBe(old.sessionId);
+		// The link is gone and the reservation is the device's newest chat, before it was answered.
+		const swapped = await stored();
+		expect(swapped).toEqual([otherLink, expect.objectContaining({ ...RUN, sessionId: first.sessionId })]);
+		expect(swapped![1]).not.toHaveProperty("sessionGeneration");
+		expect(await chats.chats.open("worker-2", authorization, RUN, old.sessionId)).toEqual({
+			ok: false,
+			code: "busy",
+		});
+
+		// A cancelled move releases the reservation: the next open takes it over, whether it names the old chat or not.
+		chats.chats.release("worker-1", first.leaseId);
+		const second = reserved(await chats.chats.open("worker-2", authorization, RUN));
+		chats.chats.release("worker-2", second.leaseId);
+		const third = reserved(await chats.chats.open("worker-2", authorization, RUN, old.sessionId));
+		expect([second.sessionId, third.sessionId]).toEqual([first.sessionId, first.sessionId]);
+
+		// Once another chat is linked, a replace of the old one answers that link and changes nothing.
+		await chats.chats.commit("worker-2", third.leaseId, "new-gen");
+		const linked = {
+			ok: true,
+			value: { state: "linked", sessionId: first.sessionId, sessionGeneration: "new-gen" },
+		};
+		const kept = await stored();
+		expect(await chats.chats.open("worker-1", authorization, RUN, old.sessionId)).toEqual(linked);
+		chats.restart();
+		expect(await chats.chats.open("worker-3", await chats.authorization(), RUN, old.sessionId)).toEqual(linked);
+		expect(await stored()).toEqual(kept);
+	});
+
 	it("keys a chat by run, canonical source, workspace registration, and pairing", async () => {
 		const { statePath, keeper: chats } = await keeper({ volt: "/workspace/volt", docs: "/workspace/docs" });
 		const volt = await chats.authorization(PHONE_NODE_ID, "volt");

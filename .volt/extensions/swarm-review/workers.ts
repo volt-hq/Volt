@@ -204,6 +204,7 @@ export async function runWave(setup: SwarmSetup, state: SwarmState, workers: Wor
 				const pages = pageCount(target, delivery.pagedFiles);
 				await runPass(setup, {
 					label: `Swarm review worker ${worker.index + 1}`,
+					phase: "discovery",
 					model: setup.workerModel,
 					thinking: options.thinking,
 					systemPrompt: WORKER_SYSTEM_PROMPT,

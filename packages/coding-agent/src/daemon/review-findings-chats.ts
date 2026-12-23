@@ -7,7 +7,10 @@
  * create it as. One open of a chat at a time holds the reservation: a lease
  * of the worker connection that asked, which ends with a commit, a release,
  * or the connection. The reservation outlives its lease, so the next open
- * takes it over, and that worker discards what the earlier one left.
+ * takes it over, and that worker discards what the earlier one left. An open
+ * that names the linked chat as the one it replaces, which its worker found
+ * unavailable, swaps the link for a new reservation; from there it is created
+ * like any other.
  */
 
 import { randomUUID } from "node:crypto";
@@ -70,12 +73,14 @@ export class ReviewFindingsChats {
 
 	/**
 	 * Open the authorized device's chat for `run` for `owner` (a worker connection): the linked chat, or the
-	 * chat's reservation, leased to `owner`. A reservation is durable before it is answered.
+	 * chat's reservation, leased to `owner`. A reservation is durable before it is answered. A chat still linked to
+	 * the conversation `replaces` is reserved anew; any other is answered as it is.
 	 */
 	async open(
 		owner: string,
 		authorization: IrohRemoteClientAuthorizationSuccess,
 		run: IrohRemoteReviewFindingsChatRun,
+		replaces?: string,
 	): Promise<ReviewFindingsChatResult<ReviewFindingsChatLink>> {
 		const key = chatKey(authorization, run);
 		if (this.leases.has(key)) return { ok: false, code: "busy" };
@@ -84,7 +89,7 @@ export class ReviewFindingsChats {
 		this.leases.set(key, lease);
 		let opened: Awaited<ReturnType<ReviewFindingsChatState["openReviewFindingsChat"]>>;
 		try {
-			opened = await this.state.openReviewFindingsChat(authorization, run, uuidv7());
+			opened = await this.state.openReviewFindingsChat(authorization, run, uuidv7(), replaces);
 		} catch (error) {
 			this.end(lease);
 			throw error;

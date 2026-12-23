@@ -83,6 +83,7 @@ describe("regression #3592: no-builtin-tools keeps extension tools enabled", () 
 				.sort(),
 		).toEqual([
 			"bash",
+			"display_image",
 			"dynamic_tool",
 			"edit",
 			"find",

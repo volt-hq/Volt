@@ -68,6 +68,8 @@ export interface ToolCardWork {
 	readonly detail?: UiNode;
 	/** Its newest output: collapsed, the card shows the last lines of it; expanded, all. */
 	readonly output?: string;
+	/** Its output is being read again, so `output` may be older. The card draws nothing for it. */
+	readonly reading?: boolean;
 }
 
 export interface ToolCardProps {
@@ -234,6 +236,11 @@ export class ToolCard implements Component {
 		this.expandedContent = createUiNodeView({ ...views, fullTerminals: true });
 		this.extras = createUiNodeView(views);
 		this.sync();
+	}
+
+	/** The work the card draws. */
+	get work(): readonly ToolCardWork[] {
+		return this.props.work ?? [];
 	}
 
 	setProps(props: ToolCardProps): void {
