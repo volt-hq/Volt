@@ -32,7 +32,12 @@ import {
 } from "@hansjm10/volt-protocol";
 import { Compile, type Validator } from "typebox/compile";
 import { isCorrectableRejection } from "../tool-rejection.ts";
-import { ansiToStyledLines, stripTerminalControls, type UiStyledLine } from "./ansi-tokens.ts";
+import {
+	ansiToStyledLines,
+	stripTerminalControls,
+	type UiStyledLine,
+	withoutOpenControlString,
+} from "./ansi-tokens.ts";
 import {
 	isAllowedUiIntent,
 	normalizeStyledText,
@@ -638,13 +643,26 @@ export function presentToolCall(
 	return corrected ? { ...presentation, hidden: true } : presentation;
 }
 
+/** `input` with a partial result's text up to a control string the call may still be writing. */
+function withSettledText(input: ToolPresentInput): ToolPresentInput {
+	const { result } = input;
+	if (!result?.partial) return input;
+	const content = result.content.map((block) =>
+		block.type === "text" && typeof block.text === "string"
+			? { ...block, text: withoutOpenControlString(block.text) }
+			: block,
+	);
+	return { ...input, result: { ...result, content } };
+}
+
 function presentCall(
 	presenter: ResolvedToolPresenter | undefined,
 	toolName: string,
-	input: ToolPresentInput,
+	callInput: ToolPresentInput,
 	maxBytes: number,
 	genericArgs: Record<string, unknown>,
 ): ToolPresentation {
+	const input = withSettledText(callInput);
 	if (presenter !== undefined) {
 		try {
 			// An extension's presenter sees a copy: what it changes never reaches the log or another presenter.

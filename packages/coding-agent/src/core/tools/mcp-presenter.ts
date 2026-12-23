@@ -21,7 +21,7 @@ import {
 	type UiNodeStyledText,
 } from "@hansjm10/volt-protocol";
 import { type McpResultSummary, recordedMcpSummary, recordedMcpTarget } from "../mcp/result-summary.ts";
-import { stripTerminalControls } from "../ui/ansi-tokens.ts";
+import { escapedControl, stripTerminalControls } from "../ui/ansi-tokens.ts";
 import {
 	fitPresentation,
 	GENERIC_ARGS_MAX_CHARS,
@@ -78,25 +78,21 @@ function toolLabel(server: string, tool: unknown, title?: unknown): { simulatorB
 // The expanded body
 // ============================================================================
 
-function escaped(control: string): string {
-	return `\\u${control.charCodeAt(0).toString(16).padStart(4, "0")}`;
-}
-
 /** JSON escapes C0 itself. Escape the other controls too, or normalization strips them and what they introduce. */
 function escapeControls(json: string): string {
-	return json.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, escaped);
+	return json.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, escapedControl);
 }
 
 /** What starts a control string (OSC, DCS, SOS, PM or APC), such as a window title or a link: an escape or C1 control. */
 const CONTROL_STRING_START = /(\u001b(?=[\]PX^_])|[\u0090\u0098\u009d-\u009f])/;
 
 /**
- * Output text without its colors and other controls. A control string carries text, and all that follows when it has
- * no end, which stripping would drop unmarked: its start is written out instead, so that text stays.
+ * Output text without its colors and other controls. A control string carries text, which stripping would drop unmarked
+ * when it has an end: its start is written out instead, so that text stays.
  */
 function readableText(text: string): string {
 	const parts = text.split(CONTROL_STRING_START);
-	return parts.map((part, index) => (index % 2 === 0 ? stripTerminalControls(part) : escaped(part))).join("");
+	return parts.map((part, index) => (index % 2 === 0 ? stripTerminalControls(part) : escapedControl(part))).join("");
 }
 
 /** An identifier as it is, or as a JSON string when it would not show as it is. */

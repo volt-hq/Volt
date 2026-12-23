@@ -216,7 +216,7 @@ Panels, status items, notifications, dialogs, and work detail that are invalid o
 
   Every other attribute (black and white, 256-color and RGB colors, backgrounds) is dropped.
 - **Other text** (markdown, code, action and field labels, badges, diff lines and paths): control sequences are removed without styling.
-- **Everywhere**: every other escape sequence (cursor movement, OSC, DCS, and the like), C0 and C1 control characters other than tab and line feed (carriage returns included), and bidirectional embedding, override, and isolate characters are removed.
+- **Everywhere**: every other escape sequence (cursor movement, OSC, DCS, and the like), C0 and C1 control characters other than tab and line feed (carriage returns included), and bidirectional embedding, override, and isolate characters are removed. A control string (OSC, DCS, SOS, PM, or APC) that is not ended on its line keeps its text, with its start written as an escape such as `\u001b]`.
 - **Terminal output** is split into lines at line feeds; a node keeps its newest 2,000 lines and counts the rest in `omittedLines`, and terminal and diff lines are cut to 4,096 characters, ending in `…`.
 
 ## Rendering

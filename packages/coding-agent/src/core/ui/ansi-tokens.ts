@@ -11,6 +11,11 @@
  * sequence, the C0 and C1 controls other than tab and line feed (carriage
  * returns included), and the bidirectional embedding, override, and isolate
  * controls are stripped.
+ *
+ * A control string (OSC, DCS, SOS, PM, or APC, such as a window title) is
+ * stripped with the text it carries when it ends on its line. One that does
+ * not is unfinished: its start is written as a visible escape (`\u001b]`) and
+ * the text after it stays.
  */
 
 import type { UiNodeStyledText, UiNodeToken, UiTerminalNode } from "@hansjm10/volt-protocol";
@@ -55,14 +60,28 @@ function isC1StringIntroducer(code: number): boolean {
 	return code === 0x9d || code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f;
 }
 
-/** The end of a control string starting at `index`: after BEL or ST, or the end of the text. */
-function skipControlString(text: string, index: number): number {
-	for (let at = index; at < text.length; at++) {
+/** A control as visible text: `\u001b`. */
+export function escapedControl(control: string): string {
+	return `\\u${control.charCodeAt(0).toString(16).padStart(4, "0")}`;
+}
+
+/** Where the text of the control string that starts at `index` begins; undefined when another sequence starts there. */
+function controlStringText(text: string, index: number): number | undefined {
+	const code = text.charCodeAt(index);
+	if (code === 0x1b) return isStringIntroducer(text.charCodeAt(index + 1)) ? index + 2 : undefined;
+	return isC1StringIntroducer(code) ? index + 1 : undefined;
+}
+
+/** The end of the control string whose text begins at `index`: after BEL or ST, or, unfinished, where its line ends. */
+function skipControlString(text: string, index: number): { end: number; finished: boolean } {
+	let at = index;
+	for (; at < text.length; at++) {
 		const code = text.charCodeAt(at);
-		if (code === 0x07 || code === 0x9c) return at + 1;
-		if (code === 0x1b && text.charCodeAt(at + 1) === 0x5c) return at + 2;
+		if (code === 0x0a) break;
+		if (code === 0x07 || code === 0x9c) return { end: at + 1, finished: true };
+		if (code === 0x1b && text.charCodeAt(at + 1) === 0x5c) return { end: at + 2, finished: true };
 	}
-	return text.length;
+	return { end: at, finished: false };
 }
 
 /** The end of a CSI sequence whose parameters start at `index`; reports SGR parameters. */
@@ -79,28 +98,34 @@ function skipCsi(text: string, index: number, onSgr: (params: string) => void): 
 	return at + 1;
 }
 
-/** The end of the escape sequence or C1 control at `index`. */
+/** The end of the escape sequence or C1 control at `index`, which starts no control string. */
 function skipSequence(text: string, index: number, onSgr: (params: string) => void): number {
 	const code = text.charCodeAt(index);
-	if (code !== 0x1b) {
-		if (code === 0x9b) return skipCsi(text, index + 1, onSgr);
-		if (isC1StringIntroducer(code)) return skipControlString(text, index + 1);
-		return index + 1;
-	}
+	if (code !== 0x1b) return code === 0x9b ? skipCsi(text, index + 1, onSgr) : index + 1;
 	if (index + 1 >= text.length) return index + 1;
 	const second = text.charCodeAt(index + 1);
 	if (second === 0x5b) return skipCsi(text, index + 2, onSgr);
-	if (isStringIntroducer(second)) return skipControlString(text, index + 2);
 	let at = index + 1;
 	while (at < text.length && text.charCodeAt(at) >= 0x20 && text.charCodeAt(at) <= 0x2f) at++;
 	if (at < text.length && text.charCodeAt(at) >= 0x30 && text.charCodeAt(at) <= 0x7e) return at + 1;
 	return at === index + 1 ? index + 1 : at;
 }
 
-/** Walk `text`: visible chunks (controls not yet removed) and the SGR parameters between them, in order. */
-function scan(text: string, onText: (chunk: string) => void, onSgr: (params: string) => void): void {
+/**
+ * Walk `text`: visible chunks (controls not yet removed) and the SGR parameters between them, in order. Where an
+ * unfinished control string starts, `onUnfinished` is called, which by default makes its start a visible chunk.
+ */
+function scan(
+	text: string,
+	onText: (chunk: string) => void,
+	onSgr: (params: string) => void,
+	onUnfinished: (index: number) => void = (index) => onText(escapedControl(text.charAt(index))),
+): void {
 	let start = 0;
 	let index = 0;
+	// The last search for the end of a control string. One that found none holds for every string that starts before
+	// the end of that line, so no line is searched again.
+	let search = { end: 0, finished: false };
 	while (index < text.length) {
 		const code = text.charCodeAt(index);
 		if (code !== 0x1b && (code < 0x80 || code > 0x9f)) {
@@ -108,7 +133,14 @@ function scan(text: string, onText: (chunk: string) => void, onSgr: (params: str
 			continue;
 		}
 		if (index > start) onText(text.slice(start, index));
-		index = skipSequence(text, index, onSgr);
+		const stringText = controlStringText(text, index);
+		if (stringText === undefined) {
+			index = skipSequence(text, index, onSgr);
+		} else {
+			if (index >= search.end) search = skipControlString(text, stringText);
+			if (search.finished) index = search.end;
+			else onUnfinished(index++);
+		}
 		start = index;
 	}
 	if (index > start) onText(text.slice(start, index));
@@ -220,6 +252,24 @@ export function ansiToStyledLines(text: string): UiStyledLine[] {
 		}
 	}
 	return lines.map(collapse);
+}
+
+/**
+ * Output that can still grow, up to the first unfinished control string on its last line: the end of that string may be
+ * yet to come, and the text it carries would then show and disappear.
+ */
+export function withoutOpenControlString(text: string): string {
+	const line = text.lastIndexOf("\n") + 1;
+	let end = text.length;
+	scan(
+		text.slice(line),
+		() => {},
+		() => {},
+		(index) => {
+			end = Math.min(end, line + index);
+		},
+	);
+	return text.slice(0, end);
 }
 
 /** Text with every escape sequence and control other than tab and line feed removed. */
