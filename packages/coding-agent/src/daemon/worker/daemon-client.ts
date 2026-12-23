@@ -333,9 +333,14 @@ export class WorkerDaemonClient {
 
 	/**
 	 * The relay's phone's findings chat for review run `run`: the chat the daemon linked, a reservation this
-	 * worker creates the chat under and commits or releases, or `busy` while another open holds the reservation.
+	 * worker creates the chat under and commits or releases, or `busy` while another open holds the reservation. A
+	 * chat linked to the conversation `replaces` is reserved anew.
 	 */
-	async openFindingsChat(relayId: string, run: ReviewFindingsChatRun): Promise<ReviewFindingsChatSlot> {
+	async openFindingsChat(
+		relayId: string,
+		run: ReviewFindingsChatRun,
+		replaces?: string,
+	): Promise<ReviewFindingsChatSlot> {
 		let response: ControlResponse;
 		try {
 			response = await this.request({
@@ -343,6 +348,7 @@ export class WorkerDaemonClient {
 				relayId,
 				runId: run.runId,
 				source: { sessionId: run.source.sessionId, sessionGeneration: run.source.sessionGeneration },
+				...(replaces === undefined ? {} : { replaces }),
 			});
 		} catch (error) {
 			if (error instanceof WorkerRequestError && error.code === "busy") return { state: "busy" };

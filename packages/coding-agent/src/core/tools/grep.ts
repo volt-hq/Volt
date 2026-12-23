@@ -40,6 +40,8 @@ export interface GrepToolDetails {
 	truncation?: TruncationResult;
 	matchLimitReached?: number;
 	linesTruncated?: boolean;
+	/** ripgrep searched to the end, but could not read some files or folders. */
+	searchIncomplete?: boolean;
 }
 
 /**
@@ -192,6 +194,7 @@ export function createGrepToolDefinition(
 						let linesTruncated = false;
 						let aborted = false;
 						let killedDueToLimit = false;
+						let summarySeen = false;
 						let stopRequested = false;
 						const outputLines: string[] = [];
 						const observedMatches: Array<{ path: string; line: number; text: string; outputEndLine: number }> =
@@ -276,6 +279,7 @@ export function createGrepToolDefinition(
 								observationIncomplete = true;
 								return;
 							}
+							if (event.type === "summary") summarySeen = true;
 							if (event.type === "match") {
 								matchCount++;
 								const filePath = event.data?.path?.text;
@@ -311,16 +315,15 @@ export function createGrepToolDefinition(
 									settle(() => reject(childError));
 									return;
 								}
-								if (!killedDueToLimit && code !== 0 && code !== 1) {
+								// ripgrep exits with 2 both when it could not search at all and when it could not read
+								// everything. Only a search that ran to its end writes the summary.
+								const searchIncomplete = !killedDueToLimit && code === 2 && summarySeen;
+								if (!killedDueToLimit && code !== 0 && code !== 1 && !searchIncomplete) {
 									const errorMsg = stderr.trim() || `ripgrep exited with code ${code}`;
 									settle(() => reject(new Error(errorMsg)));
 									return;
 								}
-								if (matchCount === 0) {
-									observation?.capture({ kind: "grep", matches: [], truncated: observationIncomplete });
-									settle(() => resolve({ content: [{ type: "text", text: "No matches found" }] }));
-									return;
-								}
+								if (searchIncomplete) observationIncomplete = true;
 
 								// Format matches after streaming finishes so custom readFile() backends can be async.
 								for (const match of matches) {
@@ -352,9 +355,9 @@ export function createGrepToolDefinition(
 									truncated:
 										matchLimitReached || linesTruncated || truncation.truncated || observationIncomplete,
 								});
-								let output = truncation.content;
+								let output = matchCount === 0 ? "No matches found" : truncation.content;
 								const details: GrepToolDetails = {};
-								// Build actionable notices for truncation and match limits.
+								// Build actionable notices for truncation, match limits and unread files.
 								const notices: string[] = [];
 								if (matchLimitReached) {
 									notices.push(
@@ -371,6 +374,18 @@ export function createGrepToolDefinition(
 										`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`,
 									);
 									details.linesTruncated = true;
+								}
+								if (searchIncomplete) {
+									const messages = stderr
+										.split("\n")
+										.map((line) => line.trim())
+										.filter(Boolean);
+									const shown = messages.slice(0, 3);
+									if (messages.length > shown.length) shown.push(`and ${messages.length - shown.length} more`);
+									notices.push(
+										`Not everything could be searched${shown.length > 0 ? `: ${shown.join("; ")}` : ""}`,
+									);
+									details.searchIncomplete = true;
 								}
 								if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
 								settle(() =>

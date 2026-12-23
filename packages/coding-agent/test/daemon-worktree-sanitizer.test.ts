@@ -125,7 +125,7 @@ describe("worktree sanitizer additionalRedactedPaths", () => {
 		expect(sanitized.text).toBe("see /workspace/src/index.ts for details");
 	});
 
-	it("preserves literal POSIX backslashes around a redacted root", (context) => {
+	it("keeps a literal POSIX backslash after a redacted root, and redacts a root spelled with one", (context) => {
 		if (process.platform === "win32") {
 			context.skip("backslashes are path separators on Windows");
 		}
@@ -135,7 +135,7 @@ describe("worktree sanitizer additionalRedactedPaths", () => {
 		const separatorIndex = PARENT_PATH.lastIndexOf("/");
 		const literalBackslashPath = `${PARENT_PATH.slice(0, separatorIndex)}\\${PARENT_PATH.slice(separatorIndex + 1)}`;
 		const sanitizedRoot = sanitize({ text: literalBackslashPath }, OPTIONS);
-		expect(sanitizedRoot.text).toBe(literalBackslashPath);
+		expect(sanitizedRoot.text).toBe("/workspace");
 	});
 
 	it("redacts NFC and NFD normalization variants of the additional roots", () => {

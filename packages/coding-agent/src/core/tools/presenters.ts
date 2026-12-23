@@ -40,6 +40,7 @@ import {
 	moreLines,
 	oneLine,
 	plainText,
+	presentationOf,
 	stringArg,
 	TITLE_TEXT_MAX_CHARS,
 	textNode,
@@ -373,6 +374,39 @@ export const presentRead: ToolPresenter = (input) => {
 };
 
 // ============================================================================
+// display_image
+// ============================================================================
+
+/**
+ * display_image: one image's path in the title, or how many images and a list
+ * of their paths, then the caption. Clients draw the images themselves with
+ * the result.
+ */
+export const presentDisplayImage: ToolPresenter = (input) => {
+	const { paths: rawPaths } = input.args;
+	const paths = Array.isArray(rawPaths) ? rawPaths.filter((path) => typeof path === "string") : [];
+	const title = titleOf("display_image", paths.length > 1 ? `${paths.length} images` : paths[0]);
+	if (isFailed(input)) return presentationOf(title, { summary: errorNode(input) });
+	const caption = stringArg(input.args, "caption")?.trim();
+	const activity = activityOf(input, "Choosing images", "Loading images");
+	return presentationOf(title, {
+		...(activity === undefined ? {} : { activity }),
+		summary: [
+			...(paths.length > 1
+				? [
+						{
+							type: "list" as const,
+							key: "paths",
+							items: paths.map((path, index) => textNode(`path:${index}`, path, "accent")),
+						},
+					]
+				: []),
+			...(caption ? [textNode("caption", caption)] : []),
+		],
+	});
+};
+
+// ============================================================================
 // write
 // ============================================================================
 
@@ -635,6 +669,7 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["read", presentRead],
 	["write", presentWrite],
 	["edit", presentEdit],
+	["display_image", presentDisplayImage],
 	["grep", presentGrep],
 	["find", presentFind],
 	["ls", presentLs],
