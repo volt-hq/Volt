@@ -340,7 +340,7 @@ describe("#1452 MCP descriptions cut inside a host path", () => {
 		const sanitizer = createIrohRemoteProjectionSanitizer({ workspacePath, remoteWorkspacePath: "/workspace" });
 		const path = [workspacePath, "bob", "notes.md"].join(sep);
 		for (let kept = 1; kept <= path.length; kept++) {
-			const after = path.slice(workspacePath.length, kept).replaceAll(sep, "/");
+			const after = path.slice(workspacePath.length, kept);
 			const cut = { description: `Reads ${path.slice(0, kept)}…`, next: "field" };
 			const json = JSON.stringify(cut);
 			const parsed = JSON.parse(sanitizer.sanitizeCutText(json)) as typeof cut;

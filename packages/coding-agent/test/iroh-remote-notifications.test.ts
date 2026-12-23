@@ -6,7 +6,7 @@
  */
 
 import { Buffer } from "node:buffer";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { ToolResultMessage } from "@hansjm10/volt-ai";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import type { HostFrame, ProjectedEntry, RemoteGrant } from "@hansjm10/volt-protocol";
@@ -1156,14 +1156,15 @@ describe("Iroh remote transcript views", () => {
 			return "view" in entry ? entry.view : undefined;
 		};
 		// Tool items present the redacted calls: clients render the presentation.
+		const command = `pwd && cat ${["/workspace", "src", "index.ts"].join(sep)}`;
 		const bash = await view(bashId);
 		expect(bash).toMatchObject({
 			role: "tool",
 			toolName: "bash",
 			status: "completed",
-			text: "$ pwd && cat /workspace/src/index.ts (completed)",
+			text: `$ ${command} (completed)`,
 		});
-		expect(JSON.stringify(bash?.presentation)).toContain("pwd && cat /workspace/src/index.ts");
+		expect(JSON.stringify(bash?.presentation)).toContain(JSON.stringify(command).slice(1, -1));
 		const read = await view(readId);
 		expect(read).toMatchObject({
 			role: "tool",

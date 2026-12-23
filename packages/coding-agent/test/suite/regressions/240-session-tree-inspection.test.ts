@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import type { AssistantMessage } from "@hansjm10/volt-ai";
 import {
 	clientActiveBranch,
@@ -188,7 +188,7 @@ test("history pages the redacted branch topology of every branch without raw ses
 	const wire = JSON.stringify(pages);
 	expect(wire).not.toContain("must-not-cross-wire");
 	expect(wire).not.toContain(workspace);
-	expect(viewOf(byId.get(rootId))?.text).toBe("inspect /workspace/secret.txt");
+	expect(viewOf(byId.get(rootId))?.text).toBe(`inspect /workspace${sep}secret.txt`);
 });
 
 test("a history page projects transcript content only for the entries it returns", async () => {

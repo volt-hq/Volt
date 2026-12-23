@@ -30,6 +30,8 @@ import { presentationChange } from "../src/core/ui/presentation-state.ts";
 
 const workspacePath = resolve("/Users/jordan/secret-project");
 const hostFile = `${workspacePath}${sep}notes.md`;
+/** `hostFile` in text a paired phone receives. In a path field it has a slash. */
+const shownFile = `/workspace${sep}notes.md`;
 
 function getRecord(value: unknown): Record<string, unknown> {
 	if (typeof value !== "object" || value === null || Array.isArray(value)) {
@@ -89,7 +91,7 @@ describe("remote path sanitizer", () => {
 				],
 				arguments: {
 					[hostFile]: "first",
-					"/workspace/notes.md": "second",
+					[shownFile]: "second",
 					fullOutputPath: hostFile,
 					sessionFile: hostFile,
 					path: hostFile,
@@ -110,22 +112,22 @@ describe("remote path sanitizer", () => {
 		);
 
 		// An id is opaque unless it names a root.
-		expect(sanitized.id).toBe("opaque:/workspace/notes.md");
-		expect(sanitized.errorMessage).toBe("failed at /workspace/notes.md");
+		expect(sanitized.id).toBe(`opaque:${shownFile}`);
+		expect(sanitized.errorMessage).toBe(`failed at ${shownFile}`);
 		const diagnostic = getRecord(getArray(sanitized.diagnostics)[0]);
 		expect(getRecord(diagnostic.error)).toEqual({
-			message: "failed at /workspace/notes.md",
-			stack: "stack /workspace/notes.md",
+			message: `failed at ${shownFile}`,
+			stack: `stack ${shownFile}`,
 		});
 		expect(getRecord(diagnostic.details)).toEqual({
 			path: "/workspace/notes.md",
-			note: "read /workspace/notes.md",
+			note: `read ${shownFile}`,
 		});
 
 		const args = getRecord(sanitized.arguments);
 		expect(args).toEqual({
-			"/workspace/notes.md": "first",
-			"/workspace/notes.md (2)": "second",
+			[shownFile]: "first",
+			[`${shownFile} (2)`]: "second",
 			path: "/workspace/notes.md",
 		});
 		expect(args).not.toHaveProperty("fullOutputPath");
@@ -135,23 +137,23 @@ describe("remote path sanitizer", () => {
 		const content = getArray(sanitized.content).map(getRecord);
 		expect(content[0]).toEqual({
 			type: "text",
-			text: "answer /workspace/notes.md",
+			text: `answer ${shownFile}`,
 			textSignature: opaque,
 		});
 		expect(content[1]).toEqual({
 			type: "thinking",
-			thinking: "plan /workspace/notes.md",
+			thinking: `plan ${shownFile}`,
 			thinkingSignature: opaque,
 		});
 		expect(content[2]).toEqual({
 			type: "toolCall",
-			id: "opaque:/workspace/notes.md",
-			name: "read /workspace/notes.md",
+			id: `opaque:${shownFile}`,
+			name: `read ${shownFile}`,
 			arguments: { path: "/workspace/notes.md" },
 			thoughtSignature: opaque,
 		});
 		expect(content[3]).toEqual({ type: "image", mimeType: "image/png", data: opaque });
-		expect(sanitizer.sanitizeText(`open ${hostFile}`)).toBe("open /workspace/notes.md");
+		expect(sanitizer.sanitizeText(`open ${hostFile}`)).toBe(`open ${shownFile}`);
 	});
 });
 
@@ -202,8 +204,8 @@ describe("remote frame redactor", () => {
 					type: "assistant_start",
 					message: {
 						content: [
-							{ type: "text", text: "answer /workspace/notes.md now" },
-							{ type: "thinking", thinking: "plan /workspace/notes.md first" },
+							{ type: "text", text: `answer ${shownFile} now` },
+							{ type: "thinking", thinking: `plan ${shownFile} first` },
 							{ type: "toolCall", id: "tool-1", name: "read", arguments: { path: "/workspace/notes.md" } },
 						],
 					},
@@ -242,7 +244,7 @@ describe("remote frame redactor", () => {
 			items: [
 				{ type: "notice", message: "Compaction failed", source: HOST_NOTICE_SOURCE },
 				{ type: "notice", message: "Compaction cancelled", source: HOST_NOTICE_SOURCE },
-				{ type: "notice", message: "failed: /workspace/notes.md", source: "some-extension" },
+				{ type: "notice", message: `failed: ${shownFile}`, source: "some-extension" },
 			],
 		});
 		expect(JSON.stringify(frame)).not.toContain("presence");
@@ -319,7 +321,7 @@ describe("remote frame redactor", () => {
 		).toEqual({
 			type: "rejected",
 			intentId: hostFile,
-			reason: { code: "failed", message: "failed at /workspace/notes.md" },
+			reason: { code: "failed", message: `failed at ${shownFile}` },
 		});
 		expect(
 			redactor.redact({
@@ -339,8 +341,8 @@ describe("remote frame redactor", () => {
 			items: [
 				{
 					type: "set",
-					key: "ext_status/ci//workspace/notes.md",
-					value: { kind: "ext_status", extension: "ci", text: "/workspace/notes.md" },
+					key: `ext_status/ci/${shownFile}`,
+					value: { kind: "ext_status", extension: "ci", text: shownFile },
 				},
 			],
 		});
@@ -353,7 +355,7 @@ describe("remote frame redactor", () => {
 				seq: 2,
 				items: [{ type: "clear", key: `ext_status/ci/${hostFile}` }],
 			}),
-		).toMatchObject({ items: [{ type: "clear", key: "ext_status/ci//workspace/notes.md" }] });
+		).toMatchObject({ items: [{ type: "clear", key: `ext_status/ci/${shownFile}` }] });
 		// A key without a root is opaque.
 		expect(
 			redactor.redact({
@@ -472,10 +474,10 @@ describe("remote redaction of patched panels", () => {
 		expect(wire).not.toContain(workspacePath);
 		const items = sent.flatMap((frame) => (frame.type === "live" ? frame.items : []));
 		expect(items.map((item) => item.type)).toEqual(["set", "patch", "patch"]);
-		expect(items[1]).toEqual(append(["saved /workspace/notes.md"]));
+		expect(items[1]).toEqual(append([`saved ${shownFile}`]));
 		let fold = emptyLiveFold();
 		for (const frame of sent) if (frame.type === "live") fold = foldLiveFrame(fold, frame);
-		expect(fold.values.get(key)).toEqual(panel(["open /workspace/notes.md", "saved /workspace/notes.md", "done"]));
+		expect(fold.values.get(key)).toEqual(panel([`open ${shownFile}`, `saved ${shownFile}`, "done"]));
 	});
 
 	it("starts a later patch from what the client holds when the frame could not carry one", () => {
@@ -736,7 +738,7 @@ describe("remote redaction of local-only live values", () => {
 		expect(redactor.redact(live(1, [theme]))).toBeUndefined();
 		expect(
 			items(redactor.redact(live(2, [theme, { type: "directive", directive: "set_editor_text", text: hostFile }]))),
-		).toEqual([{ type: "directive", directive: "set_editor_text", text: "/workspace/notes.md" }]);
+		).toEqual([{ type: "directive", directive: "set_editor_text", text: shownFile }]);
 	});
 
 	it("asks request_user_input questions of a client granted conversation control, with paths redacted", () => {
@@ -775,7 +777,7 @@ describe("remote redaction of local-only live values", () => {
 					.redactor()
 					.redact(live(1, [question(`Where should ${hostFile} go?`)])),
 			),
-		).toEqual([question("Where should /workspace/notes.md go?")]);
+		).toEqual([question(`Where should ${shownFile} go?`)]);
 	});
 
 	it("never asks a remote client a provider sign-in, whatever it accepts and is granted", () => {
@@ -876,8 +878,8 @@ describe("remote redaction of tool presentations", () => {
 		});
 		// A path styling split across spans is redacted whole, its spans joined.
 		expect(remote.holds()).toEqual({
-			...presentation(["open /workspace/notes.md", "saved /workspace/notes.md", "done"]),
-			title: "$ cat /workspace/notes.md",
+			...presentation([`open ${shownFile}`, `saved ${shownFile}`, "done"]),
+			title: `$ cat ${shownFile}`,
 		});
 	});
 
@@ -938,7 +940,7 @@ describe("remote redaction of tool presentations", () => {
 		});
 		const tools = remote.tools();
 		expect(tools[1]).toMatchObject({ op: "start", presentation: expect.any(Object) });
-		expect(remote.holds()).toEqual({ ...next, title: "$ cat /workspace/notes.md" });
+		expect(remote.holds()).toEqual({ ...next, title: `$ cat ${shownFile}` });
 	});
 
 	it("keeps the client's presentation in step when a frame cannot carry part of a call's changes", () => {

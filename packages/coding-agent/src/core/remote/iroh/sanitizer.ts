@@ -86,12 +86,13 @@ export interface IrohRemoteProjectionSanitizer {
 interface IrohRemoteOutboundSanitizerContext {
 	remoteWorkspacePath: string;
 	workspacePath: string;
-	/** Every redacted root, NFC and NFD, the longest first. */
+	/** Every redacted root in NFC, the longest first. */
 	roots: readonly string[];
 	/**
-	 * Finds every redacted root, whole, in text: its names, with any run of
-	 * slashes and backslashes between them. Of two roots that start at one
-	 * place it finds the longer. A root without names, `/`, is never found.
+	 * Finds every redacted root, whole, in text: its names, each as the root has
+	 * it, in NFC or in NFD, with any run of slashes and backslashes between them.
+	 * Of two roots that start at one place it finds the longer. A root without
+	 * names, `/`, is never found.
 	 */
 	whole: RegExp;
 	/**
@@ -131,21 +132,19 @@ function resolveRedaction(options: IrohRemoteSanitizerOptions): IrohRemoteRedact
 }
 
 function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutboundSanitizerContext {
-	// Compare and redact in a Unicode-normalization-insensitive way: macOS surfaces
-	// on-disk paths in NFD while a configured root may be NFC (or vice versa), and a
-	// byte-exact compare would let a differently-composed form of an in-workspace path
-	// bypass redaction and leak the real host path. Canonicalize the compared root to
-	// NFC, and match embedded occurrences against both NFC and NFD forms.
+	// Compare and redact in a Unicode-normalization-insensitive way: macOS surfaces on-disk paths in NFD while a
+	// configured root may be NFC (or vice versa), and a byte-exact compare would let a differently-composed form of an
+	// in-workspace path bypass redaction and leak the real host path. Roots are compared in NFC, and in text each name of
+	// one is found in either form and as the root has it, which may be neither: `\u00ea\u0323` is typed for `\u1ec7`.
 	const workspacePath = redaction.workspacePath.normalize("NFC");
-	const redactedRoots = redaction.roots;
-	const longestFirst = [...new Set(redactedRoots.flatMap((root) => [root.normalize("NFC"), root.normalize("NFD")]))]
-		.filter((value) => value.length > 0)
-		.sort((left, right) => right.length - left.length);
+	// The longest first in NFC: decomposed letters may make a root longer than another below it.
+	const nfcLength = (root: string) => root.normalize("NFC").length;
+	const redactedRoots = [...redaction.roots].sort((left, right) => nfcLength(right) - nfcLength(left));
 	const wholeRoots: string[] = [];
 	// A root ends where no name character follows: `/root-old` is another directory, `/root|x` is the root. A longer root
 	// may also follow directly, as `D:\work\repo` does in `D:\workD:\work\repo`: both are replaced.
 	let end = "(?![\\w-])";
-	for (const root of longestFirst) {
+	for (const root of redactedRoots) {
 		const names = rootPieces(root).join("");
 		if (names === "") continue;
 		wholeRoots.push(`${names}(?=${end})`);
@@ -166,16 +165,16 @@ function createSanitizerContext(redaction: IrohRemoteRedaction): IrohRemoteOutbo
 	return {
 		remoteWorkspacePath: redaction.remoteWorkspacePath,
 		workspacePath,
-		roots: longestFirst,
+		roots: [...new Set(redactedRoots.map((root) => root.normalize("NFC")))],
 		whole,
 		rootForms,
 	};
 }
 
 /**
- * The pieces of the expression that finds `root` in text: its names, and between two of them any run of slashes and
- * backslashes, since JSON may write `/` as `\/` and doubles a backslash each time it holds the text. What comes before
- * the first name is the root's too:
+ * The pieces of the expression that finds `root` in text: its names, each as it is here, in NFC or in NFD, and between
+ * two of them any run of slashes and backslashes, since JSON may write `/` as `\/` and doubles a backslash each time it
+ * holds the text. What comes before the first name is the root's too:
  * - `/home/bob/repo`: exactly one slash. `ci//home/bob/repo` keeps its first.
  * - `D:\repo`: nothing.
  * - `\\nas\repo`, a network share: a whole run of two or more.
@@ -192,7 +191,10 @@ function rootPieces(root: string): string[] {
 	const start = root.startsWith("\\\\") ? "(?<![\\\\/])[\\\\/]{2,}(?![\\\\/])" : root.startsWith("/") ? "/" : "";
 	// A name holds no separator, so only a whole run can lead to the next one: the lookahead gives no part of it back.
 	const separators = "[\\\\/]+(?![\\\\/])";
-	return names.flatMap((name, index) => [index === 0 ? start : separators, escapeRegExp(name)]);
+	return names.flatMap((name, index) => {
+		const forms = new Set([name, name.normalize("NFC"), name.normalize("NFD")]);
+		return [index === 0 ? start : separators, `(?:${[...forms].map(escapeRegExp).join("|")})`];
+	});
 }
 
 function realRoot(root: string): string {
@@ -311,7 +313,7 @@ function shouldTreatAsPathField(fieldName: string | undefined): boolean {
 
 function sanitizePathField(value: string, context: IrohRemoteOutboundSanitizerContext): string {
 	if (hasPathListSeparator(value)) {
-		return redactPathOccurrences(value, context, "text");
+		return sanitizeRemoteText(value, context);
 	}
 	const belowWorkspace = normalizeWorkspacePath(value, [context.workspacePath], context);
 	if (belowWorkspace) {
@@ -337,25 +339,30 @@ function sanitizePathField(value: string, context: IrohRemoteOutboundSanitizerCo
 		return belowRoot;
 	}
 	if (isTildePath(value)) {
-		return sanitizePathToken(value, context);
-	}
-	const redactedValue = normalizeWorkspacePathOccurrences(value, context);
-	if (redactedValue !== value) {
-		return redactedValue;
+		return replaceRoots(sanitizePathToken(value, "", context), context);
 	}
 	if (isAbsolute(value) || isWindowsAbsolutePath(value) || isWindowsUncPath(value) || isFileUrl(value)) {
-		return value;
+		return replaceRoots(value, context);
 	}
 	return sanitizeRemoteText(value, context);
 }
 
-function sanitizeRemoteText(value: string, context: IrohRemoteOutboundSanitizerContext): string {
-	// A root the path scan does not see as a path of its own (inside another token) is still replaced.
-	return normalizeWorkspacePathOccurrences(sanitizePathOccurrences(value, context, "text"), context);
+/** `value` with every root replaced, wherever it stands. What follows one stays as it was written. */
+function sanitizeRemoteText(
+	value: string,
+	context: IrohRemoteOutboundSanitizerContext,
+	mode: PathContinuationMode = "text",
+): string {
+	return replaceRoots(sanitizePathOccurrences(value, context, mode), context);
+}
+
+function replaceRoots(value: string, context: IrohRemoteOutboundSanitizerContext): string {
+	// A global expression's `replace` starts from the beginning and leaves `lastIndex` at 0: it is reused.
+	return value.replace(context.whole, () => context.remoteWorkspacePath);
 }
 
 function sanitizeObjectKey(value: string, context: IrohRemoteOutboundSanitizerContext): string {
-	return redactPathOccurrences(value, context, "delimited");
+	return sanitizeRemoteText(value, context, "delimited");
 }
 
 function setSanitizedObjectEntry(target: Record<string, unknown>, key: string, value: unknown): void {
@@ -401,54 +408,6 @@ function normalizeWorkspacePath(
 	return undefined;
 }
 
-function normalizeWorkspacePathOccurrences(value: string, context: IrohRemoteOutboundSanitizerContext): string {
-	if (sep === "\\") return redactWindowsRoots(value, context);
-	// A global expression's `replace` starts from the beginning and leaves `lastIndex` at 0: it is reused.
-	return value.replace(context.whole, () => context.remoteWorkspacePath);
-}
-
-/**
- * `value` with every root replaced, by the rules of Windows. The text after each root is read with that root's own
- * separator, the last between its names: one backslash, or as many as JSON made of it. A root written with slashes has
- * none, also where JSON escapes them (`\/`): the text after it stays as it is.
- */
-function redactWindowsRoots(value: string, context: IrohRemoteOutboundSanitizerContext): string {
-	let redacted = "";
-	let from = 0;
-	let separator = "";
-	for (const { index, 0: root } of value.matchAll(context.whole)) {
-		redacted += withForwardSlashes(value.slice(from, index), separator) + context.remoteWorkspacePath;
-		from = index + root.length;
-		// The separator of a drive, `D:`, starts the text after it. An escape of JSON may follow it directly, so a run of
-		// backslashes is not one separator: `D:\` and a line break are six and an `n` in JSON inside JSON.
-		const own = root.endsWith(":")
-			? value.slice(from).match(/^(?!\\+\/)(?:\\{8}|\\{4}|\\{1,2})/)
-			: root.match(/(?<!\\)\\+(?=[^\\/]+$)/);
-		separator = own?.[0] ?? "";
-	}
-	return redacted + withForwardSlashes(value.slice(from), separator);
-}
-
-/**
- * The text after a root with the separators of the root's path as slashes, as far as a Windows path can reach.
- * Backslashes left over after whole separators are another escape of the JSON text. It stays, and ends the path as the
- * line break it may stand for does, except `\u`: some writers spell a letter of a name that way.
- */
-function withForwardSlashes(text: string, separator: string): string {
-	if (separator === "") return text;
-	// Sticky: each match starts where the one before it ended, so the first character that is no part of the path stops it.
-	const pathParts = new RegExp(`[^"<>|:*?\\r\\n\\\\]+|\\\\{${separator.length}}|\\\\+(?=u)`, "gy");
-	return text.replace(pathParts, (part) => (part === separator ? "/" : part));
-}
-
-function redactPathOccurrences(
-	value: string,
-	context: IrohRemoteOutboundSanitizerContext,
-	mode: PathContinuationMode,
-): string {
-	return sanitizePathOccurrences(value, context, mode);
-}
-
 /**
  * The first index from `from` where a path may start: a `/`, `~`, or `\`; an
  * ASCII letter followed by `:` (a Windows drive); or an `f` four characters
@@ -489,7 +448,8 @@ function sanitizePathOccurrences(
 		) {
 			const tokenMode = mode === "delimited" || isDelimitedPathToken(value, index) ? "delimited" : "text";
 			const tokenEnd = findPathTokenEnd(value, index, context, tokenMode);
-			sanitized += value.slice(copied, index) + sanitizePathToken(value.slice(index, tokenEnd), context);
+			sanitized += value.slice(copied, index);
+			sanitized += sanitizePathToken(value.slice(index, tokenEnd), value.slice(0, index), context);
 			copied = tokenEnd;
 			index = nextPathCandidate(value, tokenEnd);
 		} else {
@@ -499,38 +459,48 @@ function sanitizePathOccurrences(
 	return sanitized + value.slice(copied);
 }
 
-function sanitizePathToken(value: string, context: IrohRemoteOutboundSanitizerContext): string {
+/** The path `value`, which stands in text after `before`, for `replaceRoots` to find the roots in. */
+function sanitizePathToken(value: string, before: string, context: IrohRemoteOutboundSanitizerContext): string {
 	const { path, suffix } = splitTrailingPathPunctuation(value);
 	if (path === "/") {
-		return `${path}${suffix}`;
-	}
-	const normalizedPath = normalizeWorkspacePath(path, [context.workspacePath], context);
-	if (normalizedPath) {
-		return `${normalizedPath}${suffix}`;
-	}
-	if (isRemoteWorkspacePath(path, context)) {
-		return `${path}${suffix}`;
+		return value;
 	}
 	const placeholder = hostFilePlaceholder(path);
-	if (placeholder) {
+	if (
+		placeholder &&
+		!isRemoteWorkspacePath(path, context) &&
+		normalizeWorkspacePath(path, [context.workspacePath], context) === undefined
+	) {
 		return `${placeholder}${suffix}`;
 	}
-	if (
-		isAbsolute(path) ||
-		isTildePath(path) ||
-		isWindowsAbsolutePath(path) ||
-		isEscapedWindowsUncPath(path) ||
-		isWindowsUncPath(path) ||
-		isFileUrl(path)
-	) {
-		// The path is outside the workspace (or unresolvable as a subpath), but it may
-		// still embed the workspace root glued to a non-separator delimiter (e.g.
-		// "<workspace>:extra"), which normalizeWorkspacePath treats as a sibling and
-		// would otherwise leak the real host path verbatim. Redact any embedded
-		// workspace-path prefix before returning.
-		return `${normalizeWorkspacePathOccurrences(path, context)}${suffix}`;
-	}
-	return `${normalizeWorkspacePathOccurrences(path, context)}${suffix}`;
+	return `${resolveToRoot(path, before, context)}${suffix}`;
+}
+
+// The start of a path through its last `.` or `..`. A piece that ends in a dot without being one ends the search: a new
+// path starts in it, as in `node_modules ../b`, or in `a\n../b`, a line break in JSON.
+const DOTTED_START_POSIX = /^(?:(?:[^/]*[^/.]|\.{0,2})\/)*\.{1,2}(?=\/|$)/;
+const DOTTED_START_WINDOWS = /^(?:(?:[^\\/]*[^\\/.]|\.{0,2})[\\/])*\.{1,2}(?=[\\/]|$)/;
+
+/**
+ * `path`, which stands in text after `before`, with the root it reaches in full, where `.`, `..` or on Windows a missing
+ * drive hide it: resolved through its last `.` or `..`, and as it is from there on, since that may hold escapes of JSON
+ * and further paths. A path that reaches no root stays as it is.
+ */
+function resolveToRoot(path: string, before: string, context: IrohRemoteOutboundSanitizerContext): string {
+	// An escaped share path resolves to no share: it would be read against the drive or share the process runs in.
+	if (!isAbsolute(path) || isEscapedWindowsUncPath(path)) return path;
+	const start = path.match(sep === "\\" ? DOTTED_START_WINDOWS : DOTTED_START_POSIX)?.[0] ?? "";
+	const resolved = (value: string) => toPosixPath(resolve("/", value)).replace(/\/$/, "");
+	// The drive or share the process runs in, which a path that starts with one separator is on. None on POSIX.
+	const added = /^[\\/](?![\\/])/.test(path) ? resolved("") : "";
+	if (start === "" && added === "") return path;
+	const result = resolved(start) + path.slice(start.length);
+	const root = result.search(context.whole);
+	if (root === -1) return path;
+	// The drive is part of the root that starts there, unless the text has it already, as in `\nD:/repo` in JSON. It is
+	// none of a root further on, as in `/p:OutDir=D:\repo`.
+	const beforeAdded = before.slice(before.length - added.length).toLowerCase();
+	return root === 0 && beforeAdded !== added.toLowerCase() ? result : result.slice(added.length);
 }
 
 function splitTrailingPathPunctuation(value: string): { path: string; suffix: string } {
@@ -543,7 +513,9 @@ function splitTrailingPathPunctuation(value: string): { path: string; suffix: st
 }
 
 function isRemoteWorkspacePath(value: string, context: IrohRemoteOutboundSanitizerContext): boolean {
-	return value === context.remoteWorkspacePath || value.startsWith(`${context.remoteWorkspacePath}/`);
+	// Text of a Windows host that was redacted before has a backslash after it.
+	const next = value[context.remoteWorkspacePath.length];
+	return value.startsWith(context.remoteWorkspacePath) && (next === undefined || next === "/" || next === sep);
 }
 
 /** What stands for the path of a file the host keeps for itself: a command log, a session file, or an export. */
