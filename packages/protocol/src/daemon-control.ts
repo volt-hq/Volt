@@ -1087,13 +1087,16 @@ export const CONTROL_REQUEST_SCHEMAS = {
 	 * conversation `source`: the chat the daemon linked for the phone's pairing and workspace, or a reservation of
 	 * the conversation id the worker creates the chat as. The reservation is the worker's until
 	 * `worker_findings_chat_commit`, `worker_findings_chat_release`, or the end of its connection, and outlives
-	 * them all: a later open takes it over. Refused `busy` while another open holds it. Answered by
-	 * `worker_findings_chat`.
+	 * them all: a later open takes it over. Refused `busy` while another open holds it. With
+	 * `replaces`, a chat the worker found unavailable, the daemon swaps the link for a new reservation, only while
+	 * it still names exactly that conversation; any other link or reservation is answered as without it. Answered
+	 * by `worker_findings_chat`.
 	 */
 	worker_findings_chat_open: withId("worker_findings_chat_open", {
 		relayId: Type.String(),
 		runId: codePoints(1, 256),
 		source: Type.Object({ sessionId: LogSessionIdSchema, sessionGeneration: LogEntryIdSchema }, closed),
+		replaces: Type.Optional(LogSessionIdSchema),
 	}),
 	/** Worker: the chat a reservation named was created as log `sessionGeneration`: link it, and end the reservation. */
 	worker_findings_chat_commit: withId("worker_findings_chat_commit", {

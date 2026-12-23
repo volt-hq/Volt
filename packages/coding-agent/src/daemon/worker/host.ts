@@ -822,7 +822,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 					// The daemon re-reads the relay's authority before each frame acts (D4).
 					revalidate: async () => (await client.authority(relayId)) === "current",
 					ownsSession: (sessionId) => client.sessionOwned(relayId, sessionId),
-					openFindingsChat: (run) => client.openFindingsChat(relayId, run),
+					openFindingsChat: (run, replaces) => client.openFindingsChat(relayId, run, replaces),
 				},
 				// The phone's own structural intents redirect it; an extension's moves open here (D1).
 				redirect: {

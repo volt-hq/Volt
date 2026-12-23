@@ -15,7 +15,7 @@ import {
 	type ThinkingBudgets,
 	type ToolArgumentLimits,
 } from "@hansjm10/volt-ai";
-import type { AgentAbortSource, AgentLoopNextAction, AgentLoopNextActionContext, AgentMessage } from "../types.ts";
+import type { AgentAbortSource, AgentLoopNextAction, AgentMessage } from "../types.ts";
 
 /** Normalize unknown thrown values into Error instances before using them as typed error causes. */
 export function toError(error: unknown): Error {
@@ -61,32 +61,6 @@ export function cloneNextAction(action: AgentLoopNextAction): AgentLoopNextActio
 						messages: cloneAgentMessages(delivery.messages),
 					})),
 				}),
-	};
-}
-
-/** An isolated next-action context with `defaultAction` replaced. Tools are shared; messages are copied. */
-export function cloneNextActionContext(
-	context: AgentLoopNextActionContext,
-	defaultAction: AgentLoopNextAction,
-): AgentLoopNextActionContext {
-	return {
-		context: {
-			systemPrompt: context.context.systemPrompt,
-			messages: cloneAgentMessages(context.context.messages),
-			...(context.context.tools === undefined ? {} : { tools: [...context.context.tools] }),
-		},
-		newMessages: cloneAgentMessages(context.newMessages),
-		...(context.completedTurn === undefined
-			? {}
-			: {
-					completedTurn: {
-						message: structuredClone(context.completedTurn.message),
-						toolResults: context.completedTurn.toolResults.map((message) => structuredClone(message)),
-						disposition: context.completedTurn.disposition,
-					},
-				}),
-		requestAuthority: context.requestAuthority,
-		defaultAction: cloneNextAction(defaultAction),
 	};
 }
 
