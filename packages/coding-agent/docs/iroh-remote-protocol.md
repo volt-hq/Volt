@@ -752,14 +752,16 @@ reaches the merge and leaves no such entry, and an invalid input is
 
 ## Worktree management (`manage_worktrees`, worktrees.v1)
 
-A `manage_worktrees` management stream drives daemon-managed git worktrees for the stream workspace with the `create_worktree` and `remove_worktree` intents and the `worktrees` query. Checkout paths are computed host-side under the agent dir and never cross the wire in either direction; inputs carry ids and git refs only, and summaries never carry a path. If `workingDirectory` is inside a nested git repository or submodule under the registered workspace, the daemon creates the worktree from that nested repository root while keeping the worktree record and sessions under the registered parent workspace.
+A `manage_worktrees` management stream drives daemon-managed git worktrees for the stream workspace with the `create_worktree` and `remove_worktree` intents and the `worktrees` query. Checkout paths are computed host-side under the agent dir and never cross the wire in either direction; inputs carry ids, git refs, and a workspace-relative `workingDirectory` only, and summaries never carry a checkout path. If `workingDirectory` is inside a nested git repository or submodule under the registered workspace, the daemon creates the worktree from that nested repository root while keeping the worktree record and sessions under the registered parent workspace.
 
 `create_worktree` runs `git worktree add` in the selected source checkout on a new branch (default `volt/<id>`; the base defaults to the source checkout's current branch and is recorded for later merge-back guidance):
 
 ```json
-{"type":"create_worktree","intentId":"wt-1","input":{"worktreeName":"fix-login","baseRef":"main"}}
-{"type":"accepted","intentId":"wt-1","ordinals":[],"result":{"worktree":{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","createdAt":1751900000000,"sessionIds":[]}}}
+{"type":"create_worktree","intentId":"wt-1","input":{"worktreeName":"fix-login","baseRef":"main","workingDirectory":"Volt"}}
+{"type":"accepted","intentId":"wt-1","ordinals":[],"result":{"worktree":{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","repositoryPath":"Volt","createdAt":1751900000000,"sessionIds":[]}}}
 ```
+
+A summary's `repositoryPath` is the workspace-relative root of the repository the worktree was made from, whichever folder inside it was selected (`Volt` for `Volt/packages/app` too). It is absent for the workspace root. It equals the `workingDirectory` that the `repositories` query gives for that checkout. Do not expect a `repositories` entry for every `repositoryPath`: that query lists only first-level checkouts on a known code host, and each repository once.
 
 Failures are rejected `failed` with reasons such as `not_a_git_repository`, `worktree_exists`, `worktree_branch_conflict`, `worktree_limit_reached`, `invalid_worktree_id`, `invalid_working_directory`, or `git_failed`. The wire `workingDirectory` remains registered-workspace-relative for both root and nested-repo worktrees; host-local nested repo roots and checkout paths are never exposed.
 
@@ -778,7 +780,7 @@ The `worktrees` query reports each worktree with availability, dirtiness, bound 
 ```
 
 ```json
-{"type":"result","queryId":"wt-2","data":{"worktrees":[{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","createdAt":1751900000000,"sessionIds":["s-abc"],"available":true,"dirty":false,"aheadBehind":{"ahead":1,"behind":0}}]}}
+{"type":"result","queryId":"wt-2","data":{"worktrees":[{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","repositoryPath":"Volt","createdAt":1751900000000,"sessionIds":["s-abc"],"available":true,"dirty":false,"aheadBehind":{"ahead":1,"behind":0}}]}}
 ```
 
 `remove_worktree` refuses dirty or in-use worktrees unless `force:true`, which first closes the worktree's conversations in their workers:

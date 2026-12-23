@@ -90,7 +90,7 @@ import {
 	isIrohRemoteSessionContextsAnswer,
 } from "../core/remote/iroh/session-contexts.ts";
 import type { IrohRemoteHostStateManager } from "../core/remote/iroh/state-manager.ts";
-import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
+import type { IrohRemoteWorktreeRpcBackend, IrohRemoteWorktreeRpcRecord } from "../core/remote/iroh/worktree-rpc.ts";
 import { getReviewDiscussionLink } from "../core/review-discussion-link.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { KeepAwakeStatus } from "./keep-awake.ts";
@@ -239,12 +239,13 @@ function projectChangeContext(changeContext: SessionChangeContext): SessionChang
 	return { ...base, resolutionState: "resolved", pullRequest: { provider, number, title, status, stale } };
 }
 
-/** A worktree summary with only the fields a device may see: never a path. */
-function worktreeSummary(worktree: IrohRemoteWorktreeSummary): IrohRemoteWorktreeSummary {
+/** A worktree summary with only the fields a device may see: never a checkout path. */
+function worktreeSummary(worktree: IrohRemoteWorktreeRpcRecord): IrohRemoteWorktreeSummary {
 	return {
 		id: worktree.id,
 		branch: worktree.branch,
 		...(worktree.baseRef === undefined ? {} : { baseRef: worktree.baseRef }),
+		...(worktree.sourceRootRelativePath === undefined ? {} : { repositoryPath: worktree.sourceRootRelativePath }),
 		createdAt: worktree.createdAt,
 		sessionIds: [...worktree.sessionIds],
 		...(worktree.available === undefined ? {} : { available: worktree.available }),

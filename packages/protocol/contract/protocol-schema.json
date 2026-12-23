@@ -13069,6 +13069,9 @@
 						"baseRef": {
 							"type": "string"
 						},
+						"repositoryPath": {
+							"type": "string"
+						},
 						"createdAt": {
 							"$ref": "#/$defs/RpcEpochMilliseconds"
 						},
@@ -20542,6 +20545,9 @@
 								"type": "string"
 							},
 							"baseRef": {
+								"type": "string"
+							},
+							"repositoryPath": {
 								"type": "string"
 							},
 							"createdAt": {
