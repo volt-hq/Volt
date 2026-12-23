@@ -15,7 +15,8 @@
  * A control string (OSC, DCS, SOS, PM, or APC, such as a window title) is
  * stripped with the text it carries when it ends on its line. One that does
  * not is unfinished: its start is written as a visible escape (`\u001b]`) and
- * the text after it stays.
+ * the text after it stays. `stripTerminalControls` can show every control
+ * string that way, finished or not.
  */
 
 import type { UiNodeStyledText, UiNodeToken, UiTerminalNode } from "@hansjm10/volt-protocol";
@@ -113,13 +114,15 @@ function skipSequence(text: string, index: number, onSgr: (params: string) => vo
 
 /**
  * Walk `text`: visible chunks (controls not yet removed) and the SGR parameters between them, in order. Where an
- * unfinished control string starts, `onUnfinished` is called, which by default makes its start a visible chunk.
+ * unfinished control string starts, `onUnfinished` is called, which by default makes its start a visible chunk. With
+ * `showControlStrings`, no end is looked for, so every control string counts as unfinished.
  */
 function scan(
 	text: string,
 	onText: (chunk: string) => void,
 	onSgr: (params: string) => void,
 	onUnfinished: (index: number) => void = (index) => onText(escapedControl(text.charAt(index))),
+	showControlStrings = false,
 ): void {
 	let start = 0;
 	let index = 0;
@@ -137,7 +140,7 @@ function scan(
 		if (stringText === undefined) {
 			index = skipSequence(text, index, onSgr);
 		} else {
-			if (index >= search.end) search = skipControlString(text, stringText);
+			if (!showControlStrings && index >= search.end) search = skipControlString(text, stringText);
 			if (search.finished) index = search.end;
 			else onUnfinished(index++);
 		}
@@ -272,8 +275,12 @@ export function withoutOpenControlString(text: string): string {
 	return text.slice(0, end);
 }
 
-/** Text with every escape sequence and control other than tab and line feed removed. */
-export function stripTerminalControls(text: string): string {
+/**
+ * Text with every escape sequence and control other than tab and line feed removed. A finished control string goes with
+ * the text it carries, unless `showControlStrings` is set: its start is then written as a visible escape and its text
+ * stays, as for an unfinished one.
+ */
+export function stripTerminalControls(text: string, options: { showControlStrings?: boolean } = {}): string {
 	let result = "";
 	scan(
 		text,
@@ -281,6 +288,8 @@ export function stripTerminalControls(text: string): string {
 			result += chunk;
 		},
 		() => {},
+		undefined,
+		options.showControlStrings,
 	);
 	return result.replace(STRIPPED_CHARACTERS, "");
 }
