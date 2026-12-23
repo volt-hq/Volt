@@ -262,7 +262,7 @@ Compaction runs at the next safe turn boundary when usage reaches the configured
 
 With the defaults, agent-level retries wait for up to 126 seconds in total across six attempts. In interactive mode, press the configured interrupt key (Escape by default) during the retry countdown to stop retrying.
 
-When a response is rejected because its tool-call arguments are not complete, valid JSON (for example, an unescaped tab inside a string), none of its tools run. Volt retries immediately, without backoff, and tells the model why the call was rejected. These retries count toward `retry.maxRetries`.
+When a response is rejected because its tool-call arguments are not complete, valid JSON (for example, an unclosed string or object), none of its tools run. Volt retries immediately, without backoff, and tells the model why the call was rejected. These retries count toward `retry.maxRetries`. Raw tabs and line breaks inside strings do not cause a rejection on their own: Volt escapes them and runs the call.
 
 When a model ends its turn with no content right after a tool result, Volt treats the response as a failed request. It retries immediately, without backoff, and tells the model that its reply was empty. These retries count toward `retry.maxRetries`; if every attempt comes back empty, the turn ends with an error instead of an empty reply.
 

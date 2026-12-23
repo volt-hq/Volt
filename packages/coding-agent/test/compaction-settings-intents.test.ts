@@ -296,6 +296,9 @@ describe("compaction settings intents", () => {
 			throw new Error("disk full");
 		});
 		await expect(invoke(thresholdIntent, 350000)).rejects.toThrow("disk full");
+		vi.spyOn(storage, "readCurrent").mockImplementation(() => {
+			throw new Error("disk unreadable");
+		});
 		const settingsManager = SettingsManager.fromStorage(storage);
 		const { session, descriptor } = setup();
 		session.settingsManager = settingsManager;
