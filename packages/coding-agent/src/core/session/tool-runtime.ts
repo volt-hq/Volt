@@ -600,10 +600,14 @@ export class SessionToolRuntime {
 	}
 
 	private isToolAvailableToCurrentModel(name: string): boolean {
-		if (name === "request_user_input" && this.toolDefinitions.get(name)?.sourceInfo.source === "builtin") {
+		const isBuiltin = this.toolDefinitions.get(name)?.sourceInfo.source === "builtin";
+		const isSubagent = this.subagentToolManager?.isSubagentRuntime?.() === true;
+		if (name === "request_user_input" && isBuiltin) {
 			// Offered while an attached client answers its questions, whatever mode the session was bound in.
-			return this.host.liveState.accepts("user_input") && this.subagentToolManager?.isSubagentRuntime?.() !== true;
+			return this.host.liveState.accepts("user_input") && !isSubagent;
 		}
+		// A child's images stay in its own conversation: its parent gets only the final text.
+		if (name === "display_image" && isBuiltin && isSubagent) return false;
 		return name !== "image_gen" || isCodexImageGenerationModel(this.host.model());
 	}
 
