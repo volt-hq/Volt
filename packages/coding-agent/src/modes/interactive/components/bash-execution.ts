@@ -60,7 +60,6 @@ export class BashExecutionComponent extends Container {
 	private displayDirty = true;
 	private contentContainer: Container;
 	private colorKey: "bashMode" | "dim";
-	private startedAt = Date.now();
 	private durationMs?: number;
 
 	constructor(command: string, ui: TUI, excludeFromContext = false) {
@@ -131,11 +130,13 @@ export class BashExecutionComponent extends Container {
 		this.appendOutput(output);
 	}
 
+	/** The command ended; `durationMs` is how long it ran, when the host timed it. */
 	setComplete(
 		exitCode: number | undefined,
 		cancelled: boolean,
 		truncationResult?: TruncationResult,
 		fullOutputPath?: string,
+		durationMs?: number,
 	): void {
 		this.exitCode = exitCode;
 		this.status = cancelled
@@ -145,7 +146,7 @@ export class BashExecutionComponent extends Container {
 				: "complete";
 		this.truncationResult = truncationResult;
 		this.fullOutputPath = fullOutputPath;
-		this.durationMs ??= Date.now() - this.startedAt;
+		this.durationMs = durationMs;
 
 		// Stop loader
 		this.loader.stop();

@@ -48,7 +48,9 @@ function bashEntries(conversation: HostedConversation) {
 describe("user shell commands", () => {
 	it("shows the running command and its output until its entry commits", async () => {
 		const { conversation, client, seen } = await setup();
+		const sentAt = Date.now();
 		const accepted = await client.intent("bash", { command: "printf 'one\\n'; sleep 0.3; printf 'two\\n'" });
+		const waitedMs = Date.now() - sentAt;
 		expect(accepted.result).toMatchObject({ output: "one\ntwo\n", exitCode: 0, cancelled: false });
 		await client.caughtUp();
 
@@ -65,6 +67,12 @@ describe("user shell commands", () => {
 		expect(bashEntries(conversation)).toEqual([
 			expect.objectContaining({ command: "printf 'one\\n'; sleep 0.3; printf 'two\\n'", output: "one\ntwo\n" }),
 		]);
+		// Both say how long it ran, by the host's clock.
+		const durationMs = bashEntries(conversation)[0]?.durationMs;
+		expect(Number.isInteger(durationMs)).toBe(true);
+		expect(durationMs).toBeGreaterThanOrEqual(250);
+		expect(durationMs).toBeLessThanOrEqual(waitedMs);
+		expect(seen.at(-1)?.durationMs).toBe(durationMs);
 	});
 
 	it("records an extension's result instead of running the command, and marks `!!` output", async () => {
@@ -103,6 +111,9 @@ describe("user shell commands", () => {
 		expect(bashEntries(conversation)).toEqual([
 			expect.objectContaining({ command: "handled-by-extension", excludeFromContext: true, exitCode: 0 }),
 		]);
+		// The host ran nothing, so it timed nothing.
+		expect(seen.at(-1)).not.toHaveProperty("durationMs");
+		expect(bashEntries(conversation)[0]).not.toHaveProperty("durationMs");
 
 		// Without a result, the hook saw it and the host ran it.
 		await client.intent("bash", { command: "printf ran" });

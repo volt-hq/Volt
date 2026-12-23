@@ -51,6 +51,7 @@ import {
 	type IrohRemoteTicketPayload,
 	type IrohRemoteWorkspace,
 	isIrohRemoteClientAllowedForWorkspace,
+	isIrohRemoteRuntimeToolPolicyWithin,
 	listenIrohRemoteControlServer,
 	normalizeIrohRemoteAllowTools,
 	parseIrohRemoteAllowTools,
@@ -58,6 +59,7 @@ import {
 	parseIrohRemoteHelloLine,
 	parseIrohRemoteHostState,
 	parseIrohRemoteTicketPayload,
+	parseIrohRemoteWorkspace,
 	parseIrohRemoteWorkspaceSpec,
 	readIrohRemoteHandshakeLine,
 	readIrohRemoteHostState,
@@ -842,6 +844,7 @@ describe("Iroh remote core helpers", () => {
 		expect(Array.from(IROH_REMOTE_OUTCOMES)).toEqual([
 			"host_unreachable",
 			"host_storage_full",
+			"protocol_mismatch",
 			"invalid_workspace",
 			"invalid_conversation_target",
 			"conversation_streams_unsupported",
@@ -863,6 +866,7 @@ describe("Iroh remote core helpers", () => {
 		]);
 		expect(Array.from(IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES)).toEqual([
 			"host_storage_full",
+			"protocol_mismatch",
 			"invalid_workspace",
 			"invalid_conversation_target",
 			"conversation_streams_unsupported",
@@ -986,7 +990,7 @@ describe("Iroh remote core helpers", () => {
 						retainUntil: 100,
 					},
 				],
-				workspaces: [{ name: "volt", path: stateDir, allowedTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS }],
+				workspaces: [{ name: "volt", path: stateDir }],
 				worktrees: [],
 				clients: [
 					{
@@ -1102,7 +1106,7 @@ describe("Iroh remote core helpers", () => {
 		expect(
 			parseIrohRemoteHostState(
 				createIrohRemoteHostStateFixture({
-					workspaces: [{ name: "volt", path: "/workspace", allowedTools: legacyDefaultGrant }],
+					workspaces: [{ name: "volt", path: "/workspace" }],
 					clients: [
 						{
 							nodeId: "client-node",
@@ -1127,60 +1131,27 @@ describe("Iroh remote core helpers", () => {
 				}),
 			),
 		).toMatchObject({
-			workspaces: [{ allowedTools: legacyDefaultGrant }],
 			clients: [{ allowedTools: "" }],
 			pendingPairingTickets: [{ allowedTools: legacyDefaultGrant }],
 		});
 	});
 
-	test("intersects daemon runtime tool policies with the persisted client grant", () => {
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: "read",
-				workspaceAllowTools: "read,bash",
-				daemonAllowTools: null,
-			}),
-		).toEqual({ tools: ["read"], allowUnlistedExtensionTools: false });
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				workspaceAllowTools: "read,workspace_extension",
-				daemonAllowTools: null,
-			}),
-		).toEqual({ tools: ["read", "workspace_extension"], allowUnlistedExtensionTools: false });
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: "read,client_extension",
-				workspaceAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: ["read", "client_extension", "daemon_extension"],
-			}),
-		).toEqual({ tools: ["read", "client_extension"], allowUnlistedExtensionTools: false });
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				workspaceAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: null,
-			}),
-		).toEqual({
+	test("takes a phone's tools from its grant alone", () => {
+		expect(resolveIrohRemoteRuntimeToolPolicy({ clientAllowTools: "read,client_extension" })).toEqual({
+			tools: ["read", "client_extension"],
+			allowUnlistedExtensionTools: false,
+		});
+		expect(resolveIrohRemoteRuntimeToolPolicy({ clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS })).toEqual({
 			tools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS.split(","),
 			allowUnlistedExtensionTools: true,
 		});
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				daemonAllowTools: [],
-			}),
-		).toEqual({ tools: [], allowUnlistedExtensionTools: false });
-		expect(
-			resolveIrohRemoteRuntimeToolPolicy({
-				clientAllowTools: "",
-				daemonAllowTools: null,
-			}),
-		).toEqual({ tools: [], allowUnlistedExtensionTools: false });
+		expect(resolveIrohRemoteRuntimeToolPolicy({ clientAllowTools: "" })).toEqual({
+			tools: [],
+			allowUnlistedExtensionTools: false,
+		});
 		expect(
 			resolveIrohRemoteRuntimeToolPolicy({
 				clientAllowTools: "read,read,bash,edit,write,web_search,grep,find,ls,subagent",
-				daemonAllowTools: null,
 			}),
 		).toEqual({
 			tools: ["read", "bash", "edit", "write", "web_search", "grep", "find", "ls", "subagent"],
@@ -1188,28 +1159,76 @@ describe("Iroh remote core helpers", () => {
 		});
 	});
 
+	test("takes denied tool names away from what a custom grant allows", () => {
+		expect(resolveIrohRemoteRuntimeToolPolicy({ clientAllowTools: "read,bash", denyTools: ["bash"] })).toEqual({
+			tools: ["read"],
+			allowUnlistedExtensionTools: false,
+			denyTools: ["bash"],
+		});
+	});
+
+	test("allows no tools and no extension wildcard when every tool is denied", () => {
+		const grant = { clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS };
+		expect(resolveIrohRemoteRuntimeToolPolicy({ ...grant, denyAll: true })).toEqual({
+			tools: [],
+			allowUnlistedExtensionTools: false,
+		});
+		// Also where the default grant itself is empty, so that no tools at all is a default grant.
+		expect(
+			resolveIrohRemoteRuntimeToolPolicy({ clientAllowTools: "", defaultAllowTools: "", denyAll: true }),
+		).toEqual({ tools: [], allowUnlistedExtensionTools: false });
+		expect(resolveIrohRemoteRuntimeToolPolicy({ ...grant, denyAll: true, denyTools: ["deploy"] })).toEqual({
+			tools: [],
+			allowUnlistedExtensionTools: false,
+			denyTools: ["deploy"],
+		});
+		expect(resolveIrohRemoteRuntimeToolPolicy({ ...grant, denyAll: false })).toEqual(
+			resolveIrohRemoteRuntimeToolPolicy(grant),
+		);
+	});
+
+	test("keeps a running tool policy that offers a denied tool outside the ceiling", () => {
+		// "deploy" is no default tool, so without the denial the ceiling's wildcard would accept it.
+		const tools = parseIrohRemoteAllowTools(undefined);
+		const ceiling = { tools, allowUnlistedExtensionTools: true, denyTools: ["deploy"] };
+
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin(
+				{ tools: ["read", "deploy"], allowUnlistedExtensionTools: false },
+				ceiling,
+			),
+		).toBe(false);
+		expect(isIrohRemoteRuntimeToolPolicyWithin({ tools, allowUnlistedExtensionTools: true }, ceiling)).toBe(false);
+
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin(
+				{ tools, allowUnlistedExtensionTools: true, denyTools: ["deploy"] },
+				ceiling,
+			),
+		).toBe(true);
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin(
+				{ tools, allowUnlistedExtensionTools: true, denyTools: ["publish", "deploy"] },
+				ceiling,
+			),
+		).toBe(true);
+		expect(
+			isIrohRemoteRuntimeToolPolicyWithin({ tools: ["read"], allowUnlistedExtensionTools: false }, ceiling),
+		).toBe(true);
+	});
+
 	test("selects and upserts workspace definitions", async () => {
 		const stateDir = await mkdtemp(join(tmpdir(), "volt-iroh-core-workspace-"));
 		try {
 			const state = createEmptyIrohRemoteHostState();
-			const defaultWorkspace = selectIrohRemoteWorkspace(
-				state,
-				undefined,
-				DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-				stateDir,
-			);
+			const defaultWorkspace = selectIrohRemoteWorkspace(state, undefined, stateDir);
 
-			expect(defaultWorkspace).toEqual({
-				name: defaultWorkspace.name,
-				path: stateDir,
-				allowedTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
-			});
+			expect(defaultWorkspace).toEqual({ name: defaultWorkspace.name, path: stateDir });
 			expect(state.workspaces).toHaveLength(1);
 			expect(parseIrohRemoteWorkspaceSpec("safe=.", stateDir)).toEqual({ name: "safe", path: stateDir });
-			expect(selectIrohRemoteWorkspace(state, `safe=${stateDir}`, "read", stateDir)).toEqual({
+			expect(selectIrohRemoteWorkspace(state, `safe=${stateDir}`, stateDir)).toEqual({
 				name: "safe",
 				path: stateDir,
-				allowedTools: "read",
 			});
 			expect(state.workspaces).toHaveLength(2);
 		} finally {
@@ -1217,38 +1236,80 @@ describe("Iroh remote core helpers", () => {
 		}
 	});
 
-	test("defaults to cwd while preserving matching saved workspace tool defaults unless a host allowlist is explicit", () => {
+	test("selects the workspace saved for the cwd, and registers one for a cwd that has none", () => {
 		const state = createEmptyIrohRemoteHostState();
-		state.workspaces.push({ name: "app", path: "/app", allowedTools: "read" });
+		state.workspaces.push({ name: "app", path: "/app" });
 
-		expect(selectIrohRemoteWorkspace(state, undefined, undefined, "/cwd")).toEqual({
-			name: "cwd",
-			path: "/cwd",
-		});
-		expect(state.workspaces[0].allowedTools).toBe("read");
+		expect(selectIrohRemoteWorkspace(state, undefined, "/cwd")).toEqual({ name: "cwd", path: "/cwd" });
 		expect(state.workspaces).toHaveLength(2);
 
 		const newAppPath = resolve("/cwd", "/new-app");
-		expect(selectIrohRemoteWorkspace(state, "app=/new-app", undefined, "/cwd")).toEqual({
-			name: "app",
-			path: newAppPath,
-			allowedTools: "read",
-		});
-		expect(state.workspaces[0].allowedTools).toBe("read");
+		expect(selectIrohRemoteWorkspace(state, "app=/new-app", "/cwd")).toEqual({ name: "app", path: newAppPath });
+		expect(selectIrohRemoteWorkspace(state, undefined, newAppPath)).toBe(state.workspaces[0]);
+		expect(state.workspaces).toHaveLength(2);
+	});
 
-		expect(selectIrohRemoteWorkspace(state, undefined, "read,grep", "/cwd")).toEqual({
-			name: "cwd",
-			path: "/cwd",
-			allowedTools: "read,grep",
+	test.each([
+		{ title: "a list", allowedTools: "read,grep" },
+		{ title: "an empty string", allowedTools: "" },
+		{ title: "the default list", allowedTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS },
+		{ title: "null", allowedTools: null },
+	])("blocks a stored workspace whose own tool list is $title, and drops the list", async ({ allowedTools }) => {
+		const stateDir = await mkdtemp(join(tmpdir(), "volt-iroh-core-blocked-"));
+		try {
+			const statePath = join(stateDir, "host.json");
+			const plain = { name: "plain", path: "/plain" };
+			const listed = { name: "listed", path: "/listed" };
+			const parsed = parseIrohRemoteHostState({
+				...createIrohRemoteHostStateFixture({ workspaces: [plain, listed] }),
+				workspaces: [plain, { ...listed, allowedTools }],
+			});
+			const blocked = [plain, { ...listed, toolsBlocked: true }];
+			expect(parsed.workspaces).toStrictEqual(blocked);
+
+			await writeIrohRemoteHostState(statePath, parsed);
+			expect(await readFile(statePath, "utf8")).not.toContain("allowedTools");
+			expect((await readIrohRemoteHostState(statePath)).workspaces).toStrictEqual(blocked);
+		} finally {
+			await rm(stateDir, { force: true, recursive: true });
+		}
+	});
+
+	test("rejects a stored workspace whose toolsBlocked is no boolean", () => {
+		const workspace = { name: "app", path: "/app" };
+		expect(parseIrohRemoteWorkspace({ ...workspace, toolsBlocked: false })).toStrictEqual(workspace);
+		expect(() => parseIrohRemoteWorkspace({ ...workspace, toolsBlocked: "yes" })).toThrow("workspace toolsBlocked");
+	});
+
+	test("keeps a blocked workspace blocked until it is removed and added again", async () => {
+		const stateManager = new IrohRemoteHostStateManager({
+			initialState: createIrohRemoteHostStateFixture({
+				workspaces: [{ name: "app", path: "/app", toolsBlocked: true }],
+			}),
 		});
-		expect(state.workspaces[0].allowedTools).toBe("read");
-		expect(state.workspaces[1].allowedTools).toBe("read,grep");
-		expect(selectIrohRemoteWorkspace(state, undefined, "read,ls", newAppPath)).toEqual({
+
+		await expect(stateManager.upsertWorkspace({ name: "app", path: "/app" }, "shared")).resolves.toStrictEqual({
 			name: "app",
-			path: newAppPath,
-			allowedTools: "read,ls",
+			path: "/app",
+			toolsBlocked: true,
 		});
-		expect(state.workspaces[0].allowedTools).toBe("read,ls");
+		const moved = { name: "app", path: "/moved", toolsBlocked: true };
+		await expect(stateManager.upsertWorkspace({ name: "app", path: "/moved" }, "shared")).resolves.toStrictEqual(
+			moved,
+		);
+		const state = await stateManager.getState();
+		expect(state.workspaces).toStrictEqual([moved]);
+		const selectedPath = resolve("/cwd", "/selected");
+		const selected = { name: "app", path: selectedPath, toolsBlocked: true };
+		expect(selectIrohRemoteWorkspace(state, "app=/selected", "/cwd")).toStrictEqual(selected);
+		expect(selectIrohRemoteWorkspace(state, undefined, selectedPath)).toStrictEqual(selected);
+
+		const removed = await stateManager.unregisterWorkspace("app");
+		if (!removed) throw new Error("Expected the workspace to be registered");
+		expect(removed).toStrictEqual(moved);
+		// Even the removed record itself registers without its block.
+		await expect(stateManager.upsertWorkspace(removed)).resolves.toStrictEqual({ name: "app", path: "/moved" });
+		expect((await stateManager.getState()).workspaces).toStrictEqual([{ name: "app", path: "/moved" }]);
 	});
 
 	test("resolves remote workspace trust per workspace", () => {
@@ -2630,8 +2691,8 @@ describe("Iroh remote core helpers", () => {
 		const stateManager = new IrohRemoteHostStateManager({
 			initialState: createIrohRemoteHostStateFixture({
 				workspaces: [
-					{ name: "alpha", path: "/alpha", allowedTools: "read" },
-					{ name: "alphabet", path: "/alphabet", allowedTools: "read,grep" },
+					{ name: "alpha", path: "/alpha" },
+					{ name: "alphabet", path: "/alphabet" },
 				],
 				clients: [
 					{
@@ -2667,19 +2728,15 @@ describe("Iroh remote core helpers", () => {
 		});
 
 		await expect(stateManager.unregisterWorkspace("alp")).resolves.toBeUndefined();
-		await expect(stateManager.unregisterWorkspace("alpha")).resolves.toEqual({
-			name: "alpha",
-			path: "/alpha",
-			allowedTools: "read",
-		});
+		await expect(stateManager.unregisterWorkspace("alpha")).resolves.toEqual({ name: "alpha", path: "/alpha" });
 		const state = await stateManager.getState();
-		expect(state.workspaces).toEqual([{ name: "alphabet", path: "/alphabet", allowedTools: "read,grep" }]);
+		expect(state.workspaces).toEqual([{ name: "alphabet", path: "/alphabet" }]);
 		expect(state.clients).toEqual([expect.objectContaining({ nodeId: "client-node" })]);
 		expect(state.pendingPairingTickets).toEqual([expect.objectContaining({ workspace: "alphabet" })]);
 	});
 
 	test("fences workspace re-registration ABA with workspace generations", async () => {
-		const workspace = { name: "alpha", path: "/alpha", allowedTools: "read" };
+		const workspace = { name: "alpha", path: "/alpha" };
 		const stateManager = new IrohRemoteHostStateManager({
 			initialState: createIrohRemoteHostStateFixture({
 				workspaces: [workspace],
@@ -2732,8 +2789,8 @@ describe("Iroh remote core helpers", () => {
 		const stateManager = new IrohRemoteHostStateManager({
 			initialState: createIrohRemoteHostStateFixture({
 				workspaces: [
-					{ name: "alpha", path: "/alpha", allowedTools: "read" },
-					{ name: "beta", path: "/beta", allowedTools: "read,grep" },
+					{ name: "alpha", path: "/alpha" },
+					{ name: "beta", path: "/beta" },
 				],
 				clients: [
 					{
@@ -2752,7 +2809,7 @@ describe("Iroh remote core helpers", () => {
 		});
 		const hostEngine = new IrohRemoteHostEngine({
 			stateManager,
-			workspace: { name: "alpha", path: "/alpha", allowedTools: "read" },
+			workspace: { name: "alpha", path: "/alpha" },
 			now: () => 100,
 		});
 
@@ -2767,11 +2824,7 @@ describe("Iroh remote core helpers", () => {
 			expect.objectContaining({ workspace: "alpha" }),
 		]);
 
-		await expect(stateManager.unregisterWorkspace("alpha")).resolves.toEqual({
-			name: "alpha",
-			path: "/alpha",
-			allowedTools: "read",
-		});
+		await expect(stateManager.unregisterWorkspace("alpha")).resolves.toEqual({ name: "alpha", path: "/alpha" });
 		expect(hostEngine.clearPairingSecretForWorkspace("alpha")).toBe(true);
 
 		const authorized = await hostEngine.authorizeHello(makeHello("beta"), "client-node");
@@ -2788,8 +2841,8 @@ describe("Iroh remote core helpers", () => {
 		const stateManager = new IrohRemoteHostStateManager({
 			initialState: createIrohRemoteHostStateFixture({
 				workspaces: [
-					{ name: "alpha", path: "/alpha", allowedTools: "read" },
-					{ name: "beta", path: "/beta", allowedTools: "read,grep" },
+					{ name: "alpha", path: "/alpha" },
+					{ name: "beta", path: "/beta" },
 				],
 				clients: [],
 				revokedClients: [],
@@ -2798,7 +2851,7 @@ describe("Iroh remote core helpers", () => {
 		});
 		const hostEngine = new IrohRemoteHostEngine({
 			stateManager,
-			workspace: { name: "alpha", path: "/alpha", allowedTools: "read" },
+			workspace: { name: "alpha", path: "/alpha" },
 			now: () => 100,
 		});
 
@@ -2824,7 +2877,7 @@ describe("Iroh remote core helpers", () => {
 	test("host engine clears stale primary runtime pairing secret after workspace unregister", async () => {
 		const stateManager = new IrohRemoteHostStateManager({
 			initialState: createIrohRemoteHostStateFixture({
-				workspaces: [{ name: "alpha", path: "/alpha", allowedTools: "read" }],
+				workspaces: [{ name: "alpha", path: "/alpha" }],
 				clients: [
 					{
 						nodeId: "existing-client",
@@ -2844,7 +2897,7 @@ describe("Iroh remote core helpers", () => {
 			pairingExpiresAt: 200,
 			pairingSecret: "alpha-secret",
 			stateManager,
-			workspace: { name: "alpha", path: "/alpha", allowedTools: "read" },
+			workspace: { name: "alpha", path: "/alpha" },
 			now: () => 100,
 		});
 
@@ -2885,9 +2938,9 @@ describe("Iroh remote core helpers", () => {
 			const stateManager = new IrohRemoteHostStateManager({
 				initialState: createIrohRemoteHostStateFixture({
 					workspaces: [
-						{ name: "alpha", path: alphaPath, allowedTools: "read" },
-						{ name: "beta", path: betaPath, allowedTools: "read,grep" },
-						{ name: "missing", path: missingPath, allowedTools: "read" },
+						{ name: "alpha", path: alphaPath },
+						{ name: "beta", path: betaPath },
+						{ name: "missing", path: missingPath },
 					],
 					clients: [
 						{
@@ -2937,7 +2990,6 @@ describe("Iroh remote core helpers", () => {
 			await expect(stateManager.unregisterWorkspace("beta")).resolves.toEqual({
 				name: "beta",
 				path: betaPath,
-				allowedTools: "read,grep",
 			});
 			expect(
 				await getIrohRemoteWorkspaceStatuses(
@@ -3154,7 +3206,7 @@ describe("Iroh remote core helpers", () => {
 	test("host engine pairs registered workspaces and rejects unavailable pair workspaces", async () => {
 		const stateManager = new IrohRemoteHostStateManager({ initialState: createEmptyIrohRemoteHostState() });
 		await stateManager.upsertWorkspace({ name: "safe", path: "/workspace" });
-		await stateManager.upsertWorkspace({ name: "private", path: "/private", allowedTools: "read" });
+		await stateManager.upsertWorkspace({ name: "private", path: "/private" });
 		await stateManager.upsertWorkspace({ name: "stale", path: "/stale" });
 		const hostEngine = new IrohRemoteHostEngine({
 			now: () => 100,
@@ -3164,6 +3216,7 @@ describe("Iroh remote core helpers", () => {
 		});
 
 		const pairing = await hostEngine.pair({
+			allowTools: "read",
 			irohTicket: "iroh-endpoint-ticket",
 			secret: "private-secret",
 			ttlMs: 1000,

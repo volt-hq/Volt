@@ -17,9 +17,9 @@ function deferred() {
 function holdTeardownCompletion() {
 	const shellStopped = deferred();
 	const finishTeardown = deferred();
-	const terminate = shell.terminateProcessTree;
-	const spy = vi.spyOn(shell, "terminateProcessTree").mockImplementation(async (...args) => {
-		await terminate(...args);
+	const stop = shell.stopChildProcess;
+	const spy = vi.spyOn(shell, "stopChildProcess").mockImplementation(async (child) => {
+		await stop(child);
 		shellStopped.resolve();
 		// The shell has exited, but the cleanup owner has not released its receipt.
 		await finishTeardown.promise;

@@ -1,6 +1,6 @@
 import { existsSync } from "node:fs";
 import { delimiter } from "node:path";
-import { spawn, spawnSync } from "child_process";
+import { type ChildProcess, spawn, spawnSync } from "child_process";
 import { getBinDir } from "../config.ts";
 import { conversationEnvironment } from "./conversation-environment.ts";
 import { descendantsIn, type ProcessTable, readProcessTableSync } from "./process-table.ts";
@@ -339,6 +339,22 @@ export async function terminateProcessTree(pid: number, isExited?: () => boolean
 	const leaderAlive = isExited?.() === true ? false : isProcessAlive(pid);
 	if (!leaderAlive && survivors.length === 0) return;
 	signalProcessTree(pid, survivors, "SIGKILL");
+}
+
+/**
+ * Stop a command that `waitForChildProcess` waits for, so that the wait ends too. While its process runs, the
+ * whole tree is ended. Once it has exited, only the reading stops, and what it left running is not signalled.
+ *
+ * A child that never started has no process id, and nothing is signalled for it: Node's own `kill` would signal
+ * the caller's process group.
+ */
+export async function stopChildProcess(child: ChildProcess): Promise<void> {
+	if (!child.pid) return;
+	const exited = () => child.exitCode !== null || child.signalCode !== null;
+	if (!exited()) await terminateProcessTree(child.pid, exited);
+	// Also after the tree was ended: a program that had left it may print on and hold the wait open.
+	child.stdout?.destroy();
+	child.stderr?.destroy();
 }
 
 /**

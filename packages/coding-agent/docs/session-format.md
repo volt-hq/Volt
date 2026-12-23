@@ -727,6 +727,7 @@ interface BashExecutionMessage {
   fullOutputPath?: string;
   excludeFromContext?: boolean;  // true for !! prefix commands
   timestamp: number;
+  durationMs?: number;           // How long the command ran, in milliseconds; absent when an extension returned its result
 }
 
 interface CustomMessage {

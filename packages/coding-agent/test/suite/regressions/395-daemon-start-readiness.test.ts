@@ -45,7 +45,7 @@ function healthyProbe(pid = child.pid): ControlSocketProbe {
 			workspaces: [],
 			clients: [],
 			revokedClients: [],
-			remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+			remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 			remoteTransport: { state: "starting" },
 			keepAwake: { enabled: false, state: "disabled" },
 			workers: [],

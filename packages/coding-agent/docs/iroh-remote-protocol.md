@@ -21,7 +21,24 @@ For user-facing setup, start the background daemon with `volt daemon start` (see
 - Host feature: `agent_options.v1`
 - Host feature: `work_directory.v1`
 
-The URL prefix selects protocol v1. The `alpn` ticket field and `protocol` hello field must be exactly `volt/1`. A client that dials with another ALPN does not connect; there is no compatibility with the command wire earlier hosts spoke (`volt-rpc/0`).
+The URL prefix selects protocol v1. The `alpn` ticket field and `protocol` hello field must be exactly `volt/1`.
+
+Every protocol version, later ones included, dials the ALPN `volt/1`; the hello's `protocol` names the version. A client that dials with another ALPN does not connect: it fails before its hello, where no message can reach it. A client that names a version the host does not accept connects and is told so with [`protocol_mismatch`](#protocol-version-mismatch). There is no compatibility with the command wire earlier hosts spoke (`volt-rpc/0`).
+
+### Protocol version mismatch
+
+The host checks `protocol` before the workspace, the stream mode, and the pairing secret, so a refused hello uses up no secret:
+
+```json
+{"type":"volt_iroh_handshake","success":false,"outcome":"protocol_mismatch","hostNodeId":"<authoritative-host-node-id>","supportedProtocols":["volt/1"],"error":"unsupported protocol: volt/2"}
+```
+
+The host says what it accepts, not who has to update. The client compares the number in each `volt/<n>` with the version it sent:
+
+- Every listed version is older: the host is behind. The user updates Volt on the computer, and restarts its [daemon](daemon.md) if that still runs the old version.
+- Every listed version is newer: the app is behind. The user updates the app.
+
+Pairing again does not help in either direction, because the version is checked before the pairing. This outcome answers the handshake line. The `fatal` frame with code `protocol_mismatch` ([RPC mode](rpc.md)) is another message: it ends a stream whose handshake succeeded and whose protocol `hello` frame named another version.
 
 ## Ticket
 
@@ -80,7 +97,7 @@ Fields:
 | Field | Required | Meaning |
 | --- | --- | --- |
 | `type` | yes | Must be `volt_iroh_hello`. |
-| `protocol` | yes | Must be `volt/1`. |
+| `protocol` | yes | The protocol version. Must be `volt/1`; any other value, or none, is refused with `protocol_mismatch`. |
 | `workspace` | yes | Registered workspace name requested by the client. |
 | `conversation` | one mode required | Conversation stream target: `{ "target": "last" }`, `{ "target": "new", "sessionId": "..." }`, or `{ "target": "session", "sessionId": "..." }`. A `new` target may include a `worktreeId` on `worktrees.v1` hosts and/or `workingDirectory` on `working_directories.v1` hosts. |
 | `workspaceDiscovery` | one mode required | Utility stream target: `{ "purpose": "list_sessions" }`, `{ "purpose": "session_contexts" }`, `{ "purpose": "review" }`, `{ "purpose": "extensions" }`, or, on `agent_options.v1` hosts, `{ "purpose": "agent_options" }`. |
@@ -113,13 +130,14 @@ On success, `hostNodeId` is the host's authoritative Iroh node ID and `clientNod
 {"type":"volt_iroh_handshake","success":true,"workspace":"volt","hostNodeId":"<authoritative-host-node-id>","clientNodeId":"<authoritative-client-node-id>","features":["multi_streams.v1","conversation_streams.v1","working_directories.v1"],"workspaceDiscovery":{"purpose":"list_sessions"}}
 ```
 
-`child` is an implementation label of the host side and may be omitted. Failure responses include `hostNodeId` when the host identity is known and may include `workspace`, `sessionId`, and `retryAfterMs`. A present `retryAfterMs` is a pacing hint: wait at least that long before the next automatic dial. Its absence on outcomes that cannot self-heal (for example `workspace_missing`) means automatic redialing will not help. `error` is diagnostic text and should not drive app state.
+`child` is an implementation label of the host side and may be omitted. Failure responses include `hostNodeId` when the host identity is known and may include `workspace`, `sessionId`, and `retryAfterMs`. A present `retryAfterMs` is a pacing hint: wait at least that long before the next automatic dial. Its absence on outcomes that cannot self-heal (for example `workspace_missing`) means automatic redialing will not help. `supportedProtocols` lists the `protocol` values the host accepts, as a non-empty array, and comes with `protocol_mismatch` only. `error` is diagnostic text and should not drive app state.
 
 Host handshake failure outcomes:
 
 | Outcome | Meaning |
 | --- | --- |
 | `host_storage_full` | The host could not durably commit authorization because computer storage or quota is exhausted. Preserve pairing/selection/transcript authority, do not auto-redial, and offer manual Retry after the user frees space. |
+| `protocol_mismatch` | The hello's `protocol` is missing or names a version the host does not accept. Carries `supportedProtocols`. Keep the saved host, do not auto-redial, and tell the user [which side to update](#protocol-version-mismatch). |
 | `invalid_workspace` | The workspace field is malformed. |
 | `invalid_conversation_target` | The stream mode, target, purpose, or session ID syntax is malformed or unsupported. |
 | `conversation_streams_unsupported` | Reserved for hosts that cannot provide conversation-bound mobile streams. Current daemon builds are conversation-only. |
@@ -167,7 +185,7 @@ If the duplicate is the first conversation stream on a new Iroh connection from 
 
 Configured-agent creation remains an app-owned sequence over ordinary primitives: optional deterministic `create_worktree`, retry-safe `target:"new"` attach with a stable session ID, then the session-scoped `set_model`, `set_thinking_level`, `set_fast_mode`, and `set_agent_mode` intents before the first prompt. The host opens the conversation in a conversation worker like any other open and durably records caller-named sessions through `SessionManager`. Concurrent same-ID attempts wait for the same open and converge; after a daemon restart the same request resumes the durable session after validating its stored cwd and worktree binding. Ordinary configured-agent creation has no launch record, receipt, cleanup transaction, or rollback across resources. Prepared PR reviews additionally retain host-owned placement metadata as described below. A worktree created before a later failure remains for explicit retry or removal, and a configuration failure leaves an empty resumable session; clients must not send the prompt until all configuration intents are accepted.
 
-Missing stream features, `conversation_streams_unsupported`, `host_storage_full`, `workspace_unavailable`, `workspace_missing`, `workspace_unregistered`, `workspace_has_worktrees`, `workspace_authorization_removed`, `session_unavailable`, `duplicate_conversation_connection`, `conversation_in_use`, and `conversation_locked` are not QR re-pair requirements by themselves. `workspace_has_worktrees` means the user must explicitly remove each child worktree first; it is not an authorization or connectivity failure. `host_storage_full` is a Retry-only capacity state that keeps the saved relationship but does not automatically redial. Ordinary `host_unreachable` recovery is bounded to five attempts on a 0/1/2/5/10-second cycle before manual Retry, with a fresh cycle permitted after a later network/foreground event. `host_identity_mismatch`, malformed saved-host data, `client_unknown`, and `client_revoked` still require explicit Pair Again or Forget Host style UX.
+Missing stream features, `conversation_streams_unsupported`, `host_storage_full`, `protocol_mismatch`, `workspace_unavailable`, `workspace_missing`, `workspace_unregistered`, `workspace_has_worktrees`, `workspace_authorization_removed`, `session_unavailable`, `duplicate_conversation_connection`, `conversation_in_use`, and `conversation_locked` are not QR re-pair requirements by themselves. `workspace_has_worktrees` means the user must explicitly remove each child worktree first; it is not an authorization or connectivity failure. `host_storage_full` is a Retry-only capacity state that keeps the saved relationship but does not automatically redial. Ordinary `host_unreachable` recovery is bounded to five attempts on a 0/1/2/5/10-second cycle before manual Retry, with a fresh cycle permitted after a later network/foreground event. `host_identity_mismatch`, malformed saved-host data, `client_unknown`, and `client_revoked` still require explicit Pair Again or Forget Host style UX.
 
 ## Reconnect and session selection
 
@@ -242,6 +260,7 @@ All post-handshake traffic is protocol 1 JSONL:
 
 - Each frame is one JSON object encoded as UTF-8 and terminated by LF (`\n`).
 - Split only on LF byte `0x0a`. Do not treat CR, Unicode line separator U+2028, or Unicode paragraph separator U+2029 as frame terminators.
+- No line the host writes contains an escape for an unpaired surrogate (such as `\ud83d`, half an emoji), in a value or an object key: U+FFFD stands in its place.
 - Bytes after the hello LF are preserved as the stream's first frames. Clients may pipeline `hello` (and their first subscription) immediately after the handshake line.
 - A frame in either direction is at most 4 MiB minus the LF (`DEFAULT_IROH_RPC_MAX_LINE_BYTES`). The host measures an inbound line's bytes before it parses any: a longer line ends the stream with `fatal{code: "frame_too_large"}`. The host bounds what it writes to the same limit (below).
 - Overlong or unterminated handshake lines are rejected before any frame is read.
@@ -263,7 +282,7 @@ Every stream a paired device opens is served on the remote profile, chosen by th
 
 | Capability | Intents | Queries |
 |---|---|---|
-| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `issues`, `repositories`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.files`, `review.general`, `review.result`, `review.runs` |
+| `conversation.observe.v1` | | `intents`, `intent_completions`, `history`, `content`, `sessions`, `settings`, `extensions`, `host_status`, `work_output`, `session_contexts`, `worktrees`, `workspace_directories`, `pr_review`, `pull_requests`, `issues`, `repositories`, `review_refs`, `extension_inventory`, `review.discussions`, `review.discussion_source`, `review.files`, `review.general`, `review.result`, `review.runs` |
 | `conversation.control.v1` | `prompt`, `steer`, `follow_up`, `abort`, `set_fast_mode`, `set_agent_mode`, `plan_execute`, `plan_change`, `plan_discard`, `discard_client_input`, `new_session`, `switch_session`, `cancel_work`, `set_auto_compaction`, `set_compaction_threshold`, `review`, `review_rerun`, `review_open_session`, `review_open_findings_chat`, `open_work`, `resume_work`, `review_acknowledge`, `review_record_finding_outcome`, `review_publish`, `review_start_discussions`, `review_reset_discussion`, and the dynamic `extension.command.*` (only commands registered `remoteSafe: true`), `extension.intent.*` (only intents registered `remote: true`, with the capabilities they `require`), `prompt.template.*`, and `skill.*` intents | `editor_completions` (only completion providers registered `remote: true`) |
 | `model.select.v1` | `set_model`, `set_thinking_level` (the bound session only) | `models`, `agent_options` |
 | `model.select.v1` + `host.manage.v1` | `set_default_model`, `set_default_thinking_level` (host defaults) | |
@@ -300,7 +319,7 @@ A workspace stream (hello `workspaceDiscovery` or `workspaceManagement`) is a pr
 | `workspaceDiscovery: list_sessions` | `sessions` query |
 | `workspaceDiscovery: agent_options` | `agent_options` query (`agent_options.v1`) |
 | `workspaceDiscovery: session_contexts` | `session_contexts{sessionIds}` query |
-| `workspaceDiscovery: review` | `pr_review`, `pull_requests`, `issues` and `repositories` queries |
+| `workspaceDiscovery: review` | `pr_review`, `pull_requests`, `issues`, `repositories` and `review_refs` queries |
 | `workspaceDiscovery: extensions` | `extension_inventory{worktreeId?}` query |
 | `workspaceManagement: unregister_workspace` | `unregister_workspace{workspaceName}` intent |
 | `workspaceManagement: list_workspace_directories` | `workspace_directories{path?}` query |
@@ -619,6 +638,51 @@ issues turned off), `issue_list_not_authenticated` (the host's GitHub CLI is
 not signed in), or `issue_list_failed`. A host that predates the query answers
 `unavailable` without `reason.retryAfterMs`, or `unknown_query`, as an older
 host does for `pull_requests`.
+
+## Listing a checkout's base branches and commits
+
+To let the user choose the base of a branch review, or the commit of a commit
+review, before a conversation exists, run the `review_refs` query on the same
+`workspaceDiscovery:{"purpose":"review"}` stream. It takes the optional
+`workingDirectory` or `sourceWorktreeId` of `pull_requests` (both together are
+`invalid_input`) and reads the directory a conversation opened there would run
+in: the workspace root, the folder, or the worktree's checkout.
+
+```json
+{"type":"query","queryId":"refs-1","query":"review_refs","params":{"workingDirectory":"api"}}
+{"type":"result","queryId":"refs-1","data":{"workspaceName":"projects","baseBranches":["main","develop","origin/release/2026.12"],"commits":[{"sha":"1f0c9ab","subject":"Fix the login redirect","date":"2 hours ago"},{"sha":"77d2e01","subject":"Add the login page","date":"3 days ago"}],"truncated":false}}
+```
+
+`baseBranches` holds what the `review` intent's `base` completions list for an
+empty prefix in a conversation there, in the same order: `main` or `master`
+first, and a branch that is both local and on its remote listed once. Pass one
+as `review`'s `base`. At most 50 are listed; `truncated` is true when there are
+more. A name the completions leave out (longer than 80 characters, or one that
+reads as a path) is left out here too and does not set `truncated`, so keep
+free text beside the list. The branches come from the checkout's own refs: the
+host fetches nothing, needs no remote, and creates no conversation. Listing
+requires `conversation.observe.v1`.
+
+`commits` holds what the `review` intent's `ref` completions list there: the
+checkout's 30 most recent commits, newest first. Pass a `sha`, which is
+abbreviated, as `review`'s `ref`. `subject` and `date` (Git's relative text)
+are for display: at most 80 characters, with paths redacted, and `subject` is
+absent when the commit has none. Older commits do not set `truncated`, which
+speaks of branches only.
+
+Reading commits takes what starting a review takes: `conversation.control.v1`,
+in a project the host trusts. Trust is decided for the project a conversation
+there would load, as `extension_inventory`'s `projectTrusted` is: the workspace
+root for the root and any folder of it, and for a worktree its checkout, or the
+repository it was made from once it has held a pull request review. When either
+is missing, the host reads no commits and `commits` is empty. It is also empty
+before a repository's first commit and outside Git. The answer does not say
+which, so keep free text beside this list too.
+
+A folder outside Git answers empty lists. Any other failure (an unknown
+worktree, one whose checkout is gone, an invalid folder, or a repository Git
+cannot read) is `query_error{code:"failed"}` with the message
+`review_refs_failed`.
 
 ## Merging a pull request
 

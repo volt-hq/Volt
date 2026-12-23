@@ -420,6 +420,16 @@ describe("session entry codec", () => {
 				timestamp: 3,
 			},
 			{
+				role: "bashExecution",
+				command: "sleep 2",
+				output: "",
+				exitCode: 0,
+				cancelled: false,
+				truncated: false,
+				timestamp: 3,
+				durationMs: 2_000,
+			},
+			{
 				role: "custom",
 				customType: "notice",
 				content: "custom",
@@ -460,16 +470,18 @@ describe("session entry codec", () => {
 				},
 			}),
 		).toThrow("must not be empty");
-		for (const durationMs of [-1, 1.5, "5"]) {
-			expect(() =>
-				parseSessionEntryForAdmission({
-					type: "message",
-					id: "bad-duration",
-					parentId: null,
-					timestamp: ENTRY_TIMESTAMP,
-					message: { ...messages[2], durationMs },
-				}),
-			).toThrow("$.message.durationMs: expected a non-negative safe integer");
+		for (const message of messages.filter((candidate) => "durationMs" in candidate)) {
+			for (const durationMs of [-1, 1.5, "5"]) {
+				expect(() =>
+					parseSessionEntryForAdmission({
+						type: "message",
+						id: "bad-duration",
+						parentId: null,
+						timestamp: ENTRY_TIMESTAMP,
+						message: { ...message, durationMs },
+					}),
+				).toThrow("$.message.durationMs: expected a non-negative safe integer");
+			}
 		}
 	});
 
