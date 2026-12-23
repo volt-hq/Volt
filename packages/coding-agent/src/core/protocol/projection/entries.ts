@@ -9,8 +9,9 @@
  * `parentId`, and a `leaf` entry's target, name the nearest ancestor the
  * projection includes, so a client's tree never points at a hidden entry. A
  * full-fidelity projection sends payloads whole; a transcript projection
- * sends message-like entries as their transcript view only, and work entries
- * without input, locators, output, or result data.
+ * sends message-like entries as their transcript view only, the first one it
+ * shows of a run marked `startsRun`, and work entries without input, locators,
+ * output, or result data.
  *
  * An entry's envelope (its position, parent, type, timestamp, and payload) is
  * projected apart from its view: the client fold reads the envelope and only
@@ -144,6 +145,29 @@ export function visibleAncestor(id: string | null, source: ProjectionSource, pro
 	return null;
 }
 
+/**
+ * Whether `entry` is the first message `projection` shows of its run: the one
+ * that started it, or the next one shown when that one is hidden. Summaries
+ * and state entries in between are passed over. It follows from the entry and
+ * its ancestors alone, so every subscriber reads the same mark; past the
+ * search depth there is none.
+ */
+function isFirstShownOfRun(entry: CommittedSessionEntry, source: ProjectionSource, projection: Projection): boolean {
+	if (entry.type !== "message" && entry.type !== "custom_message") return false;
+	if (entry.startsRun) return true;
+	let current = entry.parentId;
+	for (let depth = 0; current !== null && depth < HIDDEN_ANCESTOR_DEPTH; depth++) {
+		const ancestor = source.entry(current);
+		if (!ancestor) return false;
+		if (ancestor.type === "message" || ancestor.type === "custom_message") {
+			if (projection.includes(ancestor)) return false;
+			if (ancestor.startsRun) return true;
+		}
+		current = ancestor.parentId;
+	}
+	return false;
+}
+
 /** A projected entry without its view. */
 interface ProjectedEnvelope {
 	readonly ordinal: number;
@@ -168,9 +192,12 @@ export function projectEntry(
 		const view: TranscriptItem | undefined = VIEW_ENTRY_TYPES.has(entry.type)
 			? projectTranscriptItem(entry, source, projection)
 			: undefined;
+		// A full projection sends the mark in the starting entry's payload.
+		const marked =
+			view !== undefined && projection.fidelity === "transcript" && isFirstShownOfRun(entry, source, projection);
 		return {
 			...projectEnvelope(entry, source, projection),
-			...(view === undefined ? {} : { view }),
+			...(view === undefined ? {} : { view: marked ? { ...view, startsRun: true } : view }),
 		} as ProjectedEntry;
 	};
 	return source.cache === undefined

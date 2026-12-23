@@ -26580,6 +26580,10 @@
 							"$ref": "#/$defs/MessagePresentation"
 						}
 					]
+				},
+				"startsRun": {
+					"type": "boolean",
+					"const": true
 				}
 			},
 			"additionalProperties": false

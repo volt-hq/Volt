@@ -590,6 +590,8 @@ describe("work in hosted conversations", () => {
 				role: "system",
 				text,
 				truncated: false,
+				// The delivered notice woke the agent, which started a run.
+				...(id === delivered.id ? { startsRun: true } : {}),
 			});
 			const read = await phone.query("content", { entryId: id });
 			if (read.type !== "result") throw new Error("Expected the notice's content");
