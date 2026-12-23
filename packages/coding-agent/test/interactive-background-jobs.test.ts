@@ -37,6 +37,7 @@ import {
 	jobResult,
 } from "../src/core/tools/jobs.ts";
 import { presentToolCall } from "../src/core/ui/presentation.ts";
+import type { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import type { TranscriptView } from "../src/modes/interactive/client/transcript-view.ts";
 import { TuiStore, type TuiStoreChange } from "../src/modes/interactive/client/tui-store.ts";
 import type { CustomEditor } from "../src/modes/interactive/components/custom-editor.ts";
@@ -83,6 +84,9 @@ type InteractiveTestAccess = {
 
 /** The tool call that launched the fixture's job. */
 const LAUNCH_CALL = "live-background-launch";
+
+/** What the record of the fixture's job keeps as its output once it was cancelled. */
+const CANCELLED_RECORD = "The completion of the cancelled job was dropped";
 
 const fixtures: Array<{ mode: InteractiveMode; harnesses: Harness[]; runtime: TestJobRuntime; finish: () => void }> =
 	[];
@@ -262,10 +266,12 @@ async function createFixture(
 		tool: "bash",
 		toolCallId: LAUNCH_CALL,
 		label: "Run focused integration checks",
-		run: async (_signal, onUpdate) => {
+		run: async (signal, onUpdate) => {
 			update = onUpdate;
 			onUpdate({ content: [{ type: "text", text: "first live output" }] });
 			await pending;
+			// As a session's job ends: the completion of a cancelled one is not taken.
+			if (signal.aborted) throw new Error(CANCELLED_RECORD);
 			return { content: [{ type: "text", text: "final output" }], isError: outcome === "failed" };
 		},
 	});
@@ -360,6 +366,68 @@ async function acknowledgeLaunch(fixture: Fixture): Promise<ToolCallRow> {
 
 function toolRows(access: InteractiveTestAccess): ToolCallRow[] {
 	return access.chatContainer.children.filter((child): child is ToolCallRow => child instanceof ToolCallRow);
+}
+
+/**
+ * The launch card in regular mode, showing its job's live output, above two rows: the last row never goes to
+ * scrollback, so the one before it shows whether the card holds back what follows.
+ */
+async function launchAboveRows(outcome: "completed" | "failed" = "completed") {
+	const fixture = await createFixture("regular", 80, false, outcome);
+	const { access, terminal } = fixture;
+	let scrollback: string[] = [];
+	const rows = access.chatContainer as unknown as TranscriptRows;
+	const takeCommitted = rows.takeCommitted.bind(rows);
+	vi.spyOn(rows, "takeCommitted").mockImplementation((width) => {
+		const commit = takeCommitted(width);
+		const lines = commit.frames.flatMap((frame) => frame.lines.map((line) => stripAnsi(line).trim()));
+		scrollback = commit.replay ? lines : [...scrollback, ...lines];
+		return commit;
+	});
+	const card = await acknowledgeLaunch(fixture);
+	access.chatContainer.addChild(new Text("ROW BELOW THE CARD", 0, 0));
+	access.chatContainer.addChild(new Text("LAST ROW", 0, 0));
+	const draw = async (): Promise<void> => {
+		access.workRowsCoalescer.flush();
+		access.ui.requestRender();
+		await terminal.waitForRender();
+	};
+	await vi.waitFor(async () => {
+		await draw();
+		expect(stripAnsi(card.render(80).lines.join("\n"))).toContain("first live output");
+	});
+	const client = access.store.client;
+	const read = client.query.bind(client) as (...args: unknown[]) => Promise<unknown>;
+	const query = vi.spyOn(client, "query");
+	return {
+		...fixture,
+		draw,
+		query,
+		/** What went to scrollback, without empty lines. */
+		scrollback: () => scrollback.filter((line) => line !== ""),
+		/** Hold the answer to every read from now on until it is released; `answer` is what it says then. */
+		hold(answer: (...args: unknown[]) => Promise<unknown> = read) {
+			const gate = Promise.withResolvers<void>();
+			query.mockImplementation((async (...args: unknown[]) => {
+				await gate.promise;
+				return await answer(...args);
+			}) as typeof client.query);
+			return gate;
+		},
+	};
+}
+
+/** The card, with `output` as its last line, went to scrollback once, and then the row below it. */
+function expectCommitted(lines: readonly string[], status: string, output?: string): void {
+	const card = lines.findIndex((line) => line.startsWith(`${status} · Run focused integration checks`));
+	expect(card).toBeGreaterThan(0);
+	expect(lines.slice(card - 1)).toEqual([
+		"✓ $ Run focused integration checks",
+		lines[card],
+		...(output === undefined ? [] : [output]),
+		"ROW BELOW THE CARD",
+	]);
+	expect(lines.filter((line) => line.includes("Run focused integration checks"))).toHaveLength(2);
 }
 
 describe("interactive background jobs", () => {
@@ -971,6 +1039,99 @@ describe("interactive background jobs", () => {
 			expect(stripAnsi(access.chatContainer.render(100).lines.join("\n"))).toContain("final output");
 		},
 	);
+
+	it.each([
+		["completed", "Completed"],
+		["failed", "Failed"],
+	] as const)("writes the card of a %s job to scrollback once it shows its final output", async (outcome, status) => {
+		const { terminal, jobs, job, finish, draw, hold, scrollback } = await launchAboveRows(outcome);
+		const answers = hold();
+		finish();
+		await jobs.wait([job.id]);
+		await draw();
+		expect(terminal.getViewport().join("\n")).toContain(`${status} · Run focused integration checks`);
+		expect(terminal.getViewport().join("\n")).toContain("first live output");
+		expect(scrollback()).toEqual([]);
+
+		answers.resolve();
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), status, "final output");
+		});
+	});
+
+	it("keeps what a cancelled job printed when the read under way answers with its record", async () => {
+		const { terminal, jobs, job, finish, draw, query, hold, scrollback } = await launchAboveRows();
+		const answers = hold();
+		await jobs.cancel(job.id);
+		await draw();
+		expect(query).toHaveBeenCalled();
+		finish();
+		await jobs.wait([job.id]);
+		expect(jobs.get(job.id).output).toBe(CANCELLED_RECORD);
+		await draw();
+		expect(terminal.getViewport().join("\n")).toContain("Cancelled · Run focused integration checks");
+		expect(scrollback()).toEqual([]);
+
+		answers.resolve();
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Cancelled", "first live output");
+		});
+	});
+
+	it("writes the card of a cancelled job to scrollback without reading its record", async () => {
+		const { jobs, job, finish, draw, query, hold, scrollback } = await launchAboveRows();
+		await jobs.cancel(job.id);
+		await draw();
+		expect(query).toHaveBeenCalled();
+		await Promise.all(query.mock.results.map((result) => result.value));
+		await draw();
+		// No answer comes from here on.
+		hold();
+		finish();
+		await jobs.wait([job.id]);
+		expect(jobs.get(job.id).output).toBe(CANCELLED_RECORD);
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Cancelled", "first live output");
+		});
+	});
+
+	it("writes the card to scrollback with what it last had when its output cannot be read", async () => {
+		const { terminal, jobs, job, finish, draw, hold, scrollback } = await launchAboveRows();
+		const answers = hold();
+		finish();
+		await jobs.wait([job.id]);
+		await draw();
+		expect(terminal.getViewport().join("\n")).toContain("Completed · Run focused integration checks");
+		expect(scrollback()).toEqual([]);
+
+		answers.reject(new Error("The host did not answer"));
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Completed", "first live output");
+		});
+	});
+
+	it("writes the card of a job without output to scrollback once the job ended", async () => {
+		const { jobs, job, finish, draw, hold, scrollback } = await launchAboveRows();
+		hold(async () => ({
+			workId: job.id,
+			text: "",
+			offset: 0,
+			nextOffset: null,
+			totalScalars: 0,
+			truncated: false,
+			final: true,
+		})).resolve();
+		finish();
+		await jobs.wait([job.id]);
+		await vi.waitFor(async () => {
+			await draw();
+			expectCommitted(scrollback(), "Completed");
+		});
+	});
 
 	it("replays a settled launch's recorded outcome once its job left the jobs list", async () => {
 		const fixture = await createFixture("regular");

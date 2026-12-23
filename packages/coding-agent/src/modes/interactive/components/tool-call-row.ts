@@ -83,11 +83,15 @@ export class ToolCallRow implements Component {
 		return this.current.presentation;
 	}
 
-	/** Whether the row no longer changes on its own: the call is done, its images converted, and its work ended. */
+	/**
+	 * Whether the row no longer changes on its own: the call is done, its images converted, and its work ended with
+	 * its last output shown. It judges the work the card draws, not the work as it is now: what changed since is not
+	 * in the card yet.
+	 */
 	get settled(): boolean {
 		if (this.disposed) return true;
 		if (this.current.state !== "done" || this.conversions > 0) return false;
-		return (this.options.work?.() ?? []).every((work) => ENDED_WORK_STATUSES.has(work.status));
+		return this.card.work.every((work) => ENDED_WORK_STATUSES.has(work.status) && work.reading !== true);
 	}
 
 	/** Expanding shows more of the call: its presentation has a body. */
