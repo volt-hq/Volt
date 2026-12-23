@@ -266,7 +266,10 @@ export interface ConversationPolicy {
 		delivery: ConversationDelivery,
 		signal: AbortSignal,
 	) => ConversationPreparedDelivery | undefined | Promise<ConversationPreparedDelivery | undefined>;
-	/** Overrides the suggested action at each dispatch boundary; return undefined to keep it. */
+	/**
+	 * Overrides the suggested action at each dispatch boundary; return undefined to keep it. The context is the
+	 * turn's own: it shares its messages with the log and changes as the turn goes on. Copy what you edit or keep.
+	 */
 	readonly nextAction?: (
 		context: AgentLoopNextActionContext,
 		signal: AbortSignal,
@@ -279,7 +282,10 @@ export interface ConversationPolicy {
 		readonly authority: AgentRequestAuthority;
 		readonly dropEntryId: string | undefined;
 	}) => Context["providerPrefix"];
-	/** Adds optional request-local messages after the delivered input committed. */
+	/**
+	 * Adds optional request-local messages after the delivered input committed. The context's messages are the
+	 * ones the request sends: copy them before editing.
+	 */
 	readonly requestBoundary?: (
 		boundary: ConversationRequestBoundary,
 		context: Context,
