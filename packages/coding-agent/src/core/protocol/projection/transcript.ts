@@ -285,7 +285,14 @@ function toolResultItem(
 }
 
 function bashItem(
-	message: { command: string; output: string; exitCode?: number; cancelled: boolean; truncated: boolean },
+	message: {
+		command: string;
+		output: string;
+		exitCode?: number;
+		cancelled: boolean;
+		truncated: boolean;
+		durationMs?: number;
+	},
 	source: ProjectionSource,
 	projection: Projection,
 ): TranscriptItem {
@@ -320,6 +327,7 @@ function bashItem(
 		truncated: text.truncated,
 		toolName: "bash",
 		status,
+		...(message.durationMs === undefined ? {} : { durationMs: message.durationMs }),
 		presentation,
 	};
 }

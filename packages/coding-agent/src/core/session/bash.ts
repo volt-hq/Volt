@@ -8,7 +8,9 @@
  * when it starts until its `bashExecution` entry commits: its output grows by
  * `append_lines` patches, and its exit code or cancellation is set once it
  * ends. Extensions see `user_bash` first and may run it themselves (their
- * result is recorded as given) or supply the operations it runs with.
+ * result is recorded as given) or supply the operations it runs with. The host
+ * times each command it runs: the value and the entry have the same
+ * `durationMs`, and a result an extension returned has none.
  */
 
 import type { AdmissionGate, AgentTool, Conversation } from "@hansjm10/volt-agent-core";
@@ -124,7 +126,7 @@ class LiveBashOutput {
 	}
 
 	/** The command ended: its last line and its outcome are published, unless a later command shows. */
-	end(result: Pick<BashResult, "exitCode" | "cancelled" | "truncated">): void {
+	end(result: Pick<BashExecutionMessage, "exitCode" | "cancelled" | "truncated" | "durationMs">): void {
 		if (this.ended) return;
 		if (this.partial.length > 0) this.queued.push(terminalLine(this.partial));
 		this.partial = "";
@@ -135,6 +137,7 @@ class LiveBashOutput {
 			...(result.exitCode === undefined ? {} : { exitCode: result.exitCode }),
 			...(result.cancelled ? { cancelled: true } : {}),
 			...(result.truncated ? { truncated: true } : {}),
+			...(result.durationMs === undefined ? {} : { durationMs: result.durationMs }),
 		});
 	}
 
@@ -200,7 +203,9 @@ class LiveBashOutput {
 		return LiveBashOutput.current.get(this.live) === this && this.live.get(BASH_KEY) !== undefined;
 	}
 
-	private publish(outcome: { exitCode?: number; cancelled?: boolean; truncated?: boolean } = {}): void {
+	private publish(
+		outcome: { exitCode?: number; cancelled?: boolean; truncated?: boolean; durationMs?: number } = {},
+	): void {
 		LiveBashOutput.current.set(this.live, this);
 		try {
 			this.live.set(BASH_KEY, {
@@ -291,6 +296,7 @@ export class SessionBash {
 			// The command keeps running where it started if the conversation moves meanwhile.
 			const cwd = this.host.workDirectory();
 			const releaseWorkDirectory = this.host.holdWorkDirectory();
+			const startedAt = Date.now();
 			try {
 				result = await executeBashWithOperations(
 					resolvedCommand,
@@ -304,7 +310,7 @@ export class SessionBash {
 			} finally {
 				releaseWorkDirectory();
 			}
-			await this.record(command, result, options, live);
+			await this.record(command, result, options, { live, durationMs: Math.max(0, Date.now() - startedAt) });
 			return result;
 		} finally {
 			this.abortController = undefined;
@@ -317,21 +323,22 @@ export class SessionBash {
 	 * Record a bash execution result in session history.
 	 * Resolves after the result commits, or at once when it is deferred until
 	 * the streaming turn ends. The live `bash` value shows it until it commits.
+	 * @param ran The live value and the duration of a command the host ran; absent for an extension's result
 	 */
 	private async record(
 		command: string,
 		result: BashResult,
 		options?: { excludeFromContext?: boolean },
-		running?: LiveBashOutput,
+		ran?: { live: LiveBashOutput; durationMs: number },
 	): Promise<void> {
 		try {
 			this.host.assertActive();
 		} catch (error) {
-			running?.clear();
+			ran?.live.clear();
 			throw error;
 		}
 		if (this.host.isDisposed()) {
-			running?.clear();
+			ran?.live.clear();
 			return;
 		}
 		const bashMessage: BashExecutionMessage = {
@@ -343,14 +350,15 @@ export class SessionBash {
 			truncated: result.truncated,
 			...(result.fullOutputPath === undefined ? {} : { fullOutputPath: result.fullOutputPath }),
 			timestamp: Date.now(),
+			...(ran === undefined ? {} : { durationMs: ran.durationMs }),
 			...(options?.excludeFromContext === undefined ? {} : { excludeFromContext: options.excludeFromContext }),
 		};
-		let live = running;
+		let live = ran?.live;
 		if (live === undefined) {
 			live = new LiveBashOutput(this.host.liveState, command, options?.excludeFromContext === true);
 			live.append(result.output);
 		}
-		live.end(result);
+		live.end(bashMessage);
 
 		// While a turn holds the conversation, defer adding to avoid breaking tool_use/tool_result ordering
 		if (this.host.turnActive()) {
