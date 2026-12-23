@@ -189,6 +189,8 @@ See [Sessions](sessions.md) and [Compaction](compaction.md) for details.
 /review branch main --engine swarm --workers 10 # review on an extension's engine, with its own options
 ```
 
+`/review tools` offers the tools a review can use: `bash`, others of Volt's own that work in a review, and extension tools, including an extension's version of a built-in tool. It does not offer the workspace file tools (`read`, `grep`, `find`, `ls`, `edit`, `write`) or MCP, subagent, and SDK tools. When a saved name is not one a review can use, `/review` names it in a warning and starts without it.
+
 With auxiliary tools such as `bash` (`/review tools`), a review runs its checks and tests in disposable checkouts of the reviewed head, never in your working tree. A fresh checkout has no dependencies or build output; the `reviewSetup` setting names a shell command Volt runs in each one first, with your shell and permissions:
 
 ```json

@@ -1432,7 +1432,7 @@ describe("TUI reviews", () => {
 		const review = tui.submit("/review uncommitted");
 		await discovery.started;
 		await closeJobList(tui);
-		await waitForScreen(tui, "Some configured auxiliary review tools are unavailable and were omitted.");
+		await waitForScreen(tui, "Not available to reviews, left out: missing-tool");
 		expect(intent).toHaveBeenCalledWith(
 			"review",
 			expect.objectContaining({ target: "uncommitted", tools: ["bash"] }),

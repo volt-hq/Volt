@@ -1850,6 +1850,11 @@ export class AgentSession {
 		return this._tools.getAllTools();
 	}
 
+	/** The names of the tools `getAllTools` lists that a review of this conversation can be given. */
+	reviewableToolNames(): string[] {
+		return this._tools.reviewableToolNames();
+	}
+
 	getToolDefinition(name: string): ToolDefinition<any, any> | undefined {
 		return this._tools.getToolDefinition(name);
 	}
