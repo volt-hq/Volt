@@ -82,13 +82,16 @@ describe("#1519 host paths whose backslashes JSON escaped, on Windows", () => {
 
 		it("is redacted in plain values", () => {
 			const sanitizer = sanitizerFor(conversation);
-			expect(sanitizer.sanitizeValue(resultNaming(path))).toEqual(resultNaming("/workspace/src/a.ts"));
+			expect(sanitizer.sanitizeValue(resultNaming(path))).toEqual({
+				...resultNaming(String.raw`/workspace\src\a.ts`),
+				path: "/workspace/src/a.ts",
+			});
 		});
 
 		it("is redacted in JSON, whose other escapes and values stay", () => {
 			const received = receivedFromJson(sanitizerFor(conversation), resultNaming(path));
 			for (const [where, value] of Object.entries(received)) {
-				expect(value, where).toEqual(resultNaming("/workspace/src/a.ts"));
+				expect(value, where).toEqual(resultNaming(String.raw`/workspace\src\a.ts`));
 			}
 		});
 
@@ -106,7 +109,7 @@ describe("#1519 host paths whose backslashes JSON escaped, on Windows", () => {
 					"in JSON inside JSON": JSON.parse(nested.content) as typeof cut,
 				};
 				// The end of what follows a whole root may be dropped as the start of another.
-				const after = path.slice(conversation.root.length, kept).replaceAll("\\", "/");
+				const after = path.slice(conversation.root.length, kept);
 				const allowed =
 					kept < conversation.root.length
 						? ["Reads …"]
@@ -119,41 +122,41 @@ describe("#1519 host paths whose backslashes JSON escaped, on Windows", () => {
 		});
 	});
 
-	it("reads a path up to the escape that ends its line, and past a letter that JSON spelled as an escape", () => {
+	it("leaves the escape that ends a path's line, and a letter that JSON spelled as an escape", () => {
 		const log = (folder: string) =>
 			JSON.stringify({ log: `${folder}\n${String.raw`matched \d+\s`}` }).replaceAll("é", String.raw`\u00e9`);
 		const nested = (folder: string) => JSON.stringify({ content: log(folder) });
 		const sanitizer = sanitizerFor(PARENT_CHECKOUT);
 		const folder = `${PARENT_CHECKOUT.root}\\café\\src\\`;
-		expect(sanitizer.sanitizeText(log(folder))).toBe(log("/workspace/café/src/"));
-		expect(sanitizer.sanitizeText(nested(folder))).toBe(nested("/workspace/café/src/"));
+		expect(sanitizer.sanitizeText(log(folder))).toBe(log("/workspace\\café\\src\\"));
+		expect(sanitizer.sanitizeText(nested(folder))).toBe(nested("/workspace\\café\\src\\"));
 	});
 
 	it("redacts a workspace that is the network share, on its own and in a path", () => {
 		const { root } = SHARE_ITSELF;
 		const received = receivedFromJson(sanitizerFor(SHARE_ITSELF), { root, path: String.raw`${root}\src\a.ts` });
 		for (const [where, value] of Object.entries(received)) {
-			expect(value, where).toEqual({ root: "/workspace", path: "/workspace/src/a.ts" });
+			expect(value, where).toEqual({ root: "/workspace", path: String.raw`/workspace\src\a.ts` });
 		}
 	});
 
-	it("redacts a path on a workspace that is a drive, also directly after another escape", () => {
-		const log = (path: string) => ({ log: `built\n${path}\nnext "quoted"` });
-		const received = receivedFromJson(sanitizerFor(DRIVE), log(String.raw`D:\src\a.ts`));
+	it("leaves text as it is when the workspace is a drive", () => {
+		const result = { log: `built\n${String.raw`D:\src\a.ts`}\nnext "quoted"` };
+		const received = receivedFromJson(sanitizerFor(DRIVE), result);
 		for (const [where, value] of Object.entries(received)) {
-			expect(value, where).toEqual(log("/workspace/src/a.ts"));
+			expect(value, where).toEqual(result);
 		}
 	});
 
-	it("redacts each root of a line by its own escaping", () => {
+	it("leaves each path of a line its own escaping", () => {
 		const sanitizer = sanitizerFor({
 			...PARENT_CHECKOUT,
 			options: { ...PARENT_CHECKOUT.options, additionalRedactedPaths: [SHARE_ITSELF.root, WORKTREES] },
 		});
 		const plain = String.raw`${WORKTREES}\w2\src`;
 		const escapedTwice = String.raw`${SHARE_ITSELF.root}\src`.replaceAll("\\", String.raw`\\\\`);
-		expect(sanitizer.sanitizeText(`${plain} ${escapedTwice}`)).toBe("/workspace/w2/src /workspace/src");
-		expect(sanitizer.sanitizeText(`${escapedTwice} ${plain}`)).toBe("/workspace/src /workspace/w2/src");
+		expect(sanitizer.sanitizeText(`${plain} ${escapedTwice}`)).toBe(String.raw`/workspace\w2\src /workspace\\\\src`);
+		expect(sanitizer.sanitizeText(`${escapedTwice} ${plain}`)).toBe(String.raw`/workspace\\\\src /workspace\w2\src`);
 	});
 
 	it("leaves a sibling directory whose name starts with the parent checkout's", () => {

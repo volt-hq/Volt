@@ -858,7 +858,16 @@ Pairing snapshots either an explicit agent-tool/capability selection or one immu
 
 Every frame a remote stream writes passes through that stream's redactor once, at the send; nothing reaches the stream around it. The redactor normalizes remote-meaningful workspace paths and keeps generic host paths intact:
 
-- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root. In text, a root is recognized by its names, with any run of slashes and backslashes between them.
+- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root.
+- In text, a root is found however the text spells it, plain or in JSON nested to any depth:
+  - with any run of slashes between its names, each escaped or not (`\/`), and on Windows any run of slashes and backslashes;
+  - with composed or decomposed letters, and on Windows in upper or lower case;
+  - with a shell's backslashes and quotes (`/Users/bob/My\ Project`, `/Users/bob/"My Project"`), as `\u` escapes, or percent-encoded, as in a `file:` link;
+  - through `.` and `..`, before and between its names;
+  - on Windows also as Git Bash, WSL and Cygwin name its drive (`/c/`, `/mnt/c/`, `/cygdrive/c/`), and without its drive or share when the host process runs there.
+- In text, only the root is replaced, from its first to its last character, with any folder that a `..` leaves again. What follows stays as the host wrote it, `.` and `..` included: `/workspace\src\a.ts` from a Windows host.
+- A field that is one path is resolved, `.` and `..` included, below whichever root holds it, and is sent with forward slashes. A field that holds more than one path is handled as text.
+- A root without folder names, `/` or a whole Windows drive such as `D:\`, is replaced in path fields only: text that names a path on it stays as it is.
 - A multi-stream host applies this mapping independently per stream; sibling workspace paths are not rewritten to `/workspace` unless they are the selected workspace for that stream.
 - Host-local paths outside the workspace are left unchanged; Volt does not emit a generic placeholder for them.
 - Export paths are redacted when recognized with `[redacted export path]`.

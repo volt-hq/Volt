@@ -1,5 +1,5 @@
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { REMOTE_CAPABILITIES } from "@hansjm10/volt-protocol";
 import { describe, expect, it } from "vitest";
 import { remoteProfile } from "../src/core/protocol/profiles.ts";
@@ -91,7 +91,7 @@ describe("worktree sanitizer additionalRedactedPaths", () => {
 			seq: 1,
 			items: [{ type: "notice", level: "info", message: `created ${join(WORKTREES_ROOT, "pending")}` }],
 		});
-		expect(notice).toMatchObject({ items: [{ type: "notice", message: "created /workspace/pending" }] });
+		expect(notice).toMatchObject({ items: [{ type: "notice", message: `created /workspace${sep}pending` }] });
 		expect(JSON.stringify(notice)).not.toContain(FIXTURE_ROOT);
 	});
 
@@ -122,10 +122,10 @@ describe("worktree sanitizer additionalRedactedPaths", () => {
 			context.skip("path comparison is case-sensitive outside Windows");
 		}
 		const sanitized = sanitize({ text: `see ${PARENT_PATH.toUpperCase()}\\src\\index.ts for details` }, OPTIONS);
-		expect(sanitized.text).toBe("see /workspace/src/index.ts for details");
+		expect(sanitized.text).toBe("see /workspace\\src\\index.ts for details");
 	});
 
-	it("keeps a literal POSIX backslash after a redacted root, and redacts a root spelled with one", (context) => {
+	it("keeps a literal POSIX backslash after a redacted root, and a path that has one for a separator", (context) => {
 		if (process.platform === "win32") {
 			context.skip("backslashes are path separators on Windows");
 		}
@@ -134,8 +134,8 @@ describe("worktree sanitizer additionalRedactedPaths", () => {
 
 		const separatorIndex = PARENT_PATH.lastIndexOf("/");
 		const literalBackslashPath = `${PARENT_PATH.slice(0, separatorIndex)}\\${PARENT_PATH.slice(separatorIndex + 1)}`;
-		const sanitizedRoot = sanitize({ text: literalBackslashPath }, OPTIONS);
-		expect(sanitizedRoot.text).toBe("/workspace");
+		const sanitizedPath = sanitize({ text: literalBackslashPath }, OPTIONS);
+		expect(sanitizedPath.text).toBe(literalBackslashPath);
 	});
 
 	it("redacts NFC and NFD normalization variants of the additional roots", () => {
@@ -156,6 +156,6 @@ describe("worktree sanitizer additionalRedactedPaths", () => {
 
 	it("keeps paths under an additional root pointing at /workspace subpaths", () => {
 		const sanitized = sanitize({ text: `see ${join(PARENT_PATH, "README.md")} for details` }, OPTIONS);
-		expect(sanitized.text).toBe("see /workspace/README.md for details");
+		expect(sanitized.text).toBe(`see /workspace${sep}README.md for details`);
 	});
 });

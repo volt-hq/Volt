@@ -69,7 +69,11 @@ import {
 	RPC_ACTIVE_TOOL_ARGS_MAX_SERIALIZED_BYTES,
 	WORK_CHECKPOINT_MAX_SERIALIZED_BYTES,
 } from "@hansjm10/volt-protocol";
-import { createIrohRemoteProjectionSanitizer, type IrohRemoteSanitizerOptions } from "../remote/iroh/sanitizer.ts";
+import {
+	createIrohRemoteProjectionSanitizer,
+	IROH_REMOTE_CUT_MARK,
+	type IrohRemoteSanitizerOptions,
+} from "../remote/iroh/sanitizer.ts";
 import { createReviewFileMetadata } from "../review-target-metadata.ts";
 import { fitPresentation } from "../ui/presentation.ts";
 import { presentationChange } from "../ui/presentation-state.ts";
@@ -710,7 +714,8 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 	 * value, at its end or before more text) losing the start of a root the
 	 * cut left.
 	 */
-	const withoutCutRoots = (text: string): string => (text.includes("…") ? sanitizer.sanitizeCutText(text) : text);
+	const withoutCutRoots = (text: string): string =>
+		IROH_REMOTE_CUT_MARK.test(text) ? sanitizer.sanitizeCutText(text) : text;
 
 	/**
 	 * `value` with each string the host cut losing the start of a root the cut
