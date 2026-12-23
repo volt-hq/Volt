@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+  # Volt Boards builds a part of a stack on the branch of the part below it. Checking only what
+  # goes into main left every part but the first unchecked until the stack was finished.
   pull_request:
-    branches: [main]
+    branches: [main, 'boards/**']
 
 concurrency:
   group: ci-${{ github.ref }}
