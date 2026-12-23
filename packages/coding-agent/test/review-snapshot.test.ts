@@ -1492,6 +1492,47 @@ process.exitCode = result.status ?? 1;
 		expect(existsSync(repository)).toBe(false);
 	});
 
+	it("recognizes a branch missing from the remote when Git is translated", async () => {
+		const { repository } = createStaleBranchFixture("origin");
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		if (!realGit) throw new Error("Unable to locate git executable");
+		const bin = join(repository, "translated-git-bin");
+		mkdirSync(bin);
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+const gitDir = args.find((arg) => arg.startsWith("--git-dir="))?.slice("--git-dir=".length);
+if (args.includes("fetch") && gitDir?.includes("volt-review-branch-")) {
+  process.stderr.write(
+    process.env.LC_ALL === "C"
+      ? "fatal: couldn't find remote ref refs/heads/main\\n"
+      : "Schwerwiegend: Konnte Remote-Referenz refs/heads/main nicht finden.\\n",
+  );
+  process.exit(128);
+}
+const result = spawnSync(${JSON.stringify(realGit)}, args, { cwd: process.cwd(), env: process.env, stdio: "inherit" });
+if (result.error) throw result.error;
+process.exitCode = result.status ?? 1;
+`,
+		);
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+		vi.stubEnv("LC_ALL", "de_DE.UTF-8");
+		try {
+			const message = 'origin has no branch "main". To review against this checkout\'s copy, use refs/heads/main.';
+			expect(await resolveReviewSnapshot({ kind: "branch", base: "main" }, repository, OPTIONS)).toEqual({
+				error: message,
+				remoteError: message,
+			});
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("cancels a remote base fetch and removes the temporary source", async () => {
 		const { repository } = createStaleBranchFixture("origin");
 		const realGit =

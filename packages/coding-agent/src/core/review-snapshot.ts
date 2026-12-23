@@ -953,14 +953,28 @@ async function detectBaseBranch(cwd: string, limits: GitSettings, signal?: Abort
 		if (ref) return ref;
 	}
 	for (const candidate of ["main", "master"]) {
-		if (await resolveBranchBase(candidate, cwd, limits, signal)) return candidate;
+		const resolved = await resolveBranchBase(candidate, cwd, limits, signal);
+		if (resolved && !("error" in resolved)) return candidate;
 	}
 	return undefined;
 }
 
 type ResolvedBranchBase =
 	| (Extract<ReviewBranchBase, { kind: "local" }> & { displayRef: string })
-	| (Extract<ReviewBranchBase, { kind: "remote" }> & { displayRef: string });
+	| (Extract<ReviewBranchBase, { kind: "remote" }> & {
+			displayRef: string;
+			/** The full ref of this checkout's own copy of the branch. It may not exist. */
+			checkoutRef: string;
+	  });
+
+/**
+ * The remote cannot supply the base. Names the full ref of this checkout's copy, if it has one, as the way on. A phone
+ * gets the same text: it holds only names the base branch list already shows.
+ */
+function remoteBaseUnavailable(problem: string, checkoutRef?: string): ReviewSnapshotResolutionError {
+	const error = checkoutRef ? `${problem} To review against this checkout's copy, use ${checkoutRef}.` : problem;
+	return { error, remoteError: error };
+}
 
 async function listConfiguredRemotes(cwd: string, limits: GitSettings, signal?: AbortSignal): Promise<string[]> {
 	const result = await runGit(limits, ["remote"], cwd, commandOptions(limits, signal));
@@ -1028,14 +1042,15 @@ async function resolveStoredBranchBase(
 		return undefined;
 	}
 	const remotes = await listConfiguredRemotes(cwd, limits, signal);
-	return remotes.includes(base.remote)
-		? {
-				kind: "remote",
-				remote: base.remote,
-				remoteRef: base.remoteRef,
-				displayRef: `${base.remote}/${base.remoteRef.slice("refs/heads/".length)}`,
-			}
-		: undefined;
+	if (!remotes.includes(base.remote)) return undefined;
+	const displayRef = `${base.remote}/${base.remoteRef.slice("refs/heads/".length)}`;
+	return {
+		kind: "remote",
+		remote: base.remote,
+		remoteRef: base.remoteRef,
+		displayRef,
+		checkoutRef: `refs/remotes/${displayRef}`,
+	};
 }
 
 async function resolveBranchBase(
@@ -1043,7 +1058,7 @@ async function resolveBranchBase(
 	cwd: string,
 	limits: GitSettings,
 	signal?: AbortSignal,
-): Promise<ResolvedBranchBase | undefined> {
+): Promise<ResolvedBranchBase | ReviewSnapshotResolutionError | undefined> {
 	throwIfResolutionCancelled(signal);
 	const remotes = await listConfiguredRemotes(cwd, limits, signal);
 	const symbolic = await runGit(
@@ -1064,23 +1079,28 @@ async function resolveBranchBase(
 
 	if (fullRef.startsWith("refs/remotes/")) {
 		const remoteBranch = remoteBranchFromTrackingRef(fullRef, remotes);
-		if (remoteBranch) return { kind: "remote", ...remoteBranch, displayRef: base };
+		if (remoteBranch) return { kind: "remote", ...remoteBranch, displayRef: base, checkoutRef: fullRef };
+		return remoteBaseUnavailable(`No remote is configured for "${base}".`, fullRef);
 	}
 
-	for (const remote of remotes) {
-		const prefix = `${remote}/`;
-		if (!base.startsWith(prefix) || base.length === prefix.length) continue;
-		return {
-			kind: "remote",
-			remote,
-			remoteRef: `refs/heads/${base.slice(prefix.length)}`,
-			displayRef: base,
-		};
+	// When Git reads the name as a local branch, it is that branch, even if it also looks like a remote's.
+	const localBranchRef = fullRef.startsWith("refs/heads/") ? fullRef : `refs/heads/${base}`;
+	if (fullRef !== localBranchRef) {
+		for (const remote of remotes) {
+			const prefix = `${remote}/`;
+			if (!base.startsWith(prefix) || base.length === prefix.length) continue;
+			return {
+				kind: "remote",
+				remote,
+				remoteRef: `refs/heads/${base.slice(prefix.length)}`,
+				displayRef: base,
+				checkoutRef: `refs/remotes/${base}`,
+			};
+		}
 	}
 
-	const localBranchRef = `refs/heads/${base}`;
 	if (fullRef === localBranchRef || (await refExists(localBranchRef, cwd, limits, signal))) {
-		const branchName = base;
+		const branchName = localBranchRef.slice("refs/heads/".length);
 		const upstream = await runGit(
 			limits,
 			[
@@ -1101,6 +1121,7 @@ async function resolveBranchBase(
 				remote: upstreamRemote,
 				remoteRef: upstreamRemoteRef,
 				displayRef: upstreamShort || `${upstreamRemote}/${upstreamRemoteRef.slice("refs/heads/".length)}`,
+				checkoutRef: localBranchRef,
 			};
 		}
 
@@ -1119,6 +1140,7 @@ async function resolveBranchBase(
 				remote,
 				remoteRef: `refs/heads/${branchName}`,
 				displayRef: `${remote}/${branchName}`,
+				checkoutRef: localBranchRef,
 			};
 		}
 		return { kind: "local", ref: localBranchRef, displayRef: base };
@@ -1134,7 +1156,13 @@ async function resolveBranchBase(
 			? matchingRemotes[0]
 			: undefined;
 	return remote
-		? { kind: "remote", remote, remoteRef: `refs/heads/${base}`, displayRef: `${remote}/${base}` }
+		? {
+				kind: "remote",
+				remote,
+				remoteRef: `refs/heads/${base}`,
+				displayRef: `${remote}/${base}`,
+				checkoutRef: `refs/remotes/${remote}/${base}`,
+			}
 		: undefined;
 }
 
@@ -1218,6 +1246,7 @@ async function createRemoteBranchSource(
 	root: string,
 	remote: string,
 	remoteRef: string,
+	checkoutRef: string,
 	headCommit: string,
 	limits: GitSettings,
 	signal?: AbortSignal,
@@ -1332,7 +1361,8 @@ async function createRemoteBranchSource(
 			};
 		}
 		const fetch = await fetchIsolatedRemote(
-			source,
+			// Untranslated, so that the answer for a missing branch is recognized below.
+			{ ...source, env: { ...source.env, LC_ALL: "C" } },
 			root,
 			fetchConfig,
 			remote,
@@ -1340,6 +1370,14 @@ async function createRemoteBranchSource(
 			["--no-tags", "--no-write-fetch-head", "--force"],
 			[`+${remoteRef}:refs/review/base`],
 		);
+		if (!fetch.ok && fetch.stderr.includes(`couldn't find remote ref ${remoteRef}`)) {
+			return {
+				error: remoteBaseUnavailable(
+					`${remote} has no branch "${remoteRef.slice("refs/heads/".length)}".`,
+					(await refExists(checkoutRef, root, limits, signal)) ? checkoutRef : undefined,
+				),
+			};
+		}
 		if (!fetch.ok) {
 			return {
 				error: {
@@ -3219,7 +3257,7 @@ async function resolveBranchComparison(
 	const localSource = await createLocalSource(root, limits, options.signal);
 	const headCommit = await requireCanonicalCommit(localSource, "HEAD");
 	if (!headCommit) return { error: "Could not resolve the branch head." };
-	let resolvedBase: ResolvedBranchBase | undefined;
+	let resolvedBase: ResolvedBranchBase | ReviewSnapshotResolutionError | undefined;
 	if ("branchBase" in target) {
 		resolvedBase = target.branchBase
 			? await resolveStoredBranchBase(target.branchBase, root, limits, options.signal)
@@ -3230,6 +3268,7 @@ async function resolveBranchComparison(
 		if (!requestedBase) return { error: "Could not detect a base branch. Use /review branch <base>." };
 		resolvedBase = await resolveBranchBase(requestedBase, root, limits, options.signal);
 		if (!resolvedBase) return { error: `Base branch "${requestedBase}" not found.` };
+		if ("error" in resolvedBase) return resolvedBase;
 	}
 
 	let source = localSource;
@@ -3241,6 +3280,7 @@ async function resolveBranchComparison(
 			root,
 			resolvedBase.remote,
 			resolvedBase.remoteRef,
+			resolvedBase.checkoutRef,
 			headCommit,
 			limits,
 			options.signal,
