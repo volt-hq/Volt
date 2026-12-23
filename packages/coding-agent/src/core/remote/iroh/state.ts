@@ -8,13 +8,18 @@ import {
 	canonicalizePersistedIrohRemoteAllowTools,
 	isIrohRemoteWorkingDirectory,
 	isIrohRemoteWorktreeId,
-	normalizeIrohRemoteAllowTools,
 } from "./protocol.ts";
 
 export interface IrohRemoteWorkspace {
 	name: string;
 	path: string;
-	allowedTools?: string;
+	/**
+	 * Conversations phones open in this workspace get no tools. Only a stored
+	 * record that still had a tool list of its own sets it, so that dropping
+	 * the list never widens access; only removing the workspace and adding it
+	 * again clears it.
+	 */
+	toolsBlocked?: true;
 	/**
 	 * Local to this host (D17): a sensitive directory a TUI registered without
 	 * sharing it. Paired devices neither see nor reach it unless their grant
@@ -329,13 +334,15 @@ function parseIrohRemoteWorkspaceGeneration(value: unknown): IrohRemoteWorkspace
 
 export function parseIrohRemoteWorkspace(value: unknown): IrohRemoteWorkspace {
 	const workspace = expectRecord(value, "Iroh remote workspace");
-	const allowedTools = expectOptionalAllowTools(workspace.allowedTools, "workspace allowedTools");
+	const toolsBlocked =
+		workspace.toolsBlocked === undefined ? false : expectBoolean(workspace.toolsBlocked, "workspace toolsBlocked");
 	const localOnly =
 		workspace.localOnly === undefined ? false : expectBoolean(workspace.localOnly, "workspace localOnly");
 	return {
 		name: expectString(workspace.name, "workspace name"),
 		path: expectString(workspace.path, "workspace path"),
-		allowedTools: allowedTools === undefined ? undefined : normalizeIrohRemoteAllowTools(allowedTools),
+		// A list that is still there blocks, whatever its value: dropping it must not widen access.
+		...(toolsBlocked || workspace.allowedTools !== undefined ? { toolsBlocked: true } : {}),
 		...(localOnly ? { localOnly: true } : {}),
 	};
 }

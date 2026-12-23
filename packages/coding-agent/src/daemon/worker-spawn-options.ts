@@ -127,7 +127,11 @@ export function checkWorkerSpawnOptions(
 export type WorkerCompatibility =
 	| {
 			readonly origin: "phone";
-			readonly toolPolicy: { readonly tools: readonly string[]; readonly allowUnlistedExtensionTools: boolean };
+			readonly toolPolicy: {
+				readonly tools: readonly string[];
+				readonly allowUnlistedExtensionTools: boolean;
+				readonly denyTools?: readonly string[];
+			};
 			readonly projectTrusted: boolean;
 			readonly profile?: string;
 	  }
@@ -192,6 +196,7 @@ export function workerCompatibilityKey(
 					toolPolicy: {
 						tools: [...spec.toolPolicy.tools].sort(),
 						allowUnlistedExtensionTools: spec.toolPolicy.allowUnlistedExtensionTools,
+						denyTools: [...(spec.toolPolicy.denyTools ?? [])].sort(),
 					},
 					projectTrusted: spec.projectTrusted,
 					profile: spec.profile ?? null,

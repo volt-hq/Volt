@@ -32,6 +32,7 @@ import {
 	settingValueProblem,
 } from "./extensions/settings.ts";
 import type { ToolDefinition } from "./extensions/types.ts";
+import type { InferenceAccounting } from "./inference-accounting.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { formatSchemaError } from "./protocol/schema-errors.ts";
 import {
@@ -76,6 +77,7 @@ import {
 	type ReviewObservedCoverage,
 	ReviewRunCoverage,
 } from "./review-tools.ts";
+import type { ReviewUsageAttempt, ReviewUsageCollector } from "./review-usage.ts";
 
 /** An engine's name within its extension. */
 export const REVIEW_ENGINE_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
@@ -85,6 +87,17 @@ export const EXTENSION_REVIEW_ENGINES_MAX = 8;
 
 /** Most characters of an engine's label, description, and cost note. */
 const ENGINE_TEXT_MAX_CHARS = 500;
+
+/**
+ * The accounting pass each phase of an engine's own sessions is recorded as. Pass 1 is the host's own, over the
+ * earlier findings the engine left. The sessions of one phase share a pass, so however many an engine runs, the
+ * record keeps one row per phase, model, and service tier, far below the 1,024 it can hold.
+ */
+const ENGINE_PASS_IDS: Readonly<Record<ReviewUsageAttempt["phase"], number>> = {
+	discovery: 2,
+	verification: 3,
+	presentation: 4,
+};
 
 const TARGET_KINDS: readonly ReviewTarget["kind"][] = ["uncommitted", "branch", "branch_uncommitted", "pr", "commit"];
 
@@ -467,6 +480,15 @@ export interface ReviewEngineContext {
 	readonly modelRegistry: ModelRegistry;
 	/** The conversation's current model when the review started, if it has one: an engine may prefer its provider. */
 	readonly model: Model<Api> | undefined;
+	/**
+	 * Where a model session the engine starts reports what it used: pass it to
+	 * `createAgentSession({ inferenceAccounting })`. `phase` is `discovery` for reviewers and for clustering their
+	 * claims, `verification` for verifiers, and `presentation` for a session that only words the result; another one
+	 * throws. Reporting every session is the engine's duty: the host cannot see one it is not told of, and once any
+	 * reported, the run's record gives their sum, with the host's own pass, as the review's complete total. Every
+	 * request counts as a turn, a session's compactions included.
+	 */
+	inferenceAccounting(phase: ReviewUsageAttempt["phase"]): InferenceAccounting;
 	/** Whether the project is trusted, so project-local settings apply. */
 	isProjectTrusted(): boolean;
 	/** Fine-grained progress and detail (UI data), which clients see live. */
@@ -559,6 +581,8 @@ export interface ReviewEngineRunOptions {
 	target: ReviewTarget;
 	controls: ReviewRunControls;
 	cwd: string;
+	/** The run's accounting, which the engine's own sessions report to. */
+	accounting: ReviewUsageCollector;
 	/** The findings the earlier run this review follows left open. */
 	previousFindings?: readonly ReviewFinding[];
 	/** The fingerprints of the findings that run dismissed: they are not reported again. */
@@ -626,6 +650,7 @@ export class ReviewEngineRun {
 	private readonly target: ReviewTarget;
 	private readonly controls: ReviewRunControls;
 	private readonly cwd: string;
+	private readonly accounting: ReviewUsageCollector;
 	private readonly previousFindings: readonly ReviewFinding[];
 	private readonly suppressedFingerprints: ReadonlySet<string>;
 	private readonly followUps: boolean;
@@ -647,6 +672,7 @@ export class ReviewEngineRun {
 		this.target = options.target;
 		this.controls = controlsWithDefaults(options.controls);
 		this.cwd = options.cwd;
+		this.accounting = options.accounting;
 		this.previousFindings = structuredClone(options.previousFindings ?? []);
 		this.suppressedFingerprints = new Set(options.suppressedFingerprints);
 		this.followUps = options.followUps === true;
@@ -760,6 +786,7 @@ export class ReviewEngineRun {
 					includeOptional: controls.includeOptional,
 				},
 			}),
+			inferenceAccounting: (phase) => this.inferenceAccounting(phase),
 			changedFiles: () => this.changedFiles(),
 			pass: () => this.pass(),
 			hasTextFile: async (path, side) => {
@@ -774,6 +801,18 @@ export class ReviewEngineRun {
 			checkout: () => this.checkout(channels.signal),
 		};
 		return Object.freeze(context);
+	}
+
+	private inferenceAccounting(phase: ReviewUsageAttempt["phase"]): InferenceAccounting {
+		this.assertLive();
+		if (!Object.hasOwn(ENGINE_PASS_IDS, phase)) {
+			throw new Error(
+				`Unknown review accounting phase ${JSON.stringify(phase)}: use ${Object.keys(ENGINE_PASS_IDS).join(", ")}`,
+			);
+		}
+		const passId = ENGINE_PASS_IDS[phase];
+		return (model) =>
+			this.accounting.start({ passId, phase, purpose: "findings", round: 1, attempt: 1, kind: "turn" }, model);
 	}
 
 	private async checkout(signal: AbortSignal): Promise<ReviewEngineCheckout> {

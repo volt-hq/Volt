@@ -140,6 +140,14 @@ test("the CLI diffs without rename detection and writes GitHub step outputs", (t
 	assert.notEqual(run().status, 0);
 });
 
+test("CI looks for a pull request's changeset against the base the run checked out", () => {
+	const { steps } = workflow.jobs["build-check"];
+	assert.equal(steps.find((step) => step.uses?.startsWith("actions/checkout@")).with["fetch-depth"], 2);
+	const required = steps.find((step) => step.name === "Require changesets for product changes");
+	assert.equal(required.if, "github.event_name == 'pull_request'");
+	assert.equal(required.run, "node scripts/check-changesets.mjs --require --base HEAD^1");
+});
+
 test("CI gates each job on its area and pushes to main select every area", () => {
 	const changes = workflow.jobs.changes;
 	assert.deepEqual(

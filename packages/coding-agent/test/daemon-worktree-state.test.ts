@@ -345,7 +345,7 @@ describe("worktree state manager operations", () => {
 describe("stream authorization freshness", () => {
 	it("invalidates an unchanged client grant when its workspace registration is removed or changed", async () => {
 		const rpcGrant = createIrohRemotePresetAccess("full").rpcGrant;
-		const workspace = { name: "ws", path: "/tmp/ws", allowedTools: "read" };
+		const workspace = { name: "ws", path: "/tmp/ws" };
 		const authorization: IrohRemoteClientAuthorizationSuccess = {
 			ok: true,
 			allowTools: "read",
@@ -385,7 +385,6 @@ describe("stream authorization freshness", () => {
 		await expect(manager.isAuthorizationCurrent(firstReplacementAuthorization)).resolves.toBe(true);
 
 		await manager.upsertWorkspace(workspace);
-		await manager.upsertWorkspace({ ...workspace, allowedTools: " read " });
 		expect((await manager.getState()).workspaceGenerationCounter).toBe(1);
 		await manager.upsertWorkspace({ ...workspace, path: "/tmp/replacement" });
 		await expect(manager.isAuthorizationCurrent(firstReplacementAuthorization)).resolves.toBe(false);

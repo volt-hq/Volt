@@ -432,7 +432,10 @@ const STATUS_RESULT: Extract<ControlResponse, { type: "status_result" }> = {
 	phoneConnections: 1,
 	remoteTransport: { state: "ready", wrapperVersion: "1.1.1-volt.2" },
 	relayCredential: { state: "subscription_inactive", expiresAt: 2_000, nextRefreshAt: 3_000 },
-	workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: ["read", "bash"] }],
+	workspaces: [
+		{ name: "volt", path: "/tmp/volt" },
+		{ name: "blocked", path: "/tmp/blocked", toolsBlocked: true },
+	],
 	clients: [
 		{
 			clientNodeId: "n-1",
@@ -447,7 +450,11 @@ const STATUS_RESULT: Extract<ControlResponse, { type: "status_result" }> = {
 	revokedClients: [
 		{ clientNodeId: "n-2", label: "old phone", pairedAtMs: 1, lastSeenAtMs: 2, revokedAtMs: 3, rpcGrant: RPC_GRANT },
 	],
-	remotePolicy: { allowTools: ["read", "bash"], detachedRuntimeTtlMs: 1_800_000 },
+	remotePolicy: {
+		denyTools: ["bash", "deploy"],
+		toolsBlockedBy: ["profiles.away.remote.allowTools"],
+		detachedRuntimeTtlMs: 1_800_000,
+	},
 	keepAwake: { enabled: true, state: "active", method: "caffeinate" },
 	workers: [
 		{
@@ -573,7 +580,12 @@ const INVALID_RESPONSES: { [K in ControlResponse["type"]]?: Array<Record<string,
 		{ remoteTransport: { state: "unavailable", reasonCode: "secret" } },
 		{ keepAwake: undefined },
 		{ revokedClients: undefined },
+		{ workspaces: [{ name: "volt", path: "/tmp/volt", allowedTools: ["read"] }] },
+		{ workspaces: [{ name: "volt", path: "/tmp/volt", toolsBlocked: false }] },
 		{ remotePolicy: undefined },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, allowTools: ["read"] } },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, denyTools: undefined } },
+		{ remotePolicy: { ...STATUS_RESULT.remotePolicy, toolsBlockedBy: undefined } },
 		{ capabilities: ["pair_cancel"] },
 		{ environment: { source: "magic" } },
 		{ leases: [] },
@@ -749,6 +761,23 @@ describe("daemon control contract", () => {
 
 	it("accepts every event type and rejects mutated events", () => {
 		checkFamily(EVENTS, INVALID_EVENTS, (value) => ControlValidators.event.Check(value), { correlated: false });
+	});
+
+	it("spawns a phone's worker with the tool names its policy denies, however many", () => {
+		const { spec } = EVENTS.worker_open;
+		if (spec.origin !== "phone") throw new Error("expected a phone's spawn");
+		const denying = (denyTools: unknown) => ({
+			type: "worker_open",
+			spec: { ...spec, toolPolicy: { ...spec.toolPolicy, denyTools } },
+		});
+		for (const denyTools of [[], ["deploy", "publish"], Array.from({ length: 300 }, (_, i) => `tool-${i}`)]) {
+			const decoded = roundTrip(denying(denyTools));
+			expect(decoded).toEqual(denying(denyTools));
+			expect(ControlValidators.event.Check(decoded), `${denyTools.length} names`).toBe(true);
+		}
+		for (const denyTools of ["deploy", ["deploy", 1]]) {
+			expect(ControlValidators.event.Check(roundTrip(denying(denyTools))), JSON.stringify(denyTools)).toBe(false);
+		}
 	});
 
 	it("offers a worker a TUI's stream without a phone's identity, and spawns a TUI's worker with its options", () => {
@@ -1199,7 +1228,9 @@ describe("Iroh remote hello admission", () => {
 			return result.error instanceof IrohRemoteHandshakeError ? result.error.outcome : undefined;
 		};
 		expect(outcomeOf({ ...base, type: "wrong", conversation: { target: "last" } })).toBeUndefined();
-		expect(outcomeOf({ ...base, protocol: "volt-rpc/0", conversation: { target: "last" } })).toBeUndefined();
+		expect(outcomeOf({ ...base, protocol: "volt-rpc/0", conversation: { target: "last" } })).toBe(
+			"protocol_mismatch",
+		);
 		expect(outcomeOf({ ...base, workspace: "bad\nworkspace", conversation: { target: "last" } })).toBe(
 			"invalid_workspace",
 		);

@@ -3,8 +3,10 @@ name: CI
 on:
   push:
     branches: [main]
+  # Volt Boards builds a part of a stack on the branch of the part below it. Checking only what
+  # goes into main left every part but the first unchecked until the stack was finished.
   pull_request:
-    branches: [main]
+    branches: [main, 'boards/**']
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -83,6 +85,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - name: Setup Node.js
@@ -121,11 +124,9 @@ jobs:
 
       - name: Require changesets for product changes
         if: github.event_name == 'pull_request'
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: |
-          git fetch --depth=1 origin "refs/heads/${BASE_REF}"
-          node scripts/check-changesets.mjs --require --base FETCH_HEAD
+        # The first parent of GitHub's merge commit is the base this run checked out. The base
+        # branch may have moved since, and its new changes are not this pull request's.
+        run: node scripts/check-changesets.mjs --require --base HEAD^1
 
       - name: Test other suites
         run: |

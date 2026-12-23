@@ -70,6 +70,7 @@ import {
 } from "./paths.ts";
 import { type PidfileContents, readPidfile, VOLTD_EXIT_STARTUP_CONTENDED } from "./pidfile.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "./process-identity.ts";
+import { describeBlockedWorkspace, describeLeftoverRemoteAllowTools } from "./remote-tool-status.ts";
 import { resolveWorktreeCleanupPolicy, VoltdStateStore } from "./state.ts";
 import { TuiConversations } from "./tui-conversations.ts";
 import { waitForWorkerGate } from "./worker-gate.ts";
@@ -162,6 +163,12 @@ export interface VoltdRuntimeServices {
 	stateManager: IrohRemoteHostStateManager;
 	/** Global policy and the last durably saved active client set. */
 	readonly lanDiscoveryActive: boolean;
+	/** What the global settings take away from conversations a phone opens, as read when the daemon started. */
+	readonly remoteToolPolicy: {
+		readonly denyTools: string[];
+		/** Paths of leftover `remote.allowTools` settings; any of them leaves those conversations no tools. */
+		readonly toolsBlockedBy: string[];
+	};
 	changes: ChangeAssociationService;
 	auditLogger: IrohRemoteAuditLogger;
 	controlServer: ControlServer;
@@ -373,13 +380,17 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		return finishBeforeServing(1);
 	}
 	const remoteSettings = settingsManager.getRemoteSettings() as Record<string, unknown>;
-	const configuredAllowTools = remoteSettings.allowTools;
-	if (
-		configuredAllowTools !== undefined &&
-		(!Array.isArray(configuredAllowTools) || configuredAllowTools.some((tool) => typeof tool !== "string"))
-	) {
-		log("error", "invalid remote.allowTools setting: expected an array of tool names");
+	// Not from `remoteSettings`, which merges the active profile: a profile must not lift a denial.
+	const configuredDenyTools = settingsManager.getRemoteDenyTools();
+	const denyTools = configuredDenyTools === undefined ? [] : parseToolNames(configuredDenyTools);
+	if (denyTools === undefined) {
+		log("error", "invalid remote.denyTools setting: expected an array of tool names");
 		return finishBeforeServing(1);
+	}
+	const remoteToolPolicy = { denyTools, toolsBlockedBy: settingsManager.getLeftoverRemoteAllowTools() };
+	for (const path of remoteToolPolicy.toolsBlockedBy) log("warn", describeLeftoverRemoteAllowTools(path));
+	for (const workspace of state.state.workspaces) {
+		if (workspace.toolsBlocked === true) log("warn", describeBlockedWorkspace(workspace.name));
 	}
 	if (remoteSettings.pullRequestDiscovery !== undefined && typeof remoteSettings.pullRequestDiscovery !== "boolean") {
 		log("error", "invalid remote.pullRequestDiscovery setting: expected a boolean");
@@ -391,17 +402,11 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	}
 	const lanDiscoveryEnabled = remoteSettings.lanDiscovery !== false && process.env.VOLT_DISABLE_LAN_DISCOVERY !== "1";
 	let paired = state.state.clients.length > 0;
-	const allowTools =
-		configuredAllowTools === undefined
-			? null
-			: Array.from(
-					new Set((configuredAllowTools as string[]).map((tool) => tool.trim()).filter((tool) => tool.length > 0)),
-				);
-	state.updateSettings({ allowTools });
+	// Written back at every start, so a setting the daemon no longer keeps leaves the file.
 	try {
 		await state.flush();
 	} catch (error) {
-		log("error", `failed to persist remote policy: ${error instanceof Error ? error.message : String(error)}`);
+		log("error", `failed to persist state: ${error instanceof Error ? error.message : String(error)}`);
 		return finishBeforeServing(1);
 	}
 
@@ -751,14 +756,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					name: workspace.name,
 					path: workspace.path,
 					...(workspace.localOnly === true ? { localOnly: true as const } : {}),
-					...(workspace.allowedTools === undefined
-						? {}
-						: {
-								allowedTools: workspace.allowedTools
-									.split(",")
-									.map((tool) => tool.trim())
-									.filter((tool) => tool.length > 0),
-							}),
+					...(workspace.toolsBlocked === true ? { toolsBlocked: true as const } : {}),
 				}));
 				let phoneConnections = 0;
 				let relayCredential: ControlRelayCredentialStatus | undefined;
@@ -790,7 +788,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					clients: toClientStatuses(),
 					revokedClients: toRevokedClientStatuses(),
 					remotePolicy: {
-						allowTools: state.state.settings.allowTools,
+						...remoteToolPolicy,
 						detachedRuntimeTtlMs: state.state.settings.detachedRuntimeTtlMs,
 					},
 					keepAwake: keepAwake.status,
@@ -829,7 +827,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 						?.generation;
 				const previousGeneration = generationOf();
 				// An explicit registration shares the workspace, a local-only one included (D17).
-				await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, undefined, "shared");
+				await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, "shared");
 				// A replace fences the old authority: its workers retire before the replace is reported (W4).
 				if (previousGeneration !== undefined && generationOf() !== previousGeneration) {
 					await workers.fenceWorkspace(request.name);
@@ -1218,6 +1216,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 		get lanDiscoveryActive() {
 			return lanDiscoveryEnabled && paired;
 		},
+		remoteToolPolicy,
 		changes,
 		auditLogger,
 		controlServer,
@@ -1315,6 +1314,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	await scratchSweep;
 	processLifecycle.removeShutdownSignalHandler(onSignal);
 	return code;
+}
+
+/** The names of a tool list setting, trimmed, without empties or duplicates; undefined unless it is an array of strings. */
+function parseToolNames(value: unknown): string[] | undefined {
+	if (!Array.isArray(value) || !value.every((tool): tool is string => typeof tool === "string")) return undefined;
+	return Array.from(new Set(value.map((tool) => tool.trim()).filter((tool) => tool.length > 0)));
 }
 
 function isErrnoException(error: unknown): error is NodeJS.ErrnoException {

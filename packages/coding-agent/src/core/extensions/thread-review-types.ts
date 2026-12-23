@@ -53,6 +53,8 @@ export type ReviewAction =
 			systemPrompt: string;
 			agentsFiles: Array<{ path: string; content: string }>;
 			pass?: number;
+			/** The phase the session's usage is accounted as; the host makes the accounting. */
+			phase?: Parameters<ReviewEngineContext["inferenceAccounting"]>[0];
 			tools: ReviewTool[];
 			bash: boolean;
 	  }

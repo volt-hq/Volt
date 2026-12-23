@@ -21,6 +21,7 @@ import {
 	differingSpawnOnlyOptions,
 	normalizeWorkerAgentConfig,
 	splitWorkerEnvironment,
+	type WorkerCompatibility,
 	workerCompatibilityKey,
 } from "../src/daemon/worker-spawn-options.ts";
 import { spawnProcessSync } from "../src/utils/child-process.ts";
@@ -226,6 +227,26 @@ describe("TUI spawn options", () => {
 		expect(workerCompatibilityKey({ ...phone, projectTrusted: true }, undefined)).not.toBe(
 			workerCompatibilityKey(phone, undefined),
 		);
+	});
+
+	it("keys a phone's worker by the tool names its policy denies, in any order", () => {
+		const keyDenying = (denyTools?: string[]) => {
+			const compatibility: WorkerCompatibility = {
+				origin: "phone",
+				toolPolicy: {
+					tools: ["read"],
+					allowUnlistedExtensionTools: true,
+					...(denyTools === undefined ? {} : { denyTools }),
+				},
+				projectTrusted: true,
+			};
+			return workerCompatibilityKey(compatibility, undefined);
+		};
+		const key = keyDenying(["deploy", "publish"]);
+		expect(keyDenying(["publish", "deploy"])).toBe(key);
+		expect(keyDenying(["deploy"])).not.toBe(key);
+		expect(keyDenying()).not.toBe(key);
+		expect(keyDenying([])).toBe(keyDenying());
 	});
 
 	it("names the spawn-only options a live worker does not share", () => {
