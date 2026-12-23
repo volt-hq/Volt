@@ -14,7 +14,9 @@
  * id before the chat is written and links the chat before the client hears
  * of it, and every later open moves the client to the linked chat. A chat an
  * earlier open wrote but never linked is written again, unless a client has
- * since prompted in it: that chat is linked as it is.
+ * since prompted in it: that chat is linked as it is. A linked chat that
+ * became unavailable is replaced only by an open that names it: its keeper
+ * swaps the link for a new reservation, and the old chat is left as it is.
  */
 
 import { canonicalizePath, resolvePath } from "../../utils/paths.ts";
@@ -137,7 +139,8 @@ export type ReviewFindingsChatSlot =
  * daemon), which lets one open of each at a time hold its reservation.
  */
 export interface ReviewFindingsChatService {
-	open(run: ReviewFindingsChatRun): Promise<ReviewFindingsChatSlot>;
+	/** The run's chat; one linked to the conversation `replaces` is reserved anew, and any other is as it is. */
+	open(run: ReviewFindingsChatRun, replaces?: string): Promise<ReviewFindingsChatSlot>;
 }
 
 /** How an open of a findings chat ended: the client moved to it (or was on it), it was cancelled, or it is gone. */
@@ -164,15 +167,19 @@ function canonicalCwd(cwd: string): string {
 	return canonicalizePath(resolvePath(cwd));
 }
 
-/** The chat's slot once no other open holds it; a reservation the caller can no longer use is released. */
+/**
+ * The chat's slot once no other open holds it, reserved anew while it is linked to the conversation `replaces`; a
+ * reservation the caller can no longer use is released.
+ */
 async function openFindingsChatSlot(
 	chats: ReviewFindingsChatService,
 	run: ReviewFindingsChatRun,
+	replaces: string | undefined,
 	assertCurrent: (() => void) | undefined,
 ): Promise<Exclude<ReviewFindingsChatSlot, { state: "busy" }>> {
 	const deadline = Date.now() + FINDINGS_CHAT_BUSY_WAIT_MS;
 	for (;;) {
-		const slot = await chats.open(run);
+		const slot = await chats.open(run, replaces);
 		if (slot.state !== "busy") {
 			try {
 				assertCurrent?.();
@@ -268,13 +275,16 @@ async function openLinkedFindingsChat(
  * log `sessionManager` reads, is the canonical source or a handoff alias: move the client to the chat its keeper
  * `chats` linked, or create the chat as a review fix of every finding under the reservation `chats` gives, link it,
  * and move the client there. A linked chat is reopened as it is: never seeded again, and no turn starts. One that was
- * deleted, or is no longer a log of the source's directory, is unavailable and is never replaced. What an earlier
- * open that never linked its chat left behind is discarded before the chat is written again, unless a client has
- * since prompted in it: that log is linked as the chat and opened as a linked one.
+ * deleted, or is no longer a log of the source's directory, is unavailable, and is replaced only when it is the
+ * conversation `replaces`: `chats` swaps the link for a new reservation while it still names that conversation, and
+ * the old chat is left as it is. What an earlier open that never linked its chat left behind is discarded before the
+ * chat is written again, unless a client has since prompted in it: that log is linked as the chat and opened as a
+ * linked one.
  */
 export async function openReviewFindingsChat(
 	target: { readonly host: ConversationHost; readonly client: HostClient; readonly sessionManager: SessionManager },
 	runId: string,
+	replaces: string | undefined,
 	chats: ReviewFindingsChatService,
 	assertCurrent?: () => void,
 ): Promise<ReviewFindingsChatOpened> {
@@ -292,13 +302,17 @@ export async function openReviewFindingsChat(
 	assertCurrent?.();
 	if (!record) throw new Error(`Unknown durable review run: ${runId}`);
 	if (!record.result) throw new Error(`Review run has no findings result: ${runId}`);
-	const slot = await openFindingsChatSlot(
-		chats,
-		{ runId, source: { sessionId: source.sessionId, sessionGeneration: source.sessionGeneration } },
-		assertCurrent,
-	);
+	const run = { runId, source: { sessionId: source.sessionId, sessionGeneration: source.sessionGeneration } };
+	const openLinked = (chat: ReviewSessionIdentity) =>
+		openLinkedFindingsChat(target, store, source, { ...store, ...chat }, assertCurrent);
+	let slot = await openFindingsChatSlot(chats, run, undefined, assertCurrent);
 	if (slot.state === "linked") {
-		return await openLinkedFindingsChat(target, store, source, { ...store, ...slot.chat }, assertCurrent);
+		const opened = await openLinked(slot.chat);
+		if (opened.kind !== "unavailable" || opened.sessionId !== replaces) return opened;
+		assertCurrent?.();
+		slot = await openFindingsChatSlot(chats, run, replaces, assertCurrent);
+		// Another open replaced the chat first: that one is the device's chat now.
+		if (slot.state === "linked") return await openLinked(slot.chat);
 	}
 	let linked = false;
 	try {
@@ -307,7 +321,7 @@ export async function openReviewFindingsChat(
 		if (kept) {
 			await slot.commit(kept.sessionGeneration);
 			linked = true;
-			return await openLinkedFindingsChat(target, store, source, kept, assertCurrent);
+			return await openLinked(kept);
 		}
 		const handoff = createReviewFixHandoff(record, undefined);
 		const opened = await openNewSession(host, client, {
