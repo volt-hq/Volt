@@ -25,9 +25,20 @@ import { createIrohRemoteProjectionSanitizer as createReferenceSanitizer } from 
 const TEXT_RUNS = 1_500;
 const VALUE_RUNS = 600;
 
-/** Every spelling of a root text may hold: as resolved, NFC and NFD, with forward slashes, and with a trailing part. */
+/**
+ * Every spelling of a root text may hold: as resolved, NFC and NFD, with forward slashes, as JSON escapes it once and
+ * twice, and with a trailing part.
+ */
 function spellings(root: string): string[] {
-	const forms = [root, root.normalize("NFC"), root.normalize("NFD"), root.split(sep).join("/")];
+	const escaped = JSON.stringify(root).slice(1, -1);
+	const forms = [
+		root,
+		root.normalize("NFC"),
+		root.normalize("NFD"),
+		root.split(sep).join("/"),
+		escaped,
+		JSON.stringify(escaped).slice(1, -1),
+	];
 	return [
 		...new Set(
 			forms.flatMap((form) => [form, `${form}/src/a.ts`, `${form}-old`, `${form}\\b.ts`, form.slice(0, -2)]),

@@ -293,3 +293,12 @@ export function stripTerminalControls(text: string, options: { showControlString
 	);
 	return result.replace(STRIPPED_CHARACTERS, "");
 }
+
+/**
+ * The output of work as plain text: carriage returns end lines as line feeds, and every other control is removed. Unless
+ * it is `final`, the output can still grow, and a control string left open on its last line is held back with its text.
+ */
+export function plainOutput(text: string, final: boolean): string {
+	const lines = text.replace(/\r\n?/g, "\n");
+	return stripTerminalControls(final ? lines : withoutOpenControlString(lines));
+}

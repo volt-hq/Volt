@@ -146,6 +146,7 @@ export {
 	type SubagentToolTaskInput,
 	type SubagentToolUsageDetails,
 } from "./subagent.ts";
+export { allToolNames, type CoreToolName, type ToolName } from "./tool-names.ts";
 export {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
@@ -241,6 +242,7 @@ import {
 	type SubagentRegistryToolOptions,
 	type SubagentToolOptions,
 } from "./subagent.ts";
+import type { CoreToolName } from "./tool-names.ts";
 import { createWebFetchTool, createWebFetchToolDefinition, type WebFetchToolOptions } from "./web-fetch.ts";
 import { createWebSearchTool, createWebSearchToolDefinition, type WebSearchToolOptions } from "./web-search.ts";
 import { createWorktreeToolDefinition, type WorktreeToolOptions } from "./worktree.ts";
@@ -248,24 +250,6 @@ import { createWriteTool, createWriteToolDefinition, type WriteToolOptions } fro
 
 export type Tool = AgentTool<any, any>;
 export type ToolDef = ToolDefinition<any, any>;
-export type CoreToolName =
-	| "read"
-	| "bash"
-	| "edit"
-	| "write"
-	| "image_gen"
-	| "display_image"
-	| "web_search"
-	| "web_fetch"
-	| "grep"
-	| "find"
-	| "ls"
-	| "inspect"
-	| "lsp"
-	| "jobs"
-	| "request_user_input"
-	| "worktree";
-export type ToolName = CoreToolName | "subagent" | typeof SUBAGENT_REGISTRY_TOOL_NAME | "mcp" | "run_code";
 export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"request_user_input",
 	"jobs",
@@ -288,28 +272,6 @@ export const READ_ONLY_TOOL_NAMES: readonly CoreToolName[] = [
 	"ls",
 	"inspect",
 ];
-export const allToolNames: Set<ToolName> = new Set([
-	"request_user_input",
-	"jobs",
-	"read",
-	"bash",
-	"edit",
-	"write",
-	"image_gen",
-	"display_image",
-	"web_search",
-	"web_fetch",
-	"grep",
-	"find",
-	"ls",
-	"inspect",
-	"lsp",
-	"subagent",
-	SUBAGENT_REGISTRY_TOOL_NAME,
-	"mcp",
-	"run_code",
-	"worktree",
-]);
 
 export interface ToolsOptions {
 	requestUserInput?: RequestUserInputToolOptions;

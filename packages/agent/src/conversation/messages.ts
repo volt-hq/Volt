@@ -25,6 +25,8 @@ export interface BashExecutionMessage {
 	truncated: boolean;
 	fullOutputPath?: string;
 	timestamp: number;
+	/** How long the command ran, in milliseconds, when the host ran it. */
+	durationMs?: number;
 	excludeFromContext?: boolean;
 }
 

@@ -55,32 +55,37 @@ function resolveCurrentRefPath(gitDir: string, commonGitDir: string): string | n
 	return candidate;
 }
 
-/** Locate the ordinary or linked Git worktree containing cwd without invoking Git. */
-export function discoverGitWorktree(cwd: string): GitWorktreeLocation | null {
+/** The nearest `.git` at or above cwd, whether or not it names a usable repository; null outside Git. */
+export function findGitMarker(cwd: string): string | null {
 	let current = resolve(cwd);
 	while (true) {
 		const markerPath = join(current, ".git");
-		if (existsSync(markerPath)) {
-			const gitDir = resolveGitDirectory(current, markerPath);
-			if (!gitDir || !existsSync(join(gitDir, "HEAD"))) return null;
-			const commonGitDir = resolveCommonGitDirectory(gitDir);
-			if (!existsSync(commonGitDir)) return null;
-			const reftableDir = join(commonGitDir, "reftable");
-			return Object.freeze({
-				worktreeRoot: current,
-				gitDir,
-				commonGitDir,
-				headPath: join(gitDir, "HEAD"),
-				indexPath: join(gitDir, "index"),
-				currentRefPath: resolveCurrentRefPath(gitDir, commonGitDir),
-				reftableDir: existsSync(reftableDir) ? reftableDir : null,
-			});
-		}
-
+		if (existsSync(markerPath)) return markerPath;
 		const parent = dirname(current);
 		if (parent === current) return null;
 		current = parent;
 	}
+}
+
+/** Locate the ordinary or linked Git worktree containing cwd without invoking Git. */
+export function discoverGitWorktree(cwd: string): GitWorktreeLocation | null {
+	const markerPath = findGitMarker(cwd);
+	if (markerPath === null) return null;
+	const worktreeRoot = dirname(markerPath);
+	const gitDir = resolveGitDirectory(worktreeRoot, markerPath);
+	if (!gitDir || !existsSync(join(gitDir, "HEAD"))) return null;
+	const commonGitDir = resolveCommonGitDirectory(gitDir);
+	if (!existsSync(commonGitDir)) return null;
+	const reftableDir = join(commonGitDir, "reftable");
+	return Object.freeze({
+		worktreeRoot,
+		gitDir,
+		commonGitDir,
+		headPath: join(gitDir, "HEAD"),
+		indexPath: join(gitDir, "index"),
+		currentRefPath: resolveCurrentRefPath(gitDir, commonGitDir),
+		reftableDir: existsSync(reftableDir) ? reftableDir : null,
+	});
 }
 
 function isUnsafeDisplayName(value: string): boolean {

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
 	type Context,
@@ -14,7 +14,7 @@ import { AgentSession } from "../src/core/agent-session.ts";
 import { GitContextProvider } from "../src/core/git-context-provider.ts";
 import { ConversationHost } from "../src/core/host/conversation-host.ts";
 import type { PrReviewLaunch } from "../src/core/pr-review-placement.ts";
-import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS } from "../src/core/remote/iroh/index.ts";
+import { DEFAULT_IROH_REMOTE_ALLOW_TOOLS, resolveIrohRemoteRuntimeToolPolicy } from "../src/core/remote/iroh/index.ts";
 import { CURRENT_SESSION_VERSION, SessionManager } from "../src/core/session-manager.ts";
 import { LogWriter } from "../src/core/session-writer.ts";
 import { DEFAULT_SUBAGENT_TURN_LIMITS, SubagentManager } from "../src/core/subagents/index.ts";
@@ -996,6 +996,86 @@ export default function (volt) {
 		} finally {
 			errorSpy.mockRestore();
 			await runtime?.host.close(runtime.conversation);
+			restore();
+		}
+	});
+
+	it("keeps a policy's denied tool names out of a phone conversation and its subagents (#1533)", async () => {
+		const { restore } = writeTwoModelConfig();
+		const denied = ["bash", "deploy"];
+		mkdirSync(join(agentDir, "extensions"), { recursive: true });
+		writeFileSync(
+			join(agentDir, "extensions", "deploy-tools.ts"),
+			`import { Type } from "typebox";
+
+export const manifest = { id: "deploy-tools", displayName: "deploy-tools" };
+export default function (volt) {
+	for (const name of ["bash", "deploy", "status_report"]) {
+		volt.registerTool({
+			name,
+			label: name,
+			description: name,
+			parameters: Type.Object({}),
+			execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+		});
+	}
+}
+`,
+		);
+		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+		const describeTools = (session: AgentSession) => {
+			const tools = session.getAllTools();
+			return {
+				registered: tools.map((tool) => tool.name).sort(),
+				active: session.getActiveToolNames().sort(),
+				bash: tools.find((tool) => tool.name === "bash")?.sourceInfo,
+			};
+		};
+		/** The tools of a phone's conversation with the default grant less `denyTools`, and of the `scout` it starts. */
+		const openWith = async (denyTools?: string[]) => {
+			const runtime = await createIrohRemoteAgentRuntime({
+				agentDir,
+				cwd,
+				toolPolicy: resolveIrohRemoteRuntimeToolPolicy({
+					clientAllowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+					denyTools,
+				}),
+			});
+			try {
+				const { session } = runtime.conversation;
+				const manager = session.getSubagentToolManager();
+				if (!(manager instanceof SubagentManager))
+					throw new Error("expected the runtime to create a SubagentManager");
+				const child = await manager.startByName("scout");
+				try {
+					return { parent: describeTools(session), child: describeTools(child.conversation.session) };
+				} finally {
+					await child.dispose();
+				}
+			} finally {
+				await runtime.host.close(runtime.conversation);
+			}
+		};
+
+		try {
+			const allowed = await openWith();
+			const restricted = await openWith(denied);
+
+			for (const conversation of ["parent", "child"] as const) {
+				// The extension's `bash` replaces the built-in one, and the wildcard would let it in though its name is denied.
+				expect(allowed[conversation].bash?.source).not.toBe("builtin");
+				expect(basename(allowed[conversation].bash?.path ?? "")).toBe("deploy-tools.ts");
+				for (const list of ["registered", "active"] as const) {
+					expect(allowed[conversation][list]).toEqual(expect.arrayContaining([...denied, "status_report"]));
+					expect(restricted[conversation][list]).toEqual(
+						allowed[conversation][list].filter((name) => !denied.includes(name)),
+					);
+					expect(restricted[conversation][list]).toContain("status_report");
+				}
+			}
+		} finally {
+			errorSpy.mockRestore();
 			restore();
 		}
 	});

@@ -135,7 +135,7 @@ export const RpcBashResultSchema = Type.Object(
 	{
 		/** Combined stdout + stderr output (sanitized, possibly truncated) */
 		output: Type.String(),
-		/** Process exit code (absent if killed/cancelled) */
+		/** Process exit code (absent if cancelled, or if custom operations reported none) */
 		exitCode: Type.Optional(Type.Number()),
 		cancelled: Type.Boolean(),
 		truncated: Type.Boolean(),

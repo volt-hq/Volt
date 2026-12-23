@@ -1,6 +1,6 @@
 import * as childProcess from "node:child_process";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -977,7 +977,7 @@ describe("review pipeline", () => {
 	it("loads the scoped policy of a working directory whose name a review path escapes", async () => {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		const cwd = harness.tempDir;
+		const cwd = realpathSync(harness.tempDir);
 		// `%` is escaped in a review path: the directory is 100%25 in the snapshot.
 		const scoped = join(cwd, "100%");
 		mkdirSync(join(cwd, "src"), { recursive: true });

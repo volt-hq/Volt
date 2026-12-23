@@ -507,7 +507,6 @@ export function createRemoteRedactor(options: RemoteRedactionOptions): FrameReda
 		if (end === 0) return;
 		const head = sanitizeText(ready.slice(0, end));
 		const rest = sanitizeText(ready.slice(end));
-		// On Windows, redacting a root turns every backslash of the text into a slash: lines apart may differ.
 		if (head + rest !== tail) return;
 		block.cut += end;
 		block.head += head;
