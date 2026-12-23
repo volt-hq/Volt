@@ -83,18 +83,6 @@ function escapeControls(json: string): string {
 	return json.replace(/[\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, escapedControl);
 }
 
-/** What starts a control string (OSC, DCS, SOS, PM or APC), such as a window title or a link: an escape or C1 control. */
-const CONTROL_STRING_START = /(\u001b(?=[\]PX^_])|[\u0090\u0098\u009d-\u009f])/;
-
-/**
- * Output text without its colors and other controls. A control string carries text, which stripping would drop unmarked
- * when it has an end: its start is written out instead, so that text stays.
- */
-function readableText(text: string): string {
-	const parts = text.split(CONTROL_STRING_START);
-	return parts.map((part, index) => (index % 2 === 0 ? stripTerminalControls(part) : escapedControl(part))).join("");
-}
-
 /** An identifier as it is, or as a JSON string when it would not show as it is. */
 function exact(value: string): string {
 	const json = escapeControls(JSON.stringify(value));
@@ -144,15 +132,20 @@ function losslessObject(text: string): Record<string, unknown> | undefined {
 	}
 }
 
-/** One block of the result text: a gateway result as its `content`, readable, and all its other fields; else as it is. */
+/**
+ * One block of the result text: a gateway result as its `content`, readable, and all its other fields; else as it is.
+ * A finished control string, such as a window title, carries text that stripping would drop unmarked, so it is shown.
+ */
 function outputNodes(text: string, index: number, indent: number | undefined): UiNode[] {
 	const suffix = index === 0 ? "" : `:${index}`;
 	const object = losslessObject(text);
 	if (object === undefined) {
-		return text === "" ? [] : [{ type: "code", key: `output${suffix}`, code: readableText(text) }];
+		if (text === "") return [];
+		const code = stripTerminalControls(text, { showControlStrings: true });
+		return [{ type: "code", key: `output${suffix}`, code }];
 	}
 	const { content, ...fields } = object;
-	const output = typeof content === "string" ? readableText(content) : "";
+	const output = typeof content === "string" ? stripTerminalControls(content, { showControlStrings: true }) : "";
 	// Content that shows nothing on its own stays with the fields, where it is visible.
 	const readable = output.trim() !== "";
 	const rest = readable ? fields : object;

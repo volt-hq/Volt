@@ -116,6 +116,17 @@ describe("ANSI to tokens", () => {
 		}
 	});
 
+	it.each(STRING_INTRODUCERS)("shows every control string that %j starts when asked to", (introducer, shown) => {
+		for (const terminator of STRING_TERMINATORS) {
+			// A finished string with a color and a second start in it, then an unfinished one.
+			const text = `a${introducer}0;\x1b[31mt\x1b[0m${introducer}u${terminator}b\n${introducer}0;v\nc`;
+			expect(stripTerminalControls(text, { showControlStrings: true })).toBe(
+				`a${shown}0;t${shown}ub\n${shown}0;v\nc`,
+			);
+			expect(stripTerminalControls(text)).toBe(`ab\n${shown}0;v\nc`);
+		}
+	});
+
 	it("reads a long line of unfinished control strings in linear time", () => {
 		const count = 200_000;
 		for (const [introducer, shown] of [STRING_INTRODUCERS[0], STRING_INTRODUCERS[5]]) {
