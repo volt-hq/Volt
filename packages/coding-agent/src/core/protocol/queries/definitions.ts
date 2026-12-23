@@ -1,4 +1,3 @@
-import { stripVTControlCharacters } from "node:util";
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Api, Model } from "@hansjm10/volt-ai";
 import {
@@ -21,6 +20,7 @@ import { getCanonicalReviewRun, listCanonicalReviewRuns } from "../../review-sta
 import { createReviewFileMetadata } from "../../review-target-metadata.ts";
 import { activeReviewFiles } from "../../review-work.ts";
 import type { SubscriptionUsageReport } from "../../subscription-usage.ts";
+import { plainOutput } from "../../ui/ansi-tokens.ts";
 import type { WorkOutput } from "../../work/registry.ts";
 import { targetOf } from "../intents/conversation.ts";
 import { mcpManagerOf, workspaceService } from "../intents/host.ts";
@@ -371,9 +371,7 @@ export const workOutputQuery = defineQuery({
 		}
 		if (!output) throw new QueryRejectedError("invalid_input", `Unknown work ${JSON.stringify(params.workId)}`);
 		// Plain text, its paths redacted for the subscriber before it is cut into chunks.
-		let plain = stripVTControlCharacters(output.text)
-			.replace(/\r\n?/g, "\n")
-			.replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
+		let plain = plainOutput(output.text, output.final);
 		if (output.truncated && ctx.subscriber?.projection.fidelity === "transcript") {
 			// The kept tail starts mid-line, where a root may have been cut: a transcript projection starts at the next line.
 			const lineEnd = plain.indexOf("\n");

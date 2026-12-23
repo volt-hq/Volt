@@ -157,6 +157,14 @@ async function startJob(harness: Harness, command = "first") {
 	return harness.session.jobs.list().find((job) => job.label === command)!;
 }
 
+/** Wait until the job's live value covers the `written` output: its progress and `work_output` then do too. */
+async function reported(client: LoopbackClient, workId: string, written: string): Promise<void> {
+	const bytes = Buffer.byteLength(written);
+	await vi.waitFor(() =>
+		expect(client.live.values.get(`work/${workId}`)).toMatchObject({ kind: "work", output: { bytes } }),
+	);
+}
+
 afterEach(async () => {
 	for (const worker of workers.splice(0)) worker.resolve();
 	for (const close of connections.splice(0)) await close();
@@ -213,6 +221,80 @@ describe("background jobs over protocol frames", () => {
 		const live = liveWorkProgress(frames, job.id);
 		expect(live.texts).toEqual(["output for first", "new output"]);
 		expect(JSON.stringify(live.rest)).not.toMatch(/output for first|new output/);
+	});
+
+	// #1520: a control string that carries text, such as a window title, showed a piece of that text while it was
+	// written, and lost its start when it had no end.
+	it("shows no part of a window title that is still being written", async () => {
+		const { harness, target, executions } = await setup();
+		const { client, frames } = await connect(target);
+		const { id: workId } = await startJob(harness);
+		let written = "output for first\n";
+		await reported(client, workId, written);
+		const write = async (text: string) => {
+			executions.get("first")!.output(text);
+			written += text;
+			await reported(client, workId, written);
+		};
+
+		await write("build\n\u001b]0;my-ti");
+		expect(await client.query("work_output", { workId })).toMatchObject({
+			text: "output for first\nbuild\n",
+			final: false,
+		});
+		expect(client.live.values.get(`work/${workId}`)).toMatchObject({ progress: { text: "build" } });
+
+		await write("tle\u0007done\n");
+		expect(await client.query("work_output", { workId })).toMatchObject({
+			text: "output for first\nbuild\ndone\n",
+			final: false,
+		});
+		expect(liveWorkProgress(frames, workId).texts).toEqual(["output for first", "build", "done"]);
+	});
+
+	it("shows the start of a window title that a finished job never ended", async () => {
+		const { harness, target, executions } = await setup();
+		const { client } = await connect(target);
+		const { id: workId } = await startJob(harness);
+		executions.get("first")!.output("build\n\u001b]0;ti");
+		executions.get("first")!.finish();
+		await vi.waitFor(() => expect(client.state.work.get(workId)).toMatchObject({ outcome: "completed" }));
+		expect(await client.query("work_output", { workId })).toMatchObject({
+			text: "output for first\nbuild\n\\u001b]0;ti",
+			final: true,
+		});
+	});
+
+	it("shows every client the start of a window title that a running job left open on an earlier line", async () => {
+		const { harness, target, executions } = await setup();
+		const { client } = await connect(target);
+		const phone = await connectPhone(target);
+		const { id: workId } = await startJob(harness);
+		const output = "build\n\u001b]0;ti\nnext";
+		executions.get("first")!.output(output);
+		await reported(client, workId, `output for first\n${output}`);
+		const shown = { text: "output for first\nbuild\n\\u001b]0;ti\nnext", final: false };
+		expect(await client.query("work_output", { workId })).toMatchObject(shown);
+		expect(await phone.query("work_output", { workId })).toMatchObject({ type: "result", data: shown });
+	});
+
+	it.each([
+		{
+			name: "removes a finished window title",
+			output: "\u001b]0;title\u0007built\r\n50%\r100%",
+			shown: "built\n50%\n100%",
+		},
+		{ name: "ends an open window title", output: "\u001b]0;ti\rnext", shown: "\\u001b]0;ti\nnext" },
+	])("reads carriage returns as line feeds and $name", async ({ output, shown }) => {
+		const { harness, target, executions } = await setup();
+		const { client } = await connect(target);
+		const { id: workId } = await startJob(harness);
+		executions.get("first")!.output(output);
+		await reported(client, workId, `output for first\n${output}`);
+		expect(await client.query("work_output", { workId })).toMatchObject({
+			text: `output for first\n${shown}`,
+			final: false,
+		});
 	});
 
 	it("cancels only one job and reports cancelling until cleanup finishes", async () => {
