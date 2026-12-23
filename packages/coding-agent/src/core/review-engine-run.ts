@@ -4,12 +4,14 @@
  * run record when the engine returns. Whatever the engine does, the record ends the work: completed or
  * incomplete with the result the engine submitted, failed when the engine threw or submitted nothing, and
  * cancelled when the work was. A review that follows an earlier run first has the host decide the earlier
- * findings the engine left undecided, so every engine's rounds converge as the built-in pipeline's do. The host
- * disposes the snapshot after the engine returns.
+ * findings the engine left undecided, so every engine's rounds converge as the built-in pipeline's do. The record
+ * carries what that pass used, never as a complete total: the host cannot see what the engine's own sessions used.
+ * The host disposes the snapshot after the engine returns.
  */
 
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
 import type { Api, Model } from "@hansjm10/volt-ai";
+import type { ReviewUsageAccounting } from "@hansjm10/volt-protocol";
 import type { ModelRegistry } from "./model-registry.ts";
 import { readPrReviewBinding } from "./pr-review-binding.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
@@ -43,6 +45,7 @@ import {
 	type ReviewIncrementalPlan,
 	type ReviewRunStatus,
 } from "./review-state.ts";
+import { ReviewUsageCollector } from "./review-usage.ts";
 import { type ReviewWorkData, startReviewWork } from "./review-work.ts";
 import type { SessionManager } from "./session-manager.ts";
 import type { SessionWriter } from "./session-writer.ts";
@@ -155,6 +158,7 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 	const shown = `${reviewWorkTarget(resolution)} with ${engine.label}`;
 
 	const execute = async (work: WorkContext): Promise<WorkExecution> => {
+		const accounting = new ReviewUsageCollector();
 		const run = new ReviewEngineRun({
 			snapshot: resolution,
 			target,
@@ -207,6 +211,7 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 					host = await decidePreviousFindings({
 						snapshot: resolution,
 						controls,
+						accounting,
 						findings: pending.findings,
 						candidates: pending.candidates,
 						cwd: options.cwd,
@@ -236,6 +241,16 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 					}
 				}
 			}
+			let usage: ReviewUsageAccounting | undefined;
+			try {
+				// The host's pass answers `uncertain` when its accounting fails, so the failure shows only here.
+				accounting.assertHealthy();
+				const snapshot = accounting.snapshot();
+				// Not finished: that would claim the engine's own sessions used nothing.
+				if (snapshot.attempts.length > 0) usage = snapshot;
+			} catch (error) {
+				failure ??= error instanceof Error ? error : new Error(String(error));
+			}
 			run.settle(host);
 			const parsed = run.result();
 			let status: ReviewRunStatus;
@@ -258,6 +273,7 @@ export async function startEngineReview(options: StartEngineReviewOptions): Prom
 				snapshot: resolution,
 				controls,
 				status,
+				...(usage === undefined ? {} : { usage }),
 				...(parsed && (status === "completed" || status === "incomplete") ? { result: parsed } : {}),
 				...(errorMessage === undefined ? {} : { errorMessage }),
 				...(followUp === undefined ? {} : { incrementalPlan: followUp }),
