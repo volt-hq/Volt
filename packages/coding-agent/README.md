@@ -623,7 +623,7 @@ volt remote workspace remove volt
 
 Security defaults and limitations:
 
-- The default remote tool grant enables built-in `read,bash,edit,write,image_gen,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree` plus active tools registered by loaded extensions; `run_code` is active only while [`codeMode.enabled`](docs/code-mode.md#enabling-code-mode) is on, and `worktree` lets the agent move a phone-opened conversation into a Git worktree and back. The `coding` and `full` remote RPC presets use this default, so `image_gen` is enabled automatically when an OpenAI Codex model is selected. A custom `remote.allowTools` list restricts the conversations phones open; a phone that joins a conversation opened in the terminal uses that conversation's full local tool set.
+- The default remote tool grant enables built-in `read,bash,edit,write,image_gen,display_image,web_search,web_fetch,grep,find,ls,inspect,lsp,subagent,subagent_registry,mcp,jobs,run_code,worktree` plus active tools registered by loaded extensions; `run_code` is active only while [`codeMode.enabled`](docs/code-mode.md#enabling-code-mode) is on, and `worktree` lets the agent move a phone-opened conversation into a Git worktree and back. The `coding` and `full` remote RPC presets use this default, so `image_gen` is enabled automatically when an OpenAI Codex model is selected. A custom `remote.allowTools` list restricts the conversations phones open; a phone that joins a conversation opened in the terminal uses that conversation's full local tool set.
 - Granting `bash`, `edit`, `write`, or `image_gen` can modify the host; `image_gen` can read and upload local reference images and write generated PNG files. Extension tools run code installed on the host and may do the same. Pair only devices you control.
 - Pairing tickets are short-lived, one-time credentials. `volt remote pair` talks to the running daemon; it does not generate offline tickets from persisted state.
 - Remote workspaces are selected by saved name, not arbitrary client-provided paths.
@@ -674,7 +674,7 @@ cat README.md | volt -p "Summarize this text"
 | `--no-builtin-tools`, `-nbt` | Disable built-in tools by default but keep extension/custom tools enabled |
 | `--no-tools`, `-nt` | Disable all tools by default |
 
-Available built-in tools: `request_user_input` (while a client that answers it is attached; not in subagents), `read`, `bash`, `jobs`, `edit`, `write`, `image_gen` (when an OpenAI Codex model is selected), `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp` (status remains available when disabled), `subagent` (when available), child-only `subagent_registry`, and `mcp` (when MCP servers are configured)
+Available built-in tools: `request_user_input` (while a client that answers it is attached; not in subagents), `read`, `bash`, `jobs`, `edit`, `write`, `image_gen` (when an OpenAI Codex model is selected), `display_image`, `web_search`, `web_fetch`, `grep`, `find`, `ls`, `inspect`, `lsp` (status remains available when disabled), `subagent` (when available), child-only `subagent_registry`, and `mcp` (when MCP servers are configured)
 
 ### Resource Options
 

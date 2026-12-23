@@ -19,6 +19,7 @@ import { stripAnsi } from "../src/utils/ansi.ts";
 import * as imageConvert from "../src/utils/image-convert.ts";
 
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const WEBP = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
 
 /** Supply one complete host presentation snapshot; the helper owns no call lifecycle or clock. */
 function update(
@@ -358,6 +359,30 @@ describe("host-presented tool rows", () => {
 		} finally {
 			component.dispose();
 			setCellDimensions({ widthPx: 9, heightPx: 18 });
+		}
+	});
+
+	it("describes an image it cannot convert where the terminal places PNG only", async () => {
+		setCapabilities({ images: "kitty", trueColor: true, hyperlinks: true });
+		const { component } = row("custom_tool", undefined, {
+			args: {},
+			argsComplete: true,
+			state: "done",
+			result: {
+				content: [
+					{ type: "image", mimeType: "image/png", data: PNG },
+					{ type: "image", mimeType: "image/webp", data: WEBP },
+				],
+				isError: false,
+				partial: false,
+			},
+		});
+		try {
+			await vi.waitFor(() => expect(component.settled).toBe(true));
+			expect(component.render(80).images).toHaveLength(1);
+			expect(text(component)).toContain("[Image: [image/webp] 1x1]");
+		} finally {
+			component.dispose();
 		}
 	});
 

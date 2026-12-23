@@ -530,6 +530,7 @@ Never bindable:
 
 - `request_user_input` (`session.input`). Questions for the user belong in the conversation; Pi likewise never lets scripts call tools that ask the user (its `model-only` exposure).
 - `update_plan`, `submit_plan`, `update_plan_progress`, and `request_replan` (`session.*`), which control the session.
+- `display_image`. Scripts show images with `image(ref)`.
 - `jobs`. Background jobs belong to model turns and their completion wake-ups, not to a bounded script.
 - `subagent` and `subagent_registry` (section 5.3).
 - The code-mode tool itself.

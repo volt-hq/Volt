@@ -1052,10 +1052,12 @@ export default function (volt) {
 	});
 
 	it.each([
-		{ name: "the default grant", tools: undefined, expected: true },
-		{ name: "a grant naming it", tools: ["read", "worktree"], expected: true },
-		{ name: "a grant not naming it", tools: ["read"], expected: false },
-	])("gives a phone-opened conversation the worktree tool where its grant names it: $name", async (testCase) => {
+		{ tool: "worktree", name: "the default grant", tools: undefined, expected: true },
+		{ tool: "worktree", name: "a grant naming it", tools: ["read", "worktree"], expected: true },
+		{ tool: "worktree", name: "a grant not naming it", tools: ["read"], expected: false },
+		{ tool: "display_image", name: "the default grant", tools: undefined, expected: true },
+		{ tool: "display_image", name: "a grant not naming it", tools: ["read"], expected: false },
+	])("gives a phone-opened conversation the $tool tool where its grant names it: $name", async (testCase) => {
 		writeRuntimeConfig({});
 		const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 
@@ -1069,7 +1071,7 @@ export default function (volt) {
 					: { toolPolicy: { tools: testCase.tools, allowUnlistedExtensionTools: false } }),
 			});
 
-			expect(runtime.conversation.session.getActiveToolNames().includes("worktree")).toBe(testCase.expected);
+			expect(runtime.conversation.session.getActiveToolNames().includes(testCase.tool)).toBe(testCase.expected);
 		} finally {
 			errorSpy.mockRestore();
 			await runtime?.host.close(runtime.conversation);

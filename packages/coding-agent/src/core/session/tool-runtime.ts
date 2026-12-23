@@ -116,15 +116,23 @@ const READ_CAPABILITIES: ReadonlySet<OperationCapability> = new Set([
 const SCRATCH_ALIAS = "$VOLT_SCRATCH_DIR";
 
 /** Resolve only the session alias, never environment variables or the parent process's scratch path. */
-function expandScratchPath(input: unknown, directory: string | undefined): unknown {
-	if (!input || typeof input !== "object" || !("path" in input) || typeof input.path !== "string") return input;
-	const { path } = input;
+function expandScratchAlias(path: unknown, directory: string | undefined): unknown {
+	if (typeof path !== "string") return path;
 	if (path !== SCRATCH_ALIAS && !path.startsWith(`${SCRATCH_ALIAS}/`) && !path.startsWith(SCRATCH_ALIAS + sep))
-		return input;
+		return path;
 	if (!directory) throw new Error("This session has no scratch directory.");
 	const suffix = path.slice(SCRATCH_ALIAS.length);
 	if (suffix.split(/[\\/]/).includes("..")) throw new Error("Scratch paths cannot contain '..' components.");
-	return { ...input, path: join(directory, suffix) };
+	return join(directory, suffix);
+}
+
+/** Expand the alias in a call's `path` and in each of its `paths`; validation, which runs later, refuses malformed arguments. */
+function expandScratchPath(input: unknown, directory: string | undefined): unknown {
+	if (!input || typeof input !== "object") return input;
+	if ("path" in input) return { ...input, path: expandScratchAlias(input.path, directory) };
+	if ("paths" in input && Array.isArray(input.paths))
+		return { ...input, paths: input.paths.map((path) => expandScratchAlias(path, directory)) };
+	return input;
 }
 
 function normalizePromptSnippet(text: string | undefined): string | undefined {
@@ -1238,6 +1246,7 @@ export class SessionToolRuntime {
 						},
 						outputRoot: join(this.host.agentDir, "generated_images", this.host.sessionManager.getSessionId()),
 					},
+					displayImage: { shellPath },
 					webSearch: {
 						operations: createDefaultWebSearchOperations({
 							fallbackBraveApiKey: () =>
@@ -1323,7 +1332,7 @@ export class SessionToolRuntime {
 
 		if (!this.baseToolsOverride) {
 			// Both direct model calls and run_code prepare arguments before hooks, authorization and execution.
-			for (const name of ["read", "write", "edit"] as const) {
+			for (const name of ["read", "write", "edit", "display_image"] as const) {
 				const definition = baseToolDefinitions[name];
 				const prepare = definition.prepareArguments;
 				definition.prepareArguments = (input) => {

@@ -223,6 +223,7 @@ import type { ToolDefinition } from "../extensions/types.ts";
 import { createMcpToolDefinition, type McpGatewayToolOptions } from "../mcp/gateway-tool.ts";
 import { SUBAGENT_REGISTRY_TOOL_NAME } from "../subagents/tool-names.ts";
 import { type BashToolOptions, createBashTool, createBashToolDefinition } from "./bash.ts";
+import { createDisplayImageToolDefinition, type DisplayImageToolOptions } from "./display-image.ts";
 import { createEditTool, createEditToolDefinition, type EditToolOptions } from "./edit.ts";
 import { createFindTool, createFindToolDefinition, type FindToolOptions } from "./find.ts";
 import { createGrepTool, createGrepToolDefinition, type GrepToolOptions } from "./grep.ts";
@@ -253,6 +254,7 @@ export type CoreToolName =
 	| "edit"
 	| "write"
 	| "image_gen"
+	| "display_image"
 	| "web_search"
 	| "web_fetch"
 	| "grep"
@@ -272,6 +274,7 @@ export const DEFAULT_ACTIVE_TOOL_NAMES: readonly CoreToolName[] = [
 	"edit",
 	"write",
 	"image_gen",
+	"display_image",
 	"web_search",
 	"web_fetch",
 	"worktree",
@@ -293,6 +296,7 @@ export const allToolNames: Set<ToolName> = new Set([
 	"edit",
 	"write",
 	"image_gen",
+	"display_image",
 	"web_search",
 	"web_fetch",
 	"grep",
@@ -321,6 +325,7 @@ export interface ToolsOptions {
 	ls?: LsToolOptions;
 	inspect?: InspectionToolOptions;
 	imageGen?: ImageGenToolOptions;
+	displayImage?: DisplayImageToolOptions;
 	lsp?: LspToolOptions;
 	subagent?: SubagentToolOptions;
 	subagentRegistry?: SubagentRegistryToolOptions;
@@ -342,6 +347,7 @@ export function createAllToolDefinitions(
 		edit: createEditToolDefinition(cwd, options?.edit),
 		write: createWriteToolDefinition(cwd, options?.write),
 		image_gen: createImageGenToolDefinition(cwd, options?.imageGen),
+		display_image: createDisplayImageToolDefinition(cwd, options?.displayImage),
 		web_search: createWebSearchToolDefinition(cwd, options?.webSearch),
 		web_fetch: createWebFetchToolDefinition(cwd, options?.webFetch),
 		grep: createGrepToolDefinition(cwd, options?.grep),
