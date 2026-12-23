@@ -3,11 +3,21 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Socket } from "node:net";
 import { join } from "node:path";
-import type { ControlRelayFrame, ControlRelayOutcome, RpcRelayAccessClaim } from "@hansjm10/volt-protocol";
+import type {
+	ControlRelayFrame,
+	ControlRelayOutcome,
+	ReviewRefsRequest,
+	RpcRelayAccessClaim,
+} from "@hansjm10/volt-protocol";
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
-import { type IntentContext, IntentRejectedError, WorkspaceIntentError } from "../core/protocol/intents/types.ts";
+import {
+	type IntentContext,
+	IntentRejectedError,
+	type IntentReviewSource,
+	WorkspaceIntentError,
+} from "../core/protocol/intents/types.ts";
 import type { AuthorityLoss, ProtocolConnection } from "../core/protocol/server/connection.ts";
 import type { IrohBiStreamLike } from "../core/protocol/transport/iroh-transport.ts";
 import {
@@ -1628,6 +1638,7 @@ class IrohDaemonService {
 							signal?: AbortSignal,
 						) => this.getExtensionInventory(authorization, worktreeId, signal),
 					}),
+			reviewSource: (authorization, request) => this.getReviewSource(authorization.workspace, request),
 			listRuntimeStates: (workspaceName) => this.workers.runtimeStates(workspaceName),
 			getChangeContext: (workspaceName, workspaceGeneration, sessionId) =>
 				this.services.changes.getChangeContext(workspaceName, workspaceGeneration, sessionId),
@@ -3681,6 +3692,24 @@ class IrohDaemonService {
 	}
 
 	/**
+	 * The project a phone conversation in the workspace, or its checkout `worktree`, would load: the root its
+	 * resources come from, whichever folder it runs in, and whether they are trusted.
+	 */
+	private phoneConversationProject(
+		workspace: IrohRemoteWorkspace,
+		worktree: IrohRemoteWorkspaceWorktree | undefined,
+	): { readonly root: string; readonly projectTrusted: boolean } {
+		const root = getConversationProject(workspace, worktree, worktree?.path ?? workspace.path).projectCwd;
+		return {
+			root,
+			projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, {
+				resourcesRoot: root,
+				trustStore: this.trustStore,
+			}),
+		};
+	}
+
+	/**
 	 * What a phone conversation in the device's workspace, or its worktree checkout `worktreeId`, would load:
 	 * evaluated in the root such a conversation loads its project resources from, with the trust and profile it
 	 * would run with.
@@ -3696,25 +3725,53 @@ class IrohDaemonService {
 		if (!admission) throw new Error("host is shutting down");
 		try {
 			const workspace = authorization.workspace;
-			let root = workspace.path;
-			if (worktreeId !== undefined) {
-				const worktree = await this.worktrees.findWorktree(workspace.name, worktreeId);
-				if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
-				root = getConversationProject(workspace, worktree, worktree.path).projectCwd;
-			}
+			const worktree =
+				worktreeId === undefined ? undefined : await this.requireWorktreeCheckout(workspace.name, worktreeId);
 			return await inventories.get(
 				{
 					workspaceName: workspace.name,
 					workspaceGeneration: authorization.workspaceGeneration ?? 0,
-					root,
-					projectTrusted: resolveIrohRemoteWorkspaceProjectTrusted(workspace, {
-						resourcesRoot: root,
-						trustStore: this.trustStore,
-					}),
+					...this.phoneConversationProject(workspace, worktree),
 					...(this.profile === undefined ? {} : { profile: this.profile }),
 				},
 				signal === undefined ? admission.signal : AbortSignal.any([admission.signal, signal]),
 			);
+		} finally {
+			admission.release();
+		}
+	}
+
+	/** A managed worktree of the workspace whose checkout is on disk; `worktree_not_found` otherwise. */
+	private async requireWorktreeCheckout(
+		workspaceName: string,
+		worktreeId: string,
+	): Promise<IrohRemoteWorkspaceWorktree> {
+		const worktree = await this.worktrees.findWorktree(workspaceName, worktreeId);
+		if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
+		return worktree;
+	}
+
+	/**
+	 * The directory a phone conversation opened at the source (the workspace, a folder of it, or a worktree) runs in,
+	 * and whether the project it would load is trusted.
+	 */
+	private async getReviewSource(
+		workspace: IrohRemoteWorkspace,
+		request: ReviewRefsRequest,
+	): Promise<IntentReviewSource> {
+		const admission = this.admission.tryAcquire();
+		if (!admission) throw new Error("host is shutting down");
+		try {
+			if (request.sourceWorktreeId !== undefined) {
+				const worktree = await this.requireWorktreeCheckout(workspace.name, request.sourceWorktreeId);
+				const { projectTrusted } = this.phoneConversationProject(workspace, worktree);
+				return { cwd: worktree.path, projectTrusted };
+			}
+			// The root is validated too: a workspace whose folder is gone fails instead of reading as outside Git.
+			const resolved = await this.worktrees.validateWorkingDirectory(workspace, request.workingDirectory);
+			if (!resolved.ok) throw new WorkspaceIntentError(resolved.error);
+			const { projectTrusted } = this.phoneConversationProject(workspace, undefined);
+			return { cwd: resolved.directory.absolutePath, projectTrusted };
 		} finally {
 			admission.release();
 		}
@@ -3741,7 +3798,6 @@ class IrohDaemonService {
 					!isIrohRemoteClientAllowedForWorkspace(client, authorization.workspace.name, state.workspaces) ||
 					client.allowedTools !== authorization.client.allowedTools ||
 					workspace?.path !== authorization.workspace.path ||
-					workspace.allowedTools !== authorization.workspace.allowedTools ||
 					generation !== authorization.workspaceGeneration
 				) {
 					throw new PrReviewPreparationError("review_preparation_failed");
@@ -4217,8 +4273,10 @@ class IrohDaemonService {
 			toolPolicy: (authorization) =>
 				resolveIrohRemoteRuntimeToolPolicy({
 					clientAllowTools: authorization.allowTools,
-					workspaceAllowTools: authorization.workspace.allowedTools,
-					daemonAllowTools: this.services.state.state.settings.allowTools,
+					denyAll:
+						this.services.remoteToolPolicy.toolsBlockedBy.length > 0 ||
+						authorization.workspace.toolsBlocked === true,
+					denyTools: this.services.remoteToolPolicy.denyTools,
 				}),
 			projectTrusted: (workspace, root) =>
 				resolveIrohRemoteWorkspaceProjectTrusted(workspace, { resourcesRoot: root, trustStore: this.trustStore }),

@@ -209,6 +209,8 @@ export async function runThreadReview(
 					customTools,
 					tools: [...customTools.map((t) => t.name), ...(action.bash ? ["bash"] : [])],
 					disableMcp: true,
+					// Checks the phase, so a wrong one opens no session.
+					inferenceAccounting: action.phase === undefined ? undefined : ctx.inferenceAccounting(action.phase),
 				});
 				sessions.set(action.session, { session, checkout: action.checkout, report });
 				return;

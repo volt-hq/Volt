@@ -13,6 +13,8 @@ import {
 	type ControlRelayCredentialStatus,
 	type ControlRequest,
 	type ControlResponse,
+	type ControlWorkspaceStatus,
+	type DaemonRemotePolicyStatus,
 	REMOTE_TRANSPORT_REASON_MESSAGES,
 	type RemoteTransportHealth,
 	STANDALONE_REMOTE_TRANSPORT_MESSAGE,
@@ -22,6 +24,8 @@ import type * as Spawn from "../src/daemon/spawn.ts";
 const mockDaemon = vi.hoisted(() => ({
 	remoteTransport: { state: "ready" } as RemoteTransportHealth,
 	relayCredential: undefined as ControlRelayCredentialStatus | undefined,
+	remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 } as DaemonRemotePolicyStatus,
+	workspaces: [] as ControlWorkspaceStatus[],
 }));
 
 vi.mock("../src/daemon/spawn.ts", async (importOriginal) => {
@@ -56,10 +60,10 @@ vi.mock("../src/daemon/control-client.ts", () => ({
 				startedAtMs: Date.now(),
 				environment: { source: "inherited", reason: "not resolved" },
 				phoneConnections: 0,
-				workspaces: [],
+				workspaces: mockDaemon.workspaces,
 				clients: [],
 				revokedClients: [],
-				remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+				remotePolicy: mockDaemon.remotePolicy,
 				remoteTransport: mockDaemon.remoteTransport,
 				...(mockDaemon.relayCredential === undefined ? {} : { relayCredential: mockDaemon.relayCredential }),
 				keepAwake: { enabled: false, state: "disabled" },
@@ -185,6 +189,8 @@ describe("status exit codes", () => {
 		process.exitCode = originalExitCode;
 		mockDaemon.remoteTransport = { state: "ready" };
 		mockDaemon.relayCredential = undefined;
+		mockDaemon.remotePolicy = { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 };
+		mockDaemon.workspaces = [];
 	});
 
 	async function exitCodeOf(run: () => Promise<boolean>): Promise<number> {
@@ -215,5 +221,44 @@ describe("status exit codes", () => {
 		const shown = errorSpy.mock.calls.map((call) => call.join(" ")).join("\n");
 		expect(shown).toContain("remote transport: unavailable · wrapper 1.1.1-volt.2 · native_binding_missing");
 		expect(shown).toContain(REMOTE_TRANSPORT_REASON_MESSAGES.native_binding_missing);
+	});
+
+	it("shows denied phone tools and leftover allowlists only when there are any, and still exits 0", async () => {
+		const shownLines = async (policy: Partial<DaemonRemotePolicyStatus>): Promise<unknown[]> => {
+			mockDaemon.remotePolicy = { ...mockDaemon.remotePolicy, ...policy };
+			errorSpy.mockClear();
+			expect(await exitCodeOf(() => handleDaemonCommand(["daemon", "status"], { agentDir: "/unused" }))).toBe(0);
+			return errorSpy.mock.calls
+				.map(([line]) => line)
+				.filter((line) => /denied phone tools|remote\.(allow|deny)Tools/.test(String(line)));
+		};
+		expect(await shownLines({})).toEqual([]);
+		expect(await shownLines({ denyTools: ["bash", "deploy"] })).toEqual([
+			"denied phone tools: bash, deploy (not a built-in tool)",
+		]);
+		expect(
+			await shownLines({
+				denyTools: [],
+				toolsBlockedBy: ["remote.allowTools", "profiles.away.remote.allowTools"],
+			}),
+		).toEqual([
+			"`remote.allowTools` is no longer supported and blocks every tool in conversations phones open: remove it from settings.json, list the tools phones must not have in `remote.denyTools`, then run `volt daemon restart`.",
+			"`profiles.away.remote.allowTools` is no longer supported and blocks every tool in conversations phones open: remove it from settings.json, list the tools phones must not have in `remote.denyTools`, then run `volt daemon restart`.",
+		]);
+	});
+
+	it("names a blocked workspace with the remedy under its line, and still exits 0", async () => {
+		mockDaemon.workspaces = [
+			{ name: "old", path: "/tmp/old", toolsBlocked: true },
+			{ name: "new", path: "/tmp/new" },
+		];
+		expect(await exitCodeOf(() => handleDaemonCommand(["daemon", "status"], { agentDir: "/unused" }))).toBe(0);
+		const lines = errorSpy.mock.calls.map(([line]) => line);
+		expect(lines.slice(lines.indexOf("workspaces: 2"), lines.indexOf("paired clients: 0"))).toEqual([
+			"workspaces: 2",
+			"  old -> /tmp/old",
+			"    Workspace `old` still had a tool list of its own, which is no longer supported, so conversations phones open in it get no tools. List any tools phones must not have in `remote.denyTools` and run `volt daemon restart`; then run `volt remote workspace remove` and `volt remote workspace add` for it.",
+			"  new -> /tmp/new",
+		]);
 	});
 });

@@ -28,7 +28,7 @@ describe("#418 explicit current-directory registration", () => {
 	beforeEach(async () => {
 		harness = await createHarness();
 		const root = await realpath(harness.tempDir);
-		parent = { name: "parent", path: join(root, "parent"), allowedTools: ["read"] };
+		parent = { name: "parent", path: join(root, "parent"), toolsBlocked: true };
 		child = join(parent.path, "child");
 		await mkdir(child, { recursive: true });
 		initialWorkers = [
@@ -55,7 +55,7 @@ describe("#418 explicit current-directory registration", () => {
 			workspaces: [structuredClone(parent)],
 			clients: [],
 			revokedClients: [],
-			remotePolicy: { allowTools: null, detachedRuntimeTtlMs: 1_800_000 },
+			remotePolicy: { denyTools: [], toolsBlockedBy: [], detachedRuntimeTtlMs: 1_800_000 },
 			keepAwake: { enabled: false, state: "disabled" },
 			workers: structuredClone(initialWorkers),
 		};
@@ -133,7 +133,7 @@ describe("#418 explicit current-directory registration", () => {
 	);
 
 	it("reuses an exact registration without overwriting its name or policy", async () => {
-		const existing = { name: "custom-child", path: child, allowedTools: ["read", "bash"] };
+		const existing = { name: "custom-child", path: child, toolsBlocked: true as const };
 		status.workspaces.push(existing);
 		await expect(backend.registerCurrentWorkspace(child)).resolves.toEqual({ name: existing.name, path: child });
 		expect(status.workspaces).toEqual([parent, existing]);
@@ -156,7 +156,7 @@ describe("#418 explicit current-directory registration", () => {
 			child = join(parent.path, "cafe\u0301");
 			await mkdir(child);
 		}
-		const existing = { name: occupied, path: join(parent.path, "elsewhere"), allowedTools: ["read"] };
+		const existing = { name: occupied, path: join(parent.path, "elsewhere"), toolsBlocked: true as const };
 		status.workspaces.push(existing, { name: `${occupied}-2`, path: join(parent.path, "another") });
 		const registered = await backend.registerCurrentWorkspace(child);
 		expect(registered.name.normalize("NFC").toLowerCase()).toBe(`${occupied.toLowerCase()}-3`);

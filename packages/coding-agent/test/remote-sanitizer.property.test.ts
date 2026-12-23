@@ -1211,37 +1211,41 @@ describe("redaction of very long text", () => {
 	] as const)("by the path rules of $platform", ({ platform, cwd, root }) => {
 		useRules(platform, cwd);
 
-		it.each(PIECES)("takes linear time and under a second for very many of %s", (piece) => {
-			const sanitizer = createIrohRemoteProjectionSanitizer({ workspacePath: root });
-			const inside = root.length - " repo".length;
-			const ways: Array<(text: string) => unknown> = [
-				(text) => sanitizer.sanitizeText(text),
-				(path) => sanitizer.sanitizeValue({ path }),
-				(text) => sanitizer.sanitizeCutText(`${text}…`),
-				(text) => sanitizer.sanitizeText(text.slice(0, text.length - sanitizer.rootPrefixSuffix(text))),
-			];
-			const texts = (repeats: number): string[] => [
-				piece.repeat(repeats),
-				root.slice(0, root.lastIndexOf("my") - 1) + piece.repeat(repeats),
-				root.slice(0, inside) + piece.repeat(repeats) + root.slice(inside),
-			];
-			const milliseconds = (repeats: number): number[][] =>
-				texts(repeats).flatMap((text) =>
-					ways.map((redact) =>
-						[1, 2, 3].map(() => {
-							const start = performance.now();
+		it.each(PIECES)(
+			"takes linear time and under a second for very many of %s",
+			(piece) => {
+				const sanitizer = createIrohRemoteProjectionSanitizer({ workspacePath: root });
+				const inside = root.length - " repo".length;
+				const ways: Array<(text: string) => unknown> = [
+					(text) => sanitizer.sanitizeText(text),
+					(path) => sanitizer.sanitizeValue({ path }),
+					(text) => sanitizer.sanitizeCutText(`${text}…`),
+					(text) => sanitizer.sanitizeText(text.slice(0, text.length - sanitizer.rootPrefixSuffix(text))),
+				];
+				const texts = (repeats: number): string[] => [
+					piece.repeat(repeats),
+					root.slice(0, root.lastIndexOf("my") - 1) + piece.repeat(repeats),
+					root.slice(0, inside) + piece.repeat(repeats) + root.slice(inside),
+				];
+				// The time this thread worked: a clock would also count what else the computer did, and more so in a longer run.
+				const milliseconds = (repeats: number): number[] =>
+					texts(repeats).flatMap((text) =>
+						ways.map((redact) => {
+							const before = process.threadCpuUsage();
 							redact(text);
-							return performance.now() - start;
+							const { user, system } = process.threadCpuUsage(before);
+							return (user + system) / 1_000;
 						}),
-					),
-				);
-			// Of three runs the fastest: the others say what else the computer did.
-			const total = (times: readonly number[][]) => times.reduce((sum, runs) => sum + Math.min(...runs), 0);
-			const half = total(milliseconds(REPEATS / 2));
-			const whole = milliseconds(REPEATS);
-			expect(Math.max(...whole.flat())).toBeLessThan(1_000);
-			// What takes no time at all says nothing about how it grows.
-			expect(total(whole)).toBeLessThan(3 * Math.max(half, 100));
-		});
+					);
+				// Both lengths in turn, so that a slow moment of the computer meets both.
+				const rounds = [1, 2, 3].map(() => ({ half: milliseconds(REPEATS / 2), whole: milliseconds(REPEATS) }));
+				expect(Math.max(...rounds.flatMap(({ whole }) => whole))).toBeLessThan(1_000);
+				const fastest = (length: "half" | "whole"): number =>
+					Math.min(...rounds.map((round) => round[length].reduce((sum, time) => sum + time, 0)));
+				// What takes no time at all says nothing about how it grows.
+				expect(fastest("whole")).toBeLessThan(3 * Math.max(fastest("half"), 100));
+			},
+			120_000,
+		);
 	});
 });

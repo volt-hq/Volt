@@ -16,7 +16,9 @@
  * A user shell command the live `bash` value shows has a row from when it
  * starts: at the end of the transcript, or below it while a turn holds the
  * conversation (its entry commits once the turn settles). The row stands for
- * the command's `bashExecution` entry once that commits.
+ * the command's `bashExecution` entry once that commits. Its duration is the
+ * `durationMs` of the value or the entry: a result an extension returned has
+ * none.
  *
  * Entries appended to the transcript append rows; any other change of the
  * transcript (a compaction, another branch) draws it afresh. A snapshot of
@@ -266,9 +268,9 @@ interface ShellRow {
 	value: ShellValue;
 }
 
-/** Whether a shell command's live value says how it ended. */
+/** Whether a shell command's live value says it ended. One a signal ended has only its duration. */
 function shellEnded(value: ShellValue): boolean {
-	return value.exitCode !== undefined || value.cancelled === true;
+	return value.exitCode !== undefined || value.cancelled === true || value.durationMs !== undefined;
 }
 
 function textOf(content: string | readonly (TextContent | ImageContent)[]): string {
@@ -765,6 +767,7 @@ export class TranscriptView {
 			message.cancelled,
 			message.truncated ? ({ truncated: true } as TruncationResult) : undefined,
 			message.fullOutputPath,
+			message.durationMs,
 		);
 		const key = this.entryKey(entryId, "shell");
 		if (row?.inTranscript === true) {
@@ -811,6 +814,8 @@ export class TranscriptView {
 				shell.exitCode,
 				shell.cancelled === true,
 				shell.truncated === true ? ({ truncated: true } as TruncationResult) : undefined,
+				undefined,
+				shell.durationMs,
 			);
 		}
 		this.container.markDirty(current.component);
