@@ -60,6 +60,9 @@ function matchEvent(path: string, line: number, text: string): string {
 	return `${JSON.stringify({ type: "match", data: { path: { text: path }, line_number: line, lines: { text } } })}\n`;
 }
 
+/** What ripgrep writes last when a search ran to its end. */
+const SUMMARY_EVENT = `${JSON.stringify({ type: "summary", data: {} })}\n`;
+
 async function expectPending(promise: Promise<unknown>) {
 	const settled = vi.fn();
 	void promise.then(settled, settled);
@@ -373,6 +376,53 @@ describe("private repository observations", () => {
 		const limited = await withRepositoryObservation(() => tool.execute("find", { pattern: "*", limit: 1 }));
 		expect(limited.observation).toMatchObject({ truncated: true });
 		expect(limited.result.details?.resultLimitReached).toBe(1);
+	});
+
+	it.each(["a match", "no match"] as const)("preserves partial ripgrep coverage with %s", async (found) => {
+		prepareProcess((child) => {
+			if (found === "a match") child.stdout.write(matchEvent(join(cwd, "a.txt"), 1, "needle\n"));
+			child.stdout.write(SUMMARY_EVENT);
+			child.stderr.write("rg: gone.txt: No such file or directory (os error 2)\n");
+			child.close(2);
+		});
+		const { result, observation } = await withRepositoryObservation(() =>
+			createGrepTool(cwd).execute("grep", { pattern: "needle" }),
+		);
+		expect(result).toEqual({
+			content: [
+				{
+					type: "text",
+					text: `${found === "a match" ? "a.txt:1: needle" : "No matches found"}\n\n[Not everything could be searched: rg: gone.txt: No such file or directory (os error 2)]`,
+				},
+			],
+			details: { searchIncomplete: true },
+		});
+		expect(observation).toEqual({
+			kind: "grep",
+			matches: found === "a match" ? [{ path: join(cwd, "a.txt"), line: 1, text: "needle" }] : [],
+			truncated: true,
+		});
+	});
+
+	it("says that a ripgrep search was partial when ripgrep gave no message", async () => {
+		prepareProcess((child) => {
+			child.stdout.write(matchEvent(join(cwd, "a.txt"), 1, "needle\n"));
+			child.stdout.write(SUMMARY_EVENT);
+			child.close(2);
+		});
+		const result = await createGrepTool(cwd).execute("grep", { pattern: "needle" });
+		expect(result.content).toEqual([{ type: "text", text: "a.txt:1: needle\n\n[Not everything could be searched]" }]);
+	});
+
+	it("rejects a ripgrep search that failed before its summary, also after a match", async () => {
+		prepareProcess((child) => {
+			child.stdout.write(matchEvent(join(cwd, "a.txt"), 1, "needle\n"));
+			child.stderr.write("rg: broken search\n");
+			child.close(2);
+		});
+		await expect(
+			withRepositoryObservation(() => createGrepTool(cwd).execute("grep", { pattern: "needle" })),
+		).rejects.toThrow("rg: broken search");
 	});
 
 	it("captures ripgrep JSON producers, not rendered path/line-looking text", async () => {

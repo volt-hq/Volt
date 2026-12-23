@@ -93,11 +93,12 @@ export const presentGrep: ToolPresenter = (input) => {
 		...(matchLimit === undefined ? [] : [`${matchLimit} matches limit`]),
 		...(truncation === undefined ? [] : [`${byteLimitText(truncation)} limit`]),
 		...(linesTruncated ? ["some lines truncated"] : []),
+		...(details.searchIncomplete === true ? ["some files could not be searched"] : []),
 	];
 	const text = withoutNoticeFooter(resultText(input.result), reasons.length > 0).trim();
 	if (text === "No matches found") {
 		return presentationOf(titleText, {
-			summary: [textNode("count", "No matches found", "muted")],
+			summary: [textNode("count", "No matches found", "muted"), ...truncatedWarning(reasons)],
 			showsDuration: true,
 		});
 	}
