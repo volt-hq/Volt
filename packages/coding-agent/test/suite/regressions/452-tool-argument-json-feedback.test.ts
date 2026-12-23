@@ -16,22 +16,26 @@ function sse(events: object[]): Response {
 	);
 }
 
-/** Stream a complete tool call whose raw `partial_json` fragments concatenate to `argumentsText`. */
-function toolUseResponse(argumentsText: string): Response {
-	const fragments = argumentsText.match(/[\s\S]{1,5}/g) ?? [];
+/**
+ * Stream one complete tool call per argument text, whose raw `partial_json` fragments concatenate to it.
+ * The calls are named `toolu_452`, `toolu_453`, and so on.
+ */
+function toolUseResponse(...argumentsTexts: string[]): Response {
 	return sse([
 		{ type: "message_start", message: { id: "msg_tool", usage: { input_tokens: 1, output_tokens: 0 } } },
-		{
-			type: "content_block_start",
-			index: 0,
-			content_block: { type: "tool_use", id: "toolu_452", name: "edit", input: {} },
-		},
-		...fragments.map((partial_json) => ({
-			type: "content_block_delta",
-			index: 0,
-			delta: { type: "input_json_delta", partial_json },
-		})),
-		{ type: "content_block_stop", index: 0 },
+		...argumentsTexts.flatMap((argumentsText, index) => [
+			{
+				type: "content_block_start",
+				index,
+				content_block: { type: "tool_use", id: `toolu_${452 + index}`, name: "edit", input: {} },
+			},
+			...(argumentsText.match(/[\s\S]{1,5}/g) ?? []).map((partial_json) => ({
+				type: "content_block_delta",
+				index,
+				delta: { type: "input_json_delta", partial_json },
+			})),
+			{ type: "content_block_stop", index },
+		]),
 		{ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 1 } },
 		{ type: "message_stop" },
 	]);
@@ -96,9 +100,9 @@ describe("issue #452 tool argument JSON feedback", () => {
 		return { harness, execute, requests, anthropicStep };
 	}
 
-	it("rejects literal tabs with a specific reason and continues the turn with that feedback", async () => {
+	it("rejects a backslash before a literal tab with a specific reason and continues the turn with that feedback", async () => {
 		const { harness, execute, requests, anthropicStep } = await setup([
-			toolUseResponse('{"text":"private\tindented\tvalue"}'),
+			toolUseResponse('{"text":"private\\\tindented\tvalue"}'),
 			toolUseResponse('{"text":"a\\tb"}'),
 			textResponse("Applied with escaped tabs."),
 			textResponse("You're welcome."),
@@ -153,7 +157,7 @@ describe("issue #452 tool argument JSON feedback", () => {
 	});
 
 	it("stops after the retry limit when every attempt is rejected", async () => {
-		const rejected = '{"text":"private\tvalue"}';
+		const rejected = '{"text":"private\\\tvalue"}';
 		const { harness, execute, requests, anthropicStep } = await setup([
 			toolUseResponse(rejected),
 			toolUseResponse(rejected),
@@ -192,5 +196,46 @@ describe("issue #452 tool argument JSON feedback", () => {
 		expect(execute).toHaveBeenCalledTimes(1);
 		expect(execute.mock.calls[0]).toEqual(expect.arrayContaining(["toolu_452", { text: "a\tb" }]));
 		expect(harness.faux.state.callCount).toBe(2);
+	});
+
+	it("runs a call with raw tabs and the valid call beside it without a retry (#1212)", async () => {
+		const { harness, execute, requests, anthropicStep } = await setup([
+			toolUseResponse('{"text":"\tif (ready) {\n\t\trun();\n\t}"}', '{"text":"valid"}'),
+			textResponse("Applied both edits."),
+		]);
+		harness.setResponses([anthropicStep, anthropicStep]);
+
+		await harness.session.prompt("Apply the edits");
+
+		const inputs = [{ text: "\tif (ready) {\n\t\trun();\n\t}" }, { text: "valid" }];
+		expect(execute).toHaveBeenCalledTimes(2);
+		expect(execute.mock.calls).toEqual([
+			expect.arrayContaining(["toolu_452", inputs[0]]),
+			expect.arrayContaining(["toolu_453", inputs[1]]),
+		]);
+		expect(harness.faux.state.callCount).toBe(2);
+		expect(harness.eventsOfType("auto_retry_start")).toHaveLength(0);
+		const assistants = harness.session.messages.filter((message) => message.role === "assistant");
+		expect(assistants.map((message) => message.stopReason)).toEqual(["toolUse", "stop"]);
+		expect(assistants[0]?.diagnostics).toEqual([
+			{
+				type: "repaired_tool_arguments",
+				timestamp: expect.any(Number),
+				details: { contentIndex: 0, codePoints: [0x09, 0x0a] },
+			},
+		]);
+
+		// The next request replays both calls exactly, each with its result.
+		const replayed = requests[1].messages.flatMap((message) =>
+			typeof message.content === "string" ? [] : message.content,
+		);
+		expect(replayed.filter((block) => block.type === "tool_use")).toMatchObject([
+			{ id: "toolu_452", input: inputs[0] },
+			{ id: "toolu_453", input: inputs[1] },
+		]);
+		expect(replayed.filter((block) => block.type === "tool_result")).toMatchObject([
+			{ tool_use_id: "toolu_452" },
+			{ tool_use_id: "toolu_453" },
+		]);
 	});
 });

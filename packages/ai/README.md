@@ -708,7 +708,7 @@ Every failed message carries a typed `error`: `{ kind, retryable, providerCode?,
 - `rate_limit`, `overloaded`, `server`, `network`, `timeout` are transient and `retryable`.
 - `quota` (usage, billing, or credit limits), `auth`, `invalid_request`, `refusal`, and `unknown` are not.
 - `context_overflow` means the request exceeds the context window; `isContextOverflow(message)` reports it, together with providers that overflow silently.
-- `invalid_tool_call` means the response's tool calls were rejected before execution; `stream_limit` means a local stream limit or processing failure stopped it; `aborted` means the caller aborted.
+- `invalid_tool_call` means the response's tool calls were rejected before execution. Raw control characters inside JSON strings are escaped instead, and the message records a `repaired_tool_arguments` diagnostic with their code points. `stream_limit` means a local stream limit or processing failure stopped it; `aborted` means the caller aborted.
 
 ### Aborting Requests
 
