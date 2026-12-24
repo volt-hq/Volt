@@ -29,6 +29,7 @@ import type { ReviewUsageAttempt } from "../../src/core/review-usage.ts";
 import { createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import type { SettingsManager } from "../../src/core/settings-manager.ts";
+import { commitUnwrittenFiles, TOO_LONG_NAME } from "../utilities/byte-review-repository.ts";
 import { gitFixture } from "../utilities/git-fixture.ts";
 import { createTestResourceLoader } from "../utilities.ts";
 import { createHarness, type Harness, type HarnessOptions } from "./harness.ts";
@@ -62,6 +63,16 @@ function initializeRepository(cwd: string): void {
 		"export function divide(amount: number, divisor: number) {\n\tif (divisor === 0) return amount;\n\treturn amount / divisor;\n}\n",
 	);
 }
+
+/** The change of {@link initializeRepository} as a commit that also adds a file whose name no system here can hold. */
+function commitTooLongName(cwd: string): { kind: "commit"; sha: string } {
+	git(cwd, "add", "src");
+	return { kind: "commit", sha: commitUnwrittenFiles(cwd, [TOO_LONG_NAME]) };
+}
+
+/** Why {@link commitTooLongName}'s head has no checkout. */
+const TOO_LONG_REASON =
+	process.platform === "win32" ? "cannot be represented in this Windows checkout" : "File name too long";
 
 /** `settings`, for a project the user did or did not trust. */
 function trustedAs(settings: SettingsManager, trusted: boolean): SettingsManager {
@@ -185,6 +196,7 @@ describe("review engines", () => {
 				/** Start it in a conversation with no model, as the host's own verification then has none. */
 				noModel?: boolean;
 				controls?: { includeOptional?: boolean };
+				tools?: readonly string[];
 				setup?: ReviewCheckoutSetup;
 			} = {},
 		) => {
@@ -195,6 +207,7 @@ describe("review engines", () => {
 				...(options.previousRunId === undefined ? {} : { previousRunId: options.previousRunId }),
 				...(options.followUps === undefined ? {} : { followUps: options.followUps }),
 				...(options.controls === undefined ? {} : { controls: options.controls }),
+				...(options.tools === undefined ? {} : { tools: options.tools }),
 				...(options.setup === undefined ? {} : { setup: options.setup }),
 				cwd: harness.tempDir,
 				work: harness.session.work,
@@ -1226,6 +1239,7 @@ export async function run(ctx) {
 		async function firstRound(
 			start: Awaited<ReturnType<typeof fixture>>["start"],
 			extra?: ReviewCandidateReport["candidates"][number],
+			target?: Parameters<typeof startEngineReview>[0]["target"],
 		) {
 			const first = await start(
 				engine(async (ctx) => {
@@ -1237,6 +1251,7 @@ export async function run(ctx) {
 						},
 					});
 				}),
+				{ target },
 			);
 			const findings = first.runs.runs.find((run) => run.runId === first.workId)?.result?.findings ?? [];
 			return { runId: first.workId, findings };
@@ -1321,6 +1336,37 @@ export async function run(ctx) {
 			expect(next.runs.runs.find((run) => run.runId === first.runId)?.result?.findings).toEqual([
 				expect.objectContaining({ id: a.id, status: "open" }),
 				expect.objectContaining({ id: b.id, status: "fixed" }),
+			]);
+		});
+
+		it("has the host decide it without tools and setup on a head the filesystem cannot hold", async () => {
+			const { harness, start } = await fixture();
+			const target = commitTooLongName(harness.tempDir);
+			const first = await firstRound(start, undefined, target);
+			const found = first.findings[0]!;
+			let offered: string[] = [];
+			harness.setResponses([
+				(context) => {
+					offered = (context.tools ?? []).map((tool) => tool.name);
+					return hostDecides([{ findingId: found.id, outcome: "fixed" }]);
+				},
+			]);
+			const next = await start(leavesUndecided, {
+				target,
+				previousRunId: first.runId,
+				tools: ["bash"],
+				setup: { command: "exit 3" },
+			});
+			expect(offered).toContain("review_diff");
+			expect(offered).not.toContain("bash");
+			const record = next.runs.runs.find((run) => run.runId === next.workId);
+			expect(record).toMatchObject({ status: "completed", result: { findings: [] } });
+			// The reason comes first: a compacted record keeps only the first residual risks.
+			expect(record?.result?.coverage.residualRisk[0]).toContain("ran without its auxiliary tools");
+			expect(record?.result?.coverage.residualRisk[0]).toContain(TOO_LONG_REASON);
+			expect(record?.result?.coverage.residualRisk[0]).toContain(TOO_LONG_NAME);
+			expect(next.runs.runs.find((run) => run.runId === first.runId)?.result?.findings).toEqual([
+				expect.objectContaining({ id: found.id, status: "fixed" }),
 			]);
 		});
 
@@ -1860,6 +1906,29 @@ export async function run(ctx) {
 			);
 			expect(work).toMatchObject({ outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE });
 			expect(JSON.stringify(runs.runs[0])).not.toContain("secret path");
+		});
+
+		it("fails an engine that needs a checkout of a head the filesystem cannot hold, saying that a standard review works", async () => {
+			const { harness, start } = await fixture();
+			const target = commitTooLongName(harness.tempDir);
+			const needsCheckout = engine(
+				async (ctx) => {
+					await ctx.checkout();
+					await reviewCarefully(ctx);
+				},
+				{ remoteSafe: true },
+			);
+			const local = await start(needsCheckout, { target });
+			const error = local.runs.runs.find((run) => run.runId === local.workId)?.errorMessage;
+			expect(local.work).toMatchObject({ outcome: "failed", error });
+			for (const part of ["a standard review works", TOO_LONG_REASON, TOO_LONG_NAME]) expect(error).toContain(part);
+
+			const remote = await start(needsCheckout, { target, remote: true });
+			expect(remote.work).toMatchObject({ outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE });
+			expect(remote.runs.runs.find((run) => run.runId === remote.workId)).toMatchObject({
+				status: "failed",
+				errorMessage: REMOTE_REVIEW_FAILURE_MESSAGE,
+			});
 		});
 
 		it("cancels with the work and records the cancellation", async () => {

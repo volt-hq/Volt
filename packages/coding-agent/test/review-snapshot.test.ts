@@ -23,9 +23,19 @@ import {
 	capturePullRequestIdentityWithGitHubCli,
 } from "../src/core/code-host/github-cli-context.ts";
 import * as githubDiscovery from "../src/core/code-host/github-cli-discovery.ts";
-import { normalizeReviewPath, type ReviewSnapshot, resolveReviewSnapshot } from "../src/core/review-snapshot.ts";
+import {
+	normalizeReviewPath,
+	ReviewHeadUnrepresentableError,
+	type ReviewSnapshot,
+	resolveReviewSnapshot,
+} from "../src/core/review-snapshot.ts";
 import { createReviewSnapshotTools, ReviewCoverageTracker } from "../src/core/review-tools.ts";
-import { createByteReviewRepository, BYTE_REVIEW_PATHS as P } from "./utilities/byte-review-repository.ts";
+import {
+	commitUnwrittenFiles,
+	createByteReviewRepository,
+	BYTE_REVIEW_PATHS as P,
+	TOO_LONG_NAME,
+} from "./utilities/byte-review-repository.ts";
 
 const OPTIONS = { maxCommitRefBytes: 1_024, maxPullRequestNumber: 2_147_483_647 };
 
@@ -689,6 +699,7 @@ describe("review snapshots", () => {
 			expect((await readAvailableFile(snapshot, "head", upperPath)).content.toString()).toBe("fixture\n");
 			expect((await readAvailableFile(snapshot, "head", lowerPath)).content.toString()).toBe("fixture\n");
 			await expect(snapshot.materializeHead()).rejects.toThrow(/cannot represent distinct snapshot paths/);
+			await expect(snapshot.materializeHead()).rejects.toThrow(ReviewHeadUnrepresentableError);
 		},
 	);
 
@@ -2731,9 +2742,123 @@ process.exitCode = result.status ?? 1;
 			const sha = createByteReviewRepository(repository);
 			const snapshot = await resolve({ kind: "commit", sha }, repository);
 			await expect(snapshot.materializeHead()).rejects.toThrow(/not valid UTF-8|cannot be represented/);
+			await expect(snapshot.materializeHead()).rejects.toThrow(ReviewHeadUnrepresentableError);
 			expect((await readAvailableFile(snapshot, "head", P.ff)).content.toString()).toContain("head needle ff");
 		},
 	);
+
+	it("says that the filesystem cannot hold a head with a file name over its length limit, and which", async () => {
+		const repository = createRepository();
+		const sha = commitUnwrittenFiles(repository, [TOO_LONG_NAME]);
+		const snapshot = await resolve({ kind: "commit", sha }, repository);
+		const refused = await snapshot.materializeHead().catch((error: unknown) => error);
+		expect(refused).toBeInstanceOf(ReviewHeadUnrepresentableError);
+		expect(refused).toMatchObject({
+			message:
+				process.platform === "win32"
+					? `Snapshot path "${TOO_LONG_NAME}" cannot be represented in this Windows checkout.`
+					: `File name too long: unable to create file ${TOO_LONG_NAME}`,
+		});
+		expect((await readAvailableFile(snapshot, "head", TOO_LONG_NAME)).content.toString()).toBe("unwritten\n");
+	});
+
+	it.each([
+		{ names: ["aux.c"], message: 'Snapshot path "aux.c" cannot be represented in this Windows checkout.' },
+		{
+			names: [TOO_LONG_NAME],
+			message: `Snapshot path "${TOO_LONG_NAME}" cannot be represented in this Windows checkout.`,
+		},
+		{
+			names: ["Value.txt", "value.txt"],
+			message: expect.stringMatching(/cannot represent distinct snapshot paths at "[Vv]alue\.txt"/),
+		},
+	])("says which name a Windows checkout cannot hold (case %#)", async ({ names, message }) => {
+		const repository = createRepository();
+		const sha = commitUnwrittenFiles(repository, names);
+		const snapshot = await resolve({ kind: "commit", sha }, repository);
+		const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+		let refused: unknown;
+		// The names are checked before any process starts, so nothing else sees the platform.
+		Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+		try {
+			refused = await snapshot.materializeHead().catch((error: unknown) => error);
+		} finally {
+			Object.defineProperty(process, "platform", platform);
+		}
+		expect(refused).toBeInstanceOf(ReviewHeadUnrepresentableError);
+		expect(refused).toMatchObject({ message });
+	});
+
+	it.each([
+		{
+			failure: "an invalid path",
+			stderr: "error: invalid path 'docs/aux.c'\nfatal: Could not reset index file to revision 'x'.\n",
+			unrepresentable: "invalid path 'docs/aux.c'",
+		},
+		{
+			failure: "a byte the filesystem refuses",
+			stderr: "error: unable to create file docs/bad-\ufffd.txt: Illegal byte sequence\n",
+			unrepresentable: "Illegal byte sequence: unable to create file docs/bad-\ufffd.txt",
+		},
+		{
+			failure: "a byte the filesystem refuses, as glibc words it",
+			stderr: "error: unable to create file bad.txt: Invalid or incomplete multibyte or wide character\n",
+			unrepresentable: "Invalid or incomplete multibyte or wide character: unable to create file bad.txt",
+		},
+		{
+			// Git prints a line for each name: past the limit on what other commands may print.
+			failure: "many names that are too long, after another line",
+			stderr: `warning: something else\n${"error: unable to create file docs/long.txt: File name too long\n".repeat(2_000)}`,
+			unrepresentable: "File name too long: unable to create file docs/long.txt",
+		},
+		{
+			failure: "a directory name that is too long, as Windows words it",
+			stderr: "fatal: cannot create directory at 'long': Filename too long\n",
+			unrepresentable: "Filename too long: cannot create directory at 'long'",
+		},
+		{
+			failure: "a full disk",
+			stderr: "error: unable to create file tracked.txt: No space left on device\n",
+			unrepresentable: undefined,
+		},
+	])("tells a head the filesystem cannot hold from another failed reset: $failure", async (testCase) => {
+		const repository = createRepository();
+		const snapshot = await resolve({ kind: "commit", sha: "HEAD" }, repository);
+		const realGit =
+			process.platform === "win32"
+				? run(repository, "where.exe", "git").split(/\r?\n/u)[0]
+				: run(repository, "which", "git");
+		if (!realGit) throw new Error("Unable to locate git executable");
+		const bin = join(repository, "refused-reset-bin");
+		mkdirSync(bin);
+		installNodeCommandShim(
+			bin,
+			"git",
+			`import { spawnSync } from "node:child_process";
+const args = process.argv.slice(2);
+if (args[0] === "reset") {
+  process.stderr.write(process.env.LC_ALL === "C" ? ${JSON.stringify(testCase.stderr)} : "Fehler: Datei kann nicht erstellt werden\\n");
+  process.exitCode = 128;
+} else {
+  const result = spawnSync(${JSON.stringify(realGit)}, args, { cwd: process.cwd(), env: process.env, stdio: "inherit" });
+  if (result.error) throw result.error;
+  process.exitCode = result.status ?? 1;
+}
+`,
+		);
+		process.env.PATH = `${bin}${delimiter}${initialPath ?? ""}`;
+		const failed = await snapshot.materializeHead().catch((error: unknown) => error);
+		if (testCase.unrepresentable === undefined) {
+			expect(failed).toBeInstanceOf(Error);
+			expect(failed).not.toBeInstanceOf(ReviewHeadUnrepresentableError);
+			expect(failed).toMatchObject({
+				message: `Could not materialize review checkout: ${testCase.stderr.trim()}`,
+			});
+		} else {
+			expect(failed).toBeInstanceOf(ReviewHeadUnrepresentableError);
+			expect(failed).toMatchObject({ message: testCase.unrepresentable });
+		}
+	});
 
 	it("fails closed when uncommitted state changes throughout capture", async () => {
 		const repository = createRepository();
