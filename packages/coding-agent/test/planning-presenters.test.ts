@@ -355,9 +355,10 @@ describe("planning tool presenters", () => {
 			requestRender: () => undefined,
 		});
 		pane.setViewportRows(30);
-		const paneLines = pane
-			.render(160)
-			.lines.map((line) => stripAnsi(line).trim())
+		const rows = pane.render(160).lines.map((line) => stripAnsi(line).trim());
+		// The pane's header names the current step above the checklist.
+		const paneLines = rows
+			.slice(rows.findIndex((line) => line.startsWith("Checklist ·")))
 			.filter((line) => /^([✓●○] \d|Checklist ·)/.test(line));
 		expect(paneLines).toEqual([
 			"Checklist · 1/3 complete",

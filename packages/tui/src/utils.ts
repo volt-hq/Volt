@@ -760,6 +760,24 @@ function updateTrackerFromText(text: string, tracker: AnsiCodeTracker): void {
 	}
 }
 
+/** The escape codes of `text` in order, and the text that shows without them. */
+function separateAnsiCodes(text: string): { codes: string; visible: string } {
+	let codes = "";
+	let visible = "";
+	let i = 0;
+	while (i < text.length) {
+		const ansiResult = extractAnsiCode(text, i);
+		if (ansiResult) {
+			codes += ansiResult.code;
+			i += ansiResult.length;
+		} else {
+			visible += text[i];
+			i++;
+		}
+	}
+	return { codes, visible };
+}
+
 /**
  * Split text into words while keeping ANSI codes attached.
  */
@@ -898,19 +916,22 @@ function wrapSingleLine(line: string, width: number): string[] {
 
 		// Token itself is too long - break it character by character
 		if (tokenVisibleLength > width && !isWhitespace) {
-			if (currentLine) {
+			// Codes left where whitespace was dropped lead the token's first line instead of taking a row.
+			let leadingCodes = "";
+			if (currentVisibleLength === 0) {
+				leadingCodes = currentLine;
+			} else {
 				// Add specific reset for underline only (preserves background)
 				const lineEndReset = tracker.getLineEndReset();
 				if (lineEndReset) {
 					currentLine += lineEndReset;
 				}
 				wrapped.push(currentLine);
-				currentLine = "";
-				currentVisibleLength = 0;
 			}
 
 			// Break long token - breakLongWord handles its own resets
 			const broken = breakLongWord(token, width, tracker);
+			broken[0] = leadingCodes + broken[0];
 			for (let i = 0; i < broken.length - 1; i++) {
 				wrapped.push(broken[i]!);
 			}
@@ -932,9 +953,10 @@ function wrapSingleLine(line: string, width: number): string[] {
 				lineToWrap += lineEndReset;
 			}
 			wrapped.push(lineToWrap);
-			if (isWhitespace) {
-				// Don't start new line with whitespace
-				currentLine = tracker.getActiveCodes();
+			const { codes, visible } = separateAnsiCodes(token);
+			if (visible.trim() === "") {
+				// Don't start new line with whitespace, but keep the codes attached to it: they may end a style
+				currentLine = tracker.getActiveCodes() + codes;
 				currentVisibleLength = 0;
 			} else {
 				currentLine = tracker.getActiveCodes() + token;
@@ -949,7 +971,10 @@ function wrapSingleLine(line: string, width: number): string[] {
 		updateTrackerFromText(token, tracker);
 	}
 
-	if (currentLine) {
+	if (currentVisibleLength === 0 && wrapped.length > 0) {
+		// Codes after dropped trailing whitespace end the last line instead of taking a row
+		wrapped[wrapped.length - 1] += currentLine;
+	} else if (currentLine) {
 		// No reset at end of final line - let caller handle it
 		wrapped.push(currentLine);
 	}

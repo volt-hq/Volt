@@ -7,7 +7,10 @@
  *   color, its phase in the color the cards give it;
  * - checklist items as a status glyph, their checklist number, and their
  *   text, with an outcome's task count muted two spaces after it, then the
- *   item's detail and its note below;
+ *   item's detail and its note below, all with code spans in the Markdown
+ *   code color and any other Markdown as written;
+ * - the summary as Markdown, as the expanded cards set it, with its section
+ *   labels as compact headings;
  * - the cards' `Checklist · …` heading;
  * - progress as the TUI's block bar.
  *
@@ -15,7 +18,7 @@
  * `planMode`; plan content uses the semantic status colors the cards do.
  */
 
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
+import { Markdown, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
 import {
 	getPlanLeafSteps,
 	type PlanItem,
@@ -24,7 +27,7 @@ import {
 	type PlanStep,
 	type PlanStepStatus,
 } from "../../../core/planning.ts";
-import { type ThemeColor, theme } from "../../../core/theme/runtime.ts";
+import { getMarkdownTheme, type ThemeColor, theme } from "../../../core/theme/runtime.ts";
 
 export interface PlanProgress {
 	completed: number;
@@ -210,6 +213,25 @@ export function planItemGlyph(status: PlanStepStatus): string {
 	return theme.fg(color, glyph);
 }
 
+/** A code span: a run of backticks, closed on its line by the next run of the same length. */
+const CODE_SPAN = /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g;
+
+/**
+ * `text` in `color`, its code spans in `codeColor` without their backticks.
+ * Segments are colored apart: a color's end resets the one around it.
+ */
+function styleInlineCode(text: string, color: ThemeColor, codeColor: ThemeColor = "mdCode"): string {
+	let styled = "";
+	let end = 0;
+	for (const span of text.matchAll(CODE_SPAN)) {
+		if (span.index > end) styled += theme.fg(color, text.slice(end, span.index));
+		// One space at each side only separates the code from backticks.
+		styled += theme.fg(codeColor, (span[2] ?? "").replace(/^ (.*[^ ].*) $/, "$1"));
+		end = span.index + span[0].length;
+	}
+	return end < text.length ? styled + theme.fg(color, text.slice(end)) : styled;
+}
+
 /** An outcome's task count as the cards give it: done of all. */
 function outcomeTaskCount(step: PlanStep): string | undefined {
 	if (step.substeps === undefined) return undefined;
@@ -245,7 +267,8 @@ export function appendPlanItemLines(
 		number.padEnd(options.numberWidth ?? number.length),
 	)} `;
 	const textColumn = visibleWidth(prefix);
-	const text = theme.fg(item.status === "completed" ? "muted" : "text", item.text.replace(/\s+/g, " "));
+	const name = item.text.replace(/\s+/g, " ");
+	const text = item.status === "completed" ? styleInlineCode(name, "muted", "muted") : styleInlineCode(name, "text");
 	if (options.singleLine) {
 		const aside = options.aside === undefined ? "" : theme.fg("muted", `  ${options.aside}`);
 		// The text gives way so its aside stays beside it.
@@ -262,17 +285,33 @@ export function appendPlanItemLines(
 		options.aside === undefined ? "" : `  ${theme.fg("muted", options.aside)}`,
 	);
 	if (item.detail && item.status !== "completed") {
-		appendWrappedPlanLine(lines, " ".repeat(textColumn), theme.fg("muted", item.detail.replace(/\s+/g, " ")), width);
+		appendWrappedPlanLine(
+			lines,
+			" ".repeat(textColumn),
+			styleInlineCode(item.detail.replace(/\s+/g, " "), "muted"),
+			width,
+		);
 	}
 	if (item.note) {
 		appendWrappedPlanLine(
 			lines,
 			`${" ".repeat(textColumn)}${theme.fg("dim", "↳")} `,
-			theme.fg("dim", item.note),
+			styleInlineCode(item.note, "dim"),
 			width,
 		);
 	}
 	return textColumn;
+}
+
+/**
+ * The item an executing plan is on, as the one line a plan view's header keeps
+ * in sight while its body scrolls; no line for a plan that is not executing.
+ */
+export function renderPlanCurrentStep(plan: PlanState | null, width: number): string[] {
+	const lines: string[] = [];
+	const position = plan?.phase === "active" ? getPlanExecutionPosition(plan) : undefined;
+	if (position) appendPlanItemLines(lines, position.current, width, { singleLine: true });
+	return lines;
 }
 
 /**
@@ -297,19 +336,63 @@ export function appendPlanOutcomeLines(
 }
 
 /**
- * A plan's body, as the plan pane and Plan Details show it: its title and
- * summary, where an execution session runs it, then its checklist under the
- * cards' heading. A draft or ready plan shows every group; execution opens
- * only the group it is on.
+ * A plan view's summary as Markdown, kept between renders because a frame can
+ * draw the body more than once. It checks what it was rendered from itself: a
+ * theme change does not reach a view that is unmounted or a fullscreen root.
  */
-export function renderPlanBody(plan: PlanState, width: number): string[] {
+export class PlanSummaryView {
+	private summary: string | undefined;
+	private colors: typeof theme.resolvedColors | undefined;
+	private markdown: Markdown | undefined;
+
+	render(summary: string, width: number): readonly string[] {
+		// Each theme has its own colors object.
+		const colors = theme.resolvedColors;
+		if (!this.markdown || this.summary !== summary || this.colors !== colors) {
+			this.summary = summary;
+			this.colors = colors;
+			this.markdown = new Markdown(
+				summary,
+				0,
+				0,
+				getMarkdownTheme(),
+				{ color: (text) => theme.fg("text", text) },
+				{ compactHeadings: true },
+			);
+		}
+		return this.markdown.render(width).lines;
+	}
+}
+
+/** Whether a plan in `phase` is still being decided on: its summary leads its body, where an approved plan's checklist does. */
+function isPlanUnderReview(phase: PlanPhase): boolean {
+	return phase === "draft" || phase === "ready";
+}
+
+/** Whether a view that showed `previous` starts at the top for `next`: another plan, or the same one with its body reordered. */
+export function planBodyRestarts(previous: PlanState | null, next: PlanState | null): boolean {
+	if (previous?.id !== next?.id) return true;
+	return previous !== null && next !== null && isPlanUnderReview(previous.phase) !== isPlanUnderReview(next.phase);
+}
+
+/**
+ * A plan's body, as the plan pane and Plan Details show it: its title, where
+ * an execution session runs it, then its summary and its checklist under the
+ * cards' heading. The summary leads while the plan is a draft or ready, and
+ * the checklist once it is approved. A draft or ready plan shows every group;
+ * execution opens only the group it is on.
+ */
+export function renderPlanBody(plan: PlanState, width: number, summaryView: PlanSummaryView): string[] {
 	if (width <= 0) return [];
 	const lines: string[] = [];
 	appendWrappedPlanLine(lines, "", theme.bold(theme.fg("text", plan.title ?? "Untitled plan")), width);
-	if (plan.summary) {
+	const appendSummary = (): void => {
+		if (!plan.summary) return;
 		lines.push("");
-		appendWrappedPlanLine(lines, "", theme.fg("muted", plan.summary), width);
-	}
+		for (const line of summaryView.render(plan.summary, width)) lines.push(line);
+	};
+	const underReview = isPlanUnderReview(plan.phase);
+	if (underReview) appendSummary();
 	if (plan.phase === "handed_off" && plan.execution) {
 		lines.push("");
 		appendWrappedPlanLine(
@@ -320,6 +403,13 @@ export function renderPlanBody(plan: PlanState, width: number): string[] {
 		);
 	}
 	lines.push("");
+	appendPlanChecklist(lines, plan, width);
+	if (!underReview) appendSummary();
+	return lines;
+}
+
+/** A plan's checklist under the cards' heading. */
+function appendPlanChecklist(lines: string[], plan: PlanState, width: number): void {
 	const progress = getPlanProgress(plan);
 	const started = getPlanLeafSteps(plan).some((leaf) => leaf.status !== "pending");
 	lines.push(
@@ -334,7 +424,7 @@ export function renderPlanBody(plan: PlanState, width: number): string[] {
 	);
 	if (plan.steps.length === 0) {
 		lines.push(truncateToWidth(theme.fg("muted", "No steps yet"), width, ""));
-		return lines;
+		return;
 	}
 	const current =
 		plan.phase === "active"
@@ -349,8 +439,7 @@ export function renderPlanBody(plan: PlanState, width: number): string[] {
 			numberWidth,
 			...(aside === undefined ? {} : { aside }),
 		});
-		const open =
-			step.substeps !== undefined && (plan.phase === "draft" || plan.phase === "ready" || current === step);
+		const open = step.substeps !== undefined && (isPlanUnderReview(plan.phase) || current === step);
 		if (!open) continue;
 		const substepNumberWidth = `${number}.${step.substeps!.length}`.length;
 		for (const [subindex, substep] of step.substeps!.entries()) {
@@ -360,5 +449,4 @@ export function renderPlanBody(plan: PlanState, width: number): string[] {
 			});
 		}
 	}
-	return lines;
 }
