@@ -494,12 +494,17 @@ export class ExtensionPermissionStore {
 
 	/** What the user acknowledged for `id`, if anything. */
 	get(id: string): PermissionAcknowledgment | undefined {
-		return this.withLock(() => this.read().get(id));
+		return this.all().get(id);
 	}
 
-	/** Every acknowledgment, by manifest id, read once. */
+	/**
+	 * Every acknowledgment, by manifest id, read once.
+	 * Reads without the lock: a writer replaces the file whole, so this sees the old text or the new one.
+	 */
 	all(): ReadonlyMap<string, PermissionAcknowledgment> {
-		return this.withLock(() => this.read());
+		if (!existsSync(this.path)) return new Map();
+		ensurePrivateDirectorySync(dirname(this.path));
+		return this.read();
 	}
 
 	/** How `subject`'s permissions stand against what the user acknowledged. */
