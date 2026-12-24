@@ -1030,7 +1030,13 @@ describe("remote intent services over protocol frames", () => {
 			sessionIds: ["s-1"],
 			disposable: true,
 		};
-		const listed = { ...record, available: true, dirty: false, aheadBehind: { ahead: 1, behind: 0 } };
+		const listed = {
+			...record,
+			available: true,
+			dirty: false,
+			aheadBehind: { ahead: 1, behind: 0 },
+			cleanupSkipped: "not_disposable",
+		};
 		const summary: IrohRemoteWorktreeSummary = {
 			id: "fix-login",
 			branch: "volt/fix-login",

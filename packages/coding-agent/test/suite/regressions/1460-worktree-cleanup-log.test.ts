@@ -1,7 +1,8 @@
 /**
  * Automatic worktree cleanup writes one audit entry for each result, and a
- * skipped worktree's entry gives the real reason (#1460). The whole daemon runs
- * here, because how it wires cleanup decides how often a result is logged.
+ * skipped worktree's entry gives the real reason (#1460). `volt remote worktree
+ * list --json` gives the same reason. The whole daemon runs here, because how it
+ * wires cleanup decides how often a result is logged.
  */
 
 import { execFileSync } from "node:child_process";
@@ -9,15 +10,18 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { ENV_AGENT_DIR } from "../../../src/config.ts";
 import type { IrohRemoteAuditEvent } from "../../../src/core/remote/iroh/audit.ts";
 import type { IrohRemoteWorkspaceWorktree } from "../../../src/core/remote/iroh/state.ts";
 import { createDaemonClient } from "../../../src/daemon/control-client.ts";
+import type { ControlWorktreeStatus } from "../../../src/daemon/control-protocol.ts";
 import { createIrohDaemonService } from "../../../src/daemon/iroh-service.ts";
 import { runVoltDaemon } from "../../../src/daemon/main.ts";
 import { getDaemonPaths } from "../../../src/daemon/paths.ts";
 import { probeDaemon } from "../../../src/daemon/spawn.ts";
 import { tryAcquireWorktreeLock } from "../../../src/daemon/worktree-lock.ts";
 import { getWorktreeCheckoutPath } from "../../../src/daemon/worktree-manager.ts";
+import { main } from "../../../src/main.ts";
 import { writeDaemonStateFile } from "../../utilities/iroh-host-state.ts";
 import { createPrReviewGitSeed } from "../pr-review-git-fixture.ts";
 
@@ -113,13 +117,38 @@ function readCleanupEntries(agentDir: string): IrohRemoteAuditEvent[] {
 		.filter((event) => event.type.startsWith("worktree_retention_"));
 }
 
+/** The worktree records as the state file holds them, before the daemon's store reads or drops any field. */
+function readStoredWorktrees(agentDir: string): Array<{ id: string }> {
+	return JSON.parse(readFileSync(getDaemonPaths(agentDir).statePath, "utf8")).worktrees;
+}
+
+/** What `volt remote worktree list --json` prints, run in this process against the daemon of `agentDir`. */
+async function listWorktreesAsJson(agentDir: string): Promise<ControlWorktreeStatus[]> {
+	const originalExitCode = process.exitCode;
+	process.exitCode = undefined;
+	vi.stubEnv(ENV_AGENT_DIR, agentDir);
+	const log = vi.spyOn(console, "log").mockImplementation(() => {});
+	try {
+		await main(["remote", "worktree", "list", "--workspace", "project", "--json"]);
+		expect(process.exitCode ?? 0).toBe(0);
+		return JSON.parse(log.mock.calls.map((call) => call.join(" ")).join("\n"));
+	} finally {
+		log.mockRestore();
+		vi.unstubAllEnvs();
+		process.exitCode = originalExitCode;
+	}
+}
+
 describe("#1460 worktree cleanup audit log", () => {
-	it("logs each result once and names a skip by its real reason", async () => {
+	it("logs each result once and names a skip by its real reason, in the log and in the list", async () => {
 		const { agentDir, checkout } = await seedOverdueWorktrees();
 		// What a Volt process with a conversation open in the checkout holds.
 		const lock = tryAcquireWorktreeLock(agentDir, checkout("held"), true);
 		if (!lock) throw new Error("The worktree lock was not acquired");
 		cleanups.push(() => lock.close());
+		const isKept = ({ id }: { id: string }) => id !== "clean";
+		const keptRecords = readStoredWorktrees(agentDir).filter(isKept);
+		expect(keptRecords).toHaveLength(4);
 
 		const daemon = await startDaemon(agentDir);
 		await vi.waitFor(
@@ -129,8 +158,20 @@ describe("#1460 worktree cleanup audit log", () => {
 			},
 			{ timeout: 30_000, interval: 100 },
 		);
+		const listed = await listWorktreesAsJson(agentDir);
+		expect(Object.fromEntries(listed.map((worktree) => [worktree.id, worktree.cleanupSkipped]))).toEqual({
+			clean: undefined,
+			changed: "dirty",
+			moved: "ownership_changed",
+			"old-record": "session_directory",
+			held: "busy",
+		});
+		expect(listed.find((worktree) => worktree.id === "clean")).not.toHaveProperty("cleanupSkipped");
+
 		// The log is complete only once the daemon has stopped: a repeated entry follows the first.
 		expect(await daemon.stop()).toBe(0);
+		// The reason lives in the daemon's memory only.
+		expect(readStoredWorktrees(agentDir).filter(isKept)).toEqual(keptRecords);
 
 		const skipped = (id: WorktreeId, reason: string) => ({
 			type: "worktree_retention_skipped",

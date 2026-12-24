@@ -212,6 +212,8 @@ export class WorktreeLifecycle {
 	private readonly options: WorktreeLifecycleOptions;
 	private readonly runGit: WorktreeGitRunner;
 	private readonly now: () => number;
+	/** The last skipped cleanup of each checkout since the daemon started, by workspace and worktree id. */
+	private readonly skippedCleanups = new Map<string, { reason: string; at: number }>();
 
 	constructor(options: WorktreeLifecycleOptions) {
 		this.options = options;
@@ -590,7 +592,23 @@ export class WorktreeLifecycle {
 		return restored;
 	}
 
+	/**
+	 * Why cleanup last skipped the record's checkout; undefined once the checkout
+	 * is gone, and for a skip of an earlier worktree with the same id.
+	 */
+	cleanupSkipReason(record: IrohRemoteWorkspaceWorktree): string | undefined {
+		const skipped = this.skippedCleanups.get(`${record.workspaceName}\0${record.id}`);
+		return skipped !== undefined && skipped.at >= record.createdAt && hasRetainedWorktreeCheckout(record)
+			? skipped.reason
+			: undefined;
+	}
+
 	private async audit(workspace: string, worktreeId: string, success: boolean, reason?: string): Promise<void> {
+		// Before the log write, so that a skip in the log is already in the list.
+		const key = `${workspace}\0${worktreeId}`;
+		if (reason === undefined || reason === "already_archived" || reason === "worktree_not_found")
+			this.skippedCleanups.delete(key);
+		else this.skippedCleanups.set(key, { reason, at: this.now() });
 		await this.options.auditLogger
 			.log({
 				type: success ? "worktree_retention_removed" : "worktree_retention_skipped",

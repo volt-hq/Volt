@@ -5226,6 +5226,9 @@
 						}
 					},
 					"additionalProperties": false
+				},
+				"cleanupSkipped": {
+					"type": "string"
 				}
 			},
 			"additionalProperties": false

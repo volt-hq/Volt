@@ -119,6 +119,8 @@ export const ControlWorktreeStatusSchema = Type.Object(
 		aheadBehind: Type.Optional(
 			Type.Object({ ahead: NonNegativeIntegerSchema, behind: NonNegativeIntegerSchema }, closed),
 		),
+		/** Why automatic cleanup last skipped the checkout since the daemon started. */
+		cleanupSkipped: Type.Optional(Type.String()),
 	},
 	closed,
 );
