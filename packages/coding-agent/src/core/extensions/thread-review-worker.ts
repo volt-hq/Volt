@@ -140,7 +140,16 @@ export async function executeReview(
 				continue;
 			}
 			const { name, label, description, parameters, promptSnippet, promptGuidelines, executionMode } = tool;
-			tools.push({ name, label, description, parameters, promptSnippet, promptGuidelines, executionMode });
+			tools.push({
+				name,
+				label,
+				description,
+				parameters,
+				promptSnippet,
+				promptGuidelines,
+				// No function crosses the thread, so a tool that decides per call runs in order.
+				executionMode: typeof executionMode === "function" ? "sequential" : executionMode,
+			});
 			local.push(tool);
 		}
 		await call({

@@ -137,7 +137,9 @@ export function createMcpToolDefinition(
 		],
 		parameters: mcpGatewaySchema,
 		present: presentMcp,
-		executionMode: "sequential",
+		// These actions change the connection that the response's other calls use.
+		executionMode: ({ action }) =>
+			action === "connect" || action === "disconnect" || action === "set_enabled" ? "sequential" : "parallel",
 		async execute(toolCallId, params, signal) {
 			if (signal?.aborted) {
 				throw new Error("Operation aborted");

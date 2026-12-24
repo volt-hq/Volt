@@ -1,8 +1,10 @@
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
 	EventStream,
+	type JsonObject,
 	type Message,
 	type Model,
 	type UserMessage,
@@ -10,7 +12,14 @@ import {
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { agentLoop, agentLoopContinue, runAgentLoop } from "../src/agent-loop.ts";
-import type { AgentContext, AgentEvent, AgentLoopConfig, AgentMessage, AgentTool } from "../src/types.ts";
+import type {
+	AgentContext,
+	AgentEvent,
+	AgentLoopConfig,
+	AgentMessage,
+	AgentTool,
+	ToolExecutionMode,
+} from "../src/types.ts";
 
 // Mock stream for testing - mimics MockAssistantStream
 class MockAssistantStream extends EventStream<AssistantMessageEvent, AssistantMessage> {
@@ -1187,6 +1196,103 @@ describe("agentLoop with AgentMessage", () => {
 
 		// With executionMode=parallel, second tool should start before first finishes
 		expect(parallelObserved).toBe(true);
+	});
+
+	describe("a tool whose executionMode is a function", () => {
+		const parameters = Type.Object({ value: Type.String() });
+
+		/**
+		 * Runs one response that calls the tool with each of `calls`, whose `label` the tool prepares into its `value`
+		 * parameter. Returns when each call started and ended, and the tool results.
+		 */
+		async function runBatch(executionMode: (args: JsonObject) => ToolExecutionMode, calls: JsonObject[]) {
+			const log: string[] = [];
+			const tool: AgentTool<typeof parameters> = {
+				name: "wait",
+				label: "Wait",
+				description: "Wait tool",
+				parameters,
+				prepareArguments: (args) => ({ value: (args as { label: string }).label }),
+				executionMode,
+				async execute(_toolCallId, { value }) {
+					log.push(`start ${value}`);
+					// Every call that runs beside this one has started by the next turn.
+					await nextTurn();
+					log.push(`end ${value}`);
+					return { content: [{ type: "text", text: `waited ${value}` }] };
+				},
+			};
+			const responses = [
+				createAssistantMessage(
+					calls.map((args, index) => ({
+						type: "toolCall",
+						id: `tool-${index + 1}`,
+						name: "wait",
+						arguments: args,
+					})),
+					"toolUse",
+				),
+				createAssistantMessage([{ type: "text", text: "done" }]),
+			];
+			const stream = agentLoop(
+				[createUserMessage("wait")],
+				{ systemPrompt: "", messages: [], tools: [tool] },
+				{ model: createModel(), convertToLlm: identityConverter },
+				undefined,
+				() => {
+					const mockStream = new MockAssistantStream();
+					queueMicrotask(() => {
+						const message = responses.shift()!;
+						const reason = message.stopReason === "toolUse" ? "toolUse" : "stop";
+						mockStream.push({ type: "done", seq: 1, reason, message });
+					});
+					return mockStream;
+				},
+			);
+			const results: Array<{ id: string; isError: boolean }> = [];
+			for await (const event of stream) {
+				if (event.type === "message_end" && event.message.role === "toolResult") {
+					results.push({ id: event.message.toolCallId, isError: event.message.isError });
+				}
+			}
+			return { log, results };
+		}
+
+		const succeededInOrder = [
+			{ id: "tool-1", isError: false },
+			{ id: "tool-2", isError: false },
+		];
+
+		it("decides for each call from the arguments as the model sent them", async () => {
+			const received: JsonObject[] = [];
+			const mode = (args: JsonObject) => {
+				received.push(args);
+				return "alone" in args ? "sequential" : "parallel";
+			};
+			const first = { label: "1" };
+
+			const together = [first, { label: "2" }];
+			expect(await runBatch(mode, together)).toEqual({
+				log: ["start 1", "start 2", "end 1", "end 2"],
+				results: succeededInOrder,
+			});
+			const inOrder = [first, { label: "2", alone: true }];
+			expect(await runBatch(mode, inOrder)).toEqual({
+				log: ["start 1", "end 1", "start 2", "end 2"],
+				results: succeededInOrder,
+			});
+			expect(received).toEqual([...together, ...inOrder]);
+		});
+
+		it("runs the batch in order when the function throws", async () => {
+			const mode = () => {
+				throw new Error("no mode");
+			};
+			expect(await runBatch(mode, [{ label: "1" }, { label: "2" }])).toEqual({
+				log: ["start 1", "end 1", "start 2", "end 2"],
+				results: succeededInOrder,
+			});
+		});
 	});
 
 	it("should use prepareRequest snapshot before continuing", async () => {

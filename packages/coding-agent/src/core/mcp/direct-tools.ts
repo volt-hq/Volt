@@ -34,7 +34,6 @@ export function createMcpDirectToolDefinitions(manager: McpManager): ToolDefinit
 		],
 		parameters: schemaForCandidate(candidate),
 		present: presentMcpTool({ server: candidate.server, tool: candidate.tool.name }),
-		executionMode: "sequential",
 		async execute(toolCallId, params, signal) {
 			const target = { server: candidate.server, tool: candidate.tool.name };
 			const called = { ...target, metadataHash: candidate.metadataHash };

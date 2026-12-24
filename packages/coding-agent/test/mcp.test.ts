@@ -1195,6 +1195,28 @@ describe("MCP support", () => {
 			expect(server.peak).toBe(1);
 		});
 
+		it("counts resource and prompt listings toward the limit", async () => {
+			const manager = await connectManager({ maxConcurrentCalls: 1 });
+			const running = callWait(manager, "running");
+			await server.expectArrivals(["running"]);
+
+			const settled: string[] = [];
+			const listings = Promise.all([
+				manager.listResources("fake", undefined).finally(() => settled.push("resources")),
+				manager.listPrompts("fake", undefined).finally(() => settled.push("prompts")),
+			]);
+			// The server answers a listing at once, so one that reached it would have settled by the next turn.
+			await server.expectArrivals(["running"]);
+			expect(settled).toEqual([]);
+
+			server.release("running");
+			await running;
+			expect(await listings).toEqual([
+				{ action: "list_resources", server: "fake", resources: [] },
+				{ action: "list_prompts", server: "fake", prompts: [] },
+			]);
+		});
+
 		it("never sends or records a call cancelled while it waits, and keeps its slot free for later calls", async () => {
 			const manager = await connectManager({ maxConcurrentCalls: 1 });
 			const events: McpManagerEvent[] = [];
