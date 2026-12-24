@@ -1,8 +1,9 @@
 /**
  * Automatic worktree cleanup writes one audit entry for each result, and a
  * skipped worktree's entry gives the real reason (#1460). `volt remote worktree
- * list --json` gives the same reason. The whole daemon runs here, because how it
- * wires cleanup decides how often a result is logged.
+ * list` gives the same reason: explained in the text list, which leaves out
+ * `busy`, and as its code with `--json`. The whole daemon runs here, because how
+ * it wires cleanup decides how often a result is logged.
  */
 
 import { execFileSync } from "node:child_process";
@@ -122,18 +123,21 @@ function readStoredWorktrees(agentDir: string): Array<{ id: string }> {
 	return JSON.parse(readFileSync(getDaemonPaths(agentDir).statePath, "utf8")).worktrees;
 }
 
-/** What `volt remote worktree list --json` prints, run in this process against the daemon of `agentDir`. */
-async function listWorktreesAsJson(agentDir: string): Promise<ControlWorktreeStatus[]> {
+/** What `volt remote worktree list` prints, run in this process against the daemon of `agentDir`. */
+async function listWorktrees(agentDir: string, ...flags: string[]): Promise<{ stdout: string; stderr: string }> {
 	const originalExitCode = process.exitCode;
 	process.exitCode = undefined;
 	vi.stubEnv(ENV_AGENT_DIR, agentDir);
 	const log = vi.spyOn(console, "log").mockImplementation(() => {});
+	const error = vi.spyOn(console, "error").mockImplementation(() => {});
+	const printed = (spy: typeof log) => spy.mock.calls.map((call) => call.join(" ")).join("\n");
 	try {
-		await main(["remote", "worktree", "list", "--workspace", "project", "--json"]);
+		await main(["remote", "worktree", "list", "--workspace", "project", ...flags]);
 		expect(process.exitCode ?? 0).toBe(0);
-		return JSON.parse(log.mock.calls.map((call) => call.join(" ")).join("\n"));
+		return { stdout: printed(log), stderr: printed(error) };
 	} finally {
 		log.mockRestore();
+		error.mockRestore();
 		vi.unstubAllEnvs();
 		process.exitCode = originalExitCode;
 	}
@@ -158,7 +162,9 @@ describe("#1460 worktree cleanup audit log", () => {
 			},
 			{ timeout: 30_000, interval: 100 },
 		);
-		const listed = await listWorktreesAsJson(agentDir);
+		const json = await listWorktrees(agentDir, "--json");
+		expect(json.stderr).toBe("");
+		const listed: ControlWorktreeStatus[] = JSON.parse(json.stdout);
 		expect(Object.fromEntries(listed.map((worktree) => [worktree.id, worktree.cleanupSkipped]))).toEqual({
 			clean: undefined,
 			changed: "dirty",
@@ -167,6 +173,22 @@ describe("#1460 worktree cleanup audit log", () => {
 			held: "busy",
 		});
 		expect(listed.find((worktree) => worktree.id === "clean")).not.toHaveProperty("cleanupSkipped");
+
+		const listedPath = (id: WorktreeId) => listed.find((worktree) => worktree.id === id)?.path;
+		const text = await listWorktrees(agentDir);
+		expect(text.stdout).toBe("");
+		expect(text.stderr.split("\n")).toEqual([
+			`project/changed: volt/changed (+0/-0) (dirty) -> ${listedPath("changed")}`,
+			"  cleanup skipped (dirty): uncommitted, untracked or ignored files that Volt will not delete",
+			`project/moved: volt/moved (+0/-0) -> ${listedPath("moved")}`,
+			"  cleanup skipped (ownership_changed): not on the branch Volt recorded, or moved or replaced",
+			`project/old-record: volt/old-record (+0/-0) -> ${listedPath("old-record")}`,
+			"  cleanup skipped (session_directory): a conversation may work in a directory Git cannot restore",
+			`project/held: volt/held (+0/-0) -> ${listedPath("held")}`,
+			// Archiving saved this record again, which put it last.
+			`project/clean: volt/clean (missing) -> ${listedPath("clean")}`,
+			'cleanup keeps these until you act; "volt remote worktree remove <id> --workspace <name>" removes one you no longer need, once its changes are committed or discarded',
+		]);
 
 		// The log is complete only once the daemon has stopped: a repeated entry follows the first.
 		expect(await daemon.stop()).toBe(0);

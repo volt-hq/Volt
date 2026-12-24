@@ -853,8 +853,10 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   are retained. Automatic cleanup never forces deletion or deletes branches.
   Each result is one audit log entry, `worktree_retention_removed` or
   `worktree_retention_skipped`. A skip's reason is in `details.reason`.
-  `volt remote worktree list --json` gives each kept checkout's last skip
-  reason since the daemon started, as `cleanupSkipped`.
+  `volt remote worktree list` shows each kept checkout's last skip reason
+  since the daemon started, with an explanation; `--json` gives its code as
+  `cleanupSkipped`. The reason stays until cleanup next tries that checkout.
+  `busy` appears only with `--json`.
 - `pruneOnStart` (default `true`): reconcile worktree records and checkouts
   during daemon startup, retaining archived records and their session bindings.
 - `regenerableIgnored`: gitignore-style patterns for ignored content that can
