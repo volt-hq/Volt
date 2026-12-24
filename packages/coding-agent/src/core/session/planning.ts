@@ -18,11 +18,20 @@ import type {
 } from "@hansjm10/volt-agent-core";
 import { RPC_GOAL_NOTE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
 import type { AgentSessionEvent } from "../agent-session.ts";
-import { createGoal, type GoalState, incompleteGoal, resumedGoal, stoppedGoal } from "../goal.ts";
+import {
+	createGoal,
+	type GoalState,
+	type GoalUpdate,
+	incompleteGoal,
+	resumedGoal,
+	stoppedGoal,
+	updatedGoal,
+} from "../goal.ts";
 import type { CustomMessage } from "../messages.ts";
 import { type OperationGrantProfile, RESEARCH_OPERATION_GRANT_PROFILE } from "../operation-authorization.ts";
 import {
 	type AgentMode,
+	assertGoalLeavesRoomToEnd,
 	assertPlanRevision,
 	assertSequentialPlanExecution,
 	branchPlanningState,
@@ -348,6 +357,35 @@ export class SessionPlanning {
 		return this.enqueue(async () =>
 			this.commitGoal(incompleteGoal(this.state.goal, ellipsize(reason.trim(), RPC_GOAL_NOTE_MAX_CHARS))),
 		);
+	}
+
+	/** Commit an update of the active goal's list, or refuse the whole call; resolves after the goal commits. */
+	async updateGoal(change: GoalUpdate): Promise<GoalState> {
+		this.assertNoTransitionInFlight("update_goal");
+		return this.enqueue(async () => {
+			const goal = this.goalAfter(change);
+			await this.commitGoal(goal);
+			return goal;
+		});
+	}
+
+	/** The active goal after `change`, checked in full; a change it refuses, or that changes nothing, is a rejection. */
+	private goalAfter(change: GoalUpdate): GoalState {
+		const { goal } = this.state;
+		if (goal?.status !== "active") {
+			throw new ToolRejectionError("update_goal is available only while a goal is active");
+		}
+		try {
+			const next: PlanningState = { mode: "build", plan: null, goal: updatedGoal(goal, change) };
+			assertGoalLeavesRoomToEnd(this.state, next);
+			const parsed = parsePlanningState(next).goal!;
+			if (isDeepStrictEqual(parsed, goal)) {
+				throw new ToolRejectionError("the goal already holds everything in this call");
+			}
+			return parsed;
+		} catch (error) {
+			throw new ToolRejectionError(`Nothing was changed: ${error instanceof Error ? error.message : String(error)}`);
+		}
 	}
 
 	/** Commit `goal`, or nothing when its transition does not apply. */

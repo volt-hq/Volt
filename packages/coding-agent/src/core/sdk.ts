@@ -20,6 +20,7 @@ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefi
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import { formatGoalList, isCheckpointOfObjective } from "./goal.ts";
 import { accountInference, type InferenceAccounting } from "./inference-accounting.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { McpAuditLogger } from "./mcp/audit.ts";
@@ -78,11 +79,26 @@ function hasCanonicalPlanningMessage(
 ): boolean {
 	const { plan, goal } = planning;
 	if (goal) {
-		// A goal has no revision, and its list may go back to an earlier state, so only the newest checkpoint counts.
-		const newest = messages.findLast(
+		// A goal has no revision, and its list may go back to an earlier state, so only the newest message with a list
+		// counts: a checkpoint, or the result of an update_goal call that was not refused.
+		const newestCheckpoint = messages.findLast(
 			(message) => message.role === "custom" && message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE,
 		);
-		return newest?.role === "custom" && newest.content === checkpoint;
+		const given = newestCheckpoint?.role === "custom" ? newestCheckpoint.content : undefined;
+		if (typeof given !== "string") return false;
+		const newest = messages.findLast(
+			(message) =>
+				message === newestCheckpoint ||
+				(message.role === "toolResult" && message.toolName === "update_goal" && !message.isError),
+		);
+		if (newest?.role !== "toolResult") return given === checkpoint;
+		// The result holds the list alone; the objective has to be in the checkpoint before it.
+		return (
+			newest.content.length === 1 &&
+			newest.content[0]?.type === "text" &&
+			newest.content[0].text === formatGoalList(goal) &&
+			isCheckpointOfObjective(given, goal.objective)
+		);
 	}
 	if (!plan) return true;
 	return messages.some((message) => {

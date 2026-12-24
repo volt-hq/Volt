@@ -2,10 +2,10 @@ import { mkdtempSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type Context, fauxAssistantMessage } from "@hansjm10/volt-ai";
+import { type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
-import type { GoalState } from "../../src/core/goal.ts";
+import { formatGoalCheckpoint, formatGoalList, type GoalState } from "../../src/core/goal.ts";
 import { PLAN_CHECKPOINT_CUSTOM_TYPE, type PlanningState, type PlanPhase } from "../../src/core/planning.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager, type SessionReference } from "../../src/core/session-manager.ts";
@@ -59,7 +59,7 @@ function goalState(sessionId: string, fields: Partial<GoalState> = {}): GoalStat
 	};
 }
 
-/** Commit a goal with outcomes, which no tool adds yet. */
+/** Commit a goal that already has outcomes. */
 async function seedGoal(harness: Harness, fields: Partial<GoalState> = {}): Promise<GoalState> {
 	const goal = goalState(harness.session.sessionId, fields);
 	await harness.session.sessionWriter.appendPlanningState({ mode: "build", plan: null, goal });
@@ -481,6 +481,93 @@ describe("goals in the model's context", () => {
 		expect(first).toHaveLength(1);
 		expect(second).toEqual([first![0], expect.stringContaining("[done] Tested")]);
 		expect(third).toEqual([...second!, first![0]]);
+	});
+
+	it("does not repeat a list the model already has from update_goal", async () => {
+		const provider = await open();
+		const ref = await storeSession();
+		const added = "The export is listed in the menu";
+		const entries = await withSession(provider, ref, async (session) => {
+			const call = fauxToolCall("update_goal", { add: [added] });
+			provider.setResponses([
+				fauxAssistantMessage(call, { stopReason: "toolUse" }),
+				fauxAssistantMessage("Added it"),
+			]);
+			await session.prompt("Begin");
+			expect(session.planningState.goal?.items).toHaveLength(ITEMS.length + 1);
+			return session.sessionManager.getEntries();
+		});
+		await withSession(provider, ref, async (session) => {
+			expect(session.sessionManager.getEntries()).toEqual(entries);
+			const text = await nextRequest(provider, session);
+			for (const once of [OBJECTIVE, `${added} (id: ${ITEMS.length + 1})`]) {
+				expect(text.split(once), once).toHaveLength(2);
+			}
+		});
+	});
+
+	const goalOf = (items: GoalState["items"], objective = OBJECTIVE) => goalState("any-session", { items, objective });
+	const checkpointOf = (goal: GoalState) => ({ checkpoint: formatGoalCheckpoint(goal) });
+	const resultOf = (goal: GoalState, isError = false) => ({ result: formatGoalList(goal), isError });
+	const earlier = goalOf([{ ...ITEMS[0]!, status: "open" }]);
+
+	it.each<
+		[name: string, history: Array<{ checkpoint: string } | { result: string; isError: boolean }>, given: boolean]
+	>([
+		["the result follows the objective's checkpoint", [checkpointOf(earlier), resultOf(goalOf(ITEMS))], true],
+		["no checkpoint holds the objective", [resultOf(goalOf(ITEMS))], false],
+		[
+			"the checkpoint before it has a longer objective",
+			[checkpointOf(goalOf([], `${OBJECTIVE}, and more`)), resultOf(goalOf(ITEMS))],
+			false,
+		],
+		[
+			"another goal's checkpoint is newer",
+			[checkpointOf(earlier), checkpointOf(goalOf([], "Fix the import")), resultOf(goalOf(ITEMS))],
+			false,
+		],
+		["the matching result is refused", [checkpointOf(earlier), resultOf(goalOf(ITEMS), true)], false],
+		[
+			"a refused result follows the matching one",
+			[checkpointOf(earlier), resultOf(goalOf(ITEMS)), resultOf(earlier, true)],
+			true,
+		],
+		[
+			"the goal changed after the matching result",
+			[checkpointOf(earlier), resultOf(goalOf(ITEMS)), resultOf(earlier)],
+			false,
+		],
+		[
+			"a checkpoint with another list is newer than the matching result",
+			[checkpointOf(earlier), resultOf(goalOf(ITEMS)), checkpointOf(earlier)],
+			false,
+		],
+	])("adds a checkpoint on reopening unless the model has the goal: %s", async (_name, history, given) => {
+		const provider = await open();
+		const ref = await storeSession();
+		const manager = await SessionManager.open(ref);
+		managers.push(manager);
+		for (const [index, step] of history.entries()) {
+			if ("checkpoint" in step) {
+				await manager.logWriter.appendCustomMessageEntry(PLAN_CHECKPOINT_CUSTOM_TYPE, step.checkpoint, false);
+				continue;
+			}
+			const call = fauxToolCall("update_goal", { add: ["Any"] }, { id: `call-${index}` });
+			await manager.logWriter.appendMessage(fauxAssistantMessage(call, { stopReason: "toolUse" }));
+			await manager.logWriter.appendMessage({
+				role: "toolResult",
+				toolCallId: call.id,
+				toolName: call.name,
+				content: [{ type: "text", text: step.result }],
+				isError: step.isError,
+				timestamp: 1,
+			});
+		}
+		await manager.closePersistence();
+		const before = history.filter((step) => "checkpoint" in step).length;
+		const after = await withSession(provider, ref, checkpoints);
+		expect(after).toHaveLength(before + (given ? 0 : 1));
+		if (!given) expect(after.at(-1)).toBe(formatGoalCheckpoint(goalOf(ITEMS)));
 	});
 
 	it("leaves out a goal that is not active", async () => {

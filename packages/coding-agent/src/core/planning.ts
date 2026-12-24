@@ -23,7 +23,7 @@ import {
 	RPC_GOAL_NOTE_MAX_CHARS,
 	RPC_GOAL_OBJECTIVE_MAX_CHARS,
 } from "@hansjm10/volt-protocol/wire-limits";
-import { cloneGoalState, formatGoalCheckpoint } from "./goal.ts";
+import { cloneGoalState, formatGoalCheckpoint, formatGoalPolicy } from "./goal.ts";
 import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type {
@@ -41,6 +41,11 @@ export type {
 
 export const DEFAULT_PLANNING_STATE: PlanningState = Object.freeze({ mode: "build", plan: null });
 export const PLAN_MAX_SERIALIZED_BYTES = 128 * 1024;
+/**
+ * Room a growing goal leaves below PLAN_MAX_SERIALIZED_BYTES, so that ending it always commits: a reason of
+ * RPC_GOAL_NOTE_MAX_CHARS characters takes up to six bytes for each, as JSON escapes it.
+ */
+const GOAL_END_RESERVE_BYTES = 8 * 1024;
 /** Longest text update_plan accepts for an outcome or substep, in characters: one checklist line. */
 export const PLAN_ITEM_TEXT_MAX_CHARS = 64;
 export const RESERVED_PLAN_COMMAND_NAMES: ReadonlySet<string> = new Set(["plan", "build"]);
@@ -51,7 +56,17 @@ export const RESERVED_PLAN_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"submit_plan",
 	"update_plan_progress",
 	"request_replan",
+	"update_goal",
 ]);
+
+/** What a planning state makes of a request: the tools it offers and the policy it runs under. */
+export type ProviderMode = "build" | "plan" | "approved" | "goal";
+
+export function providerMode(state: PlanningState): ProviderMode {
+	if (state.mode === "plan") return "plan";
+	if (state.goal?.status === "active") return "goal";
+	return state.plan?.phase === "active" ? "approved" : "build";
+}
 
 const AGENT_MODES = new Set<AgentMode>(["build", "plan"]);
 const PLAN_PHASES = new Set<PlanPhase>(["draft", "ready", "active", "completed", "handed_off"]);
@@ -362,10 +377,24 @@ export function assertSequentialPlanExecution(plan: PlanState): void {
 	}
 }
 
+function serializedBytes(state: PlanningState): number {
+	return Buffer.byteLength(JSON.stringify(state), "utf8");
+}
+
 export function assertPlanningStateWithinBounds(state: PlanningState): void {
-	const serialized = JSON.stringify(state);
-	if (Buffer.byteLength(serialized, "utf8") > PLAN_MAX_SERIALIZED_BYTES) {
+	if (serializedBytes(state) > PLAN_MAX_SERIALIZED_BYTES) {
 		throw new ToolRejectionError(`Planning state exceeds the ${PLAN_MAX_SERIALIZED_BYTES}-byte limit`);
+	}
+}
+
+/** Refuse a goal's change from `current` to `next` that grows it into the room its ending needs. */
+export function assertGoalLeavesRoomToEnd(current: PlanningState, next: PlanningState): void {
+	const bytes = serializedBytes(next);
+	const limit = PLAN_MAX_SERIALIZED_BYTES - GOAL_END_RESERVE_BYTES;
+	if (bytes > limit && bytes > serializedBytes(current)) {
+		throw new ToolRejectionError(
+			`the goal would take ${bytes} bytes of at most ${limit}; shorten what the call adds, or replace a long note with a shorter one first`,
+		);
 	}
 }
 
@@ -405,10 +434,11 @@ export function assertPlanRevision(
 }
 
 /**
- * The trusted policy text for the mode and plan phase. `scratchWrites` says whether Plan mode offers `write` and `edit`
- * inside the session scratch directory.
+ * The trusted policy text of the mode's requests, empty for Build. `scratchWrites` says whether Plan mode offers
+ * `write` and `edit` inside the session scratch directory.
  */
-export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrites = false): string {
+export function formatPlanPolicy(mode: ProviderMode, scratchWrites = false): string {
+	if (mode === "goal") return formatGoalPolicy();
 	if (mode === "plan") {
 		const capabilities = scratchWrites
 			? "The host-enforced research capability profile permits workspace/network reads, vetted Git/GitHub inspection, explicitly trusted integration reads, and write/edit of files inside the session scratch directory only, for notes and drafts such as plan, pull request, or issue text. Arbitrary process execution, any other file mutation, untrusted integrations, custom tools, and delegation are blocked."
@@ -428,7 +458,7 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrit
 			`Preserve canonical ids only for unchanged outcomes and substeps. Finish by calling submit_plan. ${capabilities}`,
 		].join("\n");
 	}
-	if (phase === "active") {
+	if (mode === "approved") {
 		return [
 			"[VOLT APPROVED PLAN — TRUSTED HOST POLICY]",
 			"Execute the exact approved checklist. Its title, summary, outcome and substep text and detail, ordering, hierarchy, and scope are immutable during execution.",

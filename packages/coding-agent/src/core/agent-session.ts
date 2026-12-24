@@ -51,6 +51,7 @@ import type { ExtensionRegistry } from "./extensions/registry.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import type { GoalState, GoalUpdate } from "./goal.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
 import type { LspServerStatus } from "./lsp/manager.ts";
@@ -1903,6 +1904,11 @@ export class AgentSession {
 	/** End the active goal as incomplete; resolves with the state then current. */
 	endGoalIncomplete(reason: string): Promise<PlanningState> {
 		return this._planning.endGoalIncomplete(reason);
+	}
+
+	/** Change the active goal's list; resolves with the goal once it commits. */
+	updateGoal(change: GoalUpdate): Promise<GoalState> {
+		return this._planning.updateGoal(change);
 	}
 
 	/** Commit a draft plan update; resolves after the new revision commits. */

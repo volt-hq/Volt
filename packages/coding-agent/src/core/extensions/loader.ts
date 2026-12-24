@@ -449,7 +449,7 @@ function createExtensionAPI(
 		registerTool(tool: ToolDefinition): void {
 			assertRunning();
 			if (RESERVED_PLAN_TOOL_NAMES.has(tool.name)) {
-				throw new Error(`Extension tool '${tool.name}' is reserved by native Plan mode`);
+				throw new Error(`Extension tool '${tool.name}' is reserved by Volt`);
 			}
 			extension.tools.set(tool.name, {
 				definition: tool,

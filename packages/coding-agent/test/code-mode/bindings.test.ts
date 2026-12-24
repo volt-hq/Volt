@@ -41,6 +41,7 @@ const DESIGN_NEVER = [
 	"submit_plan",
 	"update_plan_progress",
 	"request_replan",
+	"update_goal",
 	"jobs",
 	"subagent",
 	"subagent_registry",

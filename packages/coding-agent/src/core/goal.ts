@@ -1,16 +1,26 @@
 /**
  * The rules of a goal ({@link GoalState}), an objective the agent works on
- * turn after turn until it ends: how each transition changes it, and the
- * checkpoint the model reads. Everything here is pure: `planning.ts` parses a
- * goal as part of the planning state, and `session/planning.ts` commits its
- * transitions.
+ * turn after turn until it ends: how each transition and each `update_goal`
+ * call changes it, the policy its requests run under, and the checkpoint the
+ * model reads. Everything here is pure: `planning.ts` parses a goal as part of
+ * the planning state, and `session/planning.ts` commits its changes.
  */
 
 import { randomUUID } from "node:crypto";
-import type { GoalState } from "@hansjm10/volt-protocol";
+import type { GoalItemStatus, GoalState } from "@hansjm10/volt-protocol";
 import { RPC_GOAL_OBJECTIVE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
+import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type { GoalState };
+
+/** What one `update_goal` call changes. Outcomes can be added, but not removed or reworded. */
+export interface GoalUpdate {
+	/** Texts of new outcomes. */
+	add?: readonly string[];
+	/** The new status and note of outcomes, which may be ones `add` adds. */
+	update?: ReadonlyArray<{ id: string; status: GoalItemStatus; note?: string }>;
+	assumptions?: readonly string[];
+}
 
 /** A new active goal of session `sessionId`. The objective stays exactly as the user wrote it. */
 export function createGoal(objective: string, sessionId: string): GoalState {
@@ -47,8 +57,68 @@ export function incompleteGoal(goal: GoalState | undefined, reason: string): Goa
 	return { ...goal, status: "incomplete", reason };
 }
 
+/**
+ * The goal with `change` applied: first the new outcomes, then the updates,
+ * then the assumptions. An outcome or assumption that is listed already is not
+ * added again, so a repeated call changes nothing. The limits are the
+ * parser's: `parsePlanningState` still has to accept the result.
+ */
+export function updatedGoal(goal: GoalState, change: GoalUpdate): GoalState {
+	const { items, assumptions, ...rest } = cloneGoalState(goal);
+	for (const text of change.add ?? []) {
+		if (items.some((item) => oneLine(item.text) === oneLine(text))) continue;
+		items.push({ id: `${items.length + 1}`, text: text.trim(), status: "open" });
+	}
+	const updated = new Set<string>();
+	for (const { id, status, note: writtenNote } of change.update ?? []) {
+		const index = items.findIndex((item) => item.id === id);
+		const item = items[index];
+		if (!item) throw new ToolRejectionError(`the goal has no outcome with id ${JSON.stringify(id)}`);
+		if (updated.has(id)) throw new ToolRejectionError(`the call updates outcome ${id} twice`);
+		updated.add(id);
+		const note = writtenNote?.trim();
+		if (!note && status !== "open") {
+			throw new ToolRejectionError(
+				status === "done"
+					? `outcome ${id} can be done only with the evidence as its note in this call`
+					: `outcome ${id} can be unfinished only with the reason as its note in this call`,
+			);
+		}
+		// Evidence and reasons belong to the status they were given for, so an earlier note is never kept.
+		items[index] = { id, text: item.text, status, ...(note ? { note } : {}) };
+	}
+	for (const assumption of change.assumptions ?? []) {
+		if (assumptions.some((listed) => oneLine(listed) === oneLine(assumption))) continue;
+		assumptions.push(assumption.trim());
+	}
+	return { ...rest, items, assumptions };
+}
+
 export function cloneGoalState(goal: GoalState): GoalState {
 	return { ...goal, items: goal.items.map((item) => ({ ...item })), assumptions: [...goal.assumptions] };
+}
+
+/** The trusted policy text of an active goal's requests. */
+export function formatGoalPolicy(): string {
+	return [
+		"[VOLT GOAL MODE — TRUSTED HOST POLICY]",
+		"Work on the goal's objective without the user. Nobody will answer: never ask a question, request confirmation, or end a turn to wait for the user.",
+		"Begin with a brief look at the relevant code. Then call update_goal to add the outcomes that must hold for the objective to be met in the user's own words, and the assumptions you make. Add outcomes, not tasks: usually two to seven, each one checkable. You can add more later, but no outcome can be removed or reworded.",
+		"When something needs a decision, decide instead of asking: take the most sensible option for this project and record it as an assumption.",
+		"Project instructions still apply, and the goal grants no extra permission.",
+		"Mark an outcome done only after verifying it against the current state, with the evidence as its note: the command and its result, or the file and what it shows. After later changes, verify the outcomes they affect again, and reopen those that no longer hold.",
+		"When an outcome is blocked, set it aside as unfinished with the exact reason and work on the others. Once no other outcome is open, try each one you set aside once more.",
+		"Take no irreversible or outward-facing action the user did not ask for, such as publishing, deploying, force-pushing, or deleting data. An outcome that needs one is blocked.",
+		"Wait for background jobs with the jobs tool instead of ending the turn.",
+	].join("\n");
+}
+
+function oneLine(text: string): string {
+	return text.trim().replace(/\s+/g, " ");
+}
+
+function formatObjective(objective: string): string {
+	return `[VOLT GOAL CHECKPOINT — TRUSTED HOST STATE]\n\nObjective, in the user's words:\n${objective}`;
 }
 
 /**
@@ -57,16 +127,24 @@ export function cloneGoalState(goal: GoalState): GoalState {
  * assumption does.
  */
 export function formatGoalCheckpoint(goal: GoalState): string {
-	const line = (text: string): string => text.replace(/\s+/g, " ");
+	return `${formatObjective(goal.objective)}\n\n${formatGoalList(goal)}`;
+}
+
+/** Whether `text` is a goal checkpoint with this objective, whatever its list was. */
+export function isCheckpointOfObjective(text: string, objective: string): boolean {
+	return text.startsWith(`${formatObjective(objective)}\n\nOutcomes:\n`);
+}
+
+/** The part of the checkpoint the model can change: every outcome on a line, and the assumptions. */
+export function formatGoalList(goal: Pick<GoalState, "items" | "assumptions">): string {
 	const outcomes = goal.items.map(
-		(item) => `- [${item.status}] ${line(item.text)}${item.note ? ` — ${line(item.note)}` : ""} (id: ${item.id})`,
+		(item) =>
+			`- [${item.status}] ${oneLine(item.text)}${item.note ? ` — ${oneLine(item.note)}` : ""} (id: ${item.id})`,
 	);
 	return [
-		"[VOLT GOAL CHECKPOINT — TRUSTED HOST STATE]",
-		`Objective, in the user's words:\n${goal.objective}`,
 		`Outcomes:\n${outcomes.length === 0 ? "(No outcomes yet.)" : outcomes.join("\n")}`,
 		...(goal.assumptions.length === 0
 			? []
-			: [`Assumptions:\n${goal.assumptions.map((assumption) => `- ${line(assumption)}`).join("\n")}`]),
+			: [`Assumptions:\n${goal.assumptions.map((assumption) => `- ${oneLine(assumption)}`).join("\n")}`]),
 	].join("\n\n");
 }
