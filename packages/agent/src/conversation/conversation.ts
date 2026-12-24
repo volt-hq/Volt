@@ -2540,10 +2540,12 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		);
 	}
 
-	async setPlanning(planning: PlanningSnapshot): Promise<void> {
+	/** Append a planning snapshot. A guard authorizes it on the commit lane, as in {@link append}. */
+	async setPlanning(planning: PlanningSnapshot, guard?: () => boolean): Promise<void> {
 		this.assertActive();
-		await this.commit((drafts) =>
-			drafts.add({ type: "planning_state_change", visibility: "public", payload: { planning } }),
+		await this.commit(
+			(drafts) => drafts.add({ type: "planning_state_change", visibility: "public", payload: { planning } }),
+			guard,
 		);
 	}
 

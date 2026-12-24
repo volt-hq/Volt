@@ -425,7 +425,7 @@ export class AgentSession {
 	/** The log the conversation writes, held from `takeLog` until the conversation closes it. */
 	private _log: ConversationLog | undefined;
 	/** Writes of this session's log through its conversation. */
-	private _sessionWriter!: SessionWriter;
+	private _sessionWriter!: ConversationSessionWriter;
 	private readonly _streamFn: StreamFn;
 	private readonly _toolProgressDiagnostics: ToolProgressDiagnostics;
 	private readonly _diagnostics: BackgroundJobDiagnostics;
@@ -1147,7 +1147,7 @@ export class AgentSession {
 	}
 
 	/** The session's writer while it is open: each write is a conversation intent. */
-	private _createSessionWriter(): SessionWriter {
+	private _createSessionWriter(): ConversationSessionWriter {
 		const conversation = this._conversation;
 		// Writes end with the session, and a write after the log is lost reports the loss. The
 		// session's own teardown writes go to the conversation.
@@ -1165,7 +1165,7 @@ export class AgentSession {
 			},
 			setThinkingLevel: async (thinkingLevel) => await active().setThinkingLevel(thinkingLevel),
 			setFastMode: async (enabled) => await active().setFastMode(enabled),
-			setPlanning: async (planning) => await active().setPlanning(planning),
+			setPlanning: async (planning, guard) => await active().setPlanning(planning, guard),
 			setName: async (name) => await active().setName(name),
 			setLabel: async (targetId, label) => await active().setLabel(targetId, label),
 		});

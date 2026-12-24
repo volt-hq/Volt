@@ -569,7 +569,7 @@ export interface ConversationWriteIntents {
 	setModel(provider: string, modelId: string): Promise<void>;
 	setThinkingLevel(thinkingLevel: ThinkingLevelChangeEntry["thinkingLevel"]): Promise<void>;
 	setFastMode(enabled: boolean): Promise<void>;
-	setPlanning(planning: PlanningState): Promise<void>;
+	setPlanning(planning: PlanningState, guard?: () => boolean): Promise<void>;
 	setName(name: string): Promise<void>;
 	setLabel(targetId: string, label: string | undefined): Promise<void>;
 }
@@ -612,11 +612,14 @@ export class ConversationSessionWriter implements SessionWriter {
 	}
 
 	/** Live host writes only: neither extensions nor a pre-session writer can supply a commit guard. */
-	guarded(guard: () => boolean): Pick<SessionWriter, "appendCustomEntry" | "appendCustomMessageEntry"> {
+	guarded(
+		guard: () => boolean,
+	): Pick<SessionWriter, "appendCustomEntry" | "appendCustomMessageEntry" | "appendPlanningState"> {
 		return {
 			appendCustomEntry: async (type, data) => this.append(customEntry(type, data as JsonValue | undefined), guard),
 			appendCustomMessageEntry: async (type, content, display, details, timestamp) =>
 				this.append(customMessageEntry(type, content, display, details as JsonValue | undefined, timestamp), guard),
+			appendPlanningState: async (planning) => this.intents.setPlanning(planningEntry(planning).planning, guard),
 		};
 	}
 
