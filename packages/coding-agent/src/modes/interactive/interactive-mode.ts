@@ -104,8 +104,10 @@ import {
 } from "../../client/intent-command.ts";
 import {
 	findReviewEngine,
+	modelFieldOptions,
 	type ReviewEngineStart,
 	reviewEngineInput,
+	reviewEngineModelFields,
 	reviewEngineParameterNames,
 	reviewEngineWord,
 	reviewEngineWords,
@@ -7857,20 +7859,18 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The review's options in one form, from the grammar's declaration, starting at the `remembered` values, with
-	 * `extraFields` (such as the review models) after them: the review's input and every value the form answered.
-	 * Undefined when it is cancelled.
+	 * The review's options in one form of `fields`: the review's input, read by the grammar's declaration, and every
+	 * value the form answered. Undefined when it is cancelled.
 	 */
 	private async promptForReviewOptions(
 		command: IntentCommand,
-		remembered: Readonly<Record<string, IntentCommandValue>>,
-		extraFields: readonly UiNodeFormField[] = [],
+		fields: UiNodeFormField[],
 	): Promise<{ input: IntentCommandInput; values: Readonly<Record<string, IntentCommandValue>> } | undefined> {
 		const response = await this.showHostRequestDialog(
 			{
 				kind: "form",
 				title: "Review options (Enter starts the review)",
-				fields: [...intentCommandForm(command, remembered), ...extraFields],
+				fields,
 			},
 			{},
 		);
@@ -7891,19 +7891,12 @@ export class InteractiveMode {
 		} catch {
 			return undefined;
 		}
-		const references = models.map((model) => `${model.provider}/${model.id}`);
 		const current: ReviewModels = {
 			reviewModel: settings.reviewModel ?? null,
 			reviewVerifierModel: settings.reviewVerifierModel ?? null,
 		};
-		const options = (fallback: { value: string; label: string }, selected: string | null) => [
-			fallback,
-			// A setting that names a model the host no longer has stays, so the form does not change it unasked.
-			...(selected !== null && !references.includes(selected)
-				? [{ value: selected, label: `${selected} (unavailable)` }]
-				: []),
-			...references.map((value) => ({ value })),
-		];
+		const options = (fallback: { value: string; label: string }, selected: string | null) =>
+			modelFieldOptions(models, selected === null ? [] : [selected], (value) => `${value} (unavailable)`, fallback);
 		return {
 			current,
 			fields: [
@@ -7928,6 +7921,22 @@ export class InteractiveMode {
 				},
 			],
 		};
+	}
+
+	/**
+	 * `fields` with the options `engine` marks as models listing the host's models, which are read only for such an
+	 * engine. The options stay text when the host cannot say.
+	 */
+	private async withEngineModels(fields: UiNodeFormField[], engine: RpcReviewEngine): Promise<UiNodeFormField[]> {
+		const marked = Object.values(engine.parameters?.properties ?? {}).some(
+			(setting) => "format" in setting && setting.format === "model",
+		);
+		if (!marked) return fields;
+		try {
+			return reviewEngineModelFields(fields, engine, (await this.store.client.query("models")).models);
+		} catch {
+			return fields;
+		}
 	}
 
 	/**
@@ -8132,10 +8141,12 @@ export class InteractiveMode {
 			// The form opens with what the launcher last started this engine with; the built-in review adds its models.
 			const engineKey = chosen === STANDARD_ENGINE_WORD ? STANDARD_ENGINE_WORD : chosen.id;
 			const models = chosen === STANDARD_ENGINE_WORD ? await this.reviewModelFields() : undefined;
+			const fields = intentCommandForm(command, this.settingsManager.getReviewLastOptions(engineKey));
 			const answered = await this.promptForReviewOptions(
 				command,
-				this.settingsManager.getReviewLastOptions(engineKey),
-				models?.fields,
+				chosen === STANDARD_ENGINE_WORD
+					? [...fields, ...(models?.fields ?? [])]
+					: await this.withEngineModels(fields, chosen),
 			);
 			if (answered === undefined) {
 				this.showStatus("Review cancelled");
