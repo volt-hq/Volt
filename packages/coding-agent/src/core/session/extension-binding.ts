@@ -115,6 +115,7 @@ export type ExtensionBindingSession = Pick<
 	| "setSessionName"
 	| "getActiveToolNames"
 	| "getAllTools"
+	| "reviewableToolNames"
 	| "setActiveToolsByName"
 	| "setModel"
 	| "thinkingLevel"
@@ -389,7 +390,7 @@ export class SessionExtensionBinding {
 			sessionWriter: () => host.sessionWriter(),
 			work: () => host.work(),
 			reviewEngines: () => host.reviewEngines(),
-			toolNames: () => host.session.getAllTools().map((tool) => tool.name),
+			reviewableToolNames: () => host.session.reviewableToolNames(),
 			ownsKindWork: (owner, workId) => host.extensionKinds().owns(owner, workId),
 			startReview: (target, review) => host.startReview(target, review),
 			trackAncillaryWork: (work) => host.trackAncillaryWork(work),
