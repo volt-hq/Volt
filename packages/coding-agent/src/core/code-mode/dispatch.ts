@@ -73,7 +73,7 @@ export interface CodeModeDispatchHost {
 		parentToolCallId: string,
 		signal: AbortSignal,
 	): Promise<CallToolResult>;
-	/** Calls to the MCP server from scripts that may run at once, across the process. */
+	/** Calls to the MCP server that may run at once, across the process, from scripts or not. */
 	mcpServerLimit(server: string): number;
 }
 

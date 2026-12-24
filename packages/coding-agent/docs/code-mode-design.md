@@ -593,7 +593,7 @@ Decided. After the host checks of section 5.9, each nested call enters a per-scr
 #### Limits
 
 - **Per script:** at most 10 nested calls run at once (DeepSeek's default). With the pool's cap of four scripts per process (section 5.3), a process runs at most 40 nested calls at once.
-- **Per MCP server:** at most 4 calls at once by default, counted across every script in the process. A server's MCP configuration may set `maxConcurrentCalls` to change this; 1 serializes a server that does not handle concurrent requests well. This adds one optional field to the MCP server configuration format.
+- **Per MCP server:** at most 4 calls at once by default, counted across the process: calls from scripts, the `mcp` tool, and direct tools, and resource and prompt reads. A server's MCP configuration may set `maxConcurrentCalls` to change this; 1 serializes a server that does not handle concurrent requests well. This adds one optional field to the MCP server configuration format.
 - Every session, subagents included, has its own MCP manager, so the count is kept for the process and keyed by server id rather than kept by a manager. A call starts while fewer calls to its server id than its own configured limit run, which is the configured limit itself whenever the sessions share a configuration.
 - A `maxConcurrentCalls` that is not a positive integer is ignored with a configuration warning. The field does not change cached tool metadata, and it is not reported to clients.
 
@@ -608,7 +608,7 @@ Decided. After the host checks of section 5.9, each nested call enters a per-scr
 
 #### The code-mode tool at the top level
 
-The code-mode tool declares `executionMode: "sequential"`, so the agent loop runs it alone within its batch. Sibling top-level calls in the same model response therefore never run during a script, where a sibling MCP call would bypass the per-server limit. Models rarely issue code mode in the same response as other calls, so the cost is small.
+The code-mode tool declares `executionMode: "sequential"`, so the agent loop runs it alone within its batch. Sibling top-level calls in the same model response therefore never run during a script. Models rarely issue code mode in the same response as other calls, so the cost is small.
 
 Rejected:
 
