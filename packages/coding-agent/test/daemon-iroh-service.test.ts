@@ -10,11 +10,13 @@ import {
 	type IrohBiStreamLike,
 	readIrohJsonlLine,
 } from "../src/core/protocol/transport/iroh-transport.ts";
+import type { IrohRemoteAuditEvent } from "../src/core/remote/iroh/audit.ts";
 import { IROH_REMOTE_ALPN } from "../src/core/remote/iroh/protocol.ts";
 import { decodeIrohRemoteTicketPayload } from "../src/core/remote/iroh/ticket.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
 import type { ControlEvent, RemoteTransportHealth } from "../src/daemon/control-protocol.ts";
 import {
+	classifyIrohHandshakeError,
 	formatIrohLoadError,
 	type IrohConnectionLike,
 	type IrohEndpointLike,
@@ -297,6 +299,14 @@ async function waitForHealthyDaemon(agentDir: string): Promise<DaemonProbeResult
 	}
 	expect(status.healthy).toBe(true);
 	return status;
+}
+
+function readAuditEvents(agentDir: string, type: string): IrohRemoteAuditEvent[] {
+	return readFileSync(getDaemonPaths(agentDir).auditPath, "utf8")
+		.trimEnd()
+		.split("\n")
+		.map((line) => JSON.parse(line) as IrohRemoteAuditEvent)
+		.filter((event) => event.type === type);
 }
 
 async function expectIrohEndpointReady(control: DaemonClient): Promise<void> {
@@ -649,6 +659,53 @@ async function readJsonLine(
 	}
 	return { value: JSON.parse(result.line) as Record<string, unknown>, rest: result.rest };
 }
+
+// Captured from @hansjm10/volt-iroh 1.1.1-volt.7 on loopback: accept() gives Rust debug text, connect() display text.
+const ACCEPT_TIMEOUT_TEXT = "TimedOut";
+const ACCEPT_ALPN_TEXT =
+	'TransportError(Error { code: Code::crypto(78), frame: None, reason: "peer doesn\'t support any known protocol", crypto: Some(NoApplicationProtocol) })';
+const CONNECT_TIMEOUT_TEXT = "timed out";
+const CONNECT_CLOSED_TEXT =
+	"aborted by peer: the application or application protocol caused the connection to be closed during the handshake";
+const CONNECT_TLS_TEXT =
+	"aborted by peer: the cryptographic handshake failed: error 48: invalid peer certificate: UnknownIssuer";
+const HOSTILE_ADDRESS = "203.0.113.9:4433";
+const HOSTILE_TOKEN = "hs-secret-1007";
+const HOSTILE_REASON = `${HOSTILE_ADDRESS} token=${HOSTILE_TOKEN}\ntimed out\nTimedOut the cryptographic handshake failed: error 120 Code::crypto(78)`;
+const CONNECT_HOSTILE_CLOSE_TEXT = `closed by peer: ${HOSTILE_REASON} (code 7)`;
+/** How connect() wraps its text when the daemon runs with RUST_BACKTRACE=1. */
+const withRustBacktrace = (text: string): string =>
+	`ConnectingError::ConnectionError (/rust/library/core/src/task/poll.rs:258:39)\nCaused by:\n    ${text}\n\nStack backtrace:\n   0: _napi_register_module_v1`;
+
+describe("incoming handshake error classification", () => {
+	it.each([
+		["accept() timeout", ACCEPT_TIMEOUT_TEXT, "timeout"],
+		["connect() timeout", CONNECT_TIMEOUT_TEXT, "timeout"],
+		["connect() timeout with a backtrace", withRustBacktrace(CONNECT_TIMEOUT_TEXT), "timeout"],
+		["accept() without a shared ALPN", ACCEPT_ALPN_TEXT, "alpn"],
+		["accept() with another TLS alert", ACCEPT_ALPN_TEXT.replace("crypto(78)", "crypto(28)"), "tls"],
+		["accept() with a transport error", ACCEPT_ALPN_TEXT.replace("Code::crypto(78)", "PROTOCOL_VIOLATION"), "other"],
+		["a peer that refuses the host's identity", CONNECT_TLS_TEXT, "tls"],
+		["the same with a backtrace", withRustBacktrace(CONNECT_TLS_TEXT), "tls"],
+		["a TLS failure on the host", CONNECT_TLS_TEXT.replace("aborted by peer: ", ""), "tls"],
+		["a peer that closes during the handshake", CONNECT_CLOSED_TEXT, "closed"],
+		["a peer close with a hostile reason", `${CONNECT_CLOSED_TEXT}: ${HOSTILE_REASON}`, "closed"],
+		["an application close with a hostile reason", CONNECT_HOSTILE_CLOSE_TEXT, "closed"],
+		["a peer that was reset", "reset by peer", "closed"],
+		["a local close", "closed", "other"],
+		["an unknown text", `unknown failure: ${CONNECT_TIMEOUT_TEXT}`, "other"],
+		["an empty text", "", "other"],
+	])("classifies %s", (_name, text, errorClass) => {
+		expect(classifyIrohHandshakeError(new Error(text))).toBe(errorClass);
+	});
+
+	it.each([[undefined], [null], [{ message: CONNECT_TIMEOUT_TEXT }], [CONNECT_TIMEOUT_TEXT]])(
+		"classifies %j, which is no Error, as other",
+		(value) => {
+			expect(classifyIrohHandshakeError(value)).toBe("other");
+		},
+	);
+});
 
 describe("relay config resolution", () => {
 	it("defaults to the Volt production relays", () => {
@@ -3435,6 +3492,151 @@ describe.skipIf(!nativeAvailable)("voltd iroh pre-registration ownership", () =>
 					.poll(() => readFileSync(logPath, "utf8").includes("iroh service stopped"), { timeout: 5_000 })
 					.toBe(true);
 			}
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("audits why incoming handshakes fail without recording their error text", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "voltd-iroh-reject-class-"));
+		const paths = getDaemonPaths(agentDir);
+		const relayEndpointId = "ab".repeat(32);
+		const suppressedGate = createDeferred();
+		let daemonStopped = false;
+		let control: DaemonClient | undefined;
+		const direct: IrohIncomingLike["remoteAddr"] = async () => ({ kind: "ip", addr: "127.0.0.1:62872" });
+		const failingConnect = (
+			remoteAddr: IrohIncomingLike["remoteAddr"],
+			connect: () => Promise<IrohConnectionLike>,
+		): IrohIncomingLike => ({ remoteAddr, accept: async () => ({ connect }), async refuse() {} });
+		const incomings: IrohIncomingLike[] = [
+			{
+				remoteAddr: direct,
+				accept: () => Promise.reject(new Error(ACCEPT_TIMEOUT_TEXT)),
+				async refuse() {},
+			},
+			failingConnect(
+				async () => ({ kind: "relay", addr: "https://relay.example.test/", endpointId: relayEndpointId }),
+				() => Promise.reject(new Error(CONNECT_HOSTILE_CLOSE_TEXT)),
+			),
+			failingConnect(
+				() => Promise.reject(new Error("Incoming already consumed")),
+				() => Promise.reject(CONNECT_TIMEOUT_TEXT),
+			),
+			failingConnect(direct, () => Promise.reject(new Error(CONNECT_TLS_TEXT))),
+			failingConnect(direct, async () => {
+				await suppressedGate.promise;
+				throw new Error(CONNECT_TLS_TEXT);
+			}),
+		];
+		const daemon = runVoltDaemon({ agentDir, foreground: false }, [
+			createIrohDaemonService(
+				{ relayMode: "disabled" },
+				{ decorateEndpoint: (endpoint) => withInjectedIncomings(endpoint, incomings) },
+			),
+		]);
+
+		try {
+			const status = await waitForHealthyDaemon(agentDir);
+			control = createDaemonClient({
+				socketPath: status.socketPath,
+				client: "cli",
+				version: "test",
+				authToken: status.authToken,
+				reconnect: false,
+			});
+			await expect
+				.poll(() => readAuditEvents(agentDir, "iroh_security_transport_rejected").length, { timeout: 15_000 })
+				.toBe(4);
+			suppressedGate.resolve();
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			expect((await control.request({ type: "shutdown" })).type).toBe("ok");
+			await expect(daemon).resolves.toBe(0);
+			daemonStopped = true;
+
+			// The incomings are handled side by side, so their events have no fixed order.
+			const rejections = readAuditEvents(agentDir, "iroh_security_transport_rejected").sort((a, b) =>
+				String(a.details?.errorClass).localeCompare(String(b.details?.errorClass)),
+			);
+			const rejection = (details: Record<string, unknown>) => ({
+				type: "iroh_security_transport_rejected",
+				timestamp: expect.any(Number),
+				success: false,
+				error: "incoming transport handshake failed",
+				details: { phase: "transport_connect", ...details },
+			});
+			expect(rejections).toEqual([
+				rejection({ errorClass: "closed", relayEndpointId }),
+				rejection({ errorClass: "other" }),
+				rejection({ errorClass: "timeout" }),
+				rejection({ errorClass: "tls" }),
+			]);
+			const suppressions = readAuditEvents(agentDir, "security_events_rate_limited");
+			expect(suppressions).toHaveLength(1);
+			expect(suppressions[0]?.details).toMatchObject({
+				eventType: "iroh_security_transport_rejected",
+				sampledCount: 4,
+				suppressedCount: 1,
+			});
+
+			const audit = readFileSync(paths.auditPath, "utf8");
+			const log = readFileSync(paths.logPath, "utf8");
+			for (const text of [HOSTILE_ADDRESS, HOSTILE_TOKEN, "by peer", "UnknownIssuer"]) {
+				expect(audit).not.toContain(text);
+				expect(log).not.toContain(text);
+			}
+			expect(log).not.toMatch(/handshake|connection error|timed ?out/i);
+		} finally {
+			suppressedGate.resolve();
+			if (!daemonStopped) {
+				await control?.request({ type: "shutdown" }).catch(() => {});
+				await daemon;
+			}
+			await control?.close();
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	}, 30_000);
+
+	it("audits a client that offers another ALPN as an ALPN mismatch", async () => {
+		const agentDir = mkdtempSync(join(tmpdir(), "voltd-iroh-reject-alpn-"));
+		let endpoint: IrohEndpointLike | undefined;
+		let phone: PhoneEndpoint | undefined;
+		let control: DaemonClient | undefined;
+		const daemon = runVoltDaemon({ agentDir, foreground: false }, [
+			createIrohDaemonService(
+				{ relayMode: "disabled" },
+				{
+					decorateEndpoint: (bound) => {
+						endpoint = bound;
+						return bound;
+					},
+				},
+			),
+		]);
+
+		try {
+			const status = await waitForHealthyDaemon(agentDir);
+			control = createDaemonClient({
+				socketPath: status.socketPath,
+				client: "cli",
+				version: "test",
+				authToken: status.authToken,
+				reconnect: false,
+			});
+			await expectIrohEndpointReady(control);
+			phone = await createPhoneEndpoint();
+			await expect(
+				phone.connect(endpoint?.addr(), Array.from(Buffer.from("volt/other-alpn", "utf8"))),
+			).rejects.toThrow();
+			await expect
+				.poll(() => readAuditEvents(agentDir, "iroh_security_transport_rejected").map((event) => event.details), {
+					timeout: 15_000,
+				})
+				.toEqual([{ phase: "transport_connect", errorClass: "alpn" }]);
+		} finally {
+			await phone?.close().catch(() => {});
+			await control?.request({ type: "shutdown" }).catch(() => {});
+			await daemon;
+			await control?.close();
 			rmSync(agentDir, { recursive: true, force: true });
 		}
 	}, 30_000);
