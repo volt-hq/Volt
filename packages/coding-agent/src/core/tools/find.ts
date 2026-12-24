@@ -248,7 +248,10 @@ export function createFindToolDefinition(
 						const rl = createInterface({ input: child.stdout });
 						let stderr = "";
 						let childError: Error | undefined;
-						const lines: string[] = [];
+						const normalizedSearchPath = toPosixPath(searchPath).replace(/\/+$/, "");
+						const relativized: string[] = [];
+						let printed = false;
+						let resultLimitReached = false;
 						let stopRequested = false;
 
 						stopChild = () => {
@@ -266,8 +269,28 @@ export function createFindToolDefinition(
 							stderr += chunk.toString();
 						});
 
-						rl.on("line", (line) => {
-							lines.push(line);
+						rl.on("line", (rawLine) => {
+							printed = true;
+							if (resultLimitReached) return;
+							const line = rawLine.replace(/\r$/, "").trim();
+							if (!line) return;
+							const hadTrailingSlash = line.endsWith("/") || line.endsWith("\\");
+							const normalizedLine = toPosixPath(line);
+							let relativePath = normalizedLine;
+							if (normalizedLine.startsWith(`${normalizedSearchPath}/`)) {
+								relativePath = normalizedLine.slice(normalizedSearchPath.length + 1);
+							} else {
+								relativePath = toPosixPath(path.relative(searchPath, line));
+							}
+							if (hadTrailingSlash && !relativePath.endsWith("/")) relativePath += "/";
+							if (pathPatternFilter && !pathPatternFilter.test(relativePath)) return;
+							if (relativized.length >= effectiveLimit) {
+								// More than asked for: stop fd. Its close event still settles the call.
+								resultLimitReached = true;
+								stopChild?.();
+								return;
+							}
+							relativized.push(relativePath);
 						});
 
 						child.on("error", (error) => {
@@ -292,33 +315,10 @@ export function createFindToolDefinition(
 							}
 							if (code !== 0) {
 								const errorMsg = stderr.trim() || `fd exited with code ${code}`;
-								if (lines.length === 0) {
+								if (!printed) {
 									settle(() => reject(new Error(errorMsg)));
 									return;
 								}
-							}
-
-							const relativized: string[] = [];
-							let resultLimitReached = false;
-							for (const rawLine of lines) {
-								const line = rawLine.replace(/\r$/, "").trim();
-								if (!line) continue;
-								const hadTrailingSlash = line.endsWith("/") || line.endsWith("\\");
-								const normalizedLine = toPosixPath(line);
-								const normalizedSearchPath = toPosixPath(searchPath).replace(/\/+$/, "");
-								let relativePath = normalizedLine;
-								if (normalizedLine.startsWith(`${normalizedSearchPath}/`)) {
-									relativePath = normalizedLine.slice(normalizedSearchPath.length + 1);
-								} else {
-									relativePath = toPosixPath(path.relative(searchPath, line));
-								}
-								if (hadTrailingSlash && !relativePath.endsWith("/")) relativePath += "/";
-								if (pathPatternFilter && !pathPatternFilter.test(relativePath)) continue;
-								if (relativized.length >= effectiveLimit) {
-									resultLimitReached = true;
-									break;
-								}
-								relativized.push(relativePath);
 							}
 
 							if (relativized.length === 0) {

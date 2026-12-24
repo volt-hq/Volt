@@ -769,6 +769,29 @@ describe("Coding Agent Tools", () => {
 			expect(output).not.toContain("ignored.txt");
 		});
 
+		it("should show the limit of a path pattern only when there are more matches", async () => {
+			const paths = ["a", "b", "c"].map((name) => {
+				mkdirSync(join(testDir, "src", name), { recursive: true });
+				writeFileSync(join(testDir, "src", name, "index.ts"), "");
+				return `src/${name}/index.ts`;
+			});
+			writeFileSync(join(testDir, "index.ts"), "");
+			const find = (limit: number) =>
+				findTool.execute("test-call-find-limit", { pattern: "src/**/index.ts", path: testDir, limit });
+
+			const limited = await find(2);
+			const [listed, notice] = getTextOutput(limited).split("\n\n");
+			const first = listed.split("\n");
+			expect(new Set(first).size).toBe(2);
+			expect(paths).toEqual(expect.arrayContaining(first));
+			expect(notice).toBe("[2 results limit reached. Use limit=4 for more, or refine pattern]");
+			expect(limited.details).toEqual({ resultLimitReached: 2 });
+
+			const all = await find(3);
+			expect(new Set(getTextOutput(all).split("\n"))).toEqual(new Set(paths));
+			expect(all.details).toBeUndefined();
+		});
+
 		it("should surface fd glob parse errors", async () => {
 			await expect(
 				findTool.execute("test-call-15", {
