@@ -91,6 +91,8 @@ Override defaults when you need specific values:
 
 The file reloads each time you open `/model`. Edit during session; no restart needed.
 
+If the file cannot be read, for example because of a JSON mistake or a missing required field, `/model` shows the reason and the file's path. Open conversations keep the models, keys, headers, and overrides of the last version they could read; a conversation opened while the file is broken has built-in models only. Once you repair the file, the next `/model` uses its new contents. Deleting the file removes the custom models.
+
 ## Google AI Studio Example
 
 Use `google-generative-ai` with a `baseUrl` to add models from Google AI Studio, including custom Gemma 4 entries:

@@ -126,6 +126,8 @@ export const modelsQuery = defineQuery({
 		const scoped = session.scopedModels.filter((scopedModel) => registry.hasConfiguredAuth(scopedModel.model));
 		const cycleScope: ReadonlyArray<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }> =
 			session.scopedModels.length > 0 ? scoped : models.map((model) => ({ model }));
+		// It names a path on this machine, so it stays with clients in the host's trust domain.
+		const error = ctx.profile.name === "local" ? registry.getError() : undefined;
 		return {
 			models: models.map((model) => ({
 				...toIrohRemoteAgentOptionsCatalogModel(model),
@@ -136,6 +138,7 @@ export const modelsQuery = defineQuery({
 				modelId: model.id,
 				...(thinkingLevel === undefined ? {} : { thinkingLevel }),
 			})),
+			...(error === undefined ? {} : { error }),
 		};
 	},
 });
