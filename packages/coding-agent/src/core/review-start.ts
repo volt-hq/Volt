@@ -57,7 +57,7 @@ export interface ReviewStartEnvironment {
 }
 
 export interface ConversationReviewOptions {
-	/** A paired remote device started it: the project must be trusted, and failures are not described. */
+	/** A paired remote device started it: the project must be trusted, and it gets only host-generated failure text. */
 	readonly remote: boolean;
 	/** The id of the extension engine to review with; none for the built-in pipeline. */
 	readonly engine?: string;
@@ -235,11 +235,9 @@ async function startReviewAt(
 						passes: session.reviewPasses,
 						work: ctx,
 					});
-					if (options.remote && result.status === "failed") {
-						return { outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE };
-					}
 					return reviewWorkExecution(result, reviewed);
 				} catch (error) {
+					// Unlike a failed result, a thrown error's text was not sanitized.
 					if (options.remote) return { outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE };
 					throw error;
 				} finally {

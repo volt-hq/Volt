@@ -483,14 +483,14 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 	/** How review `workId` ended: its run as its record says, else as its work does. */
 	private async end(workId: string): Promise<ExtensionReviewEnd> {
 		const record = await getCanonicalReviewRun(this.host.sessionManager, workId);
-		if (record !== undefined) {
-			return {
-				status: record.status,
-				...(record.errorMessage === undefined ? {} : { error: record.errorMessage }),
-				run: project(record),
-			};
-		}
 		const work = this.host.work().get(workId);
+		if (record !== undefined) {
+			// After a failed model request, the work's error is the stored sentence followed by the provider's own text,
+			// which records do not keep. Any other error is the record's: the work's may be cut short.
+			const { errorMessage } = record;
+			const error = errorMessage !== undefined && work?.error?.startsWith(errorMessage) ? work.error : errorMessage;
+			return { status: record.status, ...(error === undefined ? {} : { error }), run: project(record) };
+		}
 		return {
 			status: work?.outcome === "cancelled" ? "cancelled" : "failed",
 			error: work?.error ?? "The review ended without a run record",
