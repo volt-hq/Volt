@@ -141,7 +141,7 @@ Streaming items:
 
 MCP server calls report messages in `partial.content` and progress in the presentation:
 
-- If the only running tool is the `mcp` gateway with `action: "call"` and matching `server` and `tool`, updates use the gateway's `toolCallId`. There is no separate server `start` or `end`. The gateway ends with its own result.
+- A call made by the `mcp` gateway or a direct tool updates that tool call's own item, with its `toolCallId` and `toolName`, whatever else runs. There is no separate server `start` or `end`: the item ends with the tool's own result.
 - Other calls, such as those nested in `run_code`, have their own `start`, `update`, and `end` items with `toolCallId` `mcp_call:<id>`, `toolName` `mcp`, and start arguments `{server, tool}`. No entry commits them, so they leave the streaming state when they end.
 
 Keyed values (`value.kind` is the key's family):
