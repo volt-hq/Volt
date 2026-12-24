@@ -57,6 +57,7 @@ function createInspector(
 		actions?: PlanDetailsAction[];
 		onReturnFocus?: () => void;
 		onToggleFocus?: () => void;
+		onHidden?: (hidden: boolean) => void;
 		requestRender?: () => void;
 	} = {},
 ): PlanInspectorComponent {
@@ -65,6 +66,7 @@ function createInspector(
 		onAction: (action) => options.actions?.push(action),
 		onReturnFocus: options.onReturnFocus ?? (() => undefined),
 		onToggleFocus: options.onToggleFocus ?? (() => undefined),
+		onHidden: options.onHidden,
 		requestRender: options.requestRender ?? (() => undefined),
 	});
 	inspector.setViewportRows(22);
@@ -895,6 +897,32 @@ describe("PlanInspectorComponent", () => {
 			expect(rows.at(-1)).toContain("up/down scroll");
 			expect(rows.at(-2)).toContain(phase === "ready" ? "[ Execute Plan ]" : "Canonical active lifecycle summary");
 		}
+	});
+
+	it("reports each render that leaves it highlighted without a row, and each that has rows", () => {
+		const reported: boolean[] = [];
+		const inspector = createInspector(planning("active"), { onHidden: (hidden) => reported.push(hidden) });
+		const render = (rows: number): boolean[] => {
+			inspector.setViewportRows(rows);
+			inspector.render(60);
+			return reported.splice(0);
+		};
+		expect(render(0)).toEqual([]);
+		expect(render(1)).toEqual([false]);
+
+		inspector.focused = true;
+		expect(render(1)).toEqual([false]);
+		expect(render(0)).toEqual([true]);
+		expect(render(0)).toEqual([true]);
+
+		// Selected without the focus, as under a search.
+		inspector.setSelected(true);
+		inspector.focused = false;
+		expect(render(0)).toEqual([true]);
+		expect(render(12)).toEqual([false]);
+
+		inspector.setSelected(false);
+		expect(render(0)).toEqual([]);
 	});
 
 	it("routes focus controls through configurable keybindings", () => {
