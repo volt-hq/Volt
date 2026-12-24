@@ -132,7 +132,7 @@ import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanSt
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
-import { planReady, runOutcome } from "../../core/run-outcome.ts";
+import { goalContinues, planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
@@ -620,6 +620,8 @@ export class InteractiveMode {
 	private readyPlanFocusKey: string | undefined;
 	/** Last observed plan identity/phase, used to announce a live active-to-completed transition once. */
 	private lastObservedPlan: { id: string; phase: PlanPhase } | undefined;
+	/** The goal that was active when the planning state last changed. */
+	private activeGoalId: string | undefined;
 	/** Completed plans stay in the client fold but are only shown on request. */
 	private revealedCompletedPlanId: string | undefined;
 	private defaultEditor: CustomEditor;
@@ -2796,6 +2798,9 @@ export class InteractiveMode {
 				return;
 			}
 
+			// The goal's next turn follows by itself.
+			if (goalContinues(this.planning())) return;
+
 			// Skip the alert when the terminal reports that it is focused - the user
 			// is already looking at it. Terminals without focus reporting stay
 			// "unknown" and keep alerting as before.
@@ -3746,13 +3751,18 @@ export class InteractiveMode {
 				const mode = text === "/plan" ? "plan" : "build";
 				try {
 					await this.clientConnected.promise;
-					const unchanged = this.planning().mode === mode;
+					const unchanged = this.planning().mode === mode && this.planning().goal === undefined;
 					// The plan UI follows the mode as the client fold applies it; the transcript marks the switch.
 					await this.store.client.intent("set_agent_mode", { mode });
 					if (unchanged) this.showStatus(mode === "plan" ? "Already in Plan mode" : "Already in Build mode");
 				} catch (error: unknown) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				}
+				return;
+			}
+			if (text === "/goal" || text.startsWith("/goal ")) {
+				this.editor.setText("");
+				await this.handleGoalCommand(text.slice("/goal".length).trim());
 				return;
 			}
 			if (text === "/plan-details") {
@@ -4838,6 +4848,7 @@ export class InteractiveMode {
 				hasText: this.editor.getText().length > 0,
 				agentMode: planning.mode,
 				planReady: planning.plan?.phase === "ready",
+				...(planning.goal === undefined ? {} : { goal: planning.goal }),
 				planChooserFocused: focused !== null && (focused === this.planInspector || focused === this.planDetails),
 			}),
 		);
@@ -4861,6 +4872,13 @@ export class InteractiveMode {
 		if (plan?.phase === "completed" && previous?.id === plan.id && previous.phase === "active") {
 			this.showStatus("Plan complete · /plan-details to view");
 		}
+		const goal = planning.goal;
+		if (goal && goal.id === this.activeGoalId && goal.status !== "active") {
+			if (goal.status === "stopped") this.showStatus("Goal stopped · /goal to resume it");
+			// A goal that ends between turns has no run whose end alerts.
+			else if (!this.runActive()) this.scheduleTurnDoneAlert(false);
+		}
+		this.activeGoalId = goal?.status === "active" ? goal.id : undefined;
 		this.refreshPlanningUi(planning);
 	}
 
@@ -7122,6 +7140,18 @@ export class InteractiveMode {
 		this.chatContainer.addChild(new Spacer(1));
 		this.chatContainer.addChild(new Text(theme.fg("dim", `Session name set: ${name}`), 1, 0));
 		this.ui.requestRender();
+	}
+
+	/** `/goal <objective>` starts a goal; `/goal` resumes a stopped one, or goes on with a waiting one now. */
+	private async handleGoalCommand(objective: string): Promise<void> {
+		await this.clientConnected.promise;
+		try {
+			await this.store.client.intent("start_goal", objective ? { objective } : {});
+		} catch (error: unknown) {
+			this.showWarning(error instanceof Error ? error.message : String(error));
+			// A long objective is not typed again.
+			if (objective && !this.editor.getText()) this.editor.setText(`/goal ${objective}`);
+		}
 	}
 
 	private async handleFastCommand(text: string): Promise<void> {

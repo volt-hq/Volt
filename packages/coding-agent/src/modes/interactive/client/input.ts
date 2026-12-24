@@ -26,6 +26,7 @@ import type {
 } from "@hansjm10/volt-protocol";
 import { WORK_NOTICE_CUSTOM_TYPE } from "@hansjm10/volt-protocol";
 import type { AutocompleteItem, SlashCommand } from "@hansjm10/volt-tui";
+import { goalActive } from "../../../core/goal.ts";
 import type { TuiStore } from "./tui-store.ts";
 
 type ThinkingLevel = ClientState["thinkingLevel"];
@@ -277,7 +278,7 @@ export class TuiInput {
 	/**
 	 * What the interrupt key stops now: a compaction or a branch summary; a
 	 * retry while it waits; the running turn, or running work when no shell
-	 * command runs; else a shell command.
+	 * command runs; a shell command; else a goal that waits for its next turn.
 	 */
 	interruptible(): Interruptible | undefined {
 		const phase = this.store.phase;
@@ -288,7 +289,9 @@ export class TuiInput {
 		const bash = this.bashRunning();
 		// A turn comes first; a foreground shell command keeps its priority over background work.
 		if (phase?.operation === "turn" || (!bash && this.workRunning())) return "run";
-		return bash ? "bash" : undefined;
+		if (bash) return "bash";
+		const { planning } = this.store.state;
+		return planning && goalActive(planning) ? "run" : undefined;
 	}
 
 	/** Stop `target`; stopping a run takes the queued input back first, for the editor. */

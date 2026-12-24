@@ -1,7 +1,7 @@
 import type { StopReason } from "@hansjm10/volt-ai";
 import { describe, expect, it } from "vitest";
 import type { AgentMode, PlanningState, PlanPhase } from "../src/core/planning.ts";
-import { planReady, type RunOutcome, runOutcome } from "../src/core/run-outcome.ts";
+import { goalContinues, planReady, type RunOutcome, runOutcome } from "../src/core/run-outcome.ts";
 
 describe("runOutcome", () => {
 	it.each<[StopReason | undefined, RunOutcome]>([
@@ -36,5 +36,21 @@ describe("planReady", () => {
 		["build", undefined, false],
 	])("%s mode, %s plan -> %s", (mode, phase, expected) => {
 		expect(planReady(planning(mode, phase))).toBe(expected);
+	});
+});
+
+describe("goalContinues", () => {
+	it.each([
+		["active", true],
+		["stopped", false],
+		["complete", false],
+		["incomplete", false],
+	] as const)("%s goal -> %s", (status, expected) => {
+		const goal = { id: "goal", sessionId: "session", objective: "Go", status, items: [], assumptions: [], checks: 0 };
+		expect(goalContinues({ mode: "build", plan: null, goal })).toBe(expected);
+	});
+
+	it("no goal -> false", () => {
+		expect(goalContinues({ mode: "build", plan: null })).toBe(false);
 	});
 });

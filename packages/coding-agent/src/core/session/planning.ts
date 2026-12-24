@@ -368,8 +368,9 @@ export class SessionPlanning {
 	}
 
 	/** Stop an active goal: it starts no more turns until the user resumes it. */
-	stopGoal(): Promise<void> {
-		return this.enqueue(async () => {
+	async stopGoal(): Promise<void> {
+		if (!goalActive(this.state)) return;
+		await this.enqueue(async () => {
 			if (goalActive(this.state)) await this.commitGoal({ ...this.state.goal, status: "stopped" });
 		});
 	}

@@ -26,6 +26,7 @@ import {
 	resultText,
 	type ToolPresenter,
 } from "../ui/presentation.ts";
+import { presentUpdateGoal } from "./goal-presenters.ts";
 import { presentMcpTool } from "./mcp-presenter.ts";
 import { resolveToCwd } from "./path-utils.ts";
 import { presentPlanning } from "./planning-presenters.ts";
@@ -688,6 +689,7 @@ export const BUILTIN_TOOL_PRESENTERS: ReadonlyMap<string, ToolPresenter> = new M
 	["submit_plan", presentPlanning("submit_plan")],
 	["update_plan_progress", presentPlanning("update_plan_progress")],
 	["request_replan", presentPlanning("request_replan")],
+	["update_goal", presentUpdateGoal],
 ]);
 
 const presentUnregisteredMcpTool = presentMcpTool();

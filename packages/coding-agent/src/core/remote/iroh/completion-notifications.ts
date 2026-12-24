@@ -13,7 +13,7 @@ import { MAX_IROH_REMOTE_NOTIFICATION_TITLE_UTF8_BYTES } from "@hansjm10/volt-pr
 import type { AgentSession } from "../../agent-session.ts";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
 import { reviewWorkData } from "../../review-work.ts";
-import { planReady, type RunOutcome, runOutcome } from "../../run-outcome.ts";
+import { goalContinues, planReady, type RunOutcome, runOutcome } from "../../run-outcome.ts";
 import {
 	type IrohRemotePushNotificationDelivery,
 	type IrohRemotePushNotificationIntent,
@@ -187,8 +187,7 @@ export function attachCompletionNotifications(
 			const session = conversation.session;
 			const initial = completionState(session);
 			// The run continues when the stream detaches; its notification is still pushed.
-			void session
-				.waitForIdle()
+			void runEnds(session)
 				.then(() => {
 					const notification = runCompletion(initial, completionState(session), options);
 					if (notification) return attached.deliver(notification);
@@ -200,6 +199,25 @@ export function attachCompletionNotifications(
 			detached = true;
 		},
 	};
+}
+
+/** Resolves once the conversation is idle and no goal starts another turn. */
+async function runEnds(session: AgentSession): Promise<void> {
+	await session.waitForIdle();
+	while (goalContinues(session.planningState)) {
+		await new Promise<void>((resolve) => {
+			const unsubscribe = session.subscribe(
+				(event) => {
+					if (event.type !== "planning_state_changed") return;
+					unsubscribe();
+					resolve();
+				},
+				{ monitorGitContext: false },
+			);
+		});
+		// The turn that ended the goal still reports.
+		await session.waitForIdle();
+	}
 }
 
 export function completionState(session: AgentSession): IrohRemoteCompletionState {

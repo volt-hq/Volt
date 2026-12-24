@@ -125,7 +125,7 @@ function bytesOf(value: unknown): number {
 }
 
 /** `value` clipped to `maxChars`, then to `maxBytes` serialized bytes, cut between characters. */
-function clipToBytes(value: string, maxChars: number, maxBytes: number): string {
+export function clipToBytes(value: string, maxChars: number, maxBytes: number): string {
 	const text = clip(value, maxChars);
 	// bytesOf counts the two quotes JSON wraps a string in.
 	if (bytesOf(text) - 2 <= maxBytes) return text;

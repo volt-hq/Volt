@@ -866,6 +866,7 @@ describe("presenting calls", () => {
 			"submit_plan",
 			"update_plan_progress",
 			"request_replan",
+			"update_goal",
 		]) {
 			expect(BUILTIN_PRESENTERS.tool(tool), tool).toBeDefined();
 		}
@@ -874,6 +875,7 @@ describe("presenting calls", () => {
 		expect(BUILTIN_PRESENTERS.tool("mcp__docs__read_note")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("work_notice")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("review")).toBeDefined();
+		expect(BUILTIN_PRESENTERS.message("volt-goal")).toBeDefined();
 		expect(BUILTIN_PRESENTERS.message("anything")).toBeUndefined();
 	});
 

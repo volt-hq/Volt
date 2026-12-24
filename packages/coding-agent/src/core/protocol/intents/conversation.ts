@@ -233,12 +233,13 @@ export const abortIntent = defineIntent({
 		const { session } = targetOf(ctx);
 		const abortRun = ctx.services.abortRun;
 		if (input.operation === undefined && !abortRun) throw new Error("Cancelling a run is not available in this host");
-		// First, so the goal does not start another turn once this one ends.
-		if (input.operation !== "navigation") await session.stopGoal();
+		// Not awaited before the run stops: an aborted turn starts no other, and stopping must not wait.
+		const stopped = input.operation === "navigation" ? undefined : session.stopGoal();
 		const withdrawn = input.withdrawQueued === true ? { messages: await withdrawQueuedInput(session) } : undefined;
 		if (input.operation === "compaction") session.abortCompaction();
 		else if (input.operation === "navigation") session.abortBranchSummary();
 		else await abortRun?.(session);
+		await stopped;
 		return withdrawn;
 	},
 	accept: (withdrawn) => (withdrawn === undefined ? {} : { result: withdrawn }),
@@ -306,8 +307,9 @@ export const abortRetryIntent = defineIntent({
 	whileBusy: "run",
 	async run(ctx) {
 		const { session } = targetOf(ctx);
-		await session.stopGoal();
+		const stopped = session.stopGoal();
 		session.abortRetry();
+		await stopped;
 	},
 });
 

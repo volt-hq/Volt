@@ -6,6 +6,7 @@
  */
 
 import type { StopReason } from "@hansjm10/volt-ai";
+import { goalActive } from "./goal.ts";
 import type { PlanningState } from "./planning.ts";
 
 export type RunOutcome = "completed" | "failed" | "aborted";
@@ -29,4 +30,13 @@ export function runOutcome(stopReason: StopReason | undefined): RunOutcome {
  */
 export function planReady(planning: PlanningState): boolean {
 	return planning.plan?.phase === "ready";
+}
+
+/**
+ * Whether another turn follows by itself, at once or after a wait: a goal is
+ * active. Its turns are steps of one run, so nothing is done yet when one of
+ * them ends.
+ */
+export function goalContinues(planning: PlanningState): boolean {
+	return goalActive(planning);
 }

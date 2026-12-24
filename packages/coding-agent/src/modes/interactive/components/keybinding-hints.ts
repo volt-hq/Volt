@@ -3,6 +3,7 @@
  */
 
 import { getKeybindings, type Keybinding, type KeyId } from "@hansjm10/volt-tui";
+import { type GoalState, goalProgress } from "../../../core/goal.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 
 export interface KeyTextFormatOptions {
@@ -53,12 +54,21 @@ export function editorTopBorderLabel(mode: "ask" | "steer" | "shell"): string {
 /** The composer's label in Plan mode; its border takes the theme's `planMode` color. */
 export const PLAN_MODE_EDITOR_LABEL = "PLAN · READ-ONLY";
 
+/** The composer's label for a goal: how far it is, and what it waits for when no turn runs. */
+function goalLabel(goal: GoalState, streaming: boolean): string {
+	const { done, total } = goalProgress(goal);
+	const progress = total === 0 ? "GOAL" : `GOAL · ${done}/${total}`;
+	if (goal.status === "stopped") return `${progress} · stopped · /goal resumes`;
+	return streaming ? progress : `${progress} · waiting · ${keyDisplayText("app.interrupt")} stop`;
+}
+
 export function editorTopBorderLabelForState(state: {
 	bashMode: boolean;
 	streaming: boolean;
 	hasText: boolean;
 	agentMode: "build" | "plan";
 	planReady: boolean;
+	goal?: GoalState;
 	/** The ready-plan chooser (plan pane or Plan Details) holds focus; typing there still reaches the composer. */
 	planChooserFocused?: boolean;
 }): string {
@@ -70,6 +80,8 @@ export function editorTopBorderLabelForState(state: {
 	}
 	if (state.agentMode === "plan") return PLAN_MODE_EDITOR_LABEL;
 	if (state.streaming && state.hasText) return editorTopBorderLabel("steer");
+	if (state.goal?.status === "active" || state.goal?.status === "stopped")
+		return goalLabel(state.goal, state.streaming);
 	return "ASK VOLT · BUILD";
 }
 

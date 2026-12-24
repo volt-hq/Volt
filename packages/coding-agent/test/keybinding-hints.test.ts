@@ -1,5 +1,6 @@
 import { KeybindingsManager, setKeybindings } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it } from "vitest";
+import type { GoalState } from "../src/core/goal.ts";
 import { KEYBINDINGS } from "../src/core/keybindings.ts";
 import {
 	editorTopBorderLabel,
@@ -58,6 +59,37 @@ describe("editorTopBorderLabel", () => {
 				planReady: false,
 			}),
 		).toBe("PLAN · READ-ONLY");
+	});
+
+	it("shows how far a goal is, and how to stop or resume it when no turn runs", () => {
+		const label = (status: GoalState["status"], streaming: boolean, done = 1, hasText = false) =>
+			editorTopBorderLabelForState({
+				bashMode: false,
+				streaming,
+				hasText,
+				agentMode: "build",
+				planReady: false,
+				goal: {
+					id: "goal",
+					sessionId: "session",
+					objective: "Complete it",
+					status,
+					items: Array.from({ length: done * 3 }, (_, index) => ({
+						id: `${index}`,
+						text: `Outcome ${index}`,
+						status: index < done ? "done" : "open",
+					})),
+					assumptions: [],
+					checks: 0,
+				},
+			});
+		expect(label("active", true)).toBe("GOAL · 1/3");
+		expect(label("active", true, 0)).toBe("GOAL");
+		expect(label("active", true, 1, true)).toContain("STEER");
+		expect(label("active", false)).toBe(`GOAL · 1/3 · waiting · ${keyDisplayText("app.interrupt")} stop`);
+		expect(label("stopped", false)).toBe("GOAL · 1/3 · stopped · /goal resumes");
+		expect(label("complete", false)).toBe("ASK VOLT · BUILD");
+		expect(label("incomplete", false)).toBe("ASK VOLT · BUILD");
 	});
 
 	it("asks for a ready-plan decision with configured keys once the run settles", () => {

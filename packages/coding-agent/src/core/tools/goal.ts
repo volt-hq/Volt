@@ -11,6 +11,7 @@ import {
 	UPDATE_GOAL_TOOL_NAME,
 } from "../goal.ts";
 import type { PlanningState } from "../planning.ts";
+import { presentUpdateGoal } from "./goal-presenters.ts";
 
 const updateGoalSchema = Type.Object(
 	{
@@ -99,6 +100,7 @@ export function createUpdateGoalToolDefinition(
 			"Keep the active goal's list current: add outcomes that must hold, record evidence as you finish them, set blocked ones aside, and record assumptions. Outcomes cannot be removed or reworded. When none is open, finish runs a separate read-only check that ends the goal or returns the gaps it found.",
 		promptSnippet: "Record the goal's outcomes, evidence, and assumptions, and finish the goal",
 		parameters: updateGoalSchema,
+		present: presentUpdateGoal,
 		executionMode: "sequential",
 		async execute(_toolCallId, input, signal, onUpdate) {
 			const { goal, gaps } = await controller.updateGoal(input, signal, () =>
