@@ -95,6 +95,7 @@ import { extensionPlacement } from "../../utils/extension-placement.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
 import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
+import { TREE_SWEEP_TIMEOUT_MS } from "../process-tree.ts";
 import { admitRemoteIntent } from "../remote-intents.ts";
 import { type ResolvedSessionTargetWithManager, resolveIrohRemoteSessionTarget } from "../session-target.ts";
 import type { SessionWorktreeDaemon } from "../session-worktree.ts";
@@ -130,8 +131,6 @@ export const WORKER_TURN_CAP_MS = 60_000;
 export const WORKER_LOCK_RETRY_MS = 75_000;
 /** Past the turn cap, how long closing the conversations may take before a stopping worker exits anyway. */
 const EXIT_DEADLINE_MARGIN_MS = 10_000;
-/** How long a worker that exits waits for the daemon to end its descendants (`worker_exit`). */
-const EXIT_ANSWER_TIMEOUT_MS = 5_000;
 const LOCK_RETRY_FIRST_DELAY_MS = 50;
 const LOCK_RETRY_MAX_DELAY_MS = 2_000;
 
@@ -566,12 +565,12 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 
 	/**
 	 * End as `exit`: ask the daemon to end the processes descended from this worker (`worker_exit`; not once it
-	 * is lost), then close the connection.
+	 * is lost), waiting as long as that can take, then close the connection.
 	 */
 	const leave = async (exit: WorkerExit): Promise<WorkerRun> => {
 		const descendantsEnded =
 			exit.reason === "stopped" || exit.reason === "failed"
-				? await client.exit(exit.reason, exit.error, EXIT_ANSWER_TIMEOUT_MS)
+				? await client.exit(exit.reason, exit.error, TREE_SWEEP_TIMEOUT_MS)
 				: undefined;
 		await client.close().catch(() => undefined);
 		return { exit, descendantsEnded };

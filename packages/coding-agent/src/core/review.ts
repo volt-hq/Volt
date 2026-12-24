@@ -105,7 +105,7 @@ import {
 	reconcileFindingIdentities,
 	settlePreviousFindings,
 } from "./review-state.ts";
-import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "./review-tool-policy.ts";
+import { WITHHELD_REVIEW_TOOLS } from "./review-tool-policy.ts";
 import {
 	createReviewSnapshotTools,
 	mergeObservedCoverage,
@@ -125,7 +125,6 @@ import type { WorkContext, WorkExecution, WorkRegistry } from "./work/registry.t
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 export { createReviewSeedMessage } from "./review-presentation.ts";
-export { MUTABLE_WORKSPACE_REVIEW_TOOLS };
 export type { ParsedReview, ReviewCoverage, ReviewFinding, ReviewTarget };
 export type ResolvedReview = ReviewSnapshot;
 
@@ -1618,18 +1617,9 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 	const streamlined = options.streamlined === true;
 	// The native probe's name is reserved in every review, so an extension tool can never stand in for it.
 	const inherited = collectParentExtensionTools(options.parentResourceLoader).filter(
-		(tool) =>
-			(!streamlined || tool.name !== "replay_regression") &&
-			tool.name !== PROBE_TOOL_NAME &&
-			!REVIEW_SNAPSHOT_TOOL_NAMES.includes(tool.name as (typeof REVIEW_SNAPSHOT_TOOL_NAMES)[number]),
+		(tool) => !WITHHELD_REVIEW_TOOLS.has(tool.name),
 	);
-	const requestedAuxiliaryTools = [...new Set(options.tools ?? [])].filter(
-		(name) =>
-			(!streamlined || name !== "replay_regression") &&
-			name !== PROBE_TOOL_NAME &&
-			!REVIEW_SNAPSHOT_TOOL_NAMES.includes(name as (typeof REVIEW_SNAPSHOT_TOOL_NAMES)[number]) &&
-			!MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name),
-	);
+	const requestedAuxiliaryTools = [...new Set(options.tools ?? [])].filter((name) => !WITHHELD_REVIEW_TOOLS.has(name));
 	const commandCapable = requestedAuxiliaryTools.includes("bash");
 	let reviewCwd = snapshot.root;
 	let phase: ReviewPass | "preparation" = "preparation";
@@ -2288,13 +2278,9 @@ export async function decidePreviousFindings(
 			);
 		}
 		const controls = controlsWithDefaults(options.controls);
-		const isSnapshotTool = (name: string): boolean =>
-			REVIEW_SNAPSHOT_TOOL_NAMES.includes(name as (typeof REVIEW_SNAPSHOT_TOOL_NAMES)[number]);
-		const auxiliary = [...new Set(options.tools ?? [])].filter(
-			(name) => !isSnapshotTool(name) && name !== PROBE_TOOL_NAME && !MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name),
-		);
+		const auxiliary = [...new Set(options.tools ?? [])].filter((name) => !WITHHELD_REVIEW_TOOLS.has(name));
 		const inherited = collectParentExtensionTools(options.parentResourceLoader).filter(
-			(tool) => !isSnapshotTool(tool.name) && tool.name !== PROBE_TOOL_NAME,
+			(tool) => !WITHHELD_REVIEW_TOOLS.has(tool.name),
 		);
 		const tracker = new ReviewCoverageTracker();
 		const tools = createReviewSnapshotTools(snapshot, tracker);

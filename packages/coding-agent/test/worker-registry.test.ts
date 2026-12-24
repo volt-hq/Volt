@@ -1,6 +1,7 @@
 import type { HostPromptRequest, HostResponse } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type ControlEvent, type ControlResponse, createHelloProof } from "../src/daemon/control-protocol.ts";
+import { TREE_SWEEP_TIMEOUT_MS } from "../src/daemon/process-tree.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLaunchRequest } from "../src/daemon/worker-launcher.ts";
 import {
 	type LiveWorker,
@@ -9,6 +10,7 @@ import {
 	WORKER_FORCED_STOP_TIMEOUT_MS,
 	WORKER_READY_TIMEOUT_MS,
 	WORKER_SHARE_WAIT_MS,
+	WORKERS_STOP_TIMEOUT_MS,
 	WorkerOpenError,
 	type WorkerOpenOutcome,
 	WorkerRegistry,
@@ -865,6 +867,49 @@ describe("worker registry", () => {
 		worker.exit();
 		await stopped;
 		expect(registry.size).toBe(0);
+	});
+
+	it("waits on shutdown until a worker it had to kill has exited, however slowly the process list is read (#1616)", async () => {
+		const { registry, open, start, killed } = setup();
+		const opened = open("s1");
+		const worker = await start(0);
+		await opened;
+		vi.useFakeTimers();
+		try {
+			const settled = vi.fn();
+			void registry.stopAll().then(settled);
+			await vi.advanceTimersByTimeAsync(WORKER_FORCED_STOP_TIMEOUT_MS);
+			expect(killed).toEqual([worker.request.workerId]);
+			await vi.advanceTimersByTimeAsync(TREE_SWEEP_TIMEOUT_MS - 1);
+			expect(settled).not.toHaveBeenCalled();
+			worker.exit({ reason: "crashed", error: "signal SIGKILL" });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(settled).toHaveBeenCalled();
+			expect(registry.size).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("gives up on shutdown on a worker the kill did not end, and a second stop does not wait again (#1616)", async () => {
+		const { registry, open, start } = setup();
+		const opened = open("s1");
+		await start(0);
+		await opened;
+		vi.useFakeTimers();
+		try {
+			const settled = vi.fn();
+			void registry.stopAll().then(settled);
+			await vi.advanceTimersByTimeAsync(WORKERS_STOP_TIMEOUT_MS - 1);
+			expect(settled).not.toHaveBeenCalled();
+			await vi.advanceTimersByTimeAsync(1);
+			expect(settled).toHaveBeenCalledTimes(1);
+			void registry.stopAll().then(settled);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(settled).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("serves an open that waited on a closing conversation once the worker refuses the close", async () => {

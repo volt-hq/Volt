@@ -87,8 +87,11 @@ export async function createIrohRemoteAgentOptions(
 }
 
 export function toIrohRemoteAgentOptionsCatalogModel(model: Model<Api>): RpcCatalogModel {
+	// The wire schema has the base prices alone, and a spread hides the extra field from the type checker.
+	const { tiers: _tiers, ...cost } = model.cost;
 	return {
 		...model,
+		cost,
 		availableThinkingLevels: getSupportedThinkingLevels(model) as ThinkingLevel[],
 		supportsFastMode: supportsFastInference(model),
 	};

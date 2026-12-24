@@ -237,7 +237,7 @@ describe("review intent with an engine", () => {
 				{
 					reviewEngines,
 					settingsManager: { isProjectTrusted: () => trusted },
-					getAllTools: () => [{ name: "bash" }],
+					reviewableToolNames: () => ["bash"],
 				},
 			),
 			...(remote
@@ -322,6 +322,7 @@ describe("review intent with an engine", () => {
 			{ engine: SWARM, tools: ["python"] },
 			"Not available to reviews: python",
 		],
+		["a workspace file tool", { tools: ["read"] }, "Not available to reviews: read"],
 	])("refuses %s before anything starts", async (_name, input, message) => {
 		const { ctx, runReview } = setup();
 		await expect(

@@ -132,7 +132,6 @@ import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanSt
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
-import { MUTABLE_WORKSPACE_REVIEW_TOOLS } from "../../core/review-tool-policy.ts";
 import { planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
@@ -8006,21 +8005,21 @@ export class InteractiveMode {
 
 	/**
 	 * The auxiliary tools the TUI's reviews may use besides their snapshot
-	 * tools (the `reviewTools` setting), of those the conversation offers
-	 * reviews: not its workspace file tools.
+	 * tools (the `reviewTools` setting), of those the host marks as reviewable;
+	 * a warning names the others.
 	 */
 	private async getReviewToolsForRun(): Promise<string[]> {
 		const configuredTools = this.settingsManager.getReviewTools() ?? [];
 		if (configuredTools.length === 0) return [];
 		const { tools } = await this.store.client.query("tools");
-		const availableToolNames = new Set(
-			tools.map((tool) => tool.name).filter((name) => !MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name)),
-		);
-		const selectedTools = configuredTools.filter((name) => availableToolNames.has(name));
-		if (selectedTools.length !== configuredTools.length) {
-			this.showWarning("Some configured auxiliary review tools are unavailable and were omitted.");
+		const reviewable = new Set(tools.filter((tool) => tool.reviewable).map((tool) => tool.name));
+		const omitted = configuredTools.filter((name) => !reviewable.has(name));
+		if (omitted.length > 0) {
+			this.showWarning(
+				`Not available to reviews, left out: ${omitted.map((name) => sanitizeText(name)).join(", ")}`,
+			);
 		}
-		return [...new Set(selectedTools)];
+		return configuredTools.filter((name) => reviewable.has(name));
 	}
 
 	private async showReviewToolsSelector(options: ReviewToolSelectorOption[]): Promise<string[] | undefined> {
@@ -8048,9 +8047,7 @@ export class InteractiveMode {
 	private async configureReviewTools(): Promise<void> {
 		let tools: QueryResult<"tools">["tools"];
 		try {
-			tools = (await this.store.client.query("tools")).tools.filter(
-				(tool) => !MUTABLE_WORKSPACE_REVIEW_TOOLS.has(tool.name),
-			);
+			tools = (await this.store.client.query("tools")).tools.filter((tool) => tool.reviewable);
 		} catch (error) {
 			this.showError(error instanceof Error ? error.message : String(error));
 			return;

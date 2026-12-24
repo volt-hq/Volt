@@ -323,7 +323,7 @@ worker. The daemon does the cleanup itself, and counts only what it observed:
   closing its conversations took too long). Once its conversations have
   closed, so that extensions can stop their own processes in
   `session_shutdown`, it asks the daemon to end its descendants and waits up
-  to 5 seconds for the answer. The daemon ends every process still descended
+  to 11 seconds for the answer. The daemon ends every process still descended
   from the worker: SIGTERM, then SIGKILL to those still running 200 ms later.
   Windows has no SIGTERM for other processes, so there they are terminated at
   once. The worker then ends anything it still finds, and exits.
@@ -357,11 +357,13 @@ from a launcher that exits first. On macOS and Linux, start that launcher
 On macOS and Linux the process list comes from `/proc` (Linux) or `ps`
 (macOS).
 
-If the daemon itself dies in the moment between pausing a worker whose stop
-timed out and killing it, the worker stays paused. It still holds the worker
-gate, so every later daemon start waits 75 seconds and exits with code 7.
-`ps` shows the paused worker in state `T` (its log names its pid); kill it
-with `kill -KILL <pid>`.
+A daemon that exits between pausing a worker whose stop timed out and killing
+it, for example on a second signal, first kills the worker and what it can
+still find of its descendants. Only a daemon that is itself killed with
+SIGKILL, or crashes, in that moment leaves the worker paused. The worker then
+still holds the worker gate, so every later daemon start waits 75 seconds and
+exits with code 7. `ps` shows the paused worker in state `T` (its log names
+its pid); kill it with `kill -KILL <pid>`.
 
 ### Idle exit
 

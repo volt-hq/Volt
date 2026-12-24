@@ -40,6 +40,7 @@ import {
 import type { Personality } from "../personality.ts";
 import { formatPlanPolicy, type PlanningState } from "../planning.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
+import { isReviewableTool } from "../review-tool-policy.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionWriter } from "../session-writer.ts";
 import type { SettingsManager } from "../settings-manager.ts";
@@ -565,6 +566,20 @@ export class SessionToolRuntime {
 				promptGuidelines: definition.promptGuidelines && [...definition.promptGuidelines],
 				sourceInfo: { ...sourceInfo },
 			}));
+	}
+
+	/** The names of the tools `getAllTools` lists that a review of this conversation can be given. */
+	reviewableToolNames(): string[] {
+		return Array.from(this.toolDefinitions)
+			.filter(
+				([name, { extensionId }]) =>
+					this.isToolVisibleToCurrentMode(name) &&
+					isReviewableTool(
+						name,
+						extensionId !== undefined ? "extension" : this.isTrustedBuiltin(name) ? "volt" : "other",
+					),
+			)
+			.map(([name]) => name);
 	}
 
 	getToolDefinition(name: string): ToolDefinition<any, any> | undefined {

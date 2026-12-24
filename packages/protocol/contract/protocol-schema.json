@@ -26450,7 +26450,8 @@
 				"name",
 				"description",
 				"source",
-				"active"
+				"active",
+				"reviewable"
 			],
 			"properties": {
 				"name": {
@@ -26463,6 +26464,9 @@
 					"type": "string"
 				},
 				"active": {
+					"type": "boolean"
+				},
+				"reviewable": {
 					"type": "boolean"
 				}
 			},

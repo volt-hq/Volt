@@ -132,6 +132,8 @@ export const ToolSummarySchema = Type.Object(
 		/** `builtin`, `custom` (an SDK tool), or the scope and source of the extension that registered it. */
 		source: Type.String(),
 		active: Type.Boolean(),
+		/** Whether a review can be given the tool: its passes run in sessions that do not have every tool. */
+		reviewable: Type.Boolean(),
 	},
 	closed,
 );

@@ -167,12 +167,14 @@ export const toolsQuery = defineQuery({
 	async run(ctx) {
 		const { session } = targetOf(ctx);
 		const active = new Set(session.getActiveToolNames());
+		const reviewable = new Set(session.reviewableToolNames());
 		return {
 			tools: session.getAllTools().map((tool) => ({
 				name: tool.name,
 				description: tool.description,
 				source: toolSource(tool.sourceInfo),
 				active: active.has(tool.name),
+				reviewable: reviewable.has(tool.name),
 			})),
 		};
 	},

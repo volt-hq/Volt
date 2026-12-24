@@ -20,7 +20,6 @@ import {
 	linkedCurrentBranchPullRequest,
 	listBaseBranches,
 	listRecentCommits,
-	MUTABLE_WORKSPACE_REVIEW_TOOLS,
 	probeCurrentBranchPullRequest,
 	type ReviewTarget,
 	reviewTargetForRerun,
@@ -122,21 +121,17 @@ function reviewStartAvailability(view: IntentView, input?: ReviewControlsInput):
 }
 
 /**
- * The auxiliary tools a local client named for a review: tools of the
- * conversation besides its workspace file tools (read, grep, find, ls, edit,
- * write), as the TUI's review tools are. With any, the passes run in a
- * disposable checkout of the reviewed head; a command-capable tool such as
- * `bash` is otherwise unrestricted, and sees what the review's prompts carry
- * (a pull request's text included). The immutable snapshot tools are always on.
+ * The auxiliary tools a local client named for a review: the tools of the
+ * conversation that a review's own sessions can be given, any other name
+ * being refused. With any, the passes run in a disposable checkout of the
+ * reviewed head; a command-capable tool such as `bash` is otherwise
+ * unrestricted, and sees what the review's prompts carry (a pull request's
+ * text included). The immutable snapshot tools are always on.
  */
 function reviewTools(ctx: IntentContext, tools: readonly string[] | undefined): readonly string[] | undefined {
 	if (tools === undefined) return undefined;
-	const available = new Set(
-		targetOf(ctx)
-			.session.getAllTools()
-			.map((tool) => tool.name),
-	);
-	const refused = tools.filter((name) => !available.has(name) || MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name));
+	const available = new Set(targetOf(ctx).session.reviewableToolNames());
+	const refused = tools.filter((name) => !available.has(name));
 	if (refused.length > 0) {
 		throw new IntentRejectedError("invalid_input", `Not available to reviews: ${refused.join(", ")}`);
 	}

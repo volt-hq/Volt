@@ -281,7 +281,9 @@ export function addChangeset({
 		.split(/\s+/)
 		.filter(Boolean)
 		.slice(0, 5);
-	const baseSlug = [kind, ...slugWords].join("-");
+	// The linked number keeps parallel branches whose sentences begin alike from adding the same file.
+	const linkedNumber = sentence.match(/\[#(\d+)\]\(/)?.[1];
+	const baseSlug = [kind, linkedNumber, ...slugWords].filter(Boolean).join("-");
 	let file = path.join(changesetDir, `${baseSlug}.md`);
 	for (let suffix = 2; existsSync(file); suffix++) {
 		file = path.join(changesetDir, `${baseSlug}-${suffix}.md`);

@@ -20,6 +20,7 @@ import type {
 	SessionBeforeSwitchEvent,
 	SessionShutdownEvent,
 	SessionStartEvent,
+	ToolDefinition,
 } from "../../src/core/extensions/index.ts";
 import { ConversationHost, type OpenForResult, type WhenUnattached } from "../../src/core/host/conversation-host.ts";
 import type { ConversationFactory, HostedConversation } from "../../src/core/host/hosted-conversation.ts";
@@ -54,6 +55,8 @@ export interface HostHarnessOptions {
 	responses?: string[];
 	/** Give each session a subagent manager over these definitions; children open through the same factory. */
 	subagents?: readonly SubagentDefinition[];
+	/** SDK tools every session gets. */
+	customTools?: ToolDefinition[];
 	/** Permissions the recording extension declares besides `providers`, which it registers the faux provider with. */
 	permissions?: ExtensionPermission[];
 	/** The settings the recording extension declares. */
@@ -170,6 +173,7 @@ export async function createHostHarness(options: HostHarnessOptions = {}): Promi
 				sessionManager,
 				sessionStartEvent,
 				...(subagentToolManager === undefined ? {} : { subagentToolManager }),
+				...(options.customTools === undefined ? {} : { customTools: options.customTools }),
 				model: faux.getModel(),
 			})),
 			services,

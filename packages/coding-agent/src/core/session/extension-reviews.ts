@@ -21,7 +21,6 @@ import type {
 } from "../extensions/types.ts";
 import {
 	MAX_PULL_REQUEST_NUMBER,
-	MUTABLE_WORKSPACE_REVIEW_TOOLS,
 	type ReviewCheckoutSetup,
 	type ReviewEffort,
 	type ReviewRunControls,
@@ -83,8 +82,8 @@ export interface ExtensionReviewRunsHost {
 	sessionWriter(): SessionWriter;
 	work(): WorkRegistry;
 	reviewEngines(): ReviewEngineRegistry;
-	/** The names of the conversation's tools: what a standard review's auxiliary tools are checked against. */
-	toolNames(): readonly string[];
+	/** The names of the conversation's tools a review can be given: a start that names any other is refused. */
+	reviewableToolNames(): readonly string[];
 	/** Whether `workId` is work of a kind the extension `owner` registered. */
 	ownsKindWork(owner: string, workId: string): boolean;
 	startReview(target: ReviewTarget, options: ConversationReviewOptions): Promise<StartedConversationReview>;
@@ -437,8 +436,8 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 			throw invalid("setup applies to a review whose passes run tools in a checkout: name them in tools");
 		}
 		if (tools !== undefined) {
-			const available = new Set(this.host.toolNames());
-			const refused = tools.filter((name) => !available.has(name) || MUTABLE_WORKSPACE_REVIEW_TOOLS.has(name));
+			const available = new Set(this.host.reviewableToolNames());
+			const refused = tools.filter((name) => !available.has(name));
 			if (refused.length > 0) throw invalid(`tools not available to reviews: ${refused.join(", ")}`);
 		}
 		const { parentWorkId } = options;
