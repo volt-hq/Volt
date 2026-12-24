@@ -1072,8 +1072,8 @@ export interface ResolveBoundReviewSnapshotOptions {
 /**
  * Resolve `target` to a snapshot. A pull request review in a conversation bound to a pull request must be
  * that pull request, in its checkout: the target takes the binding's number and URL, the code host is asked
- * from where the binding was made, and the snapshot is checked against the binding. The caller disposes
- * the snapshot.
+ * from the binding's source repository through its remote, and the snapshot is checked against the binding.
+ * The caller disposes the snapshot.
  */
 export async function resolveBoundReviewSnapshot(
 	options: ResolveBoundReviewSnapshotOptions,
@@ -1096,6 +1096,7 @@ export async function resolveBoundReviewSnapshot(
 			...captureOptions,
 			cwd: binding.sourceCwd,
 			number,
+			remote: binding.remote,
 			expectedUrl: binding.pullRequest.url,
 		});
 		const boundProvider = getCodeHostProvider(binding.pullRequest.provider);

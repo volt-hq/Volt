@@ -481,6 +481,7 @@ const WORKTREE = {
 	available: true,
 	dirty: false,
 	aheadBehind: { ahead: 1, behind: 0 },
+	cleanupSkipped: "dirty",
 };
 
 const RESPONSES: ByType<ControlResponse> = {

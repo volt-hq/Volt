@@ -2,7 +2,12 @@ import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { githubCliCodeHostProvider, type ResolvedPullRequestCheckout } from "../../../src/core/code-host/index.ts";
+import { githubCliCodeHostProvider } from "../../../src/core/code-host/index.ts";
+import {
+	readReviewRemoteUrls,
+	selectCurrentReviewRemote,
+	selectNumberedReviewRemote,
+} from "../../../src/core/code-host/review-remote.ts";
 import { assertPrReviewCheckout } from "../../../src/core/pr-review-binding.ts";
 import { IrohRemoteAuditLogger } from "../../../src/core/remote/iroh/audit.ts";
 import { writeIrohRemoteHostState } from "../../../src/core/remote/iroh/state.ts";
@@ -39,6 +44,11 @@ function git(cwd: string, ...args: string[]): string {
 	}).trim();
 }
 
+/** The repositories the workspace has remotes for. Each has the PR of branch `topic` under the same number. */
+const REPOSITORIES = { origin: "owner/project", fork: "contributor/project" } as const;
+type RemoteName = keyof typeof REPOSITORIES;
+const PULL_REQUESTS: Record<string, number | undefined> = { topic: 414, main: 7 };
+
 async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitRunner) {
 	const harness = await createHarness({ settings: { lsp: { enabled: false } } });
 	cleanups.push(() => harness.cleanup());
@@ -46,6 +56,14 @@ async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitR
 	const source = join(root, "workspace");
 	const remote = join(root, "remote.git");
 	const { head, base } = seed.copyTo(source, remote);
+	for (const [name, path] of Object.entries(REPOSITORIES))
+		git(source, "remote", "add", name, `https://github.com/${path}.git`);
+	/** Have `branch` track a remote's branch, as `git push --set-upstream` records it. */
+	const track = (branch: string, remoteName: RemoteName, remoteBranch: string) => {
+		git(source, "config", `branch.${branch}.remote`, remoteName);
+		git(source, "config", `branch.${branch}.merge`, `refs/heads/${remoteBranch}`);
+	};
+	track("main", "origin", "main");
 	const workspace = { name: "project", path: source };
 	const agentDir = join(root, "agent");
 	const statePath = join(root, "state.json");
@@ -70,28 +88,6 @@ async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitR
 		await manager.bindSession(workspace.name, id, `session-${id}`);
 		return result.worktree;
 	};
-	const repository: ResolvedPullRequestCheckout["repository"] = {
-		providerId: "github",
-		host: "github.com",
-		path: "owner/project",
-		canonicalId: "github:github.com/owner/project",
-	};
-	const target: ResolvedPullRequestCheckout = {
-		pullRequest: {
-			provider: "github",
-			url: "https://github.com/owner/project/pull/414",
-			number: 414,
-			title: "PR",
-			repository: "owner/project",
-			headRefName: "topic",
-			headRefOid: head,
-		},
-		repository,
-		headRepository: repository,
-		remote: "origin",
-		remoteUrl: remote,
-		headRef: "refs/pull/414/head",
-	};
 	const reviews = new PrReviewCheckoutManager({
 		agentDir,
 		stateManager: state,
@@ -100,18 +96,43 @@ async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitR
 		runGit: runReviewGit,
 		provider: {
 			...githubCliCodeHostProvider,
-			resolvePullRequestCheckout: async ({ cwd }) => {
-				// Preserve the real provider's dependency on the selected checkout, without network access.
-				git(cwd, "rev-parse", "--git-common-dir");
-				return { ok: true, target };
+			// Choose the remote and repository as the real providers do, from the selected checkout, without network access.
+			resolvePullRequestCheckout: async (options) => {
+				const current = options.number === undefined ? await selectCurrentReviewRemote(options) : undefined;
+				const selected = current ?? (await selectNumberedReviewRemote(options));
+				if (!selected.ok) return selected;
+				const urls = await readReviewRemoteUrls(selected.remote, options);
+				const repository = Array.isArray(urls) ? githubCliCodeHostProvider.canonicalizeRemoteUrl(urls[0]) : null;
+				const number = current?.ok ? PULL_REQUESTS[current.headBranch] : Number(options.number);
+				if (!repository || number === undefined) return { ok: false, error: "No pull request" };
+				return {
+					ok: true,
+					target: {
+						pullRequest: {
+							provider: "github",
+							url: `https://github.com/${repository.path}/pull/${number}`,
+							number,
+							title: "PR",
+							repository: repository.path,
+							headRefName: "topic",
+							headRefOid: head,
+						},
+						repository,
+						headRepository: repository,
+						remote: selected.remote,
+						remoteUrl: remote,
+						headRef: "refs/pull/414/head",
+					},
+				};
 			},
 		},
 	});
-	const request = {
+	const requestIn = (remoteName: RemoteName) => ({
 		sessionId: "review-414",
 		number: "414",
-		expectedPullRequest: { url: target.pullRequest.url, headRefOid: head },
-	};
+		expectedPullRequest: { url: `https://github.com/${REPOSITORIES[remoteName]}/pull/414`, headRefOid: head },
+	});
+	const request = requestIn("origin");
 	const authority = { workspaceGeneration: 1, assertCurrent: () => {} };
 	const bindReview = async (worktreeId: string) => {
 		const record = (await state.listWorktrees()).find((entry) => entry.id === worktreeId)!;
@@ -120,6 +141,29 @@ async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitR
 		});
 		try {
 			await reviews.bind(workspace, session.logWriter, record.prReviewLaunches![0].placement, authority);
+		} finally {
+			await session.closePersistence();
+		}
+	};
+	/** Resume the review as a restarted daemon does, then make the checks that precede a repeated review. */
+	const expectReviewResumes = async (worktreeId: string, remoteName: RemoteName = "origin") => {
+		const resumed = open();
+		const restored = await resumed.manager.resolveSessionWorktree(workspace.name, request.sessionId);
+		expect(restored).toMatchObject({ id: worktreeId });
+		expect(restored?.checkoutArchive).toBeUndefined();
+		expect(existsSync(restored!.path)).toBe(true);
+		const ref = await SessionManager.findForResume(getDefaultSessionDirPath(agentDir), request.sessionId);
+		const session = await SessionManager.open(ref!);
+		try {
+			const binding = session.getPrReviewBinding()!;
+			await expect(assertPrReviewCheckout(binding, session.getCwd())).resolves.toBeUndefined();
+			await expect(reviews.validatePlacement(workspace, binding, authority)).resolves.toBeUndefined();
+			expect(binding).toMatchObject({
+				cwd: restored!.path,
+				sourceCwd: source,
+				remote: remoteName,
+				repositoryId: `github:github.com/${REPOSITORIES[remoteName]}`,
+			});
 		} finally {
 			await session.closePersistence();
 		}
@@ -136,10 +180,13 @@ async function fixture(maxWorktreesPerWorkspace = 1, runReviewGit?: WorktreeGitR
 		auditLogger,
 		open,
 		create,
+		track,
 		reviews,
 		request,
+		requestIn,
 		authority,
 		bindReview,
+		expectReviewResumes,
 	};
 }
 
@@ -366,13 +413,9 @@ describe("#442 worktree reclamation", () => {
 		const prepared = await f.reviews.prepare(f.workspace, request, f.authority);
 		expect(interleave).toBeUndefined();
 		expect(await f.reviews.prepare(f.workspace, request, f.authority)).toEqual(prepared);
-		// Persistence takes over protection, even after the in-flight reservation is released.
-		expect(await f.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({
-			removed: false,
-			reason: "busy",
-		});
-		expect(await f.manager.remove(f.workspace, prepared.worktreeId, { force: true })).toEqual({ ok: true });
+		// Only the preparation holds the source, not the review it prepared.
 		expect(await f.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({ removed: true });
+		expect(await f.manager.remove(f.workspace, prepared.worktreeId, { force: true })).toEqual({ ok: true });
 	});
 
 	it.each(["source resolution", "fetch", "cancelled fetch"])(
@@ -407,84 +450,114 @@ describe("#442 worktree reclamation", () => {
 		const f = await fixture();
 		const source = await f.create("review-source");
 		git(source.path, "checkout", "topic");
-		await f.state.upsertWorktree({ ...source, branch: "topic" });
+		const [record] = await f.state.listWorktrees();
+		expect(record.sessionIds).toEqual(["session-review-source"]);
+		await f.state.upsertWorktree({ ...record, branch: "topic" });
 		expect(
 			await f.reviews.prepare(f.workspace, { ...f.request, sourceWorktreeId: source.id }, f.authority),
 		).toMatchObject({
 			worktreeId: source.id,
 			disposition: "reused",
 		});
+		// Its earlier conversation is closed, but the review has not opened.
+		expect(await f.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({
+			removed: false,
+			reason: "pending_launch",
+		});
+		expect(existsSync(source.path)).toBe(true);
+		await f.bindReview(source.id);
+		// A worktree reviewed in place does not hold itself.
+		expect(await f.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({ removed: true });
+		expect(existsSync(source.path)).toBe(false);
+		await f.expectReviewResumes(source.id);
 	});
 
-	it("protects a pending review's source across restart, retention and unrelated capacity pressure", async () => {
+	it("gives a pending review's source to unrelated capacity pressure after a restart, but not its checkout", async () => {
 		const f = await fixture(2);
 		const source = await f.create("review-source");
 		const request = { ...f.request, sourceWorktreeId: source.id };
 		const prepared = await f.reviews.prepare(f.workspace, request, f.authority);
 		expect(prepared.worktreeId).not.toBe(source.id);
 		const restarted = f.open();
-		expect(await restarted.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({
-			removed: false,
-			reason: "busy",
-		});
-		expect(await restarted.manager.create(f.workspace, { id: "unrelated" })).toEqual({
+		expect(await restarted.manager.create(f.workspace, { id: "unrelated" })).toMatchObject({ ok: true });
+		expect(existsSync(source.path)).toBe(false);
+		expect(await restarted.manager.create(f.workspace, { id: "another" })).toEqual({
 			ok: false,
 			error: "worktree_limit_reached",
 		});
-		expect(existsSync(source.path)).toBe(true);
+		expect(await restarted.manager.archiveDisposable(f.workspace.name, prepared.worktreeId)).toEqual({
+			removed: false,
+			reason: "pending_launch",
+		});
 		expect(await f.reviews.prepare(f.workspace, request, f.authority)).toEqual(prepared);
-		expect(
-			await f.reviews.admit(
-				f.workspace,
-				request.sessionId,
-				prepared.worktreeId,
-				prepared.workingDirectory,
-				f.authority,
-			),
-		).toMatchObject({ sourceCwd: source.path });
 	});
 
-	it.each(["retention", "capacity"])("preserves a bound review's source through %s and resume", async (pressure) => {
+	it.each(
+		(["pending", "opened", "archived"] as const).flatMap((review) =>
+			(["origin", "fork"] as const).flatMap((remote) =>
+				(["cleanup", "remove"] as const).map((action) => ({ review, remote, action })),
+			),
+		),
+	)(
+		"keeps a review ($review) of a PR on $remote usable after $action of its source worktree",
+		async ({ review, remote, action }) => {
+			const f = await fixture(2);
+			const source = await f.create("review-source");
+			f.track(source.branch, remote, "topic");
+			const prepared = await f.reviews.prepare(
+				f.workspace,
+				{ ...f.requestIn(remote), sourceWorktreeId: source.id },
+				f.authority,
+			);
+			expect(prepared.worktreeId).not.toBe(source.id);
+			if (review !== "pending") await f.bindReview(prepared.worktreeId);
+			const restarted = f.open();
+			if (review === "archived") {
+				expect(await restarted.manager.archiveDisposable(f.workspace.name, prepared.worktreeId)).toEqual({
+					removed: true,
+				});
+			}
+			if (action === "cleanup") {
+				expect(await restarted.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({ removed: true });
+			} else {
+				expect(await restarted.manager.remove(f.workspace, source.id)).toEqual({ ok: true });
+			}
+			expect(existsSync(source.path)).toBe(false);
+			if (review === "pending") {
+				expect(
+					await f.reviews.admit(
+						f.workspace,
+						f.request.sessionId,
+						prepared.worktreeId,
+						prepared.workingDirectory,
+						f.authority,
+					),
+				).toMatchObject({ sourceCwd: f.source, remote });
+				await f.bindReview(prepared.worktreeId);
+			}
+			await f.expectReviewResumes(prepared.worktreeId, remote);
+		},
+	);
+
+	it("keeps a review valid after the repository it was started from switches to a branch tracking a fork", async () => {
+		const f = await fixture();
+		const prepared = await f.reviews.prepare(f.workspace, f.request, f.authority);
+		await f.bindReview(prepared.worktreeId);
+		git(f.source, "checkout", "-b", "contribution");
+		f.track("contribution", "fork", "contribution");
+		await f.expectReviewResumes(prepared.worktreeId);
+	});
+
+	it("prepares the PR of the selected worktree's branch when no number is given", async () => {
 		const f = await fixture(2);
 		const source = await f.create("review-source");
-		const prepared = await f.reviews.prepare(f.workspace, { ...f.request, sourceWorktreeId: source.id }, f.authority);
-		await f.bindReview(prepared.worktreeId);
-		const restarted = f.open();
-		if (pressure === "retention") {
-			expect(await restarted.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({
-				removed: false,
-				reason: "busy",
-			});
-			expect(await restarted.manager.archiveDisposable(f.workspace.name, prepared.worktreeId)).toEqual({
-				removed: true,
-			});
-		} else {
-			expect(await restarted.manager.create(f.workspace, { id: "unrelated" })).toMatchObject({ ok: true });
-			await restarted.manager.bindSession(f.workspace.name, "unrelated", "session-unrelated");
-		}
-		const archived = (await restarted.state.listWorktrees()).find((entry) => entry.id === prepared.worktreeId)!;
-		expect(archived.checkoutArchive).toBeDefined();
-		expect(existsSync(archived.path)).toBe(false);
-		expect(existsSync(source.path)).toBe(true);
-		// The source remains a dependency even while the review's own checkout is archived.
-		expect(await restarted.manager.archiveDisposable(f.workspace.name, source.id)).toEqual({
-			removed: false,
-			reason: "busy",
-		});
-		const resumed = f.open();
-		const restored = await resumed.manager.resolveSessionWorktree(f.workspace.name, f.request.sessionId);
-		expect(restored?.path).toBe(archived.path);
-		expect(restored?.checkoutArchive).toBeUndefined();
-		const ref = await SessionManager.findForResume(getDefaultSessionDirPath(f.agentDir), f.request.sessionId);
-		const session = await SessionManager.open(ref!);
-		try {
-			const binding = session.getPrReviewBinding()!;
-			expect(binding.sourceCwd).toBe(source.path);
-			await expect(assertPrReviewCheckout(binding, session.getCwd())).resolves.toBeUndefined();
-			await expect(f.reviews.validatePlacement(f.workspace, binding, f.authority)).resolves.toBeUndefined();
-		} finally {
-			await session.closePersistence();
-		}
+		f.track(source.branch, "origin", "topic");
+		const { number: _number, ...request } = f.request;
+		expect(await f.reviews.resolve(f.workspace, {}, f.authority)).toMatchObject({ pullRequest: { number: 7 } });
+		const prepared = await f.reviews.prepare(f.workspace, { ...request, sourceWorktreeId: source.id }, f.authority);
+		expect(prepared.pullRequest.number).toBe(414);
+		const record = (await f.state.listWorktrees()).find((entry) => entry.id === prepared.worktreeId);
+		expect(record?.prReviewLaunches?.[0].placement.sourceCwd).toBe(f.source);
 	});
 
 	it("reports the same typed capacity error for fresh and archived review preparation", async () => {

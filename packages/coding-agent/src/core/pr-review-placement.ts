@@ -9,6 +9,7 @@ export interface PrReviewPlacement {
 	workspaceGeneration: number;
 	worktreeId: string;
 	cwd: string;
+	/** Root of the workspace repository that code-host lookups run in, never the worktree the review was started from. */
 	sourceCwd: string;
 	sourceRootRelativePath?: string;
 	commonDirectory: string;

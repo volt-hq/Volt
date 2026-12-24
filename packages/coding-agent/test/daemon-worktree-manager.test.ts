@@ -1447,4 +1447,84 @@ describe("worktree manager (real git integration)", () => {
 			rmSync(agentDir, { recursive: true, force: true });
 		}
 	}, 30_000);
+
+	it("lists why cleanup last skipped a checkout until it is archived, removed or replaced under its id", async () => {
+		const agentDir = realpathSync(mkdtempSync(join(tmpdir(), "volt-worktree-git-skip-")));
+		const repoDir = join(agentDir, "repo");
+		mkdirSync(repoDir, { recursive: true });
+		try {
+			const git = (args: string[], cwd: string = repoDir) =>
+				execFileSync("git", args, {
+					cwd,
+					encoding: "utf8",
+					env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
+				});
+			git(["init", "--initial-branch=main"]);
+			git(["config", "core.autocrlf", "false"]);
+			git(["config", "core.eol", "lf"]);
+			git(["config", "user.email", "test@example.com"]);
+			git(["config", "user.name", "Test"]);
+			writeFileSync(join(repoDir, "readme.md"), "hello\n");
+			git(["add", "readme.md"]);
+			git(["commit", "-m", "init"]);
+
+			const stateManager = new IrohRemoteHostStateManager({
+				initialState: createIrohRemoteHostStateFixture({ workspaces: [{ name: "repo", path: repoDir }] }),
+			});
+			const workspace: IrohRemoteWorkspace = { name: "repo", path: repoDir };
+			let now = 1_751_900_000_000;
+			const manager = new WorktreeManager({
+				agentDir,
+				stateManager,
+				auditLogger: new IrohRemoteAuditLogger(),
+				reserveSessionsForRemoval: () => () => {},
+				now: () => now,
+			});
+			const listOne = async () => {
+				const listed = await manager.list(workspace);
+				expect(listed).toHaveLength(1);
+				return listed[0];
+			};
+
+			const created = await manager.create(workspace, { id: "reused" });
+			if (!created.ok) throw new Error(created.detail ?? created.error);
+			await manager.bindSession("repo", "reused", "s-1");
+			expect(await listOne()).not.toHaveProperty("cleanupSkipped");
+
+			const scratch = join(created.worktree.path, "scratch.txt");
+			writeFileSync(scratch, "unsaved\n");
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({ removed: false, reason: "dirty" });
+			expect(await listOne()).toMatchObject({ available: true, cleanupSkipped: "dirty" });
+
+			// Archived: the record stays listed without a checkout, and trying it again is no skip to report.
+			rmSync(scratch);
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({ removed: true });
+			expect(await listOne()).not.toHaveProperty("cleanupSkipped");
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({
+				removed: false,
+				reason: "already_archived",
+			});
+
+			// Restored: the checkout is back, the reason from before the archive is not.
+			expect((await manager.resolveSessionWorktree("repo", "s-1"))?.id).toBe("reused");
+			const restored = await listOne();
+			expect(restored).toMatchObject({ available: true });
+			expect(restored).not.toHaveProperty("cleanupSkipped");
+
+			// Removed by hand after another skip, then created again under the same id.
+			writeFileSync(scratch, "unsaved\n");
+			expect(await manager.archiveDisposable("repo", "reused")).toEqual({ removed: false, reason: "dirty" });
+			expect(await listOne()).toMatchObject({ cleanupSkipped: "dirty" });
+			expect(await manager.remove(workspace, "reused", { force: true })).toEqual({ ok: true });
+			now += 1;
+			// The removed worktree's branch, volt/reused, outlives it.
+			const recreated = await manager.create(workspace, { id: "reused", branch: "volt/again" });
+			if (!recreated.ok) throw new Error(recreated.detail ?? recreated.error);
+			const replacement = await listOne();
+			expect(replacement).toMatchObject({ branch: "volt/again", available: true });
+			expect(replacement).not.toHaveProperty("cleanupSkipped");
+		} finally {
+			rmSync(agentDir, { recursive: true, force: true });
+		}
+	}, 30_000);
 });
