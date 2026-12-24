@@ -8,44 +8,12 @@ import {
 } from "@hansjm10/volt-tui";
 import { APP_NAME } from "../../../config.ts";
 import { theme } from "../../../core/theme/runtime.ts";
-import { renderHalfBlocks } from "./logo.ts";
-
-/**
- * The loop of the Volt app's loading mark (volt-hq/volt-app, VoltLogoSnapLoopTiming): the bolt's
- * halves hold apart, snap together on a spring that overshoots, hold joined, and ease apart again.
- */
-const APART_HOLD_MS = 350;
-const SNAP_MS = 1150;
-const JOINED_HOLD_MS = 1100;
-const DRIFT_MS = 550;
-const CYCLE_MS = APART_HOLD_MS + SNAP_MS + JOINED_HOLD_MS + DRIFT_MS;
-/** The snap's spring, as SwiftUI's `Spring(duration:bounce:)` defines one. */
-const SNAP_BOUNCE = 0.32;
+import { snapPulseText } from "./art/pulse.ts";
+import { ANIMATION_FRAME_INTERVAL_MS, APART_HOLD_MS, boltSeparationAt, VoltBoltAnimation } from "./art/volt-bolt.ts";
 
 /** How far apart the bolt's halves are `elapsedMs` into the loop: 1 apart, 0 joined, below 0 while the snap overshoots. */
 export function boltSeparation(elapsedMs: number): number {
-	const phase = ((elapsedMs % CYCLE_MS) + CYCLE_MS) % CYCLE_MS;
-	if (phase < APART_HOLD_MS) return 1;
-	const driftStart = APART_HOLD_MS + SNAP_MS + JOINED_HOLD_MS;
-	if (phase < driftStart) {
-		// The spring runs on through the joined hold, where it has settled, so the two meet without a seam.
-		const seconds = (phase - APART_HOLD_MS) / 1000;
-		const frequency = (2 * Math.PI) / (SNAP_MS / 1000);
-		const decay = (1 - SNAP_BOUNCE) * frequency;
-		const damped = Math.sqrt(frequency * frequency - decay * decay);
-		return Math.exp(-decay * seconds) * (Math.cos(damped * seconds) + (decay / damped) * Math.sin(damped * seconds));
-	}
-	// Ease in and out: the CSS cubic-bezier(0.42, 0, 0.58, 1), solved for its parameter at this progress.
-	const progress = Math.min(1, (phase - driftStart) / DRIFT_MS);
-	let low = 0;
-	let high = 1;
-	for (let i = 0; i < 20; i++) {
-		const s = (low + high) / 2;
-		if (1.26 * s * (1 - s) ** 2 + 1.74 * s ** 2 * (1 - s) + s ** 3 < progress) low = s;
-		else high = s;
-	}
-	const s = (low + high) / 2;
-	return 3 * s ** 2 - 2 * s ** 3;
+	return boltSeparationAt(elapsedMs);
 }
 
 type Point = readonly [x: number, y: number];
@@ -105,8 +73,8 @@ function isInside(points: readonly Point[], x: number, y: number): boolean {
 }
 
 /**
- * Draw the bolt with its halves `separation` apart as a pixel map `pixelRows` high, for
- * {@link renderHalfBlocks}: "d" and "l" are its dark and light halves.
+ * Draw the bolt with its halves `separation` apart as a pixel map `pixelRows` high:
+ * "d" and "l" are its dark and light halves.
  */
 export function rasterizeBolt(separation: number, pixelRows: number): string[] {
 	const unitsPerPixel = CANVAS.height / pixelRows;
@@ -152,29 +120,33 @@ export function rasterizeBolt(separation: number, pixelRows: number): string[] {
 	return rows;
 }
 
-const FRAME_INTERVAL_MS = 33;
-/** The separations the animation draws between joined and apart: finer than a pixel of the largest bolt. */
-const SEPARATION_STEPS = 64;
-const MAX_BOLT_ROWS = 24;
-/** A bolt lower than this does not read as one: the screen shows its text alone. */
-const MIN_BOLT_ROWS = 6;
+/** Tick interval for smooth snap-synced text pulse + 36-frame Braille playback (~20 fps). */
+const TICK_INTERVAL_MS = Math.min(50, ANIMATION_FRAME_INTERVAL_MS);
+const PULSE_STEP_MS = 50;
+
+export interface LoadingScreenOptions {
+	/** Render a static hero frame without scheduling animation timers. */
+	readonly reducedMotion?: boolean;
+}
 
 /**
- * The full-screen loading animation: the Volt bolt's halves parting and snapping together as the
- * app's loading mark does, centered over what the TUI waits for. It fills the terminal's rows.
+ * The full-screen loading animation: plays Volt's 2x4 Unicode Braille snapping bolt over a
+ * status message that pulses outward from center in sync with the halves snapping together.
  */
 export class LoadingScreenComponent implements Component {
 	private readonly ui: TUI;
+	private readonly animation: VoltBoltAnimation;
 	private message = "";
 	private detail: string | undefined;
 	private startedAt = 0;
 	private timer: NodeJS.Timeout | undefined;
-	/** The separation step the last render drew. */
-	private shownStep: number | undefined;
+	/** The last rendered composite tick key (art frame + snap pulse step). */
+	private shownTick: string | undefined;
 	private cache: { key: string; lines: string[] } | undefined;
 
-	constructor(ui: TUI) {
+	constructor(ui: TUI, options: LoadingScreenOptions = {}) {
 		this.ui = ui;
+		this.animation = new VoltBoltAnimation({ reducedMotion: options.reducedMotion });
 	}
 
 	/** Start the animation at its snap, over `message`. */
@@ -183,9 +155,16 @@ export class LoadingScreenComponent implements Component {
 		this.message = message;
 		// The loop holds its halves apart first; a load starts where they snap together.
 		this.startedAt = performance.now() - APART_HOLD_MS;
+		this.shownTick = undefined;
+		if (this.animation.reducedMotion) {
+			this.ui.requestRender();
+			return;
+		}
 		this.timer = setInterval(() => {
-			if (this.step() !== this.shownStep) this.ui.requestRender();
-		}, FRAME_INTERVAL_MS);
+			if (this.tickKey(this.elapsedMs()) !== this.shownTick) {
+				this.ui.requestRender();
+			}
+		}, TICK_INTERVAL_MS);
 		this.timer.unref();
 	}
 
@@ -198,7 +177,9 @@ export class LoadingScreenComponent implements Component {
 	setDetail(detail: string | undefined): void {
 		if (detail === this.detail) return;
 		this.detail = detail;
-		if (this.timer !== undefined) this.ui.requestRender();
+		if (this.timer !== undefined || this.animation.reducedMotion) {
+			this.ui.requestRender();
+		}
 	}
 
 	invalidate(): void {
@@ -208,43 +189,75 @@ export class LoadingScreenComponent implements Component {
 	render(width: number): RenderFrame {
 		if (width <= 0) return createRenderFrame([]);
 		const rows = Math.max(1, this.ui.terminal.rows);
-		const step = this.step();
-		const key = `${width}:${rows}:${step}:${this.message}\n${this.detail ?? ""}`;
-		if (this.cache?.key !== key) this.cache = { key, lines: this.compose(width, rows, step / SEPARATION_STEPS) };
-		this.shownStep = step;
+		const elapsed = this.elapsedMs();
+		const tick = this.tickKey(elapsed);
+		const key = `${width}:${rows}:${tick}:${this.message}\n${this.detail ?? ""}`;
+		if (this.cache?.key !== key) {
+			this.cache = { key, lines: this.compose(width, rows, elapsed) };
+		}
+		this.shownTick = tick;
 		return createRenderFrame(this.cache.lines);
 	}
 
-	private step(): number {
-		return Math.round(boltSeparation(performance.now() - this.startedAt) * SEPARATION_STEPS);
+	private elapsedMs(): number {
+		return performance.now() - this.startedAt;
 	}
 
-	private compose(width: number, rows: number, separation: number): string[] {
+	private tickKey(elapsed: number): string {
+		if (this.animation.reducedMotion) return "static";
+		const frameIdx = this.animation.frameIndexAt(elapsed);
+		const impact = this.animation.snapImpactAt(elapsed);
+		if (impact > 0) {
+			const pulseStep = Math.floor(elapsed / PULSE_STEP_MS);
+			return `${frameIdx}:p${pulseStep}`;
+		}
+		return `${frameIdx}:calm`;
+	}
+
+	private compose(width: number, rows: number, elapsed: number): string[] {
 		const centered = (line: string, lineWidth = visibleWidth(line)): string =>
 			" ".repeat(Math.max(0, Math.floor((width - lineWidth) / 2))) + line;
-		const text = [
-			theme.fg("muted", truncateToWidth(this.message, width, "")),
-			...(this.detail === undefined ? [] : [theme.fg("dim", truncateToWidth(this.detail, width, ""))]),
-		].map((line) => centered(line));
 
-		// The bolt is the Volt mark: an app renamed via voltConfig.name shows its text alone. It takes most of
-		// the screen's height, over a blank row and the message, as wide as its two pixels a row allow.
-		const boltRows =
+		const messageText = truncateToWidth(this.message, width, "");
+		const impact = this.animation.snapImpactAt(elapsed);
+		const styledMessage = snapPulseText(messageText, impact, {
+			progress: this.animation.snapPulseProgressAt(elapsed),
+			reducedMotion: this.animation.reducedMotion,
+		});
+		const text: string[] = [centered(styledMessage, visibleWidth(messageText))];
+		if (this.detail !== undefined) {
+			const detailLine = theme.fg("dim", truncateToWidth(this.detail, width, ""));
+			text.push(centered(detailLine));
+		}
+
+		// The bolt is the Volt mark: an app renamed via voltConfig.name shows its text alone.
+		const maxArtRows = Math.max(0, Math.min(Math.floor(rows * 0.65), rows - 4));
+		const art =
 			APP_NAME === "volt"
-				? Math.min(
-						MAX_BOLT_ROWS,
-						Math.floor(rows * 0.6),
-						rows - 3,
-						Math.floor((width * CANVAS.height) / (2 * CANVAS.width)),
-					)
-				: 0;
-		const bolt = boltRows < MIN_BOLT_ROWS ? [] : renderHalfBlocks(rasterizeBolt(separation, boltRows * 2));
-		const boltWidth = Math.round((boltRows * 2 * CANVAS.width) / CANVAS.height);
-		const body = [...bolt.map((line) => centered(line, boltWidth)), ...(bolt.length > 0 ? [""] : []), ...text];
+				? this.animation.render(elapsed, width, maxArtRows)
+				: { lines: [], width: 0, frameIndex: 0 };
+
+		const body: string[] = [];
+		for (const line of art.lines) {
+			body.push(centered(line, art.width));
+		}
+		if (art.lines.length > 0) {
+			body.push("");
+		}
+		for (const line of text) {
+			body.push(line);
+		}
 
 		// The bolt and the message sit in the middle; the detail hangs below without moving them.
 		const top = Math.max(0, Math.floor((rows - (body.length - (text.length - 1))) / 2));
-		const lines = [...Array<string>(top).fill(""), ...body].slice(0, rows);
+		const lines: string[] = [];
+		for (let i = 0; i < top && lines.length < rows; i++) {
+			lines.push("");
+		}
+		for (const line of body) {
+			if (lines.length >= rows) break;
+			lines.push(line);
+		}
 		while (lines.length < rows) lines.push("");
 		return lines;
 	}
