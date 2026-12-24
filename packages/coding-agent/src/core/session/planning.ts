@@ -95,7 +95,8 @@ export class SessionPlanning {
 	private readonly host: SessionPlanningHost;
 	private state: PlanningState;
 	private transitionQueue: Promise<void> = Promise.resolve();
-	private transitionInFlight = false;
+	/** The branch generation the running transition was asked for; undefined while none runs. */
+	private transitionGeneration: number | undefined;
 	/** Conversation generation whose successful read currently satisfies the Plan research gate. */
 	private researchGeneration: number | undefined;
 	/** The ready plan a delivery claimed for its transition to draft, and the input that owns the claim. */
@@ -227,12 +228,16 @@ export class SessionPlanning {
 	}
 
 	/**
-	 * Commit a Plan mode snapshot. Runs inside a planning transition; the
+	 * Commit a Plan mode snapshot. Runs inside a planning transition, and
+	 * refuses one asked for on another branch than the active one; the
 	 * committed snapshot becomes the runtime's plan state and is published as
 	 * it commits.
 	 */
 	private async commit(next: PlanningState): Promise<PlanningState> {
 		this.host.assertActive();
+		if (this.host.generation() !== this.transitionGeneration) {
+			throw new Error("The conversation moved to another branch before this change applied; nothing was changed");
+		}
 		const parsed = parsePlanningState(next);
 		if (parsed.mode === "plan" && this.host.hasRunningJobs()) {
 			throw new Error("Cannot enter Plan mode while background jobs are active; abort or wait for them to finish");
@@ -267,16 +272,19 @@ export class SessionPlanning {
 	 * restoration, the planning commit) while the event loop keeps running, so
 	 * they re-validate planning state after every await before committing, and
 	 * a plan mutation called while one is suspended mid-flight is refused.
+	 * Each belongs to the branch that is active when it is asked for, not when
+	 * it runs: `commit` refuses it once the conversation moved to another.
 	 */
 	private enqueue<T>(transition: () => Promise<T>): Promise<T> {
 		this.host.assertActive();
+		const generation = this.host.generation();
 		const result = this.transitionQueue.then(async () => {
 			this.host.assertActive();
-			this.transitionInFlight = true;
+			this.transitionGeneration = generation;
 			try {
 				return await transition();
 			} finally {
-				this.transitionInFlight = false;
+				this.transitionGeneration = undefined;
 			}
 		});
 		const tracked = this.host.trackAncillaryWork(result);
@@ -289,7 +297,7 @@ export class SessionPlanning {
 
 	private assertNoTransitionInFlight(action: string): void {
 		this.host.assertActive();
-		if (this.transitionInFlight) {
+		if (this.transitionGeneration !== undefined) {
 			throw new ToolRejectionError(
 				`${action} is unavailable while a planning transition is in progress; retry once it settles`,
 			);

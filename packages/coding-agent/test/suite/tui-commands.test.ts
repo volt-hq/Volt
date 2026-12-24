@@ -21,13 +21,21 @@ import {
 	type OAuthCredentials,
 	type OAuthLoginCallbacks,
 } from "@hansjm10/volt-ai";
-import type { ExtensionSettings, IntentDescriptor, QueryResult } from "@hansjm10/volt-protocol";
+import type {
+	ExtensionSettings,
+	GoalStatus,
+	IntentDescriptor,
+	PlanningState,
+	QueryResult,
+} from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { ExtensionAPI, ExtensionFactory } from "../../src/core/extensions/index.ts";
 import { theme } from "../../src/core/theme/runtime.ts";
 import type { CustomEditor } from "../../src/modes/interactive/components/custom-editor.ts";
 import { workOutcomeLine } from "../../src/modes/interactive/components/work-notice.ts";
 import { openBrowser } from "../../src/utils/open-browser.ts";
+import { holdBuildPreparation } from "./harness.ts";
 import {
 	choose,
 	createTuiHarness,
@@ -257,6 +265,197 @@ describe("TUI model, mode, and settings commands", () => {
 		await tui.submit("/plan");
 		await waitForScreen(tui, "Cannot enter Plan mode while background jobs are active");
 		expect(tui.store.state.planning?.mode).toBe("build");
+	});
+
+	const goalState = (status: GoalStatus): PlanningState => ({
+		mode: "build",
+		plan: null,
+		goal: {
+			id: "goal-1",
+			sessionId: "any-session",
+			objective: "Complete the CSV export",
+			status,
+			items: [],
+			assumptions: [],
+			checks: 0,
+			...(status === "incomplete" ? { reason: "no progress" } : {}),
+		},
+	});
+
+	const PLAN_MODE: PlanningState = { mode: "plan", plan: null };
+	const BUILD_MODE: PlanningState = { mode: "build", plan: null };
+	const READY_PLAN: PlanningState = {
+		mode: "plan",
+		plan: {
+			id: "plan-1",
+			revision: 2,
+			phase: "ready",
+			title: "Export",
+			summary: "Write the export.",
+			steps: [{ id: "step-1", text: "Write it", status: "pending" }],
+		},
+	};
+
+	/** What the composer of a branch in `state` shows. */
+	const composerLabel = ({ mode, plan }: PlanningState): string =>
+		plan ? "PLAN READY" : mode === "plan" ? "PLAN · READ-ONLY" : "ASK VOLT · BUILD";
+
+	/** What a change could alter of the branch the session is on. */
+	const onBranch = ({ sessionManager, planningState }: AgentSession) => ({
+		leaf: sessionManager.getLeafId(),
+		planning: planningState,
+		entries: sessionManager.getEntries().filter((entry) => entry.type === "planning_state_change").length,
+	});
+
+	/**
+	 * Submit /build on a branch in state `from` and then `next`, move to a sibling branch in state `to` before the
+	 * wait for MCP servers ends, and end it: the branch stays as it was, and the TUI shows `refusals` and its mode.
+	 */
+	async function expectBranchKept(
+		scenario: { from: PlanningState; to: PlanningState; refusals: number },
+		next?: (tui: TuiModeFixture) => Promise<void> | void,
+	): Promise<void> {
+		const { harness, tui } = await start();
+		const { session } = harness.startup;
+		await session.sessionWriter.appendCustomEntry("shared");
+		const shared = session.sessionManager.getLeafId()!;
+		await session.sessionWriter.appendPlanningState(scenario.to);
+		const target = session.sessionManager.getLeafId()!;
+		await session.navigateTree(shared, { summarize: false });
+		await session.sessionWriter.appendPlanningState(scenario.from);
+		await waitForScreen(tui, composerLabel(scenario.from));
+
+		const preparation = holdBuildPreparation(session);
+		const intent = vi.spyOn(tui.store.client, "intent");
+		const building = tui.submit("/build");
+		await preparation.reached;
+		const following = next?.(tui);
+		const asked = next === undefined ? 1 : 2;
+		await vi.waitFor(() => expect(intent).toHaveBeenCalledTimes(asked));
+		const settled = Promise.allSettled(intent.mock.results.map((result) => result.value));
+		await tui.store.client.intent("navigate_tree", { entryId: target });
+		await vi.waitFor(() => expect(tui.store.state.leafId).toBe(target));
+		const before = onBranch(session);
+		expect(before).toMatchObject({ leaf: target, planning: scenario.to });
+		preparation.release();
+		await Promise.all([building, following, settled]);
+		const screen = await waitForScreen(tui, "moved to another branch", composerLabel(scenario.to));
+		expect(screen.split("moved to another branch")).toHaveLength(scenario.refusals + 1);
+		expect(tui.store.state.planning).toEqual(scenario.to);
+		expect(onBranch(session)).toEqual(before);
+	}
+
+	it.each([
+		{ branch: "a Plan branch", to: PLAN_MODE },
+		{ branch: "a branch with a stopped goal", to: goalState("stopped") },
+	])("shows that /build was refused after a move to $branch, and the mode of that branch", async ({ to }) => {
+		await expectBranchKept({ from: PLAN_MODE, to, refusals: 1 });
+	});
+
+	it.each<{
+		next: string;
+		ask: (tui: TuiModeFixture) => Promise<void> | void;
+		branch: string;
+		from: PlanningState;
+		to: PlanningState;
+		refusals: number;
+	}>([
+		{
+			next: "/plan",
+			ask: (tui) => tui.submit("/plan"),
+			branch: "a Build branch",
+			from: PLAN_MODE,
+			to: BUILD_MODE,
+			// The branch is in Build mode already, so /build has nothing to change there.
+			refusals: 1,
+		},
+		{
+			next: "/build",
+			ask: (tui) => tui.submit("/build"),
+			branch: "a Plan branch",
+			from: PLAN_MODE,
+			to: PLAN_MODE,
+			refusals: 2,
+		},
+		{
+			next: "Shift+Tab",
+			ask: (tui) => tui.terminal.sendInput("\x1b[Z"),
+			branch: "a Plan branch",
+			from: PLAN_MODE,
+			to: PLAN_MODE,
+			refusals: 2,
+		},
+		{
+			next: "Execute Plan",
+			ask: (tui) => tui.terminal.sendInput("\r"),
+			branch: "a branch with the same ready plan",
+			from: READY_PLAN,
+			to: READY_PLAN,
+			refusals: 2,
+		},
+		{
+			next: "Change Plan",
+			ask: (tui) => {
+				for (const key of ["\x1b[C", "\x1b[C", "\r"]) tui.terminal.sendInput(key);
+			},
+			branch: "a branch with the same ready plan",
+			from: READY_PLAN,
+			to: READY_PLAN,
+			refusals: 2,
+		},
+	])("shows that $next, asked for while /build waits, was refused after a move to $branch", async (scenario) => {
+		await expectBranchKept(scenario, scenario.ask);
+	});
+
+	/** Submit a mode command, or press the mode key, until the host answered it. */
+	async function selectMode(tui: TuiModeFixture, how: "/build" | "/plan" | "Shift+Tab"): Promise<void> {
+		if (how !== "Shift+Tab") return await tui.submit(how);
+		const intent = vi.spyOn(tui.store.client, "intent");
+		tui.terminal.sendInput("\x1b[Z");
+		await vi.waitFor(() =>
+			expect(intent).toHaveBeenCalledExactlyOnceWith(
+				"set_agent_mode",
+				{ mode: "plan" },
+				{ expectedOrdinal: expect.any(Number) },
+			),
+		);
+		await intent.mock.results[0]!.value;
+	}
+
+	/** The mode status the TUI shows, if any. */
+	const modeStatus = (screen: string): string | undefined =>
+		screen
+			.split("\n")
+			.map((line) => line.trim())
+			.find((line) => /^(Goal dropped|Already in)/.test(line));
+
+	it.each<{ how: "/build" | "/plan" | "Shift+Tab"; goal: GoalStatus | undefined; status: string | undefined }>([
+		...(["active", "stopped", "incomplete"] as const).flatMap((goal) => [
+			{ how: "/build" as const, goal, status: "Goal dropped; already in Build mode" },
+			{ how: "/plan" as const, goal, status: "Goal dropped" },
+			{ how: "Shift+Tab" as const, goal, status: "Goal dropped" },
+		]),
+		...(["complete", undefined] as const).flatMap((goal) => [
+			{ how: "/build" as const, goal, status: "Already in Build mode" },
+			{ how: "/plan" as const, goal, status: undefined },
+			{ how: "Shift+Tab" as const, goal, status: undefined },
+		]),
+	])("answers $how in Build mode, with a goal that is $goal, with the status: $status", async (scenario) => {
+		const { harness, tui } = await start();
+		const { session } = harness.startup;
+		if (scenario.goal !== undefined) {
+			await session.sessionWriter.appendPlanningState(goalState(scenario.goal));
+			await vi.waitFor(() => expect(tui.store.state.planning?.goal?.status).toBe(scenario.goal));
+		}
+		await selectMode(tui, scenario.how);
+		const mode = scenario.how === "/build" ? "build" : "plan";
+		await waitForScreen(tui, mode === "build" ? "ASK VOLT · BUILD" : "PLAN · READ-ONLY");
+		if (scenario.status !== undefined) await waitForScreen(tui, scenario.status);
+		expect(modeStatus(await renderedScreen(tui))).toBe(scenario.status);
+		expect(session.planningState).toEqual({ mode, plan: null });
+		// No goal is left to drop.
+		await tui.submit(`/${mode}`);
+		await waitForScreen(tui, mode === "build" ? "Already in Build mode" : "Already in Plan mode");
 	});
 
 	it("selects a model by reference or in the selector, keeping it as the default", async () => {
