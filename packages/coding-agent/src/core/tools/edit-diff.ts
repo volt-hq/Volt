@@ -490,139 +490,43 @@ export function applyEditsToNormalizedContent(
 	return { baseContent, newContent };
 }
 
-/** Generate a standard unified patch. */
-export function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines = 4): string {
-	return Diff.createTwoFilesPatch(path, path, oldContent, newContent, undefined, undefined, {
-		context: contextLines,
-		headerOptions: Diff.FILE_HEADERS_ONLY,
-	});
-}
-
 /**
- * Generate a display-oriented diff string with line numbers and context.
- * Returns both the diff string and the first changed line number (in the new file).
+ * What an edit changed, from one comparison of the two texts: a display-oriented
+ * diff with line numbers and context, a standard unified patch, and the first
+ * changed line number (in the new file).
  */
-export function generateDiffString(
+export function generateEditDiff(
+	path: string,
 	oldContent: string,
 	newContent: string,
-	contextLines = 4,
-): { diff: string; firstChangedLine: number | undefined } {
-	const parts = Diff.diffLines(oldContent, newContent);
-	const output: string[] = [];
-
+): { diff: string; patch: string; firstChangedLine: number | undefined } {
+	const structured = Diff.structuredPatch(path, path, oldContent, newContent, undefined, undefined, { context: 4 });
 	const oldLines = oldContent.split("\n");
-	const newLines = newContent.split("\n");
-	const maxLineNum = Math.max(oldLines.length, newLines.length);
-	const lineNumWidth = String(maxLineNum).length;
+	const lineNumWidth = String(Math.max(oldLines.length, newContent.split("\n").length)).length;
+	const skippedLines = ` ${"".padStart(lineNumWidth, " ")} ...`;
+	// The empty piece after a final newline counts for the width, but it is no line of the file.
+	if (oldLines.at(-1) === "") oldLines.pop();
 
+	const output: string[] = [];
 	let oldLineNum = 1;
-	let newLineNum = 1;
-	let lastWasChange = false;
 	let firstChangedLine: number | undefined;
-
-	for (let i = 0; i < parts.length; i++) {
-		const part = parts[i];
-		const raw = part.value.split("\n");
-		if (raw[raw.length - 1] === "") {
-			raw.pop();
-		}
-
-		if (part.added || part.removed) {
-			// Capture the first changed line (in the new file)
-			if (firstChangedLine === undefined) {
-				firstChangedLine = newLineNum;
-			}
-
-			// Show the change
-			for (const line of raw) {
-				if (part.added) {
-					const lineNum = String(newLineNum).padStart(lineNumWidth, " ");
-					output.push(`+${lineNum} ${line}`);
-					newLineNum++;
-				} else {
-					// removed
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(`-${lineNum} ${line}`);
-					oldLineNum++;
-				}
-			}
-			lastWasChange = true;
-		} else {
-			// Context lines - only show a few before/after changes
-			const nextPartIsChange = i < parts.length - 1 && (parts[i + 1].added || parts[i + 1].removed);
-			const hasLeadingChange = lastWasChange;
-			const hasTrailingChange = nextPartIsChange;
-
-			if (hasLeadingChange && hasTrailingChange) {
-				if (raw.length <= contextLines * 2) {
-					for (const line of raw) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-				} else {
-					const leadingLines = raw.slice(0, contextLines);
-					const trailingLines = raw.slice(raw.length - contextLines);
-					const skippedLines = raw.length - leadingLines.length - trailingLines.length;
-
-					for (const line of leadingLines) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-
-					for (const line of trailingLines) {
-						const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-						output.push(` ${lineNum} ${line}`);
-						oldLineNum++;
-						newLineNum++;
-					}
-				}
-			} else if (hasLeadingChange) {
-				const shownLines = raw.slice(0, contextLines);
-				const skippedLines = raw.length - shownLines.length;
-
-				for (const line of shownLines) {
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(` ${lineNum} ${line}`);
-					oldLineNum++;
-					newLineNum++;
-				}
-
-				if (skippedLines > 0) {
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-				}
-			} else if (hasTrailingChange) {
-				const skippedLines = Math.max(0, raw.length - contextLines);
-				if (skippedLines > 0) {
-					output.push(` ${"".padStart(lineNumWidth, " ")} ...`);
-					oldLineNum += skippedLines;
-					newLineNum += skippedLines;
-				}
-
-				for (const line of raw.slice(skippedLines)) {
-					const lineNum = String(oldLineNum).padStart(lineNumWidth, " ");
-					output.push(` ${lineNum} ${line}`);
-					oldLineNum++;
-					newLineNum++;
-				}
-			} else {
-				// Skip these context lines entirely
-				oldLineNum += raw.length;
-				newLineNum += raw.length;
-			}
-
-			lastWasChange = false;
+	for (const hunk of structured.hunks) {
+		if (hunk.oldStart > oldLineNum) output.push(skippedLines);
+		oldLineNum = hunk.oldStart;
+		let newLineNum = hunk.newStart;
+		for (const line of hunk.lines) {
+			const sign = line[0];
+			// The patch's marker of a missing final newline; a line of the file has its sign first.
+			if (sign === "\\") continue;
+			if (sign !== " ") firstChangedLine ??= newLineNum;
+			const lineNum = String(sign === "+" ? newLineNum : oldLineNum).padStart(lineNumWidth, " ");
+			output.push(`${sign}${lineNum} ${line.slice(1)}`);
+			if (sign !== "+") oldLineNum++;
+			if (sign !== "-") newLineNum++;
 		}
 	}
+	if (output.length > 0 && oldLineNum <= oldLines.length) output.push(skippedLines);
 
-	return { diff: output.join("\n"), firstChangedLine };
+	// Formatted last: it changes the start of an empty range in the hunks themselves.
+	return { diff: output.join("\n"), patch: Diff.formatPatch(structured, Diff.FILE_HEADERS_ONLY), firstChangedLine };
 }

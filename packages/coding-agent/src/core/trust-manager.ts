@@ -240,11 +240,11 @@ export class ProjectTrustStore {
 		return this.getEntry(cwd)?.decision ?? null;
 	}
 
+	/** Reads without the lock: a writer replaces the file whole, so this sees the old text or the new one. */
 	getEntry(cwd: string): ProjectTrustStoreEntry | null {
-		return withTrustFileLock(this.trustPath, () => {
-			const data = readTrustFile(this.trustPath);
-			return findNearestTrustEntry(data, cwd);
-		});
+		if (!existsSync(this.trustPath)) return null;
+		ensurePrivateDirectorySync(dirname(this.trustPath));
+		return findNearestTrustEntry(readTrustFile(this.trustPath), cwd);
 	}
 
 	set(cwd: string, decision: ProjectTrustDecision): void {

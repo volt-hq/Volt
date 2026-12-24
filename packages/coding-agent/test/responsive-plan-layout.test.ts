@@ -302,8 +302,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 		short.steps = [{ id: "only", text: "Only step", status: "in_progress" }];
 		const { layout } = createLayout({ columns: 129, rows: 60, planning: { mode: "build", plan: short } });
 		const panel = panelRows(layout.render(129).lines);
-		// Header (2), a blank row, the title, a blank row, the heading, the step, and the hint.
-		expect(panel).toHaveLength(8);
+		// Header (3), a blank row, the title, a blank row, the heading, the step, and the hint.
+		expect(panel).toHaveLength(9);
 		expect(panel.at(-2)).toBe(" ● 1 Only step");
 	});
 
@@ -868,9 +868,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const planning: PlanningState = { mode: "build", plan: plan("active") };
 		const { layout, inspector } = createLayout({ columns: 160, rows: 24, planning, transcript });
 		const render = (): string => layout.render(160).lines.map(stripAnsi).join("\n");
-		render();
+		expect(render()).toContain("● 2 Current work");
 		inspector.handleInput("\x1b[6~");
-		expect(render()).toContain("Current work");
 		transcript.lines.push("assistant chunk 2");
 		const updated = plan("active");
 		updated.steps[1] = { ...updated.steps[1]!, status: "completed", note: "Stream-safe update" };
@@ -881,9 +880,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const output = render();
 		expect(output).toContain("assistant chunk 2");
 		expect(output).toContain("Stream-safe update");
-		// The last step is one row below the page.
-		inspector.handleInput("\x1b[B");
-		expect(render()).toContain("Remaining work");
+		expect(output).toContain("● 3 Remaining work");
 	});
 
 	it("does not replay a partial iTerm2 block during a row-triggered viewport reset", async () => {

@@ -44,7 +44,7 @@ afterEach(async () => {
 
 /**
  * The TUI at 160x40 on a conversation of three turns with an executing plan of 12 steps on step `running`. The
- * panel shows 9 of the plan's 18 rows, whose checklist starts on the seventh.
+ * panel names that step in its header and shows 8 of the plan's 18 rows, whose first step is on the fifth.
  */
 async function start(running: number) {
 	const harness = await createTuiHarness({ globalSettings: { theme: "dark", quietStartup: true } });
@@ -137,12 +137,12 @@ describe("the plan panel in regular mode", () => {
 		const focused = await panelRows(tui);
 		expect(focused[0]).toMatch(/escape back$/);
 		expect(focused.join("\n")).not.toContain("Panel step 12");
-		expect(await position(tui)).toBe("rows 1–9/18");
+		expect(await position(tui)).toBe("rows 1–8/18");
 
 		tui.terminal.sendInput(DOWN);
-		expect(await position(tui)).toBe("rows 2–10/18");
+		expect(await position(tui)).toBe("rows 2–9/18");
 		tui.terminal.sendInput(PAGE_DOWN);
-		expect(await position(tui)).toBe("rows 10–18/18");
+		expect(await position(tui)).toBe("rows 10–17/18");
 		const scrolled = await panelRows(tui);
 		expect(scrolled.join("\n")).toContain("○ 12 Panel step 12");
 		expect(scrolled).toHaveLength(focused.length);
@@ -151,12 +151,13 @@ describe("the plan panel in regular mode", () => {
 		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
 		tui.terminal.sendInput("typed after");
 		expect(control.defaultEditor.getText()).toBe("typed after");
-		expect(await position(tui)).toBe("rows 10–18/18");
+		expect(await position(tui)).toBe("rows 10–17/18");
 
-		// Progress neither moves the panel nor takes the focus.
+		// Progress neither moves the panel nor takes the focus; the header names the step that runs now.
 		await startStep(2);
 		await waitForScreen(tui, " 1/12");
-		expect(await position(tui)).toBe("rows 10–18/18");
+		expect((await panelRows(tui))[2]).toBe(" ● 2 Panel step 2");
+		expect(await position(tui)).toBe("rows 10–17/18");
 		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
 		expect(control.defaultEditor.getText()).toBe("typed after");
 

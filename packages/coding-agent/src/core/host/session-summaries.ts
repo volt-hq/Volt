@@ -37,6 +37,24 @@ export interface SessionListingOptions {
 	readonly search?: string;
 }
 
+/** Which rows of a listing a page holds: those from `start` on, at most `limit` of them. */
+export interface SessionPageRange {
+	readonly start: number;
+	readonly limit?: number;
+}
+
+/** One page of a listing, and whether more rows follow it. */
+export interface SessionPage<Row> {
+	readonly sessions: Row[];
+	readonly hasMore: boolean;
+}
+
+/** The page `range` names of the ordered `rows`; one past their end is empty. */
+export function cutSessionPage<Row>(rows: readonly Row[], { start, limit }: SessionPageRange): SessionPage<Row> {
+	const end = limit === undefined ? rows.length : start + limit;
+	return { sessions: rows.slice(start, end), hasMore: end < rows.length };
+}
+
 export function sameFilesystemLocation(left: string, right: string): boolean {
 	return canonicalizePath(resolvePath(left)) === canonicalizePath(resolvePath(right));
 }
@@ -93,31 +111,38 @@ export function summarizeOpenSession(session: AgentSession, cwd: string): Worksp
 	};
 }
 
-/** The stored sessions of `cwd`'s workspace, with the open session's live summary in place of its stored one. */
-export async function listWorkspaceSessions(session: AgentSession, cwd: string): Promise<WorkspaceSessionSummary[]> {
+/**
+ * A page of the stored sessions of `cwd`'s workspace, with the open session's
+ * live summary in place of its stored one, or first when it is not listed.
+ * Only the page's review links are looked up.
+ */
+export async function listWorkspaceSessions(
+	session: AgentSession,
+	cwd: string,
+	range: SessionPageRange,
+): Promise<SessionPage<WorkspaceSessionSummary>> {
 	const current = summarizeOpenSession(session, cwd);
 	const infos = (await SessionManager.list(cwd, session.sessionManager.getSessionDir())).filter(
 		(info) => !info.cwd || sameFilesystemLocation(info.cwd, cwd),
 	);
-	const summaries = await Promise.all(
-		infos.map(async (info) => {
-			const reviewDiscussion = await getReviewDiscussionLink(info.ref);
+	const rows = infos.map((info) => (info.id === current.sessionId ? current : info));
+	if (!rows.includes(current)) rows.unshift(current);
+	const page = cutSessionPage(rows, range);
+	const sessions = await Promise.all(
+		page.sessions.map(async (row) => {
+			if ("sessionId" in row) return row;
+			const reviewDiscussion = await getReviewDiscussionLink(row.ref);
 			return {
-				...sessionInfoToSummary(info, session.sessionId),
+				...sessionInfoToSummary(row, session.sessionId),
 				...(reviewDiscussion ? { reviewDiscussion } : {}),
 			};
 		}),
 	);
-	const currentIndex = summaries.findIndex((summary) => summary.sessionId === current.sessionId);
-	if (currentIndex === -1) {
-		return [current, ...summaries];
-	}
-	summaries[currentIndex] = current;
-	return summaries;
+	return { sessions, hasMore: page.hasMore };
 }
 
 /**
- * Stored sessions as `options` select them: the workspace's (`listWorkspaceSessions`
+ * A page of the stored sessions as `options` select them: the workspace's (`listWorkspaceSessions`
  * without a search), or every one of the conversation's store, as the session
  * picker lists them. A search keeps the sessions whose text matches it. The
  * open session's live summary replaces its stored one.
@@ -125,10 +150,11 @@ export async function listWorkspaceSessions(session: AgentSession, cwd: string):
 export async function listSessionSummaries(
 	session: AgentSession,
 	cwd: string,
+	range: SessionPageRange,
 	options: SessionListingOptions = {},
-): Promise<WorkspaceSessionSummary[]> {
+): Promise<SessionPage<WorkspaceSessionSummary>> {
 	const { scope = "workspace", search } = options;
-	if (scope === "workspace" && search === undefined) return listWorkspaceSessions(session, cwd);
+	if (scope === "workspace" && search === undefined) return listWorkspaceSessions(session, cwd, range);
 	// An in-memory session has no directory: it lists the default store.
 	const sessionDir = session.sessionManager.getSessionDir() || undefined;
 	let infos: SessionInfo[];
@@ -142,7 +168,11 @@ export async function listSessionSummaries(
 		infos = await SessionManager.searchAll(search, sessionDir);
 	}
 	const current = summarizeOpenSession(session, cwd);
-	return infos.map((info) =>
-		info.id === current.sessionId ? current : sessionInfoToSummary(info, session.sessionId),
-	);
+	const page = cutSessionPage(infos, range);
+	return {
+		sessions: page.sessions.map((info) =>
+			info.id === current.sessionId ? current : sessionInfoToSummary(info, session.sessionId),
+		),
+		hasMore: page.hasMore,
+	};
 }

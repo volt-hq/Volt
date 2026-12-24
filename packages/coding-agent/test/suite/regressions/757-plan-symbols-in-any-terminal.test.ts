@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlanStepStatus } from "../../../src/core/planning.ts";
-import { createTuiHarness, planPanelRows, renderedScreen, type TuiHarness, waitForScreen } from "../tui-harness.ts";
+import { createTuiHarness, planPanelRows, type TuiHarness, waitForScreen } from "../tui-harness.ts";
 
 describe("regression #757: plan views and the footer draw the same symbols in every terminal", () => {
 	const harnesses: TuiHarness[] = [];
@@ -59,11 +59,7 @@ describe("regression #757: plan views and the footer draw the same symbols in ev
 		expect(panel).toMatch(/^ ✓ 1 First step/m);
 		expect(panel).toMatch(/^ +↳ Verified first/m);
 		expect(panel).toMatch(/^ ● 2 Second step/m);
-		// The third step is one row below the page.
-		tui.terminal.sendInput("\x1bp");
-		tui.terminal.sendInput("\x1b[B");
-		expect(planPanelRows(await renderedScreen(tui)).join("\n")).toMatch(/^ ○ 3 Third step/m);
-		tui.terminal.sendInput("\x1bp");
+		expect(panel).toMatch(/^ ○ 3 Third step/m);
 
 		// The status strip above the editor, where the terminal cannot split.
 		tui.terminal.resize(110, 36);

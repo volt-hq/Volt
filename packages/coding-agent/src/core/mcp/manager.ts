@@ -458,7 +458,7 @@ export class McpManager {
 		return server?.enabled === true && serverTrustsResourceReads(server);
 	}
 
-	/** Tool calls, resource reads, and prompt reads of the server that may run at once, across the process. */
+	/** Tool calls and resource and prompt requests of the server that may run at once, across the process. */
 	getMaxConcurrentCalls(serverId: string): number {
 		return this.findServerConfig(serverId)?.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
 	}
@@ -1037,7 +1037,11 @@ export class McpManager {
 		if (this.config.settings.resources === "disabled") {
 			throw new Error("MCP resources are disabled by config");
 		}
-		const result = await this.getSupervisor(serverId).listResources(cursor, signal);
+		const result = await this.withServerSlot(
+			serverId,
+			() => this.getSupervisor(serverId).listResources(cursor, signal),
+			signal,
+		);
 		return omitUndefined({
 			action: "list_resources" as const,
 			server: serverId,
@@ -1108,7 +1112,11 @@ export class McpManager {
 		if (this.config.settings.prompts === "disabled") {
 			throw new Error("MCP prompts are disabled by config");
 		}
-		const result = await this.getSupervisor(serverId).listPrompts(cursor, signal);
+		const result = await this.withServerSlot(
+			serverId,
+			() => this.getSupervisor(serverId).listPrompts(cursor, signal),
+			signal,
+		);
 		return omitUndefined({
 			action: "list_prompts" as const,
 			server: serverId,
@@ -1327,10 +1335,13 @@ export class McpManager {
 			throw new McpToolUnavailableError(`MCP tool is not an effectively trusted read: ${serverId}.${toolName}`);
 		}
 		const callId = makeCallId();
+		// Left out when unset: session events admit no undefined property.
+		const madeBy = context.toolCallId === undefined ? {} : { toolCallId: context.toolCallId };
 		const startedAt = Date.now();
 		let status: McpRecentCallStatus = "completed";
 		this.emit({
 			type: "mcp_call_start",
+			...madeBy,
 			call: {
 				id: callId,
 				timestamp: new Date(startedAt).toISOString(),
@@ -1350,6 +1361,7 @@ export class McpManager {
 			const result = await supervisor.callTool(toolName, args, signal, (progress) =>
 				this.emit({
 					type: "mcp_call_update",
+					...madeBy,
 					call: { id: callId, server: serverId, tool: toolName },
 					progress,
 				}),
@@ -1372,6 +1384,7 @@ export class McpManager {
 			supervisor.recordCall(recent);
 			this.emit({
 				type: "mcp_call_end",
+				...madeBy,
 				call: recent,
 				...(shaped?.cache ? { cacheId: shaped.cache.id } : {}),
 			});
@@ -1402,7 +1415,7 @@ export class McpManager {
 				durationMs,
 			};
 			supervisor.recordCall(recent);
-			this.emit({ type: "mcp_call_end", call: recent });
+			this.emit({ type: "mcp_call_end", ...madeBy, call: recent });
 			await this.writeAudit({
 				callerSurface: context.surface,
 				...parentOf(context),

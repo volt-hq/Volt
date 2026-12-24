@@ -1195,6 +1195,28 @@ describe("MCP support", () => {
 			expect(server.peak).toBe(1);
 		});
 
+		it("counts resource and prompt listings toward the limit", async () => {
+			const manager = await connectManager({ maxConcurrentCalls: 1 });
+			const running = callWait(manager, "running");
+			await server.expectArrivals(["running"]);
+
+			const settled: string[] = [];
+			const listings = Promise.all([
+				manager.listResources("fake", undefined).finally(() => settled.push("resources")),
+				manager.listPrompts("fake", undefined).finally(() => settled.push("prompts")),
+			]);
+			// The server answers a listing at once, so one that reached it would have settled by the next turn.
+			await server.expectArrivals(["running"]);
+			expect(settled).toEqual([]);
+
+			server.release("running");
+			await running;
+			expect(await listings).toEqual([
+				{ action: "list_resources", server: "fake", resources: [] },
+				{ action: "list_prompts", server: "fake", prompts: [] },
+			]);
+		});
+
 		it("never sends or records a call cancelled while it waits, and keeps its slot free for later calls", async () => {
 			const manager = await connectManager({ maxConcurrentCalls: 1 });
 			const events: McpManagerEvent[] = [];
@@ -2035,6 +2057,65 @@ describe("MCP support", () => {
 			expectCompleteBody(card, block.type === "text" ? block.text : "");
 			expect(plainText(card.title)).toBe(isError ? "Failed: Read note" : "Read note · fake");
 		}
+		await manager.dispose();
+	});
+
+	it("names the gateway or direct tool call on the events of its server call, and no call on those of others", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const config = createTestConfig(tempDir, { directTools: ["read_note"] });
+		const connection = await createFakeFactory("unused").connect(config.servers.fake, {});
+		connection.callTool = async (params, options) => {
+			options.onProgress?.({ progress: 1, total: 2, message: "halfway" });
+			if (params.arguments?.fail === true) throw new Error("server failed");
+			return { content: [{ type: "text", text: "note" }] };
+		};
+		const manager = new McpManager({
+			config,
+			clientFactory: { connect: async () => connection },
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024, maxOutputLines: 100 }),
+		});
+		await manager.connectServer("fake");
+		const gateway = createMcpTool({ manager });
+		const direct = wrapToolDefinition(createMcpDirectToolDefinitions(manager)[0]);
+		const target = { server: "fake", tool: "read_note" };
+		const script: McpGatewayExecutionContext = { surface: "model", caller: "model", parentToolCallId: "run-1" };
+		const events: McpManagerEvent[] = [];
+		manager.subscribe((event) => events.push(event));
+
+		for (const fail of [false, true]) {
+			const args = { fail };
+			for (const { toolCallId, call } of [
+				{
+					toolCallId: "gateway-1",
+					call: () => gateway.execute("gateway-1", { action: "call", ...target, arguments: args }),
+				},
+				{ toolCallId: "direct-1", call: () => direct.execute("direct-1", args) },
+				{ call: () => manager.callToolRaw(target.server, target.tool, args, script) },
+				{ call: () => manager.callTool({ action: "call", ...target, arguments: args }, createGatewayContext()) },
+			]) {
+				events.length = 0;
+				// The tools return a failure as their result; the manager's own callers get it thrown.
+				if (fail && toolCallId === undefined) await expect(call()).rejects.toThrow("server failed");
+				else await call();
+				expect(events).toMatchObject([
+					{ type: "mcp_call_start", call: { ...target, status: "started" } },
+					{ type: "mcp_call_update", call: target, progress: { message: "halfway" } },
+					{ type: "mcp_call_end", call: { ...target, status: fail ? "failed" : "completed" } },
+				]);
+				for (const event of events) {
+					if (toolCallId === undefined) expect(event).not.toHaveProperty("toolCallId");
+					else expect(event).toHaveProperty("toolCallId", toolCallId);
+					expect(event).not.toHaveProperty("call.toolCallId");
+					expectJsonData(event, `${event.type} event`);
+				}
+			}
+		}
+		// The record of recent calls, which phones receive, stays as it is.
+		const { recentCalls } = manager.getServer("fake");
+		expect(recentCalls).toHaveLength(8);
+		for (const recent of recentCalls) expect(recent).not.toHaveProperty("toolCallId");
 		await manager.dispose();
 	});
 

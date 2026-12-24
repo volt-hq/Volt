@@ -1,8 +1,9 @@
-import { setKeybindings, visibleWidth } from "@hansjm10/volt-tui";
+import { setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanningState, PlanPhase, PlanState } from "../src/core/planning.ts";
-import { initTheme } from "../src/core/theme/runtime.ts";
+import { initTheme, setTheme, theme } from "../src/core/theme/runtime.ts";
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsAction } from "../src/modes/interactive/components/plan-status.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -301,6 +302,281 @@ describe("PlanInspectorComponent", () => {
 		expect(output.replace(/\s+/g, " ")).toContain("capped backoff; the fetch tests cover each status.");
 	});
 
+	it("renders the summary as Markdown at every pane width", () => {
+		const state = planning("ready");
+		state.plan!.summary = [
+			"**Why:** `/plan` output is hard to read.",
+			"",
+			"**Approach**",
+			"- Render the summary with the Markdown component that the transcript already uses for the same text",
+			"",
+			"### Constraints",
+			"| Mode | Body |",
+			"| --- | --- |",
+			"| regular | `render()` |",
+			"",
+			"```ts",
+			"const ready = true;",
+			"```",
+		].join("\n");
+		const inspector = createInspector(state);
+		inspector.setViewportRows(60);
+		for (const width of [48, 72, 120]) {
+			const lines = inspector.render(width).lines;
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const output = lines.map((line) => stripAnsi(line).trimEnd()).join("\n");
+			expect(output).toContain(" Why: /plan output is hard to read.");
+			// A label or heading sits directly above what it heads.
+			expect(output).toMatch(/^ Approach\n - Render the summary/m);
+			expect(output).toMatch(/^ Constraints\n ┌/m);
+			expect(output).toMatch(/│ regular │ render\(\) │/);
+			expect(output).toContain("const ready = true;");
+			expect(output).not.toContain("**");
+			expect(output).not.toContain("###");
+			expect(output).not.toContain("`render()`");
+		}
+		// A wrapped list item continues under its text.
+		expect(text(inspector, 48)).toMatch(/^ - Render the summary .*\n {3}\S/m);
+	});
+
+	it("leads with the summary while a plan is reviewed and with the checklist once it is approved", () => {
+		for (const phase of ["draft", "ready", "active", "completed", "handed_off"] as const) {
+			const state = planning(phase);
+			const lines = createInspector(state)
+				.render(60)
+				.lines.map((line) => stripAnsi(line).trim());
+			const title = lines.indexOf(`${phase} lifecycle title`);
+			const summary = lines.indexOf(`Canonical ${phase} lifecycle summary`);
+			const checklist = lines.findIndex((line) => line.startsWith("Checklist ·"));
+			const last = lines.indexOf("○ 3 Lifecycle step 3");
+			expect(title).toBeGreaterThan(0);
+			// One blank row parts the title, the summary, and the checklist.
+			if (phase === "draft" || phase === "ready") {
+				expect([summary, checklist]).toEqual([title + 2, title + 4]);
+			} else {
+				if (phase === "handed_off") expect(lines[title + 2]).toBe("Executing in session target-session");
+				expect(checklist).toBe(title + (phase === "handed_off" ? 4 : 2));
+				expect(summary).toBe(last + 2);
+			}
+		}
+	});
+
+	it("shows the running step on the first page however long the summary is, and ends with the checklist without one", () => {
+		const state = planning("active");
+		state.plan!.summary = Array.from({ length: 40 }, (_, index) => `- Point ${index + 1}`).join("\n");
+		const inspector = createInspector(state);
+		inspector.setViewportRows(23);
+		expect(text(inspector, 48)).toContain("● 2 Lifecycle step 2");
+
+		delete state.plan!.summary;
+		inspector.setViewportRows(5);
+		text(inspector, 48);
+		for (let row = 0; row < 40; row++) inspector.handleInput("\x1b[B");
+		const lines = text(inspector, 48).split("\n");
+		expect(lines.at(-2)).toContain("○ 3 Lifecycle step 3");
+	});
+
+	it("keeps the current step in the header of an executing plan, and only there", () => {
+		const state = planning("active", 40);
+		const inspector = createInspector(state);
+		const headerRow = (): string => text(inspector).split("\n")[2]!.trimEnd();
+		expect(headerRow()).toBe(" ● 2 Lifecycle step 2");
+		inspector.handleInput("\x1b[6~");
+		expect(text(inspector)).not.toContain("rows 1–");
+		expect(headerRow()).toBe(" ● 2 Lifecycle step 2");
+
+		// A substep by its own number; between steps, the one that comes next.
+		const group = {
+			id: "group",
+			text: "Grouped outcome",
+			status: "in_progress" as const,
+			substeps: [
+				{ id: "a", text: "First task", status: "completed" as const },
+				{ id: "b", text: "Second task", status: "in_progress" as const },
+			],
+		};
+		const first = state.plan!.steps[0]!;
+		inspector.setPlanning({ ...state, plan: { ...state.plan!, steps: [first, group] } });
+		expect(headerRow()).toBe(" ● 2.2 Second task");
+		const paused = {
+			...group,
+			substeps: group.substeps.map((step) => (step.id === "b" ? { ...step, status: "pending" as const } : step)),
+		};
+		inspector.setPlanning({ ...state, plan: { ...state.plan!, steps: [first, paused] } });
+		expect(headerRow()).toBe(" ○ 2.2 Second task");
+
+		for (const phase of ["draft", "ready", "completed", "handed_off"] as const) {
+			inspector.setPlanning(planning(phase));
+			expect(headerRow()).toBe("");
+		}
+	});
+
+	it("fits the current step to the pane's width and height", () => {
+		const state = planning("active", 40);
+		state.plan!.steps[1]!.text = "Render `renderPlanBody()` and `appendPlanItemLines()` in every single plan view";
+		const inspector = createInspector(state);
+		for (const width of [48, 72, 120]) {
+			const lines = inspector.render(width).lines;
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			expect(stripAnsi(lines[2]!)).toMatch(/^ ● 2 Render renderPlanBody\(\) and /);
+		}
+		expect(stripAnsi(inspector.render(48).lines[2]!).trimEnd()).toMatch(/…$/);
+
+		// A pane of 5 rows still has the step, a body row and the hint; a shorter one leaves the step out.
+		for (const rows of [23, 12, 5, 4]) {
+			inspector.setViewportRows(rows);
+			const output = text(inspector, 72);
+			expect(output.split("\n")).toHaveLength(rows);
+			expect(output).toContain("scroll");
+			expect(output.split("\n")[2]!.includes("● 2 Render")).toBe(rows >= 5);
+		}
+	});
+
+	it("keeps the current step in sight while the fullscreen pane scrolls", async () => {
+		const terminal = new VirtualTerminal(60, 16);
+		const inspector = createInspector(planning("active", 40));
+		inspector.setFullscreenActive(true);
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		tui.addChild(inspector);
+		tui.setLayoutRoot(inspector.getFullscreenLayout());
+		tui.setFocus(inspector);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			expect(terminal.getViewport()[1]).toContain("rows 1–12/");
+			expect(terminal.getViewport()[2]).toContain("● 2 Lifecycle step 2");
+			terminal.sendInput("\x1b[6~");
+			await terminal.waitForRender();
+			expect(terminal.getViewport()[1]).toMatch(/rows (?!1–)\d+–/);
+			expect(terminal.getViewport()[2]).toContain("● 2 Lifecycle step 2");
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
+	it("returns to the top when approval or a replan reorders the plan, and only then", () => {
+		const ready = planning("ready", 40);
+		const inspector = createInspector(ready);
+		const scrolled = (): void => {
+			text(inspector);
+			for (let row = 0; row < 3; row++) inspector.handleInput("\x1b[B");
+			expect(text(inspector)).toContain("rows 4–");
+		};
+		scrolled();
+		const active = planning("active", 40);
+		inspector.setPlanning(active);
+		expect(text(inspector)).toContain("rows 1–");
+
+		scrolled();
+		const steps = active.plan!.steps.map((step, index) =>
+			index === 1 ? { ...step, status: "completed" as const } : step,
+		);
+		inspector.setPlanning({ ...active, plan: { ...active.plan!, revision: 5, steps } });
+		expect(text(inspector)).toContain("rows 4–");
+		inspector.setPlanning(planning("completed", 40));
+		expect(text(inspector)).toContain("rows 4–");
+		inspector.setPlanning(planning("active", 40));
+		inspector.setPlanning(planning("draft", 40));
+		expect(text(inspector)).toContain("rows 1–");
+	});
+
+	it("follows the summary when it changes, goes away, or comes with another plan", () => {
+		const state = planning("ready", 30);
+		const inspector = createInspector(state);
+		expect(text(inspector)).toContain("Canonical ready lifecycle summary");
+
+		// The same plan object, edited in place.
+		state.plan!.summary = "Edited **summary**";
+		inspector.setPlanning(state);
+		expect(text(inspector)).toContain("Edited summary");
+		expect(text(inspector)).not.toContain("Canonical ready");
+
+		inspector.handleInput("\x1b[B");
+		inspector.handleInput("\x1b[B");
+		expect(text(inspector)).toContain("rows 3–");
+		inspector.setPlanning({ ...state, plan: { ...state.plan!, revision: 5, summary: "Edited again" } });
+		expect(text(inspector)).toContain("rows 3–");
+		expect(text(inspector)).toContain("Edited again");
+
+		const { summary: _summary, ...bare } = state.plan!;
+		inspector.setPlanning({ ...state, plan: bare });
+		expect(text(inspector)).not.toContain("Edited");
+
+		inspector.setPlanning({ ...state, plan: { ...state.plan!, id: "plan-2", summary: "Another plan" } });
+		expect(text(inspector)).toContain("rows 1–");
+		expect(text(inspector)).toContain("Another plan");
+	});
+
+	it("recolors the summary when the theme changes in fullscreen", async () => {
+		const terminal = new VirtualTerminal(60, 24);
+		const inspector = createInspector(planning("ready"));
+		inspector.setFullscreenActive(true);
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		tui.addChild(inspector);
+		tui.setLayoutRoot(inspector.getFullscreenLayout());
+		const colorOf = (word: string): number | undefined => {
+			const rows = terminal.getViewport();
+			const row = rows.findIndex((line) => line.includes(word));
+			return terminal.getCellStyle(rows[row]!.indexOf(word), row).foreground;
+		};
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const dark = colorOf("Canonical");
+			expect(dark).toBe(colorOf("Lifecycle step 3"));
+
+			setTheme("light");
+			tui.invalidate();
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(colorOf("Canonical")).not.toBe(dark);
+			expect(colorOf("Canonical")).toBe(colorOf("Lifecycle step 3"));
+		} finally {
+			tui.stop({ preserveScreen: true });
+			initTheme("dark");
+		}
+	});
+
+	it("recolors the summary when the theme changed while the pane was hidden", () => {
+		const state = planning("ready");
+		state.plan!.summary = "**Why:** `code` and prose";
+		const inspector = createInspector(state);
+		const dark = inspector.render(60).lines;
+		try {
+			setTheme("light");
+			const light = inspector.render(60).lines;
+			expect(light).not.toEqual(dark);
+			expect(light).toEqual(createInspector(state).render(60).lines);
+		} finally {
+			initTheme("dark");
+		}
+	});
+
+	it("styles code spans in checklist items and leaves other Markdown as written", () => {
+		const state = planning("draft", 1);
+		state.plan!.steps = [
+			{ id: "done", text: "Parse `config`", status: "completed", note: "Ran `npm test`" },
+			{
+				id: "next",
+				text: "Call `settle()` next",
+				detail: "Match *.ts and **/*.js, not ``a`b``; an open ` stays",
+				status: "pending",
+			},
+		];
+		const rendered = createInspector(state).render(72).lines.join("\n");
+		const output = stripAnsi(rendered);
+		expect(output).toContain("1 Parse config");
+		expect(output).toContain("↳ Ran npm test");
+		expect(output).toContain("2 Call settle() next");
+		expect(output).toContain("Match *.ts and **/*.js, not a`b; an open ` stays");
+		// The text after a span returns to its own color, and a finished item stays muted throughout.
+		expect(rendered).toContain(
+			`${theme.fg("text", "Call ")}${theme.fg("mdCode", "settle()")}${theme.fg("text", " next")}`,
+		);
+		expect(rendered).toContain(`${theme.fg("dim", "Ran ")}${theme.fg("mdCode", "npm test")}`);
+		expect(rendered).toContain(`${theme.fg("muted", "Parse ")}${theme.fg("muted", "config")}`);
+	});
+
 	it("keeps an outcome's task count whole: beside its text where it fits, else below it", () => {
 		const state = planning("ready", 1);
 		state.plan!.steps = [
@@ -415,7 +691,7 @@ describe("PlanInspectorComponent", () => {
 			// With rows to spare, the hint still follows the plan's last row, or a ready plan's actions, directly.
 			expect(rows.length).toBeLessThan(22);
 			expect(rows.at(-1)).toContain("up/down scroll");
-			expect(rows.at(-2)).toContain(phase === "ready" ? "[ Execute Plan ]" : "○ 3 Lifecycle step 3");
+			expect(rows.at(-2)).toContain(phase === "ready" ? "[ Execute Plan ]" : "Canonical active lifecycle summary");
 		}
 	});
 

@@ -5966,8 +5966,8 @@ export class InteractiveMode {
 
 	/** The models the model selector offers: the conversation's `models` catalog and its model. */
 	private async modelSelectorCatalog(): Promise<ModelSelectorCatalog> {
-		const { models, cycleScope } = await this.store.client.query("models");
-		return { models, scoped: scopedModels(models, cycleScope), current: this.store.state.model };
+		const { models, cycleScope, error } = await this.store.client.query("models");
+		return { models, scoped: scopedModels(models, cycleScope), current: this.store.state.model, error };
 	}
 
 	private async handleModelCommand(searchTerm?: string): Promise<void> {

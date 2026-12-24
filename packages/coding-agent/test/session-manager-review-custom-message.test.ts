@@ -83,9 +83,9 @@ describe("review custom-message sessions", () => {
 			},
 		);
 
-		const summaries = await conversation.listSessions();
+		const { sessions } = await conversation.listSessions({ start: 0 });
 
-		expect(summaries[0]).toMatchObject({
+		expect(sessions[0]).toMatchObject({
 			sessionId: sessionManager.getSessionId(),
 			messageCount: 1,
 			firstMessage: "Automated review result\n\nNo issues found.",

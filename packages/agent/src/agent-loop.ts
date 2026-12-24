@@ -31,6 +31,7 @@ import type {
 	StreamFn,
 	ToolBatchDisposition,
 	ToolCallOrigin,
+	ToolExecutionMode,
 } from "./types.ts";
 
 export const FINAL_RESPONSE_POLICY =
@@ -599,6 +600,22 @@ async function streamAssistantResponse(
 }
 
 /**
+ * The execution mode a tool declares for a call with these arguments, or undefined when it declares none.
+ * A mode function that throws counts as "sequential".
+ */
+export function toolExecutionMode(
+	tool: Pick<AgentTool, "executionMode">,
+	args: JsonObject,
+): ToolExecutionMode | undefined {
+	if (typeof tool.executionMode !== "function") return tool.executionMode;
+	try {
+		return tool.executionMode(args);
+	} catch {
+		return "sequential";
+	}
+}
+
+/**
  * Execute tool calls from an assistant message.
  */
 async function executeToolCalls(
@@ -609,9 +626,10 @@ async function executeToolCalls(
 	emit: AgentEventSink,
 ): Promise<ExecutedToolCallBatch> {
 	const toolCalls = assistantMessage.content.filter((c) => c.type === "toolCall");
-	const hasSequentialToolCall = toolCalls.some(
-		(tc) => currentContext.tools?.find((t) => t.name === tc.name)?.executionMode === "sequential",
-	);
+	const hasSequentialToolCall = toolCalls.some((tc) => {
+		const tool = currentContext.tools?.find((t) => t.name === tc.name);
+		return tool !== undefined && toolExecutionMode(tool, tc.arguments) === "sequential";
+	});
 	if (config.toolExecution === "sequential" || hasSequentialToolCall) {
 		return executeToolCallsSequential(currentContext, assistantMessage, toolCalls, config, signal, emit);
 	}

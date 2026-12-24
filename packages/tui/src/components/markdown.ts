@@ -76,11 +76,25 @@ export interface MarkdownTheme {
 export interface MarkdownOptions {
 	/** Preserve source list markers instead of normalizing them. */
 	preserveOrderedListMarkers?: boolean;
+	/**
+	 * Set headings as compact section labels: without `#` markers or an added blank row below. Bold text that
+	 * labels a section, alone on its line or ending in a colon at the start of one, takes the heading style too.
+	 */
+	compactHeadings?: boolean;
 }
 
 interface InlineStyleContext {
 	applyText: (text: string) => string;
 	stylePrefix: string;
+}
+
+/** Whether the bold run at `index` labels a section: it starts a source line, and fills it or ends in a colon. */
+function isSectionLabel(tokens: readonly Token[], index: number): boolean {
+	const source = (part: readonly Token[]): string => part.map((token) => token.raw).join("");
+	if (!/(?:^|\n) *$/.test(source(tokens.slice(0, index)))) return false;
+	const after = source(tokens.slice(index + 1));
+	const label = tokens[index];
+	return /^ *(?:\n|$)/.test(after) || after.startsWith(":") || (label?.type === "strong" && /: *$/.test(label.text));
 }
 
 /** The finished lines of one top-level block, for the block type that followed it. */
@@ -231,7 +245,8 @@ export class Markdown implements Component {
 	private renderBlock(token: Token, contentWidth: number, width: number, nextTokenType?: string): string[] {
 		// Wrap lines (NO padding, NO background yet)
 		const wrappedLines: string[] = [];
-		for (const line of this.renderToken(token, contentWidth, nextTokenType)) {
+		const sectionLabels = this.options.compactHeadings === true;
+		for (const line of this.renderToken(token, contentWidth, nextTokenType, undefined, sectionLabels)) {
 			if (isImageLine(line)) {
 				wrappedLines.push(line);
 			} else {
@@ -350,11 +365,22 @@ export class Markdown implements Component {
 		};
 	}
 
+	/** Inline styles of a heading, which text after nested inline tokens returns to. */
+	private getHeadingStyleContext(level: number): InlineStyleContext {
+		const applyText =
+			level === 1
+				? (text: string) => this.theme.heading(this.theme.bold(this.theme.underline(text)))
+				: (text: string) => this.theme.heading(this.theme.bold(text));
+		return { applyText, stylePrefix: this.getStylePrefix(applyText) };
+	}
+
+	/** `sectionLabels` sets a paragraph's section labels as headings; only top-level blocks have them. */
 	private renderToken(
 		token: Token,
 		width: number,
 		nextTokenType?: string,
 		styleContext?: InlineStyleContext,
+		sectionLabels = false,
 	): string[] {
 		const lines: string[] = [];
 
@@ -362,33 +388,24 @@ export class Markdown implements Component {
 			case "heading": {
 				const headingLevel = token.depth;
 				const headingPrefix = `${"#".repeat(headingLevel)} `;
+				const compact = this.options.compactHeadings === true;
 
 				// Build a heading-specific style context so inline tokens (codespan, bold, etc.)
 				// restore heading styling after their own ANSI resets instead of falling back to
 				// the default text style.
-				let headingStyleFn: (text: string) => string;
-				if (headingLevel === 1) {
-					headingStyleFn = (text: string) => this.theme.heading(this.theme.bold(this.theme.underline(text)));
-				} else {
-					headingStyleFn = (text: string) => this.theme.heading(this.theme.bold(text));
-				}
-
-				const headingStyleContext: InlineStyleContext = {
-					applyText: headingStyleFn,
-					stylePrefix: this.getStylePrefix(headingStyleFn),
-				};
-
+				const headingStyleContext = this.getHeadingStyleContext(headingLevel);
 				const headingText = this.renderInlineTokens(token.tokens || [], headingStyleContext);
-				const styledHeading = headingLevel >= 3 ? headingStyleFn(headingPrefix) + headingText : headingText;
+				const styledHeading =
+					headingLevel >= 3 && !compact ? headingStyleContext.applyText(headingPrefix) + headingText : headingText;
 				lines.push(styledHeading);
-				if (nextTokenType && nextTokenType !== "space") {
+				if (nextTokenType && nextTokenType !== "space" && !compact) {
 					lines.push(""); // Add spacing after headings (unless space token follows)
 				}
 				break;
 			}
 
 			case "paragraph": {
-				const paragraphText = this.renderInlineTokens(token.tokens || [], styleContext);
+				const paragraphText = this.renderInlineTokens(token.tokens || [], styleContext, sectionLabels);
 				lines.push(paragraphText);
 				// Don't add spacing if next token is space or list
 				if (nextTokenType && nextTokenType !== "list" && nextTokenType !== "space") {
@@ -521,7 +538,7 @@ export class Markdown implements Component {
 		return lines;
 	}
 
-	private renderInlineTokens(tokens: Token[], styleContext?: InlineStyleContext): string {
+	private renderInlineTokens(tokens: Token[], styleContext?: InlineStyleContext, sectionLabels = false): string {
 		let result = "";
 		const resolvedStyleContext = styleContext ?? this.getDefaultInlineStyleContext();
 		const { applyText, stylePrefix } = resolvedStyleContext;
@@ -530,7 +547,7 @@ export class Markdown implements Component {
 			return segments.map((segment: string) => applyText(segment)).join("\n");
 		};
 
-		for (const token of tokens) {
+		for (const [index, token] of tokens.entries()) {
 			switch (token.type) {
 				case "text":
 					// Text tokens in list items can have nested tokens for inline formatting
@@ -547,6 +564,10 @@ export class Markdown implements Component {
 					break;
 
 				case "strong": {
+					if (sectionLabels && isSectionLabel(tokens, index)) {
+						result += this.renderInlineTokens(token.tokens || [], this.getHeadingStyleContext(2)) + stylePrefix;
+						break;
+					}
 					const boldContent = this.renderInlineTokens(token.tokens || [], resolvedStyleContext);
 					result += this.theme.bold(boldContent) + stylePrefix;
 					break;

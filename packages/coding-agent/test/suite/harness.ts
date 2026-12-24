@@ -31,6 +31,7 @@ import { AuthStorage } from "../../src/core/auth-storage.ts";
 import { SqliteConversationLog } from "../../src/core/conversation-log/sqlite-conversation-log.ts";
 import type { ExtensionRunner } from "../../src/core/extensions/index.ts";
 import type { LspServerPool } from "../../src/core/lsp/server-pool.ts";
+import type { McpManager } from "../../src/core/mcp/manager.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
 import { ModelRegistry } from "../../src/core/model-registry.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -119,6 +120,8 @@ export interface HarnessOptions {
 	projectCwd?: string;
 	/** Share language servers with other sessions using the same pool. */
 	lspServerPool?: LspServerPool;
+	/** The session's MCP servers, whose tools it offers unless `tools` replaces them. The session disposes it. */
+	mcpManager?: McpManager;
 	/** The daemon's managed worktrees, as a daemon-hosted session reaches them. */
 	worktreeDaemon?: SessionWorktreeDaemon;
 	/** Give the faux provider a prompt-cache refresh and wire the session to it. */
@@ -270,6 +273,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		excludedToolNames: options.excludedToolNames,
 		subagentToolManager: options.subagentToolManager,
 		...(options.lspServerPool === undefined ? {} : { lspServerPool: options.lspServerPool }),
+		...(options.mcpManager === undefined ? {} : { mcpManager: options.mcpManager }),
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
 		extensionRunnerRef,
 	});

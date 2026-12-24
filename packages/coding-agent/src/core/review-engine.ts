@@ -67,7 +67,12 @@ import {
 	validateReviewFollowUps,
 	validateReviewVerification,
 } from "./review-report.ts";
-import type { ReviewChangedFileStatus, ReviewSnapshot, ReviewSnapshotIdentity } from "./review-snapshot.ts";
+import {
+	type ReviewChangedFileStatus,
+	ReviewHeadUnrepresentableError,
+	type ReviewSnapshot,
+	type ReviewSnapshotIdentity,
+} from "./review-snapshot.ts";
 import { isExtensionReviewEngine, settlePreviousFindings } from "./review-state.ts";
 import {
 	createReviewSnapshotTools,
@@ -530,8 +535,9 @@ export interface ReviewEngineContext {
 	 * one. When the review was started with a setup (such as installing dependencies), it has run there once, when the
 	 * checkout was made, so commands find what a working copy has; a setup that fails rejects with its output. Release
 	 * a checkout once done with it, so a later call reuses it instead of setting up another. Every checkout is removed
-	 * when the review ends. A platform that cannot represent snapshot filenames rejects checkout access; use
-	 * the pass's snapshot tools instead, without decoding their path references.
+	 * when the review ends. Rejects with the reason, and the path where it is known, when the filesystem cannot hold a
+	 * name of the head. Leave that error uncaught when your engine needs a checkout: it tells the user that a standard
+	 * review works. Otherwise use the pass's snapshot tools instead, without decoding their path references.
 	 */
 	checkout(): Promise<ReviewEngineCheckout>;
 }
@@ -738,6 +744,7 @@ export class ReviewEngineRun {
 		if (host.commandsRun.length > 0) {
 			coverage.residualRisk = coverage.residualRisk.filter((risk) => risk !== STATIC_REVIEW_LIMITATION);
 		}
+		if (host.limitation !== undefined) coverage.residualRisk.unshift(host.limitation);
 	}
 
 	/** The run is over: its context refuses further calls. */
@@ -818,7 +825,7 @@ export class ReviewEngineRun {
 	private async checkout(signal: AbortSignal): Promise<ReviewEngineCheckout> {
 		this.assertLive();
 		const reused = this.idleCheckouts.pop();
-		const path = reused ?? (await this.snapshot.materializeHead());
+		const path = reused ?? (await this.materializeHead());
 		if (reused === undefined && this.setup) await setUpReviewCheckout(path, this.setup, this.shellPath, signal);
 		let released = false;
 		return Object.freeze({
@@ -838,6 +845,18 @@ export class ReviewEngineRun {
 				if (!this.ended) this.idleCheckouts.push(path);
 			},
 		});
+	}
+
+	private async materializeHead(): Promise<string> {
+		try {
+			return await this.snapshot.materializeHead();
+		} catch (error) {
+			if (!(error instanceof ReviewHeadUnrepresentableError)) throw error;
+			throw new Error(
+				`This engine needs a checkout of the reviewed head, and none can be made here; a standard review works without one. ${error.message}`,
+				{ cause: error },
+			);
+		}
 	}
 
 	private changedFiles(): ReviewEngineChangedFile[] {

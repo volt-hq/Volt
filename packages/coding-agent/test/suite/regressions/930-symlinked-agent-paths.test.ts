@@ -85,7 +85,7 @@ async function storeSession(id: string, cwd: string, name?: string): Promise<voi
 }
 
 async function listSessions(stateManager: IrohRemoteHostStateManager) {
-	return listRemoteWorkspaceSessions(
+	const { sessions } = await listRemoteWorkspaceSessions(
 		{
 			agentDir,
 			workspaceSessions: new WorkspaceSessions({
@@ -96,7 +96,9 @@ async function listSessions(stateManager: IrohRemoteHostStateManager) {
 			stateManager,
 		},
 		authorization(),
+		{ start: 0 },
 	);
+	return sessions;
 }
 
 describe("#930 symlinked agent directory", () => {

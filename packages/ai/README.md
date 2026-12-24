@@ -394,10 +394,10 @@ for await (const event of s) {
 
 When using `agentLoop`, tool arguments are automatically validated against your TypeBox schemas before execution. If validation fails, the error is returned to the model as a tool result, allowing it to retry.
 
-When implementing your own tool execution loop with `stream()` or `complete()`, use `validateToolCall` to validate arguments before passing them to your tools:
+When implementing your own tool execution loop with `stream()` or `complete()`, find the tool by name and validate its arguments with `validateToolArguments` before passing them to it:
 
 ```typescript
-import { validateToolCall, Tool } from '@hansjm10/volt-ai';
+import { validateToolArguments, Tool } from '@hansjm10/volt-ai';
 
 const tools: Tool[] = [weatherTool, calculatorTool];
 const s = client.stream(model, { messages, tools });
@@ -407,12 +407,15 @@ for await (const event of s) {
     const toolCall = event.toolCall;
 
     try {
+      const tool = tools.find((t) => t.name === toolCall.name);
+      if (!tool) throw new Error(`Tool "${toolCall.name}" not found`);
+
       // Validate arguments against the tool's schema (throws on invalid args)
-      const validatedArgs = validateToolCall(tools, toolCall);
+      const validatedArgs = validateToolArguments(tool, toolCall);
       const result = await executeMyTool(toolCall.name, validatedArgs);
       // ... add tool result to context
     } catch (error) {
-      // Validation failed - return error as tool result so model can retry
+      // Unknown tool or invalid arguments - return error as tool result so model can retry
       context.messages.push({
         role: 'toolResult',
         toolCallId: toolCall.id,
@@ -488,7 +491,7 @@ for (const block of response.content) {
 
 ## Image Generation
 
-Image generation uses a separate API surface from text/chat generation. Use `getImageModel()` / `getImageModels()` / `getImageProviders()` to discover image-generation models, and `generateImages()` to get the final result.
+Image generation uses a separate API surface from text/chat generation. Use `getImageModel()` to look up an image-generation model, and `generateImages()` to get the final result.
 
 Do not use `stream()` or `complete()` for image generation. Image generation is a one-shot API: `generateImages()` waits for the provider response and returns the final `AssistantImages` result.
 

@@ -32,7 +32,9 @@ describe("live feed", () => {
 			acceptsHostRequest: () => true,
 			apply: (update) => updates.push(update),
 		});
-		return { harness, feed, updates, items: (): LiveItem[] => updates.flatMap((update) => update.items) };
+		const emit = (event: AgentSessionEvent): void =>
+			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
+		return { harness, feed, updates, emit, items: (): LiveItem[] => updates.flatMap((update) => update.items) };
 	}
 
 	it("sets the phase, usage, Git, prompt-cache, and intents values from the start", async () => {
@@ -94,33 +96,22 @@ describe("live feed", () => {
 	});
 
 	it.each([
-		{ scenario: "no gateway", server: "", tool: "", concurrent: false },
-		{ scenario: "another direct tool", server: "docs", tool: "read", concurrent: false, toolName: "mcp__docs__read" },
-		{ scenario: "different server", server: "other", tool: "search", concurrent: false },
-		{ scenario: "different tool", server: "docs", tool: "read", concurrent: false },
-		{ scenario: "matching gateway alongside another tool", server: "docs", tool: "search", concurrent: true },
-	])("streams a separate MCP server call lifecycle with $scenario", async ({ server, tool, concurrent, toolName }) => {
-		const { harness, feed, items } = await feedHarness();
-		const emit = (event: AgentSessionEvent): void =>
-			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
-		const call = {
-			id: "c1",
-			timestamp: new Date(0).toISOString(),
-			server: "docs",
-			tool: "search",
-			risk: "read" as const,
-		};
-		if (server) {
+		{ scenario: "no other tool running", gateway: false },
+		{ scenario: "a gateway call of the same server and tool running", gateway: true },
+	])("streams a separate MCP server call lifecycle with $scenario", async ({ gateway }) => {
+		const { harness, feed, items, emit } = await feedHarness();
+		const target = { server: "docs", tool: "search" };
+		const call = { ...target, id: "c1", timestamp: new Date(0).toISOString(), risk: "read" as const };
+		if (gateway) {
 			emit({
 				type: "tool_execution_start",
 				toolCallId: "gateway",
-				toolName: toolName ?? "mcp",
-				args: { action: "call", server, tool },
+				toolName: "mcp",
+				args: { action: "call", ...target },
 			});
 		}
-		if (concurrent) emit({ type: "tool_execution_start", toolCallId: "other", toolName: "run_code", args: {} });
 		const before = harness.session.liveState.snapshot().tools.get("gateway");
-		if (server) expect(before?.ended).toBe(false);
+		expect(before?.ended).toBe(gateway ? false : undefined);
 		emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
 		emit({
 			type: "mcp_call_update",
@@ -150,20 +141,19 @@ describe("live feed", () => {
 		{ caller: "gateway", toolName: "mcp", args: { action: "call", server: "docs", tool: "search" } as JsonObject },
 		{ caller: "direct tool", toolName: "mcp__docs__search", args: { query: "x" } as JsonObject },
 	])("gives each of two $caller calls in a row its own row, even when the first failed", async (caller) => {
-		const { harness, feed, items } = await feedHarness();
-		const emit = (event: AgentSessionEvent): void =>
-			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
+		const { harness, feed, items, emit } = await feedHarness();
 		const target = { server: "docs", tool: "search" };
 		const tools = () => harness.session.liveState.snapshot().tools;
 		for (const [index, status] of (["failed", "completed"] as const).entries()) {
-			const gateway = { toolCallId: `gateway-${index}`, toolName: caller.toolName };
+			const toolCallId = `gateway-${index}`;
+			const gateway = { toolCallId, toolName: caller.toolName };
 			const call = { ...target, id: `c${index}`, timestamp: new Date(0).toISOString(), risk: "read" as const };
 			emit({ type: "tool_execution_start", ...gateway, args: caller.args });
-			emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
-			emit({ type: "mcp_call_update", call, progress: { progress: 1, message: `page ${index}` } });
+			emit({ type: "mcp_call_start", toolCallId, call: { ...call, status: "started" } });
+			emit({ type: "mcp_call_update", toolCallId, call, progress: { progress: 1, message: `page ${index}` } });
 			expect([...tools().keys()].filter((id) => id.startsWith("mcp_call:"))).toEqual([]);
-			expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: `page ${index}` }]);
-			emit({ type: "mcp_call_end", call: { ...call, status } });
+			expect(tools().get(toolCallId)?.partial?.content).toEqual([{ type: "text", text: `page ${index}` }]);
+			emit({ type: "mcp_call_end", toolCallId, call: { ...call, status } });
 			emit({ type: "tool_execution_end", ...gateway, result: { content: [], details: {} }, isError: index === 0 });
 		}
 		// Every item names the tool of the row it belongs to.
@@ -174,41 +164,102 @@ describe("live feed", () => {
 	});
 
 	it.each(["", " \t"])("keeps gateway progress in one row with argument padding %j", async (padding) => {
-		const { harness, feed } = await feedHarness();
-		const emit = (event: AgentSessionEvent): void =>
-			(harness.session as unknown as { _events: { emit(event: AgentSessionEvent): void } })._events.emit(event);
+		const { harness, feed, emit } = await feedHarness();
 		const target = { server: "mobilebuildmcp", tool: "build_run_sim" };
-		const gateway = { toolCallId: "gateway", toolName: "mcp" };
+		const toolCallId = "gateway";
+		const gateway = { toolCallId, toolName: "mcp" };
 		const call = { ...target, id: "c1", timestamp: new Date(0).toISOString(), risk: "write" as const };
 		const args = { action: "call", server: target.server + padding, tool: padding + target.tool };
 		emit({ type: "tool_execution_start", ...gateway, args });
-		emit({ type: "mcp_call_start", call: { ...call, status: "started" } });
+		emit({ type: "mcp_call_start", toolCallId, call: { ...call, status: "started" } });
 		const tools = () => harness.session.liveState.snapshot().tools;
-		expect([...tools().keys()]).toEqual([gateway.toolCallId]);
-		expect(tools().get(gateway.toolCallId)?.presentation?.title).toBe("Building and launching app");
+		expect([...tools().keys()]).toEqual([toolCallId]);
+		expect(tools().get(toolCallId)?.presentation?.title).toBe("Building and launching app");
 		vi.useFakeTimers();
 		try {
-			emit({ type: "mcp_call_update", call, progress: { progress: 1, total: 3, message: "Compiling" } });
-			expect(tools().get(gateway.toolCallId)?.partial?.content).toEqual([{ type: "text", text: "Compiling" }]);
+			emit({
+				type: "mcp_call_update",
+				toolCallId,
+				call,
+				progress: { progress: 1, total: 3, message: "Compiling" },
+			});
+			expect(tools().get(toolCallId)?.partial?.content).toEqual([{ type: "text", text: "Compiling" }]);
 			vi.advanceTimersByTime(PRESENTATION_COALESCE_MS);
-			expect(tools().get(gateway.toolCallId)?.presentation?.summary).toMatchObject([
+			expect(tools().get(toolCallId)?.presentation?.summary).toMatchObject([
 				{ type: "progress", kind: "determinate", value: 1, max: 3, label: "Compiling" },
 			]);
 		} finally {
 			vi.useRealTimers();
 		}
-		emit({ type: "mcp_call_end", call: { ...call, status: "completed" } });
-		expect(tools().get(gateway.toolCallId)?.ended).toBe(false);
+		emit({ type: "mcp_call_end", toolCallId, call: { ...call, status: "completed" } });
+		expect(tools().get(toolCallId)?.ended).toBe(false);
 		emit({
 			type: "tool_execution_end",
 			...gateway,
 			result: { content: [], details: { result: { ...target, status: "completed" } } },
 			isError: false,
 		});
-		expect(tools().get(gateway.toolCallId)).toMatchObject({
+		expect(tools().get(toolCallId)).toMatchObject({
 			ended: true,
 			presentation: { title: "Built and launched app" },
 		});
+		feed.close();
+	});
+
+	it("shows each of two server calls that run at once on the row of the tool that made it", async () => {
+		const { harness, feed, items, emit } = await feedHarness();
+		const target = { server: "docs", tool: "search" };
+		const call = (toolCallId: string) => ({
+			...target,
+			id: `${toolCallId}-call`,
+			timestamp: new Date(0).toISOString(),
+			risk: "read" as const,
+		});
+		const gateway = { toolCallId: "gateway", toolName: "mcp" };
+		const direct = { toolCallId: "direct", toolName: "mcp__docs__search" };
+		const progress = ({ toolCallId }: typeof gateway, step: number): void =>
+			emit({
+				type: "mcp_call_update",
+				toolCallId,
+				call: call(toolCallId),
+				progress: { progress: step, total: 3, message: `${toolCallId} step ${step}` },
+			});
+		const messages = () =>
+			[...harness.session.liveState.snapshot().tools].map(([id, row]) => [id, row.ended, row.partial?.content]);
+		const said = (text: string) => [{ type: "text", text }];
+
+		emit({ type: "tool_execution_start", ...gateway, args: { action: "call", ...target } });
+		emit({ type: "tool_execution_start", ...direct, args: { query: "x" } });
+		for (const { toolCallId } of [gateway, direct]) {
+			emit({ type: "mcp_call_start", toolCallId, call: { ...call(toolCallId), status: "started" } });
+		}
+		progress(gateway, 1);
+		progress(direct, 1);
+		expect(messages()).toEqual([
+			["gateway", false, said("gateway step 1")],
+			["direct", false, said("direct step 1")],
+		]);
+		progress(gateway, 2);
+		// The server call's end leaves the row to the tool's own result.
+		emit({ type: "mcp_call_end", toolCallId: "direct", call: { ...call("direct"), status: "completed" } });
+		expect(messages()).toEqual([
+			["gateway", false, said("gateway step 2")],
+			["direct", false, said("direct step 1")],
+		]);
+
+		emit({ type: "tool_execution_end", ...direct, result: { content: [], details: {} }, isError: false });
+		const before = items().length;
+		progress(direct, 2);
+		expect(items()).toHaveLength(before);
+		progress(gateway, 3);
+		expect(messages()).toEqual([
+			["gateway", false, said("gateway step 3")],
+			["direct", true, said("direct step 1")],
+		]);
+		// Every item names the tool of the row it belongs to, and no call opened a row of its own.
+		expect(
+			new Set(items().flatMap((item) => (item.type === "tool" ? [`${item.toolCallId} ${item.toolName}`] : []))),
+		).toEqual(new Set(["gateway mcp", "direct mcp__docs__search"]));
 		feed.close();
 	});
 

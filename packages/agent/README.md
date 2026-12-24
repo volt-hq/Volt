@@ -181,6 +181,8 @@ const readFileTool = {
 } satisfies AgentTool<typeof readFileSchema>;
 ```
 
+`executionMode` may also be a function that returns the mode for each call from the arguments as the model sent them, before preparation and validation; one that throws counts as `"sequential"`.
+
 `setTools(tools)` replaces the tool list; names must be unique. Thrown tool errors become failed tool results. Return `isError: true` to keep structured failure details. A result may request `disposition: "stop"` or one tool-free `disposition: "final_response"`.
 
 ## Lifecycle

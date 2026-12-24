@@ -93,10 +93,12 @@ export function projectLog(
 
 /**
  * A snapshot of a log at `ordinal` for `profile`: the fold of its projection,
- * with at most the profile's tail of entries. The fold reads every entry's
- * fold entry; only the entries the snapshot carries are projected in full, so
- * a snapshot costs its tail, not the log. A log read without its runtime
- * presents with the built-in presenters.
+ * with at most the profile's tail of entries. The fold reads an entry's fold
+ * entry; only the entries the snapshot carries are projected in full. A source
+ * with a cache keeps its newest fold, so a later snapshot costs its tail and
+ * the entries committed since, not the log; without one, or at an ordinal
+ * before the kept fold's, every entry is folded. A log read without its
+ * runtime presents with the built-in presenters.
  */
 export function logSnapshot(
 	sessionManager: SessionManager,
@@ -104,12 +106,13 @@ export function logSnapshot(
 	ordinal: number,
 	source: ProjectionSource = sessionProjectionSource(sessionManager),
 ): ClientSnapshot {
-	const folded: FoldEntry[] = [];
-	for (const entry of sessionManager.committedEntriesAfter(0, ordinal)) {
-		const foldEntry = projectFoldEntry(entry, source, profile.projection);
-		if (foldEntry) folded.push(foldEntry);
-	}
-	const state = clientFold(folded);
+	const entriesAfter = (after: number): FoldEntry[] =>
+		sessionManager
+			.committedEntriesAfter(after, ordinal - after)
+			.flatMap((entry) => projectFoldEntry(entry, source, profile.projection) ?? []);
+	const state = source.cache
+		? source.cache.fold(profile.projection, ordinal, entriesAfter)
+		: clientFold(entriesAfter(0));
 	const tail = profile.limits.snapshotTail;
 	const bounded = state.entries.length > tail;
 	const carried = bounded ? clientActiveBranch(state).slice(-tail) : state.entries;
