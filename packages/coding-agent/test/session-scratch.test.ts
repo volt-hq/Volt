@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deleteStoredSession } from "../src/core/session-delete.ts";
 import { SessionManager, type SessionReference } from "../src/core/session-manager.ts";
@@ -235,6 +235,38 @@ describe("session scratch directories", () => {
 
 			expect(await deleteStoredSession(ref, root)).toMatchObject({ deleted: true });
 			expect(existsSync(scratch.directory)).toBe(false);
+		});
+
+		/** Put a `trash` command that runs `script` first on PATH. */
+		function stubTrash(script: string): void {
+			const bin = createRoot();
+			writeFileSync(join(bin, "trash"), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+			vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH ?? ""}`);
+		}
+
+		// Windows starts no shell script by the name `trash`.
+		it.skipIf(process.platform === "win32")("deletes a session whose snapshot the trash command takes", async () => {
+			const root = createRoot();
+			const { ref } = await storedSessionWithScratch(root);
+			const trash = createRoot();
+			stubTrash(`mv "$1" "${trash}"`);
+
+			expect(await deleteStoredSession(ref, root)).toEqual({ deleted: true, trashed: true });
+			expect(readdirSync(join(ref.sessionDirectory, "deleted-session-snapshots"))).toEqual([]);
+			expect(readdirSync(trash)).toEqual([expect.stringContaining(ref.sessionId)]);
+			expect(await SessionManager.findForResume(ref.sessionDirectory, ref.sessionId)).toBeUndefined();
+		});
+
+		it("deletes a session and keeps its snapshot when the trash command refuses", async () => {
+			const root = createRoot();
+			const { ref } = await storedSessionWithScratch(root);
+			stubTrash("exit 1");
+
+			expect(await deleteStoredSession(ref, root)).toEqual({ deleted: true, trashed: false });
+			expect(readdirSync(join(ref.sessionDirectory, "deleted-session-snapshots"))).toEqual([
+				expect.stringContaining(ref.sessionId),
+			]);
+			expect(await SessionManager.findForResume(ref.sessionDirectory, ref.sessionId)).toBeUndefined();
 		});
 
 		it("keeps the directory when the stored session is not deleted", async () => {
