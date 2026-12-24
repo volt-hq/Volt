@@ -1,6 +1,7 @@
 import { Container, getKeybindings, Spacer, Text } from "@hansjm10/volt-tui";
 import { APP_NAME } from "../../../config.ts";
 import { type TerminalTheme, theme } from "../../../core/theme/runtime.ts";
+import { renderCompactVoltMark } from "./art/volt-bolt.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
 
@@ -26,8 +27,6 @@ const ANALYTICS_OPTIONS: Array<{ value: boolean; label: string }> = [
 	{ value: false, label: "Don't share" },
 ];
 
-const SETUP_LOGO_LINES = ["██████", "██  ██", "████  ██", "██    ██"];
-
 /** First-time setup dialog: theme choice and analytics opt-in. */
 export class FirstTimeSetupComponent extends Container {
 	private step: "theme" | "analytics" = "theme";
@@ -50,7 +49,7 @@ export class FirstTimeSetupComponent extends Container {
 		this.clear();
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
-		this.addChild(new Text(theme.fg("accent", SETUP_LOGO_LINES.join("\n")), 1, 0));
+		this.addChild(new Text(renderCompactVoltMark().join("\n"), 1, 0));
 		this.addChild(new Spacer(1));
 		this.addChild(
 			new Text(theme.fg("accent", theme.bold(`Welcome to ${APP_NAME}, the minimal coding agent.`)), 1, 0),

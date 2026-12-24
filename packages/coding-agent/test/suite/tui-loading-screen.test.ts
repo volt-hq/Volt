@@ -35,7 +35,7 @@ const SETTINGS = {
 	retry: { enabled: false },
 };
 const EDITOR_PLACEHOLDER = "Type a request or / for commands";
-const BOLT = /[▀▄█]/;
+const BOLT = /[\u2801-\u28ff]/;
 
 const harnesses: TuiHarness[] = [];
 /** The modes a test started itself, through `init` as the volt CLI starts one. */
