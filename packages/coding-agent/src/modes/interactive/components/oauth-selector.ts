@@ -10,6 +10,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import type { ListDialog } from "./fitted-dialog.ts";
 
 /**
  * A provider to sign in to with `authType`, or out of, as the host's
@@ -23,7 +24,9 @@ export type AuthSelectorProvider = Pick<AuthProvider, "id" | "name" | "source" |
 /**
  * Component that renders an auth provider selector
  */
-export class OAuthSelectorComponent extends Container implements Focusable {
+export class OAuthSelectorComponent extends Container implements Focusable, ListDialog {
+	readonly mostEntries = 8;
+	private maxVisible = this.mostEntries;
 	private searchInput: Input;
 
 	// Focusable implementation - propagate to search input for IME cursor positioning
@@ -98,15 +101,23 @@ export class OAuthSelectorComponent extends Container implements Focusable {
 		this.updateList();
 	}
 
+	showEntries(count: number): void {
+		if (count === this.maxVisible) return;
+		this.maxVisible = count;
+		this.updateList();
+	}
+
 	private updateList(): void {
 		this.listContainer.clear();
 
-		const maxVisible = 8;
 		const startIndex = Math.max(
 			0,
-			Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredProviders.length - maxVisible),
+			Math.min(
+				this.selectedIndex - Math.floor(this.maxVisible / 2),
+				this.filteredProviders.length - this.maxVisible,
+			),
 		);
-		const endIndex = Math.min(startIndex + maxVisible, this.filteredProviders.length);
+		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredProviders.length);
 
 		for (let i = startIndex; i < endIndex; i++) {
 			const provider = this.filteredProviders[i];

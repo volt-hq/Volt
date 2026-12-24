@@ -11,6 +11,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import type { ListDialog } from "./fitted-dialog.ts";
 import { keyText } from "./keybinding-hints.ts";
 
 // EnabledIds: null = all enabled (no filter), string[] = explicit ordered list
@@ -93,7 +94,8 @@ export interface ModelsCallbacks {
  * Component for enabling/disabling models for Ctrl+P cycling.
  * Changes are session-only until explicitly persisted with Ctrl+S.
  */
-export class ScopedModelsSelectorComponent extends Container implements Focusable {
+export class ScopedModelsSelectorComponent extends Container implements Focusable, ListDialog {
+	readonly mostEntries = 8;
 	private modelsById: Map<string, ScopedModelChoice> = new Map();
 	private allIds: string[] = [];
 	private enabledIds: EnabledIds = null;
@@ -113,7 +115,7 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 	private listContainer: Container;
 	private footerText: Text;
 	private callbacks: ModelsCallbacks;
-	private maxVisible = 8;
+	private maxVisible = this.mostEntries;
 	private isDirty = false;
 
 	constructor(config: ModelsConfig, callbacks: ModelsCallbacks) {
@@ -196,6 +198,12 @@ export class ScopedModelsSelectorComponent extends Container implements Focusabl
 
 	private notifyChange(): void {
 		this.callbacks.onChange(this.enabledIds === null ? null : [...this.enabledIds]);
+	}
+
+	showEntries(count: number): void {
+		if (count === this.maxVisible) return;
+		this.maxVisible = count;
+		this.updateList();
 	}
 
 	private updateList(): void {

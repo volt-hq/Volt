@@ -196,6 +196,7 @@ import { DynamicBorder } from "./components/dynamic-border.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
+import { FittedDialog } from "./components/fitted-dialog.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
@@ -215,6 +216,7 @@ import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/
 import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
 import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
+import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
@@ -3026,7 +3028,12 @@ export class InteractiveMode {
 								onError: (message) => this.showError(message),
 							}),
 						});
-			this.activateView(this.createDedicatedView(component), component);
+			this.activateView(
+				component instanceof HostDialogComponent
+					? this.createQuestionView(component)
+					: this.createDedicatedView(component),
+				component,
+			);
 		});
 	}
 
@@ -3224,7 +3231,7 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createDedicatedView(this.extensionSelector), this.extensionSelector);
+			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
 		});
 	}
 
@@ -5375,6 +5382,18 @@ export class InteractiveMode {
 		};
 	}
 
+	/**
+	 * The view of a question. In fullscreen mode one taller than the terminal shows its answers first and scrolls,
+	 * and any key it receives brings the answers back. In regular mode its start is in the terminal's scrollback.
+	 */
+	private createQuestionView(question: ExtensionSelectorComponent | HostDialogComponent): ActiveViewDescriptor {
+		const fullscreenRoot = new QuestionView(
+			question instanceof ExtensionSelectorComponent ? new FittedDialog(question, this.ui) : question,
+		);
+		question.onInput = () => fullscreenRoot.showAnswers();
+		return { regularComponents: [question], fullscreenRoot };
+	}
+
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			// The transcript's rows, not the view that shows, go to the main screen one at a time.
@@ -6225,7 +6244,7 @@ export class InteractiveMode {
 				},
 				initialSearchInput,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6295,7 +6314,7 @@ export class InteractiveMode {
 					},
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6335,7 +6354,7 @@ export class InteractiveMode {
 				},
 				initialSelectedId,
 			);
-			return { component: selector, focus: selector.getMessageList() };
+			return { component: new FittedDialog(selector, this.ui), focus: selector.getMessageList() };
 		});
 	}
 
@@ -6535,7 +6554,7 @@ export class InteractiveMode {
 				},
 				current,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6632,7 +6651,7 @@ export class InteractiveMode {
 					this.showLoginAuthTypeSelector();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6678,7 +6697,7 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 

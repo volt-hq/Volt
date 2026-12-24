@@ -15,6 +15,7 @@ import {
 import { KeybindingsManager } from "../../../core/keybindings.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import type { ListDialog } from "./fitted-dialog.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
 import {
 	filterAndSortSessions,
@@ -25,6 +26,9 @@ import {
 } from "./session-selector-search.ts";
 
 type SessionScope = "current" | "all";
+
+/** The most sessions the list shows (one line each). */
+const MOST_SESSIONS = 10;
 
 /** One session the selector lists. */
 export interface SessionSelectorItem extends SearchableSession {
@@ -301,7 +305,7 @@ class SessionList implements Component, Focusable {
 	public onRenameSession?: (session: SessionSelectorItem) => void;
 	public onError?: (message: string) => void;
 	public onSearchQueryChange?: (query: string) => void;
-	private maxVisible: number = 10; // Max sessions visible (one line each)
+	private maxVisible = MOST_SESSIONS;
 
 	// Focusable implementation - propagate to searchInput for IME cursor positioning
 	private _focused = false;
@@ -419,6 +423,10 @@ class SessionList implements Component, Focusable {
 
 	private isCurrentSession(session: SessionSelectorItem): boolean {
 		return this.currentSessionKey !== undefined && session.key === this.currentSessionKey;
+	}
+
+	showEntries(count: number): void {
+		this.maxVisible = count;
 	}
 
 	invalidate(): void {}
@@ -662,7 +670,9 @@ export interface SessionSelectorOptions {
 /**
  * Component that renders a session selector
  */
-export class SessionSelectorComponent extends Container implements Focusable {
+export class SessionSelectorComponent extends Container implements Focusable, ListDialog {
+	readonly mostEntries = MOST_SESSIONS;
+
 	handleInput(data: string): void {
 		if (this.mode === "rename") {
 			const kb = getKeybindings();
@@ -1059,6 +1069,10 @@ export class SessionSelectorComponent extends Container implements Focusable {
 		this.header.setLoading(this.currentLoading);
 		this.sessionList.setSessions(this.currentSessions ?? [], false);
 		this.requestRender();
+	}
+
+	showEntries(count: number): void {
+		this.sessionList.showEntries(count);
 	}
 
 	getSessionList(): SessionList {

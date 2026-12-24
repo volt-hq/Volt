@@ -10,6 +10,10 @@ import {
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import type { ListDialog } from "./fitted-dialog.ts";
+
+/** The most messages the list shows. */
+const MOST_MESSAGES = 10;
 
 interface UserMessageItem {
 	id: string; // Entry ID in the session
@@ -25,7 +29,7 @@ class UserMessageList implements Component {
 	private selectedIndex: number = 0;
 	public onSelect?: (entryId: string) => void;
 	public onCancel?: () => void;
-	private maxVisible: number = 10; // Max messages visible
+	private maxVisible = MOST_MESSAGES;
 
 	constructor(messages: UserMessageItem[], initialSelectedId?: string) {
 		// Store messages in chronological order (oldest to newest)
@@ -33,6 +37,10 @@ class UserMessageList implements Component {
 		const initialIndex = initialSelectedId ? messages.findIndex((message) => message.id === initialSelectedId) : -1;
 		// Start with selected message if provided, else default to the most recent
 		this.selectedIndex = initialIndex >= 0 ? initialIndex : Math.max(0, messages.length - 1);
+	}
+
+	showEntries(count: number): void {
+		this.maxVisible = count;
 	}
 
 	invalidate(): void {
@@ -116,7 +124,8 @@ class UserMessageList implements Component {
 /**
  * Component that renders a user message selector for branching
  */
-export class UserMessageSelectorComponent extends Container {
+export class UserMessageSelectorComponent extends Container implements ListDialog {
+	readonly mostEntries = MOST_MESSAGES;
 	private messageList: UserMessageList;
 
 	constructor(
@@ -156,6 +165,10 @@ export class UserMessageSelectorComponent extends Container {
 		if (messages.length === 0) {
 			setTimeout(() => onCancel(), 100);
 		}
+	}
+
+	showEntries(count: number): void {
+		this.messageList.showEntries(count);
 	}
 
 	getMessageList(): UserMessageList {
