@@ -14,8 +14,7 @@ import {
 	applyEditsToNormalizedContent,
 	detectLineEnding,
 	type Edit,
-	generateDiffString,
-	generateUnifiedPatch,
+	generateEditDiff,
 	normalizeToLF,
 	restoreLineEndings,
 	stripBom,
@@ -262,8 +261,7 @@ export function createEditToolDefinition(
 					},
 				);
 
-				const diffResult = generateDiffString(baseContent, newContent);
-				const patch = generateUnifiedPatch(path, baseContent, newContent);
+				const { diff, patch, firstChangedLine } = generateEditDiff(path, baseContent, newContent);
 				return {
 					content: [
 						{
@@ -275,9 +273,9 @@ export function createEditToolDefinition(
 					],
 					details: {
 						lsp,
-						diff: diffResult.diff,
+						diff,
 						patch,
-						firstChangedLine: diffResult.firstChangedLine,
+						firstChangedLine,
 						...(diagnostics === undefined ? {} : { diagnostics }),
 					},
 				};
