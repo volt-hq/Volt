@@ -16,7 +16,7 @@ npm install @hansjm10/volt-agent-core
 - `Conversation` is the kernel. It is bound to one `ConversationLog` for its whole life and owns the agent loop, the delivery queue, the single busy state, and the fold over the log. Hosts add product behavior through a `ConversationPolicy` and an injected summarizer.
 - `ConversationLog` is the storage contract: one ordered, append-only log per conversation. The ordinal of an entry is the only position and fence. `InMemoryConversationLog` is the reference implementation.
 - `fold` turns log entries into `ConversationState`; `buildContext` turns a state into provider messages. There is one fold and one context builder.
-- `agentLoop` and `runAgentLoop` are the stateless loop the kernel runs. Use them directly only when the host owns persistence, queueing, and lifecycle itself.
+- `runAgentLoop` is the stateless loop the kernel runs. Use it directly only when the host owns persistence, queueing, and lifecycle itself.
 
 The design is described in the [architecture rewrite RFC](https://github.com/volt-hq/Volt/blob/main/packages/coding-agent/docs/architecture-rewrite-design.md). Hook contracts are in [Policy](docs/policy.md) and events in [Events](docs/events.md).
 
@@ -204,20 +204,21 @@ With `promptCacheRefresh` (an `AiClient` implements it), `refreshPromptCache(sig
 ## Low-level loop
 
 ```typescript check agent_loop
-import { agentLoop, convertToLlm } from "@hansjm10/volt-agent-core";
+import { convertToLlm, runAgentLoop } from "@hansjm10/volt-agent-core";
 
-const stream = agentLoop(
+const newMessages = await runAgentLoop(
   [{ role: "user", content: "Hello!", timestamp: Date.now() }],
   { systemPrompt: "You are helpful.", messages: [], tools: [readFileTool] },
   { model, convertToLlm },
+  (event) => {
+    console.log(event.type);
+  },
   undefined,
   client.streamSimple,
 );
-for await (const event of stream) console.log(event.type);
-const newMessages = await stream.result();
 ```
 
-`agentLoop(prompts, context, config, signal, streamFn)` and `agentLoopContinue(context, config, signal, streamFn)` return an event stream; `runAgentLoop` and `runAgentLoopContinue` take an event sink instead. The loop keeps nothing: it does not persist messages, queue input, retry, or compact. `config.nextAction` decides at each dispatch boundary, and `beginDelivery` settles each attached delivery before it enters the context.
+`runAgentLoop(prompts, context, config, emit, signal, streamFn)` passes each event to `emit` and returns the new messages. Without prompts (`[]`) it continues the conversation in `context`. The loop keeps nothing: it does not persist messages, queue input, retry, or compact. `config.nextAction` decides at each dispatch boundary, and `beginDelivery` settles each attached delivery before it enters the context.
 
 ## Other exports
 
