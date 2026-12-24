@@ -336,10 +336,7 @@ async function consumeChatStream(
 
 		for (const toolCall of delta.toolCalls || []) {
 			finishMistralContentBlock(normalizer, state);
-			const callId =
-				toolCall.id && toolCall.id !== "null"
-					? toolCall.id
-					: deriveMistralToolCallId(`toolcall:${toolCall.index ?? 0}`, 0);
+			const callId = toolCall.id && toolCall.id !== "null" ? toolCall.id : "";
 			const key = `${callId}:${toolCall.index || 0}`;
 			let block = state.toolBlocksByKey.get(key);
 			if (!block) {

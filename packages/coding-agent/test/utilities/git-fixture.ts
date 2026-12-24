@@ -1,6 +1,6 @@
 import { cpSync, existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterAll } from "vitest";
 
 /**
@@ -31,7 +31,13 @@ export function gitFixture<T>(initialize: (cwd: string) => T, ignoredDirectory?:
 				throw error;
 			}
 		}
-		cpSync(seed.directory, cwd, { recursive: true, force: false, errorOnExist: true });
+		cpSync(seed.directory, cwd, {
+			recursive: true,
+			force: false,
+			errorOnExist: true,
+			// Git's detached maintenance can hold this lock after a commit returns, and drop it during the copy.
+			filter: (source) => basename(source) !== "maintenance.lock",
+		});
 		return seed.value;
 	};
 }

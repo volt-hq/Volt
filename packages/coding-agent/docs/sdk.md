@@ -1430,7 +1430,7 @@ await client.intent("set_model", { provider: models[0]!.provider, modelId: model
 await client.stop(); // also closes the conversation: the client anchors it
 ```
 
-- `client.intent(name, input, { intentId?, conversation?, expectedOrdinal? })` resolves with the `accepted` frame and rejects with `ProtocolRejectedError` (its `reason` has the rejection code).
+- `client.intent(name, input, { intentId?, conversation?, expectedOrdinal? })` resolves with the `accepted` frame and rejects with `ProtocolRejectedError` (its `reason` has the rejection code). An intent that changes the conversation is rejected `stale` when the conversation moved to another branch after `expectedOrdinal` or, without one, after the intent reached the host, so await `navigate_tree` before you send a prompt for the branch it leads to (see "Branch fences" in [RPC](rpc.md#intents)).
 - `client.query(name, params)` resolves with the result and rejects with `ProtocolQueryError`.
 - `client.prompt(message)` sends a prompt intent with a fresh durable `clientMessageId`; `client.waitForIdle()` resolves once no operation runs and no input is pending, and `client.promptAndWait(message)` does both.
 - `client.answer(requestId, response)` answers a host request; `client.onFrame(listener)` sees every host frame and `client.onChange(listener)` every state change.

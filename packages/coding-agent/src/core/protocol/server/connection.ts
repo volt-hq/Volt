@@ -18,7 +18,9 @@
  * (`auth.login`, which waits for the user's browser) run in a lane of their
  * own the same way: each runs as conversation activity, so the prompts, the
  * queue's withdrawal, and the intents and queries sent while it runs do not
- * wait for it. A
+ * wait for it. A branch-fenced intent of the ordinary lane without an
+ * `expectedOrdinal` is checked against the branch that was active when its
+ * frame arrived, unless the client moved to another conversation since. A
  * stopping intent is checked against the connection's
  * authority like any other. Non-input intents are deduplicated per
  * conversation by `intentId`, or, for a client the host knows across its
@@ -289,6 +291,12 @@ interface IntentEnvelope {
 	readonly conversation?: string;
 	readonly expectedOrdinal?: number;
 	readonly input?: unknown;
+}
+
+/** Where a frame of the ordinary intent lane arrived: its conversation then, and that one's latest branch switch. */
+interface IntentArrival {
+	readonly conversation: HostedConversation;
+	readonly branchSwitch: number;
 }
 
 interface QueryEnvelope {
@@ -1168,7 +1176,7 @@ export function serveHostConnection(
 		if (ending !== undefined) void close({ code: ending });
 	};
 
-	const runIntent = async (frame: IntentEnvelope): Promise<void> => {
+	const runIntent = async (frame: IntentEnvelope, arrival?: IntentArrival): Promise<void> => {
 		const reject = (reason: RejectionReason): void => {
 			write({ type: "rejected", intentId: frame.intentId, reason });
 		};
@@ -1264,6 +1272,9 @@ export function serveHostConnection(
 			intentId: frame.intentId,
 			reason: rejectionReason(error),
 		});
+		// Not written into the frame: its own value alone tells what a remote client sent, and whether a retry is the same.
+		const expectedOrdinal =
+			frame.expectedOrdinal ?? (arrival?.conversation === conversation ? arrival?.branchSwitch : undefined);
 		let prepared: ReturnType<typeof intentRegistry.prepareFrame>;
 		try {
 			prepared = ClientScope.run(client.id, () =>
@@ -1271,9 +1282,7 @@ export function serveHostConnection(
 					intentContext(conversation, frame.intentId, frame.type),
 					frame.type,
 					frame.input,
-					{
-						...(frame.expectedOrdinal === undefined ? {} : { expectedOrdinal: frame.expectedOrdinal }),
-					},
+					expectedOrdinal === undefined ? {} : { expectedOrdinal },
 				),
 			);
 		} catch (error) {
@@ -1698,7 +1707,15 @@ export function serveHostConnection(
 				if (STOPPING_INTENTS.has(type)) enqueueBeside("stop", () => runIntent(value as unknown as IntentEnvelope));
 				else if (ACTIVITY_INTENTS.has(type)) {
 					enqueueBeside("activity", () => runIntent(value as unknown as IntentEnvelope));
-				} else enqueue(() => runIntent(value as unknown as IntentEnvelope));
+				} else {
+					const frame = value as unknown as IntentEnvelope;
+					const conversation = resolveTarget(frame.conversation);
+					const arrival = conversation && {
+						conversation,
+						branchSwitch: conversation.session.conversationGenerationRevision,
+					};
+					enqueue(() => runIntent(frame, arrival));
+				}
 				return;
 		}
 		void close({ code: "invalid_frame", message: `Invalid ${type} frame` });

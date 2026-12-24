@@ -153,6 +153,12 @@ export interface StreamOptions {
 	 * Return undefined to keep the payload unchanged.
 	 */
 	onPayload?: (payload: unknown, model: Model<Api>) => unknown | undefined | Promise<unknown | undefined>;
+	/**
+	 * Tool call ids the conversation used that the context's messages no longer hold, such as those of failed
+	 * responses and of messages before a compaction. Read at the first tool call of a response: a call whose id is
+	 * empty, in the context, or among these gets a fresh one.
+	 */
+	usedToolCallIds?: () => Iterable<string>;
 	/** Discard the rejected snapshot and supply a current-authority check for active-only recovery. */
 	onProviderPrefixRejected?: () => () => boolean;
 	/**

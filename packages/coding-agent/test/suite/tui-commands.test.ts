@@ -310,6 +310,7 @@ describe("TUI model, mode, and settings commands", () => {
 	/**
 	 * Submit /build on a branch in state `from` and then `next`, move to a sibling branch in state `to` before the
 	 * wait for MCP servers ends, and end it: the branch stays as it was, and the TUI shows `refusals` and its mode.
+	 * The host tells the branch each was asked for on: the TUI sends no position.
 	 */
 	async function expectBranchKept(
 		scenario: { from: PlanningState; to: PlanningState; refusals: number },
@@ -343,6 +344,7 @@ describe("TUI model, mode, and settings commands", () => {
 		expect(screen.split("moved to another branch")).toHaveLength(scenario.refusals + 1);
 		expect(tui.store.state.planning).toEqual(scenario.to);
 		expect(onBranch(session)).toEqual(before);
+		expect(intent.mock.calls.filter(([, , options]) => options?.expectedOrdinal !== undefined)).toEqual([]);
 	}
 
 	it.each([
@@ -360,23 +362,20 @@ describe("TUI model, mode, and settings commands", () => {
 		to: PlanningState;
 		refusals: number;
 	}>([
-		{
-			next: "/plan",
-			ask: (tui) => tui.submit("/plan"),
-			branch: "a Build branch",
-			from: PLAN_MODE,
-			to: BUILD_MODE,
-			// The branch is in Build mode already, so /build has nothing to change there.
-			refusals: 1,
-		},
-		{
-			next: "/build",
-			ask: (tui) => tui.submit("/build"),
-			branch: "a Plan branch",
-			from: PLAN_MODE,
-			to: PLAN_MODE,
-			refusals: 2,
-		},
+		...[
+			{ next: "/plan", text: "/plan" },
+			{ next: "/build", text: "/build" },
+			{ next: "/goal", text: "/goal Fix the import" },
+			{ next: "a message", text: "typed before the move" },
+		].flatMap(({ next, text }) => {
+			const typed = { next, ask: (tui: TuiModeFixture) => tui.submit(text), from: PLAN_MODE };
+			return [
+				{ ...typed, branch: "a Plan branch", to: PLAN_MODE, refusals: 2 },
+				// The branch is in Build mode already, so the waiting /build has nothing to change there.
+				{ ...typed, branch: "a Build branch", to: BUILD_MODE, refusals: 1 },
+				{ ...typed, branch: "a branch with a stopped goal", to: goalState("stopped"), refusals: 2 },
+			];
+		}),
 		{
 			next: "Shift+Tab",
 			ask: (tui) => tui.terminal.sendInput("\x1b[Z"),
@@ -412,13 +411,7 @@ describe("TUI model, mode, and settings commands", () => {
 		if (how !== "Shift+Tab") return await tui.submit(how);
 		const intent = vi.spyOn(tui.store.client, "intent");
 		tui.terminal.sendInput("\x1b[Z");
-		await vi.waitFor(() =>
-			expect(intent).toHaveBeenCalledExactlyOnceWith(
-				"set_agent_mode",
-				{ mode: "plan" },
-				{ expectedOrdinal: expect.any(Number) },
-			),
-		);
+		await vi.waitFor(() => expect(intent).toHaveBeenCalledExactlyOnceWith("set_agent_mode", { mode: "plan" }));
 		await intent.mock.results[0]!.value;
 	}
 

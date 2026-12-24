@@ -751,9 +751,9 @@ describe("stopping a goal", () => {
 			const commit = Promise.withResolvers<void>();
 			const { conversation } = harness.control;
 			const setPlanning = conversation.setPlanning.bind(conversation);
-			vi.spyOn(conversation, "setPlanning").mockImplementationOnce(async (planning) => {
+			vi.spyOn(conversation, "setPlanning").mockImplementationOnce(async (...change) => {
 				await commit.promise;
-				return setPlanning(planning);
+				return setPlanning(...change);
 			});
 			let answered = false;
 			const stopped = ABORTS[abort](harness).then(() => {

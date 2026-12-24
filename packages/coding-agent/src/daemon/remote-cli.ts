@@ -216,6 +216,11 @@ async function handlePairCommand(args: string[]): Promise<void> {
 			process.exitCode = 1;
 			return;
 		}
+		if (status.relayEnvironment?.move === "restart") {
+			console.error(`Error: ${formatRelayEnvironmentGuidance(status.relayEnvironment)}`);
+			process.exitCode = 1;
+			return;
+		}
 		// Default the pairing workspace to the registered workspace that contains the cwd,
 		// registering the cwd when there is none.
 		if (workspaceName === undefined) {
