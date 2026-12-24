@@ -30,6 +30,7 @@ import { AgentSession, type AgentSessionEvent } from "../../src/core/agent-sessi
 import { AuthStorage } from "../../src/core/auth-storage.ts";
 import { SqliteConversationLog } from "../../src/core/conversation-log/sqlite-conversation-log.ts";
 import type { ExtensionRunner } from "../../src/core/extensions/index.ts";
+import type { GoalChecker } from "../../src/core/goal.ts";
 import type { LspServerPool } from "../../src/core/lsp/server-pool.ts";
 import type { McpManager } from "../../src/core/mcp/manager.ts";
 import { convertToLlm } from "../../src/core/messages.ts";
@@ -124,6 +125,10 @@ export interface HarnessOptions {
 	mcpManager?: McpManager;
 	/** The daemon's managed worktrees, as a daemon-hosted session reaches them. */
 	worktreeDaemon?: SessionWorktreeDaemon;
+	/** The goal's final check. Omitted: the session cannot finish a goal. */
+	checkGoal?: GoalChecker;
+	/** Observes an active goal's hold on the computer's sleep. */
+	keepAwake?: (awake: boolean) => void;
 	/** Give the faux provider a prompt-cache refresh and wire the session to it. */
 	refreshPromptCache?: true | FauxPromptCacheRefresh;
 	/** Which request options the faux refresh supports; omitted means all of them. */
@@ -275,6 +280,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		...(options.lspServerPool === undefined ? {} : { lspServerPool: options.lspServerPool }),
 		...(options.mcpManager === undefined ? {} : { mcpManager: options.mcpManager }),
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
+		...(options.checkGoal === undefined ? {} : { checkGoal: options.checkGoal }),
+		...(options.keepAwake === undefined ? {} : { keepAwake: options.keepAwake }),
 		extensionRunnerRef,
 	});
 	const control = createAgentSessionTestControl(session);

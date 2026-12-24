@@ -91,6 +91,7 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core
 import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
 import { extensionPlacement } from "../../utils/extension-placement.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
+import { KeepAwakeController } from "../keep-awake.ts";
 import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
 import { TREE_SWEEP_TIMEOUT_MS } from "../process-tree.ts";
@@ -447,6 +448,11 @@ async function openConversation(
 				}),
 		validateCwd: (cwd) => assertInsideRoot(spec.root, cwd),
 		onSubagentRuntimeCreated: subagents.register,
+		// The child that holds the assertion ends with this worker, so a crash cannot leave the computer awake.
+		createKeepAwake: () => {
+			const controller = new KeepAwakeController();
+			return (awake) => void controller.setEnabled(awake);
+		},
 		// Managed checkouts are restored by the daemon over the worker's own connection.
 		worktreeDaemon: {
 			restore: (sessionRef, cwd) => client.restoreWorktree(sessionRef, cwd),

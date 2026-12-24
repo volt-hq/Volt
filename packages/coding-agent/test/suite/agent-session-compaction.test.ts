@@ -344,6 +344,37 @@ describe("AgentSession compaction characterization", () => {
 		});
 	});
 
+	it("appends the active goal's checkpoint after compaction", async () => {
+		const harness = await createHarness({ withConfiguredAuth: false });
+		harnesses.push(harness);
+		await seedCompactableSession(harness);
+		await harness.control.conversation.setPlanning({
+			mode: "build",
+			plan: null,
+			goal: {
+				id: "goal-1",
+				sessionId: harness.session.sessionId,
+				objective: "Complete the compacted work",
+				status: "active",
+				items: [{ id: "item-1", text: "It survives compaction", status: "open" }],
+				assumptions: [],
+				checks: 0,
+			},
+		});
+		useSummaryStreamFn(harness, "summary with active goal");
+
+		await harness.session.compact();
+
+		expect(harness.session.messages.at(-1)).toMatchObject({
+			role: "custom",
+			customType: "volt-plan-checkpoint",
+			content: expect.stringMatching(
+				/Complete the compacted work[\s\S]*It survives compaction \(id: item-1, open\)/,
+			),
+			display: false,
+		});
+	});
+
 	it("commits the compaction and its plan checkpoint in one batch", async () => {
 		const harness = await createHarness({ withConfiguredAuth: false, log: "memory" });
 		harnesses.push(harness);

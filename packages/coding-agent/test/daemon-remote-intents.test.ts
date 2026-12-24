@@ -2034,6 +2034,7 @@ describe("admitRemoteIntent", () => {
 		"fork",
 		"clone",
 		"plan_execute",
+		"start_goal",
 		"review",
 		"review_rerun",
 		"review_open_session",

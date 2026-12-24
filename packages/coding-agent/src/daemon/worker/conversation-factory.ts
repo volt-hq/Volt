@@ -133,6 +133,8 @@ export interface IrohRemoteAgentRuntimeOptions {
 	validateCwd?: (cwd: string) => Promise<void> | void;
 	/** The worker's route to its daemon for managed checkouts. */
 	worktreeDaemon?: SessionWorktreeDaemon;
+	/** Gives each conversation its own hold on the computer's sleep, which an active goal takes. */
+	createKeepAwake?: () => (awake: boolean) => void;
 	/** A TUI-opened worker's options, in place of a phone's `toolPolicy`. */
 	cli?: WorkerCliOptions;
 	/** The `session_start` the conversation's extensions see: why its opener opened it, `startup` by default. */
@@ -371,6 +373,7 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 					lspServerPool,
 					// The worker's extensions reach its workspace's managed worktrees through the daemon.
 					...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
+					...(options.createKeepAwake === undefined ? {} : { keepAwake: options.createKeepAwake() }),
 				});
 			} else {
 				const { modelRegistry, resourceLoader } = services;
@@ -428,6 +431,7 @@ export async function createIrohRemoteAgentRuntimeWithSessionSelection(
 					lspServerPool,
 					// The worker's extensions reach its workspace's managed worktrees through the daemon.
 					...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
+					...(options.createKeepAwake === undefined ? {} : { keepAwake: options.createKeepAwake() }),
 				});
 			}
 			return {

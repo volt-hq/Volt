@@ -112,6 +112,16 @@ export default function(volt) {
 		},
 	);
 
+	it("reserves the native goal tool and command", async () => {
+		fs.writeFileSync(path.join(extensionsDir, "tool.ts"), extensionCodeWithTool("update_goal"));
+		fs.writeFileSync(path.join(extensionsDir, "command.ts"), extensionCode("command").replace('"test"', '"goal"'));
+
+		const result = await discoverAndLoadExtensions([], tempDir, tempDir);
+		expect(result.extensions).toEqual([]);
+		expect(result.errors).toHaveLength(2);
+		for (const { error } of result.errors) expect(error).toContain("reserved by native goal mode");
+	});
+
 	it("discovers direct .ts files in extensions/", async () => {
 		fs.writeFileSync(path.join(extensionsDir, "foo.ts"), extensionCode("foo"));
 		fs.writeFileSync(path.join(extensionsDir, "bar.ts"), extensionCode("bar"));

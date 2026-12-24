@@ -34,6 +34,7 @@ import { resolvePath } from "../../utils/paths.ts";
 import { createEventBus, type EventBus } from "../event-bus.ts";
 import type { ExecOptions } from "../exec.ts";
 import { execCommand } from "../exec.ts";
+import { GOAL_COMMAND_NAME, UPDATE_GOAL_TOOL_NAME } from "../goal.ts";
 import { isSafeFormPattern } from "../host/live-state.ts";
 import { RESERVED_PLAN_COMMAND_NAMES, RESERVED_PLAN_TOOL_NAMES } from "../planning.ts";
 import { EXTENSION_REVIEW_ENGINES_MAX, REVIEW_ENGINE_NAME_PATTERN, validateReviewEngine } from "../review-engine.ts";
@@ -451,6 +452,9 @@ function createExtensionAPI(
 			if (RESERVED_PLAN_TOOL_NAMES.has(tool.name)) {
 				throw new Error(`Extension tool '${tool.name}' is reserved by native Plan mode`);
 			}
+			if (tool.name === UPDATE_GOAL_TOOL_NAME) {
+				throw new Error(`Extension tool '${tool.name}' is reserved by native goal mode`);
+			}
 			extension.tools.set(tool.name, {
 				definition: tool,
 				sourceInfo: extension.sourceInfo,
@@ -464,6 +468,9 @@ function createExtensionAPI(
 			validateExtensionCommandName(name);
 			if (RESERVED_PLAN_COMMAND_NAMES.has(name)) {
 				throw new Error(`Extension command '/${name}' is reserved by native Plan mode`);
+			}
+			if (name === GOAL_COMMAND_NAME) {
+				throw new Error(`Extension command '/${name}' is reserved by native goal mode`);
 			}
 			extension.commands.set(name, {
 				...options,

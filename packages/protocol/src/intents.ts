@@ -419,6 +419,8 @@ export const INTENT_SCHEMAS = {
 	},
 	plan_change: { input: Type.Object(planRevision, closed) },
 	plan_discard: { input: Type.Object(planRevision, closed) },
+	/** Without an objective, resume the conversation's stopped goal, or continue its waiting one now. */
+	start_goal: { input: Type.Object({ objective: Type.Optional(Type.String()) }, closed) },
 
 	// Structural
 	/**

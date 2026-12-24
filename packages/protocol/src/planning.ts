@@ -41,10 +41,42 @@ export interface PlanState {
 	execution?: PlanExecution;
 }
 
-/** Complete branch-local Plan mode snapshot. */
+/** `active` goals keep starting turns; a `stopped` one waits for the user; the others ended. */
+export type GoalStatus = "active" | "stopped" | "complete" | "incomplete";
+/** `unfinished` is an item the agent set aside, with the reason in its note. */
+export type GoalItemStatus = "open" | "done" | "unfinished";
+
+/** One outcome that must hold before a goal is complete. */
+export interface GoalItem {
+	id: string;
+	text: string;
+	status: GoalItemStatus;
+	/** The evidence for a done item, or why it is open again or unfinished. */
+	note?: string;
+}
+
+/** An objective the agent works on, turn after turn, until it ends. */
+export interface GoalState {
+	id: string;
+	/** The session the goal runs in: a copy of it in a forked session never starts turns. */
+	sessionId: string;
+	/** The user's own words; nothing changes them. */
+	objective: string;
+	status: GoalStatus;
+	items: GoalItem[];
+	/** Decisions the agent made instead of asking the user. */
+	assumptions: string[];
+	/** Final checks that found gaps so far. */
+	checks: number;
+	/** Why an `incomplete` goal ended. */
+	reason?: string;
+}
+
+/** Complete branch-local Plan mode and goal snapshot. A goal runs in Build mode without a plan. */
 export interface PlanningState {
 	mode: AgentMode;
 	plan: PlanState | null;
+	goal?: GoalState;
 }
 
 export const RpcAgentModeSchema = stringEnum(["build", "plan"]);
@@ -115,10 +147,38 @@ export const RpcPlanStateSchema = Type.Unsafe<PlanState>(
 	]),
 );
 
+export const RpcGoalStatusSchema = stringEnum(["active", "stopped", "complete", "incomplete"]);
+export const RpcGoalItemStatusSchema = stringEnum(["open", "done", "unfinished"]);
+
+export const RpcGoalStateSchema = Type.Object(
+	{
+		id: Type.String({ minLength: 1 }),
+		sessionId: Type.String({ minLength: 1 }),
+		objective: Type.String({ minLength: 1 }),
+		status: RpcGoalStatusSchema,
+		items: Type.Array(
+			Type.Object(
+				{
+					id: Type.String({ minLength: 1 }),
+					text: Type.String({ minLength: 1 }),
+					status: RpcGoalItemStatusSchema,
+					note: Type.Optional(Type.String({ minLength: 1 })),
+				},
+				{ additionalProperties: false },
+			),
+		),
+		assumptions: Type.Array(Type.String({ minLength: 1 })),
+		checks: Type.Integer({ minimum: 0 }),
+		reason: Type.Optional(Type.String({ minLength: 1 })),
+	},
+	{ additionalProperties: false },
+);
+
 export const RpcPlanningStateSchema = Type.Object(
 	{
 		mode: RpcAgentModeSchema,
 		plan: Type.Union([RpcPlanStateSchema, Type.Null()]),
+		goal: Type.Optional(RpcGoalStateSchema),
 	},
 	{ additionalProperties: false },
 );

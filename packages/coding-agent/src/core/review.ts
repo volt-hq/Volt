@@ -714,7 +714,8 @@ async function loadReviewContextFiles(
 	return files;
 }
 
-function createReviewResourceLoader(
+/** The resources of a session that checks work: its own system prompt and the given context files, nothing else. */
+export function createReviewResourceLoader(
 	systemPrompt: string,
 	agentsFiles: Array<{ path: string; content: string }>,
 ): ResourceLoader {

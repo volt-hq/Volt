@@ -9,6 +9,7 @@ import type {
 } from "@hansjm10/volt-agent-core";
 import type { ImageContent, JsonObject, JsonValue, Model, TextContent } from "@hansjm10/volt-ai";
 import type { AgentSession } from "../src/core/agent-session.ts";
+import type { SessionPlanning } from "../src/core/session/planning.ts";
 import type { SessionToolRuntime } from "../src/core/session/tool-runtime.ts";
 import {
 	type NextActionPolicy,
@@ -40,6 +41,7 @@ export interface ToolResultPatch {
 type SessionTestInternals = {
 	_conversation: Conversation<AgentTool>;
 	_tools: SessionToolRuntime;
+	_planning: SessionPlanning;
 	_streamFn: StreamFn;
 	_turnPolicy: {
 		toolCallPolicies(signal: AbortSignal | undefined): Iterable<ToolCallPolicy<TurnToolCall>>;
@@ -83,6 +85,10 @@ export function createAgentSessionTestControl(session: AgentSession) {
 	/** The running operation's signal; outside one, a fresh signal, so registered turn policies apply. */
 	const policySignal = () => conversation().operation?.signal ?? new AbortController().signal;
 	return {
+		/** The session's plan and goal state machine, whose transitions start no turn. */
+		get planning(): SessionPlanning {
+			return internals(session)._planning;
+		},
 		/** The session's conversation kernel. */
 		get conversation(): Conversation<AgentTool> {
 			return conversation();

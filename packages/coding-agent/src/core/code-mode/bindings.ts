@@ -62,6 +62,7 @@ export const NEVER_BINDABLE_TOOL_NAMES: ReadonlySet<string> = new Set([
 	"submit_plan",
 	"update_plan_progress",
 	"request_replan",
+	"update_goal",
 ]);
 
 /** An active tool, as the model could call it directly. */

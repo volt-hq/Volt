@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import type { ToolDefinition } from "../extensions/types.ts";
+import { UPDATE_GOAL_TOOL_NAME } from "../goal.ts";
 import {
 	derivePlanStepStatus,
 	PLAN_ITEM_TEXT_MAX_CHARS,
@@ -110,7 +111,14 @@ const requestReplanSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-export const NATIVE_PLAN_TOOL_NAMES = new Set(["update_plan", "submit_plan", "update_plan_progress", "request_replan"]);
+/** The tools the planning state activates; the user's tool selection neither adds nor removes them. */
+export const NATIVE_PLAN_TOOL_NAMES = new Set([
+	"update_plan",
+	"submit_plan",
+	"update_plan_progress",
+	"request_replan",
+	UPDATE_GOAL_TOOL_NAME,
+]);
 
 export interface PlanSubstepInput {
 	id?: string;

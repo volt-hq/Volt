@@ -87,6 +87,8 @@ export interface SessionEventsHost {
 	clientInputs(): SessionClientInputs;
 	prompting(): SessionPrompting;
 	compaction(): SessionCompaction;
+	/** A turn that ran settled, after its `agent_settled`. */
+	turnSettled(): void;
 	isDisposed(): boolean;
 	/** Whether the session lost its log. */
 	isLost(): boolean;
@@ -465,6 +467,7 @@ export class SessionEvents {
 		this.host.extensionServices().invalidate();
 		this.settlementRevisionValue += 1;
 		this.emit({ type: "agent_settled" });
+		this.host.turnSettled();
 	}
 
 	/** A handled command or input hook ran no turn: publish the settlement a turn would have. */

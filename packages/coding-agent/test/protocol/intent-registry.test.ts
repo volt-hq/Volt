@@ -1,3 +1,4 @@
+import { type Context, fauxAssistantMessage } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import type { AgentSessionServices } from "../../src/core/agent-session-services.ts";
@@ -12,7 +13,7 @@ import {
 import { QueryRejectedError, queryRegistry } from "../../src/core/protocol/queries/index.ts";
 import { createIrohRemoteRpcGrant } from "../../src/core/remote/iroh/access-grant.ts";
 import { REVIEW_DISCUSSION_SOURCE_ACTION_MESSAGE } from "../../src/core/review-discussion-policy.ts";
-import { createHarness, type Harness } from "../suite/harness.ts";
+import { createHarness, getMessageText, type Harness } from "../suite/harness.ts";
 import { adoptTestSession, connectTestClient, type TestClient } from "../utilities/host-client.ts";
 
 const harnesses: Harness[] = [];
@@ -315,6 +316,60 @@ describe("intent runs", () => {
 		expect(moved.conversation).toBe(client.session.sessionId);
 		expect(moved.conversation).not.toBe(source);
 		expect(moved.ordinals).toEqual([]);
+	});
+
+	it("starts a goal's turn, stops the goal with a cancelled run, and resumes it", async () => {
+		const client = await hostedClient();
+		const { session } = client;
+		const harness = harnesses.at(-1)!;
+		const services: IntentContext["services"] = { abortRun: (target) => target.abort("keyboard_interrupt") };
+		const phone = remote("conversation.control.v1");
+		/** Hold the next request open; resolves once the model was asked. */
+		const holdTurn = () =>
+			new Promise<Context>((asked) => {
+				harness.setResponses([
+					(context, options) =>
+						new Promise((resolve) => {
+							asked(context);
+							options?.signal?.addEventListener("abort", () => resolve(fauxAssistantMessage("late")), {
+								once: true,
+							});
+						}),
+				]);
+			});
+
+		const started = holdTurn();
+		await intentRegistry.invoke(contextOf(client, { profile: phone }), "start_goal", {
+			objective: "Complete the fix",
+		});
+		expect(getMessageText((await started).messages.at(-1))).toMatch(/Work on this goal[\s\S]*Complete the fix/);
+		expect(session.planningState.goal).toMatchObject({ objective: "Complete the fix", status: "active" });
+		expect(session.messages.at(-1)).toMatchObject({
+			role: "custom",
+			customType: "volt-goal",
+			display: true,
+			details: { event: "start", goal: { objective: "Complete the fix" } },
+		});
+		await expect(intentRegistry.invoke(contextOf(client), "start_goal", { objective: "Another" })).rejects.toThrow(
+			"Stop the current run",
+		);
+
+		await intentRegistry.invoke(contextOf(client, { services }), "abort", {});
+		await session.waitForIdle();
+		expect(session.planningState.goal?.status).toBe("stopped");
+
+		const resumed = holdTurn();
+		await intentRegistry.invoke(contextOf(client), "start_goal", {});
+		expect(getMessageText((await resumed).messages.at(-1))).toMatch(/resumed this goal[\s\S]*Complete the fix/);
+		// An abort that is not the user's, such as a stopping worker's, leaves the goal to resume.
+		await session.abort();
+		expect(session.planningState.goal?.status).toBe("active");
+	});
+
+	it("rejects a goal without an objective, keeping the session as it is", async () => {
+		const client = await hostedClient();
+		await expect(intentRegistry.invoke(contextOf(client), "start_goal", {})).rejects.toThrow("/goal <objective>");
+		expect(client.session.planningState.goal).toBeUndefined();
 	});
 
 	it("answers an intent's output as its result", async () => {

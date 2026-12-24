@@ -89,6 +89,8 @@ export interface CreateAgentSessionFromServicesOptions {
 	lspServerPool?: LspServerPool;
 	/** The daemon's managed worktrees, which a daemon-hosted session's extensions create and list. */
 	worktreeDaemon?: SessionWorktreeDaemon;
+	/** Keeps the computer awake while a goal is active; without it the computer may sleep. */
+	keepAwake?: (awake: boolean) => void;
 }
 
 /**
@@ -304,5 +306,6 @@ export async function createAgentSessionFromServices(
 		subagentToolManager: options.subagentToolManager,
 		lspServerPool: options.lspServerPool,
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
+		...(options.keepAwake === undefined ? {} : { keepAwake: options.keepAwake }),
 	});
 }

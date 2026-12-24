@@ -26,6 +26,7 @@ import {
 	generateBranchSummary,
 } from "../compaction/index.ts";
 import type { ExtensionRunner, SessionBeforeTreeResult, TreePreparation } from "../extensions/index.ts";
+import { goalActive } from "../goal.ts";
 import type { BranchSummaryEntry, SessionEntry, SessionManager } from "../session-manager.ts";
 import type { SettingsManager } from "../settings-manager.ts";
 import { withInferenceSpeed } from "./compaction.ts";
@@ -300,6 +301,8 @@ export class SessionNavigation {
 		// Restore branch-local runtime policy from the committed branch: model,
 		// thinking level, and fast mode come from it; the plan state follows it.
 		this.host.planning().restoreFromBranch();
+		// The branch's goal was left behind once already: only the user resumes it.
+		if (goalActive(this.host.planning().current)) await this.host.planning().stopGoal();
 		await this.host.restoreWorkDirectory();
 		if (this.host.thinkingLevel() !== previousThinkingLevel) {
 			this.host.emit({ type: "thinking_level_changed", level: this.host.thinkingLevel() });

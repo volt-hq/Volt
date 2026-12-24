@@ -8,6 +8,7 @@ import type { Api, Model } from "@hansjm10/volt-ai";
 import type { WithdrawnInput } from "@hansjm10/volt-protocol";
 import { resolvePath } from "../../../utils/paths.ts";
 import type { AgentSession } from "../../agent-session.ts";
+import { GOAL_COMMAND_NAME } from "../../goal.ts";
 import { ClientScope } from "../../host/client-scope.ts";
 import { executePlan } from "../../host/plan-handoff.ts";
 import { findStoredSession, openFork, openNewSession, openStoredSessionById } from "../../host/session-intents.ts";
@@ -232,6 +233,8 @@ export const abortIntent = defineIntent({
 		const { session } = targetOf(ctx);
 		const abortRun = ctx.services.abortRun;
 		if (input.operation === undefined && !abortRun) throw new Error("Cancelling a run is not available in this host");
+		// First, so the goal does not start another turn once this one ends.
+		if (input.operation !== "navigation") await session.stopGoal();
 		const withdrawn = input.withdrawQueued === true ? { messages: await withdrawQueuedInput(session) } : undefined;
 		if (input.operation === "compaction") session.abortCompaction();
 		else if (input.operation === "navigation") session.abortBranchSummary();
@@ -302,7 +305,9 @@ export const abortRetryIntent = defineIntent({
 	requires: control,
 	whileBusy: "run",
 	async run(ctx) {
-		targetOf(ctx).session.abortRetry();
+		const { session } = targetOf(ctx);
+		await session.stopGoal();
+		session.abortRetry();
 	},
 });
 
@@ -575,6 +580,24 @@ export const planDiscardIntent = defineIntent({
 	run(ctx, input) {
 		ctx.assertCurrent?.();
 		return targetOf(ctx).session.discardPlan(input.planId, input.expectedRevision);
+	},
+});
+
+export const startGoalIntent = defineIntent({
+	name: "start_goal",
+	label: "Start goal",
+	description: "Work on an objective without further input until it is complete; without one, resume the goal",
+	category: "session",
+	scope: "conversation",
+	fence: "branch",
+	remote: "safe",
+	requires: control,
+	whileBusy: "reject",
+	presentation: { kind: "palette", group: "Session", priority: 105 },
+	slash: { name: GOAL_COMMAND_NAME, example: `/${GOAL_COMMAND_NAME} <objective>` },
+	async run(ctx, input) {
+		ctx.assertCurrent?.();
+		await targetOf(ctx).session.startGoal(input.objective);
 	},
 });
 

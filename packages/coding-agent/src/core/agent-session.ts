@@ -32,6 +32,7 @@ import type { RpcGitContext } from "@hansjm10/volt-protocol/git-context";
 import { getAgentDir } from "../config.ts";
 import type { SessionWorktreeDaemon } from "../daemon/session-worktree.ts";
 import { resolvePath } from "../utils/paths.ts";
+import { formatNoModelSelectedMessage } from "./auth-guidance.ts";
 import { BackgroundJobDiagnostics } from "./background-job-diagnostics.ts";
 import type { BashResult } from "./bash-executor.ts";
 import { cloneCanonicalData } from "./canonical-data.ts";
@@ -51,6 +52,7 @@ import type { ExtensionRegistry } from "./extensions/registry.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import type { GoalChecker, GoalGap, GoalState } from "./goal.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
 import type { LspServerStatus } from "./lsp/manager.ts";
@@ -81,6 +83,7 @@ import {
 } from "./session/extension-binding.ts";
 import { SessionExtensionServices } from "./session/extension-services.ts";
 import { SessionGitContext } from "./session/git-context.ts";
+import { SessionGoal } from "./session/goal.ts";
 import { HOST_ACTION_WORK_KIND, type HostActions, SessionHostActions } from "./session/host-actions.ts";
 import { SessionJobs } from "./session/jobs.ts";
 import { SessionLifecycle } from "./session/lifecycle.ts";
@@ -108,6 +111,7 @@ import { ConversationSessionWriter, type SessionWriter } from "./session-writer.
 import type { SettingsManager } from "./settings-manager.ts";
 import { ToolProgressDiagnostics } from "./tool-progress-diagnostics.ts";
 import type { BashOperations } from "./tools/bash.ts";
+import type { UpdateGoalInput } from "./tools/goal.ts";
 import type { SubagentToolManager } from "./tools/index.ts";
 import type { JobSource } from "./tools/jobs.ts";
 import type { PlanStepInput } from "./tools/planning.ts";
@@ -262,6 +266,10 @@ export interface AgentSessionConfig {
 	/** The thinking level to run, committed when the branch has another one. */
 	thinkingLevel?: ThinkingLevel;
 	streamFn: StreamFn;
+	/** Checks a goal's work before the goal ends; without it no goal can finish. */
+	checkGoal?: GoalChecker;
+	/** Keeps the computer awake while a goal is active; without it the computer may sleep. */
+	keepAwake?: (awake: boolean) => void;
 	/** No-output replay of `streamFn` requests; enables prompt-cache keepalive when the model supports it. */
 	promptCacheRefresh?: PromptCacheRefresher;
 	convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
@@ -443,6 +451,7 @@ export class AgentSession {
 	private readonly _clientInputs: SessionClientInputs;
 	private readonly _prompting: SessionPrompting;
 	private readonly _planning: SessionPlanning;
+	private readonly _goal: SessionGoal;
 	private readonly _compaction: SessionCompaction;
 	private readonly _navigation: SessionNavigation;
 
@@ -639,7 +648,29 @@ export class AgentSession {
 			generation: () => this._generation(),
 			isReviewDiscussion: () => this.isReviewDiscussion,
 			trackAncillaryWork: (work) => this._trackAdmittedAncillaryWork(work),
-			emit: (event) => this._events.emit(event),
+			checkGoal: async (goal, signal) => {
+				if (!config.checkGoal) throw new Error("This session cannot run a goal's final check");
+				return await config.checkGoal(goal, signal);
+			},
+			emit: (event) => {
+				this._events.emit(event);
+				this._goal.sync();
+			},
+		});
+		this._goal = new SessionGoal({
+			planning: () => this._planning,
+			conversation: () => this._conversation,
+			sessionId: () => this.sessionManager.getSessionId(),
+			isClosed: () => this._disposed || this._lostError !== undefined,
+			isBusy: () => this.isBusy,
+			admitsOperations: () => this._admissionGate.isOpen,
+			hasQueuedInput: () => this.pendingMessageCount > 0,
+			hasRunningJobs: () => this._jobs.runtime.hasRunning,
+			keepAwake: (awake) => config.keepAwake?.(awake),
+			assertModel: () => {
+				if (!this.model) throw new Error(formatNoModelSelectedMessage());
+			},
+			sendCustomMessage: (message, options) => this._prompting.sendCustomMessage(message, options, false),
 		});
 		this._modelSettings = new ModelSettings(
 			{
@@ -892,6 +923,7 @@ export class AgentSession {
 			clientInputs: () => this._clientInputs,
 			prompting: () => this._prompting,
 			compaction: () => this._compaction,
+			turnSettled: () => this._goal.onTurnSettled(),
 			isDisposed: () => this._disposed,
 			isLost: () => this._lostError !== undefined,
 			assertActive: () => this._assertActive(),
@@ -1580,6 +1612,7 @@ export class AgentSession {
 			appendNotice: (message) => this._prompting.sendCustomMessage(message, undefined, false, true),
 			fence: () => {
 				this._disposed = true;
+				this._goal.sync();
 				this._extensionServices.invalidate();
 				this._events.endOperation();
 				this._promptCache.dispose();
@@ -1885,6 +1918,25 @@ export class AgentSession {
 		return this._planning.setAgentMode(mode);
 	}
 
+	/** Start a goal, or resume the session's goal without an objective; resolves once its turn is on its way. */
+	startGoal(objective?: string): Promise<GoalState> {
+		return this._goal.start(objective);
+	}
+
+	/** Stop an active goal until the user resumes it; resolves after it commits. */
+	stopGoal(): Promise<void> {
+		return this._planning.stopGoal();
+	}
+
+	/** Commit an update of the active goal, and with `finish` the outcome of its final check. */
+	updateGoal(
+		input: UpdateGoalInput,
+		signal: AbortSignal | undefined,
+		onCheck: () => void,
+	): Promise<{ goal: GoalState; gaps?: readonly GoalGap[] }> {
+		return this._planning.updateGoal(input, signal, onCheck);
+	}
+
 	/** Commit a draft plan update; resolves after the new revision commits. */
 	updatePlan(input: {
 		planId?: string;
@@ -2008,10 +2060,12 @@ export class AgentSession {
 	 * one turn delivers the recovered steering input, then the follow-ups, in
 	 * their admission order. Interrupted provider/tool work is never resumed. A
 	 * started input without an outcome blocks the replay as ambiguous. Finding
-	 * discussions never replay: their interrupted inputs fail.
+	 * discussions never replay: their interrupted inputs fail. An active goal
+	 * then goes on.
 	 */
-	resumeRecoveredClientInputs(): Promise<void> {
-		return this._clientInputs.resumeRecovered();
+	async resumeRecoveredClientInputs(): Promise<void> {
+		await this._clientInputs.resumeRecovered();
+		await this._goal.onOpened();
 	}
 
 	/**

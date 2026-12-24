@@ -12,6 +12,7 @@ import type {
 	PlanStepStatus,
 	PlanSubstep,
 } from "@hansjm10/volt-protocol";
+import { cloneGoalState, formatGoalCheckpoint, goalActive, parseGoalState } from "./goal.ts";
 import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type {
@@ -207,7 +208,7 @@ export function parsePlanningState(value: unknown): PlanningState {
 	if (!isRecord(value)) {
 		throw new Error("planning state must be an object");
 	}
-	assertExactKeys(value, new Set(["mode", "plan"]), "planning state");
+	assertExactKeys(value, new Set(["mode", "plan", "goal"]), "planning state");
 	const mode = requireString(value.mode, "planning.mode");
 	if (!AGENT_MODES.has(mode as AgentMode)) {
 		throw new Error("planning.mode is invalid");
@@ -215,7 +216,11 @@ export function parsePlanningState(value: unknown): PlanningState {
 	const parsed: PlanningState = {
 		mode: mode as AgentMode,
 		plan: value.plan === null ? null : parsePlanState(value.plan),
+		...(value.goal === undefined ? {} : { goal: parseGoalState(value.goal) }),
 	};
+	if (parsed.goal && (parsed.mode !== "build" || parsed.plan !== null)) {
+		throw new Error("A goal runs in Build mode without a plan");
+	}
 	assertPlanningStateWithinBounds(parsed);
 	return parsed;
 }
@@ -236,7 +241,11 @@ export function clonePlanState(plan: PlanState): PlanState {
 }
 
 export function clonePlanningState(state: PlanningState): PlanningState {
-	return { mode: state.mode, plan: state.plan === null ? null : clonePlanState(state.plan) };
+	return {
+		mode: state.mode,
+		plan: state.plan === null ? null : clonePlanState(state.plan),
+		...(state.goal === undefined ? {} : { goal: cloneGoalState(state.goal) }),
+	};
 }
 
 /** A copy of a branch's latest Plan mode snapshot, or Build mode without a plan when it has none. */
@@ -341,6 +350,17 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrit
 		].join("\n");
 	}
 	return "";
+}
+
+/**
+ * The checkpoint the model needs to go on after compaction or in a reopened
+ * session: a draft or active plan, or an active goal. Empty when neither runs.
+ */
+export function formatPlanningCheckpoint(state: PlanningState): string {
+	if (goalActive(state)) return formatGoalCheckpoint(state.goal);
+	return state.plan !== null && (state.mode === "plan" || state.plan.phase === "active")
+		? formatPlanCheckpoint(state)
+		: "";
 }
 
 export function formatPlanCheckpoint(state: PlanningState): string {

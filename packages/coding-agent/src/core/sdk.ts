@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { AgentMessage, ConversationStreamOptions, StreamFn, ThinkingLevel } from "@hansjm10/volt-agent-core";
 import {
 	clampThinkingLevel,
@@ -20,6 +21,8 @@ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefi
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import { GOAL_CUSTOM_TYPE } from "./goal.ts";
+import { goalCommands, runGoalCheck } from "./goal-check.ts";
 import { accountInference, type InferenceAccounting } from "./inference-accounting.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { McpAuditLogger } from "./mcp/audit.ts";
@@ -36,7 +39,7 @@ import { findInitialModel } from "./model-resolver.ts";
 import {
 	type AgentMode,
 	branchPlanningState,
-	formatPlanCheckpoint,
+	formatPlanningCheckpoint,
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	PLAN_EXECUTION_CUSTOM_TYPE,
 	type PlanningState,
@@ -75,23 +78,21 @@ function hasCanonicalPlanningMessage(
 	planning: PlanningState,
 	checkpoint: string,
 ): boolean {
-	const plan = planning.plan;
-	if (!plan) return true;
+	const { plan, goal } = planning;
 	return messages.some((message) => {
 		if (
 			message.role === "custom" &&
-			(message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE || message.customType === PLAN_EXECUTION_CUSTOM_TYPE)
+			(message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE ||
+				message.customType === PLAN_EXECUTION_CUSTOM_TYPE ||
+				message.customType === GOAL_CUSTOM_TYPE)
 		) {
 			return typeof message.content === "string" && message.content.includes(checkpoint);
 		}
 		if (message.role !== "toolResult") return false;
-		const details = message.details as { plan?: { id?: unknown; revision?: unknown } } | undefined;
-		return details?.plan?.id === plan.id && details.plan.revision === plan.revision;
+		const details = message.details as { plan?: { id?: unknown; revision?: unknown }; goal?: unknown } | undefined;
+		if (goal) return isDeepStrictEqual(details?.goal, goal);
+		return plan !== null && details?.plan?.id === plan.id && details.plan.revision === plan.revision;
 	});
-}
-
-function planningStateNeedsCheckpoint(planning: PlanningState): boolean {
-	return planning.plan !== null && (planning.mode === "plan" || planning.plan.phase === "active");
 }
 
 export interface CreateAgentSessionOptions {
@@ -185,6 +186,8 @@ export interface CreateAgentSessionOptions {
 	lspServerPool?: LspServerPool;
 	/** The daemon's managed worktrees, which a daemon-hosted session's extensions create and list. */
 	worktreeDaemon?: SessionWorktreeDaemon;
+	/** Keeps the computer awake while a goal is active; without it the computer may sleep. */
+	keepAwake?: (awake: boolean) => void;
 	/** Optional manager enabling the native MCP gateway tool when selected. */
 	mcpManager?: McpManager;
 	/**
@@ -452,11 +455,12 @@ async function createAgentSessionWithTrackedResources(
 	const freshSession = sessionManager.getOrdinal() === 0;
 	let planning = branchPlanningState(sessionManager.getConversationState().planning);
 	if (options.agentMode !== undefined && planning.mode !== options.agentMode) {
-		await sessionManager.logWriter.appendPlanningState({ ...planning, mode: options.agentMode });
+		// A mode switch drops the goal, as `setAgentMode` does.
+		await sessionManager.logWriter.appendPlanningState({ mode: options.agentMode, plan: planning.plan });
 		planning = branchPlanningState(sessionManager.getConversationState().planning);
 	}
-	if (options.sessionStartEvent?.reason !== "new" && planningStateNeedsCheckpoint(planning)) {
-		const checkpoint = formatPlanCheckpoint(planning);
+	if (options.sessionStartEvent?.reason !== "new") {
+		const checkpoint = formatPlanningCheckpoint(planning);
 		const messages = sessionManager.getConversationState().context.messages;
 		if (checkpoint && !hasCanonicalPlanningMessage(messages, planning, checkpoint)) {
 			await sessionManager.logWriter.appendCustomMessageEntry(PLAN_CHECKPOINT_CUSTOM_TYPE, checkpoint, false);
@@ -737,11 +741,28 @@ async function createAgentSessionWithTrackedResources(
 		void gitContextProvider.refresh();
 	}
 	// The session commits the selected model when the branch names another, such as a fallback for an unavailable one.
-	const session = await AgentSession.create({
+	const session: AgentSession = await AgentSession.create({
 		sessionManager,
 		...(model === undefined ? {} : { model }),
 		thinkingLevel,
 		streamFn,
+		checkGoal: async (goal, signal) => {
+			if (!session.model) throw new Error(formatNoModelsAvailableMessage());
+			return await runGoalCheck({
+				goal,
+				commands: goalCommands(session.sessionManager.getBranch(), goal.id),
+				cwd: session.workDirectory,
+				agentDir,
+				model: session.model,
+				thinkingLevel: session.thinkingLevel,
+				authStorage,
+				modelRegistry,
+				settingsManager,
+				resourceLoader: session.resourceLoader,
+				signal,
+				createSession: createAgentSession,
+			});
+		},
 		...(promptCacheRefresh === undefined ? {} : { promptCacheRefresh }),
 		convertToLlm: convertToLlmWithBlockImages,
 		streamOptions,
@@ -770,6 +791,7 @@ async function createAgentSessionWithTrackedResources(
 		subagentToolManager: options.subagentToolManager,
 		lspServerPool: options.lspServerPool,
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
+		...(options.keepAwake === undefined ? {} : { keepAwake: options.keepAwake }),
 		mcpManager,
 		mcpManagerFactory: options.disableMcp || suppliedMcpManager ? undefined : createDefaultMcpManager,
 	});

@@ -784,6 +784,8 @@ describe("branch fences and review-discussion boundaries carry over", () => {
 		fencedByLegacy.delete("cancel_work");
 		// A device's findings chat opens what `open_review_session` opened, from the same branch.
 		fencedByLegacy.add("review_open_findings_chat");
+		// A goal starts from the branch the device shows, as an approved plan does.
+		fencedByLegacy.add("start_goal");
 		for (const name of intentRegistry.names()) {
 			const definition = intentRegistry.get(name);
 			if (definition.remote !== "safe" || definition.scope === "host") {

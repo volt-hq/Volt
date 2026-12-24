@@ -1,6 +1,6 @@
 /**
  * The session's Plan/Build state machine ({@link SessionPlanning}): the plan
- * state the runtime follows (each committed planning snapshot), transitions
+ * and goal state the runtime follows (each committed planning snapshot), transitions
  * run one at a time, the plan checkpoint a draft or active plan delivers to
  * the model, and the ready-plan step a user delivery takes: the first
  * user-bearing delivery while a plan is ready returns it to draft in the
@@ -17,6 +17,17 @@ import type {
 	ConversationPreparedDelivery,
 } from "@hansjm10/volt-agent-core";
 import type { AgentSessionEvent } from "../agent-session.ts";
+import {
+	cloneGoalState,
+	GOAL_ASSUMPTIONS_MAX,
+	GOAL_CHECKS_MAX,
+	GOAL_ITEMS_MAX,
+	GOAL_OBJECTIVE_MAX_CHARS,
+	type GoalChecker,
+	type GoalGap,
+	type GoalState,
+	goalActive,
+} from "../goal.ts";
 import type { CustomMessage } from "../messages.ts";
 import { type OperationGrantProfile, RESEARCH_OPERATION_GRANT_PROFILE } from "../operation-authorization.ts";
 import {
@@ -27,7 +38,7 @@ import {
 	clonePlanningState,
 	clonePlanState,
 	derivePlanStepStatus,
-	formatPlanCheckpoint,
+	formatPlanningCheckpoint,
 	getPlanLeafSteps,
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	type PlanExecution,
@@ -40,6 +51,7 @@ import {
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionWriter } from "../session-writer.ts";
 import { ToolRejectionError } from "../tool-rejection.ts";
+import type { UpdateGoalInput } from "../tools/goal.ts";
 import { canonicalizePlanSteps, type PlanStepInput, planStepsSemanticallyEqual } from "../tools/planning.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
@@ -65,6 +77,8 @@ export interface SessionPlanningHost {
 	isReviewDiscussion(): boolean;
 	/** Track work that must settle before the session's resources close. */
 	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
+	/** The separate read-only session that checks a goal before it ends. */
+	readonly checkGoal: GoalChecker;
 	emit(event: AgentSessionEvent): void;
 }
 
@@ -175,14 +189,9 @@ export class SessionPlanning {
 		this.host.emit({ type: "planning_state_changed", planning: clonePlanningState(this.state) });
 	}
 
-	private needsCheckpoint(state: PlanningState): boolean {
-		return state.plan !== null && (state.mode === "plan" || state.plan.phase === "active");
-	}
-
-	/** The plan checkpoint the model sees for a planning state, or undefined when it needs none. */
+	/** The plan or goal checkpoint the model sees for a planning state, or undefined when it needs none. */
 	createCheckpointMessage(state: PlanningState): CustomMessage | undefined {
-		if (!this.needsCheckpoint(state)) return undefined;
-		const content = formatPlanCheckpoint(state);
+		const content = formatPlanningCheckpoint(state);
 		if (!content) return undefined;
 		return {
 			role: "custom",
@@ -285,7 +294,8 @@ export class SessionPlanning {
 		if (mode === "build" && this.state.mode === "plan") {
 			await this.host.tools().prepareUnrestrictedMcpForBuild();
 		}
-		if (mode === this.state.mode) {
+		// A goal ends with the switch, also one from Build mode to itself.
+		if (mode === this.state.mode && this.state.goal === undefined) {
 			return this.planningState;
 		}
 		const plan = this.state.plan;
@@ -300,11 +310,179 @@ export class SessionPlanning {
 		if (mode === "plan" && (plan?.phase === "completed" || plan?.phase === "handed_off")) {
 			return this.commit({ mode, plan: null });
 		}
-		const next = await this.commit({ ...clonePlanningState(this.state), mode });
+		const next = await this.commit({ mode, plan });
 		if (mode === "plan" && next.plan?.phase === "draft") {
 			await this.deliverCheckpoint(next);
 		}
 		return next;
+	}
+
+	/**
+	 * Make a goal active: a new one, or the one the session has when no
+	 * objective is given. Resolves the committed goal; it starts no turn.
+	 */
+	startGoal(objective?: string): Promise<GoalState> {
+		return this.enqueue(() => this.applyGoalStart(objective?.trim() || undefined));
+	}
+
+	private async applyGoalStart(objective: string | undefined): Promise<GoalState> {
+		if (this.host.isReviewDiscussion()) throw new Error("A review discussion cannot run a goal");
+		if (objective === undefined) {
+			const goal = this.state.goal;
+			if (goal === undefined) throw new Error("Give the goal an objective: /goal <objective>");
+			if (goal.status === "complete") throw new Error("The goal is complete; start another with /goal <objective>");
+			const sessionId = this.host.sessionManager.getSessionId();
+			if (goal.status === "active" && goal.sessionId === sessionId) return cloneGoalState(goal);
+			const { reason: _reason, ...resumed } = goal;
+			return await this.commitGoal({ ...resumed, sessionId, status: "active", checks: 0 });
+		}
+		if (objective.length > GOAL_OBJECTIVE_MAX_CHARS) {
+			throw new Error(`A goal's objective is at most ${GOAL_OBJECTIVE_MAX_CHARS} characters`);
+		}
+		this.assertNoOpenPlan();
+		if (this.state.mode === "plan") {
+			await this.host.tools().prepareUnrestrictedMcpForBuild();
+			this.assertNoOpenPlan();
+		}
+		return await this.commitGoal({
+			id: randomUUID(),
+			sessionId: this.host.sessionManager.getSessionId(),
+			objective,
+			status: "active",
+			items: [],
+			assumptions: [],
+			checks: 0,
+		});
+	}
+
+	private assertNoOpenPlan(): void {
+		const phase = this.state.plan?.phase;
+		if (phase === "draft" || phase === "ready" || phase === "active") {
+			throw new Error("Finish or discard the current plan before starting a goal");
+		}
+	}
+
+	private async commitGoal(goal: GoalState): Promise<GoalState> {
+		const { goal: committed } = await this.commit({ mode: "build", plan: null, goal });
+		return committed!;
+	}
+
+	/** Stop an active goal: it starts no more turns until the user resumes it. */
+	stopGoal(): Promise<void> {
+		return this.enqueue(async () => {
+			if (goalActive(this.state)) await this.commitGoal({ ...this.state.goal, status: "stopped" });
+		});
+	}
+
+	/** End the active goal `goalId` as incomplete. Resolves the ended goal, or undefined when it no longer runs. */
+	endGoal(goalId: string, reason: string): Promise<GoalState | undefined> {
+		return this.enqueue(async () => {
+			if (!goalActive(this.state) || this.state.goal.id !== goalId) return undefined;
+			return await this.commitGoal({ ...this.state.goal, status: "incomplete", reason });
+		});
+	}
+
+	/**
+	 * Commit an update of the active goal. With `finish`, also run the final
+	 * check, which other planning transitions do not wait for, and commit its
+	 * outcome. A check that cannot run rejects and leaves the goal active.
+	 */
+	async updateGoal(
+		input: UpdateGoalInput,
+		signal: AbortSignal | undefined,
+		onCheck: () => void,
+	): Promise<{ goal: GoalState; gaps?: readonly GoalGap[] }> {
+		this.assertNoTransitionInFlight("update_goal");
+		const goal = await this.enqueue(() => this.applyGoalUpdate(input));
+		if (!input.finish) return { goal };
+		onCheck();
+		const gaps = await this.host.checkGoal(goal, signal);
+		signal?.throwIfAborted();
+		return { gaps, goal: await this.enqueue(() => this.applyGoalCheck(goal.id, gaps)) };
+	}
+
+	private async applyGoalUpdate(input: UpdateGoalInput): Promise<GoalState> {
+		if (!goalActive(this.state)) throw new ToolRejectionError("No goal is active");
+		const goal = cloneGoalState(this.state.goal);
+		const updates = input.update ?? [];
+		if (new Set(updates.map((update) => update.id)).size !== updates.length) {
+			throw new ToolRejectionError("Each outcome can be updated once per call");
+		}
+		for (const update of updates) {
+			const item = goal.items.find((candidate) => candidate.id === update.id);
+			if (!item) throw new ToolRejectionError(`The goal has no outcome with id ${update.id}`);
+			const note = update.note?.trim();
+			if (update.status !== "open" && !note) {
+				throw new ToolRejectionError(
+					`Outcome ${update.id} needs a note: ${update.status === "done" ? "the evidence that it holds" : "why it cannot be finished"}`,
+				);
+			}
+			item.status = update.status;
+			if (note) item.note = note;
+		}
+		for (const added of input.add ?? []) {
+			const text = added.trim().replace(/\s+/g, " ");
+			if (!text) throw new ToolRejectionError("An outcome needs text");
+			if (goal.items.some((item) => item.text === text)) continue;
+			// Outcomes are never removed, so the next number is free.
+			goal.items.push({ id: String(goal.items.length + 1), text, status: "open" });
+		}
+		if (goal.items.length > GOAL_ITEMS_MAX) {
+			throw new ToolRejectionError(`A goal has at most ${GOAL_ITEMS_MAX} outcomes; add outcomes, not tasks`);
+		}
+		for (const added of input.assumptions ?? []) {
+			const assumption = added.trim();
+			if (assumption && !goal.assumptions.includes(assumption)) goal.assumptions.push(assumption);
+		}
+		if (goal.assumptions.length > GOAL_ASSUMPTIONS_MAX) {
+			throw new ToolRejectionError(`A goal records at most ${GOAL_ASSUMPTIONS_MAX} assumptions`);
+		}
+		if (input.finish) {
+			if (goal.items.length === 0) throw new ToolRejectionError("Add the goal's outcomes before finishing it");
+			const open = goal.items.filter((item) => item.status === "open").map((item) => item.id);
+			if (open.length > 0) {
+				throw new ToolRejectionError(`These outcomes are still open: ${open.join(", ")}. Nothing was changed`);
+			}
+		}
+		if (isDeepStrictEqual(goal, this.state.goal)) {
+			if (input.finish) return goal;
+			throw new ToolRejectionError("The goal update made no changes; continue the work");
+		}
+		return await this.commitGoal(goal);
+	}
+
+	private async applyGoalCheck(goalId: string, gaps: readonly GoalGap[]): Promise<GoalState> {
+		if (!goalActive(this.state) || this.state.goal.id !== goalId) {
+			throw new ToolRejectionError("The goal stopped while its final check ran");
+		}
+		const goal = cloneGoalState(this.state.goal);
+		if (gaps.length === 0) {
+			const unfinished = goal.items.filter((item) => item.status !== "done").length;
+			return await this.commitGoal(
+				unfinished === 0
+					? { ...goal, status: "complete" }
+					: {
+							...goal,
+							status: "incomplete",
+							reason: `${unfinished} of ${goal.items.length} outcomes could not be finished`,
+						},
+			);
+		}
+		for (const gap of gaps) {
+			const item = goal.items.find((candidate) => candidate.id === gap.itemId);
+			if (item) {
+				item.status = "open";
+				item.note = `Final check: ${gap.reason}`;
+			} else {
+				goal.items.push({ id: String(goal.items.length + 1), text: gap.reason, status: "open" });
+			}
+		}
+		goal.checks += 1;
+		return await this.commitGoal(
+			goal.checks < GOAL_CHECKS_MAX
+				? goal
+				: { ...goal, status: "incomplete", reason: `the final check found gaps ${goal.checks} times` },
+		);
 	}
 
 	/** Commit a draft plan update; resolves after the new revision commits. */

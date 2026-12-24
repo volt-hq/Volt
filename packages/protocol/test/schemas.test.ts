@@ -142,6 +142,25 @@ describe("shared schemas", () => {
 		}
 	});
 
+	test("planning state may carry a goal", () => {
+		const goal = {
+			id: "goal-1",
+			sessionId: "session-1",
+			objective: "Complete the retry fix",
+			status: "active",
+			items: [{ id: "item-1", text: "A success resets the count", status: "done", note: "retry.test.ts passes" }],
+			assumptions: ["The default limit stays at 6"],
+			checks: 1,
+		};
+		const planning = { mode: "build", plan: null, goal };
+		const validator = Compile(RpcPlanningStateSchema);
+		expect(validator.Errors(planning)).toEqual([]);
+		expect(validator.Check({ ...planning, goal: { ...goal, status: "incomplete", reason: "Stopped" } })).toBe(true);
+		expect(validator.Check({ ...planning, goal: null })).toBe(false);
+		expect(validator.Check({ ...planning, goal: { ...goal, status: "paused" } })).toBe(false);
+		expect(validator.Check({ ...planning, goal: { ...goal, items: [{ ...goal.items[0], note: "" }] } })).toBe(false);
+	});
+
 	test("planning state is a complete phase-consistent snapshot", () => {
 		const planning = {
 			mode: "build",
