@@ -246,6 +246,8 @@ export interface RemoteSettings {
 	pullRequestDiscovery?: boolean;
 	/** Advertise a paired host on private IPv4 networks. Global only, default true. */
 	lanDiscovery?: boolean;
+	/** The Volt relay environment of a computer without relay credentials. Global only, default `production`. */
+	relay?: "production" | "testflight";
 }
 
 /** Deep merge records: overrides take precedence, nested objects merge recursively, arrays replace. */
@@ -1685,6 +1687,13 @@ export class SettingsManager {
 	/** `remote.denyTools` as the global settings hold it, unvalidated: the daemon refuses to start on an invalid value. */
 	getRemoteDenyTools(): unknown {
 		return this.globalSettings.remote?.denyTools;
+	}
+
+	/** `remote.relay` as the global settings hold it. Throws for any other value: the daemon refuses to start on it. */
+	getRemoteRelay(): RemoteSettings["relay"] {
+		const relay: unknown = this.globalSettings.remote?.relay;
+		if (relay === undefined || relay === "production" || relay === "testflight") return relay;
+		throw new Error('invalid remote.relay setting: expected "production" or "testflight"');
 	}
 
 	/**

@@ -13,6 +13,25 @@ You need the Volt iOS companion app and the [npm installation of Volt](quickstar
 
 For the equivalent shell commands and screenshots, see [phone setup in the quickstart](quickstart.md#continue-from-your-iphone).
 
+## Pair a TestFlight build
+
+Volt Pro purchases made in a TestFlight build work only with Volt's TestFlight relay. Select it on your computer before you pair:
+
+1. Add `remote.relay` to `~/.volt/agent/settings.json`, beside the settings you have:
+
+   ```json
+   {
+     "remote": { "relay": "testflight" }
+   }
+   ```
+
+2. Run `volt daemon restart`. The daemon reads the setting only when it starts.
+3. Open `/remote` and check that it shows **Relay environment: testflight**. Then [pair the phone](#pair-once).
+
+A computer that already has relay credentials stays in the environment they belong to. `/remote` and `volt remote status` then show the steps to move it: keep `remote.relay` at `"testflight"`, run `volt remote credential revoke`, run `volt daemon restart`, and pair again. Your computer keeps its identity, paired devices and their access, workspaces, and conversations. A phone that used relay access must scan a new code.
+
+To go back to the App Store app, set `remote.relay` to `"production"` and follow the same steps.
+
 ## Check the handoff before leaving
 
 On your phone, select the workspace and open **checkout review** rather than starting a new conversation. Look for the last message you sent in the terminal. Try asking a follow-up from the phone:
