@@ -474,3 +474,131 @@ describe("TuiMainScreen scrollback when the Termux keyboard changes the rows", (
 		});
 	}
 });
+
+describe("TuiMainScreen scrollback when a dialog closes", () => {
+	/** The live frame below the conversation: status rows, the editor box around `text`, and the footer. */
+	function editorFrame(text: string): string[] {
+		return ["status-1", "status-2", "status-3", "editor top", `> ${text}`, "editor bottom", "footer-1", "footer-2"];
+	}
+
+	function conversation(turns: number): string[] {
+		return Array.from({ length: turns }, (_, turn) => [`ask-${turn}`, `reply-${turn}`, `result-${turn}`]).flat();
+	}
+
+	function written(lines: readonly string[]): string[] {
+		return lines.map((line) => line.trimEnd()).filter((line) => line);
+	}
+
+	/**
+	 * Show `committed` above the editor, then a dialog of `dialogRows` rows in place of the live frame. `close` runs with
+	 * the editor back in the live frame and its forced render still to do.
+	 */
+	async function closeDialog(
+		size: { columns: number; rows: number },
+		committed: readonly string[],
+		dialogRows: number,
+		close: (context: ReturnType<typeof setup>) => Promise<void>,
+	): Promise<void> {
+		const context = setup(size.columns, size.rows);
+		const { terminal, tui, source } = context;
+		source.live = editorFrame("draft");
+		source.commit(...committed);
+		tui.start();
+		try {
+			tui.renderNow();
+			source.live = Array.from({ length: dialogRows }, (_, index) => `dialog-${index + 1}`);
+			tui.renderNow(true);
+			await terminal.flush();
+			assert.strictEqual(written(terminal.getViewport()).at(-1), `dialog-${dialogRows}`);
+
+			source.live = editorFrame("draft");
+			await close(context);
+		} finally {
+			tui.stop();
+		}
+	}
+
+	for (const size of [
+		{ columns: 80, rows: 16 },
+		{ columns: 80, rows: 24 },
+		{ columns: 120, rows: 40 },
+	]) {
+		for (const turns of [2, 20]) {
+			it(`shows the whole editor and footer after a dialog of any height closes at ${size.columns}x${size.rows} with ${turns} turns`, async () => {
+				for (let dialogRows = size.rows - 5; dialogRows <= size.rows + 16; dialogRows++) {
+					await closeDialog(size, conversation(turns), dialogRows, async ({ terminal, tui, source }) => {
+						tui.renderNow(true);
+						await terminal.flush();
+						assert.deepStrictEqual(
+							written(terminal.getViewport()).slice(-8),
+							editorFrame("draft"),
+							`after a dialog of ${dialogRows} rows`,
+						);
+
+						source.live = editorFrame("draft, typed on");
+						tui.renderNow();
+						await terminal.flush();
+						assert.deepStrictEqual(
+							written(terminal.getViewport()).slice(-8),
+							editorFrame("draft, typed on"),
+							`typing after a dialog of ${dialogRows} rows`,
+						);
+					});
+				}
+			});
+		}
+	}
+
+	for (const taller of [5, 6, 7, 10]) {
+		const size = { columns: 80, rows: 24 };
+
+		it(`holds the conversation once after a dialog ${taller} rows taller than the terminal closes`, async () => {
+			for (const turns of [2, 20]) {
+				const committed = conversation(turns);
+				await closeDialog(size, committed, size.rows + taller, async ({ terminal, tui }) => {
+					tui.renderNow(true);
+					await terminal.flush();
+					assert.deepStrictEqual(written(terminal.getScrollBuffer()), [...committed, ...editorFrame("draft")]);
+				});
+			}
+		});
+
+		it(`keeps rows that commit as a dialog ${taller} rows taller than the terminal closes`, async () => {
+			const committed = conversation(20);
+			// Enough rows that the last screen of the document starts below the old viewport top.
+			const late = Array.from({ length: 30 }, (_, index) => `late-${index + 1}`);
+			await closeDialog(size, committed, size.rows + taller, async ({ terminal, tui, source }) => {
+				source.commit(...late);
+				tui.renderNow(true);
+				await terminal.flush();
+				assert.deepStrictEqual(written(terminal.getScrollBuffer()), [
+					...committed,
+					...late,
+					...editorFrame("draft"),
+				]);
+			});
+		});
+	}
+
+	it("leaves scrollback alone after a dialog that fits the terminal closes", async () => {
+		const size = { columns: 80, rows: 24 };
+		for (const turns of [2, 20]) {
+			const committed = conversation(turns);
+			for (const dialogRows of [12, 19, 23, 24]) {
+				await closeDialog(size, committed, dialogRows, async ({ terminal, tui, source }) => {
+					const replaysBefore = source.replays;
+					terminal.clearWrites();
+					tui.renderNow(true);
+					await terminal.flush();
+
+					const writes = terminal.getWrites();
+					assert.ok(!writes.includes("\x1b[3J"), `scrollback is not cleared after ${dialogRows} rows`);
+					assert.ok(!writes.includes("\x1b[2J"), `the screen is not cleared after ${dialogRows} rows`);
+					assert.strictEqual(source.replays, replaysBefore, `no replay after ${dialogRows} rows`);
+					const buffer = terminal.getScrollBuffer();
+					for (const line of committed) assert.strictEqual(count(buffer, line), 1, line);
+				});
+			}
+		}
+	});
+});
