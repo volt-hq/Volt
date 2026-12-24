@@ -199,6 +199,47 @@ describe("wrapTextWithAnsi", () => {
 	});
 });
 
+describe("wrapTextWithAnsi with a styled space at the line break", () => {
+	const linkOpen = "\x1b]8;;https://example.com\x1b\\";
+	const linkClose = "\x1b]8;;\x1b\\";
+	const strip = (line: string): string => line.replace(/\x1b\[[0-9;]*m/g, "").replace(/\x1b\]8;;[^\x1b]*\x1b\\/g, "");
+
+	for (const [name, open, close] of [
+		["color", "\x1b[36m", "\x1b[39m"],
+		["underline", "\x1b[4m", "\x1b[24m"],
+		["hyperlink", linkOpen, linkClose],
+	] as const) {
+		it(`drops the space after a styled word and still ends its ${name}`, () => {
+			const wrapped = wrapTextWithAnsi(`see ${open}agent${close} stays`, 9);
+
+			assert.deepStrictEqual(wrapped.map(strip), ["see agent", "stays"]);
+			// The style ends before the text that follows it.
+			const second = lineAt(wrapped, 1);
+			assert.ok(second.slice(0, second.indexOf("stays")).endsWith(close), JSON.stringify(second));
+		});
+	}
+
+	it("splits styled spaces wider than the line", () => {
+		for (const line of wrapTextWithAnsi(`\x1b[31m${" ".repeat(10)}\x1b[39m`, 5)) {
+			assert.ok(visibleWidth(line) <= 5, JSON.stringify(line));
+		}
+	});
+
+	it("leaves no blank row before a word longer than the line", () => {
+		const wrapped = wrapTextWithAnsi("\x1b[31mhello https://long.example\x1b[39m", 5);
+
+		assert.deepStrictEqual(wrapped.map(strip), ["hello", "https", "://lo", "ng.ex", "ample"]);
+		for (const line of wrapped) assert.ok(line.startsWith("\x1b[31m"), JSON.stringify(line));
+	});
+
+	it("leaves no blank row after a trailing space and keeps the code that follows it", () => {
+		const wrapped = wrapTextWithAnsi("\x1b[31mhello \x1b[39m", 5);
+
+		assert.deepStrictEqual(wrapped.map(strip), ["hello"]);
+		assert.ok(lineAt(wrapped, 0).endsWith("\x1b[39m"));
+	});
+});
+
 describe("wrapTextWithAnsi with OSC 8 hyperlinks", () => {
 	it("re-emits OSC 8 open at the start of continuation lines", () => {
 		// A hyperlink whose text is long enough to wrap

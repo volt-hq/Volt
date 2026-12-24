@@ -416,9 +416,15 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	const stateManager = new IrohRemoteHostStateManager({
 		store: {
 			read: () => state.getHostState(),
-			write: async (hostState) => {
-				// State-manager mutations are security-sensitive: callers must not
-				// expose tickets or acknowledge pairing/revocation before durability.
+			write: async (hostState, mayWait) => {
+				// Only a paired device's plain reconnect may wait: it changes no
+				// authority and leaves the set of clients as it is.
+				if (mayWait) {
+					state.setHostState(hostState);
+					return;
+				}
+				// Every other state-manager mutation is security-sensitive: callers must
+				// not expose tickets or acknowledge pairing/revocation before durability.
 				await state.persistHostState(hostState);
 				const nowPaired = hostState.clients.length > 0;
 				if (paired !== nowPaired) {
