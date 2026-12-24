@@ -181,12 +181,12 @@ function distanceToPolygon(points: readonly Point[], x: number, y: number): numb
 	return minDist;
 }
 
-interface TransformedHalf {
+export interface TransformedHalf {
 	readonly kind: "dark" | "light";
 	readonly points: readonly Point[];
 }
 
-function transformHalves(separation: number): readonly TransformedHalf[] {
+export function transformHalves(separation: number): readonly TransformedHalf[] {
 	return BOLT_HALVES.map((half) => {
 		const radians = (half.apartDegrees * separation * Math.PI) / 180;
 		const cos = Math.cos(radians);

@@ -1245,6 +1245,11 @@ export class InteractiveMode {
 				onboarding,
 				expanded: this.getStartupExpansionState(),
 				getTerminalRows: () => this.ui.terminal.rows,
+				requestRender: () => this.ui.requestRender(),
+				shouldAnimate: () =>
+					this.activeView === this.conversationView &&
+					this.chatContainer.children.length === 0 &&
+					!this.chatContainer.hasScrollback,
 			});
 
 			// Setup UI layout
@@ -5516,6 +5521,13 @@ export class InteractiveMode {
 			this.fullscreenTranscript.setPrimary(focus !== this.planInspector && this.planDetails === undefined);
 		}
 		this.ui.setFocus(focus);
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			if (view === this.conversationView) {
+				this.builtInHeader.startAnimation();
+			} else {
+				this.builtInHeader.stopAnimation();
+			}
+		}
 		this.ui.requestRender(forceRender);
 	}
 
@@ -8354,6 +8366,9 @@ export class InteractiveMode {
 		}
 		this.loading = undefined;
 		this.loadingScreen.stop();
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			this.builtInHeader.stopAnimation();
+		}
 		this.globalInputUnsubscribe?.();
 		this.globalInputUnsubscribe = undefined;
 		this.planPaneInputUnsubscribe?.();
