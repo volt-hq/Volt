@@ -5,7 +5,7 @@ import {
 	type UiNode,
 } from "@hansjm10/volt-protocol";
 import { type TUI, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
 	createPlanExecutionMessage,
 	derivePlanStepStatus,
@@ -335,14 +335,8 @@ function rendered(component: ToolCallRow, width = 120): string {
 
 describe("planning tool presenters", () => {
 	beforeAll(() => initTheme("dark"));
-	afterEach(() => {
-		vi.unstubAllEnvs();
-	});
 
 	it("draws a checklist in the plan pane exactly as the plan's card draws it in the transcript", () => {
-		vi.stubEnv("TERM", "xterm-256color");
-		vi.stubEnv("TERM_PROGRAM", "iTerm.app");
-		vi.stubEnv("VOLT_ASCII", "0");
 		const plan = createPlan("active");
 		// A card puts a note beside its item; the pane, below it.
 		delete plan.steps[0]!.note;

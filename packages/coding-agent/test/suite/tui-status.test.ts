@@ -114,7 +114,6 @@ function held(text: string): { step: FauxResponseFactory; started: Promise<void>
 
 describe("the TUI's status from its store", () => {
 	it("shows the footer from the client fold, the live lane, and the catalogs", async () => {
-		vi.stubEnv("VOLT_ASCII", "1");
 		const { harness, tui, session } = await start({
 			extensions: [
 				{
@@ -129,13 +128,13 @@ describe("the TUI's status from its store", () => {
 		await tui.store.client.intent("set_session_name", { name: "Footer test" });
 
 		const shown = await waitForScreen(tui, "faux-1", "Footer test", "build passing", "context");
-		expect(shown).not.toContain("[phone");
+		expect(shown).not.toContain("📱");
 
 		// Paired devices attached to the conversation show from its live `presence`.
 		harness.startup.liveState.set("presence", { kind: "presence", remote: 2 });
-		await waitForScreen(tui, "[phone 2]");
+		await waitForScreen(tui, "📱 2");
 		harness.startup.liveState.set("presence", { kind: "presence", remote: 0 });
-		await waitForScreenWithout(tui, "[phone");
+		await waitForScreenWithout(tui, "📱");
 	});
 
 	it.each(["regular", "fullscreen"] as const)(

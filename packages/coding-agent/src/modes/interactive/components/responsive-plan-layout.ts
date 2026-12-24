@@ -16,7 +16,6 @@ import {
 import type { PlanningState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import type { TranscriptRows } from "../client/transcript-rows.ts";
-import { usesAsciiPlanMarkers } from "./plan-content.ts";
 import type { PlanInspectorComponent } from "./plan-inspector.ts";
 
 export const PLAN_SPLIT_MIN_COLUMNS = 129;
@@ -94,7 +93,7 @@ function fitLine(line: string, width: number): string {
 
 /** The divider glyph between the panes: the plan's chrome color while the pane holds attention, else quiet. */
 function paneDivider(highlighted: boolean): string {
-	return theme.fg(highlighted ? "planMode" : "borderMuted", usesAsciiPlanMarkers() ? "|" : "│");
+	return theme.fg(highlighted ? "planMode" : "borderMuted", "│");
 }
 
 class PlanPaneDivider implements Component {
