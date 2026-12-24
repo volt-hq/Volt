@@ -92,9 +92,8 @@ function hasCanonicalPlanningMessage(
 				(message.role === "toolResult" && message.toolName === "update_goal" && !message.isError),
 		);
 		if (newest?.role !== "toolResult") return given === checkpoint;
-		// The result holds the list alone; the objective has to be in the checkpoint before it.
+		// The result starts with the list, and the objective has to be in the checkpoint before it.
 		return (
-			newest.content.length === 1 &&
 			newest.content[0]?.type === "text" &&
 			newest.content[0].text === formatGoalList(goal) &&
 			isCheckpointOfObjective(given, goal.objective)
@@ -793,6 +792,7 @@ async function createAgentSessionWithTrackedResources(
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
 		mcpManager,
 		mcpManagerFactory: options.disableMcp || suppliedMcpManager ? undefined : createDefaultMcpManager,
+		createSession: createAgentSession,
 	});
 	untransferredFinalizers.length = 0;
 	return {

@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { expect, it } from "vitest";
+import { createAgentSession } from "../../src/core/sdk.ts";
 import { createHarness } from "./harness.ts";
 
 it("records the admitted prefix for refresh and rejects stale snapshots", async () => {
@@ -86,6 +87,36 @@ it("keeps the prefix through a goal's start, updates, and end", async () => {
 		expect(prefixes[1]!.controls[1]!.instructions).toContain("VOLT GOAL MODE");
 		expect(prefixes[3]!.controls[2]!.active).not.toContain("update_goal");
 		expect(prefixes[3]!.controls[2]!.instructions).not.toContain("VOLT GOAL MODE");
+	} finally {
+		await h.cleanup();
+	}
+});
+
+it("keeps the closing report of a finished goal as it was asked for", async () => {
+	const h = await createHarness({ api: "openai-codex-responses", createSession: createAgentSession });
+	try {
+		await h.session.startGoal("Complete the export");
+		await h.session.updateGoal({ add: ["Tested"], update: [{ id: "1", status: "done", note: "4 passed" }] });
+		const prefixes: Context["providerPrefix"][] = [];
+		const ask = (text: string) => (ctx: Context) => {
+			prefixes.push(ctx.providerPrefix);
+			return fauxAssistantMessage(text);
+		};
+		h.setResponses([
+			fauxAssistantMessage(fauxToolCall("update_goal", { finish: true }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("report_goal_gaps", { gaps: [] }), { stopReason: "toolUse" }),
+			ask("the closing report"),
+			ask("the next reply"),
+		]);
+		await h.session.prompt("go on");
+		await h.session.prompt("thanks");
+		const [closing, next] = prefixes;
+		expect(closing!.controls.at(-1)).toMatchObject({
+			active: [],
+			instructions: expect.stringContaining("VOLT FINAL RESPONSE"),
+		});
+		expect(next!.controls.slice(0, -1)).toEqual(closing!.controls);
+		expect(next!.controls.at(-1)!.active).toEqual(h.session.getActiveToolNames());
 	} finally {
 		await h.cleanup();
 	}

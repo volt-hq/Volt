@@ -26,7 +26,7 @@ import {
 	type PromptCacheRefreshCheck,
 } from "@hansjm10/volt-ai";
 import { expect } from "vitest";
-import { AgentSession, type AgentSessionEvent } from "../../src/core/agent-session.ts";
+import { AgentSession, type AgentSessionConfig, type AgentSessionEvent } from "../../src/core/agent-session.ts";
 import { AuthStorage } from "../../src/core/auth-storage.ts";
 import { SqliteConversationLog } from "../../src/core/conversation-log/sqlite-conversation-log.ts";
 import type { ExtensionRunner } from "../../src/core/extensions/index.ts";
@@ -128,6 +128,8 @@ export interface HarnessOptions {
 	refreshPromptCache?: true | FauxPromptCacheRefresh;
 	/** Which request options the faux refresh supports; omitted means all of them. */
 	canRefreshPromptCache?: PromptCacheRefreshCheck;
+	/** What opens the session that checks a finished goal; its requests take the harness's responses in turn. */
+	createSession?: AgentSessionConfig["createSession"];
 }
 
 export interface Harness {
@@ -275,6 +277,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 		...(options.lspServerPool === undefined ? {} : { lspServerPool: options.lspServerPool }),
 		...(options.mcpManager === undefined ? {} : { mcpManager: options.mcpManager }),
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
+		...(options.createSession === undefined ? {} : { createSession: options.createSession }),
 		extensionRunnerRef,
 	});
 	const control = createAgentSessionTestControl(session);
