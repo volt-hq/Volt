@@ -302,8 +302,6 @@ export function authorizeIrohRemoteClient(
 				pairingSecretExpired: false,
 			};
 		}
-		const allowedWorkspace = matchingPendingPairingTicket?.workspace ?? workspace.name;
-		const ticketExpiresAt = matchingPendingPairingTicket?.expiresAt ?? options.pairingExpiresAt;
 		const client: IrohRemoteClient = {
 			nodeId: remoteNodeId,
 			label: hello.clientLabel || matchingPendingPairingTicket?.labelHint || remoteNodeId.slice(0, 12),
@@ -313,26 +311,14 @@ export function authorizeIrohRemoteClient(
 			pairedAt: now,
 			lastSeenAt: now,
 		};
-		upsertPairingSecretTombstone(state, {
+		const secretUse = consumePairingSecret(state, {
 			secretHash: pairingSecretHash,
-			workspace: allowedWorkspace,
-			outcome: "pairing_secret_consumed",
-			consumedAt: now,
+			workspace: workspace.name,
 			clientNodeId: remoteNodeId,
-			...(matchingPendingPairingTicket?.createdAt === undefined
-				? {}
-				: { createdAt: matchingPendingPairingTicket.createdAt }),
-			...(ticketExpiresAt === undefined ? {} : { expiresAt: ticketExpiresAt }),
-			...(matchingPendingPairingTicket?.labelHint === undefined
-				? {}
-				: { labelHint: matchingPendingPairingTicket.labelHint }),
-			retainUntil: getPairingSecretTombstoneRetainUntil(now, ticketExpiresAt),
+			now,
+			ticket: matchingPendingPairingTicket,
+			runtimeExpiresAt: options.pairingExpiresAt,
 		});
-		if (matchingPendingPairingTicket) {
-			state.pendingPairingTickets = state.pendingPairingTickets.filter(
-				(ticket) => ticket.secretHash !== matchingPendingPairingTicket.secretHash,
-			);
-		}
 		if (revokedClient) {
 			state.revokedClients = state.revokedClients.filter((client) => client.nodeId !== remoteNodeId);
 			state.clients = state.clients.filter((entry) => entry.nodeId !== remoteNodeId);
@@ -342,10 +328,9 @@ export function authorizeIrohRemoteClient(
 			ok: true,
 			allowTools: allowedTools,
 			client,
-			...(matchingPendingPairingTicket ? { consumedPairingTicket: matchingPendingPairingTicket } : {}),
+			...secretUse,
 			...(expiredResultTickets ? { expiredPairingTickets: expiredResultTickets } : {}),
 			paired: true,
-			pairingSecretConsumed: true,
 			workspace,
 			...getWorkspaceGenerationProperty(state, workspace.name),
 			...createAuthorizedIrohRemoteWorkspaceMetadata(workspaceCatalog, client, state.workspaces),
@@ -359,13 +344,24 @@ export function authorizeIrohRemoteClient(
 	if (hello.clientLabel) {
 		existingClient.label = hello.clientLabel;
 	}
+	// A paired client that scans a pairing ticket uses it up too, and keeps the access it has.
+	const secretUse =
+		matchingPendingPairingTicket?.workspace === workspace.name
+			? consumePairingSecret(state, {
+					secretHash: matchingPendingPairingTicket.secretHash,
+					workspace: workspace.name,
+					clientNodeId: remoteNodeId,
+					now,
+					ticket: matchingPendingPairingTicket,
+				})
+			: { pairingSecretConsumed: false };
 	return {
 		ok: true,
 		allowTools: effectiveAllowTools,
 		client: existingClient,
+		...secretUse,
 		...(expiredResultTickets ? { expiredPairingTickets: expiredResultTickets } : {}),
 		paired: false,
-		pairingSecretConsumed: false,
 		workspace,
 		...getWorkspaceGenerationProperty(state, workspace.name),
 		...createAuthorizedIrohRemoteWorkspaceMetadata(workspaceCatalog, existingClient, state.workspaces),
@@ -424,6 +420,39 @@ function upsertPairingSecretTombstone(state: IrohRemoteHostState, tombstone: Iro
 		...tombstones.filter((entry) => entry.secretHash !== tombstone.secretHash),
 		tombstone,
 	];
+}
+
+/**
+ * Use up the pairing secret that the accepted client `clientNodeId` presented: a tombstone refuses it to every other
+ * client from now on, and its pending `ticket` is removed. A secret without a ticket is the host's runtime one, which
+ * expires at `runtimeExpiresAt`. Returns what the authorization reports of it.
+ */
+function consumePairingSecret(
+	state: IrohRemoteHostState,
+	use: {
+		secretHash: string;
+		workspace: string;
+		clientNodeId: string;
+		now: number;
+		ticket: IrohRemotePendingPairingTicket | undefined;
+		runtimeExpiresAt?: number;
+	},
+): Pick<IrohRemoteClientAuthorizationSuccess, "consumedPairingTicket" | "pairingSecretConsumed"> {
+	const { secretHash, workspace, clientNodeId, now, ticket } = use;
+	const expiresAt = ticket?.expiresAt ?? use.runtimeExpiresAt;
+	upsertPairingSecretTombstone(state, {
+		secretHash,
+		workspace,
+		outcome: "pairing_secret_consumed",
+		consumedAt: now,
+		clientNodeId,
+		...(ticket === undefined ? {} : { createdAt: ticket.createdAt }),
+		...(expiresAt === undefined ? {} : { expiresAt }),
+		...(ticket?.labelHint === undefined ? {} : { labelHint: ticket.labelHint }),
+		retainUntil: getPairingSecretTombstoneRetainUntil(now, expiresAt),
+	});
+	state.pendingPairingTickets = state.pendingPairingTickets.filter((entry) => entry.secretHash !== secretHash);
+	return { pairingSecretConsumed: true, ...(ticket === undefined ? {} : { consumedPairingTicket: ticket }) };
 }
 
 function pruneExpiredPendingPairingTickets(state: IrohRemoteHostState, now: number): IrohRemotePendingPairingTicket[] {

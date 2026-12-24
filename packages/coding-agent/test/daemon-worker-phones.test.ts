@@ -6,6 +6,8 @@ import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { openDaemonConversation } from "../src/client/daemon-conversation.ts";
 import { ProtocolClient } from "../src/client/protocol-client.ts";
+import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
+import { hashIrohRemotePairingSecret } from "../src/core/remote/iroh/authorization.ts";
 import { getDefaultSessionDir, SessionManager, type SessionReference } from "../src/core/session-manager.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
 import type { WorkerSpawnSpec } from "../src/daemon/control-protocol.ts";
@@ -177,6 +179,30 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 			.toEqual(new Map([[ref.sessionId, { runtimeState: "detached", runtimeActivity: "idle" }]]));
 	}, 60_000);
 
+	it("keeps a phone's open conversation in its worker when the phone scans a new pairing code (#1727)", async () => {
+		const harness = await startHarness();
+		const { stateManager } = harness.services;
+		const { sessionId } = await harness.createSession();
+		const paired = await pair(harness);
+		await attach(paired, sessionId);
+		const [worker] = (await harness.status()).workers;
+		if (!worker) throw new Error("No worker");
+		await stateManager.addPendingPairingTicket({
+			secretHash: hashIrohRemotePairingSecret("scanned-code"),
+			workspace: harness.workspaceName,
+			rpcGrant: createIrohRemotePresetAccess("coding").rpcGrant,
+			createdAt: Date.now(),
+			expiresAt: Date.now() + 600_000,
+		});
+
+		const scanned = await paired.openConversation({ target: "session", sessionId }, { secret: "scanned-code" });
+		expect(scanned.handshake).toMatchObject({ success: true, sessionId });
+		expect((await stateManager.getState()).pendingPairingTickets).toEqual([]);
+		expect((await harness.status()).workers).toEqual([
+			expect.objectContaining({ workerId: worker.workerId, state: "live", sessionIds: [sessionId] }),
+		]);
+	}, 60_000);
+
 	it("reports the worker's checkout while attached and in the background, then clears it when hosting ends", async () => {
 		const harness = await startHarness();
 		// An unborn repository nested in the registered workspace: no remote or provider is needed.
@@ -337,7 +363,7 @@ describe.runIf(nativeIrohAvailable)("phones in conversation workers", () => {
 		expect(JSON.stringify(shared.handshake.remoteHost)).not.toContain(localName);
 		const refused = await paired.openConversation(
 			{ target: "session", sessionId: local.opened.sessionId },
-			localName,
+			{ workspace: localName },
 		);
 		// It reads as unregistered: the phone does not learn the workspace exists.
 		expect(refused.handshake).toMatchObject({ success: false, outcome: "workspace_unregistered" });

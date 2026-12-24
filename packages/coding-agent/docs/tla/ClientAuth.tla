@@ -139,6 +139,11 @@ Attempt(n, presents) ==
             /\ secretState'    = "consumed"
             /\ secretConsumer' = n
             /\ UNCHANGED << approvedAt, wsAvailable, clock >>
+       ELSE IF oc = "ok_existing" /\ HasPendingSecret(presents)
+       THEN \* a paired client scans a ticket: consume the secret, keep its record
+            /\ secretState'    = "consumed"
+            /\ secretConsumer' = n
+            /\ UNCHANGED << paired, revoked, approved, approvedAt, wsAvailable, clock >>
        ELSE UNCHANGED << paired, revoked, approved, secretState, secretConsumer,
                          approvedAt, wsAvailable, clock >>
 
