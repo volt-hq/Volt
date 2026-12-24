@@ -66,6 +66,17 @@ export const RPC_CHANGE_PROVIDER_MAX_CHARS = 64;
 export const RPC_CHANGE_PULL_REQUEST_TITLE_MAX_CHARS = 512;
 
 // ============================================================================
+// Goals
+// ============================================================================
+
+export const RPC_GOAL_OBJECTIVE_MAX_CHARS = 8_000;
+export const RPC_GOAL_ITEMS_MAX = 40;
+export const RPC_GOAL_ITEM_TEXT_MAX_CHARS = 200;
+export const RPC_GOAL_ASSUMPTIONS_MAX = 40;
+/** An assumption, an outcome's note, and the reason a goal ended: each at most this long. */
+export const RPC_GOAL_NOTE_MAX_CHARS = 1_000;
+
+// ============================================================================
 // Remote profile bounds
 // ============================================================================
 

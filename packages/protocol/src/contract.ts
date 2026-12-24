@@ -236,6 +236,7 @@ import {
 } from "./mcp.ts";
 import {
 	RpcAgentModeSchema,
+	RpcGoalStateSchema,
 	RpcPlanExecutionSchema,
 	RpcPlanExecutionStrategySchema,
 	RpcPlanningStateSchema,
@@ -548,6 +549,7 @@ const SHARED_SCHEMAS: Record<string, TSchema> = {
 	RpcPlanStep: RpcPlanStepSchema,
 	RpcPlanExecution: RpcPlanExecutionSchema,
 	RpcPlanState: RpcPlanStateSchema,
+	RpcGoalState: RpcGoalStateSchema,
 	RpcPlanningState: RpcPlanningStateSchema,
 	RpcCatalogModel: RpcCatalogModelSchema,
 	RpcSubagentDefinitionSource: RpcSubagentDefinitionSourceSchema,

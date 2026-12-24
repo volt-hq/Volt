@@ -488,6 +488,38 @@ describe("ctx.reviews", () => {
 		});
 	});
 
+	test("keeps the end of a failed setup's output, which says why, in the error of a long one", async () => {
+		const { reviewer } = await setup();
+		const review = await reviewer.reviews.start({
+			target: { kind: "uncommitted" },
+			tools: ["bash"],
+			setup: { command: "printf '%02500d cannot-install' 0 >&2; exit 7" },
+		});
+		const end = await review.ended;
+		expect(end).toMatchObject({ status: "failed", error: expect.stringMatching(/0 cannot-install$/) });
+		expect(end.error).toBe(end.run?.errorMessage);
+	});
+
+	test("says why its standard review's model request failed, with the provider's own text only outside the record", async () => {
+		const { reviewer, faux } = await setup();
+		const providerText = "You have hit your ChatGPT usage limit. Try again in ~37 min.";
+		faux.setResponses([
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "quota", retryable: false, message: providerText },
+			}),
+		]);
+		const review = await reviewer.reviews.start({ target: { kind: "uncommitted" } });
+		const end = await review.ended;
+		const reason =
+			"Review discovery model request failed. The model's usage limit or credit is used up. Run /usage to see when it resets, or use another review model.";
+		expect(end).toMatchObject({ status: "failed", error: `${reason} ${providerText}` });
+		expect(end.run?.errorMessage).toBe(reason);
+		const stored = await reviewer.reviews.result(review.id);
+		expect(stored?.errorMessage).toBe(reason);
+		expect(JSON.stringify(stored)).not.toContain("37 min");
+	});
+
 	test("grants an engine's review its tools, and sets up each checkout the engine asks for", async () => {
 		const { reviewer, ran } = await setup();
 		const granted = await reviewer.reviews.start({

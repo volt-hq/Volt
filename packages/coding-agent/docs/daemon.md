@@ -717,6 +717,15 @@ explicitly: select and prepare a new review instead of retargeting an existing
 one. Successful checkouts remain after cancellation or later configuration
 failure, available for retry or explicit worktree removal.
 
+Once preparation is done, the worktree a review was started from is no longer
+held for that review: later lookups use the workspace's repository and the
+remote recorded for the review. Cleanup may take that worktree once nothing
+uses it. This includes a worktree the review itself ran in, once the review has
+opened and its conversation is closed; resuming the review then restores the
+checkout. Removal is where the two differ: removing a worktree a review was
+only started from does not affect the review, while removing the worktree a
+review runs in ends that review's checkout.
+
 General, findings handoffs and finding discussions inherit the same checkout.
 Ordinary discussion/fix prompts may edit it; resume never undoes those edits.
 Starting another bound PR review requires a clean checkout at the original PR
@@ -873,6 +882,10 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   are retained. Automatic cleanup never forces deletion or deletes branches.
   Each result is one audit log entry, `worktree_retention_removed` or
   `worktree_retention_skipped`. A skip's reason is in `details.reason`.
+  `volt remote worktree list` shows each kept checkout's last skip reason
+  since the daemon started, with an explanation; `--json` gives its code as
+  `cleanupSkipped`. The reason stays until cleanup next tries that checkout.
+  `busy` appears only with `--json`.
 - `pruneOnStart` (default `true`): reconcile worktree records and checkouts
   during daemon startup, retaining archived records and their session bindings.
 - `regenerableIgnored`: gitignore-style patterns for ignored content that can

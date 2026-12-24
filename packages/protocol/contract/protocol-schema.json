@@ -5226,6 +5226,9 @@
 						}
 					},
 					"additionalProperties": false
+				},
+				"cleanupSkipped": {
+					"type": "string"
 				}
 			},
 			"additionalProperties": false
@@ -5557,6 +5560,10 @@
 						"pattern": {
 							"type": "string",
 							"maxLength": 512
+						},
+						"format": {
+							"type": "string",
+							"const": "model"
 						}
 					},
 					"additionalProperties": false
@@ -22410,6 +22417,98 @@
 			},
 			"additionalProperties": false
 		},
+		"RpcGoalState": {
+			"type": "object",
+			"required": [
+				"id",
+				"sessionId",
+				"objective",
+				"status",
+				"items",
+				"assumptions",
+				"checks"
+			],
+			"properties": {
+				"id": {
+					"type": "string",
+					"minLength": 1
+				},
+				"sessionId": {
+					"type": "string",
+					"minLength": 1
+				},
+				"objective": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 8000
+				},
+				"status": {
+					"type": "string",
+					"enum": [
+						"active",
+						"stopped",
+						"complete",
+						"incomplete"
+					]
+				},
+				"items": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"required": [
+							"id",
+							"text",
+							"status"
+						],
+						"properties": {
+							"id": {
+								"type": "string",
+								"minLength": 1
+							},
+							"text": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 200
+							},
+							"status": {
+								"type": "string",
+								"enum": [
+									"open",
+									"done",
+									"unfinished"
+								]
+							},
+							"note": {
+								"type": "string",
+								"minLength": 1,
+								"maxLength": 1000
+							}
+						},
+						"additionalProperties": false
+					},
+					"maxItems": 40
+				},
+				"assumptions": {
+					"type": "array",
+					"items": {
+						"type": "string",
+						"minLength": 1,
+						"maxLength": 1000
+					},
+					"maxItems": 40
+				},
+				"checks": {
+					"type": "integer",
+					"minimum": 0
+				},
+				"reason": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 1000
+				}
+			},
+			"additionalProperties": false
+		},
 		"RpcImageContent": {
 			"type": "object",
 			"required": [
@@ -23499,6 +23598,9 @@
 							"type": "null"
 						}
 					]
+				},
+				"goal": {
+					"$ref": "#/$defs/RpcGoalState"
 				}
 			},
 			"additionalProperties": false

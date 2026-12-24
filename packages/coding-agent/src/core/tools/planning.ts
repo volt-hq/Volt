@@ -110,7 +110,14 @@ const requestReplanSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
-export const NATIVE_PLAN_TOOL_NAMES = new Set(["update_plan", "submit_plan", "update_plan_progress", "request_replan"]);
+/** Tools the planning state offers, whatever tools the user selected: the planning tools here, and `update_goal`. */
+export const NATIVE_PLAN_TOOL_NAMES = new Set([
+	"update_plan",
+	"submit_plan",
+	"update_plan_progress",
+	"request_replan",
+	"update_goal",
+]);
 
 export interface PlanSubstepInput {
 	id?: string;

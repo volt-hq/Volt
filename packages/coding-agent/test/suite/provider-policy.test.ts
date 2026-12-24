@@ -36,6 +36,30 @@ it("reconstructs policy from committed snapshots, never checkpoint text", async 
 	}
 });
 
+it("gives a goal a mode of its own, from its start to its end", async () => {
+	const h = await createHarness({ log: "sqlite" });
+	try {
+		const modes: unknown[] = [];
+		const ask = async () => {
+			h.setResponses([fauxAssistantMessage("ok")]);
+			await h.session.prompt("go on");
+			const state = restore(snapshot(h.control.conversation.state));
+			const messages = applyReplayPolicy(convertToLlm([...state.context.messages]));
+			modes.push(policyTimeline(state, messages, false)?.map((b) => b.mode));
+		};
+		await ask();
+		await h.session.startGoal("Complete the export");
+		await ask();
+		await h.session.updateGoal({ add: ["Tested"] });
+		await ask();
+		await h.session.stopGoal();
+		await ask();
+		expect(modes).toEqual([["build"], ["build", "goal"], ["build", "goal"], ["build", "goal", "build"]]);
+	} finally {
+		await h.cleanup();
+	}
+});
+
 it("uses only retained assistant anchors and declines ambiguous histories", async () => {
 	const h = await createHarness({
 		seed: (seed) => {

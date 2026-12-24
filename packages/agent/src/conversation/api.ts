@@ -187,7 +187,7 @@ export interface ConversationRequestContext {
 export type ConversationCompactionCause = "manual" | "overflow" | "threshold";
 
 export interface ConversationCompactionCheck {
-	/** The assistant message that ended a request, or at a turn's first decision the context's tail. */
+	/** The assistant message that ended a request, or at a turn's first decision the last one in the context. */
 	readonly message: AssistantMessage;
 	readonly model: Model<Api>;
 	readonly state: ConversationState;
@@ -301,8 +301,9 @@ export interface ConversationPolicy {
 	readonly retry?: (error: ProviderError, attempt: number, message: AssistantMessage) => number | undefined;
 	/**
 	 * Decides whether to compact inside the turn operation; return undefined to
-	 * skip. Consulted at a turn's first decision when the context ends with an
-	 * assistant message, between requests, and after the turn's final message.
+	 * skip. Consulted at a turn's first decision when the last user, assistant,
+	 * or tool result message is the assistant's, between requests, and after
+	 * the turn's final message.
 	 */
 	readonly compaction?: (
 		usage: Usage,

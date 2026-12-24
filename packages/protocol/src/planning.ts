@@ -1,10 +1,21 @@
 import { Type } from "typebox";
 import { stringEnum } from "./helpers.ts";
+import {
+	RPC_GOAL_ASSUMPTIONS_MAX,
+	RPC_GOAL_ITEM_TEXT_MAX_CHARS,
+	RPC_GOAL_ITEMS_MAX,
+	RPC_GOAL_NOTE_MAX_CHARS,
+	RPC_GOAL_OBJECTIVE_MAX_CHARS,
+} from "./wire-limits.ts";
 
 export type AgentMode = "build" | "plan";
 export type PlanPhase = "draft" | "ready" | "active" | "completed" | "handed_off";
 export type PlanStepStatus = "pending" | "in_progress" | "completed";
 export type PlanExecutionStrategy = "retain_context" | "new_session";
+/** Only an `active` goal is worked on; the user can resume a `stopped` or an `incomplete` one. */
+export type GoalStatus = "active" | "stopped" | "complete" | "incomplete";
+/** `unfinished` is an outcome that was set aside. */
+export type GoalItemStatus = "open" | "done" | "unfinished";
 
 export interface PlanItem {
 	id: string;
@@ -41,10 +52,38 @@ export interface PlanState {
 	execution?: PlanExecution;
 }
 
+/** An outcome that must hold before a goal is complete. */
+export interface GoalItem {
+	id: string;
+	text: string;
+	status: GoalItemStatus;
+	/** The evidence for a `done` outcome, or why it is `unfinished`. */
+	note?: string;
+}
+
+/** An objective the agent works on, turn after turn, until it ends. */
+export interface GoalState {
+	id: string;
+	/** The session that runs the goal; the copy in a fork names its source. */
+	sessionId: string;
+	/** The user's own words; nothing changes them. */
+	objective: string;
+	status: GoalStatus;
+	items: GoalItem[];
+	/** What the agent decided instead of asking the user. */
+	assumptions: string[];
+	/** Final checks that found gaps. */
+	checks: number;
+	/** Why an `incomplete` goal ended. */
+	reason?: string;
+}
+
 /** Complete branch-local Plan mode snapshot. */
 export interface PlanningState {
 	mode: AgentMode;
 	plan: PlanState | null;
+	/** Only in Build mode without a plan. */
+	goal?: GoalState;
 }
 
 export const RpcAgentModeSchema = stringEnum(["build", "plan"]);
@@ -115,10 +154,38 @@ export const RpcPlanStateSchema = Type.Unsafe<PlanState>(
 	]),
 );
 
+const goalNote = Type.String({ minLength: 1, maxLength: RPC_GOAL_NOTE_MAX_CHARS });
+
+export const RpcGoalStateSchema = Type.Object(
+	{
+		id: Type.String({ minLength: 1 }),
+		sessionId: Type.String({ minLength: 1 }),
+		objective: Type.String({ minLength: 1, maxLength: RPC_GOAL_OBJECTIVE_MAX_CHARS }),
+		status: stringEnum(["active", "stopped", "complete", "incomplete"]),
+		items: Type.Array(
+			Type.Object(
+				{
+					id: Type.String({ minLength: 1 }),
+					text: Type.String({ minLength: 1, maxLength: RPC_GOAL_ITEM_TEXT_MAX_CHARS }),
+					status: stringEnum(["open", "done", "unfinished"]),
+					note: Type.Optional(goalNote),
+				},
+				{ additionalProperties: false },
+			),
+			{ maxItems: RPC_GOAL_ITEMS_MAX },
+		),
+		assumptions: Type.Array(goalNote, { maxItems: RPC_GOAL_ASSUMPTIONS_MAX }),
+		checks: Type.Integer({ minimum: 0 }),
+		reason: Type.Optional(goalNote),
+	},
+	{ additionalProperties: false },
+);
+
 export const RpcPlanningStateSchema = Type.Object(
 	{
 		mode: RpcAgentModeSchema,
 		plan: Type.Union([RpcPlanStateSchema, Type.Null()]),
+		goal: Type.Optional(RpcGoalStateSchema),
 	},
 	{ additionalProperties: false },
 );

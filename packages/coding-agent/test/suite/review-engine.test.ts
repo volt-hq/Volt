@@ -313,6 +313,26 @@ describe("review engines", () => {
 					{ type: "object", properties: { engine: { type: "string" } } },
 					"named like a review option: engine",
 				],
+				[
+					"a format other than model",
+					{ type: "object", properties: { workerModel: { type: "string", format: "uri" } } },
+					"workerModel",
+				],
+				[
+					"a model mark on an enum",
+					{ type: "object", properties: { workerModel: { type: "string", enum: ["a"], format: "model" } } },
+					"workerModel",
+				],
+				[
+					"a model mark on a boolean",
+					{ type: "object", properties: { workerModel: { type: "boolean", format: "model" } } },
+					"workerModel",
+				],
+				[
+					"a model mark on an integer",
+					{ type: "object", properties: { workerModel: { type: "integer", format: "model" } } },
+					"workerModel",
+				],
 			] as const) {
 				expect(() => engineWith({ parameters: broken }), name).toThrow(message);
 			}
@@ -366,6 +386,34 @@ describe("review engines", () => {
 			expect(() =>
 				resolveReviewEngineParameters(validateReviewEngine(valid()), { a: 1 }, { remote: false }),
 			).toThrow("a is not a parameter");
+		});
+
+		it("keeps the mark of an option that names a model, and takes the same values as without it", () => {
+			const setting = { type: "string", maxLength: 100 } as const;
+			const engineWith = (workerModel: Record<string, unknown>) =>
+				validateReviewEngine({ ...valid(), parameters: { type: "object", properties: { workerModel } } });
+			const marked = engineWith({ ...setting, format: "model" });
+			expect(marked.parameters?.properties.workerModel).toEqual({ ...setting, format: "model" });
+
+			const outcome = (engine: ReviewEngineDeclaration, workerModel: unknown, remote: boolean): unknown => {
+				try {
+					return resolveReviewEngineParameters(engine, { workerModel }, { remote });
+				} catch (error) {
+					return (error as Error).message;
+				}
+			};
+			for (const remote of [false, true]) {
+				for (const [value, expected] of [
+					["gpt-6-luna", { workerModel: "gpt-6-luna" }],
+					["provider/gone", { workerModel: "provider/gone" }],
+					["x".repeat(101), "workerModel must be at most 100 characters"],
+					[3, "workerModel must be a string"],
+					["two\nlines", "workerModel must be one line without control characters"],
+				] as const) {
+					expect(outcome(marked, value, remote), String(value)).toEqual(expected);
+					expect(outcome(engineWith(setting), value, remote), String(value)).toEqual(expected);
+				}
+			}
 		});
 
 		it("registers an engine once and removes only its own registration", () => {

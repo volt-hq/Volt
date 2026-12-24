@@ -119,6 +119,8 @@ export const ExtensionSettingSchema = Type.Union([
 			maxLength: Type.Optional(Type.Integer({ minimum: 0 })),
 			/** ECMAScript pattern the whole value must match. */
 			pattern: Type.Optional(Type.String({ maxLength: EXTENSION_SETTING_PATTERN_MAX_CHARS })),
+			/** The value names a model: a hint for clients, which may list models. Values are checked as without it. */
+			format: Type.Optional(Type.Literal("model")),
 		},
 		closed,
 	),

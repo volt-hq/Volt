@@ -408,6 +408,30 @@ describe("Plan TUI components", () => {
 		expect(rows()).toBe("1");
 	});
 
+	it("does not follow the running step", () => {
+		initTheme("dark");
+		const running = (step: number): PlanState => ({
+			...readyPlan(40),
+			phase: "active",
+			steps: readyPlan(40).steps.map((item, index) => ({
+				...item,
+				status: index + 1 < step ? "completed" : index + 1 === step ? "in_progress" : "pending",
+			})),
+		});
+		const details = createDetails(running(1), 24);
+		const rows = (): string | undefined => /rows \d+–\d+/.exec(plain(details.render(80).lines))?.[0];
+		const top = rows();
+		expect(top).toMatch(/^rows 1–/);
+		details.setPlan(running(30));
+		expect(rows()).toBe(top);
+		expect(plain(details.render(80).lines).split("\n")[2]).toContain("● 30 Plan step 30");
+
+		details.handleInput("\u001b[B");
+		expect(rows()).toMatch(/^rows 2–/);
+		details.setPlan(running(31));
+		expect(rows()).toMatch(/^rows 2–/);
+	});
+
 	it("keeps an executing plan's current step above the scrolling body where there is a row for it", async () => {
 		initTheme("dark");
 		const active: PlanState = { ...readyPlan(40), phase: "active" };

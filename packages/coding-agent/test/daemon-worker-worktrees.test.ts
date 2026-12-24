@@ -693,7 +693,7 @@ describe("a worktree removal refused as busy", () => {
 	it("names a review that was prepared there and has not opened", async () => {
 		const { updateRecord, launchOf, expectBusy } = await busyFixture();
 		await updateRecord({ prReviewLaunches: [launchOf("pending-review")] });
-		await expectBusy("a review of PR #123 is about to open there");
+		await expectBusy("a review of PR #123 was prepared there and has not opened");
 	}, 60_000);
 
 	it.each([

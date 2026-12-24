@@ -7,7 +7,7 @@ import { ENV_AGENT_DIR } from "../src/config.ts";
 import { admitControlRequest, ControlValidators } from "../src/daemon/control-protocol.ts";
 import { runVoltDaemon } from "../src/daemon/main.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
-import { getWorktreesRoot } from "../src/daemon/worktree-manager.ts";
+import { getWorktreesRoot, WorktreeManager } from "../src/daemon/worktree-manager.ts";
 import { main } from "../src/main.ts";
 
 describe("worktree control protocol shapes", () => {
@@ -178,6 +178,11 @@ describe("remote CLI worktree commands (daemon control client)", () => {
 		expect(listed[0]?.path.startsWith(worktreesRoot)).toBe(true);
 		expect(existsSync(listed[0]?.path ?? "")).toBe(true);
 
+		// This daemon runs no cleanup, so the text list has no skip to explain.
+		errorSpy.mockClear();
+		await main(["remote", "worktree", "list", "--workspace", "repo"]);
+		expect(loggedLines(errorSpy)).toBe(`repo/fix-login: volt/fix-login (+0/-0) -> ${listed[0]?.path}`);
+
 		// Duplicate id is a clean error, not a second checkout.
 		process.exitCode = undefined;
 		await main(["remote", "worktree", "add", "--workspace", "repo", "--name", "fix-login"]);
@@ -196,6 +201,56 @@ describe("remote CLI worktree commands (daemon control client)", () => {
 		await main(["remote", "worktree", "prune", "--workspace", "repo"]);
 		expect(process.exitCode ?? 0).toBe(0);
 		expect(loggedLines(errorSpy)).toContain("repo: removed 0 record(s), quarantined 0 orphan checkout(s)");
+	}, 30_000);
+
+	it("explains every known cleanup skip, prints an unknown one bare, and ends with one hint", async () => {
+		const knownCodes = [
+			"dirty",
+			"session_directory",
+			"ownership_changed",
+			"pending_launch",
+			"not_disposable",
+			"index_flags",
+			"submodule",
+			"locked",
+			"operation_in_progress",
+			"source_unavailable",
+			"recovery_required",
+			"git_failed",
+			"inspection_failed",
+		];
+		const list = vi.spyOn(WorktreeManager.prototype, "list").mockResolvedValueOnce(
+			[...knownCodes, "brand_new_code"].map((code, index) => ({
+				id: `wt-${index}`,
+				workspaceName: "repo",
+				path: join(agentDir, `wt-${index}`),
+				branch: `volt/wt-${index}`,
+				createdAt: 1,
+				sessionIds: [],
+				available: true,
+				cleanupSkipped: code,
+			})),
+		);
+		try {
+			await main(["remote", "worktree", "list", "--workspace", "repo"]);
+		} finally {
+			list.mockRestore();
+		}
+		expect(process.exitCode ?? 0).toBe(0);
+
+		const lines = loggedLines(errorSpy).split("\n");
+		const hint = lines.pop();
+		expect(hint).toContain("volt remote worktree remove <id> --workspace <name>");
+		expect(hint).not.toContain("--force");
+		// Two lines for each worktree and nothing else, so the hint came once.
+		expect(lines).toEqual([
+			...knownCodes.flatMap((code, index) => [
+				expect.stringContaining(`repo/wt-${index}: `),
+				expect.stringMatching(new RegExp(`^ {2}cleanup skipped \\(${code}\\): \\S`)),
+			]),
+			expect.stringContaining(`repo/wt-${knownCodes.length}: `),
+			"  cleanup skipped (brand_new_code)",
+		]);
 	}, 30_000);
 
 	it("adopts a manually-created git worktree", async () => {

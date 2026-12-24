@@ -290,6 +290,8 @@ export interface WorktreeStatus extends IrohRemoteWorkspaceWorktree {
 	dirty?: boolean;
 	/** Branch commits vs the base ref (`git rev-list --left-right --count`); undefined when unavailable. */
 	aheadBehind?: { ahead: number; behind: number };
+	/** Why automatic cleanup last skipped the checkout since the daemon started; never stored. */
+	cleanupSkipped?: string;
 }
 
 export type WorktreeResult<T> = ({ ok: true } & T) | { ok: false; error: WorktreeError; detail?: string };
@@ -471,20 +473,14 @@ export class WorktreeManager {
 				return result;
 			options.signal?.throwIfAborted();
 			options.assertCurrent?.();
-			if (!(await this.reclaimCapacity(workspace.name, undefined, options.prReviewLaunch?.placement.sourceCwd)))
-				return result;
+			if (!(await this.reclaimCapacity(workspace.name))) return result;
 		}
 	}
 
-	private async reclaimCapacity(workspaceName: string, excludedId?: string, sourceCwd?: string): Promise<boolean> {
+	private async reclaimCapacity(workspaceName: string, excludedId?: string): Promise<boolean> {
 		const records = await this.stateManager.listWorktrees(workspaceName);
 		for (const record of records.sort((a, b) => (a.inactiveAt ?? a.createdAt) - (b.inactiveAt ?? b.createdAt))) {
-			if (
-				record.id === excludedId ||
-				!hasRetainedWorktreeCheckout(record) ||
-				(sourceCwd !== undefined && isPathContained(record.path, sourceCwd))
-			)
-				continue;
+			if (record.id === excludedId || !hasRetainedWorktreeCheckout(record)) continue;
 			if ((await this.lifecycle.archive(workspaceName, record.id)).removed) return true;
 		}
 		return false;
@@ -1173,11 +1169,13 @@ export class WorktreeManager {
 				dirty = status.ok ? status.stdout.trim().length > 0 : undefined;
 				aheadBehind = await this.computeAheadBehind(sourceRootPath, record);
 			}
+			const cleanupSkipped = this.lifecycle.cleanupSkipReason(record);
 			statuses.push({
 				...record,
 				available,
 				...(dirty === undefined ? {} : { dirty }),
 				...(aheadBehind === undefined ? {} : { aheadBehind }),
+				...(cleanupSkipped === undefined ? {} : { cleanupSkipped }),
 			});
 		}
 		return statuses;
@@ -2440,7 +2438,7 @@ function resolveRequestWorkspaces(
 
 /** A worktree's status as the local control socket carries it, checkout path included. */
 export function toControlWorktreeStatus(
-	worktree: IrohRemoteWorkspaceWorktree & Partial<Pick<WorktreeStatus, "aheadBehind">>,
+	worktree: IrohRemoteWorkspaceWorktree & Partial<Pick<WorktreeStatus, "aheadBehind" | "cleanupSkipped">>,
 	available?: boolean,
 	dirty?: boolean,
 ): ControlWorktreeStatus {
@@ -2456,5 +2454,6 @@ export function toControlWorktreeStatus(
 		...(available === undefined ? {} : { available }),
 		...(dirty === undefined ? {} : { dirty }),
 		...(worktree.aheadBehind === undefined ? {} : { aheadBehind: worktree.aheadBehind }),
+		...(worktree.cleanupSkipped === undefined ? {} : { cleanupSkipped: worktree.cleanupSkipped }),
 	};
 }

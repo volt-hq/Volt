@@ -393,7 +393,7 @@ describe("#426 disposable checkout lifecycle", () => {
 		f.advance(7_200_000);
 		expect(await f.manager.archiveDisposable(f.workspace.name, prepared.worktreeId)).toEqual({
 			removed: false,
-			reason: "busy",
+			reason: "pending_launch",
 		});
 		const record = (await f.state.listWorktrees())[0];
 		const session = await SessionManager.create(record.path, getDefaultSessionDirPath(f.agentDir), {

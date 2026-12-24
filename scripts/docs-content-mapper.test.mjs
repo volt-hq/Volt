@@ -26,7 +26,7 @@ function check(t, content, fileName = "example.md") {
 	const result = spawnSync(process.execPath, [tsc, "--runExternalCode", "--pretty", "false", "-p", "."], {
 		cwd,
 		encoding: "utf8",
-		timeout: 30000,
+		timeout: 300_000,
 	});
 	if (result.error) throw result.error;
 	return { status: result.status, output: result.stdout + result.stderr };

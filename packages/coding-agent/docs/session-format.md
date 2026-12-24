@@ -67,7 +67,7 @@ Core types are defined by `@hansjm10/volt-protocol` and folded by the conversati
 | `model_change` | public | core | Model selection |
 | `thinking_level_change` | public | core | Thinking level |
 | `fast_mode_change` | public | core | Fast mode |
-| `planning_state_change` | public | core | Plan mode snapshot |
+| `planning_state_change` | public | core | Plan mode and goal snapshot |
 | `compaction` | public | core | Summary of earlier context |
 | `branch_summary` | public | core | Summary of a branch left behind |
 | `custom` | public | core | Extension or host state outside model context |
@@ -126,13 +126,28 @@ The model of a branch is its latest `model_change` or assistant message. Before 
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `planning` | object | A complete Plan mode snapshot `{mode, plan}`: `mode` is `build` or `plan`, and `plan` is the plan state or `null`. Stored in canonical form. |
+| `planning` | object | A complete snapshot `{mode, plan, goal?}`: `mode` is `build` or `plan`, `plan` is the plan state or `null`, and `goal` is the [goal](#goal), omitted when there is none. Stored in canonical form. |
 
 The latest snapshot on the branch is the session's plan state. A session with a plan state is listed even before its first message.
 
 ```json
 {"type":"planning_state_change","id":"e5f6a7b8","parentId":"c3d4e5f6","timestamp":"2026-10-06T12:00:05.000Z","ordinal":5,"planning":{"mode":"plan","plan":null}}
 ```
+
+#### Goal
+
+A goal is an objective the agent works on over several turns. It exists only in Build mode without a plan (`mode` is `build` and `plan` is `null`); a snapshot that says otherwise is rejected.
+
+| Field | Type | Notes |
+|-------|------|-------|
+| `id` | string | Identifies the goal. |
+| `sessionId` | session ID | The session that runs the goal. A forked session's copy keeps the source's ID. |
+| `objective` | string | The user's words, exactly as given; at most 8,000 characters. |
+| `status` | string | `active`, `stopped`, `complete`, or `incomplete`. |
+| `items` | object array | At most 40 outcomes `{id, text, status, note?}` with distinct IDs. `text` has at most 200 characters, `status` is `open`, `done`, or `unfinished`, and `note` has at most 1,000 characters. |
+| `assumptions` | string array | At most 40 decisions the agent made instead of asking, of at most 1,000 characters each. |
+| `checks` | integer, at least 0 | Final checks that found gaps. |
+| `reason` | string, optional | Why an `incomplete` goal ended; at most 1,000 characters. |
 
 ### compaction
 
@@ -432,7 +447,7 @@ Session listings and state responses expose the value as optional `startingGitCo
 
 ### PR Review Binding
 
-`pr_review_binding` records the immutable PR checkout a review session is bound to. Its one field, `placement`, names the workspace and its generation, the worktree, the session `cwd` (which must be the session's), the source checkout and repository directory, the GitHub pull request (URL, number, title, repository, head ref and commit), and the canonical repository identities and remote. A log holds at most one: recording the same placement again is a no-op, and a different one is refused.
+`pr_review_binding` records the immutable PR checkout a review session is bound to. Its one field, `placement`, names the workspace and its generation, the worktree, the session `cwd` (which must be the session's), the source checkout (the repository in the workspace, never a managed worktree) and repository directory, the GitHub pull request (URL, number, title, repository, head ref and commit), and the canonical repository identities and remote. A log holds at most one: recording the same placement again is a no-op, and a different one is refused.
 
 ### Review Runs
 

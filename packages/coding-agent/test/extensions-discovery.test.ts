@@ -99,7 +99,7 @@ export default function(volt) {
 		}
 	`;
 
-	it.each(["update_plan", "submit_plan", "update_plan_progress", "request_replan"])(
+	it.each(["update_plan", "submit_plan", "update_plan_progress", "request_replan", "update_goal"])(
 		"reserves native %s tools",
 		async (name) => {
 			fs.writeFileSync(path.join(extensionsDir, `${name}.ts`), extensionCodeWithTool(name));
@@ -107,7 +107,7 @@ export default function(volt) {
 			const result = await discoverAndLoadExtensions([], tempDir, tempDir);
 			expect(result.extensions).toEqual([]);
 			expect(result.errors).toEqual([
-				expect.objectContaining({ error: expect.stringContaining("reserved by native Plan mode") }),
+				expect.objectContaining({ error: expect.stringContaining(`'${name}' is reserved by Volt`) }),
 			]);
 		},
 	);

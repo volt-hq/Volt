@@ -21,7 +21,7 @@ import {
 	type OAuthCredentials,
 	type OAuthLoginCallbacks,
 } from "@hansjm10/volt-ai";
-import type { IntentDescriptor, QueryResult } from "@hansjm10/volt-protocol";
+import type { ExtensionSettings, IntentDescriptor, QueryResult } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionFactory } from "../../src/core/extensions/index.ts";
 import { theme } from "../../src/core/theme/runtime.ts";
@@ -1101,7 +1101,16 @@ describe("TUI reviews", () => {
 		const ENGINE = "ext:test-extension/swarm";
 
 		/** What each run of the extension's engine was given, and a way to hold it until it is told to finish. */
-		function swarmExtension() {
+		function swarmExtension(
+			parameters: ExtensionSettings = {
+				type: "object",
+				properties: {
+					workers: { type: "integer", minimum: 1, maximum: 32, default: 30 },
+					waveSize: { type: "integer", minimum: 1, maximum: 32 },
+					thinking: { type: "string", enum: ["low", "high"], default: "high" },
+				},
+			},
+		) {
 			const runs: Array<{ params: Readonly<Record<string, unknown>>; workId: string; tools: readonly string[] }> =
 				[];
 			const entered = Promise.withResolvers<void>();
@@ -1111,14 +1120,7 @@ describe("TUI reviews", () => {
 					description: "Many reviewers.",
 					cost: "Much slower than standard.",
 					targets: ["uncommitted", "branch"],
-					parameters: {
-						type: "object",
-						properties: {
-							workers: { type: "integer", minimum: 1, maximum: 32, default: 30 },
-							waveSize: { type: "integer", minimum: 1, maximum: 32 },
-							thinking: { type: "string", enum: ["low", "high"], default: "high" },
-						},
-					},
+					parameters,
 					async run(ctx) {
 						runs.push({ params: ctx.params, workId: ctx.workId, tools: ctx.tools });
 						entered.resolve();
@@ -1200,6 +1202,158 @@ describe("TUI reviews", () => {
 			});
 			await stopReviews(tui);
 			await review;
+		});
+
+		describe("with options marked as models", () => {
+			const UP = "\x1b[A";
+			const DOWN = "\x1b[B";
+			const LEFT = "\x1b[D";
+			const models = [
+				{ id: "faux-1", reasoning: false },
+				{ id: "faux-2", reasoning: false },
+			];
+			const parameters: ExtensionSettings = {
+				type: "object",
+				properties: {
+					workerModel: { type: "string", format: "model" },
+					verifierModel: { type: "string", format: "model" },
+				},
+			};
+
+			/** Open the launcher's form for the engine, with the focus on its first option, workerModel. */
+			async function openForm(tui: TuiModeFixture): Promise<{ review: Promise<void> }> {
+				const review = tui.submit("/review");
+				await choose(tui, "Uncommitted changes");
+				await choose(tui, "Swarm: Many reviewers.");
+				await waitForScreen(tui, "Review options", "workerModel");
+				for (let field = 0; field < 5; field++) tui.terminal.sendInput(DOWN);
+				return { review };
+			}
+
+			/** Wait until the form's row of option `name` shows exactly `value`. */
+			async function waitForRow(tui: TuiModeFixture, name: string, value: string): Promise<void> {
+				await vi.waitFor(
+					async () => {
+						const row = (await renderedScreen(tui)).split("\n").find((line) => line.includes(name));
+						expect(row?.slice(row.indexOf(name) + name.length).trim()).toBe(value);
+					},
+					{ timeout: 5_000 },
+				);
+			}
+
+			it("lists the host's models for them, starts with the picked one, and remembers it until Default", async () => {
+				const swarm = swarmExtension(parameters);
+				const { harness, tui } = await start({ extension: swarm.extension, models });
+				reviewRepository(harness.tempDir);
+				const intent = vi.spyOn(tui.store.client, "intent");
+
+				// Submitted as it opened: Default leaves the option out.
+				let { review } = await openForm(tui);
+				await waitForRow(tui, "workerModel", "‹ Default ›");
+				await waitForRow(tui, "verifierModel", "Default");
+				tui.terminal.sendInput("\r");
+				await vi.waitFor(() => expect(swarm.runs).toHaveLength(1), { timeout: 15_000 });
+				expect(reviewInputs(intent)).toEqual([{ target: "uncommitted", engine: ENGINE }]);
+				expect(settingsFile(harness).reviewLastOptions ?? {}).not.toHaveProperty([ENGINE]);
+				await stopReviews(tui);
+				await review;
+
+				// Typing searches the list.
+				({ review } = await openForm(tui));
+				tui.terminal.sendInput("faux-2");
+				await waitForRow(tui, "workerModel", "‹ faux/faux-2 ›  faux-2 · 1 match");
+				tui.terminal.sendInput("\r");
+				await vi.waitFor(() => expect(swarm.runs).toHaveLength(2), { timeout: 15_000 });
+				await closeJobList(tui);
+				await waitForWrappedText(
+					tui,
+					"Equivalent command: /review uncommitted --engine swarm --worker-model faux/faux-2",
+				);
+				expect(reviewInputs(intent).at(-1)).toEqual({
+					target: "uncommitted",
+					engine: ENGINE,
+					engineParams: { workerModel: "faux/faux-2" },
+				});
+				await vi.waitFor(() =>
+					expect(settingsFile(harness).reviewLastOptions).toEqual({ [ENGINE]: { workerModel: "faux/faux-2" } }),
+				);
+				await stopReviews(tui);
+				await review;
+
+				// The next launch starts at it; stepping back to Default leaves it out and forgets it.
+				({ review } = await openForm(tui));
+				await waitForRow(tui, "workerModel", "‹ faux/faux-2 ›");
+				tui.terminal.sendInput(LEFT);
+				await waitForRow(tui, "workerModel", "‹ faux/faux-1 ›");
+				tui.terminal.sendInput(LEFT);
+				await waitForRow(tui, "workerModel", "‹ Default ›");
+				tui.terminal.sendInput("\r");
+				await vi.waitFor(() => expect(swarm.runs).toHaveLength(3), { timeout: 15_000 });
+				expect(reviewInputs(intent).at(-1)).toEqual({ target: "uncommitted", engine: ENGINE });
+				await vi.waitFor(() => expect(settingsFile(harness).reviewLastOptions ?? {}).not.toHaveProperty([ENGINE]));
+				await stopReviews(tui);
+				await review;
+			});
+
+			it("keeps a remembered bare id, and one the host no longer has, as they are", async () => {
+				const swarm = swarmExtension(parameters);
+				const remembered = { workerModel: "faux-1", verifierModel: "gone/model" };
+				const { harness, tui } = await start({
+					extension: swarm.extension,
+					models,
+					globalSettings: { reviewLastOptions: { [ENGINE]: remembered } },
+				});
+				reviewRepository(harness.tempDir);
+				const intent = vi.spyOn(tui.store.client, "intent");
+
+				const { review } = await openForm(tui);
+				await waitForRow(tui, "workerModel", "‹ faux-1 ›");
+				await waitForRow(tui, "verifierModel", "gone/model (unavailable)");
+				tui.terminal.sendInput("\r");
+				await swarm.entered;
+				expect(reviewInputs(intent)).toEqual([{ target: "uncommitted", engine: ENGINE, engineParams: remembered }]);
+				await stopReviews(tui);
+				await review;
+			});
+
+			it("starts a required one empty, and shows the host's refusal when nothing is chosen", async () => {
+				const swarm = swarmExtension({ ...parameters, required: ["workerModel"] });
+				const { harness, tui } = await start({ extension: swarm.extension, models });
+				reviewRepository(harness.tempDir);
+
+				const { review } = await openForm(tui);
+				await waitForRow(tui, "workerModel", "‹ — ›");
+				tui.terminal.sendInput("\r");
+				await review;
+				await waitForScreen(tui, "workerModel is required");
+				expect(swarm.runs).toEqual([]);
+			});
+
+			it.each([
+				["cannot be read", () => Promise.reject(new Error("no models today"))],
+				["are none", () => Promise.resolve({ models: [], cycleScope: [] })],
+			])("stays a text field when the models %s", async (_name, answer) => {
+				const swarm = swarmExtension(parameters);
+				const { harness, tui } = await start({ extension: swarm.extension, models });
+				reviewRepository(harness.tempDir);
+				const client = tui.store.client;
+				const intent = vi.spyOn(client, "intent");
+				const query = client.query.bind(client);
+				vi.spyOn(client, "query").mockImplementation(((name: string, params?: unknown) =>
+					name === "models" ? answer() : query(name as "models", params as undefined)) as typeof client.query);
+
+				const { review } = await openForm(tui);
+				tui.terminal.sendInput("some-model");
+				tui.terminal.sendInput(UP);
+				await waitForRow(tui, "workerModel", "some-model");
+				tui.terminal.sendInput("\r");
+				await swarm.entered;
+				expect(reviewInputs(intent)).toEqual([
+					{ target: "uncommitted", engine: ENGINE, engineParams: { workerModel: "some-model" } },
+				]);
+				await stopReviews(tui);
+				await review;
+			});
 		});
 
 		it("offers only the engines that review the chosen target, and no row when none does", async () => {

@@ -6,7 +6,7 @@
  * {@link reviewEngineInput} splits a parsed line that way.
  */
 
-import type { ExtensionSetting, RpcReviewEngine } from "@hansjm10/volt-protocol";
+import type { ExtensionSetting, RpcCatalogModel, RpcReviewEngine, UiNodeFormField } from "@hansjm10/volt-protocol";
 import type {
 	IntentCommand,
 	IntentCommandField,
@@ -143,6 +143,65 @@ export function withReviewEngine(
 		flags.set(flag, { field });
 	}
 	return { ...command, fields, flags };
+}
+
+/**
+ * The entries of a form field that lists `models`: `first`, each value of `kept` that is not in the list, so the
+ * form changes nothing unasked, then every model as `provider/id`.
+ */
+export function modelFieldOptions(
+	models: readonly Pick<RpcCatalogModel, "provider" | "id">[],
+	kept: readonly string[],
+	keptLabel: (value: string) => string,
+	first?: { readonly value: string; readonly label: string },
+): { value: string; label?: string }[] {
+	const references = models.map((model) => `${model.provider}/${model.id}`);
+	return [
+		...(first === undefined ? [] : [first]),
+		// One entry a value: the form steps from the first entry that has the selected one.
+		...[...new Set(kept)]
+			.filter((value) => value !== "" && !references.includes(value))
+			.map((value) => ({ value, label: keptLabel(value) })),
+		...references.map((value) => ({ value })),
+	];
+}
+
+/**
+ * `fields`, the options form of `engine`, with each option the engine marks as a model (`format: "model"`) listing
+ * `models`; without any, those options stay text. An option that may be left out starts with an entry that does.
+ */
+export function reviewEngineModelFields(
+	fields: readonly UiNodeFormField[],
+	engine: RpcReviewEngine,
+	models: readonly Pick<RpcCatalogModel, "provider" | "id">[],
+): UiNodeFormField[] {
+	if (models.length === 0) return [...fields];
+	// An engine resolves a bare id too, so a value that is one is available.
+	const names = new Set(
+		models.flatMap((model) => [`${model.provider}/${model.id}`.toLowerCase(), model.id.toLowerCase()]),
+	);
+	return fields.map((field) => {
+		const setting = engine.parameters?.properties[field.id];
+		if (field.kind !== "string" || !setting || !("format" in setting) || setting.format !== "model") return field;
+		const declared = setting.default ?? "";
+		const required = engine.parameters?.required?.includes(field.id) === true;
+		const unset = declared === "" && !required ? { value: "", label: "Default" } : undefined;
+		const start = field.value || declared || unset?.value;
+		// Not marked as required: the host refuses a start without it, and names the option.
+		return {
+			kind: "enum",
+			id: field.id,
+			label: field.label,
+			...(field.description === undefined ? {} : { description: field.description }),
+			options: modelFieldOptions(
+				models,
+				[field.value ?? "", declared],
+				(value) => (names.has(value.toLowerCase()) ? value : `${value} (unavailable)`),
+				unset,
+			),
+			...(start === undefined ? {} : { value: start }),
+		};
+	});
 }
 
 /** A review start split the way the host's `review` intent takes it. */
