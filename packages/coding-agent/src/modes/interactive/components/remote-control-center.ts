@@ -1,5 +1,4 @@
-import { realpath, stat } from "node:fs/promises";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import {
 	type Component,
 	concatRenderFrames,
@@ -21,7 +20,6 @@ import {
 	type IrohRemoteAccessPresetName,
 	isIrohRemoteAccessPresetName,
 } from "../../../core/remote/iroh/access-grant.ts";
-import { isIrohRemoteWorkspaceName } from "../../../core/remote/iroh/handshake.ts";
 import {
 	createIrohRemoteTicketQrCode,
 	encodeIrohRemoteTicketQrCodePng,
@@ -30,7 +28,6 @@ import {
 	type IrohRemoteTicketQrCode,
 } from "../../../core/remote/iroh/qr.ts";
 import { getIrohRemotePairingVerificationDetails } from "../../../core/remote/iroh/ticket.ts";
-import { getIrohRemoteWorkspaceNameAlias } from "../../../core/remote/iroh/workspace.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { createDaemonClient, type DaemonClient } from "../../../daemon/control-client.ts";
@@ -52,6 +49,7 @@ import {
 	recoverVoltdStateFromBackup,
 	regenerateInvalidVoltdState,
 } from "../../../daemon/state.ts";
+import { registerWorkspace } from "../../../daemon/workspace-registration.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
@@ -258,41 +256,7 @@ export function createRemoteControlBackend(
 			}
 			return { preservedIdentity: recovered.preservedIdentity };
 		},
-		async registerCurrentWorkspace(path) {
-			const directory = await realpath(path);
-			if (!(await stat(directory)).isDirectory()) throw new Error(`Not a directory: ${directory}`);
-			const active = await connect();
-			const worktree = await active.request({ type: "worktree_resolve", path: directory });
-			if (worktree.type === "worktree_resolve_result") {
-				throw new Error(
-					`This directory belongs to managed worktree ${worktree.worktreeId}. Use parent workspace ${worktree.workspaceName}; managed worktrees cannot be registered separately.`,
-				);
-			}
-			if (worktree.type !== "error") throw new Error(`unexpected ${worktree.type} response`);
-			if (worktree.code !== "not_found") throw new RemoteControlRequestError(worktree.code, worktree.message);
-
-			const status = await active.request({ type: "status" });
-			if (status.type === "error") throw new RemoteControlRequestError(status.code, status.message);
-			if (status.type !== "status_result") throw new Error(`unexpected ${status.type} response`);
-			// Explicit registration must not reuse an enclosing workspace. Daemon
-			// registration stores canonical paths, so aliases reuse the exact entry.
-			const existing = status.workspaces.find((workspace) => workspace.path === directory);
-			if (existing) return { name: existing.name, path: existing.path };
-			const takenNames = new Set(
-				status.workspaces.map((workspace) => getIrohRemoteWorkspaceNameAlias(workspace.name)),
-			);
-			const directoryName = basename(directory);
-			const base = isIrohRemoteWorkspaceName(directoryName) ? directoryName : "workspace";
-			let name = base;
-			for (let suffix = 2; takenNames.has(getIrohRemoteWorkspaceNameAlias(name)); suffix++) {
-				name = `${base}-${suffix}`;
-				if (!isIrohRemoteWorkspaceName(name)) name = `workspace-${suffix}`;
-			}
-			const registered = await active.request({ type: "workspace_register", name, path: directory });
-			if (registered.type === "error") throw new RemoteControlRequestError(registered.code, registered.message);
-			if (registered.type !== "ok") throw new Error(`unexpected ${registered.type} response`);
-			return { name, path: directory };
-		},
+		registerCurrentWorkspace: (path) => registerWorkspace({ path, connect }),
 		async beginPairing(workspaceName, access, onProgress) {
 			const queued: PairingProgress[] = [];
 			let requestId: string | undefined;

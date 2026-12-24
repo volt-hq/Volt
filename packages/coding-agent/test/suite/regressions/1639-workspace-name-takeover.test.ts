@@ -3,6 +3,9 @@
  * there without a word: the first folder was no longer registered, a
  * conversation open in it ended, and its worktrees were listed as missing. The
  * daemon refuses that now, unless the first folder is gone.
+ *
+ * #1669: `volt remote workspace add` without a name was refused with it, though
+ * it could have picked a free name as `/remote` does.
  */
 
 import { execFileSync } from "node:child_process";
@@ -47,18 +50,19 @@ async function daemonWithApi(): Promise<{ harness: DaemonHarness; first: string;
 const register = (harness: DaemonHarness, name: string, path: string): Promise<ControlResponse> =>
 	harness.control.request({ type: "workspace_register", name, path });
 
-/** Run `volt remote workspace add <path> --name <name>` against the harness's daemon. */
+/** Run `volt remote workspace add <path> [--name <name>]` against the harness's daemon. */
 async function workspaceAdd(
 	harness: DaemonHarness,
 	path: string,
-	name: string,
+	name?: string,
 ): Promise<{ exitCode: typeof process.exitCode; printed: string }> {
 	const exitCode = process.exitCode;
 	const error = vi.spyOn(console, "error").mockImplementation(() => {});
 	vi.stubEnv(ENV_AGENT_DIR, harness.agentDir);
 	process.exitCode = 0;
 	try {
-		await handleRemoteControlCommand(["remote", "workspace", "add", path, "--name", name]);
+		const named = name === undefined ? [] : ["--name", name];
+		await handleRemoteControlCommand(["remote", "workspace", "add", path, ...named]);
 		return { exitCode: process.exitCode, printed: error.mock.calls.map((call) => call.join(" ")).join("\n") };
 	} finally {
 		process.exitCode = exitCode;
@@ -184,5 +188,56 @@ describe("#1639 registering a folder under a name another folder has", () => {
 
 		expect(await workspaceAdd(harness, first, "api")).toMatchObject({ exitCode: 0 });
 		expect(harness.services.state.getHostState()).toEqual(state);
+	}, 60_000);
+});
+
+describe("#1669 workspace add", () => {
+	it("gives a second folder of the same name a free name, which it keeps", async () => {
+		const { harness, first, second } = await daemonWithApi();
+		const added = { exitCode: 0, printed: `registered workspace: api-2 -> ${second}` };
+
+		expect(await workspaceAdd(harness, second)).toEqual(added);
+		const registered = (await harness.status()).workspaces.filter(({ path }) => path === first || path === second);
+		expect(registered).toEqual([
+			{ name: "api", path: first },
+			{ name: "api-2", path: second },
+		]);
+
+		const state = harness.services.state.getHostState();
+		expect(await workspaceAdd(harness, second)).toEqual(added);
+		expect(harness.services.state.getHostState()).toEqual(state);
+	}, 60_000);
+
+	it("refuses a managed worktree, with and without a name", async () => {
+		const { harness } = await daemonWithApi();
+		await createWorktree(harness);
+		const [{ path }] = await worktrees(harness);
+		const state = harness.services.state.getHostState();
+
+		for (const name of [undefined, "other"]) {
+			const { exitCode, printed } = await workspaceAdd(harness, path, name);
+			expect(exitCode).toBe(1);
+			expect(printed).toContain("managed worktree feature");
+			expect(printed).toContain("Use parent workspace api");
+		}
+		expect(harness.services.state.getHostState()).toEqual(state);
+	}, 60_000);
+
+	it("shares a local-only folder under the name it has", async () => {
+		const { harness, second } = await daemonWithApi();
+		const inserted = harness.services.stateManager.insertWorkspace({
+			name: "private",
+			path: second,
+			localOnly: true,
+		});
+		expect(await inserted).toBe(true);
+		const registered = async () => (await harness.status()).workspaces.filter(({ path }) => path === second);
+		expect(await registered()).toEqual([{ name: "private", path: second, localOnly: true }]);
+
+		expect(await workspaceAdd(harness, second)).toEqual({
+			exitCode: 0,
+			printed: `registered workspace: private -> ${second}`,
+		});
+		expect(await registered()).toEqual([{ name: "private", path: second }]);
 	}, 60_000);
 });

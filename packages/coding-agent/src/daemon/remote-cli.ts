@@ -15,6 +15,7 @@ import {
 import { getDaemonPaths } from "./paths.ts";
 import { formatRelayAccessStatus, isRemoteAccessReady } from "./relay-access-status.ts";
 import { ensureDaemonRunning, probeDaemon } from "./spawn.ts";
+import { registerWorkspace } from "./workspace-registration.ts";
 
 function printRemoteUsage(): void {
 	console.error(`Usage: volt remote <command>
@@ -492,6 +493,9 @@ async function handleApproveRepairCommand(args: string[]): Promise<void> {
 	}
 }
 
+/** There is no session, and `connectToDaemon` has printed why. */
+class DaemonUnavailableError extends Error {}
+
 async function handleWorkspaceCommand(args: string[]): Promise<void> {
 	const subcommand = args[0];
 	if (subcommand === "add") {
@@ -508,19 +512,26 @@ async function handleWorkspaceCommand(args: string[]): Promise<void> {
 			rest.splice(nameIndex, 2);
 		}
 		const path = resolve(rest[0] ?? process.cwd());
-		const workspaceName = name ?? basename(path) ?? "workspace";
-		const session = await connectToDaemon({ autoStart: true });
-		if (!session) {
-			return;
-		}
+		let closeSession = async (): Promise<void> => {};
 		try {
-			const response = await session.client.request({ type: "workspace_register", name: workspaceName, path });
-			if (reportControlError(response, "workspace add")) {
-				return;
+			const registered = await registerWorkspace({
+				path,
+				name,
+				connect: async () => {
+					const session = await connectToDaemon({ autoStart: true });
+					if (!session) throw new DaemonUnavailableError();
+					closeSession = () => session.close();
+					return session.client;
+				},
+			});
+			console.error(`registered workspace: ${registered.name} -> ${registered.path}`);
+		} catch (error) {
+			if (!(error instanceof DaemonUnavailableError)) {
+				console.error(`Error: workspace add: ${error instanceof Error ? error.message : String(error)}`);
 			}
-			console.error(`registered workspace: ${workspaceName} -> ${path}`);
+			process.exitCode = 1;
 		} finally {
-			await session.close();
+			await closeSession();
 		}
 		return;
 	}
