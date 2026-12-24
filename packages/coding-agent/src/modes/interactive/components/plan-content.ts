@@ -7,7 +7,10 @@
  *   color, its phase in the color the cards give it;
  * - checklist items as a status glyph, their checklist number, and their
  *   text, with an outcome's task count muted two spaces after it, then the
- *   item's detail and its note below;
+ *   item's detail and its note below, all with code spans in the Markdown
+ *   code color and any other Markdown as written;
+ * - the summary as Markdown, as the expanded cards set it, with its section
+ *   labels as compact headings;
  * - the cards' `Checklist · …` heading;
  * - progress as the TUI's block bar.
  *
@@ -15,7 +18,7 @@
  * `planMode`; plan content uses the semantic status colors the cards do.
  */
 
-import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
+import { Markdown, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
 import {
 	getPlanLeafSteps,
 	type PlanItem,
@@ -24,7 +27,7 @@ import {
 	type PlanStep,
 	type PlanStepStatus,
 } from "../../../core/planning.ts";
-import { type ThemeColor, theme } from "../../../core/theme/runtime.ts";
+import { getMarkdownTheme, type ThemeColor, theme } from "../../../core/theme/runtime.ts";
 
 export interface PlanProgress {
 	completed: number;
@@ -210,6 +213,25 @@ export function planItemGlyph(status: PlanStepStatus): string {
 	return theme.fg(color, glyph);
 }
 
+/** A code span: a run of backticks, closed on its line by the next run of the same length. */
+const CODE_SPAN = /(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/g;
+
+/**
+ * `text` in `color`, its code spans in `codeColor` without their backticks.
+ * Segments are colored apart: a color's end resets the one around it.
+ */
+function styleInlineCode(text: string, color: ThemeColor, codeColor: ThemeColor = "mdCode"): string {
+	let styled = "";
+	let end = 0;
+	for (const span of text.matchAll(CODE_SPAN)) {
+		if (span.index > end) styled += theme.fg(color, text.slice(end, span.index));
+		// One space at each side only separates the code from backticks.
+		styled += theme.fg(codeColor, (span[2] ?? "").replace(/^ (.*[^ ].*) $/, "$1"));
+		end = span.index + span[0].length;
+	}
+	return end < text.length ? styled + theme.fg(color, text.slice(end)) : styled;
+}
+
 /** An outcome's task count as the cards give it: done of all. */
 function outcomeTaskCount(step: PlanStep): string | undefined {
 	if (step.substeps === undefined) return undefined;
@@ -245,7 +267,8 @@ export function appendPlanItemLines(
 		number.padEnd(options.numberWidth ?? number.length),
 	)} `;
 	const textColumn = visibleWidth(prefix);
-	const text = theme.fg(item.status === "completed" ? "muted" : "text", item.text.replace(/\s+/g, " "));
+	const name = item.text.replace(/\s+/g, " ");
+	const text = item.status === "completed" ? styleInlineCode(name, "muted", "muted") : styleInlineCode(name, "text");
 	if (options.singleLine) {
 		const aside = options.aside === undefined ? "" : theme.fg("muted", `  ${options.aside}`);
 		// The text gives way so its aside stays beside it.
@@ -262,13 +285,18 @@ export function appendPlanItemLines(
 		options.aside === undefined ? "" : `  ${theme.fg("muted", options.aside)}`,
 	);
 	if (item.detail && item.status !== "completed") {
-		appendWrappedPlanLine(lines, " ".repeat(textColumn), theme.fg("muted", item.detail.replace(/\s+/g, " ")), width);
+		appendWrappedPlanLine(
+			lines,
+			" ".repeat(textColumn),
+			styleInlineCode(item.detail.replace(/\s+/g, " "), "muted"),
+			width,
+		);
 	}
 	if (item.note) {
 		appendWrappedPlanLine(
 			lines,
 			`${" ".repeat(textColumn)}${theme.fg("dim", "↳")} `,
-			theme.fg("dim", item.note),
+			styleInlineCode(item.note, "dim"),
 			width,
 		);
 	}
@@ -297,18 +325,47 @@ export function appendPlanOutcomeLines(
 }
 
 /**
+ * A plan view's summary as Markdown, kept between renders because a frame can
+ * draw the body more than once. It checks what it was rendered from itself: a
+ * theme change does not reach a view that is unmounted or a fullscreen root.
+ */
+export class PlanSummaryView {
+	private summary: string | undefined;
+	private colors: typeof theme.resolvedColors | undefined;
+	private markdown: Markdown | undefined;
+
+	render(summary: string, width: number): readonly string[] {
+		// Each theme has its own colors object.
+		const colors = theme.resolvedColors;
+		if (!this.markdown || this.summary !== summary || this.colors !== colors) {
+			this.summary = summary;
+			this.colors = colors;
+			this.markdown = new Markdown(
+				summary,
+				0,
+				0,
+				getMarkdownTheme(),
+				{ color: (text) => theme.fg("text", text) },
+				{ compactHeadings: true },
+			);
+		}
+		return this.markdown.render(width).lines;
+	}
+}
+
+/**
  * A plan's body, as the plan pane and Plan Details show it: its title and
  * summary, where an execution session runs it, then its checklist under the
  * cards' heading. A draft or ready plan shows every group; execution opens
  * only the group it is on.
  */
-export function renderPlanBody(plan: PlanState, width: number): string[] {
+export function renderPlanBody(plan: PlanState, width: number, summaryView: PlanSummaryView): string[] {
 	if (width <= 0) return [];
 	const lines: string[] = [];
 	appendWrappedPlanLine(lines, "", theme.bold(theme.fg("text", plan.title ?? "Untitled plan")), width);
 	if (plan.summary) {
 		lines.push("");
-		appendWrappedPlanLine(lines, "", theme.fg("muted", plan.summary), width);
+		for (const line of summaryView.render(plan.summary, width)) lines.push(line);
 	}
 	if (plan.phase === "handed_off" && plan.execution) {
 		lines.push("");

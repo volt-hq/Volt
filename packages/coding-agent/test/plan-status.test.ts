@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanState } from "../src/core/planning.ts";
-import { initTheme } from "../src/core/theme/runtime.ts";
+import { initTheme, setTheme } from "../src/core/theme/runtime.ts";
 import {
 	type PlanDetailsAction,
 	PlanDetailsComponent,
@@ -304,6 +304,109 @@ describe("Plan TUI components", () => {
 			expect(text).toContain("Execute Plan & Clear Context");
 			expect(text).toContain("Change Plan");
 			for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+		}
+	});
+
+	it("keeps strip rows and their task counts within the width when items hold code spans", () => {
+		initTheme("dark");
+		const draft: PlanState = {
+			...readyPlan(0),
+			phase: "draft",
+			steps: [
+				{
+					id: "group",
+					text: "Render `renderPlanBody()` and `appendPlanItemLines()` in every view",
+					status: "pending",
+					substeps: [{ id: "task", text: "One task", status: "pending" }],
+				},
+			],
+		};
+		const status = new PlanStatusComponent({ mode: "plan", plan: draft });
+		for (const width of [48, 72, 120]) {
+			const rendered = status.render(width).lines;
+			for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			expect(plain(rendered)).toMatch(/1 Render renderPlanBody\(\) and .* {2}0\/1 task$/m);
+		}
+		expect(plain(status.render(48).lines)).toContain("…  0/1 task");
+	});
+
+	it("renders the summary as Markdown and follows its edits in place", () => {
+		initTheme("dark");
+		const plan = readyPlan(30);
+		plan.summary = [
+			"**Why:** `/plan` output is hard to read.",
+			"",
+			"**Approach**",
+			"- Render the summary with the Markdown component that the transcript already uses for the same text",
+			"",
+			"| Mode | Body |",
+			"| --- | --- |",
+			"| regular | `render()` |",
+			"",
+			"```ts",
+			"const ready = true;",
+			"```",
+		].join("\n");
+		const tall = createDetails(plan, 80);
+		for (const width of [48, 72, 120]) {
+			const rendered = tall.render(width).lines;
+			for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const text = plain(rendered);
+			expect(text).toContain("Why: /plan output is hard to read.");
+			expect(text).toMatch(/^ Approach *\n - Render the summary/m);
+			expect(text).toMatch(/│ regular │ render\(\) │/);
+			expect(text).toContain("const ready = true;");
+			expect(text).not.toContain("**");
+		}
+		expect(plain(tall.render(48).lines)).toMatch(/^ - Render the summary .*\n {3}\S/m);
+
+		const details = createDetails(plan, 24);
+		details.render(80);
+		details.handleInput("\u001b[B");
+		plan.summary = "Edited in place";
+		details.setPlan(plan);
+		const edited = plain(details.render(80).lines);
+		expect(edited).toContain("rows 2–");
+		expect(edited).toContain("Edited in place");
+		delete plan.summary;
+		details.setPlan(plan);
+		expect(plain(details.render(80).lines)).not.toContain("Edited in place");
+	});
+
+	it("recolors the summary when the theme changes in fullscreen or while the view is hidden", async () => {
+		initTheme("dark");
+		const terminal = new VirtualTerminal(80, 24);
+		const details = createDetails(readyPlan(6), 24);
+		const hidden = createDetails(readyPlan(6), 24);
+		const dark = hidden.render(80).lines;
+		details.setFullscreenActive(true);
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		tui.addChild(details);
+		tui.setLayoutRoot(details.getFullscreenLayout());
+		const colorOf = (word: string): number | undefined => {
+			const rows = terminal.getViewport();
+			const row = rows.findIndex((line) => line.includes(word));
+			return terminal.getCellStyle(rows[row]!.indexOf(word), row).foreground;
+		};
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const before = colorOf("Keep planning");
+			expect(before).toBe(colorOf("Plan step 6"));
+
+			setTheme("light");
+			tui.invalidate();
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(colorOf("Keep planning")).not.toBe(before);
+			expect(colorOf("Keep planning")).toBe(colorOf("Plan step 6"));
+
+			const light = hidden.render(80).lines;
+			expect(light).not.toEqual(dark);
+			expect(light).toEqual(createDetails(readyPlan(6), 24).render(80).lines);
+		} finally {
+			tui.stop({ preserveScreen: true });
+			initTheme("dark");
 		}
 	});
 

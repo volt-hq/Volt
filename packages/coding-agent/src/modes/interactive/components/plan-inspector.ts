@@ -17,6 +17,7 @@ import {
 	appendWrappedPlanLine,
 	fitPlanSides,
 	insetPlanLines,
+	PlanSummaryView,
 	renderPlanBadge,
 	renderPlanBody,
 	renderPlanMeta,
@@ -65,6 +66,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 	private readonly onToggleFocus: () => void;
 	private readonly onTextInput: ((data: string) => void) | undefined;
 	private readonly requestRender: () => void;
+	private readonly summaryView = new PlanSummaryView();
 	private readonly bodyScroll: ScrollView;
 	private readonly fullscreenLayout: VStack;
 	private _focused = false;
@@ -261,7 +263,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 	private renderBody(width: number): string[] {
 		const plan = this.planning.plan;
 		return insetPlanLines(width, (inner) => {
-			if (plan) return ["", ...renderPlanBody(plan, inner)];
+			if (plan) return ["", ...renderPlanBody(plan, inner, this.summaryView)];
 			const lines = [""];
 			appendWrappedPlanLine(lines, "", theme.bold(theme.fg("text", "No plan yet")), inner);
 			appendWrappedPlanLine(
