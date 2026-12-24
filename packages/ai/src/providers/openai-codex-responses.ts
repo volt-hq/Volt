@@ -545,10 +545,11 @@ async function* mapCodexEvents(events: AsyncIterable<Record<string, unknown>>): 
 		if (!type) continue;
 
 		if (type === "error") {
-			const code = (event as { code?: string }).code || "";
-			const message = (event as { message?: string }).message || "";
-			throw new CodexApiError(`Codex error: ${message || code || JSON.stringify(event)}`, {
-				code: code || undefined,
+			const top = event as { code?: string; message?: string; error?: CodexErrorBody };
+			const nested = !top.code && !top.message && top.error ? readCodexError(top.error) : undefined;
+			const code = top.code || nested?.code;
+			throw new CodexApiError(nested?.message || `Codex error: ${top.message || code || JSON.stringify(event)}`, {
+				code,
 				payload: event,
 			});
 		}
@@ -1359,36 +1360,41 @@ async function openWebSocketStream(
 
 class UnsupportedPrefixError extends ProviderStreamError {}
 
+/** The `error` object of a refusal, in an HTTP body and in an `error` event alike. */
+interface CodexErrorBody {
+	code?: string;
+	type?: string;
+	message?: string;
+	plan_type?: string;
+	resets_at?: number;
+}
+
+/** The code and message of a refusal. A ChatGPT usage limit gets a friendly message of its own. */
+function readCodexError(err: CodexErrorBody, limited = false): { code?: string; message?: string } {
+	const code = err.code || err.type || undefined;
+	if (!limited && !/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(code ?? "")) {
+		return { code, message: err.message };
+	}
+	const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
+	const mins = err.resets_at ? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000)) : undefined;
+	const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
+	return { code, message: `You have hit your ChatGPT usage limit${plan}.${when}` };
+}
+
 /** Classify a failed SSE response, keeping the friendly ChatGPT usage-limit message. */
 async function parseErrorResponse(response: Response): Promise<ProviderStreamError> {
 	const raw = await response.text();
-	let message = raw || response.statusText || "Request failed";
-	let friendlyMessage: string | undefined;
-	let providerCode: string | undefined;
+	let refusal: ReturnType<typeof readCodexError> = {};
 	let unsupported = false;
 
 	try {
-		const parsed = JSON.parse(raw) as {
-			error?: { code?: string; type?: string; message?: string; plan_type?: string; resets_at?: number };
-		};
+		const parsed = JSON.parse(raw) as { error?: CodexErrorBody };
 		unsupported = unsupportedControl(response.status, parsed, "responses");
-		const err = parsed?.error;
-		if (err) {
-			const code = err.code || err.type || "";
-			providerCode = code || undefined;
-			if (/usage_limit_reached|usage_not_included|rate_limit_exceeded/i.test(code) || response.status === 429) {
-				const plan = err.plan_type ? ` (${err.plan_type.toLowerCase()} plan)` : "";
-				const mins = err.resets_at
-					? Math.max(0, Math.round((err.resets_at * 1000 - Date.now()) / 60000))
-					: undefined;
-				const when = mins !== undefined ? ` Try again in ~${mins} min.` : "";
-				friendlyMessage = `You have hit your ChatGPT usage limit${plan}.${when}`.trim();
-			}
-			message = err.message || friendlyMessage || message;
-		}
+		if (parsed?.error) refusal = readCodexError(parsed.error, response.status === 429);
 	} catch {}
 
-	const error = classifyHttpStatus(response.status, friendlyMessage || message, providerCode);
+	const message = refusal.message || raw || response.statusText || "Request failed";
+	const error = classifyHttpStatus(response.status, message, refusal.code);
 	const retryAfterMs = parseRetryAfterMs(
 		response.headers.get("retry-after-ms") ?? undefined,
 		response.headers.get("retry-after") ?? undefined,
