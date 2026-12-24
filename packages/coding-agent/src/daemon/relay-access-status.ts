@@ -1,4 +1,8 @@
-import type { ControlRelayCredentialStatus, RemoteTransportHealth } from "./control-protocol.ts";
+import type {
+	ControlRelayCredentialStatus,
+	ControlRelayEnvironmentStatus,
+	RemoteTransportHealth,
+} from "./control-protocol.ts";
 
 type RelayAccessState = ControlRelayCredentialStatus["state"];
 
@@ -70,6 +74,22 @@ export function formatRelayAccessStatus(
 	}
 	const guidance = RELAY_ACCESS_GUIDANCE[state];
 	return { summary: `${RELAY_ACCESS_LABELS[state]}${timing}`, ...(guidance === undefined ? {} : { guidance }) };
+}
+
+/** How this computer gets to the relay environment `remote.relay` names; undefined when there is no move to make. */
+export function formatRelayEnvironmentGuidance({
+	inUse,
+	setting,
+	move,
+}: ControlRelayEnvironmentStatus): string | undefined {
+	switch (move) {
+		case undefined:
+			return undefined;
+		case "restart":
+			return `\`remote.relay\` is \`${setting}\`, but the running daemon still uses ${inUse}. Run \`volt daemon restart\`, then pair a phone.`;
+		case "reset":
+			return `\`remote.relay\` is \`${setting}\`, but this computer has relay credentials for ${inUse} and stays there. To move it, keep \`remote.relay\` at \`${setting}\`, run \`volt remote credential revoke\`, run \`volt daemon restart\`, and pair again. Phones that use relay access must scan a new code.`;
+	}
 }
 
 function formatCheckDelay(ms: number): string {

@@ -599,6 +599,8 @@ function finishToolCall(
 
 When identity arrives late, include the newly known `id` / `name` on the next `toolcall_delta`; the normalizer patches the block without provider-side mutation.
 
+Pass a tool call's `id` as the provider sent it, or leave it out when there is none; do not make one up. Volt keeps an ID that is new in the conversation exactly as sent, and gives the call a fresh one when the ID is missing, empty, or already used by another call. The runner does this for every provider made with `createProviderStream`. A provider that pushes fragments into an `AssistantStreamNormalizer` itself must send IDs that are unique in the conversation.
+
 ### Usage and Cost
 
 Report raw usage with `sink.usage(raw)` whenever the provider sends it. The runner maps it with your `mapUsage` hook and folds the result into subsequent snapshots. `calculateCost` derives a new cost from the token counts and the model's price table, records the table's `priceVersion`, and never modifies its input. When the price table has `tiers`, it charges the whole request at the highest tier that the input tokens, cache reads and writes included, are above:

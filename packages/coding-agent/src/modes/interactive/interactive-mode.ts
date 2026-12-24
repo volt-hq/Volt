@@ -104,8 +104,10 @@ import {
 } from "../../client/intent-command.ts";
 import {
 	findReviewEngine,
+	modelFieldOptions,
 	type ReviewEngineStart,
 	reviewEngineInput,
+	reviewEngineModelFields,
 	reviewEngineParameterNames,
 	reviewEngineWord,
 	reviewEngineWords,
@@ -194,6 +196,7 @@ import { DynamicBorder } from "./components/dynamic-border.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
+import { FittedDialog } from "./components/fitted-dialog.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
@@ -213,6 +216,7 @@ import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/
 import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
 import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
+import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
@@ -615,6 +619,8 @@ export class InteractiveMode {
 	private planInspector: PlanInspectorComponent;
 	private mainView: ResponsivePlanLayoutComponent;
 	private planPaneReturnFocus: Component | undefined;
+	/** Whether the editor's border says that the plan panel has no row: until the next key, a row, or the panel closes. */
+	private planHasNoRoom = false;
 	private planPaneInputUnsubscribe: (() => void) | undefined;
 	private globalInputUnsubscribe: (() => void) | undefined;
 	private readyPlanFocusKey: string | undefined;
@@ -912,6 +918,15 @@ export class InteractiveMode {
 			onReturnFocus: () => this.focusConversation(),
 			onToggleFocus: () => this.togglePlanPaneFocus(),
 			onTextInput: (data) => this.composeFromPlanChooser(data),
+			onHidden: (hidden) => {
+				if (!hidden) {
+					this.setPlanHasNoRoom(false);
+					return;
+				}
+				// Under an overlay the panel is only where the keys return to, so there is nothing to explain.
+				if (this.planInspector.focused) this.setPlanHasNoRoom(true);
+				this.focusConversation(true);
+			},
 			requestRender: () => this.ui.requestRender(),
 		});
 		this.footer = new FooterComponent(
@@ -960,28 +975,15 @@ export class InteractiveMode {
 		this.mainView = new ResponsivePlanLayoutComponent({
 			planning: this.planning(),
 			transcript: this.chatContainer,
-			controlComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
-			compactComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.planStatusContainer,
-				this.planDetailsContainer,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
+			abovePlan: [this.pendingMessagesContainer, this.statusContainer, this.widgetContainerAbove],
+			compactPlan: [this.planStatusContainer, this.planDetailsContainer],
+			belowPlan: [this.editorContainer, this.widgetContainerBelow],
 			fullscreenConversation: this.fullscreenConversationRoot,
 			inspector: this.planInspector,
 			footer: this.footerContainer,
 			getTerminalColumns: () => this.ui.terminal.columns,
 			getTerminalRows: () => this.ui.terminal.rows,
-			onSplitChange: (split, preserveScrollback) => this.handlePlanSplitChange(split, preserveScrollback),
+			onSplitChange: (split) => this.handlePlanSplitChange(split),
 		});
 		this.conversationView = {
 			regularComponents: [this.mainView],
@@ -1245,6 +1247,11 @@ export class InteractiveMode {
 				onboarding,
 				expanded: this.getStartupExpansionState(),
 				getTerminalRows: () => this.ui.terminal.rows,
+				requestRender: () => this.ui.requestRender(),
+				shouldAnimate: () =>
+					this.activeView === this.conversationView &&
+					this.chatContainer.children.length === 0 &&
+					!this.chatContainer.hasScrollback,
 			});
 
 			// Setup UI layout
@@ -2113,6 +2120,23 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Ask what opening a conversation waits on, drawn even during a move: a
+	 * move holds rendering until its conversation shows, and a question asked
+	 * meanwhile must be seen.
+	 */
+	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
+		const suspension = this.sessionRenderSuspension;
+		this.sessionRenderSuspension = undefined;
+		suspension?.release();
+		try {
+			return await ask();
+		} finally {
+			// Still moving: rendering waits for the conversation again.
+			if (this.store.moving !== undefined) this.holdRendering();
+		}
+	}
+
+	/**
 	 * The conversation's directory is sensitive and no workspace holds it
 	 * (D17): yes registers it shared with paired devices, no registers it
 	 * local to this host; dismissing it opens nothing.
@@ -2121,9 +2145,11 @@ export class InteractiveMode {
 		const local = "No, register it for this computer only";
 		const shared = "Yes, register it for paired devices too";
 		// The safe answer comes first, so a keystroke meant for the editor cannot share the directory.
-		const answer = await this.showExtensionSelector(
-			`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
-			[local, shared],
+		const answer = await this.drawWhileAsking(() =>
+			this.showExtensionSelector(
+				`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
+				[local, shared],
+			),
 		);
 		return answer === shared ? "shared" : answer === local ? "local" : undefined;
 	}
@@ -2131,23 +2157,15 @@ export class InteractiveMode {
 	/**
 	 * A question the host opening the conversation asks before it is open: its
 	 * project trust prompt, or a `project_trust` hook's dialog (P7-8b). It
-	 * shows even while the TUI waits for the conversation a move leads to
-	 * (which holds rendering until that conversation shows), and it can show
-	 * while the user types, so keys typed as a choice appears do not answer
-	 * its selector: letters do not move the selection, and nothing but
+	 * can show while the user types, so keys typed as a choice appears do not
+	 * answer its selector: letters do not move the selection, and nothing but
 	 * cancelling counts for its first moment (a confirmation puts "No" first,
 	 * and the trust prompt lists its untrusting answers first itself).
 	 */
-	private async askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
-		try {
-			return await answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal);
-		} finally {
-			// Still moving: rendering waits for the conversation again.
-			if (this.store.moving !== undefined) this.holdRendering();
-		}
+	private askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
+		return this.drawWhileAsking(() =>
+			answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal),
+		);
 	}
 
 	/** An extension asked to shut down: at once when the conversation is idle, else once it settles. */
@@ -2241,6 +2259,12 @@ export class InteractiveMode {
 	/** The plan state of the conversation the TUI shows, as its client fold holds it. */
 	private planning(): PlanningState {
 		return this.store.state.planning ?? DEFAULT_PLANNING_STATE;
+	}
+
+	/** Whether selecting a mode, which drops any goal, drops one that is not complete. A goal is only ever in Build mode. */
+	private hasGoalToDrop(): boolean {
+		const { goal } = this.planning();
+		return goal !== undefined && goal.status !== "complete";
 	}
 
 	/**
@@ -3015,7 +3039,12 @@ export class InteractiveMode {
 								onError: (message) => this.showError(message),
 							}),
 						});
-			this.activateView(this.createDedicatedView(component), component);
+			this.activateView(
+				component instanceof HostDialogComponent
+					? this.createQuestionView(component)
+					: this.createDedicatedView(component),
+				component,
+			);
 		});
 	}
 
@@ -3213,7 +3242,7 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createDedicatedView(this.extensionSelector), this.extensionSelector);
+			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
 		});
 	}
 
@@ -3630,6 +3659,7 @@ export class InteractiveMode {
 	private setupPlanPaneInputRouting(): void {
 		this.planPaneInputUnsubscribe?.();
 		this.planPaneInputUnsubscribe = this.ui.addInputListener((data) => {
+			if (this.planHasNoRoom && !isKeyRelease(data)) this.setPlanHasNoRoom(false);
 			if (
 				isKeyRelease(data) ||
 				this.activeView !== this.conversationView ||
@@ -3746,10 +3776,18 @@ export class InteractiveMode {
 				const mode = text === "/plan" ? "plan" : "build";
 				try {
 					await this.clientConnected.promise;
+					await this.store.settled();
 					const unchanged = this.planning().mode === mode;
+					const dropsGoal = this.hasGoalToDrop();
 					// The plan UI follows the mode as the client fold applies it; the transcript marks the switch.
-					await this.store.client.intent("set_agent_mode", { mode });
-					if (unchanged) this.showStatus(mode === "plan" ? "Already in Plan mode" : "Already in Build mode");
+					// The position keeps a change that waits behind another on the branch it was asked for.
+					await this.store.client.intent(
+						"set_agent_mode",
+						{ mode },
+						{ expectedOrdinal: this.store.state.ordinal },
+					);
+					if (dropsGoal) this.showStatus(unchanged ? "Goal dropped; already in Build mode" : "Goal dropped");
+					else if (unchanged) this.showStatus(mode === "plan" ? "Already in Plan mode" : "Already in Build mode");
 				} catch (error: unknown) {
 					this.showError(error instanceof Error ? error.message : String(error));
 				}
@@ -4839,9 +4877,17 @@ export class InteractiveMode {
 				agentMode: planning.mode,
 				planReady: planning.plan?.phase === "ready",
 				planChooserFocused: focused !== null && (focused === this.planInspector || focused === this.planDetails),
+				planHasNoRoom: this.planHasNoRoom,
 			}),
 		);
 		this.ui.requestRender();
+	}
+
+	/** Every frame that shows the plan panel calls this, so an unchanged value must not request another. */
+	private setPlanHasNoRoom(planHasNoRoom: boolean): void {
+		if (this.planHasNoRoom === planHasNoRoom) return;
+		this.planHasNoRoom = planHasNoRoom;
+		this.updateEditorBorderColor();
 	}
 
 	/** Stop what the interrupt key stops now; a stopped run's queued input comes back into the editor. */
@@ -4851,8 +4897,11 @@ export class InteractiveMode {
 
 	private async toggleAgentMode(): Promise<void> {
 		await this.clientConnected.promise;
+		await this.store.settled();
+		const dropsGoal = this.hasGoalToDrop();
 		// The transcript marks the switch once the client fold applies it.
 		await this.input.toggleAgentMode();
+		if (dropsGoal) this.showStatus("Goal dropped");
 	}
 
 	private handlePlanningStateChanged(planning: PlanningState): void {
@@ -5047,10 +5096,8 @@ export class InteractiveMode {
 		else if (this.planning().plan) this.showPlanDetails();
 	}
 
-	private handlePlanSplitChange(split: boolean, preserveScrollback: boolean): void {
-		if (preserveScrollback && this.renderer instanceof TuiMainScreen) {
-			this.renderer.resetViewportOnNextRender();
-		}
+	private handlePlanSplitChange(split: boolean): void {
+		if (this.renderer instanceof TuiMainScreen) this.renderer.resetViewportOnNextRender();
 		this.planInspector.setFullscreenActive(split && this.ui.mode === "fullscreen");
 		if (split) {
 			const hadPlanDetails = this.planDetails !== undefined;
@@ -5066,6 +5113,7 @@ export class InteractiveMode {
 		}
 		this.fullscreenTranscript.setPrimary(true);
 		this.focusConversation(true);
+		if (this.planHasNoRoom) this.setPlanHasNoRoom(false);
 		if (this.planning().plan?.phase === "ready" && !this.planDetails && this.activeView === this.conversationView) {
 			this.showPlanDetails();
 		}
@@ -5119,13 +5167,17 @@ export class InteractiveMode {
 		try {
 			const revision = { planId: plan.id, expectedRevision: plan.revision };
 			if (action === "change") {
-				await this.store.client.intent("plan_change", revision);
+				await this.store.client.intent("plan_change", revision, { expectedOrdinal: this.store.state.ordinal });
 				this.closePlanDetails();
 				this.showStatus("Describe the changes you want in the normal composer");
 				return;
 			}
 			this.closePlanDetails();
-			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
+			const accepted = await this.store.client.intent(
+				"plan_execute",
+				{ ...revision, strategy: action },
+				{ expectedOrdinal: this.store.state.ordinal },
+			);
 			// A plan executed in a new session moves the TUI there: the status shows in it.
 			if (accepted.conversation !== undefined) await this.store.showing(accepted.conversation);
 			this.showStatus(
@@ -5356,6 +5408,18 @@ export class InteractiveMode {
 		};
 	}
 
+	/**
+	 * The view of a question. In fullscreen mode one taller than the terminal shows its answers first and scrolls,
+	 * and any key it receives brings the answers back. In regular mode its start is in the terminal's scrollback.
+	 */
+	private createQuestionView(question: ExtensionSelectorComponent | HostDialogComponent): ActiveViewDescriptor {
+		const fullscreenRoot = new QuestionView(
+			question instanceof ExtensionSelectorComponent ? new FittedDialog(question, this.ui) : question,
+		);
+		question.onInput = () => fullscreenRoot.showAnswers();
+		return { regularComponents: [question], fullscreenRoot };
+	}
+
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			// The transcript's rows, not the view that shows, go to the main screen one at a time.
@@ -5497,6 +5561,13 @@ export class InteractiveMode {
 			this.fullscreenTranscript.setPrimary(focus !== this.planInspector && this.planDetails === undefined);
 		}
 		this.ui.setFocus(focus);
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			if (view === this.conversationView) {
+				this.builtInHeader.startAnimation();
+			} else {
+				this.builtInHeader.stopAnimation();
+			}
+		}
 		this.ui.requestRender(forceRender);
 	}
 
@@ -6206,7 +6277,7 @@ export class InteractiveMode {
 				},
 				initialSearchInput,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6276,7 +6347,7 @@ export class InteractiveMode {
 					},
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6316,7 +6387,7 @@ export class InteractiveMode {
 				},
 				initialSelectedId,
 			);
-			return { component: selector, focus: selector.getMessageList() };
+			return { component: new FittedDialog(selector, this.ui), focus: selector.getMessageList() };
 		});
 	}
 
@@ -6516,7 +6587,7 @@ export class InteractiveMode {
 				},
 				current,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6613,7 +6684,7 @@ export class InteractiveMode {
 					this.showLoginAuthTypeSelector();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6659,7 +6730,7 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -7861,20 +7932,18 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The review's options in one form, from the grammar's declaration, starting at the `remembered` values, with
-	 * `extraFields` (such as the review models) after them: the review's input and every value the form answered.
-	 * Undefined when it is cancelled.
+	 * The review's options in one form of `fields`: the review's input, read by the grammar's declaration, and every
+	 * value the form answered. Undefined when it is cancelled.
 	 */
 	private async promptForReviewOptions(
 		command: IntentCommand,
-		remembered: Readonly<Record<string, IntentCommandValue>>,
-		extraFields: readonly UiNodeFormField[] = [],
+		fields: UiNodeFormField[],
 	): Promise<{ input: IntentCommandInput; values: Readonly<Record<string, IntentCommandValue>> } | undefined> {
 		const response = await this.showHostRequestDialog(
 			{
 				kind: "form",
 				title: "Review options (Enter starts the review)",
-				fields: [...intentCommandForm(command, remembered), ...extraFields],
+				fields,
 			},
 			{},
 		);
@@ -7895,19 +7964,12 @@ export class InteractiveMode {
 		} catch {
 			return undefined;
 		}
-		const references = models.map((model) => `${model.provider}/${model.id}`);
 		const current: ReviewModels = {
 			reviewModel: settings.reviewModel ?? null,
 			reviewVerifierModel: settings.reviewVerifierModel ?? null,
 		};
-		const options = (fallback: { value: string; label: string }, selected: string | null) => [
-			fallback,
-			// A setting that names a model the host no longer has stays, so the form does not change it unasked.
-			...(selected !== null && !references.includes(selected)
-				? [{ value: selected, label: `${selected} (unavailable)` }]
-				: []),
-			...references.map((value) => ({ value })),
-		];
+		const options = (fallback: { value: string; label: string }, selected: string | null) =>
+			modelFieldOptions(models, selected === null ? [] : [selected], (value) => `${value} (unavailable)`, fallback);
 		return {
 			current,
 			fields: [
@@ -7932,6 +7994,22 @@ export class InteractiveMode {
 				},
 			],
 		};
+	}
+
+	/**
+	 * `fields` with the options `engine` marks as models listing the host's models, which are read only for such an
+	 * engine. The options stay text when the host cannot say.
+	 */
+	private async withEngineModels(fields: UiNodeFormField[], engine: RpcReviewEngine): Promise<UiNodeFormField[]> {
+		const marked = Object.values(engine.parameters?.properties ?? {}).some(
+			(setting) => "format" in setting && setting.format === "model",
+		);
+		if (!marked) return fields;
+		try {
+			return reviewEngineModelFields(fields, engine, (await this.store.client.query("models")).models);
+		} catch {
+			return fields;
+		}
 	}
 
 	/**
@@ -8136,10 +8214,12 @@ export class InteractiveMode {
 			// The form opens with what the launcher last started this engine with; the built-in review adds its models.
 			const engineKey = chosen === STANDARD_ENGINE_WORD ? STANDARD_ENGINE_WORD : chosen.id;
 			const models = chosen === STANDARD_ENGINE_WORD ? await this.reviewModelFields() : undefined;
+			const fields = intentCommandForm(command, this.settingsManager.getReviewLastOptions(engineKey));
 			const answered = await this.promptForReviewOptions(
 				command,
-				this.settingsManager.getReviewLastOptions(engineKey),
-				models?.fields,
+				chosen === STANDARD_ENGINE_WORD
+					? [...fields, ...(models?.fields ?? [])]
+					: await this.withEngineModels(fields, chosen),
 			);
 			if (answered === undefined) {
 				this.showStatus("Review cancelled");
@@ -8326,6 +8406,9 @@ export class InteractiveMode {
 		}
 		this.loading = undefined;
 		this.loadingScreen.stop();
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			this.builtInHeader.stopAnimation();
+		}
 		this.globalInputUnsubscribe?.();
 		this.globalInputUnsubscribe = undefined;
 		this.planPaneInputUnsubscribe?.();

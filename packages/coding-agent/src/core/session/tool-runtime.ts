@@ -38,7 +38,7 @@ import {
 	type ToolOperationResolver,
 } from "../operation-authorization.ts";
 import type { Personality } from "../personality.ts";
-import { formatPlanPolicy, type PlanningState } from "../planning.ts";
+import { formatPlanPolicy, type PlanningState, type ProviderMode, providerMode } from "../planning.ts";
 import type { ResourceLoader } from "../resource-loader.ts";
 import { isReviewableTool } from "../review-tool-policy.ts";
 import type { SessionManager } from "../session-manager.ts";
@@ -52,6 +52,7 @@ import {
 	invariantSystemPrompt,
 	toolGuidance,
 } from "../system-prompt.ts";
+import { createUpdateGoalToolDefinition, type GoalToolController } from "../tools/goal.ts";
 import {
 	type BashScratchDirectories,
 	BRAVE_SEARCH_AUTH_PROVIDER,
@@ -196,8 +197,8 @@ export interface SessionToolRuntimeHost {
 	scratch(): BashScratchDirectories | undefined;
 	/** Aborted when the session loses its log; in-flight extension tools are abandoned on it. */
 	readonly lostSignal: AbortSignal;
-	/** The session, which the planning tools drive. */
-	readonly planningController: PlanningToolController;
+	/** The session, which the planning tools and `update_goal` drive. */
+	readonly planningController: PlanningToolController & GoalToolController;
 	/**
 	 * The conversation's live state, where MCP authorization flows and the
 	 * request_user_input tool's questions wait for the user.
@@ -692,28 +693,36 @@ export class SessionToolRuntime {
 		if (!this.planningRuntimeInitialized) {
 			return;
 		}
-		const planningState = this.host.planningState();
-		const effective = [
-			...new Set(
-				planningState.mode === "plan"
-					? this.planToolNames()
-					: planningState.plan?.phase === "active"
-						? [...this.requestedBuildToolNames, "update_plan_progress", "request_replan"]
-						: [...this.requestedBuildToolNames],
-			),
-		];
-		const availableEffective = effective.filter(
-			(name) => this.toolRegistry.has(name) && this.isToolAvailableToCurrentModel(name),
-		);
+		const effective = this.modeToolNames(providerMode(this.host.planningState()));
 		const active = this.getActiveToolNames();
 		if (
 			this.effectiveToolRegistry !== this.toolRegistry ||
-			active.length !== availableEffective.length ||
-			active.some((name, index) => name !== availableEffective[index])
+			active.length !== effective.length ||
+			active.some((name, index) => name !== effective[index])
 		) {
 			this.setEffectiveToolsByName(effective);
 		}
 		this.applyTrustedPlanningInstructions();
+	}
+
+	/**
+	 * The available tools a mode's requests offer, in activation order. The active tools and the provider catalog's
+	 * selections both come from here, because a cached prompt prefix holds only while the two are equal.
+	 */
+	private modeToolNames(mode: ProviderMode): string[] {
+		if (mode === "plan") return this.planToolNames();
+		const build = this.requestedBuildToolNames.filter(
+			(name) => this.toolRegistry.has(name) && this.isToolAvailableToCurrentModel(name),
+		);
+		switch (mode) {
+			case "build":
+				return build;
+			case "approved":
+				return [...build, "update_plan_progress", "request_replan"];
+			case "goal":
+				// Nobody answers while a goal runs.
+				return [...build.filter((name) => name !== "request_user_input"), "update_goal"];
+		}
 	}
 
 	/**
@@ -743,13 +752,14 @@ export class SessionToolRuntime {
 	providerCatalog() {
 		if (!this.planningRuntimeInitialized || this.baseToolsOverride || this.subagentToolManager?.isSubagentRuntime?.())
 			return undefined;
-		const build = this.requestedBuildToolNames.filter(
-			(name) => this.toolRegistry.has(name) && this.isToolAvailableToCurrentModel(name),
-		);
-		const plan = this.planToolNames();
-		const approved = [...build, "update_plan_progress", "request_replan"];
+		const selections: Record<ProviderMode, string[]> = {
+			build: this.modeToolNames("build"),
+			plan: this.modeToolNames("plan"),
+			approved: this.modeToolNames("approved"),
+			goal: this.modeToolNames("goal"),
+		};
 		const tools: Tool[] = [];
-		for (const name of new Set([...approved, ...plan])) {
+		for (const name of new Set([...selections.approved, ...selections.plan, ...selections.goal])) {
 			const tool = this.toolRegistry.get(name);
 			if (
 				!tool ||
@@ -760,7 +770,7 @@ export class SessionToolRuntime {
 				return undefined;
 			tools.push({ name, description: tool.description, parameters: copySchema(tool.parameters) });
 		}
-		return { tools, selections: { build, plan, approved } };
+		return { tools, selections };
 	}
 
 	/** Start the MCP servers and restore their direct tools before Build mode runs unrestricted. */
@@ -817,11 +827,10 @@ export class SessionToolRuntime {
 	}
 
 	composeSystemPrompt(systemPrompt: string): string {
-		const planningState = this.host.planningState();
 		const scratchWrites =
 			this.host.scratch() !== undefined &&
 			["write", "edit"].some((name) => this.isToolActive(name) && this.isTrustedBuiltin(name));
-		const policy = formatPlanPolicy(planningState.mode, planningState.plan?.phase, scratchWrites);
+		const policy = formatPlanPolicy(providerMode(this.host.planningState()), scratchWrites);
 		return [this.withDiscussionPolicy(systemPrompt), policy].filter(Boolean).join("\n\n");
 	}
 
@@ -841,8 +850,7 @@ export class SessionToolRuntime {
 	}
 
 	/** Only trusted built-in guidance belongs in these privileged updates. */
-	providerInstructions(mode: "build" | "plan" | "approved", names: string[]): string {
-		const plan = mode === "plan";
+	providerInstructions(mode: ProviderMode, names: string[]): string {
 		const sections = [
 			`[VOLT HOST MODE: ${mode}] This replaces earlier mode, plan policy and tool availability instructions. Only these tools are available: ${names.join(", ") || "none"}.`,
 		];
@@ -853,13 +861,13 @@ export class SessionToolRuntime {
 		if (names.includes("run_code")) {
 			const { lines, shell } = runCodeBindings({
 				activeTools: this.codeModeActiveTools(names),
-				grantProfile: plan ? RESEARCH_OPERATION_GRANT_PROFILE : undefined,
+				grantProfile: mode === "plan" ? RESEARCH_OPERATION_GRANT_PROFILE : undefined,
 				mcpTools: [],
 			});
 			sections.push(["Current run_code bindings:", ...lines, shell].filter(Boolean).join("\n"));
 		}
 		const scratch = this.host.scratch() !== undefined && names.some((name) => name === "write" || name === "edit");
-		sections.push(formatPlanPolicy(plan ? "plan" : "build", mode === "approved" ? "active" : undefined, scratch));
+		sections.push(formatPlanPolicy(mode, scratch));
 		return sections.filter(Boolean).join("\n\n");
 	}
 
@@ -1387,7 +1395,10 @@ export class SessionToolRuntime {
 			Object.entries(baseToolDefinitions).map(([name, tool]) => [name, tool as ToolDefinition<any, any>]),
 		);
 		this.trustedHostToolNames = new Set(this.baseToolsOverride ? [] : Object.keys(baseToolDefinitions));
-		for (const definition of createPlanningToolDefinitions(this.host.planningController)) {
+		for (const definition of [
+			...createPlanningToolDefinitions(this.host.planningController),
+			createUpdateGoalToolDefinition(this.host.planningController),
+		]) {
 			this.baseToolDefinitions.set(definition.name, definition as ToolDefinition<any, any>);
 			this.trustedHostToolNames.add(definition.name);
 		}

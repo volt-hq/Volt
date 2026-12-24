@@ -209,6 +209,7 @@ export default function swarmReview(volt: ExtensionAPI) {
 					title: "Worker model",
 					description:
 						"The model the reviewers use (provider/id, or a bare id); the extension's setting by default.",
+					format: "model",
 					minLength: 1,
 					maxLength: 200,
 				},
@@ -222,6 +223,7 @@ export default function swarmReview(volt: ExtensionAPI) {
 					title: "Verifier model",
 					description:
 						"The model the verifiers use (provider/id, or a bare id); the extension's setting by default.",
+					format: "model",
 					minLength: 1,
 					maxLength: 200,
 				},

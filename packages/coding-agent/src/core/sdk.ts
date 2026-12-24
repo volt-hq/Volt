@@ -20,6 +20,7 @@ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefi
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import { formatGoalList, isCheckpointOfObjective } from "./goal.ts";
 import { accountInference, type InferenceAccounting } from "./inference-accounting.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { McpAuditLogger } from "./mcp/audit.ts";
@@ -40,6 +41,7 @@ import {
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	PLAN_EXECUTION_CUSTOM_TYPE,
 	type PlanningState,
+	planningStateNeedsCheckpoint,
 } from "./planning.ts";
 import { mergeProviderAttributionHeaders } from "./provider-attribution.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
@@ -75,7 +77,28 @@ function hasCanonicalPlanningMessage(
 	planning: PlanningState,
 	checkpoint: string,
 ): boolean {
-	const plan = planning.plan;
+	const { plan, goal } = planning;
+	if (goal) {
+		// A goal has no revision, and its list may go back to an earlier state, so only the newest message with a list
+		// counts: a checkpoint, or the result of an update_goal call that was not refused.
+		const newestCheckpoint = messages.findLast(
+			(message) => message.role === "custom" && message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE,
+		);
+		const given = newestCheckpoint?.role === "custom" ? newestCheckpoint.content : undefined;
+		if (typeof given !== "string") return false;
+		const newest = messages.findLast(
+			(message) =>
+				message === newestCheckpoint ||
+				(message.role === "toolResult" && message.toolName === "update_goal" && !message.isError),
+		);
+		if (newest?.role !== "toolResult") return given === checkpoint;
+		// The result starts with the list, and the objective has to be in the checkpoint before it.
+		return (
+			newest.content[0]?.type === "text" &&
+			newest.content[0].text === formatGoalList(goal) &&
+			isCheckpointOfObjective(given, goal.objective)
+		);
+	}
 	if (!plan) return true;
 	return messages.some((message) => {
 		if (
@@ -88,10 +111,6 @@ function hasCanonicalPlanningMessage(
 		const details = message.details as { plan?: { id?: unknown; revision?: unknown } } | undefined;
 		return details?.plan?.id === plan.id && details.plan.revision === plan.revision;
 	});
-}
-
-function planningStateNeedsCheckpoint(planning: PlanningState): boolean {
-	return planning.plan !== null && (planning.mode === "plan" || planning.plan.phase === "active");
 }
 
 export interface CreateAgentSessionOptions {
@@ -451,8 +470,9 @@ async function createAgentSessionWithTrackedResources(
 	// seeded handoff owns its Fast policy, even when off is implicit in the log.
 	const freshSession = sessionManager.getOrdinal() === 0;
 	let planning = branchPlanningState(sessionManager.getConversationState().planning);
-	if (options.agentMode !== undefined && planning.mode !== options.agentMode) {
-		await sessionManager.logWriter.appendPlanningState({ ...planning, mode: options.agentMode });
+	if (options.agentMode !== undefined && (planning.mode !== options.agentMode || planning.goal)) {
+		// Selecting a mode drops the goal, as `setAgentMode` does.
+		await sessionManager.logWriter.appendPlanningState({ mode: options.agentMode, plan: planning.plan });
 		planning = branchPlanningState(sessionManager.getConversationState().planning);
 	}
 	if (options.sessionStartEvent?.reason !== "new" && planningStateNeedsCheckpoint(planning)) {
@@ -772,6 +792,7 @@ async function createAgentSessionWithTrackedResources(
 		...(options.worktreeDaemon === undefined ? {} : { worktreeDaemon: options.worktreeDaemon }),
 		mcpManager,
 		mcpManagerFactory: options.disableMcp || suppliedMcpManager ? undefined : createDefaultMcpManager,
+		createSession: createAgentSession,
 	});
 	untransferredFinalizers.length = 0;
 	return {

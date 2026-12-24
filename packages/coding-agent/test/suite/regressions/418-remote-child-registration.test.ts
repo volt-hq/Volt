@@ -87,8 +87,10 @@ describe("#418 explicit current-directory registration", () => {
 						// Mirror the daemon's name-based upsert: accidentally choosing a
 						// parent's name would overwrite its path and fail preservation checks.
 						const existing = status.workspaces.find((workspace) => workspace.name === request.name);
-						if (existing) existing.path = request.path;
-						else status.workspaces.push({ name: request.name, path: request.path });
+						if (existing) {
+							existing.path = request.path;
+							delete existing.localOnly;
+						} else status.workspaces.push({ name: request.name, path: request.path });
 						connection.send({ type: "ok", id: request.id });
 					} else {
 						connection.send({ type: "error", id: request.id, code: "unexpected", message: request.type });
@@ -138,6 +140,14 @@ describe("#418 explicit current-directory registration", () => {
 		await expect(backend.registerCurrentWorkspace(child)).resolves.toEqual({ name: existing.name, path: child });
 		expect(status.workspaces).toEqual([parent, existing]);
 		expect(requests.some((request) => request.type === "workspace_register")).toBe(false);
+	});
+
+	it("shares a local-only registration under the name it has", async () => {
+		status.workspaces.push({ name: "custom-child", path: child, localOnly: true });
+		const shared = { name: "custom-child", path: child };
+		await expect(backend.registerCurrentWorkspace(child)).resolves.toEqual(shared);
+		expect(status.workspaces).toEqual([parent, shared]);
+		expect(requests.filter((request) => request.type === "workspace_register")).toMatchObject([shared]);
 	});
 
 	it("canonicalizes symlinks and makes repeat registration a no-op", async () => {

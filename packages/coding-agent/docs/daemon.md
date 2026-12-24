@@ -63,6 +63,26 @@ volt remote worktree diff <id> [--workspace <name>]
 `live`, or `retiring`), whether a TUI or a phone opened it, its workspace and
 sessions, its attached clients, and its log.
 
+Without `--name`, `volt remote workspace add` uses the folder's name, with a
+numeric suffix such as `api-2` when another workspace has that name. A folder
+that is already registered keeps the name it has. A managed worktree or a folder
+in it is refused, with or without `--name`: use its parent workspace.
+
+With `--name`, a name that belongs to another folder is refused; choose another
+name, or remove the workspace that has it first. If that folder is gone, for
+example because you moved the repository, `--name` moves the name to the new
+folder and keeps its worktree records. Without `--name`, the name of a folder
+that is gone still counts as taken, so give a moved repository its name with
+`--name`.
+
+Without `--workspace`, `volt remote pair` uses the registered workspace that
+contains the current folder. If there is none, it registers the folder first and
+chooses the name as `volt remote workspace add` does without `--name`. The name
+of a folder that is gone counts as taken here too, so give a moved repository its
+name back with `volt remote workspace add --name` before you pair. In a managed
+worktree that no registered workspace contains, `pair` is refused: pass the
+parent workspace with `--workspace`.
+
 `volt remote host` is gone; running it prints a pointer to `volt daemon
 start`. Phone transport requires a Node.js npm install or source checkout with
 the exact required `@hansjm10/volt-iroh` wrapper and its optional selected
@@ -285,8 +305,8 @@ Each worker watches the global and project `settings.json`, `auth.json`, and
 `/login` in another terminal, reaches the conversations of every live worker:
 their settings reload (extensions see `settings_changed`) and their
 credentials and model lists refresh. The daemon reads `remote.denyTools`,
-`remote.lanDiscovery` and `remote.pullRequestDiscovery` from the global
-settings when it starts.
+`remote.lanDiscovery`, `remote.pullRequestDiscovery` and `remote.relay` from
+the global settings when it starts.
 
 ### Crashes, restarts, and stopping
 
@@ -590,7 +610,9 @@ identity, workspaces, worktrees, conversations, and existing device permissions.
 **Paired devices**.
 
 After reset, choose the new phone's access level and workspace, then scan the
-fresh pairing QR and verify its details. No daemon restart is needed. If the
+fresh pairing QR and verify its details. No daemon restart is needed, unless
+[`remote.relay`](settings.md#remote-access-daemon) moves the computer to another
+relay environment: then run `volt daemon restart` before you pair. If the
 broker is unavailable, the reset remains pending: retry it when online. Until it
 succeeds, new pairing codes pair phones for direct connections only. On the CLI,
 the equivalent is `volt remote credential revoke`, followed by `volt remote pair`
@@ -696,6 +718,15 @@ that session, then start the review. Changed identities or moved heads fail
 explicitly: select and prepare a new review instead of retargeting an existing
 one. Successful checkouts remain after cancellation or later configuration
 failure, available for retry or explicit worktree removal.
+
+Once preparation is done, the worktree a review was started from is no longer
+held for that review: later lookups use the workspace's repository and the
+remote recorded for the review. Cleanup may take that worktree once nothing
+uses it. This includes a worktree the review itself ran in, once the review has
+opened and its conversation is closed; resuming the review then restores the
+checkout. Removal is where the two differ: removing a worktree a review was
+only started from does not affect the review, while removing the worktree a
+review runs in ends that review's checkout.
 
 General, findings handoffs and finding discussions inherit the same checkout.
 Ordinary discussion/fix prompts may edit it; resume never undoes those edits.
@@ -853,6 +884,10 @@ Cleanup policies live in `state.json` under `settings.worktreeCleanup`:
   are retained. Automatic cleanup never forces deletion or deletes branches.
   Each result is one audit log entry, `worktree_retention_removed` or
   `worktree_retention_skipped`. A skip's reason is in `details.reason`.
+  `volt remote worktree list` shows each kept checkout's last skip reason
+  since the daemon started, with an explanation; `--json` gives its code as
+  `cleanupSkipped`. The reason stays until cleanup next tries that checkout.
+  `busy` appears only with `--json`.
 - `pruneOnStart` (default `true`): reconcile worktree records and checkouts
   during daemon startup, retaining archived records and their session bindings.
 - `regenerableIgnored`: gitignore-style patterns for ignored content that can

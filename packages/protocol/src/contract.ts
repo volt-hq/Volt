@@ -52,6 +52,7 @@ import {
 	ControlKeepAwakeStatusSchema,
 	ControlRelayCloseReasonSchema,
 	ControlRelayCredentialStatusSchema,
+	ControlRelayEnvironmentStatusSchema,
 	ControlRelayFrameSchema,
 	ControlRelayOutcomeSchema,
 	ControlRelayPreambleSchema,
@@ -236,6 +237,7 @@ import {
 } from "./mcp.ts";
 import {
 	RpcAgentModeSchema,
+	RpcGoalStateSchema,
 	RpcPlanExecutionSchema,
 	RpcPlanExecutionStrategySchema,
 	RpcPlanningStateSchema,
@@ -548,6 +550,7 @@ const SHARED_SCHEMAS: Record<string, TSchema> = {
 	RpcPlanStep: RpcPlanStepSchema,
 	RpcPlanExecution: RpcPlanExecutionSchema,
 	RpcPlanState: RpcPlanStateSchema,
+	RpcGoalState: RpcGoalStateSchema,
 	RpcPlanningState: RpcPlanningStateSchema,
 	RpcCatalogModel: RpcCatalogModelSchema,
 	RpcSubagentDefinitionSource: RpcSubagentDefinitionSourceSchema,
@@ -685,6 +688,7 @@ const SHARED_SCHEMAS: Record<string, TSchema> = {
 	"Control.RevokedClientStatus": ControlRevokedClientStatusSchema,
 	"Control.RemotePolicyStatus": DaemonRemotePolicyStatusSchema,
 	"Control.RelayCredentialStatus": ControlRelayCredentialStatusSchema,
+	"Control.RelayEnvironmentStatus": ControlRelayEnvironmentStatusSchema,
 	"Control.RemoteTransportHealth": RemoteTransportHealthSchema,
 	"Control.EnvironmentStatus": DaemonEnvironmentStatusSchema,
 	"Control.RelayFrame": ControlRelayFrameSchema,

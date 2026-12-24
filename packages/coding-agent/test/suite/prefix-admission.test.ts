@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { expect, it } from "vitest";
+import { createAgentSession } from "../../src/core/sdk.ts";
 import { createHarness } from "./harness.ts";
 
 it("records the admitted prefix for refresh and rejects stale snapshots", async () => {
@@ -43,6 +44,79 @@ it("records the admitted prefix for refresh and rejects stale snapshots", async 
 		expect(next.controls[1]!.before).toBe(frames[2]!.messages.length);
 		expect(next.controls[1]!.instructions).toContain("VOLT PLAN MODE");
 		expect(next.tools).toEqual(prefix.tools);
+	} finally {
+		await h.cleanup();
+	}
+});
+
+it("keeps the prefix through a goal's start, updates, and end", async () => {
+	const h = await createHarness({
+		api: "openai-responses",
+		models: [{ id: "cached", promptCache: { modes: ["implicit"], retention: { short: {} }, refreshesOnHit: true } }],
+	});
+	try {
+		const active: string[][] = [];
+		const prefixes: Context["providerPrefix"][] = [];
+		const ask = async () => {
+			h.setResponses([
+				(ctx) => {
+					active.push(h.session.getActiveToolNames());
+					prefixes.push(ctx.providerPrefix);
+					return fauxAssistantMessage("ok");
+				},
+			]);
+			await h.session.prompt("go on");
+		};
+		await ask();
+		await h.session.startGoal("Complete the export");
+		await ask();
+		await h.session.updateGoal({ add: ["Tested"] });
+		await ask();
+		await h.session.stopGoal();
+		await ask();
+		expect(prefixes.map((prefix) => prefix?.controls.length)).toEqual([1, 2, 2, 3]);
+		for (const [i, prefix] of prefixes.entries()) {
+			expect(prefix!.tools).toEqual(prefixes[0]!.tools);
+			expect(prefix!.systemPrompt).toBe(prefixes[0]!.systemPrompt);
+			expect(prefix!.controls.at(-1)!.active).toEqual(active[i]);
+			// A request's last control stands before the reply it is still to get; the others are settled.
+			const settled = prefixes[i - 1]?.controls ?? [];
+			expect(prefix!.controls.slice(0, settled.length)).toEqual(settled);
+		}
+		expect(prefixes[1]!.controls[1]!.active).toContain("update_goal");
+		expect(prefixes[1]!.controls[1]!.instructions).toContain("VOLT GOAL MODE");
+		expect(prefixes[3]!.controls[2]!.active).not.toContain("update_goal");
+		expect(prefixes[3]!.controls[2]!.instructions).not.toContain("VOLT GOAL MODE");
+	} finally {
+		await h.cleanup();
+	}
+});
+
+it("keeps the closing report of a finished goal as it was asked for", async () => {
+	const h = await createHarness({ api: "openai-codex-responses", createSession: createAgentSession });
+	try {
+		await h.session.startGoal("Complete the export");
+		await h.session.updateGoal({ add: ["Tested"], update: [{ id: "1", status: "done", note: "4 passed" }] });
+		const prefixes: Context["providerPrefix"][] = [];
+		const ask = (text: string) => (ctx: Context) => {
+			prefixes.push(ctx.providerPrefix);
+			return fauxAssistantMessage(text);
+		};
+		h.setResponses([
+			fauxAssistantMessage(fauxToolCall("update_goal", { finish: true }), { stopReason: "toolUse" }),
+			fauxAssistantMessage(fauxToolCall("report_goal_gaps", { gaps: [] }), { stopReason: "toolUse" }),
+			ask("the closing report"),
+			ask("the next reply"),
+		]);
+		await h.session.prompt("go on");
+		await h.session.prompt("thanks");
+		const [closing, next] = prefixes;
+		expect(closing!.controls.at(-1)).toMatchObject({
+			active: [],
+			instructions: expect.stringContaining("VOLT FINAL RESPONSE"),
+		});
+		expect(next!.controls.slice(0, -1)).toEqual(closing!.controls);
+		expect(next!.controls.at(-1)!.active).toEqual(h.session.getActiveToolNames());
 	} finally {
 		await h.cleanup();
 	}

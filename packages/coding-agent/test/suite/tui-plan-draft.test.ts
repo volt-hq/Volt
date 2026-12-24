@@ -1,7 +1,7 @@
 /**
- * A working draft shows as it evolves: beside the conversation in the plan
- * pane where the terminal can split, and as its outcomes above the editor
- * where it cannot. Neither takes focus from the composer.
+ * A working draft shows as it evolves: in the plan panel above the editor
+ * where the terminal has room for it, and as its outcomes where it has not.
+ * Neither takes focus from the composer.
  */
 
 import { fauxAssistantMessage } from "@hansjm10/volt-ai";
@@ -76,7 +76,7 @@ async function draftTwoOutcomes(session: AgentSession): Promise<void> {
 }
 
 describe("the TUI shows a working draft as it evolves", () => {
-	it("in the plan pane where the terminal can split, leaving focus in the composer", async () => {
+	it("in the plan panel where the terminal has room, leaving focus in the composer", async () => {
 		const { harness, session, control, terminal } = await start(160, 30);
 		expect(await screen(control, terminal)).not.toContain("PLAN · DRAFT");
 
@@ -99,7 +99,7 @@ describe("the TUI shows a working draft as it evolves", () => {
 		expect(control.defaultEditor.getText()).toBe("typing along");
 	});
 
-	it("as its outcomes above the editor where the terminal cannot split", async () => {
+	it("as its outcomes above the editor in a smaller terminal", async () => {
 		const { harness, session, control, terminal } = await start(100, 30);
 		await draftDuringRun(harness, session, () => draftTwoOutcomes(session));
 

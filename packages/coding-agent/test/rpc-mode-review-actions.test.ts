@@ -356,13 +356,15 @@ describe("durable review intents over protocol frames", () => {
 
 	/**
 	 * A paired device on the remote profile starts a review of uncommitted
-	 * changes; the review's work reports progress, then waits for `release`.
+	 * changes; the review's work reports progress, then waits for `release` and
+	 * ends as `end` has the pipeline end, by default completed with its record.
 	 */
-	async function startRemoteReview() {
+	async function startRemoteReview(end?: () => ExecuteResult) {
 		const gate = Promise.withResolvers<void>();
 		reviewMocks.executeReviewWorkflow.mockImplementationOnce(async (options: ExecuteOptions) => {
 			options.work?.progress({ text: "Reviewing." });
 			await gate.promise;
+			if (end) return end();
 			const record = durableRecord();
 			if (options.sessionWriter) await appendReviewRun(options.sessionWriter, record);
 			return {
@@ -428,6 +430,33 @@ describe("durable review intents over protocol frames", () => {
 				},
 			}),
 		);
+	});
+
+	const requestFailure =
+		"Review discovery model request failed. The provider refused the sign-in. Sign in again with /login, then retry the review.";
+	test.each<{ ended: string; end: () => ExecuteResult; error: string }>([
+		{
+			ended: "the sanitized reason of a failed review",
+			end: () => ({ status: "failed", errorMessage: requestFailure }),
+			error: requestFailure,
+		},
+		{
+			ended: "nothing of an error the pipeline throws",
+			end: () => {
+				throw new Error("Could not read /home/user/private-provider.json");
+			},
+			error: "The review could not be completed.",
+		},
+	])("tells the device that started a review $ended", async ({ end, error }) => {
+		const { source, phone, release } = await startRemoteReview(end);
+		release();
+		const finished = await phone.waitFor(
+			(frame): frame is Extract<HostFrame, { type: "entry" }> =>
+				frame.type === "entry" && frame.entry.type === "work_finished",
+		);
+		expect(finished.entry.payload).toMatchObject({ workId: "review:test", outcome: "failed", error });
+		expect(source.work.get("review:test")).toMatchObject({ outcome: "failed", error });
+		expect(JSON.stringify(phone.frames)).not.toContain("private-provider.json");
 	});
 
 	test("names the review's work_started entry among the accepted ordinals", async () => {

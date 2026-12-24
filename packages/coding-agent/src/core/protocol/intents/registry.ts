@@ -332,9 +332,11 @@ export class IntentRegistry {
 			const assertBranch = (): void => {
 				const switched = target.session.conversationGenerationRevision;
 				if (switched > expectedOrdinal) {
-					throw new IntentRejectedError("stale", "The branch switched after the client's position", {
-						ordinal: switched,
-					});
+					throw new IntentRejectedError(
+						"stale",
+						"The conversation moved to another branch after the client's position",
+						{ ordinal: switched },
+					);
 				}
 			};
 			assertBranch();

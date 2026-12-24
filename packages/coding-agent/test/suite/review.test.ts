@@ -4,7 +4,13 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import {
+	type AssistantMessage,
+	type FauxResponseFactory,
+	fauxAssistantMessage,
+	fauxToolCall,
+	type ProviderErrorKind,
+} from "@hansjm10/volt-ai";
 import type { UiNode, WorkProgress } from "@hansjm10/volt-protocol";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
@@ -1934,97 +1940,177 @@ describe("review pipeline", () => {
 		);
 	});
 
+	describe("failed model requests", () => {
+		const quotaAdvice =
+			"The model's usage limit or credit is used up. Run /usage to see when it resets, or use another review model.";
+		const authAdvice = "The provider refused the sign-in. Sign in again with /login, then retry the review.";
+		const busyAdvice = "The provider is busy or cannot be reached. Retry the review in a few minutes.";
+		const otherAdvice = "Check provider availability and authentication, then retry the review.";
+		const providerText = "You have hit your ChatGPT usage limit. Try again in ~37 min.";
+
+		/** A review whose discovery, or else verification, gets `failure` for an answer; it is never retried. */
+		async function reviewFailingIn(pass: "discovery" | "verification", failure: AssistantMessage) {
+			const harness = await createHarness({
+				settings: { retry: { enabled: false }, compaction: { enabled: false } },
+			});
+			harnesses.push(harness);
+			const snapshot = await createSnapshotRepository(harness);
+			snapshots.push(snapshot);
+			const noCandidates = fauxToolCall("report_review_candidates", {
+				summary: "No defect.",
+				candidates: [],
+				limitations: [],
+			});
+			harness.setResponses([
+				...(pass === "verification" ? [fauxAssistantMessage(noCandidates, { stopReason: "toolUse" })] : []),
+				failure,
+			]);
+			const run = await runReview({
+				cwd: harness.tempDir,
+				agentDir: harness.tempDir,
+				model: harness.getModel(),
+				authStorage: harness.authStorage,
+				modelRegistry: harness.session.modelRegistry,
+				settingsManager: harness.settingsManager,
+				resolved: snapshot,
+				controls: { scopeMode: "full" },
+			});
+			return { run, calls: harness.faux.state.callCount };
+		}
+
+		it.each<{ kind: ProviderErrorKind; pass: "discovery" | "verification"; advice: string }>([
+			{ kind: "quota", pass: "discovery", advice: quotaAdvice },
+			{ kind: "quota", pass: "verification", advice: quotaAdvice },
+			{ kind: "auth", pass: "discovery", advice: authAdvice },
+			{ kind: "auth", pass: "verification", advice: authAdvice },
+			{ kind: "overloaded", pass: "discovery", advice: busyAdvice },
+			{ kind: "overloaded", pass: "verification", advice: busyAdvice },
+			{ kind: "rate_limit", pass: "discovery", advice: busyAdvice },
+			{ kind: "server", pass: "discovery", advice: busyAdvice },
+			{ kind: "network", pass: "discovery", advice: busyAdvice },
+			{ kind: "timeout", pass: "discovery", advice: busyAdvice },
+			{ kind: "invalid_request", pass: "discovery", advice: otherAdvice },
+			{ kind: "context_overflow", pass: "discovery", advice: otherAdvice },
+			{ kind: "refusal", pass: "discovery", advice: otherAdvice },
+			{ kind: "invalid_tool_call", pass: "discovery", advice: otherAdvice },
+			{ kind: "stream_limit", pass: "discovery", advice: otherAdvice },
+			{ kind: "aborted", pass: "discovery", advice: otherAdvice },
+			{ kind: "unknown", pass: "discovery", advice: otherAdvice },
+		])("says what to do when $pass fails with $kind, then what the provider said", async ({ kind, pass, advice }) => {
+			const { run, calls } = await reviewFailingIn(
+				pass,
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					error: { kind, retryable: false, message: providerText },
+				}),
+			);
+			const reason = `Review ${pass} model request failed. ${advice}`;
+			expect(run.publicErrorMessage).toBe(reason);
+			expect(run.errorMessage).toBe(`${reason} ${providerText}`);
+			expect(calls).toBe(pass === "discovery" ? 1 : 2);
+		});
+
+		it("keeps the general advice for a failure the provider did not classify", async () => {
+			const reason = `Review discovery model request failed. ${otherAdvice}`;
+			const unexplained = await reviewFailingIn("discovery", fauxAssistantMessage("", { stopReason: "error" }));
+			expect(unexplained.run.publicErrorMessage).toBe(reason);
+			// The request never reached the provider: there is neither a kind nor a provider's text.
+			vi.spyOn(AgentSession.prototype, "prompt").mockRejectedValueOnce(new Error("private-prompt-failure"));
+			const thrown = await reviewFailingIn("discovery", fauxAssistantMessage("Not asked."));
+			expect(thrown.run.publicErrorMessage).toBe(reason);
+			expect(thrown.run.errorMessage).toBe(reason);
+		});
+	});
+
 	it("sanitizes remote provider failures before returning or persisting them", async () => {
 		const harness = await createHarness({ settings: { retry: { enabled: false } } });
 		harnesses.push(harness);
-		const remoteSnapshot = await createSnapshotRepository(harness);
-		snapshots.push(remoteSnapshot);
-		const localSnapshot = await resolveReviewSnapshot({ kind: "uncommitted" }, harness.tempDir, {
-			maxCommitRefBytes: 1_024,
-			maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
-		});
-		if ("error" in localSnapshot) throw new Error(localSnapshot.error);
+		const localSnapshot = await createSnapshotRepository(harness);
 		snapshots.push(localSnapshot);
+		const resolveAgain = async (): Promise<ReviewSnapshot> => {
+			const snapshot = await resolveReviewSnapshot({ kind: "uncommitted" }, harness.tempDir, {
+				maxCommitRefBytes: 1_024,
+				maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
+			});
+			if ("error" in snapshot) throw new Error(snapshot.error);
+			snapshots.push(snapshot);
+			return snapshot;
+		};
+		const remoteSnapshot = await resolveAgain();
+		const pullRequestSnapshot = await resolveAgain();
+		attachGitHubContext(pullRequestSnapshot, "A comment on the pull request.");
 		const privateDiagnostic =
 			"Provider request to https://private-llm.internal/v1 failed while reading C:\\Users\\reviewer\\private-provider.json";
-		harness.setResponses([
-			fauxAssistantMessage("", {
-				stopReason: "error",
-				error: { kind: "unknown", retryable: false, message: privateDiagnostic },
-			}),
-			fauxAssistantMessage("", {
-				stopReason: "error",
-				error: { kind: "unknown", retryable: false, message: privateDiagnostic },
-			}),
-		]);
 		const sessionManager = await SessionManager.create(harness.tempDir, join(harness.tempDir, "remote-sessions"));
-		const remoteOutcome = await executeReviewWorkflow({
-			prepared: {
-				workflowId: "review:remote-provider-failure",
-				action: "review.uncommitted",
-				target: { kind: "uncommitted" },
-				controls: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
-				resolution: remoteSnapshot,
-				model: harness.getModel(),
-				verifierModel: harness.getModel(),
-				startedAt: 1,
-				incrementalPlan: {
-					mode: "full",
-					changedPaths: remoteSnapshot.changedFiles.map((file) => file.path),
-					priorOpenFindings: [],
-					suppressedDismissedFingerprints: [],
+		const failingReview = async (
+			workflowId: string,
+			target: ReviewTarget,
+			resolution: ReviewSnapshot,
+			sanitizeRemoteErrors: boolean,
+		) => {
+			harness.setResponses([
+				fauxAssistantMessage("", {
+					stopReason: "error",
+					error: { kind: "unknown", retryable: false, message: privateDiagnostic },
+				}),
+			]);
+			const outcome = await executeReviewWorkflow({
+				prepared: {
+					workflowId,
+					action: `review.${target.kind}`,
+					target,
+					controls: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
+					resolution,
+					model: harness.getModel(),
+					verifierModel: harness.getModel(),
+					startedAt: 1,
+					incrementalPlan: {
+						mode: "full",
+						changedPaths: resolution.changedFiles.map((file) => file.path),
+						priorOpenFindings: [],
+						suppressedDismissedFingerprints: [],
+					},
 				},
-			},
-			cwd: harness.tempDir,
-			agentDir: harness.tempDir,
-			authStorage: harness.authStorage,
-			modelRegistry: harness.session.modelRegistry,
-			settingsManager: harness.settingsManager,
-			sessionWriter: sessionManager.logWriter,
-			sanitizeRemoteErrors: true,
-		});
-		snapshots.splice(snapshots.indexOf(remoteSnapshot), 1);
-		expect(remoteOutcome).toMatchObject({
-			status: "failed",
-			errorMessage: expect.stringContaining("Review discovery model request failed"),
-			record: { errorMessage: expect.stringContaining("Review discovery model request failed") },
-		});
-		expect(JSON.stringify(remoteOutcome)).not.toContain(privateDiagnostic);
-		const reopened = await SessionManager.openReadOnly(sessionManager.getSessionRef()!);
-		expect(getReviewRun(reopened, "review:remote-provider-failure")).toMatchObject({
-			status: "failed",
-			errorMessage: expect.stringContaining("Review discovery model request failed"),
-		});
-		expect(JSON.stringify(getReviewRun(reopened, "review:remote-provider-failure"))).not.toContain(privateDiagnostic);
+				cwd: harness.tempDir,
+				agentDir: harness.tempDir,
+				authStorage: harness.authStorage,
+				modelRegistry: harness.session.modelRegistry,
+				settingsManager: harness.settingsManager,
+				sessionWriter: sessionManager.logWriter,
+				sanitizeRemoteErrors,
+			});
+			snapshots.splice(snapshots.indexOf(resolution), 1);
+			return outcome;
+		};
+		const uncommitted = { kind: "uncommitted" } as const;
+		const remote = await failingReview("review:remote-provider-failure", uncommitted, remoteSnapshot, true);
+		const pullRequest = await failingReview(
+			"review:pull-request-provider-failure",
+			{ kind: "pr", number: "274" },
+			pullRequestSnapshot,
+			false,
+		);
+		const local = await failingReview("review:local-provider-failure", uncommitted, localSnapshot, false);
 
-		const localOutcome = await executeReviewWorkflow({
-			prepared: {
-				workflowId: "review:local-provider-failure",
-				action: "review.uncommitted",
-				target: { kind: "uncommitted" },
-				controls: { scope: [], effort: "standard", includeOptional: false, scopeMode: "full" },
-				resolution: localSnapshot,
-				model: harness.getModel(),
-				verifierModel: harness.getModel(),
-				startedAt: 1,
-				incrementalPlan: {
-					mode: "full",
-					changedPaths: localSnapshot.changedFiles.map((file) => file.path),
-					priorOpenFindings: [],
-					suppressedDismissedFingerprints: [],
-				},
-			},
-			cwd: harness.tempDir,
-			agentDir: harness.tempDir,
-			authStorage: harness.authStorage,
-			modelRegistry: harness.session.modelRegistry,
-			settingsManager: harness.settingsManager,
-		});
-		snapshots.splice(snapshots.indexOf(localSnapshot), 1);
-		expect(localOutcome).toMatchObject({
-			status: "failed",
-			errorMessage: expect.stringContaining("Review discovery model request failed"),
-		});
+		const reason =
+			"Review discovery model request failed. Check provider availability and authentication, then retry the review.";
+		// Checked apart: JSON escapes the path's separators, so the whole text would never be found.
+		const privateParts = ["private-llm.internal", "private-provider.json"];
+		for (const outcome of [remote, pullRequest]) {
+			expect(outcome).toMatchObject({ status: "failed", errorMessage: reason });
+			for (const part of privateParts) expect(JSON.stringify(outcome)).not.toContain(part);
+		}
+		expect(local).toMatchObject({ status: "failed", errorMessage: `${reason} ${privateDiagnostic}` });
+		const reopened = await SessionManager.openReadOnly(sessionManager.getSessionRef()!);
+		for (const runId of [
+			"review:remote-provider-failure",
+			"review:pull-request-provider-failure",
+			"review:local-provider-failure",
+		]) {
+			const record = getReviewRun(reopened, runId);
+			expect(record).toMatchObject({ status: "failed", errorMessage: reason });
+			for (const part of privateParts) expect(JSON.stringify(record)).not.toContain(part);
+		}
 	});
 
 	it("credits discovery's coverage to the run when the verifier reads no diff", async () => {

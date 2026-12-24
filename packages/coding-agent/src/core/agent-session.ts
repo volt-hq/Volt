@@ -51,6 +51,8 @@ import type { ExtensionRegistry } from "./extensions/registry.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
+import type { GoalGap, GoalState, GoalUpdate } from "./goal.ts";
+import { checkGoal, GOAL_CHECK_TOOL_NAMES, type GoalCheck, goalCommands } from "./goal-check.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
 import type { LspServerStatus } from "./lsp/manager.ts";
@@ -70,6 +72,7 @@ import { ExtensionReviewEngines } from "./review-engine-extensions.ts";
 import { ReviewPasses } from "./review-passes.ts";
 import { startConversationReview } from "./review-start.ts";
 import { reviewWorkKind } from "./review-work.ts";
+import type { createAgentSession } from "./sdk.ts";
 import { SessionBash } from "./session/bash.ts";
 import { type AmbiguousClientInput, SessionClientInputs, type WithdrawnInput } from "./session/client-inputs.ts";
 import { SessionCompaction } from "./session/compaction.ts";
@@ -86,7 +89,7 @@ import { SessionJobs } from "./session/jobs.ts";
 import { SessionLifecycle } from "./session/lifecycle.ts";
 import { type DefaultPersistenceOptions, type ModelSelectOptions, ModelSettings } from "./session/model-settings.ts";
 import { type NavigateTreeOptions, type NavigateTreeResult, SessionNavigation } from "./session/navigation.ts";
-import { SessionPlanning } from "./session/planning.ts";
+import { type GoalFinish, SessionPlanning } from "./session/planning.ts";
 import { SessionPresenters } from "./session/presenters.ts";
 import { SessionPromptCache } from "./session/prompt-cache.ts";
 import { SessionPrompting } from "./session/prompting.ts";
@@ -318,6 +321,8 @@ export interface AgentSessionConfig {
 	lspServerPool?: LspServerPool;
 	/** The daemon's managed worktrees, which a daemon-hosted session's extensions create and list. */
 	worktreeDaemon?: SessionWorktreeDaemon;
+	/** Opens the separate session that checks a finished goal. Without it, no goal can be finished. */
+	createSession?: typeof createAgentSession;
 }
 
 /** AgentSession runtime projection. A model is optional until one is selected. */
@@ -638,6 +643,7 @@ export class AgentSession {
 			turnActive: () => this._turnActive,
 			generation: () => this._generation(),
 			isReviewDiscussion: () => this.isReviewDiscussion,
+			checkGoal: (goal, validate, signal) => this._checkGoal(config.createSession, goal, validate, signal),
 			trackAncillaryWork: (work) => this._trackAdmittedAncillaryWork(work),
 			emit: (event) => this._events.emit(event),
 		});
@@ -1883,6 +1889,67 @@ export class AgentSession {
 
 	setAgentMode(mode: AgentMode): Promise<PlanningState> {
 		return this._planning.setAgentMode(mode);
+	}
+
+	/** Start a goal in place of an earlier one, in Build mode; resolves after it commits. It starts no turn. */
+	startGoal(objective: string): Promise<PlanningState> {
+		return this._planning.startGoal(objective);
+	}
+
+	/** Resume a stopped or incomplete goal with its list; resolves after it commits. It starts no turn. */
+	resumeGoal(): Promise<PlanningState> {
+		return this._planning.resumeGoal();
+	}
+
+	/** Stop the active goal, only when it is `goalId` if given; resolves with the state then current. */
+	stopGoal(goalId?: string): Promise<PlanningState> {
+		return this._planning.stopGoal(goalId);
+	}
+
+	/** End the active goal as incomplete; resolves with the state then current. */
+	endGoalIncomplete(reason: string): Promise<PlanningState> {
+		return this._planning.endGoalIncomplete(reason);
+	}
+
+	/** Change the active goal's list; resolves with the goal once it commits. */
+	updateGoal(change: GoalUpdate): Promise<GoalState> {
+		return this._planning.updateGoal(change);
+	}
+
+	/** Have `goal` checked in a separate session; resolves once what the check decided commits, or it failed. */
+	finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish> {
+		return this._planning.finishGoal(goal, signal);
+	}
+
+	private async _checkGoal(
+		createSession: AgentSessionConfig["createSession"],
+		goal: GoalState,
+		validate: (gaps: readonly GoalGap[]) => void,
+		signal: AbortSignal | undefined,
+	): Promise<GoalCheck> {
+		const { model } = this;
+		if (createSession === undefined) throw new Error("this session cannot open the one that checks a goal");
+		if (model === undefined) throw new Error("the final check needs a model, and none is selected");
+		const mayUse = (name: string) => this._tools.isToolActive(name) && this._tools.isTrustedBuiltin(name);
+		return checkGoal({
+			goal,
+			commands: goalCommands(
+				this.sessionManager.getBranch(),
+				this.sessionManager.getConversationState().work,
+				goal.id,
+			),
+			validate,
+			...(signal === undefined ? {} : { signal }),
+			createSession,
+			cwd: this.workDirectory,
+			agentDir: this._agentDir,
+			modelRegistry: this._modelRegistry,
+			settingsManager: this.settingsManager,
+			model,
+			thinkingLevel: this.thinkingLevel,
+			// A shell reads whatever these tools do.
+			tools: mayUse("bash") ? GOAL_CHECK_TOOL_NAMES : GOAL_CHECK_TOOL_NAMES.filter(mayUse),
+		});
 	}
 
 	/** Commit a draft plan update; resolves after the new revision commits. */

@@ -168,6 +168,22 @@ describe("#414 lightweight PR checkout target", () => {
 		});
 	});
 
+	it("resolves a numbered PR in the named remote, whatever remote the checked-out branch tracks", async () => {
+		git("remote", "add", "fork", "https://github.com/contributor/project.git");
+		git("config", "branch.feature.remote", "fork");
+		await expect(
+			githubCliCodeHostProvider.resolvePullRequestCheckout({
+				cwd,
+				number: "414",
+				remote: "origin",
+				maxPullRequestNumber: 2_147_483_647,
+			}),
+		).resolves.toMatchObject({
+			ok: true,
+			target: { pullRequest: { url: PR_URL }, remote: "origin", remoteUrl: REMOTE_URL },
+		});
+	});
+
 	it("resolves current PR using the tracked repository and verifies the listed identity", async () => {
 		trackCurrentBranch();
 		await expect(resolveCurrent()).resolves.toMatchObject({ ok: true, target: { headRef: "refs/pull/414/head" } });

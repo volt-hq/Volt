@@ -106,6 +106,18 @@ describe("voltd remote tool policy settings", () => {
 		);
 	});
 
+	it.each([{ relay: "canary" }, { relay: "" }, { relay: null }, { relay: true }, { relay: {} }])(
+		"refuses to start when remote.relay is $relay",
+		{ timeout: 30_000 },
+		async (remote) => {
+			writeFileSync(join(agentDir, "settings.json"), `${JSON.stringify({ remote }, null, 2)}\n`);
+			await expect(runVoltDaemon({ agentDir, foreground: false })).resolves.toBe(1);
+			expect(readFileSync(getDaemonPaths(agentDir).logPath, "utf8")).toContain(
+				'invalid remote.relay setting: expected "production" or "testflight"',
+			);
+		},
+	);
+
 	it.each([
 		{ title: "denies nothing without remote.denyTools", settings: {}, denied: [] },
 		{ title: "denies nothing for an empty remote.denyTools", settings: { remote: { denyTools: [] } }, denied: [] },

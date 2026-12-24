@@ -129,6 +129,8 @@ Queued input a previous runtime left behind is queued again on open; `continue()
 
 Steering and follow-up queues drain `"one-at-a-time"` by default; change them with `setQueueModes({ steer, followUp })`.
 
+A follow-up is delivered behind prompts and steering input, once the turn would stop. When a turn starts, the last user, assistant, or tool result message decides: a follow-up is in the first request after an assistant message, and waits for the reply after a user message or a tool result. Messages the host added later (custom messages, shell output, summaries) do not count. When a compaction kept none of the three, a follow-up goes first unless a paused continuation still has a request pending.
+
 ## Settings and host entries
 
 Durable settings are log entries:

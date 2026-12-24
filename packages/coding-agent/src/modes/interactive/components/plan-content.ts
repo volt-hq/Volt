@@ -142,6 +142,11 @@ export function getPlanExecutionPosition(plan: PlanState): PlanExecutionPosition
 	return current && { previous: leaves[at - 1], current, next: leaves[at + 1] };
 }
 
+/** The leaf an executing plan is on; none for a plan that is not executing. */
+export function getPlanRunningStep(plan: PlanState | null): NumberedPlanLeaf | undefined {
+	return plan?.phase === "active" ? getPlanExecutionPosition(plan)?.current : undefined;
+}
+
 /**
  * A plan's progress as the TUI's block bar, at most `maxBarWidth` cells, then
  * its count: the bar fills the rest of `width`. A finished plan's bar is
@@ -309,8 +314,8 @@ export function appendPlanItemLines(
  */
 export function renderPlanCurrentStep(plan: PlanState | null, width: number): string[] {
 	const lines: string[] = [];
-	const position = plan?.phase === "active" ? getPlanExecutionPosition(plan) : undefined;
-	if (position) appendPlanItemLines(lines, position.current, width, { singleLine: true });
+	const running = getPlanRunningStep(plan);
+	if (running) appendPlanItemLines(lines, running, width, { singleLine: true });
 	return lines;
 }
 
@@ -375,6 +380,18 @@ export function planBodyRestarts(previous: PlanState | null, next: PlanState | n
 	return previous !== null && next !== null && isPlanUnderReview(previous.phase) !== isPlanUnderReview(next.phase);
 }
 
+/** Rows of a plan's body, from `start` up to but not including `end`. */
+export interface PlanRowRange {
+	readonly start: number;
+	readonly end: number;
+}
+
+export interface PlanBody {
+	readonly lines: string[];
+	/** The rows of the step execution is on, with its wrapped text, detail, and note. */
+	readonly runningStep: PlanRowRange | undefined;
+}
+
 /**
  * A plan's body, as the plan pane and Plan Details show it: its title, where
  * an execution session runs it, then its summary and its checklist under the
@@ -382,8 +399,8 @@ export function planBodyRestarts(previous: PlanState | null, next: PlanState | n
  * the checklist once it is approved. A draft or ready plan shows every group;
  * execution opens only the group it is on.
  */
-export function renderPlanBody(plan: PlanState, width: number, summaryView: PlanSummaryView): string[] {
-	if (width <= 0) return [];
+export function renderPlanBody(plan: PlanState, width: number, summaryView: PlanSummaryView): PlanBody {
+	if (width <= 0) return { lines: [], runningStep: undefined };
 	const lines: string[] = [];
 	appendWrappedPlanLine(lines, "", theme.bold(theme.fg("text", plan.title ?? "Untitled plan")), width);
 	const appendSummary = (): void => {
@@ -403,13 +420,13 @@ export function renderPlanBody(plan: PlanState, width: number, summaryView: Plan
 		);
 	}
 	lines.push("");
-	appendPlanChecklist(lines, plan, width);
+	const runningStep = appendPlanChecklist(lines, plan, width);
 	if (!underReview) appendSummary();
-	return lines;
+	return { lines, runningStep };
 }
 
-/** A plan's checklist under the cards' heading. */
-function appendPlanChecklist(lines: string[], plan: PlanState, width: number): void {
+/** A plan's checklist under the cards' heading. Returns the rows of the step execution is on. */
+function appendPlanChecklist(lines: string[], plan: PlanState, width: number): PlanRowRange | undefined {
 	const progress = getPlanProgress(plan);
 	const started = getPlanLeafSteps(plan).some((leaf) => leaf.status !== "pending");
 	lines.push(
@@ -424,29 +441,31 @@ function appendPlanChecklist(lines: string[], plan: PlanState, width: number): v
 	);
 	if (plan.steps.length === 0) {
 		lines.push(truncateToWidth(theme.fg("muted", "No steps yet"), width, ""));
-		return;
+		return undefined;
 	}
-	const current =
-		plan.phase === "active"
-			? (plan.steps.find((step) => (step.substeps ?? [step]).some((item) => item.status === "in_progress")) ??
-				plan.steps.find((step) => (step.substeps ?? [step]).some((item) => item.status === "pending")))
-			: undefined;
+	const running = getPlanRunningStep(plan);
+	let runningStep: PlanRowRange | undefined;
 	const numberWidth = `${plan.steps.length}`.length;
 	for (const [index, step] of plan.steps.entries()) {
 		const number = `${index + 1}`;
 		const aside = outcomeTaskCount(step);
+		const start = lines.length;
 		const textColumn = appendPlanItemLines(lines, { item: step, number }, width, {
 			numberWidth,
 			...(aside === undefined ? {} : { aside }),
 		});
-		const open = step.substeps !== undefined && (isPlanUnderReview(plan.phase) || current === step);
+		if (running?.item === step) runningStep = { start, end: lines.length };
+		const open = step.substeps !== undefined && (isPlanUnderReview(plan.phase) || running?.outcomeIndex === index);
 		if (!open) continue;
 		const substepNumberWidth = `${number}.${step.substeps!.length}`.length;
 		for (const [subindex, substep] of step.substeps!.entries()) {
+			const substepStart = lines.length;
 			appendPlanItemLines(lines, { item: substep, number: `${number}.${subindex + 1}` }, width, {
 				indent: textColumn,
 				numberWidth: substepNumberWidth,
 			});
+			if (running?.item === substep) runningStep = { start: substepStart, end: lines.length };
 		}
 	}
+	return runningStep;
 }

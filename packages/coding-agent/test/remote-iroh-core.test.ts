@@ -1124,34 +1124,41 @@ describe("Iroh remote core helpers", () => {
 	});
 
 	test("keeps a blocked workspace blocked until it is removed and added again", async () => {
-		const stateManager = new IrohRemoteHostStateManager({
-			initialState: createIrohRemoteHostStateFixture({
-				workspaces: [{ name: "app", path: "/app", toolsBlocked: true }],
-			}),
-		});
+		const stateDir = await mkdtemp(join(tmpdir(), "volt-iroh-core-blocked-move-"));
+		try {
+			// The name moves only from a folder that does not exist.
+			const gone = join(stateDir, "gone");
+			const stateManager = new IrohRemoteHostStateManager({
+				initialState: createIrohRemoteHostStateFixture({
+					workspaces: [{ name: "app", path: gone, toolsBlocked: true }],
+				}),
+			});
 
-		await expect(stateManager.upsertWorkspace({ name: "app", path: "/app" }, "shared")).resolves.toStrictEqual({
-			name: "app",
-			path: "/app",
-			toolsBlocked: true,
-		});
-		const moved = { name: "app", path: "/moved", toolsBlocked: true };
-		await expect(stateManager.upsertWorkspace({ name: "app", path: "/moved" }, "shared")).resolves.toStrictEqual(
-			moved,
-		);
-		const state = await stateManager.getState();
-		expect(state.workspaces).toStrictEqual([moved]);
-		const selectedPath = resolve("/cwd", "/selected");
-		const selected = { name: "app", path: selectedPath, toolsBlocked: true };
-		expect(selectIrohRemoteWorkspace(state, "app=/selected", "/cwd")).toStrictEqual(selected);
-		expect(selectIrohRemoteWorkspace(state, undefined, selectedPath)).toStrictEqual(selected);
+			await expect(stateManager.upsertWorkspace({ name: "app", path: gone }, "shared")).resolves.toStrictEqual({
+				name: "app",
+				path: gone,
+				toolsBlocked: true,
+			});
+			const moved = { name: "app", path: "/moved", toolsBlocked: true };
+			await expect(stateManager.upsertWorkspace({ name: "app", path: "/moved" }, "shared")).resolves.toStrictEqual(
+				moved,
+			);
+			const state = await stateManager.getState();
+			expect(state.workspaces).toStrictEqual([moved]);
+			const selectedPath = resolve("/cwd", "/selected");
+			const selected = { name: "app", path: selectedPath, toolsBlocked: true };
+			expect(selectIrohRemoteWorkspace(state, "app=/selected", "/cwd")).toStrictEqual(selected);
+			expect(selectIrohRemoteWorkspace(state, undefined, selectedPath)).toStrictEqual(selected);
 
-		const removed = await stateManager.unregisterWorkspace("app");
-		if (!removed) throw new Error("Expected the workspace to be registered");
-		expect(removed).toStrictEqual(moved);
-		// Even the removed record itself registers without its block.
-		await expect(stateManager.upsertWorkspace(removed)).resolves.toStrictEqual({ name: "app", path: "/moved" });
-		expect((await stateManager.getState()).workspaces).toStrictEqual([{ name: "app", path: "/moved" }]);
+			const removed = await stateManager.unregisterWorkspace("app");
+			if (!removed) throw new Error("Expected the workspace to be registered");
+			expect(removed).toStrictEqual(moved);
+			// Even the removed record itself registers without its block.
+			await expect(stateManager.upsertWorkspace(removed)).resolves.toStrictEqual({ name: "app", path: "/moved" });
+			expect((await stateManager.getState()).workspaces).toStrictEqual([{ name: "app", path: "/moved" }]);
+		} finally {
+			await rm(stateDir, { force: true, recursive: true });
+		}
 	});
 
 	test("resolves remote workspace trust per workspace", () => {

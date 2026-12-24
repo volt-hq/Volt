@@ -91,7 +91,7 @@ import {
 	isIrohRemoteClientAllowedForWorkspace,
 } from "../core/remote/iroh/workspace.ts";
 import type { IrohRemoteWorktreeRpcBackend } from "../core/remote/iroh/worktree-rpc.ts";
-import { SettingsManager } from "../core/settings-manager.ts";
+import { type RemoteSettings, SettingsManager } from "../core/settings-manager.ts";
 import { getCurrentThemeName, getResolvedThemeColors } from "../core/theme/active.ts";
 import { oneLine } from "../core/tools/present-utils.ts";
 import { formatDuration } from "../core/tools/render-utils.ts";
@@ -100,6 +100,7 @@ import { stripTerminalControls } from "../core/ui/ansi-tokens.ts";
 import { type CheckoutPlacement, currentCheckoutReview, resolveCheckoutPlacement } from "./checkout-placement.ts";
 import {
 	type ControlRelayCredentialStatus,
+	type ControlRelayEnvironmentStatus,
 	type ControlRequest,
 	createControlClientStatus,
 	type HelloBinding,
@@ -385,12 +386,14 @@ export interface ResolvedIrohRelayConfig {
 /**
  * Resolves the effective relay configuration. Precedence: explicit service
  * config, then VOLT_IROH_RELAY_MODE / VOLT_IROH_RELAY_URLS, then origins from
- * persisted managed authority, then the Volt production relay fleet.
+ * persisted managed authority, then the `remote.relay` setting, then the Volt
+ * production relay fleet. The setting counts only in relay mode `production`.
  */
 export function resolveIrohRelayConfig(
 	config: Pick<IrohDaemonServiceConfig, "relayMode" | "relayUrls">,
 	env: Record<string, string | undefined> = process.env,
 	persistedRelayUrls?: string[],
+	relaySetting?: RemoteSettings["relay"],
 ): ResolvedIrohRelayConfig {
 	const envUrls = parseRelayUrlsEnv(env.VOLT_IROH_RELAY_URLS);
 	const envModeValue = env.VOLT_IROH_RELAY_MODE?.trim();
@@ -405,9 +408,33 @@ export function resolveIrohRelayConfig(
 	}
 	const relayMode = config.relayMode ?? envMode ?? "production";
 	const configuredUrls = config.relayUrls ?? envUrls ?? persistedRelayUrls;
-	const relayUrls =
-		relayMode === "production" ? (configuredUrls ?? VOLT_PRODUCTION_RELAY_URLS) : (configuredUrls ?? []);
+	const defaultUrls = relaySetting === "testflight" ? VOLT_CANARY_RELAY_URLS : VOLT_PRODUCTION_RELAY_URLS;
+	const relayUrls = configuredUrls ?? (relayMode === "production" ? defaultUrls : []);
 	return { relayMode, relayUrls, ...(warning === undefined ? {} : { warning }) };
+}
+
+/** The Volt-operated deployment whose relays are exactly `relayUrls`, under the name of its environment. */
+function findRelayDeployment(relayUrls: string[]) {
+	const normalized = relayUrls.map((value) => new URL(value).origin).sort();
+	return (
+		[
+			{
+				environment: "production",
+				relayUrls: VOLT_PRODUCTION_RELAY_URLS,
+				serviceUrl: VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
+			},
+			{
+				environment: "testflight",
+				relayUrls: VOLT_CANARY_RELAY_URLS,
+				serviceUrl: VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL,
+			},
+			{
+				environment: "local development",
+				relayUrls: VOLT_LOCAL_RELAY_URLS,
+				serviceUrl: VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
+			},
+		] as const
+	).find((candidate) => sameStringSet(normalized, [...candidate.relayUrls].sort()));
 }
 
 export function resolveIrohRelayCredentialServiceUrl(
@@ -416,30 +443,59 @@ export function resolveIrohRelayCredentialServiceUrl(
 	explicitServiceUrl?: string,
 ): string | undefined {
 	if (relayMode !== "production") return undefined;
-	const normalized = relayUrls.map((value) => new URL(value).origin).sort();
-	const deployment = [
-		{
-			name: "production",
-			relayUrls: VOLT_PRODUCTION_RELAY_URLS,
-			serviceUrl: VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
-		},
-		{ name: "canary", relayUrls: VOLT_CANARY_RELAY_URLS, serviceUrl: VOLT_CANARY_RELAY_CREDENTIAL_SERVICE_URL },
-		{
-			name: "local development",
-			relayUrls: VOLT_LOCAL_RELAY_URLS,
-			serviceUrl: VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
-		},
-	].find((candidate) => sameStringSet(normalized, [...candidate.relayUrls].sort()));
+	const deployment = findRelayDeployment(relayUrls);
 	if (deployment === undefined) return undefined;
 	if (
 		explicitServiceUrl !== undefined &&
 		normalizeIrohCredentialServiceUrl(explicitServiceUrl) !== deployment.serviceUrl
 	) {
 		throw new Error(
-			`explicit managed relay credential service URL conflicts with the ${deployment.name} relay deployment`,
+			`explicit managed relay credential service URL conflicts with the ${deployment.environment} relay deployment`,
 		);
 	}
 	return deployment.serviceUrl;
+}
+
+function relayEnvironmentName({
+	relayMode,
+	relayUrls,
+}: Pick<ResolvedIrohRelayConfig, "relayMode" | "relayUrls">): ControlRelayEnvironmentStatus["inUse"] {
+	if (relayMode !== "production") return relayMode;
+	try {
+		return findRelayDeployment(relayUrls)?.environment ?? "custom";
+	} catch {
+		// A malformed relay URL; endpoint initialization reports it.
+		return "custom";
+	}
+}
+
+/** `remote.relay` as the user's settings hold it now; undefined while they cannot be read. */
+function readRelaySetting(agentDir: string): RemoteSettings["relay"] {
+	try {
+		return SettingsManager.create(agentDir, agentDir, { projectTrusted: false }).getRemoteRelay();
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * The relay environment in use beside the one `remote.relay` names. The setting is read afresh: the user
+ * changes it while the daemon runs. A move is reported only when a restart without the stored authority would
+ * lead to the setting, so never to a host that the service config or the environment variables pin.
+ */
+function relayEnvironmentStatus(
+	relay: Pick<ResolvedIrohRelayConfig, "relayMode" | "relayUrls">,
+	config: IrohDaemonServiceConfig,
+	services: VoltdRuntimeServices,
+): ControlRelayEnvironmentStatus {
+	const inUse = relayEnvironmentName(relay);
+	const setting = readRelaySetting(services.agentDir);
+	if (setting === undefined) return { inUse };
+	const next = resolveIrohRelayConfig(config, process.env, config.relayCredential?.relayUrls, setting);
+	if (setting === inUse || relayEnvironmentName(next) !== setting) return { inUse, setting };
+	const { relayCredential, relayCredentialClaim, relayCredentialRevocation } = services.state.state.settings;
+	const enrolled = (relayCredential ?? relayCredentialClaim ?? relayCredentialRevocation) !== undefined;
+	return { inUse, setting, move: enrolled ? "reset" : "restart" };
 }
 
 function sameStringSet(left: string[], right: string[]): boolean {
@@ -457,7 +513,19 @@ function parseRelayUrlsEnv(value: string | undefined): string[] | undefined {
 	return urls.length > 0 ? urls : undefined;
 }
 
+/** The managed relay authority whose origins a starting service keeps. */
+function initialRelayAuthority(config: IrohDaemonServiceConfig, services: VoltdRuntimeServices) {
+	const settings = services.state.state.settings;
+	return (
+		settings.relayCredentialRevocation ??
+		config.relayCredential ??
+		settings.relayCredential ??
+		settings.relayCredentialClaim
+	);
+}
+
 function initialRelayCredentialStatus(
+	relay: ResolvedIrohRelayConfig,
 	config: IrohDaemonServiceConfig,
 	services: VoltdRuntimeServices,
 ): ControlRelayCredentialStatus | undefined {
@@ -465,12 +533,10 @@ function initialRelayCredentialStatus(
 	const credential = config.relayCredential ?? settings.relayCredential;
 	const claim = settings.relayCredentialClaim;
 	const revocation = settings.relayCredentialRevocation;
-	const authority = revocation ?? credential ?? claim;
-	const relay = resolveIrohRelayConfig(config, process.env, authority?.relayUrls);
 	const staticToken =
 		config.relayAuthToken ?? process.env.VOLT_IROH_RELAY_AUTH_TOKEN?.trim() ?? settings.relayAuthToken;
 	if (relay.relayMode !== "production") return undefined;
-	if (authority === undefined) {
+	if (initialRelayAuthority(config, services) === undefined) {
 		if (staticToken) return undefined;
 		try {
 			if (resolveIrohRelayCredentialServiceUrl(relay.relayMode, relay.relayUrls) === undefined) return undefined;
@@ -888,6 +954,12 @@ export function createIrohDaemonService(
 						...(loaded.packageVersion === undefined ? {} : { wrapperVersion: loaded.packageVersion }),
 					}
 				: bindingMissingTransport(loaded.packageVersion);
+			const relay = resolveIrohRelayConfig(
+				config,
+				process.env,
+				initialRelayAuthority(config, services)?.relayUrls,
+				readRelaySetting(services.agentDir),
+			);
 			return {
 				async handleRequest(connection, request) {
 					if (request.type !== "pair_request" && request.type !== "relay_credential_check") return false;
@@ -902,11 +974,10 @@ export function createIrohDaemonService(
 				statusExtras: () => ({
 					remoteTransport: {
 						...remoteTransport,
-						...(resolveIrohRelayConfig(config).relayMode === "production"
-							? { relayConnection: "unknown" as const }
-							: {}),
+						...(relay.relayMode === "production" ? { relayConnection: "unknown" as const } : {}),
 					},
-					relayCredential: initialRelayCredentialStatus(config, services),
+					relayCredential: initialRelayCredentialStatus(relay, config, services),
+					relayEnvironment: relayEnvironmentStatus(relay, config, services),
 				}),
 			};
 		}
@@ -930,6 +1001,7 @@ class IrohDaemonService {
 	/** The Iroh binding; absent where it did not load, and the service then runs without an endpoint. */
 	private readonly iroh: IrohModuleLike | undefined;
 	private readonly services: VoltdRuntimeServices;
+	private readonly config: IrohDaemonServiceConfig;
 	private readonly dependencies: IrohDaemonServiceDependencies;
 	private lanDiscovery?: IrohLanDiscovery;
 	private readonly relayMode: IrohRelayMode;
@@ -1037,6 +1109,7 @@ class IrohDaemonService {
 	) {
 		this.iroh = iroh;
 		this.services = services;
+		this.config = config;
 		this.dependencies = dependencies;
 		this.wrapperVersion = wrapperVersion;
 		this.remoteTransport =
@@ -1061,7 +1134,12 @@ class IrohDaemonService {
 			managedRelayCredential?.relayUrls ??
 			this.managedRelayCredentialRevocation?.relayUrls ??
 			this.managedRelayCredentialClaim?.relayUrls;
-		const relayConfig = resolveIrohRelayConfig(config, process.env, persistedRelayUrls);
+		const relayConfig = resolveIrohRelayConfig(
+			config,
+			process.env,
+			persistedRelayUrls,
+			readRelaySetting(services.agentDir),
+		);
 		this.relayMode = relayConfig.relayMode;
 		const managedPushRelay = usesManagedPushRelay(config);
 		this.managedPushRelay = managedPushRelay;
@@ -3976,7 +4054,7 @@ class IrohDaemonService {
 		for (const launch of launches) {
 			if (launch.sessionGeneration !== undefined) continue;
 			if (holders.some(({ sessionId }) => sessionId === launch.sessionId)) continue;
-			parts.add(`a review of PR #${launch.placement.pullRequest.number} is about to open there`);
+			parts.add(`a review of PR #${launch.placement.pullRequest.number} was prepared there and has not opened`);
 		}
 		if (parts.size === 0) {
 			return "a Volt session the daemon cannot name is using the worktree, such as a print run or a --no-session conversation";
@@ -6017,6 +6095,7 @@ class IrohDaemonService {
 		relayCount: number;
 		remoteTransport: RemoteTransportHealth;
 		relayCredential?: ControlRelayCredentialStatus;
+		relayEnvironment: ControlRelayEnvironmentStatus;
 	} {
 		return {
 			phoneConnections: this.clientConnections.size,
@@ -6038,6 +6117,11 @@ class IrohDaemonService {
 							this.relayCredentialNextRefreshAt,
 						),
 					}),
+			relayEnvironment: relayEnvironmentStatus(
+				{ relayMode: this.relayMode, relayUrls: this.relayUrls },
+				this.config,
+				this.services,
+			),
 		};
 	}
 

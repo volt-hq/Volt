@@ -141,6 +141,8 @@ export interface ReviewCodeHostContextCaptureOptions {
 	/** Host-pinned executable for every local Git lookup in a potentially probe-eligible capture. */
 	probeGit?: string;
 	number?: string;
+	/** For numbered lookups only: the remote a prepared review recorded. Without it, the checkout selects one. */
+	remote?: string;
 	/** Selected PR identity to verify against workspace resolution, never a repository override. */
 	expectedUrl?: string;
 	maxPullRequestNumber: number;
@@ -197,7 +199,7 @@ export interface ResolvedPullRequestCheckout {
 
 export type ResolvePullRequestCheckoutOptions = Pick<
 	ReviewCodeHostContextCaptureOptions,
-	"cwd" | "number" | "expectedUrl" | "maxPullRequestNumber" | "signal"
+	"cwd" | "number" | "remote" | "expectedUrl" | "maxPullRequestNumber" | "signal"
 >;
 
 export type ResolvePullRequestCheckoutResult =

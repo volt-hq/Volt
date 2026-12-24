@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import type { ThinkingLevel } from "@hansjm10/volt-agent-core";
-import type { Api, DeepReadonly, Model } from "@hansjm10/volt-ai";
+import type { Api, DeepReadonly, Model, ProviderError, ProviderErrorKind } from "@hansjm10/volt-ai";
 import type { RpcGitContext } from "@hansjm10/volt-protocol/git-context";
 import { minimatch } from "minimatch";
 import { spawnProcess } from "../utils/child-process.ts";
@@ -712,7 +712,7 @@ async function loadReviewContextFiles(
 	return files;
 }
 
-function createReviewResourceLoader(
+export function createReviewResourceLoader(
 	systemPrompt: string,
 	agentsFiles: Array<{ path: string; content: string }>,
 ): ResourceLoader {
@@ -865,6 +865,7 @@ export interface ReviewRunResult {
 	parsed?: ParsedReview;
 	/** For a review that follows an earlier run: the decisions that found that run's findings fixed. */
 	fixedPriorFindings?: ReviewPriorFindingDecision[];
+	/** For the local user: may hold a provider's or an error's own text. */
 	errorMessage?: string;
 	/** Host-generated stage diagnosis; safe for PR persistence and remote clients. */
 	publicErrorMessage?: string;
@@ -1072,8 +1073,8 @@ export interface ResolveBoundReviewSnapshotOptions {
 /**
  * Resolve `target` to a snapshot. A pull request review in a conversation bound to a pull request must be
  * that pull request, in its checkout: the target takes the binding's number and URL, the code host is asked
- * from where the binding was made, and the snapshot is checked against the binding. The caller disposes
- * the snapshot.
+ * from the binding's source repository through its remote, and the snapshot is checked against the binding.
+ * The caller disposes the snapshot.
  */
 export async function resolveBoundReviewSnapshot(
 	options: ResolveBoundReviewSnapshotOptions,
@@ -1096,6 +1097,7 @@ export async function resolveBoundReviewSnapshot(
 			...captureOptions,
 			cwd: binding.sourceCwd,
 			number,
+			remote: binding.remote,
 			expectedUrl: binding.pullRequest.url,
 		});
 		const boundProvider = getCodeHostProvider(binding.pullRequest.provider);
@@ -1275,7 +1277,7 @@ function addSessionUsage(left: SessionUsageTotals, right: SessionUsageTotals): S
 	};
 }
 
-function collectSessionUsage(session: AgentSession): {
+export function collectSessionUsage(session: AgentSession): {
 	totals: SessionUsageTotals;
 	contextUsage: ReturnType<AgentSession["getContextUsage"]>;
 	latestCacheHitRate: number | undefined;
@@ -1366,14 +1368,41 @@ function reviewPassServices(
 	};
 }
 
+/** Why a pass's model request failed, as far as its provider's classification tells, and what to do about it. */
+function modelRequestAdvice(kind: ProviderErrorKind | undefined): string {
+	switch (kind) {
+		case "quota":
+			return "The model's usage limit or credit is used up. Run /usage to see when it resets, or use another review model.";
+		case "auth":
+			return "The provider refused the sign-in. Sign in again with /login, then retry the review.";
+		case "rate_limit":
+		case "overloaded":
+		case "server":
+		case "network":
+		case "timeout":
+			return "The provider is busy or cannot be reached. Retry the review in a few minutes.";
+		default:
+			return "Check provider availability and authentication, then retry the review.";
+	}
+}
+
+/** A pass that failed. Its `message` is host-generated: records, reports, and remote clients may hold it. */
 class ReviewPassError extends Error {
-	constructor(phase: ReviewPass, reason: "request" | "report", cause?: unknown) {
+	/** The provider's own text for a failed model request, which only a local client may read. */
+	readonly providerText: string | undefined;
+
+	constructor(
+		phase: ReviewPass,
+		reason: "request" | "report",
+		detail: { readonly cause?: unknown; readonly providerError?: ProviderError },
+	) {
 		super(
 			reason === "request"
-				? `Review ${phase} model request failed. Check provider availability and authentication, then retry the review.`
+				? `Review ${phase} model request failed. ${modelRequestAdvice(detail.providerError?.kind)}`
 				: `Review ${phase} report validation failed after one repair attempt. The model did not provide the required report or code evidence. Retry with a narrower --scope or another review model.`,
-			{ cause },
+			{ cause: detail.cause },
 		);
+		this.providerText = detail.providerError?.message.trim() || undefined;
 	}
 }
 
@@ -1511,12 +1540,12 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 					{ expandPromptTemplates: false },
 				);
 			} catch (error) {
-				throw new ReviewPassError(options.name, "request", error);
+				throw new ReviewPassError(options.name, "request", { cause: error });
 			}
 			if (options.signal?.aborted) throw new Error("Review aborted");
 			const lastAssistant = [...session.messages].reverse().find((message) => message.role === "assistant");
 			if (lastAssistant?.role === "assistant" && lastAssistant.stopReason === "error") {
-				throw new ReviewPassError(options.name, "request", lastAssistant.error?.message);
+				throw new ReviewPassError(options.name, "request", { providerError: lastAssistant.error });
 			}
 			const report = options.collector.getReport();
 			const errors = await options.repair(report, attempt === 1);
@@ -1525,7 +1554,7 @@ async function runReviewPass<TReport>(options: ReviewPassOptions<TReport>): Prom
 				return { report, usage: publishUsage(), staticInspectionOnly };
 			}
 			previousErrors = errors.length > 0 ? errors : ["The terminating report tool was not called."];
-			if (attempt === 1) throw new ReviewPassError(options.name, "report", previousErrors);
+			if (attempt === 1) throw new ReviewPassError(options.name, "report", { cause: previousErrors });
 		}
 		throw new Error(`${options.name} pass did not complete`);
 	} finally {
@@ -2089,10 +2118,14 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 	} catch (error) {
 		if (options.signal?.aborted || (error instanceof Error && error.message === "Review aborted"))
 			return { aborted: true, raw: "" };
+		const providerText = error instanceof ReviewPassError ? error.providerText : undefined;
 		return {
 			aborted: false,
 			raw: "",
-			errorMessage: error instanceof Error ? error.message : String(error),
+			// The provider's text follows on the same line: a client's status line shows only the first.
+			errorMessage:
+				(error instanceof Error ? error.message : String(error)) +
+				(providerText === undefined ? "" : ` ${providerText}`),
 			publicErrorMessage:
 				error instanceof ReviewPassError || error instanceof ReviewCheckoutSetupError
 					? error.message

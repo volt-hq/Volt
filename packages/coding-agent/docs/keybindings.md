@@ -136,7 +136,7 @@ This routing remains configurable through the ordinary action bindings. For exam
 | `app.debug` | `f12` | Capture diagnostics without interrupting work (`/debug`) |
 | `app.suspend` | `ctrl+z` (none on Windows) | Suspend to background |
 | `app.mode.toggle` | `shift+tab` | Toggle Build and Plan mode |
-| `app.plan.togglePane` | `alt+p` | Switch focus between the conversation and responsive plan pane |
+| `app.plan.togglePane` | `alt+p` | Switch focus between the conversation and the plan panel (fullscreen: the plan pane); in a smaller terminal, open or close the plan's checklist viewer |
 | `app.editor.external` | `ctrl+g` | Open in external editor (`$VISUAL` or `$EDITOR`) |
 | `app.clipboard.pasteImage` | `ctrl+v` (`alt+v` on Windows) | Paste image from clipboard |
 

@@ -212,6 +212,8 @@ export class WorktreeLifecycle {
 	private readonly options: WorktreeLifecycleOptions;
 	private readonly runGit: WorktreeGitRunner;
 	private readonly now: () => number;
+	/** The last skipped cleanup of each checkout since the daemon started, by workspace and worktree id. */
+	private readonly skippedCleanups = new Map<string, { reason: string; at: number }>();
 
 	constructor(options: WorktreeLifecycleOptions) {
 		this.options = options;
@@ -346,19 +348,7 @@ export class WorktreeLifecycle {
 					)
 				)
 					throw new Error("not_disposable");
-				if (
-					this.options.isPreparing(workspaceName, id) ||
-					record.prReviewLaunches?.some((launch) => launch.sessionGeneration === undefined) ||
-					current.allWorktrees.some((entry) =>
-						entry.prReviewLaunches?.some((launch) => {
-							// Pending and bound reviews still validate and resolve the PR from this source,
-							// even when their own checkout is archived for later resume.
-							const source = relative(record.path, launch.placement.sourceCwd);
-							return source !== ".." && !source.startsWith(`..${sep}`) && !isAbsolute(source);
-						}),
-					)
-				)
-					throw new Error("busy");
+				if (this.options.isPreparing(workspaceName, id)) throw new Error("busy");
 				const storedSessions = await this.options.storedSessions(current.workspace, record);
 				const sessionIds = [...new Set([...record.sessionIds, ...storedSessions.map((session) => session.id)])];
 				// The archived record binds the default store's unbound sessions here. Record that
@@ -375,8 +365,12 @@ export class WorktreeLifecycle {
 						: [...sessionIds, record.createdBySessionId];
 				if (holders.some((sessionId) => this.options.hasActiveSession?.(workspaceName, sessionId)))
 					throw new Error("busy");
-				// An unbound checkout can still be awaiting its first agent attach.
-				if (holders.length === 0) throw new Error("pending_launch");
+				// An unbound checkout can still be awaiting its first agent attach, and a reused one its review.
+				if (
+					holders.length === 0 ||
+					record.prReviewLaunches?.some((launch) => launch.sessionGeneration === undefined)
+				)
+					throw new Error("pending_launch");
 				release = this.options.reserveSessions?.(workspaceName, holders);
 				if (!release) throw new Error("busy");
 				if (
@@ -590,7 +584,23 @@ export class WorktreeLifecycle {
 		return restored;
 	}
 
+	/**
+	 * Why cleanup last skipped the record's checkout; undefined once the checkout
+	 * is gone, and for a skip of an earlier worktree with the same id.
+	 */
+	cleanupSkipReason(record: IrohRemoteWorkspaceWorktree): string | undefined {
+		const skipped = this.skippedCleanups.get(`${record.workspaceName}\0${record.id}`);
+		return skipped !== undefined && skipped.at >= record.createdAt && hasRetainedWorktreeCheckout(record)
+			? skipped.reason
+			: undefined;
+	}
+
 	private async audit(workspace: string, worktreeId: string, success: boolean, reason?: string): Promise<void> {
+		// Before the log write, so that a skip in the log is already in the list.
+		const key = `${workspace}\0${worktreeId}`;
+		if (reason === undefined || reason === "already_archived" || reason === "worktree_not_found")
+			this.skippedCleanups.delete(key);
+		else this.skippedCleanups.set(key, { reason, at: this.now() });
 		await this.options.auditLogger
 			.log({
 				type: success ? "worktree_retention_removed" : "worktree_retention_skipped",

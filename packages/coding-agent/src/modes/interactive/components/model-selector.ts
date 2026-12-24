@@ -11,6 +11,7 @@ import {
 } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import type { ListDialog } from "./fitted-dialog.ts";
 import { keyHint } from "./keybinding-hints.ts";
 
 interface ModelItem {
@@ -40,7 +41,9 @@ function isCurrent(current: ModelSelectorCatalog["current"], model: RpcCatalogMo
 /**
  * Component that renders a model selector with search
  */
-export class ModelSelectorComponent extends Container implements Focusable {
+export class ModelSelectorComponent extends Container implements Focusable, ListDialog {
+	readonly mostEntries = 10;
+	private maxVisible = this.mostEntries;
 	private searchInput: Input;
 
 	// Focusable implementation - propagate to searchInput for IME cursor positioning
@@ -188,15 +191,20 @@ export class ModelSelectorComponent extends Container implements Focusable {
 		this.updateList();
 	}
 
+	showEntries(count: number): void {
+		if (count === this.maxVisible) return;
+		this.maxVisible = count;
+		this.updateList();
+	}
+
 	private updateList(): void {
 		this.listContainer.clear();
 
-		const maxVisible = 10;
 		const startIndex = Math.max(
 			0,
-			Math.min(this.selectedIndex - Math.floor(maxVisible / 2), this.filteredModels.length - maxVisible),
+			Math.min(this.selectedIndex - Math.floor(this.maxVisible / 2), this.filteredModels.length - this.maxVisible),
 		);
-		const endIndex = Math.min(startIndex + maxVisible, this.filteredModels.length);
+		const endIndex = Math.min(startIndex + this.maxVisible, this.filteredModels.length);
 
 		// Show visible slice of filtered models
 		for (let i = startIndex; i < endIndex; i++) {

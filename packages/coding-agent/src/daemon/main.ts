@@ -17,6 +17,7 @@ import { IrohRemotePushRelayHttpClient, revokeIrohRemoteClientPushTargets } from
 import {
 	IROH_REMOTE_WORKSPACE_HAS_WORKTREES_ERROR,
 	IrohRemoteHostStateManager,
+	IrohRemoteWorkspaceNameTakenError,
 	isIrohRemoteWorkspaceHasWorktreesError,
 } from "../core/remote/iroh/state-manager.ts";
 import { sweepScratchDirectories } from "../core/session-scratch.ts";
@@ -35,6 +36,7 @@ import { ChangeStore } from "./changes-store.ts";
 import type {
 	ControlClientStatus,
 	ControlRelayCredentialStatus,
+	ControlRelayEnvironmentStatus,
 	ControlRequest,
 	ControlRevokedClientStatus,
 	ControlWorkspaceStatus,
@@ -211,6 +213,7 @@ export interface VoltdServiceExtensionInstance {
 		relayCount?: number;
 		remoteTransport?: RemoteTransportHealth;
 		relayCredential?: ControlRelayCredentialStatus;
+		relayEnvironment?: ControlRelayEnvironmentStatus;
 	};
 	/** Redeem a relay hello by its proof of the offer's token on this connection; true when the socket was taken over. */
 	admitRelay?(
@@ -398,6 +401,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	}
 	if (remoteSettings.lanDiscovery !== undefined && typeof remoteSettings.lanDiscovery !== "boolean") {
 		log("error", "invalid remote.lanDiscovery setting: expected a boolean");
+		return finishBeforeServing(1);
+	}
+	try {
+		settingsManager.getRemoteRelay();
+	} catch (error) {
+		log("error", error instanceof Error ? error.message : String(error));
 		return finishBeforeServing(1);
 	}
 	const lanDiscoveryEnabled = remoteSettings.lanDiscovery !== false && process.env.VOLT_DISABLE_LAN_DISCOVERY !== "1";
@@ -766,6 +775,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				}));
 				let phoneConnections = 0;
 				let relayCredential: ControlRelayCredentialStatus | undefined;
+				let relayEnvironment: ControlRelayEnvironmentStatus | undefined;
 				let remoteTransport: RemoteTransportHealth = {
 					state: "unavailable",
 					reasonCode: "extension_missing",
@@ -775,6 +785,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					const extras = extension.statusExtras?.();
 					phoneConnections += extras?.phoneConnections ?? 0;
 					relayCredential = extras?.relayCredential ?? relayCredential;
+					relayEnvironment = extras?.relayEnvironment ?? relayEnvironment;
 					if (extras?.remoteTransport) {
 						remoteTransport = extras.remoteTransport;
 					}
@@ -790,6 +801,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					phoneConnections,
 					remoteTransport,
 					...(relayCredential === undefined ? {} : { relayCredential }),
+					...(relayEnvironment === undefined ? {} : { relayEnvironment }),
 					workspaces,
 					clients: toClientStatuses(),
 					revokedClients: toRevokedClientStatuses(),
@@ -833,7 +845,13 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 						?.generation;
 				const previousGeneration = generationOf();
 				// An explicit registration shares the workspace, a local-only one included (D17).
-				await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, "shared");
+				try {
+					await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, "shared");
+				} catch (error) {
+					if (!(error instanceof IrohRemoteWorkspaceNameTakenError)) throw error;
+					connection.send({ type: "error", id: request.id, code: error.code, message: error.message });
+					return;
+				}
 				// A replace fences the old authority: its workers retire before the replace is reported (W4).
 				if (previousGeneration !== undefined && generationOf() !== previousGeneration) {
 					await workers.fenceWorkspace(request.name);
