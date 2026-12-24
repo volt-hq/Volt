@@ -697,6 +697,15 @@ explicitly: select and prepare a new review instead of retargeting an existing
 one. Successful checkouts remain after cancellation or later configuration
 failure, available for retry or explicit worktree removal.
 
+Once preparation is done, the worktree a review was started from is no longer
+held for that review: later lookups use the workspace's repository and the
+remote recorded for the review. Cleanup may take that worktree once nothing
+uses it. This includes a worktree the review itself ran in, once the review has
+opened and its conversation is closed; resuming the review then restores the
+checkout. Removal is where the two differ: removing a worktree a review was
+only started from does not affect the review, while removing the worktree a
+review runs in ends that review's checkout.
+
 General, findings handoffs and finding discussions inherit the same checkout.
 Ordinary discussion/fix prompts may edit it; resume never undoes those edits.
 Starting another bound PR review requires a clean checkout at the original PR

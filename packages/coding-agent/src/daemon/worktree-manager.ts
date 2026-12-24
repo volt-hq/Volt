@@ -473,20 +473,14 @@ export class WorktreeManager {
 				return result;
 			options.signal?.throwIfAborted();
 			options.assertCurrent?.();
-			if (!(await this.reclaimCapacity(workspace.name, undefined, options.prReviewLaunch?.placement.sourceCwd)))
-				return result;
+			if (!(await this.reclaimCapacity(workspace.name))) return result;
 		}
 	}
 
-	private async reclaimCapacity(workspaceName: string, excludedId?: string, sourceCwd?: string): Promise<boolean> {
+	private async reclaimCapacity(workspaceName: string, excludedId?: string): Promise<boolean> {
 		const records = await this.stateManager.listWorktrees(workspaceName);
 		for (const record of records.sort((a, b) => (a.inactiveAt ?? a.createdAt) - (b.inactiveAt ?? b.createdAt))) {
-			if (
-				record.id === excludedId ||
-				!hasRetainedWorktreeCheckout(record) ||
-				(sourceCwd !== undefined && isPathContained(record.path, sourceCwd))
-			)
-				continue;
+			if (record.id === excludedId || !hasRetainedWorktreeCheckout(record)) continue;
 			if ((await this.lifecycle.archive(workspaceName, record.id)).removed) return true;
 		}
 		return false;

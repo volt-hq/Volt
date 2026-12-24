@@ -752,7 +752,8 @@ async function handleWorktreeCommand(args: string[]): Promise<void> {
 			if (skipShown) {
 				console.error(
 					'cleanup keeps these until you act; "volt remote worktree remove <id> --workspace <name>" ' +
-						"removes one you no longer need, once its changes are committed or discarded",
+						"removes one you no longer need, once its changes are committed or discarded, " +
+						"unless a review prepared there has not opened",
 				);
 			}
 			if (response.worktrees.length === 0) {

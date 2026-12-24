@@ -432,7 +432,7 @@ Session listings and state responses expose the value as optional `startingGitCo
 
 ### PR Review Binding
 
-`pr_review_binding` records the immutable PR checkout a review session is bound to. Its one field, `placement`, names the workspace and its generation, the worktree, the session `cwd` (which must be the session's), the source checkout and repository directory, the GitHub pull request (URL, number, title, repository, head ref and commit), and the canonical repository identities and remote. A log holds at most one: recording the same placement again is a no-op, and a different one is refused.
+`pr_review_binding` records the immutable PR checkout a review session is bound to. Its one field, `placement`, names the workspace and its generation, the worktree, the session `cwd` (which must be the session's), the source checkout (the repository in the workspace, never a managed worktree) and repository directory, the GitHub pull request (URL, number, title, repository, head ref and commit), and the canonical repository identities and remote. A log holds at most one: recording the same placement again is a no-op, and a different one is refused.
 
 ### Review Runs
 

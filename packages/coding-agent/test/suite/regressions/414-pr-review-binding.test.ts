@@ -344,7 +344,12 @@ describe("#414 host-owned PR review bindings", () => {
 			const prepared = await prepare(target);
 			expect(prepared.target).toEqual({ kind: "pr", number: "414", expectedUrl: placement.pullRequest.url });
 			expect(capture).toHaveBeenLastCalledWith(
-				expect.objectContaining({ cwd: source, number: "414", expectedUrl: placement.pullRequest.url }),
+				expect.objectContaining({
+					cwd: source,
+					number: "414",
+					remote: placement.remote,
+					expectedUrl: placement.pullRequest.url,
+				}),
 			);
 			await snapshot.dispose();
 		}

@@ -3976,7 +3976,7 @@ class IrohDaemonService {
 		for (const launch of launches) {
 			if (launch.sessionGeneration !== undefined) continue;
 			if (holders.some(({ sessionId }) => sessionId === launch.sessionId)) continue;
-			parts.add(`a review of PR #${launch.placement.pullRequest.number} is about to open there`);
+			parts.add(`a review of PR #${launch.placement.pullRequest.number} was prepared there and has not opened`);
 		}
 		if (parts.size === 0) {
 			return "a Volt session the daemon cannot name is using the worktree, such as a print run or a --no-session conversation";

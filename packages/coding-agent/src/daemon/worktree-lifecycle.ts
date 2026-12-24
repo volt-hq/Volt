@@ -348,19 +348,7 @@ export class WorktreeLifecycle {
 					)
 				)
 					throw new Error("not_disposable");
-				if (
-					this.options.isPreparing(workspaceName, id) ||
-					record.prReviewLaunches?.some((launch) => launch.sessionGeneration === undefined) ||
-					current.allWorktrees.some((entry) =>
-						entry.prReviewLaunches?.some((launch) => {
-							// Pending and bound reviews still validate and resolve the PR from this source,
-							// even when their own checkout is archived for later resume.
-							const source = relative(record.path, launch.placement.sourceCwd);
-							return source !== ".." && !source.startsWith(`..${sep}`) && !isAbsolute(source);
-						}),
-					)
-				)
-					throw new Error("busy");
+				if (this.options.isPreparing(workspaceName, id)) throw new Error("busy");
 				const storedSessions = await this.options.storedSessions(current.workspace, record);
 				const sessionIds = [...new Set([...record.sessionIds, ...storedSessions.map((session) => session.id)])];
 				// The archived record binds the default store's unbound sessions here. Record that
@@ -377,8 +365,12 @@ export class WorktreeLifecycle {
 						: [...sessionIds, record.createdBySessionId];
 				if (holders.some((sessionId) => this.options.hasActiveSession?.(workspaceName, sessionId)))
 					throw new Error("busy");
-				// An unbound checkout can still be awaiting its first agent attach.
-				if (holders.length === 0) throw new Error("pending_launch");
+				// An unbound checkout can still be awaiting its first agent attach, and a reused one its review.
+				if (
+					holders.length === 0 ||
+					record.prReviewLaunches?.some((launch) => launch.sessionGeneration === undefined)
+				)
+					throw new Error("pending_launch");
 				release = this.options.reserveSessions?.(workspaceName, holders);
 				if (!release) throw new Error("busy");
 				if (
