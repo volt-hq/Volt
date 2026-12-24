@@ -749,7 +749,7 @@ The TUI's relay command handler (shared `conversation-commands.ts`) implements t
 
 ### 6.8 Footer indicator
 
-Add a "phone attached" segment via the existing footer-data-provider seam (the mechanism used by `setFooter`/footer data providers in interactive mode): visible when `relayCount() >= 1`, shows `📱 n` (or `[phone n]` in ASCII terminals). Updates on `relay_offer` accept / `relay_closed`.
+Add a "phone attached" segment via the existing footer-data-provider seam (the mechanism used by `setFooter`/footer data providers in interactive mode): visible when `relayCount() >= 1`, shows `📱 n`. Updates on `relay_offer` accept / `relay_closed`.
 
 ### 6.9 Extension dialogs bind to the owner frontend
 

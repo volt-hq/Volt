@@ -138,6 +138,21 @@ import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
 import { isInstallTelemetryEnabled } from "../../core/telemetry.ts";
+import {
+	detectTerminalBackgroundTheme,
+	getAvailableThemes,
+	getCurrentThemeName,
+	getEditorTheme,
+	getMarkdownTheme,
+	initTheme,
+	loadThemeFromPath,
+	onThemeChange,
+	setRegisteredThemes,
+	setTheme,
+	stopThemeWatcher,
+	type Theme,
+	theme,
+} from "../../core/theme/runtime.ts";
 import { formatDuration } from "../../core/tools/render-utils.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { stripTerminalControls } from "../../core/ui/ansi-tokens.ts";
@@ -183,12 +198,37 @@ import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
+import {
+	editorTopBorderLabelForState,
+	formatKeyText,
+	keyDisplayText,
+	keyHint,
+	keyText,
+	PLAN_MODE_EDITOR_LABEL,
+	rawKeyHint,
+} from "./components/keybinding-hints.ts";
 import { LoadingScreenComponent } from "./components/loading-screen.ts";
+import { LoginDialogComponent } from "./components/login-dialog.ts";
+import { StartupHeaderComponent } from "./components/logo.ts";
+import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
+import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
 import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
+import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
+import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
+import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
+import { SettingsSelectorComponent } from "./components/settings-selector.ts";
 import { StreamingRenderCoalescer } from "./components/streaming-render-coalescer.ts";
+import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
+import { TreeSelectorComponent } from "./components/tree-selector.ts";
+import { TrustSelectorComponent } from "./components/trust-selector.ts";
+import { promptUserInput, type UserInputDialogFactory } from "./components/user-input-dialog.ts";
+import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import { VoltAnnouncementComponent } from "./components/volt-announcement.ts";
+import { WorkInspector } from "./components/work-inspector.ts";
+import { queuedWorkNoticeLine, workOutcomeLine } from "./components/work-notice.ts";
+import { WorkStatus } from "./components/work-status.ts";
 import type { ConversationPresenter, SelectorFactory } from "./conversation-presenter.ts";
 import { withEditorCompletions } from "./editor-completions.ts";
 import { ExtensionShortcutBindings } from "./extension-shortcuts.ts";
@@ -216,52 +256,6 @@ import { PanelFocus, UiPanels } from "./ui-node/panels.ts";
 import { TUI_SEMANTIC_THEME } from "./ui-node/semantic-theme.ts";
 import type { ToolCardWork } from "./ui-node/tool-card.ts";
 import { type DaemonWorktreeControl, openDaemonWorktreeControl } from "./worktree-control.ts";
-
-function isAsciiOnlyTerminal(): boolean {
-	const termProgram = process.env.TERM_PROGRAM ?? "";
-	return process.env.VOLT_ASCII === "1" || process.env.TERM === "linux" || termProgram === "";
-}
-
-import {
-	detectTerminalBackgroundTheme,
-	getAvailableThemes,
-	getCurrentThemeName,
-	getEditorTheme,
-	getMarkdownTheme,
-	initTheme,
-	loadThemeFromPath,
-	onThemeChange,
-	setRegisteredThemes,
-	setTheme,
-	stopThemeWatcher,
-	type Theme,
-	theme,
-} from "../../core/theme/runtime.ts";
-import {
-	editorTopBorderLabelForState,
-	formatKeyText,
-	keyDisplayText,
-	keyHint,
-	keyText,
-	PLAN_MODE_EDITOR_LABEL,
-	rawKeyHint,
-} from "./components/keybinding-hints.ts";
-import { LoginDialogComponent } from "./components/login-dialog.ts";
-import { StartupHeaderComponent } from "./components/logo.ts";
-import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/model-selector.ts";
-import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
-import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
-import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
-import { SessionSelectorComponent, type SessionSelectorItem } from "./components/session-selector.ts";
-import { SettingsSelectorComponent } from "./components/settings-selector.ts";
-import { TranscriptViewerBar } from "./components/transcript-viewer-bar.ts";
-import { TreeSelectorComponent } from "./components/tree-selector.ts";
-import { TrustSelectorComponent } from "./components/trust-selector.ts";
-import { promptUserInput, type UserInputDialogFactory } from "./components/user-input-dialog.ts";
-import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
-import { WorkInspector } from "./components/work-inspector.ts";
-import { queuedWorkNoticeLine, workOutcomeLine } from "./components/work-notice.ts";
-import { WorkStatus } from "./components/work-status.ts";
 
 /** Interface for components that can be expanded/collapsed */
 interface Expandable {
@@ -2241,7 +2235,7 @@ export class InteractiveMode {
 			// Warnings are the host's settings: they show as its catalog holds them.
 			contextWarningTokens:
 				this.catalogs.settings?.warnings?.contextTokens ?? this.settingsManager.getContextWarningTokens(),
-			phoneLabel: (count) => (isAsciiOnlyTerminal() ? `[phone ${count}]` : `📱 ${count}`),
+			phoneLabel: (count) => `📱 ${count}`,
 		});
 	}
 
