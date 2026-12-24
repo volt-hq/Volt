@@ -2113,6 +2113,23 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Ask what opening a conversation waits on, drawn even during a move: a
+	 * move holds rendering until its conversation shows, and a question asked
+	 * meanwhile must be seen.
+	 */
+	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
+		const suspension = this.sessionRenderSuspension;
+		this.sessionRenderSuspension = undefined;
+		suspension?.release();
+		try {
+			return await ask();
+		} finally {
+			// Still moving: rendering waits for the conversation again.
+			if (this.store.moving !== undefined) this.holdRendering();
+		}
+	}
+
+	/**
 	 * The conversation's directory is sensitive and no workspace holds it
 	 * (D17): yes registers it shared with paired devices, no registers it
 	 * local to this host; dismissing it opens nothing.
@@ -2121,9 +2138,11 @@ export class InteractiveMode {
 		const local = "No, register it for this computer only";
 		const shared = "Yes, register it for paired devices too";
 		// The safe answer comes first, so a keystroke meant for the editor cannot share the directory.
-		const answer = await this.showExtensionSelector(
-			`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
-			[local, shared],
+		const answer = await this.drawWhileAsking(() =>
+			this.showExtensionSelector(
+				`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
+				[local, shared],
+			),
 		);
 		return answer === shared ? "shared" : answer === local ? "local" : undefined;
 	}
@@ -2131,23 +2150,15 @@ export class InteractiveMode {
 	/**
 	 * A question the host opening the conversation asks before it is open: its
 	 * project trust prompt, or a `project_trust` hook's dialog (P7-8b). It
-	 * shows even while the TUI waits for the conversation a move leads to
-	 * (which holds rendering until that conversation shows), and it can show
-	 * while the user types, so keys typed as a choice appears do not answer
-	 * its selector: letters do not move the selection, and nothing but
+	 * can show while the user types, so keys typed as a choice appears do not
+	 * answer its selector: letters do not move the selection, and nothing but
 	 * cancelling counts for its first moment (a confirmation puts "No" first,
 	 * and the trust prompt lists its untrusting answers first itself).
 	 */
-	private async askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
-		try {
-			return await answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal);
-		} finally {
-			// Still moving: rendering waits for the conversation again.
-			if (this.store.moving !== undefined) this.holdRendering();
-		}
+	private askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
+		return this.drawWhileAsking(() =>
+			answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal),
+		);
 	}
 
 	/** An extension asked to shut down: at once when the conversation is idle, else once it settles. */
