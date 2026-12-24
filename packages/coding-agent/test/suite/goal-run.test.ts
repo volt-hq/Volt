@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
 import { formatGoalCheckpoint, GOAL_CONTINUE_TEXT, GOAL_CUSTOM_TYPE, type GoalState } from "../../src/core/goal.ts";
 import { ClientScope } from "../../src/core/host/client-scope.ts";
+import type { ConversationSessionWriter } from "../../src/core/session-writer.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import * as nativeTools from "../../src/core/tools/index.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
@@ -614,10 +615,17 @@ describe("stopping a goal", () => {
 		await startGoal(harness, OBJECTIVE);
 		await turn.asked;
 		const commit = Promise.withResolvers<void>();
-		const append = harness.session.sessionWriter.appendPlanningState.bind(harness.session.sessionWriter);
-		vi.spyOn(harness.session.sessionWriter, "appendPlanningState").mockImplementationOnce(async (planning) => {
-			await commit.promise;
-			return append(planning);
+		const writer = harness.session.sessionWriter as ConversationSessionWriter;
+		const guarded = writer.guarded.bind(writer);
+		vi.spyOn(writer, "guarded").mockImplementationOnce((guard) => {
+			const held = guarded(guard);
+			return {
+				...held,
+				appendPlanningState: async (planning) => {
+					await commit.promise;
+					return held.appendPlanningState(planning);
+				},
+			};
 		});
 		const stopped = Promise.all([harness.session.stopGoal(), harness.session.abort("keyboard_interrupt")]);
 		await until(() => harness.eventsOfType("agent_settled").length === 1);
