@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getAgentDir, VERSION } from "../config.ts";
 import { type IrohRemoteAccessPresetName, isIrohRemoteAccessPresetName } from "../core/remote/iroh/access-grant.ts";
 import { formatIrohRemoteTicketQrCode } from "../core/remote/iroh/qr.ts";
@@ -216,24 +216,23 @@ async function handlePairCommand(args: string[]): Promise<void> {
 			process.exitCode = 1;
 			return;
 		}
-		// Default the pairing workspace to the daemon workspace registered for the cwd,
-		// registering the cwd when nothing matches (name = basename).
+		// Default the pairing workspace to the registered workspace that contains the cwd,
+		// registering the cwd when there is none.
 		if (workspaceName === undefined) {
 			const cwd = await getCanonicalCwd();
 			const match = findWorkspaceForPath(status.workspaces, cwd);
 			if (match) {
 				workspaceName = match.name;
 			} else {
-				workspaceName = basename(cwd) || "workspace";
-				const registered = await session.client.request({
-					type: "workspace_register",
-					name: workspaceName,
-					path: cwd,
-				});
-				if (reportControlError(registered, "workspace register")) {
+				try {
+					const registered = await registerWorkspace({ path: cwd, connect: async () => session.client });
+					console.error(`registered workspace: ${registered.name} -> ${registered.path}`);
+					workspaceName = registered.name;
+				} catch (error) {
+					console.error(`Error: workspace register: ${error instanceof Error ? error.message : String(error)}`);
+					process.exitCode = 1;
 					return;
 				}
-				console.error(`registered workspace: ${workspaceName} -> ${cwd}`);
 			}
 		}
 

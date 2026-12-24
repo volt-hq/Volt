@@ -75,6 +75,14 @@ folder and keeps its worktree records. Without `--name`, the name of a folder
 that is gone still counts as taken, so give a moved repository its name with
 `--name`.
 
+Without `--workspace`, `volt remote pair` uses the registered workspace that
+contains the current folder. If there is none, it registers the folder first and
+chooses the name as `volt remote workspace add` does without `--name`. The name
+of a folder that is gone counts as taken here too, so give a moved repository its
+name back with `volt remote workspace add --name` before you pair. In a managed
+worktree that no registered workspace contains, `pair` is refused: pass the
+parent workspace with `--workspace`.
+
 `volt remote host` is gone; running it prints a pointer to `volt daemon
 start`. Phone transport requires a Node.js npm install or source checkout with
 the exact required `@hansjm10/volt-iroh` wrapper and its optional selected
