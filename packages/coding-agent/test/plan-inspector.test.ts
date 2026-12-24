@@ -2,7 +2,7 @@ import { setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
-import type { PlanningState, PlanPhase, PlanState } from "../src/core/planning.ts";
+import type { PlanningState, PlanPhase, PlanState, PlanStep } from "../src/core/planning.ts";
 import { initTheme, setTheme, theme } from "../src/core/theme/runtime.ts";
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsAction } from "../src/modes/interactive/components/plan-status.ts";
@@ -36,6 +36,21 @@ function planning(phase: PlanPhase, stepCount = 3): PlanningState {
 	return { mode: phase === "draft" || phase === "ready" ? "plan" : "build", plan };
 }
 
+/**
+ * An executing plan of 12 one-row steps on step `running`, which `changes`
+ * modify. Its body has 18 rows, and the first step is on the fifth.
+ */
+function executing(running: number, changes: Partial<PlanStep> = {}): PlanningState {
+	const state = planning("active", 12);
+	state.plan!.steps = Array.from({ length: 12 }, (_, index) => ({
+		id: `step-${index + 1}`,
+		text: `Lifecycle step ${index + 1}`,
+		status: index + 1 < running ? "completed" : index + 1 === running ? "in_progress" : "pending",
+		...(index + 1 === running ? changes : {}),
+	}));
+	return state;
+}
+
 function createInspector(
 	state: PlanningState,
 	options: {
@@ -58,6 +73,16 @@ function createInspector(
 
 function text(inspector: PlanInspectorComponent, width = 60): string {
 	return inspector.render(width).lines.map(stripAnsi).join("\n");
+}
+
+/** The plan rows the inspector shows, as its header gives them. */
+function position(inspector: PlanInspectorComponent): string | undefined {
+	return /rows \d+–\d+\/\d+/.exec(text(inspector))?.[0];
+}
+
+/** The plan rows on the inspector's page: those between its three header rows and its hint. */
+function page(inspector: PlanInspectorComponent): string[] {
+	return text(inspector).split("\n").slice(3, -1);
 }
 
 beforeAll(() => {
@@ -422,13 +447,14 @@ describe("PlanInspectorComponent", () => {
 		}
 		expect(stripAnsi(inspector.render(48).lines[2]!).trimEnd()).toMatch(/…$/);
 
-		// A pane of 5 rows still has the step, a body row and the hint; a shorter one leaves the step out.
+		// A pane of 5 rows still has the step, a body row and the hint; a shorter one leaves the step out. Only the
+		// header cuts the step short: the body, whose one row shows it too, wraps it.
 		for (const rows of [23, 12, 5, 4]) {
 			inspector.setViewportRows(rows);
 			const output = text(inspector, 72);
 			expect(output.split("\n")).toHaveLength(rows);
 			expect(output).toContain("scroll");
-			expect(output.split("\n")[2]!.includes("● 2 Render")).toBe(rows >= 5);
+			expect(/● 2 Render.*…$/.test(output.split("\n")[2]!.trimEnd())).toBe(rows >= 5);
 		}
 	});
 
@@ -478,6 +504,183 @@ describe("PlanInspectorComponent", () => {
 		inspector.setPlanning(planning("active", 40));
 		inspector.setPlanning(planning("draft", 40));
 		expect(text(inspector)).toContain("rows 1–");
+	});
+
+	it("follows the running step, one row above it, and moves only when the step is not wholly on the page", () => {
+		const inspector = createInspector(executing(1));
+		inspector.setViewportRows(12);
+		for (const [running, rows] of [
+			[1, "rows 1–8/18"],
+			[2, "rows 1–8/18"],
+			[3, "rows 1–8/18"],
+			[4, "rows 1–8/18"],
+			[5, "rows 8–15/18"],
+			[11, "rows 8–15/18"],
+			[12, "rows 11–18/18"],
+		] as const) {
+			inspector.setPlanning(executing(running));
+			expect(position(inspector)).toBe(rows);
+			// The position stays when nothing changed.
+			expect(position(inspector)).toBe(rows);
+		}
+		// A note that no longer fits the page counts as part of the step.
+		inspector.setPlanning(executing(4));
+		expect(position(inspector)).toBe("rows 7–14/18");
+		inspector.setPlanning(executing(10));
+		expect(position(inspector)).toBe("rows 7–14/18");
+		inspector.setPlanning(executing(10, { note: "Half done" }));
+		expect(position(inspector)).toBe("rows 12–19/19");
+	});
+
+	it("follows a running substep by its own rows", () => {
+		// On the first of an outcome's two tasks.
+		const grouped = (outcome: number): PlanningState => {
+			const state = executing(outcome);
+			state.plan!.steps = state.plan!.steps.map((step, index) => ({
+				...step,
+				substeps: [1, 2].map((number) => ({
+					id: `${step.id}-${number}`,
+					text: `Task ${index + 1}.${number}`,
+					status: index + 1 === outcome && number === 2 ? "pending" : step.status,
+				})),
+			}));
+			return state;
+		};
+		const inspector = createInspector(grouped(1));
+		inspector.setViewportRows(8);
+		for (let outcome = 1; outcome <= 12; outcome++) {
+			inspector.setPlanning(grouped(outcome));
+			const shown = page(inspector);
+			expect(shown).toHaveLength(4);
+			const row = shown.findIndex((line) => line.includes(`● ${outcome}.1 Task ${outcome}.1`));
+			expect(row).toBeGreaterThan(0);
+			expect(shown[row - 1]).toMatch(new RegExp(`● ${outcome} +Lifecycle step ${outcome} +0/2 tasks`));
+		}
+	});
+
+	it("moves at most once when a step finishes in one update and the next starts in another", () => {
+		const inspector = createInspector(executing(4));
+		inspector.setViewportRows(12);
+		expect(position(inspector)).toBe("rows 1–8/18");
+		inspector.setPlanning(executing(4, { status: "completed" }));
+		expect(position(inspector)).toBe("rows 8–15/18");
+		inspector.setPlanning(executing(5));
+		expect(position(inspector)).toBe("rows 8–15/18");
+
+		// The same from an outcome's last substep to the next outcome's first, which closes one group and opens the other.
+		type Status = PlanStep["status"];
+		const grouped = (last: Status, first: Status): PlanningState => {
+			const outcome = (index: number, statuses: Status[], status: Status): PlanStep => ({
+				id: `outcome-${index}`,
+				text: `Outcome ${index}`,
+				status,
+				substeps: statuses.map((item, task) => ({
+					id: `${index}-${task}`,
+					text: `Task ${task + 1}`,
+					status: item,
+				})),
+			});
+			const next = executing(1);
+			next.plan!.steps = [
+				outcome(1, ["completed", "completed", "completed", "completed", last], last),
+				outcome(2, [first, "pending", "pending", "pending", "pending"], first),
+				...executing(0).plan!.steps.slice(2),
+			];
+			return next;
+		};
+		const groups = createInspector(grouped("in_progress", "pending"));
+		groups.setViewportRows(8);
+		expect(page(groups).join("\n")).toContain("● 1.5 Task 5");
+		groups.setPlanning(grouped("completed", "pending"));
+		const moved = position(groups);
+		expect(page(groups).join("\n")).toContain("○ 2.1 Task 1");
+		groups.setPlanning(grouped("completed", "in_progress"));
+		expect(position(groups)).toBe(moved);
+		expect(page(groups).join("\n")).toContain("● 2.1 Task 1");
+	});
+
+	it("shows a step that fills the page or more from its first row, without moving back and forth", () => {
+		// A page of 8 rows; each word of the detail takes one.
+		for (const [detailRows, first] of [
+			[6, " ✓ 2  Lifecycle step 2"],
+			[7, " ● 3  Lifecycle step 3"],
+			[12, " ● 3  Lifecycle step 3"],
+		] as const) {
+			const requestRender = vi.fn();
+			const inspector = createInspector(executing(1), { requestRender });
+			inspector.setViewportRows(12);
+			expect(position(inspector)).toBe("rows 1–8/18");
+			// Its first row is on this page already, which is not enough.
+			inspector.setPlanning(executing(3, { detail: Array(detailRows).fill("x".repeat(40)).join(" ") }));
+			const shown = page(inspector);
+			expect(shown[0]).toBe(first);
+			const requested = requestRender.mock.calls.length;
+			for (let frame = 0; frame < 3; frame++) expect(page(inspector)).toEqual(shown);
+			expect(requestRender).toHaveBeenCalledTimes(requested);
+
+			// Scrolled away and back, the panel follows again: its narrower page, whose rows wrap, starts the same.
+			inspector.focused = true;
+			inspector.handleInput("\x1b[B");
+			inspector.handleInput("\x1b[A");
+			inspector.focused = false;
+			expect(page(inspector)).toEqual(shown);
+			if (detailRows >= 7) expect(text(inspector, 20).split("\n")[3]).toContain("● 3");
+		}
+	});
+
+	it("holds a position the user scrolled to while the step runs, and while the panel is highlighted", () => {
+		const scrolledUp = (): PlanInspectorComponent => {
+			const inspector = createInspector(executing(6));
+			inspector.setViewportRows(12);
+			expect(position(inspector)).toBe("rows 9–16/18");
+			inspector.focused = true;
+			inspector.handleInput("\x1b[5~");
+			expect(position(inspector)).toBe("rows 1–8/18");
+			return inspector;
+		};
+		const left = scrolledUp();
+		left.focused = false;
+		left.setPlanning(executing(6, { note: "Half done" }));
+		expect(position(left)).toBe("rows 1–8/19");
+		left.setPlanning(executing(7));
+		expect(position(left)).toBe("rows 10–17/18");
+
+		// Selected without the focus, as under a search, is highlighted too.
+		const selected = scrolledUp();
+		selected.setSelected(true);
+		selected.focused = false;
+		selected.setPlanning(executing(7));
+		expect(position(selected)).toBe("rows 1–8/18");
+		selected.setSelected(false);
+		expect(position(selected)).toBe("rows 10–17/18");
+	});
+
+	it("ends the hold once the running step is on the page and the user left, and with a new approval", () => {
+		const inspector = createInspector(executing(6));
+		inspector.setViewportRows(12);
+		text(inspector);
+		inspector.focused = true;
+		inspector.handleInput("\x1b[5~");
+		inspector.handleInput("\x1b[B");
+		inspector.handleInput("\x1b[B");
+		expect(position(inspector)).toBe("rows 3–10/18");
+		expect(page(inspector).at(-1)).toBe(" ● 6  Lifecycle step 6");
+		// A note pushes the step off the page: the panel holds while it has the focus.
+		inspector.setPlanning(executing(6, { note: "Half done" }));
+		expect(position(inspector)).toBe("rows 3–10/19");
+		inspector.setPlanning(executing(6));
+		inspector.focused = false;
+		expect(position(inspector)).toBe("rows 3–10/18");
+		inspector.setPlanning(executing(6, { note: "Half done" }));
+		expect(position(inspector)).toBe("rows 9–16/19");
+
+		inspector.handleInput("\x1b[5~");
+		expect(position(inspector)).toBe("rows 1–8/19");
+		inspector.setPlanning(planning("draft", 12));
+		inspector.setPlanning(planning("ready", 12));
+		expect(position(inspector)).toMatch(/^rows 1–/);
+		inspector.setPlanning(executing(6));
+		expect(position(inspector)).toBe("rows 9–16/18");
 	});
 
 	it("follows the summary when it changes, goes away, or comes with another plan", () => {
@@ -663,8 +866,35 @@ describe("PlanInspectorComponent", () => {
 		expect(before).toContain("very long completed lifecycle");
 		inspector.handleInput("\x1b[6~");
 		const after = text(inspector, 48);
-		expect(after).toMatch(/rows (?!1–)\d+–/);
+		expect(after).toMatch(/rows (?!1–)\d+–\d+\/\d+/);
 		expect(after).not.toContain("active lifecycle title");
+
+		// The next step brings itself and the row above it onto the page, and another plan opens at its start.
+		const progressed = structuredClone(state);
+		progressed.plan!.steps[1]!.status = "completed";
+		progressed.plan!.steps[2]!.status = "in_progress";
+		inspector.setPlanning(progressed);
+		const updated = text(inspector, 48);
+		expect(updated).toContain("2/30");
+		expect(updated.split("\n").slice(3, 5)).toEqual([" ✓ 2  Lifecycle step 2", " ● 3  Lifecycle step 3"]);
+		inspector.setPlanning({ ...progressed, plan: { ...progressed.plan!, id: "plan-2" } });
+		expect(text(inspector, 48)).toContain("rows 1–");
+	});
+
+	it("never shows more rows than its budget and pads none of them", () => {
+		for (const phase of ["active", "ready"] as const) {
+			const inspector = createInspector(planning(phase));
+			let rows: string[] = [];
+			for (let budget = 1; budget <= 22; budget++) {
+				inspector.setViewportRows(budget);
+				rows = text(inspector, 100).split("\n");
+				expect(rows.length).toBeLessThanOrEqual(budget);
+			}
+			// With rows to spare, the hint still follows the plan's last row, or a ready plan's actions, directly.
+			expect(rows.length).toBeLessThan(22);
+			expect(rows.at(-1)).toContain("up/down scroll");
+			expect(rows.at(-2)).toContain(phase === "ready" ? "[ Execute Plan ]" : "Canonical active lifecycle summary");
+		}
 	});
 
 	it("routes focus controls through configurable keybindings", () => {

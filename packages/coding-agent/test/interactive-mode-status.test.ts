@@ -631,10 +631,10 @@ describe("InteractiveMode plan pane integration", () => {
 			(
 				InteractiveMode as unknown as {
 					prototype: {
-						handlePlanSplitChange: (this: typeof fakeThis, split: boolean, preserveScrollback: boolean) => void;
+						handlePlanSplitChange: (this: typeof fakeThis, split: boolean) => void;
 					};
 				}
-			).prototype.handlePlanSplitChange.call(fakeThis, true, false);
+			).prototype.handlePlanSplitChange.call(fakeThis, true);
 			terminal.sendInput("x");
 			await flushTui(ui, terminal);
 			expect(detailsContainer.children).toEqual([]);
@@ -698,6 +698,33 @@ describe("InteractiveMode plan pane integration", () => {
 		expect(focusConversation).toHaveBeenCalledTimes(1);
 	});
 
+	test("repaints the main screen alone for every split change", () => {
+		const mainScreen = new TuiMainScreen(new VirtualTerminal(160, 30));
+		const resetViewport = vi.spyOn(mainScreen, "resetViewportOnNextRender");
+		const fullscreen = new TuiAltScreen(new VirtualTerminal(160, 30), false, "/tmp", { mouse: false });
+		for (const [renderer, repaints] of [
+			[mainScreen, 1],
+			[fullscreen, 0],
+		] as const) {
+			for (const split of [true, false]) {
+				resetViewport.mockClear();
+				(InteractiveMode as any).prototype.handlePlanSplitChange.call(
+					{
+						ui: renderer,
+						renderer,
+						fullscreenTranscript: { setPrimary: vi.fn() },
+						planInspector: { setFullscreenActive: vi.fn() },
+						planDetails: undefined,
+						planning: () => ({ mode: "build", plan: { phase: "active" } }),
+						focusConversation: vi.fn(),
+					},
+					split,
+				);
+				expect(resetViewport).toHaveBeenCalledTimes(repaints);
+			}
+		}
+	});
+
 	test("restores search focus to the inspector when a resize replaces compact Plan Details", async () => {
 		const terminal = new VirtualTerminal(160, 30);
 		const ui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
@@ -752,7 +779,7 @@ describe("InteractiveMode plan pane integration", () => {
 			await terminal.waitForRender();
 			expect(planDetails.focused).toBe(false);
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, true, false);
+			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, true);
 			await flushTui(ui, terminal);
 			expect(detailsContainer.children).toEqual([]);
 			expect(inspector.focused).toBe(false);
@@ -887,7 +914,7 @@ describe("InteractiveMode plan pane integration", () => {
 			await terminal.waitForRender();
 			expect(inspector.focused).toBe(false);
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false, false);
+			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
 			await flushTui(ui, terminal);
 			expect(inspector.selected).toBe(false);
 			expect(showPlanDetails).not.toHaveBeenCalled();
@@ -968,7 +995,7 @@ describe("InteractiveMode plan pane integration", () => {
 			terminal.sendInput("\x1b[102;6u");
 			await terminal.waitForRender();
 
-			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false, false);
+			(InteractiveMode as any).prototype.handlePlanSplitChange.call(fakeThis, false);
 			await flushTui(ui, terminal);
 			expect(fakeThis.planDetails).toBeDefined();
 			expect(ui.getFocusedComponent()).not.toBe(fakeThis.planDetails);

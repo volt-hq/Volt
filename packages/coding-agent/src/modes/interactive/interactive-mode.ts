@@ -960,28 +960,15 @@ export class InteractiveMode {
 		this.mainView = new ResponsivePlanLayoutComponent({
 			planning: this.planning(),
 			transcript: this.chatContainer,
-			controlComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
-			compactComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.planStatusContainer,
-				this.planDetailsContainer,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
+			abovePlan: [this.pendingMessagesContainer, this.statusContainer, this.widgetContainerAbove],
+			compactPlan: [this.planStatusContainer, this.planDetailsContainer],
+			belowPlan: [this.editorContainer, this.widgetContainerBelow],
 			fullscreenConversation: this.fullscreenConversationRoot,
 			inspector: this.planInspector,
 			footer: this.footerContainer,
 			getTerminalColumns: () => this.ui.terminal.columns,
 			getTerminalRows: () => this.ui.terminal.rows,
-			onSplitChange: (split, preserveScrollback) => this.handlePlanSplitChange(split, preserveScrollback),
+			onSplitChange: (split) => this.handlePlanSplitChange(split),
 		});
 		this.conversationView = {
 			regularComponents: [this.mainView],
@@ -5058,10 +5045,8 @@ export class InteractiveMode {
 		else if (this.planning().plan) this.showPlanDetails();
 	}
 
-	private handlePlanSplitChange(split: boolean, preserveScrollback: boolean): void {
-		if (preserveScrollback && this.renderer instanceof TuiMainScreen) {
-			this.renderer.resetViewportOnNextRender();
-		}
+	private handlePlanSplitChange(split: boolean): void {
+		if (this.renderer instanceof TuiMainScreen) this.renderer.resetViewportOnNextRender();
 		this.planInspector.setFullscreenActive(split && this.ui.mode === "fullscreen");
 		if (split) {
 			const hadPlanDetails = this.planDetails !== undefined;

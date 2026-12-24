@@ -398,7 +398,7 @@ export class PlanDetailsComponent implements Component {
 
 	/** The shared plan body, inset, after a blank row below the header. */
 	private renderBody(width: number): string[] {
-		return insetPlanLines(width, (inner) => ["", ...renderPlanBody(this.plan, inner, this.summaryView)]);
+		return insetPlanLines(width, (inner) => ["", ...renderPlanBody(this.plan, inner, this.summaryView).lines]);
 	}
 
 	private renderFullscreenHeader(width: number): string[] {
