@@ -196,7 +196,7 @@ interface DispatchStart {
 	readonly requestAuthority: AgentRequestAuthority;
 	readonly providerRequestPending: boolean;
 	readonly drainFollowUpsFirst: boolean;
-	/** The turn's first start: an assistant tail is checked for compaction before anything is requested. */
+	/** The turn's first start: a last reply is checked for compaction before anything is requested. */
 	readonly checkTail?: boolean;
 }
 
@@ -321,6 +321,17 @@ function clientUserMessage(text: string, images: readonly ImageContent[], client
 		timestamp: Date.now(),
 		clientMessageId,
 	};
+}
+
+/**
+ * The last message of the exchange with the model, which decides whether a
+ * reply is owed: one is to a user message or a tool result. Messages the host
+ * added later (custom messages, shell output, summaries) ask for nothing.
+ */
+function lastExchangeMessage(messages: readonly AgentMessage[]): AgentMessage | undefined {
+	return messages.findLast(
+		(message) => message.role === "user" || message.role === "assistant" || message.role === "toolResult",
+	);
 }
 
 /** Input images in their canonical stored form. */
@@ -1237,12 +1248,14 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	private continueStart(): DispatchStart {
 		const tail = this.foldState.context.messages.at(-1);
 		const continuation = this.continuation;
+		const last = lastExchangeMessage(this.foldState.context.messages);
 		return {
 			firstDecision: true,
 			requestAuthority: continuation?.requestAuthority ?? "provider",
 			providerRequestPending:
 				continuation?.providerRequestPending ?? (tail !== undefined && tail.role !== "assistant"),
-			drainFollowUpsFirst: tail?.role === "assistant",
+			// A compaction in the middle of a turn may keep none of the exchange: its paused request still goes first.
+			drainFollowUpsFirst: last ? last.role === "assistant" : continuation?.providerRequestPending !== true,
 		};
 	}
 
@@ -1587,14 +1600,15 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 	}
 
 	/**
-	 * A turn's first decision over a context that ends with an assistant
-	 * message (an earlier turn's overflow, abort, or large response): compact
-	 * before anything is requested when policy asks.
+	 * A turn's first decision over a context whose exchange ends with an
+	 * assistant message (an earlier turn's overflow, abort, or large response),
+	 * also when the host added messages after it: compact before anything is
+	 * requested when policy asks.
 	 */
 	private async shouldCompactTail(run: TurnRun, continuing: boolean): Promise<boolean> {
 		const hook = this.policy.compaction;
 		const state = this.foldState;
-		const message = state.context.messages.at(-1);
+		const message = lastExchangeMessage(state.context.messages);
 		const model = this.resolveModel(state);
 		if (!hook || !this.summarizer || !model || message?.role !== "assistant") return false;
 		const sameModel = message.provider === model.provider && message.model === model.id;
