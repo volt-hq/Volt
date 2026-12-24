@@ -1,7 +1,6 @@
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { describe, expect, test } from "vitest";
 import type { IrohBytes, IrohRecvStreamLike, IrohSendStreamLike } from "../src/core/protocol/transport/index.ts";
 import {
@@ -22,10 +21,8 @@ import {
 	DEFAULT_IROH_REMOTE_PAIRING_SECRET_TOMBSTONE_RETENTION_MS,
 	decodeIrohRemoteTicketPayload,
 	encodeIrohRemoteTicketPayload,
-	ensureIrohRemoteControlDirectory,
 	formatIrohRemoteTicketQrCode,
 	formatIrohRemoteTicketQrCodeTerminal,
-	getIrohRemoteControlPath,
 	getIrohRemoteUnsafeAllowedTools,
 	getIrohRemoteWorkspaceAvailabilityStatus,
 	getIrohRemoteWorkspaceStatuses,
@@ -41,8 +38,6 @@ import {
 	IROH_REMOTE_WORKSPACE_UNAVAILABLE_RETRY_AFTER_MS,
 	type IrohRemoteAuditEvent,
 	IrohRemoteAuditLogger,
-	IrohRemoteClientEngine,
-	type IrohRemoteHandshakeResponse,
 	type IrohRemoteHello,
 	IrohRemoteHostEngine,
 	type IrohRemoteHostState,
@@ -52,7 +47,6 @@ import {
 	type IrohRemoteWorkspace,
 	isIrohRemoteClientAllowedForWorkspace,
 	isIrohRemoteRuntimeToolPolicyWithin,
-	listenIrohRemoteControlServer,
 	normalizeIrohRemoteAllowTools,
 	parseIrohRemoteAllowTools,
 	parseIrohRemoteHandshakeResponseLine,
@@ -72,7 +66,6 @@ import {
 	writeIrohRemoteHostState,
 } from "../src/core/remote/iroh/index.ts";
 import { IROH_REMOTE_HOST_STORAGE_FULL_MESSAGE } from "../src/core/remote/iroh/protocol.ts";
-import { getSystemTempDirectory, VOLT_SYSTEM_TEMP_DIR_ENV } from "../src/core/session-scratch.ts";
 import { createIrohRemoteHostStateFixture } from "./utilities/iroh-host-state.ts";
 
 const CODING_RPC_GRANT = createIrohRemotePresetAccess("coding").rpcGrant;
@@ -146,33 +139,6 @@ class InMemoryAuditSink {
 class FailingAuditSink {
 	write(_event: IrohRemoteAuditEvent): void {
 		throw new Error("audit failed");
-	}
-}
-
-async function closeListeningServer(server: Server): Promise<void> {
-	if (!server.listening) return;
-	await new Promise<void>((resolveClose, rejectClose) => {
-		server.close((error) => {
-			if (error) {
-				rejectClose(error);
-				return;
-			}
-			resolveClose();
-		});
-	});
-}
-
-/**
- * Runs with a control path laid out as getIrohRemoteControlPath lays it out
- * (<root>/<hash>/control.sock), but in a private directory, so the tests stay out of the shared root.
- */
-async function withPrivateIrohControlPath(run: (controlPath: string, tmpRoot: string) => Promise<void>): Promise<void> {
-	const tmpRoot = await mkdtemp(join(tmpdir(), "vic-"));
-	const rootName = basename(dirname(dirname(getIrohRemoteControlPath(join(tmpRoot, "state", "host.json")))));
-	try {
-		await run(join(tmpRoot, rootName, "0".repeat(32), "control.sock"), join(tmpRoot, rootName));
-	} finally {
-		await rm(tmpRoot, { force: true, recursive: true });
 	}
 }
 
@@ -353,130 +319,6 @@ describe("Iroh remote core helpers", () => {
 		expect(() => assertIrohRemoteTicketPayloadHostIdentity({ ...payload, nodeId: undefined }, "host-node")).toThrow(
 			"saved_host_invalid: ticket nodeId is required for host identity verification",
 		);
-	});
-
-	test("places remote control sockets under a state-specific directory", () => {
-		const controlPath = getIrohRemoteControlPath(join(tmpdir(), "volt-iroh-control-test", "host.json"));
-
-		if (process.platform === "win32") {
-			expect(controlPath).toMatch(/^\\\\\.\\pipe\\volt-iroh-remote-/);
-		} else {
-			expect(basename(controlPath)).toBe("control.sock");
-			expect(basename(dirname(controlPath))).toMatch(/^[a-f0-9]{32}$/);
-			const root = dirname(dirname(controlPath));
-			expect(basename(root)).toBe(`volt-iroh-remote-${process.getuid?.()}`);
-			expect([getSystemTempDirectory(), "/tmp"]).toContain(dirname(root));
-		}
-	});
-
-	/** Runs `run` with TMPDIR and VOLT_SYSTEM_TEMP_DIR set as given, then restores them. */
-	function withTempEnv(env: { TMPDIR: string; [VOLT_SYSTEM_TEMP_DIR_ENV]?: string }, run: () => void): void {
-		const names = ["TMPDIR", VOLT_SYSTEM_TEMP_DIR_ENV] as const;
-		const previous = names.map((name) => process.env[name]);
-		try {
-			for (const name of names) {
-				const value = env[name];
-				if (value === undefined) delete process.env[name];
-				else process.env[name] = value;
-			}
-			run();
-		} finally {
-			names.forEach((name, index) => {
-				const value = previous[index];
-				if (value === undefined) delete process.env[name];
-				else process.env[name] = value;
-			});
-		}
-	}
-
-	test.skipIf(process.platform === "win32")("places remote control sockets under TMPDIR when the path fits", () => {
-		const statePath = join(tmpdir(), "volt-iroh-control-test", "host.json");
-		const rootName = `volt-iroh-remote-${process.getuid?.()}`;
-		withTempEnv({ TMPDIR: "/var/tmp" }, () => {
-			expect(getIrohRemoteControlPath(statePath).startsWith(`/var/tmp/${rootName}/`)).toBe(true);
-		});
-		withTempEnv({ TMPDIR: `/${"t".repeat(80)}` }, () => {
-			expect(getIrohRemoteControlPath(statePath).startsWith(`/tmp/${rootName}/`)).toBe(true);
-		});
-	});
-
-	test("keeps the remote control socket path when a session's bash points TMPDIR at its scratch directory", () => {
-		// A client run from a session's bash sees TMPDIR as the session's scratch directory (#1199).
-		const statePath = join(tmpdir(), "volt-iroh-control-test", "host.json");
-		const systemTemp = getSystemTempDirectory();
-		let before = "";
-		withTempEnv({ TMPDIR: systemTemp }, () => {
-			before = getIrohRemoteControlPath(statePath);
-		});
-		withTempEnv(
-			{ TMPDIR: join(systemTemp, "volt-scratch-elsewhere"), [VOLT_SYSTEM_TEMP_DIR_ENV]: systemTemp },
-			() => {
-				expect(getIrohRemoteControlPath(statePath)).toBe(before);
-			},
-		);
-	});
-
-	test("creates remote control socket directories with owner-only permissions", async () => {
-		if (process.platform === "win32") {
-			return;
-		}
-
-		await withPrivateIrohControlPath(async (controlPath) => {
-			const controlDir = dirname(controlPath);
-			await mkdir(controlDir, { mode: 0o755, recursive: true });
-			await chmod(controlDir, 0o755);
-
-			await ensureIrohRemoteControlDirectory(controlPath);
-
-			expect((await stat(controlDir)).mode & 0o777).toBe(0o700);
-		});
-	});
-
-	test("creates the shared remote control socket root with owner-only permissions", async () => {
-		if (process.platform === "win32") {
-			return;
-		}
-
-		await withPrivateIrohControlPath(async (controlPath, controlRoot) => {
-			await mkdir(controlRoot, { mode: 0o777, recursive: true });
-			await chmod(controlRoot, 0o777);
-
-			await ensureIrohRemoteControlDirectory(controlPath);
-
-			expect((await stat(controlRoot)).mode & 0o777).toBe(0o700);
-		});
-	});
-
-	test("cleans failed remote control listen listeners before retrying active sockets", async () => {
-		if (process.platform === "win32") {
-			return;
-		}
-
-		const controlDir = await mkdtemp(join(tmpdir(), "volt-iroh-core-control-listen-"));
-		const controlPath = join(controlDir, "control.sock");
-		const activeServer = createServer((socket) => {
-			socket.end();
-		});
-		const retryingServer = createServer();
-		try {
-			await new Promise<void>((resolveListen, rejectListen) => {
-				activeServer.once("error", rejectListen);
-				activeServer.listen(controlPath, resolveListen);
-			});
-
-			await expect(
-				listenIrohRemoteControlServer(retryingServer, controlPath, {
-					activeRetryAttempts: 12,
-					activeRetryDelayMs: 1,
-				}),
-			).rejects.toThrow("Iroh remote host control channel is already active");
-			expect(retryingServer.listenerCount("listening")).toBe(0);
-			expect(retryingServer.listenerCount("error")).toBe(0);
-		} finally {
-			await closeListeningServer(activeServer);
-			retryingServer.removeAllListeners();
-			await rm(controlDir, { force: true, recursive: true });
-		}
 	});
 
 	test("renders remote tickets as QR codes", () => {
@@ -3674,126 +3516,21 @@ describe("Iroh remote core helpers", () => {
 		}
 	});
 
-	test("client engine creates hello messages and parses handshake responses", async () => {
-		const sink = new InMemoryAuditSink();
-		const clientEngine = new IrohRemoteClientEngine({
-			auditLogger: new IrohRemoteAuditLogger({ now: () => 700, sink }),
-			clientLabel: "phone",
-			clientNodeId: "client-node",
-			now: () => 100,
-		});
-		const ticket = encodeIrohRemoteTicketPayload({
-			alpn: IROH_REMOTE_ALPN,
-			expiresAt: 200,
-			irohTicket: "iroh-endpoint-ticket",
-			secret: "secret",
-			workspace: "volt",
-		});
+	test("writes a hello and a handshake response as one JSON line each", async () => {
+		const hello = makeHello("volt", "secret");
+		const helloSend = new ManualIrohSendStream();
+		await writeIrohRemoteHello(helloSend, hello);
+		expect(helloSend.writtenText()).toBe(`${JSON.stringify(hello)}\n`);
 
-		const { hello, payload } = await clientEngine.createHelloFromTicket(ticket);
-		expect(payload.workspace).toBe("volt");
-		expect(hello).toEqual({
-			type: "volt_iroh_hello",
-			protocol: IROH_REMOTE_ALPN,
-			workspace: "volt",
-			secret: "secret",
-			clientLabel: "phone",
-			clientNodeId: "client-node",
-			mode: "conversation",
-			conversation: { target: "last" },
-		});
-
-		const send = new ManualIrohSendStream();
-		await writeIrohRemoteHello(send, hello);
-		expect(send.writtenText()).toBe(`${JSON.stringify(hello)}\n`);
-
-		const response: IrohRemoteHandshakeResponse = {
-			type: "volt_iroh_handshake",
-			success: true,
+		const response = createIrohRemoteHandshakeSuccess({
 			workspace: "volt",
 			hostNodeId: "host-node",
 			clientNodeId: "client-node",
 			child: "volt",
-		};
-		const recv = new ManualIrohRecvStream();
-		recv.push(Buffer.from(`${JSON.stringify(response)}\n{"type":"response"}\n`));
-		await writeIrohRemoteHandshakeResponse(send, response);
-
-		await expect(
-			clientEngine.readHandshakeResponse(recv, { expectedHostNodeId: "host-node", timeoutMs: 1000 }),
-		).resolves.toEqual({
-			response,
-			initialInput: Buffer.from('{"type":"response"}\n'),
 		});
-		expect(send.writtenText()).toBe(`${JSON.stringify(hello)}\n${JSON.stringify(response)}\n`);
-		expect(sink.events.map((event) => event.type)).toEqual(["ticket_loaded", "handshake_response_received"]);
-
-		const mismatched = new ManualIrohRecvStream();
-		mismatched.push(Buffer.from(`${JSON.stringify({ ...response, hostNodeId: "other-host" })}\n`));
-		await expect(
-			clientEngine.readHandshakeResponse(mismatched, { expectedHostNodeId: "host-node", timeoutMs: 1000 }),
-		).rejects.toThrow("host_identity_mismatch: expected host-node, got other-host");
-
-		const missing = new ManualIrohRecvStream();
-		missing.push(
-			Buffer.from(
-				`${JSON.stringify({
-					type: "volt_iroh_handshake",
-					success: true,
-					workspace: "volt",
-					clientNodeId: "client-node",
-				})}\n`,
-			),
-		);
-		await expect(
-			clientEngine.readHandshakeResponse(missing, { expectedHostNodeId: "host-node", timeoutMs: 1000 }),
-		).rejects.toThrow("host_identity_mismatch: expected host-node, got <missing>");
-	});
-
-	test("client engine audit failures do not fail protocol progress", async () => {
-		const clientEngine = new IrohRemoteClientEngine({
-			auditLogger: new IrohRemoteAuditLogger({ sink: new FailingAuditSink() }),
-			clientLabel: "phone",
-			clientNodeId: "client-node",
-			now: () => 100,
-		});
-		const payload: IrohRemoteTicketPayload = {
-			alpn: IROH_REMOTE_ALPN,
-			expiresAt: 200,
-			irohTicket: "iroh-endpoint-ticket",
-			secret: "secret",
-			workspace: "volt",
-		};
-		const ticket = encodeIrohRemoteTicketPayload(payload);
-
-		await expect(clientEngine.createHelloFromTicket(ticket)).resolves.toMatchObject({ payload });
-
-		const send = new ManualIrohSendStream();
-		await expect(clientEngine.writeHello({ recv: new ManualIrohRecvStream(), send }, payload)).resolves.toEqual({
-			type: "volt_iroh_hello",
-			protocol: IROH_REMOTE_ALPN,
-			workspace: "volt",
-			secret: "secret",
-			clientLabel: "phone",
-			clientNodeId: "client-node",
-			mode: "conversation",
-			conversation: { target: "last" },
-		});
-		expect(send.writtenText()).toContain("volt_iroh_hello");
-
-		const response: IrohRemoteHandshakeResponse = {
-			type: "volt_iroh_handshake",
-			success: true,
-			workspace: "volt",
-			clientNodeId: "client-node",
-		};
-		const recv = new ManualIrohRecvStream();
-		recv.push(Buffer.from(`${JSON.stringify(response)}\n`));
-
-		await expect(clientEngine.readHandshakeResponse(recv, { timeoutMs: 1000 })).resolves.toEqual({
-			response,
-			initialInput: Buffer.alloc(0),
-		});
+		const responseSend = new ManualIrohSendStream();
+		await writeIrohRemoteHandshakeResponse(responseSend, response);
+		expect(responseSend.writtenText()).toBe(`${JSON.stringify(response)}\n`);
 	});
 
 	test("sanitizes representative remote-safe RPC event views", () => {

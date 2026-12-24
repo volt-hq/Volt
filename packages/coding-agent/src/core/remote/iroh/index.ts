@@ -50,33 +50,6 @@ export {
 } from "./completion-notifications.ts";
 export { type IrohRemoteConnectionOptions, serveIrohRemoteConnection } from "./connection.ts";
 export {
-	DEFAULT_IROH_REMOTE_CONTROL_TIMEOUT_MS,
-	ensureIrohRemoteControlDirectory,
-	getIrohRemoteControlPath,
-	IROH_REMOTE_PAIR_CONTROL_REQUEST_TYPE,
-	IROH_REMOTE_PAIR_CONTROL_RESPONSE_TYPE,
-	IROH_REMOTE_REVOKE_CONTROL_REQUEST_TYPE,
-	IROH_REMOTE_REVOKE_CONTROL_RESPONSE_TYPE,
-	type IrohRemoteControlClientOptions,
-	type IrohRemoteControlRequest,
-	type IrohRemoteControlServerListenOptions,
-	type IrohRemotePairControlClientOptions,
-	type IrohRemotePairControlRequest,
-	type IrohRemotePairControlResponse,
-	type IrohRemoteRevokeControlClientOptions,
-	type IrohRemoteRevokeControlRequest,
-	type IrohRemoteRevokeControlResponse,
-	type IrohRemoteUnsafeApproval,
-	listenIrohRemoteControlServer,
-	parseIrohRemoteControlRequest,
-	parseIrohRemotePairControlRequest,
-	parseIrohRemotePairControlResponse,
-	parseIrohRemoteRevokeControlRequest,
-	parseIrohRemoteRevokeControlResponse,
-	requestIrohRemoteActiveRevocation,
-	requestIrohRemotePairingTicket,
-} from "./control.ts";
-export {
 	DEFAULT_IROH_REMOTE_DEVICE_LOG_MAX_CONTENT_BYTES,
 	IROH_REMOTE_DEVICE_LOGS_DIR_SEGMENTS,
 	type IrohRemoteDeviceLogUpload,
@@ -85,11 +58,6 @@ export {
 } from "./device-log-rpc.ts";
 export {
 	DEFAULT_IROH_REMOTE_PAIRING_TICKET_TTL_MS,
-	IrohRemoteClientEngine,
-	type IrohRemoteClientEngineOptions,
-	type IrohRemoteClientHandshakeResponseResult,
-	type IrohRemoteClientReadHandshakeResponseOptions,
-	type IrohRemoteClientTicketHello,
 	IrohRemoteHostEngine,
 	type IrohRemoteHostEngineOptions,
 	type IrohRemoteHostHandshakeResult,

@@ -178,7 +178,6 @@ test("app-facing paths outside the contract are flagged; their tests and docs ar
 	];
 	const ignored = [
 		"packages/coding-agent/src/core/remote/iroh/qr.ts",
-		"packages/coding-agent/src/core/remote/iroh/control.ts",
 		"packages/coding-agent/src/core/remote/iroh/engine.ts",
 		"packages/coding-agent/src/daemon/iroh-service.ts",
 		"packages/coding-agent/src/daemon/relay-credential.ts",
