@@ -121,6 +121,7 @@ import { IrohConnectionSupervisor } from "./iroh-connection-supervisor.ts";
 import { createIrohEndpointTicket } from "./iroh-endpoint-ticket.ts";
 import { IrohLanDiscovery, type LanDiscoveryDependencies } from "./iroh-lan-discovery.ts";
 import {
+	classifyIrohHandshakeError,
 	formatIrohLoadError,
 	type IrohBoundEndpointLike,
 	type IrohConnectionLike,
@@ -3069,7 +3070,19 @@ class IrohDaemonService {
 			ReturnType<IrohRemoteResourceGuard["tryAcquireUnauthenticatedConnection"]>,
 			{ ok: true }
 		>;
+		// The relay's word for who is calling. No handshake has authenticated it, so
+		// the audit log must not name it as a clientNodeId.
+		let relayEndpointId: string | undefined;
 		try {
+			try {
+				// Accepting consumes the incoming, and its address with it.
+				const remoteAddr = await runLifecycleFencedPhysicalOperation(
+					() => incoming.remoteAddr?.(),
+					admission.signal,
+					(task) => this.trackNativeLifecycleTask(task),
+				);
+				if (remoteAddr?.kind === "relay") relayEndpointId = remoteAddr.endpointId;
+			} catch {}
 			try {
 				const accepting = await runLifecycleFencedPhysicalOperation(
 					() => incoming.accept(),
@@ -3087,7 +3100,11 @@ class IrohDaemonService {
 						type: "iroh_security_transport_rejected",
 						success: false,
 						error: "incoming transport handshake failed",
-						details: { phase: "transport_connect" },
+						details: {
+							phase: "transport_connect",
+							errorClass: classifyIrohHandshakeError(error),
+							...(relayEndpointId === undefined ? {} : { relayEndpointId }),
+						},
 					});
 				}
 				return;
