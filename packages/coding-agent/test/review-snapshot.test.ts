@@ -239,6 +239,7 @@ describe("review snapshots", () => {
 		git(unborn, "config", "user.email", "review@example.com");
 		git(unborn, "config", "user.name", "Review Test");
 		git(unborn, "config", "commit.gpgsign", "false");
+		git(unborn, "config", "maintenance.auto", "false");
 
 		const committed = join(repositorySeedRoot, "committed");
 		cpSync(unborn, committed, { recursive: true, force: false, errorOnExist: true });
@@ -313,6 +314,7 @@ describe("review snapshots", () => {
 		cpSync(join(repositorySeedRoot, "committed"), repository, { recursive: true, force: false, errorOnExist: true });
 		mkdirSync(remote, { recursive: true });
 		git(remote, "init", "--bare", "--initial-branch=main");
+		git(remote, "config", "maintenance.auto", "false");
 		git(repository, "remote", "add", remoteName, remote);
 		git(repository, "push", "-u", remoteName, "main");
 		if (remoteName === "origin") git(repository, "remote", "set-head", "origin", "main");
@@ -598,6 +600,7 @@ describe("review snapshots", () => {
 		const third = createRepository(withCommit);
 		for (const other of [second, third]) {
 			expect(git(other, "config", "user.name")).toBe("Review Test");
+			expect(git(other, "config", "maintenance.auto")).toBe("false");
 			expect(git(other, "symbolic-ref", "--short", "HEAD")).toBe("main");
 			expect(git(other, "status", "--porcelain")).toBe("");
 			expect(git(other, "branch", "--list", "fixture-only")).toBe("");

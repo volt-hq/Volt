@@ -127,7 +127,13 @@ describe("diagnostic evidence", () => {
 		await value.start();
 		const abort = new AbortController();
 		const pending = value.getDiagnostics(path, "clean\n", 1000, 1000, abort.signal);
-		setTimeout(() => abort.abort(), 40);
+		// Before the server has the document, an abort rejects instead.
+		await vi.waitFor(async () =>
+			expect(await value.sendRequest("fake/state", {})).toMatchObject({
+				opens: [expect.stringContaining("test.foo")],
+			}),
+		);
+		abort.abort();
 		expect(await pending).toMatchObject({ outcome: "cancelled", freshness: "unknown" });
 		const exited = client(["--exit-on-change"]);
 		await exited.client.getDiagnostics(exited.path, "clean\n", 200);
