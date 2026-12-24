@@ -20,10 +20,8 @@ import {
 	resolveCodeHostProvider,
 } from "./code-host/index.ts";
 import { createExtensionRuntime } from "./extensions/loader.ts";
-import type { SessionIntentResult, ToolDefinition } from "./extensions/types.ts";
+import type { ToolDefinition } from "./extensions/types.ts";
 import type { HostedConversation } from "./host/hosted-conversation.ts";
-import type { NewSessionIntentOptions } from "./host/session-intents.ts";
-import type { CustomMessageInput } from "./messages.ts";
 import type { ModelRegistry } from "./model-registry.ts";
 import { findExactModelReferenceMatch } from "./model-resolver.ts";
 import {
@@ -122,7 +120,7 @@ import type { SessionUsageProjection, SessionUsageTotals } from "./session-usage
 import type { SessionWriter } from "./session-writer.ts";
 import type { SettingsManager } from "./settings-manager.ts";
 import { createLocalBashOperations } from "./tools/bash.ts";
-import type { WorkContext, WorkExecution, WorkRegistry } from "./work/registry.ts";
+import type { WorkContext, WorkExecution } from "./work/registry.ts";
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 export { createReviewSeedMessage } from "./review-presentation.ts";
@@ -872,61 +870,6 @@ export interface ReviewRunResult {
 	publicErrorMessage?: string;
 }
 
-export interface ReviewWorkflowSession {
-	isBusy?: boolean;
-	isStreaming: boolean;
-	isCompacting: boolean;
-	model?: Model<Api>;
-	thinkingLevel?: ThinkingLevel;
-	fastModeEnabled?: boolean;
-	modelRegistry: ModelRegistry;
-	/** Writes the session's review records; its view is the session the review belongs to. */
-	sessionWriter?: SessionWriter;
-	resourceLoader: ResourceLoader;
-	/** Where the review's passes run as conversations its clients observe. */
-	reviewPasses?: ReviewPasses;
-	sendCustomMessage<T>(
-		message: CustomMessageInput<T>,
-		options?: { triggerTurn?: boolean; deliverAs?: "steer" | "followUp" | "nextTurn" },
-	): Promise<void>;
-}
-
-export interface ReviewWorkflowHooks {
-	signal?: AbortSignal;
-	onProgress?: (message: string) => void;
-	onPrepared?: (resolution: ResolvedReview, model: Model<Api>) => Promise<void> | void;
-	onSessionEvent?: (event: DeepReadonly<AgentSessionEvent>) => void;
-	onUsage?: (usage: ReviewUsageSnapshot) => void;
-	cleanup?: () => void;
-}
-
-export interface ReviewWorkflowOptions {
-	target: ReviewTarget;
-	controls?: Partial<ReviewRunControls>;
-	parentRunId?: string;
-	cwd: string;
-	agentDir: string;
-	session: ReviewWorkflowSession;
-	newSession: (options?: NewSessionIntentOptions) => Promise<SessionIntentResult>;
-	authStorage: AuthStorage;
-	settingsManager: SettingsManager;
-	tools?: readonly string[];
-	requireProjectTrust?: boolean;
-	requireConfirmation?: boolean;
-	confirm?: (request: {
-		title: string;
-		message: string;
-		resolution: ResolvedReview;
-		signal?: AbortSignal;
-	}) => Promise<boolean>;
-	/** The caller's hooks for the review that runs as work `workId`; its progress is that work's. */
-	createHooks?: (workId: string) => Promise<ReviewWorkflowHooks> | ReviewWorkflowHooks;
-	onReviewModelWarning?: (message: string) => void;
-	onDiagnosticRetentionWarning?: RunReviewOptions["onDiagnosticRetentionWarning"];
-	/** The conversation's work: the review runs as its `review` work, which other clients see and may cancel. */
-	work: WorkRegistry;
-}
-
 export type ReviewWorkflowResult =
 	| { status: "accepted"; workId: string; message?: string }
 	| { status: "cancelled"; resolution?: ResolvedReview }
@@ -1002,8 +945,6 @@ export interface ExecuteReviewWorkflowOptions {
 	/** Prepares the disposable checkout auxiliary tools run in, before the first pass. */
 	setup?: ReviewCheckoutSetup;
 	sanitizeRemoteErrors?: boolean;
-	/** Retained for source compatibility during the in-place migration; snapshots make this a no-op. */
-	skipWorkingTreeGuard?: boolean;
 	signal?: AbortSignal;
 	onProgress?: (message: string) => void;
 	onSessionEvent?: (event: DeepReadonly<AgentSessionEvent>) => void;
@@ -1026,20 +967,6 @@ export type ExecuteReviewWorkflowResult =
 			completionStatus: ParsedReview["completionStatus"];
 			record?: ReviewRunRecord;
 	  };
-
-export function createReviewConfirmationMessage(resolution: ResolvedReview): string {
-	return [
-		`Review ${resolution.description}?`,
-		"",
-		"Volt will capture an exact immutable Git snapshot, run separate discovery and verification model passes, may use selected auxiliary tools in a disposable checkout, consume model tokens, and create a fresh session seeded with verified findings.",
-		resolution.codeHostContext
-			? "Discovery and verification will receive host-captured code-host pull request text, including linked issues, comments, submitted review summaries, and inline review threads/replies. Retained findings use an additional context-blind presentation pass that sees only validated code anchors and immutable repository content."
-			: undefined,
-		`Snapshot: ${resolution.identity.baseTree}..${resolution.identity.headTree}`,
-	]
-		.filter((line): line is string => line !== undefined)
-		.join("\n");
-}
 
 function resolveConfiguredModel(options: {
 	reference?: string;
