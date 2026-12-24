@@ -116,6 +116,17 @@ describe("extension settings", () => {
 		expect(Check(ExtensionSettingsSchema, { ...settings, additionalProperties: true })).toBe(false);
 	});
 
+	it("take the model mark on a plain string only, and no other format", () => {
+		const property = (schema: unknown) =>
+			Check(ExtensionSettingsSchema, { type: "object", properties: { workerModel: schema } });
+		expect(property({ type: "string", format: "model" })).toBe(true);
+		expect(property({ type: "string", format: "model", default: "gpt-6-luna", maxLength: 100 })).toBe(true);
+		expect(property({ type: "string", format: "" })).toBe(false);
+		expect(property({ type: "string", enum: ["a"], format: "model" })).toBe(false);
+		expect(property({ type: "boolean", format: "model" })).toBe(false);
+		expect(property({ type: "integer", format: "model" })).toBe(false);
+	});
+
 	it("store string, boolean, and integer values by setting name", () => {
 		expect(Check(ExtensionSettingsValuesSchema, { organization: "acme", verbose: true, maxLoops: 3 })).toBe(true);
 		expect(Check(ExtensionSettingsValuesSchema, { ratio: 0.5 })).toBe(false);
