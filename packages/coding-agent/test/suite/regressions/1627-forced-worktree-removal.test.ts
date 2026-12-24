@@ -242,10 +242,14 @@ describe("#1627 a forced worktree removal", () => {
 		const other = join(dirname(harness.workspacePath), "other");
 		mkdirSync(other);
 		commitRepository(other);
-		const { workspaceName } = harness;
+		const { workspaceName, workspacePath } = harness;
+		// The name only leaves a folder that is gone (#1639).
+		const aside = join(dirname(workspacePath), "aside");
+		renameSync(workspacePath, aside);
 		expect(
 			await harness.control.request({ type: "workspace_register", name: workspaceName, path: other }),
 		).toMatchObject({ type: "ok" });
+		renameSync(aside, workspacePath);
 
 		expect(await remove(harness, "kept", true)).toMatchObject({ type: "error", code: "git_failed" });
 		expect(await recorded(harness)).toEqual(["kept"]);

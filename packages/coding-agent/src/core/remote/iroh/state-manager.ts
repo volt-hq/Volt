@@ -29,6 +29,7 @@ import {
 } from "./state.ts";
 import {
 	findIrohRemoteWorkspace,
+	getIrohRemoteWorkspaceAvailabilityStatus,
 	getIrohRemoteWorkspaceNameAlias,
 	getIrohRemoteWorkspaceStatuses,
 	type IrohRemoteWorkspaceAvailabilityClassifier,
@@ -141,6 +142,22 @@ export function isIrohRemoteWorkspaceHasWorktreesError(error: unknown): error is
 	return error instanceof IrohRemoteWorkspaceHasWorktreesError;
 }
 
+/** An explicit registration asked for the name of a workspace whose folder is another one that may still exist. */
+export class IrohRemoteWorkspaceNameTakenError extends Error {
+	readonly code = "workspace_name_taken";
+
+	constructor(workspace: IrohRemoteWorkspace) {
+		// One shell argument, so that the command can be copied: a name may hold spaces.
+		const nameArgument = /^[\w.-]+$/.test(workspace.name) ? workspace.name : `"${workspace.name}"`;
+		super(
+			`Workspace name ${workspace.name} belongs to ${workspace.path}. ` +
+				'Choose another name with "volt remote workspace add <path> --name <name>", ' +
+				`or first run: volt remote workspace remove ${nameArgument}`,
+		);
+		this.name = "IrohRemoteWorkspaceNameTakenError";
+	}
+}
+
 export class IrohRemoteWorktreeParentWorkspaceNotFoundError extends Error {
 	readonly code = IROH_REMOTE_WORKTREE_PARENT_WORKSPACE_NOT_FOUND_ERROR;
 	readonly workspaceName: string;
@@ -217,9 +234,23 @@ export class IrohRemoteHostStateManager {
 		return this.runExclusive(async () => cloneHostState(await this.loadUnlocked()));
 	}
 
+	/**
+	 * Register or update `workspace`. An explicit registration (`shared`) never
+	 * takes a name from another folder, unless that folder is gone: it throws
+	 * {@link IrohRemoteWorkspaceNameTakenError}. The check is in the state
+	 * change, so that two registrations at once cannot both pass it.
+	 */
 	async upsertWorkspace(workspace: IrohRemoteWorkspace, visibility?: "shared"): Promise<IrohRemoteWorkspace> {
 		return this.runExclusive(async () => {
 			const state = await this.loadUnlocked();
+			const holder = visibility === "shared" ? findIrohRemoteWorkspace(state, workspace.name) : undefined;
+			if (
+				holder !== undefined &&
+				holder.path !== workspace.path &&
+				(await getIrohRemoteWorkspaceAvailabilityStatus(holder)) !== "missing"
+			) {
+				throw new IrohRemoteWorkspaceNameTakenError(holder);
+			}
 			const savedWorkspace = upsertIrohRemoteWorkspace(state, workspace, visibility);
 			await this.saveUnlocked(state);
 			return cloneWorkspace(savedWorkspace);

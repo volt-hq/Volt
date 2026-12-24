@@ -17,6 +17,7 @@ import { IrohRemotePushRelayHttpClient, revokeIrohRemoteClientPushTargets } from
 import {
 	IROH_REMOTE_WORKSPACE_HAS_WORKTREES_ERROR,
 	IrohRemoteHostStateManager,
+	IrohRemoteWorkspaceNameTakenError,
 	isIrohRemoteWorkspaceHasWorktreesError,
 } from "../core/remote/iroh/state-manager.ts";
 import { sweepScratchDirectories } from "../core/session-scratch.ts";
@@ -827,7 +828,13 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 						?.generation;
 				const previousGeneration = generationOf();
 				// An explicit registration shares the workspace, a local-only one included (D17).
-				await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, "shared");
+				try {
+					await stateManager.upsertWorkspace({ name: request.name, path: workspacePath }, "shared");
+				} catch (error) {
+					if (!(error instanceof IrohRemoteWorkspaceNameTakenError)) throw error;
+					connection.send({ type: "error", id: request.id, code: error.code, message: error.message });
+					return;
+				}
 				// A replace fences the old authority: its workers retire before the replace is reported (W4).
 				if (previousGeneration !== undefined && generationOf() !== previousGeneration) {
 					await workers.fenceWorkspace(request.name);

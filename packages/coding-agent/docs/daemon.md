@@ -63,6 +63,11 @@ volt remote worktree diff <id> [--workspace <name>]
 `live`, or `retiring`), whether a TUI or a phone opened it, its workspace and
 sessions, its attached clients, and its log.
 
+`volt remote workspace add` refuses a name that belongs to another folder;
+choose another name with `--name`, or remove the workspace that has it first.
+If that folder is gone, for example because you moved the repository, `--name`
+moves the name to the new folder and keeps its worktree records.
+
 `volt remote host` is gone; running it prints a pointer to `volt daemon
 start`. Phone transport requires a Node.js npm install or source checkout with
 the exact required `@hansjm10/volt-iroh` wrapper and its optional selected
