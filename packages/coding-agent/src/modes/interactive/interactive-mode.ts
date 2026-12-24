@@ -3786,6 +3786,11 @@ export class InteractiveMode {
 				}
 				return;
 			}
+			if (/^\/goal(\s|$)/.test(text)) {
+				this.editor.setText("");
+				await this.handleGoalCommand(text);
+				return;
+			}
 			if (text === "/plan-details") {
 				this.editor.setText("");
 				this.showPlanDetails();
@@ -4885,7 +4890,10 @@ export class InteractiveMode {
 
 	/** Stop what the interrupt key stops now; a stopped run's queued input comes back into the editor. */
 	private async interrupt(target: Interruptible): Promise<void> {
+		const stopsGoal = this.input.goalActive() && target !== "bash" && target !== "navigation";
 		this.putQueuedTextInEditor(await this.input.interrupt(target));
+		// Between turns nothing else shows that it stopped.
+		if (stopsGoal) this.showStatus("Goal stopped; /goal resumes it");
 	}
 
 	private async toggleAgentMode(): Promise<void> {
@@ -4895,6 +4903,20 @@ export class InteractiveMode {
 		// The transcript marks the switch once the client fold applies it.
 		await this.input.toggleAgentMode();
 		if (dropsGoal) this.showStatus("Goal dropped");
+	}
+
+	/** `/goal <objective>` starts a goal, and `/goal` alone resumes the last one. The transcript shows its host message. */
+	private async handleGoalCommand(text: string): Promise<void> {
+		const objective = text.slice("/goal".length).trim();
+		try {
+			await this.clientConnected.promise;
+			await this.store.settled();
+			await this.store.client.intent("start_goal", objective ? { objective } : {});
+		} catch (error: unknown) {
+			this.showError(error instanceof Error ? error.message : String(error));
+			// An objective can be long: a refused one is not lost, unless the user went on typing.
+			if (!this.editor.getText()) this.editor.setText(text);
+		}
 	}
 
 	private handlePlanningStateChanged(planning: PlanningState): void {
@@ -7701,11 +7723,11 @@ export class InteractiveMode {
 		}
 	}
 
-	/** `/clear` and the new-session key: a running turn stops, then the client moves to a new session. */
+	/** `/clear` and the new-session key: a running turn and an active goal stop, then the client moves to a new session. */
 	private async handleClearCommand(): Promise<void> {
 		await this.clientConnected.promise;
-		if (this.store.phase?.operation === "turn") {
-			// Stop the turn before the move, so it is persisted as it stopped.
+		if (this.store.phase?.operation === "turn" || this.input.goalActive()) {
+			// Stop the turn before the move, so it is persisted as it stopped, and the goal, which would go on unseen.
 			await this.store.client.intent("abort");
 		}
 		// The editor keeps the keyboard, as while rendering waits for a move: what is typed meanwhile waits in it.

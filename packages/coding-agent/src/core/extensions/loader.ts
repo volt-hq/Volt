@@ -463,7 +463,7 @@ function createExtensionAPI(
 			assertRunning();
 			validateExtensionCommandName(name);
 			if (RESERVED_PLAN_COMMAND_NAMES.has(name)) {
-				throw new Error(`Extension command '/${name}' is reserved by native Plan mode`);
+				throw new Error(`Extension command '/${name}' is reserved by Volt`);
 			}
 			extension.commands.set(name, {
 				...options,

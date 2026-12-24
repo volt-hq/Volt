@@ -66,7 +66,11 @@ import {
 	RpcRelayAccessClaimSchema,
 	RpcWebSearchStatusSchema,
 } from "./session.ts";
-import { RPC_CONVERSATION_INPUT_MESSAGE_MAX_UTF8_BYTES, RPC_GIT_CONTEXT_REF_MAX_CHARS } from "./wire-limits.ts";
+import {
+	RPC_CONVERSATION_INPUT_MESSAGE_MAX_UTF8_BYTES,
+	RPC_GIT_CONTEXT_REF_MAX_CHARS,
+	RPC_GOAL_OBJECTIVE_MAX_CHARS,
+} from "./wire-limits.ts";
 import { IrohRemoteWorkspaceNameSchema, IrohRemoteWorktreeSummarySchema } from "./workspace.ts";
 
 const closed = { additionalProperties: false } as const;
@@ -350,7 +354,8 @@ export const INTENT_SCHEMAS = {
 	/**
 	 * Stop the run. With `operation`, only that operation stops: a compaction,
 	 * or a tree navigation's branch summary. With `withdrawQueued`, the queued
-	 * input is taken back first instead of delivered after the stop.
+	 * input is taken back first instead of delivered after the stop. An active
+	 * goal stops too, except with `operation: "navigation"`.
 	 */
 	abort: {
 		input: Type.Object(
@@ -411,7 +416,7 @@ export const INTENT_SCHEMAS = {
 		input: Type.Object({ name: Type.String(), sessionId: Type.Optional(LogSessionIdSchema) }, closed),
 	},
 
-	// Agent mode and plans
+	// Agent mode, plans, and goals
 	set_agent_mode: { input: Type.Object({ mode: RpcAgentModeSchema }, closed) },
 	plan_execute: {
 		input: Type.Object({ ...planRevision, strategy: RpcPlanExecutionStrategySchema }, closed),
@@ -419,6 +424,21 @@ export const INTENT_SCHEMAS = {
 	},
 	plan_change: { input: Type.Object(planRevision, closed) },
 	plan_discard: { input: Type.Object(planRevision, closed) },
+	/** Work on `objective`, turn after turn, until the goal ends or is stopped; without one, resume the last goal. */
+	start_goal: {
+		input: Type.Object(
+			{
+				objective: Type.Optional(
+					Type.String({
+						minLength: 1,
+						maxLength: RPC_GOAL_OBJECTIVE_MAX_CHARS,
+						"x-volt-expected": `have 1 to ${RPC_GOAL_OBJECTIVE_MAX_CHARS} characters`,
+					}),
+				),
+			},
+			closed,
+		),
+	},
 
 	// Structural
 	/**

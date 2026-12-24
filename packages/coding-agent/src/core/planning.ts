@@ -48,7 +48,7 @@ export const PLAN_MAX_SERIALIZED_BYTES = 128 * 1024;
 const GOAL_END_RESERVE_BYTES = 8 * 1024;
 /** Longest text update_plan accepts for an outcome or substep, in characters: one checklist line. */
 export const PLAN_ITEM_TEXT_MAX_CHARS = 64;
-export const RESERVED_PLAN_COMMAND_NAMES: ReadonlySet<string> = new Set(["plan", "build"]);
+export const RESERVED_PLAN_COMMAND_NAMES: ReadonlySet<string> = new Set(["plan", "build", "goal"]);
 export const PLAN_CHECKPOINT_CUSTOM_TYPE = "volt-plan-checkpoint";
 export const PLAN_EXECUTION_CUSTOM_TYPE = "volt-plan-execution";
 export const RESERVED_PLAN_TOOL_NAMES: ReadonlySet<string> = new Set([

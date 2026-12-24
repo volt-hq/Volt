@@ -16,11 +16,13 @@ import {
 	formatGoalCheckpoint,
 	formatGoalEnd,
 	GOAL_CONTINUE_TEXT,
+	GOAL_CUSTOM_TYPE,
 	type GoalState,
+	isCheckpointOfObjective,
 	stoppedGoal,
 } from "../goal.ts";
 import { ClientScope } from "../host/client-scope.ts";
-import type { PlanningState } from "../planning.ts";
+import { PLAN_CHECKPOINT_CUSTOM_TYPE, type PlanningState } from "../planning.ts";
 import { ellipsize } from "../tools/present-utils.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionPlanning } from "./planning.ts";
@@ -187,7 +189,8 @@ export class SessionGoal {
 	/** Start the next turn, unless the goal ended or has to wait. */
 	private look(run: GoalRun): void {
 		this.timer = undefined;
-		if (this.activeGoal(run) === undefined) {
+		const goal = this.activeGoal(run);
+		if (goal === undefined) {
 			this.drop();
 			return;
 		}
@@ -216,9 +219,18 @@ export class SessionGoal {
 			this.lookAgain(run);
 			return;
 		}
-		const turn = this.host
-			.prompting()
-			.startTurn(async () => (this.run === run ? createGoalMessage(GOAL_CONTINUE_TEXT, false) : undefined));
+		const turn = this.host.prompting().startTurn(async () => {
+			if (this.run !== run) return undefined;
+			// The first turn may have been stopped before it delivered the checkpoint, which alone holds the objective.
+			const given = conversation.state.context.messages.some(
+				(message) =>
+					message.role === "custom" &&
+					(message.customType === GOAL_CUSTOM_TYPE || message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE) &&
+					typeof message.content === "string" &&
+					isCheckpointOfObjective(message.content, goal.objective),
+			);
+			return given ? createGoalMessage(GOAL_CONTINUE_TEXT, false) : createGoalMessage(formatGoalCheckpoint(goal));
+		});
 		void this.follow(run, turn);
 	}
 

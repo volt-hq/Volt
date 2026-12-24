@@ -49,6 +49,7 @@ Type `/` in the editor to open command completion. Extensions can register custo
 | `/name <name>` | Set session display name |
 | `/session` | Show session store, ID, messages, tokens, and cost |
 | `/usage` | Show remaining subscription quota and local reset times |
+| `/goal [objective]` | Work on an objective until it is met, or resume the last goal (see [Goals](#goals)) |
 | `/work` | Inspect work (background jobs, subagents, reviews, host actions, extension work): output, cancel, open, or resume |
 | `/tree` | Jump to any point in the session and continue from there |
 | `/fork` | Create a new session from a previous user message |
@@ -87,6 +88,35 @@ You can submit messages while the agent is still working:
 On Windows Terminal, Alt+Enter is fullscreen by default. Remap it as described in [Terminal setup](terminal-setup.md) if you want volt to receive the shortcut.
 
 Configure delivery in [Settings](settings.md) with `steeringMode` and `followUpMode`.
+
+## Goals
+
+`/goal <objective>` has the agent work on an objective without you, turn after turn, until it is met:
+
+```text
+/goal Complete the CSV export, with tests and docs
+```
+
+An objective has at most 8,000 characters. The agent lists the outcomes that must hold for it to be met, works through them, and records what shows that each one holds. It decides instead of asking, and records those decisions as assumptions. Whenever a turn ends and the goal is still active, Volt starts the next one.
+
+A goal runs in Build mode, and starting one in Plan mode switches to it. `/goal` is refused while a run is going, without a model, while a goal is active, and while a plan is not finished or discarded.
+
+- **Steer**: messages you send go to the running turn, or run between two turns. They do not stop the goal.
+- **Stop**: Escape stops the goal, also while it waits between two turns. A `!` command that runs between them is cancelled first. `/clear` stops the goal too, before it starts the new session.
+- **Resume**: `/goal` without an objective resumes the last goal that is stopped or incomplete, with its outcomes.
+- **Drop**: `/plan`, `/build`, and Shift+Tab drop the goal.
+
+A goal has no time or spending limit. It ends in one of these ways:
+
+- **Complete**: every outcome holds, and a separate read-only check of the current state found no gaps.
+- **Incomplete**: some outcomes could not be finished, three of those checks found gaps, or 5 turns in a row made no progress. A turn makes progress when it changes the goal or you say something in it.
+- **Stopped**: you stopped it, or moved to a branch in `/tree` that had left it active. For now, a goal also stops when a turn fails after its [retries](settings.md#retry), and when its conversation is opened again.
+
+While background jobs run, a goal waits up to 5 minutes before its next turn. A job that finishes starts a turn right away, as it does without a goal.
+
+For now, quitting Volt between two turns leaves the goal running in the background without asking. `/resume` and the other commands that switch sessions leave it running too.
+
+Nobody watches a goal's turns, and they have all the tools Build mode has. Volt tells the model not to publish, deploy, force-push, or delete data unless you asked for it. That is an instruction to the model, not a sandbox: limit the tools or use a [container](containerization.md) when a goal must not be able to do something.
 
 ## Background Jobs
 
@@ -127,7 +157,7 @@ A wait returns `terminal`, `steered`, or `timeout` with terminal results and met
 
 Both the originating tool and `jobs` must be active. Explicit tool allowlists must include `jobs`; removing either grant cancels the affected running jobs. Plan mode does not expose jobs. Running jobs block Plan entry, `/reload`, and `/tree` navigation until they finish or are aborted. Compaction preserves running jobs and their IDs.
 
-Jobs are work items of the conversation: each job's start and result are recorded in its log. A finished job's output stays readable by ID, also after a restart or tree navigation. Session abort cancels running jobs even when the model is idle; Escape uses this path when no foreground Bash command has interrupt priority. A job still running when the runtime stops ends `interrupted`, whether the runtime closed or the conversation is opened again after it ended without closing. An interrupted job keeps none of the lines it printed: its output says that it was not kept, or is empty when the runtime ended without closing. A client disconnect is detach, not cancellation: quitting the TUI or a phone losing its connection leaves the conversation running in its worker. Running jobs keep the conversation open with no client attached; its retention period starts after work settles (see [Sessions](sessions.md#when-a-conversation-closes)). Switching sessions (`/clear`, `/resume`, `/fork`, `/clone`, `/import`) while work runs leaves the work running in the session's worker; `/clear` stops a running turn first (see [Work and Switching Sessions](sessions.md#work-and-switching-sessions)). Use tmux for independent long-lived terminals.
+Jobs are work items of the conversation: each job's start and result are recorded in its log. A finished job's output stays readable by ID, also after a restart or tree navigation. Session abort cancels running jobs even when the model is idle; Escape uses this path when no foreground Bash command has interrupt priority. A job still running when the runtime stops ends `interrupted`, whether the runtime closed or the conversation is opened again after it ended without closing. An interrupted job keeps none of the lines it printed: its output says that it was not kept, or is empty when the runtime ended without closing. A client disconnect is detach, not cancellation: quitting the TUI or a phone losing its connection leaves the conversation running in its worker. Running jobs keep the conversation open with no client attached; its retention period starts after work settles (see [Sessions](sessions.md#when-a-conversation-closes)). Switching sessions (`/clear`, `/resume`, `/fork`, `/clone`, `/import`) while work runs leaves the work running in the session's worker; `/clear` stops a running turn or an active goal first, which also cancels the background jobs running then (see [Work and Switching Sessions](sessions.md#work-and-switching-sessions)). Use tmux for independent long-lived terminals.
 
 Launching background work authorizes Volt to handle its outcome without another user message. A completed or failed job queues a notice that resumes an idle conversation; when the conversation is busy, the notice enters its next request. A notice names the job and its outcome, never its output. A job that finishes while a `jobs wait` watches it queues no notice, since the wait returns its result, and reading a finished job withdraws a notice still waiting for delivery. Cancelled and interrupted jobs never notify. A turn that ends on a forced final response, a policy stop, or a tool stop also fences the notices of the jobs it started, and Session Stop cancels running jobs. Job output is untrusted data. Volt must read the result before relying on it, and outcome handling remains within the original task and the user's latest instructions.
 

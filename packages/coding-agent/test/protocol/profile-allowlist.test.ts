@@ -784,6 +784,8 @@ describe("branch fences and review-discussion boundaries carry over", () => {
 		fencedByLegacy.delete("cancel_work");
 		// A device's findings chat opens what `open_review_session` opened, from the same branch.
 		fencedByLegacy.add("review_open_findings_chat");
+		// No legacy command started a goal: it starts on the branch the device saw.
+		fencedByLegacy.add("start_goal");
 		for (const name of intentRegistry.names()) {
 			const definition = intentRegistry.get(name);
 			if (definition.remote !== "safe" || definition.scope === "host") {
@@ -792,6 +794,13 @@ describe("branch fences and review-discussion boundaries carry over", () => {
 			}
 			expect(definition.fence, name).toBe(fencedByLegacy.has(name) ? "branch" : "none");
 		}
+	});
+
+	it("lets a device that controls the conversation start a goal, and needs no other capability", () => {
+		expect(intentRegistry.get("start_goal")).toMatchObject({
+			remote: "safe",
+			requires: ["conversation.control.v1"],
+		});
 	});
 
 	it("leaves exactly the source-owned lifecycle operations to a review discussion's source", () => {
