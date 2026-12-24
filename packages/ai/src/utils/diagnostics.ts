@@ -43,10 +43,3 @@ export function createAssistantMessageDiagnostic(
 		...(details === undefined ? {} : { details }),
 	};
 }
-
-export function appendAssistantMessageDiagnostic<T extends { diagnostics?: AssistantMessageDiagnostic[] }>(
-	message: T,
-	diagnostic: AssistantMessageDiagnostic,
-): void {
-	message.diagnostics = [...(message.diagnostics ?? []), diagnostic];
-}
