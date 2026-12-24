@@ -41,7 +41,7 @@ Checked against `4e9366efa`.
 
 - **Tools.** `ToolDefinition` (`src/core/extensions/types.ts:850`) has a TypeBox `parameters` schema, `executionMode`, `execute`, and `present`. It has no output schema, no exposure levels, and no API for one tool to call another. The agent loop runs `prepareArguments` and then `validateToolArguments` before executing a call (`packages/agent/src/agent-loop.ts:756-787`).
 - **Tool-call policy.** `SessionTurnPolicy` (`src/core/session/turn-policy.ts`) composes the session's tool-call and tool-result policy with registered turn policies. Extension services (`src/core/session/extension-services.ts`) already run trusted read tools outside the model loop through the same tool-call and tool-result gates, attributing them with `ExtensionOperationOrigin` (`src/core/extensions/services-types.ts:202`), whose variants are currently `agent` and `extension`.
-- **Parallelism.** The agent loop runs a batch of tool calls sequentially if any tool in it declares `executionMode: "sequential"` (`packages/agent/src/agent-loop.ts`). The MCP gateway and direct MCP tools both declare `sequential` (`src/core/mcp/gateway-tool.ts:109`, `src/core/mcp/direct-tools.ts:34`), with no rationale recorded in code, docs, or tests; `subagent` and `request_user_input` also declare it. Otherwise the loop runs each call's preparation and policy hooks in submission order, then executes the allowed calls concurrently without a cap (`packages/agent/src/agent-loop.ts:651`).
+- **Parallelism.** The agent loop runs a batch of tool calls sequentially if the mode of any call in it is `sequential` (`packages/agent/src/agent-loop.ts`). A tool's `executionMode` is that mode, or a function that decides it for each call from the arguments. The MCP gateway is `sequential` only for `connect`, `disconnect`, and `set_enabled` (`src/core/mcp/gateway-tool.ts`), and direct MCP tools declare no mode; `subagent` and `request_user_input` declare `sequential`. Otherwise the loop runs each call's preparation and policy hooks in submission order, then executes the allowed calls concurrently without a cap (`packages/agent/src/agent-loop.ts:651`).
 - **File mutations.** `edit` and `write` serialize mutations per canonical file path (`src/core/tools/file-mutation-queue.ts`); mutations of different files run concurrently.
 - **MCP connections.** Concurrent callers of one server share a single in-flight connection attempt (`src/core/mcp/server-supervisor.ts:172-218`), and the MCP client multiplexes requests by JSON-RPC ID.
 - **MCP results.** The gateway bounds model-facing output and retains large results in a session-scoped output store with opaque cache ids and `read_cache` selection ([mcp.md](mcp.md)). It renders content blocks to text with `contentPartToText` (`src/core/mcp/manager.ts:158`), so MCP images reach the model only as placeholders. `@modelcontextprotocol/sdk` 1.32.2 decodes every message with plain `JSON.parse`, so integers above `Number.MAX_SAFE_INTEGER` are rounded before Volt sees them ([#1024](https://github.com/volt-hq/Volt/issues/1024)).
@@ -587,13 +587,13 @@ Decided. After the host checks of section 5.9, each nested call enters a per-scr
 | Per server | MCP tools | At most `maxConcurrentCalls` calls run at once per server |
 
 - The exclusive class respects what a tool's author declared, as DeepSeek's exclusive calls and Pydantic's `sequential=True` tools do. Pi does not: its nested calls run as soon as they are issued and ignore `executionMode` (`runToolCall` in `@earendil-works/pi-agent-core`).
-- MCP tools are limited per server instead of following their top-level `sequential` flag. No rationale for that flag is recorded, and the MCP SDK Volt ships (1.32.2) ran 40 concurrent calls on one stdio connection in 309 ms with the server handling all 40 at once. In simulation, honoring the flag made 40 MCP calls take 12.4 s; four per server took 3.1 s. MCP fan-out is one of the main uses of code mode.
+- MCP tools are limited per server instead of running one at a time. The MCP SDK Volt ships (1.32.2) ran 40 concurrent calls on one stdio connection in 309 ms with the server handling all 40 at once. In simulation, 40 MCP calls took 12.4 s one at a time and 3.1 s at four per server. MCP fan-out is one of the main uses of code mode.
 - Same-file edits need no scheduler rule: `edit` and `write` already serialize per canonical path.
 
 #### Limits
 
 - **Per script:** at most 10 nested calls run at once (DeepSeek's default). With the pool's cap of four scripts per process (section 5.3), a process runs at most 40 nested calls at once.
-- **Per MCP server:** at most 4 calls at once by default, counted across the process: calls from scripts, the `mcp` tool, and direct tools, and resource and prompt reads. A server's MCP configuration may set `maxConcurrentCalls` to change this; 1 serializes a server that does not handle concurrent requests well. This adds one optional field to the MCP server configuration format.
+- **Per MCP server:** at most 4 calls at once by default, counted across the process: calls from scripts, the `mcp` tool, and direct tools, and resource and prompt requests. A server's MCP configuration may set `maxConcurrentCalls` to change this; 1 serializes a server that does not handle concurrent requests well. This adds one optional field to the MCP server configuration format.
 - Every session, subagents included, has its own MCP manager, so the count is kept for the process and keyed by server id rather than kept by a manager. A call starts while fewer calls to its server id than its own configured limit run, which is the configured limit itself whenever the sessions share a configuration.
 - A `maxConcurrentCalls` that is not a positive integer is ignored with a configuration warning. The field does not change cached tool metadata, and it is not reported to clients.
 
@@ -614,10 +614,10 @@ Rejected:
 
 - No scheduling (Pi). Unbounded concurrency, and extension tools' `sequential` declarations would be ignored.
 - One call at a time. 4.1 s instead of 0.8 s for a script reading 50 files, fetching 10 pages, editing 10 files, and running one command.
-- Treating MCP tools as exclusive, following their top-level flag. It serializes MCP fan-out without a protocol reason.
+- Treating MCP tools as exclusive. It serializes MCP fan-out without a protocol reason.
 - Per-server limits with strict submission order. A call waiting on one server held back calls to other servers; two servers took 12.1 s instead of 6.2 s at one call per server.
 
-Volt's top-level MCP tools are serialized for the same unrecorded reason. Changing that is outside code mode and tracked in [#1026](https://github.com/volt-hq/Volt/issues/1026).
+The model's own MCP calls in one response run concurrently too, under the same per-server limit ([#1026](https://github.com/volt-hq/Volt/issues/1026)). A response that also makes a gateway `connect`, `disconnect`, or `set_enabled` call runs all its calls in order, because those actions change the connection the other calls use.
 
 ### 5.14 Model-facing contract
 
@@ -923,7 +923,6 @@ No design decisions remain open. The maintainer approved these on 2026-11-04, so
 Follow-ups tracked outside this design:
 
 - Exact numbers from MCP servers: [#1024](https://github.com/volt-hq/Volt/issues/1024), with the upstream request [modelcontextprotocol/typescript-sdk#3150](https://github.com/modelcontextprotocol/typescript-sdk/issues/3150). The codec gains a type for exact decimals when it lands (section 5.9).
-- Concurrent top-level MCP calls: [#1026](https://github.com/volt-hq/Volt/issues/1026).
 - Measurement gaps listed in section 11.
 
 ## 9. Delivery plan

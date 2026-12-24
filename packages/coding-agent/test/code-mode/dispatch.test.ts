@@ -387,6 +387,36 @@ describe("code mode call dispatch", () => {
 		expect(executions).toBe(1);
 	});
 
+	it("runs a call alone when the tool's executionMode function returns sequential for its arguments", async () => {
+		const started: string[] = [];
+		const finish = new Map<string, () => void>();
+		const deploy = tool(
+			"deploy",
+			async (_id, args) => {
+				const path = String(args.path);
+				started.push(path);
+				await new Promise<void>((resolve) => finish.set(path, resolve));
+				return text(path);
+			},
+			{ executionMode: ({ path }) => (path === "alone" ? "sequential" : "parallel") },
+		);
+		const { host } = fakeHost({ tools: [deploy] });
+		const handle = handlerFor(host, [binding("deploy")]);
+		const [alone, second, third] = ["alone", "second", "third"].map((path, index) =>
+			handle(call(index + 1, "deploy", { path })),
+		);
+		await settle();
+		expect(started).toStrictEqual(["alone"]);
+		finish.get("alone")?.();
+		expect(await alone).toBe("alone");
+		await settle();
+		// The other two run together.
+		expect(started).toStrictEqual(["alone", "second", "third"]);
+		finish.get("second")?.();
+		finish.get("third")?.();
+		expect(await Promise.all([second, third])).toStrictEqual(["second", "third"]);
+	});
+
 	it("rejects a call cancelled while a policy is pending, which rejects on the abort, as cancelled before it ran", async () => {
 		let executed = false;
 		const { host } = fakeHost({

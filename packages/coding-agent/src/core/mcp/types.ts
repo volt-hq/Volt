@@ -82,7 +82,7 @@ export interface McpServerConfig {
 	idleTimeoutMs?: number;
 	metadataRefreshMs?: number;
 	/**
-	 * Tool calls, resource reads, and prompt reads of this server that may run at once, counted across the process.
+	 * Tool calls and resource and prompt requests of this server that may run at once, counted across the process.
 	 * Unset means `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
 	 */
 	maxConcurrentCalls?: number;

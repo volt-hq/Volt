@@ -458,7 +458,7 @@ export class McpManager {
 		return server?.enabled === true && serverTrustsResourceReads(server);
 	}
 
-	/** Tool calls, resource reads, and prompt reads of the server that may run at once, across the process. */
+	/** Tool calls and resource and prompt requests of the server that may run at once, across the process. */
 	getMaxConcurrentCalls(serverId: string): number {
 		return this.findServerConfig(serverId)?.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
 	}
@@ -1037,7 +1037,11 @@ export class McpManager {
 		if (this.config.settings.resources === "disabled") {
 			throw new Error("MCP resources are disabled by config");
 		}
-		const result = await this.getSupervisor(serverId).listResources(cursor, signal);
+		const result = await this.withServerSlot(
+			serverId,
+			() => this.getSupervisor(serverId).listResources(cursor, signal),
+			signal,
+		);
 		return omitUndefined({
 			action: "list_resources" as const,
 			server: serverId,
@@ -1108,7 +1112,11 @@ export class McpManager {
 		if (this.config.settings.prompts === "disabled") {
 			throw new Error("MCP prompts are disabled by config");
 		}
-		const result = await this.getSupervisor(serverId).listPrompts(cursor, signal);
+		const result = await this.withServerSlot(
+			serverId,
+			() => this.getSupervisor(serverId).listPrompts(cursor, signal),
+			signal,
+		);
 		return omitUndefined({
 			action: "list_prompts" as const,
 			server: serverId,

@@ -82,7 +82,7 @@ MCP tools are bound at `tools.mcp.<server>.<tool>` while the `mcp` gateway or a 
 
 Search includes this with `includeSchema: true` only when the complete schemas and guidance fit its discovery budget; otherwise it directs the model to `describe`. Reuse complete, current schemas already returned rather than rediscovering them. If schemas are missing or stale, use the direct `mcp` tool's `search` or `describe` actions. Discovery is not available inside scripts: `tools.mcp` is a namespace, not a callable gateway. Scripts call the individual `tools.mcp.<server>.<tool>(args)` bindings instead. No script hint appears for tools code mode cannot call, including untrusted MCP tools in Plan mode.
 
-At most 4 calls to a server run at a time, across the process. The limit covers calls from scripts, calls the model makes through the `mcp` tool or a direct tool, and resource and prompt reads. The server's [`maxConcurrentCalls`](mcp.md#server-fields) configuration changes it; `1` serializes calls to a server that does not handle concurrent requests well.
+At most 4 calls to a server run at a time, across the process. The limit covers calls from scripts, calls the model makes through the `mcp` tool or a direct tool, and resource and prompt requests. The server's [`maxConcurrentCalls`](mcp.md#server-fields) configuration changes it; `1` serializes calls to a server that does not handle concurrent requests well.
 
 ### Errors
 
@@ -134,7 +134,7 @@ A key is a string of 1 to 256 characters. A value is at most 256 KiB as JSON, an
 | Tool calls per script | 200 |
 | Memory per script | 64 MiB |
 | Tool calls a script runs at once | 10 |
-| MCP calls at once per server: from scripts, the `mcp` tool, and direct tools, and resource and prompt reads | 4, or the server's [`maxConcurrentCalls`](mcp.md#server-fields) |
+| MCP calls at once per server: from scripts, the `mcp` tool, and direct tools, and resource and prompt requests | 4, or the server's [`maxConcurrentCalls`](mcp.md#server-fields) |
 | Wall-clock limit | None by default; a call may set `timeoutMs`, up to 30 minutes |
 | Images a script shows | 10 |
 | Stored values | 256 KiB each, 1 MiB in all |

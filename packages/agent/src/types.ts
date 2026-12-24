@@ -441,9 +441,12 @@ export interface AgentTool<TParameters extends TSchema = TSchema, TDetails = unk
 	 * - "sequential": this tool must execute one at a time with other tool calls.
 	 * - "parallel": this tool can execute concurrently with other tool calls.
 	 *
+	 * A function decides for each call. It receives the arguments as the model sent them, before preparation and
+	 * validation. One that throws counts as "sequential".
+	 *
 	 * If omitted, the default execution mode applies.
 	 */
-	executionMode?: ToolExecutionMode;
+	executionMode?: ToolExecutionMode | ((args: JsonObject) => ToolExecutionMode);
 }
 
 /** Context snapshot passed into the low-level agent loop. */

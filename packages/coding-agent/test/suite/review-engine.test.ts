@@ -1175,6 +1175,8 @@ const report = defineTool({
 	label: "Report",
 	description: "Report the review.",
 	parameters: Type.Object({}),
+	// A function, which cannot cross the thread.
+	executionMode: () => "parallel",
 	execute: async () => ({ content: [], details: undefined }),
 });
 
