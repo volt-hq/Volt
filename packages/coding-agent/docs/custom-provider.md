@@ -601,7 +601,7 @@ When identity arrives late, include the newly known `id` / `name` on the next `t
 
 ### Usage and Cost
 
-Report raw usage with `sink.usage(raw)` whenever the provider sends it. The runner maps it with your `mapUsage` hook and folds the result into subsequent snapshots. `calculateCost` derives a new cost from the token counts and the model's price table, records the table's `priceVersion`, and never modifies its input:
+Report raw usage with `sink.usage(raw)` whenever the provider sends it. The runner maps it with your `mapUsage` hook and folds the result into subsequent snapshots. `calculateCost` derives a new cost from the token counts and the model's price table, records the table's `priceVersion`, and never modifies its input. When the price table has `tiers`, it charges the whole request at the highest tier that the input tokens, cache reads and writes included, are above:
 
 ```typescript check
 import { type Api, calculateCost, type Model, type Usage } from "@hansjm10/volt-ai";
@@ -771,6 +771,15 @@ interface ProviderModelConfig {
     output: number;
     cacheRead: number;
     cacheWrite: number;
+    /** Long-context prices for a whole request; a price a tier leaves out is the base price. */
+    tiers?: {
+      /** Applies when input, cache reads, and cache writes together are above this; the highest tier passed wins. */
+      inputTokensAbove: number;
+      input?: number;
+      output?: number;
+      cacheRead?: number;
+      cacheWrite?: number;
+    }[];
   };
 
   /** Maximum context window size in tokens. */

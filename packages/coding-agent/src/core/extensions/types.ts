@@ -2146,8 +2146,8 @@ export interface ProviderModelConfig {
 	input: ("text" | "image")[];
 	/** Prompt-cache behavior for this model. Overrides the provider default. */
 	promptCache?: PromptCacheMetadata;
-	/** Cost per token (for tracking, can be 0). */
-	cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+	/** Cost per million tokens (for tracking, can be 0), with optional long-context `tiers`. */
+	cost: Model<Api>["cost"];
 	/** Maximum context window size in tokens. */
 	contextWindow: number;
 	/** Maximum output tokens. */

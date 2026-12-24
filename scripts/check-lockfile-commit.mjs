@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
 const allowValue = process.env.VOLT_ALLOW_LOCKFILE_CHANGE;
 const allowed = allowValue === "1" || allowValue === "true" || allowValue === "yes";
@@ -14,6 +15,30 @@ function readJsonFromGit(ref) {
 		return JSON.parse(git(["show", ref]));
 	} catch {
 		return undefined;
+	}
+}
+
+/**
+ * Whether a merge under way brings the staged lock file from main: it is the one of the newest main commit that the
+ * merged side holds. It was reviewed there. A lock file that another branch changed, or that was edited on top of
+ * the merge, was not.
+ */
+function comesFromMain() {
+	try {
+		const heads = readFileSync(git(["rev-parse", "--git-path", "MERGE_HEAD"]).trim(), "utf8").split("\n").filter(Boolean);
+		const staged = git(["rev-parse", ":package-lock.json"]).trim();
+		const isMains = () =>
+			heads.some((head) => {
+				const shared = git(["merge-base", head, "refs/remotes/origin/main"]).trim();
+				return git(["rev-parse", `${shared}:package-lock.json`]).trim() === staged;
+			});
+		if (isMains()) return true;
+		// The merged commit may be newer than what this clone last saw of main.
+		git(["fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"]);
+		return isMains();
+	} catch {
+		// No merge, no origin to ask, or no lock file there: it is reviewed like any other.
+		return false;
 	}
 }
 
@@ -91,6 +116,11 @@ if (allowed) {
 const changes = getLockfilePackageChanges();
 if (changes && hasOnlyWorkspacePackageChanges(changes)) {
 	console.error("package-lock.json only updates workspace package metadata; allowing commit.");
+	process.exit(0);
+}
+
+if (comesFromMain()) {
+	console.error("package-lock.json comes from main with this merge, as it was reviewed there; allowing commit.");
 	process.exit(0);
 }
 

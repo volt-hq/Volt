@@ -37,6 +37,7 @@ import { getAgentDir } from "../config.ts";
 import { stripJsonComments } from "../utils/json.ts";
 import { normalizePath } from "../utils/paths.ts";
 import type { AuthStatus, AuthStorage } from "./auth-storage.ts";
+import { withOwnMessages } from "./extension-provider.ts";
 import { BUILT_IN_PROVIDER_DISPLAY_NAMES } from "./provider-display-names.ts";
 import {
 	clearConfigValueCache,
@@ -169,6 +170,15 @@ const ProviderCompatSchema = Type.Union([
 	AnthropicMessagesCompatSchema,
 ]);
 
+// Schema for one long-context price tier of a custom cost; a price it leaves out is the base price
+const CostTierSchema = Type.Object({
+	inputTokensAbove: Type.Integer({ minimum: 1 }),
+	input: Type.Optional(Type.Number()),
+	output: Type.Optional(Type.Number()),
+	cacheRead: Type.Optional(Type.Number()),
+	cacheWrite: Type.Optional(Type.Number()),
+});
+
 // Schema for custom model definition
 // Most fields are optional with sensible defaults for local models (Ollama, LM Studio, etc.)
 const ModelDefinitionSchema = Type.Object({
@@ -186,6 +196,7 @@ const ModelDefinitionSchema = Type.Object({
 			output: Type.Number(),
 			cacheRead: Type.Number(),
 			cacheWrite: Type.Number(),
+			tiers: Type.Optional(Type.Array(CostTierSchema)),
 		}),
 	),
 	contextWindow: Type.Optional(Type.Number()),
@@ -207,6 +218,7 @@ const ModelOverrideSchema = Type.Object({
 			output: Type.Optional(Type.Number()),
 			cacheRead: Type.Optional(Type.Number()),
 			cacheWrite: Type.Optional(Type.Number()),
+			tiers: Type.Optional(Type.Array(CostTierSchema)),
 		}),
 	),
 	contextWindow: Type.Optional(Type.Number()),
@@ -346,6 +358,8 @@ function applyModelOverride(model: Model<Api>, override: ModelOverride): Model<A
 			output: override.cost.output ?? model.cost.output,
 			cacheRead: override.cost.cacheRead ?? model.cost.cacheRead,
 			cacheWrite: override.cost.cacheWrite ?? model.cost.cacheWrite,
+			// Not merged: the model's own tiers belong to the prices this override replaces.
+			tiers: override.cost.tiers,
 		};
 	}
 
@@ -1013,11 +1027,13 @@ export class ModelRegistry {
 
 		if (config.streamSimple) {
 			const streamSimple = config.streamSimple;
-			this.client.registerProvider({
-				api: config.api!,
-				stream: (model, context, options) => streamSimple(model, context, options as SimpleStreamOptions),
-				streamSimple,
-			});
+			this.client.registerProvider(
+				withOwnMessages({
+					api: config.api!,
+					stream: (model, context, options) => streamSimple(model, context, options as SimpleStreamOptions),
+					streamSimple,
+				}),
+			);
 		}
 
 		this.storeProviderRequestConfig(providerName, config);
@@ -1095,7 +1111,7 @@ export interface ProviderConfigInput {
 		thinkingLevelMap?: Model<Api>["thinkingLevelMap"];
 		input: ("text" | "image")[];
 		promptCache?: PromptCacheMetadata;
-		cost: { input: number; output: number; cacheRead: number; cacheWrite: number };
+		cost: Model<Api>["cost"];
 		contextWindow: number;
 		maxTokens: number;
 		headers?: Record<string, string>;

@@ -18,7 +18,6 @@ import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanningState, PlanState } from "../src/core/planning.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
-import { usesAsciiPlanMarkers } from "../src/modes/interactive/components/plan-content.ts";
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsAction } from "../src/modes/interactive/components/plan-status.ts";
 import {
@@ -374,7 +373,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 			expect(before).toContain("Responsive Plan");
 			expect(before).toContain("rows 1–");
 			expect(before).toContain("Execute Plan");
-			expect(before).toContain(usesAsciiPlanMarkers() ? "|" : "│");
+			expect(before).toContain("│");
 			expect(terminal.getViewport().at(-1)).toBe("F".repeat(160));
 
 			terminal.sendInput("\x1b[6~");
@@ -482,9 +481,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 	});
 
 	it("keeps the divider quiet and lights it in the plan's color while the pane holds attention", () => {
-		const glyph = usesAsciiPlanMarkers() ? "|" : "│";
-		const quiet = theme.fg("borderMuted", glyph);
-		const lit = theme.fg("planMode", glyph);
+		const quiet = theme.fg("borderMuted", "│");
+		const lit = theme.fg("planMode", "│");
 		const { layout, inspector } = createLayout({ columns: 160, rows: 24 });
 		const output = () => layout.render(160).lines.join("\n");
 		expect(output()).toContain(quiet);
@@ -510,16 +508,15 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const historical = frame.committed.map(stripAnsi);
 		const viewport = frame.live.map(stripAnsi);
 
-		const divider = usesAsciiPlanMarkers() ? "|" : "\u2502";
 		expect(historical.length).toBeGreaterThan(0);
 		// Scrolled-off rows keep only conversation text: no divider and no plan-pane padding.
 		for (const line of historical) {
-			expect(line).not.toContain(divider);
+			expect(line).not.toContain("│");
 			expect(line).toBe(line.trimEnd());
 		}
 		expect(historical).toContain("message-1");
 		// The divider still separates the two live panes inside the viewport.
-		expect(viewport.some((line) => line.includes(divider))).toBe(true);
+		expect(viewport.some((line) => line.includes("│"))).toBe(true);
 	});
 
 	it("commits each transcript line to scrollback once, in order, as it scrolls out of the viewport", () => {
@@ -698,7 +695,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 			const viewport = terminal.getViewport().map(stripAnsi);
 			const newestLine = viewport.find((line) => line.includes("collapsed-message-5"));
 			expect(newestLine).toBeDefined();
-			expect(newestLine).toContain(usesAsciiPlanMarkers() ? "|" : "\u2502");
+			expect(newestLine).toContain("│");
 			expect(terminal.getWrites()).not.toContain("\x1b[3J");
 			expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
 		} finally {

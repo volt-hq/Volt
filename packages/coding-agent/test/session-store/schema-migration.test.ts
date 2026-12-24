@@ -588,7 +588,7 @@ describe("exact v1 to v5 to v6 session store migration", () => {
 			db.close();
 		}
 		const client = await open(dir);
-		expect((await client.findSessionSummaryById("gone"))?.cwdKey).toBe(join(realpathSync.native(dir), "removed"));
+		expect((await client.findSessionSummaryById("gone"))?.cwdKey).toBe(join(dir, "removed"));
 		expect((await client.findSessionSummaryById("source"))?.cwdKey).toBe(realpathSync.native(dir));
 	});
 

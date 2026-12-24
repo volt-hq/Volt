@@ -82,12 +82,10 @@ import { closeExtensionGroup, processRequired } from "../../core/extensions/thre
 import { hostRequestTrustContext } from "../../core/host/trust-prompts.ts";
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import type { AuthorityLoss, ProtocolConnection } from "../../core/protocol/server/connection.ts";
-import {
-	type IrohRemoteHostHandshakeFailureOutcome,
-	isIrohRemoteHostHandshakeFailureOutcome,
-} from "../../core/remote/iroh/protocol.ts";
+import { isIrohRemoteHostHandshakeFailureOutcome } from "../../core/remote/iroh/protocol.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
+import { SessionStoreError } from "../../core/session-store/index.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
@@ -95,6 +93,7 @@ import { extensionPlacement } from "../../utils/extension-placement.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
 import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
+import { TREE_SWEEP_TIMEOUT_MS } from "../process-tree.ts";
 import { admitRemoteIntent } from "../remote-intents.ts";
 import { type ResolvedSessionTargetWithManager, resolveIrohRemoteSessionTarget } from "../session-target.ts";
 import type { SessionWorktreeDaemon } from "../session-worktree.ts";
@@ -113,6 +112,7 @@ import {
 import {
 	type WorkerCloseEvent,
 	WorkerDaemonClient,
+	type WorkerOpenFailureOutcome,
 	type WorkerRelayOffer,
 	type WorkerStopEvent,
 } from "./daemon-client.ts";
@@ -130,8 +130,6 @@ export const WORKER_TURN_CAP_MS = 60_000;
 export const WORKER_LOCK_RETRY_MS = 75_000;
 /** Past the turn cap, how long closing the conversations may take before a stopping worker exits anyway. */
 const EXIT_DEADLINE_MARGIN_MS = 10_000;
-/** How long a worker that exits waits for the daemon to end its descendants (`worker_exit`). */
-const EXIT_ANSWER_TIMEOUT_MS = 5_000;
 const LOCK_RETRY_FIRST_DELAY_MS = 50;
 const LOCK_RETRY_MAX_DELAY_MS = 2_000;
 
@@ -158,8 +156,14 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** The phone-facing outcome an open failure carries, if any. */
-function failureOutcome(error: unknown): IrohRemoteHostHandshakeFailureOutcome | undefined {
+/**
+ * The outcome the failed open of `spec` is reported with, if any: `session_exists` when the store has the id of the
+ * conversation it was to create, else the phone-facing one the error carries.
+ */
+function failureOutcome(error: unknown, spec: WorkerSpawnSpec): WorkerOpenFailureOutcome | undefined {
+	if ("create" in spec.session && error instanceof SessionStoreError && error.code === "session_already_exists") {
+		return "session_exists";
+	}
 	const outcome = typeof error === "object" && error !== null ? (error as { outcome?: unknown }).outcome : undefined;
 	return isIrohRemoteHostHandshakeFailureOutcome(outcome) ? outcome : undefined;
 }
@@ -566,12 +570,12 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 
 	/**
 	 * End as `exit`: ask the daemon to end the processes descended from this worker (`worker_exit`; not once it
-	 * is lost), then close the connection.
+	 * is lost), waiting as long as that can take, then close the connection.
 	 */
 	const leave = async (exit: WorkerExit): Promise<WorkerRun> => {
 		const descendantsEnded =
 			exit.reason === "stopped" || exit.reason === "failed"
-				? await client.exit(exit.reason, exit.error, EXIT_ANSWER_TIMEOUT_MS)
+				? await client.exit(exit.reason, exit.error, TREE_SWEEP_TIMEOUT_MS)
 				: undefined;
 		await client.close().catch(() => undefined);
 		return { exit, descendantsEnded };
@@ -730,7 +734,12 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				if (spec.origin === "tui" && spec.terminalEnv) closeExtensionGroup(spec.terminalEnv);
 				if (!stopping) {
 					await client
-						.openFailed(sessionId, errorMessage(error), failureOutcome(error), error instanceof AdmissionDeclined)
+						.openFailed(
+							sessionId,
+							errorMessage(error),
+							failureOutcome(error, spec),
+							error instanceof AdmissionDeclined,
+						)
 						.catch(() => undefined);
 				}
 				return;
@@ -893,7 +902,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			if (!stopping) await client.trustPreflighted(sessionId, store);
 		} catch (error) {
 			if (stopping) return exit.promise;
-			await client.openFailed(sessionId, errorMessage(error), failureOutcome(error)).catch(() => undefined);
+			await client.openFailed(sessionId, errorMessage(error), failureOutcome(error, first)).catch(() => undefined);
 			const run = await stop("failed", undefined);
 			return { ...run, exit: { reason: "failed", error: errorMessage(error) } };
 		}
@@ -947,7 +956,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			.openFailed(
 				first.session.sessionId,
 				errorMessage(failure),
-				failureOutcome(failure),
+				failureOutcome(failure, first),
 				failure instanceof AdmissionDeclined,
 			)
 			.catch(() => undefined);

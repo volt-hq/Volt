@@ -203,12 +203,32 @@ If your command is slow, expensive, rate-limited, or should keep using a previou
 | `input` | No | `["text"]` | Input types: `["text"]` or `["text", "image"]` |
 | `contextWindow` | No | `128000` | Context window size in tokens |
 | `maxTokens` | No | `16384` | Maximum output tokens |
-| `cost` | No | all zeros | `{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}` (per million tokens) |
+| `cost` | No | all zeros | `{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0}` (per million tokens), with optional `tiers` for long-context prices (see below) |
 | `compat` | No | provider `compat` | Provider compatibility overrides. Merged with provider-level `compat` when both are set. |
 
 Current behavior:
 - `/model`, `--list-models`, and the interactive footer display entries by model `id`.
 - The configured `name` is used for model matching and secondary model detail text. It does not replace the footer/status-bar model id.
+
+### Long-Context Prices
+
+Some providers charge more for a request with a long input. Add `tiers` to `cost` to price such requests:
+
+```json
+{
+  "cost": {
+    "input": 2.5,
+    "output": 15,
+    "cacheRead": 0.25,
+    "cacheWrite": 0,
+    "tiers": [
+      { "inputTokensAbove": 272000, "input": 5, "output": 22.5, "cacheRead": 0.5 }
+    ]
+  }
+}
+```
+
+A tier applies when the request's whole input (uncached input plus cache reads and writes) is above `inputTokensAbove`. Its prices then apply to every token of the request, output included. In this example, a request with exactly 272,000 input tokens still costs the base prices. When a request passes several tiers, the one with the highest `inputTokensAbove` applies. `inputTokensAbove` is required; a price a tier leaves out is the base price.
 
 ### Thinking Level Map
 
@@ -318,6 +338,7 @@ Behavior notes:
 - Unknown model IDs are ignored.
 - You can combine provider-level `baseUrl`/`headers` with `modelOverrides`.
 - Overriding `name` changes model matching and secondary detail text only; the footer and primary model lists continue to show the model `id`.
+- A `cost` override without `tiers` removes the model's built-in [long-context prices](#long-context-prices). To keep them, repeat them in the override.
 - If `models` is also defined for a provider, custom models are merged after built-in overrides. A custom model with the same `id` replaces the overridden built-in model entry.
 
 ## Prompt Cache Metadata

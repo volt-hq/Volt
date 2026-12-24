@@ -40,7 +40,7 @@ interface ServerWaiter {
 }
 
 /**
- * Counts the running calls to each MCP server across every script in the process, and the queued calls to each
+ * Counts the running calls to each MCP server across the process, from scripts or not, and the queued calls to each
  * server in submission order. Schedulers use it; nothing else should.
  */
 export class CodeModeServerLimiter {
@@ -92,7 +92,7 @@ export class CodeModeServerLimiter {
 
 let processLimiter: CodeModeServerLimiter | undefined;
 
-/** The server limiter shared by every script in this process. */
+/** The server limiter shared by every scheduler in this process. */
 export function getCodeModeServerLimiter(): CodeModeServerLimiter {
 	processLimiter ??= new CodeModeServerLimiter();
 	return processLimiter;
@@ -124,6 +124,8 @@ export interface CodeModeCallSchedulerOptions {
  * - Calls to an MCP server are limited across the process by the shared limiter. A freed slot goes to the
  *   longest-waiting call that can start; no slot stays free while a call that could use it waits.
  * - A call cancelled while it waits never starts and rejects with `CodeModeCallNotStartedError`.
+ *
+ * The MCP manager runs each request made outside a script through a scheduler of its own, for the shared limiter.
  */
 export class CodeModeCallScheduler {
 	private readonly limiter: CodeModeServerLimiter;

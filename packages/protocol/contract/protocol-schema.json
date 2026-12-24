@@ -3088,7 +3088,8 @@
 						"session_unavailable",
 						"duplicate_conversation_connection",
 						"conversation_in_use",
-						"conversation_locked"
+						"conversation_locked",
+						"session_exists"
 					]
 				},
 				"message": {
@@ -13069,6 +13070,9 @@
 						"baseRef": {
 							"type": "string"
 						},
+						"repositoryPath": {
+							"type": "string"
+						},
 						"createdAt": {
 							"$ref": "#/$defs/RpcEpochMilliseconds"
 						},
@@ -20544,6 +20548,9 @@
 							"baseRef": {
 								"type": "string"
 							},
+							"repositoryPath": {
+								"type": "string"
+							},
 							"createdAt": {
 								"$ref": "#/$defs/RpcEpochMilliseconds"
 							},
@@ -26578,6 +26585,10 @@
 							"$ref": "#/$defs/MessagePresentation"
 						}
 					]
+				},
+				"startsRun": {
+					"type": "boolean",
+					"const": true
 				}
 			},
 			"additionalProperties": false

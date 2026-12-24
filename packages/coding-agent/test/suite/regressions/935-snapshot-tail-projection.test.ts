@@ -13,7 +13,7 @@
 
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
 	type ClientSnapshot,
 	clientActiveBranch,
@@ -154,7 +154,7 @@ describe("regression #935: snapshots project only the entries they carry", () =>
 			const after = phone({ workspacePath: link });
 			expect(after.projection).not.toBe(before.projection);
 			const moved = join(dir, "b", "file.ts");
-			expect(after.projection.source(moved)).toBe("/workspace/file.ts");
+			expect(after.projection.source(moved)).toBe(`/workspace${sep}file.ts`);
 			expect(before.projection.source(moved)).toBe(moved);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });

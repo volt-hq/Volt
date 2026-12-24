@@ -38,11 +38,6 @@ export interface NumberedPlanItem {
 	readonly number: string;
 }
 
-export function usesAsciiPlanMarkers(): boolean {
-	const termProgram = process.env.TERM_PROGRAM ?? "";
-	return process.env.VOLT_ASCII === "1" || process.env.TERM === "linux" || termProgram === "";
-}
-
 export function planPhaseLabel(plan: PlanState): string {
 	switch (plan.phase) {
 		case "ready":
@@ -65,7 +60,7 @@ function planPhaseColor(phase: PlanPhase): ThemeColor {
 
 /** `◆ PLAN · PHASE`, or the mark alone before there is a plan. */
 export function renderPlanBadge(plan: PlanState | null | undefined): string {
-	const mark = theme.bold(theme.fg("planMode", usesAsciiPlanMarkers() ? "PLAN" : "◆ PLAN"));
+	const mark = theme.bold(theme.fg("planMode", "◆ PLAN"));
 	if (!plan) return mark;
 	return `${mark}${theme.fg("dim", " · ")}${theme.bold(theme.fg(planPhaseColor(plan.phase), planPhaseLabel(plan)))}`;
 }
@@ -73,10 +68,9 @@ export function renderPlanBadge(plan: PlanState | null | undefined): string {
 /** A rule across `width` in the plan's chrome color, with `label` near its start. */
 export function renderPlanRule(width: number, label?: string): string {
 	if (width <= 0) return "";
-	const rule = usesAsciiPlanMarkers() ? "-" : "─";
-	if (label === undefined) return theme.fg("planMode", rule.repeat(width));
-	const head = `${rule.repeat(2)} `;
-	const tail = rule.repeat(Math.max(0, width - visibleWidth(head) - visibleWidth(label) - 1));
+	if (label === undefined) return theme.fg("planMode", "─".repeat(width));
+	const head = "── ";
+	const tail = "─".repeat(Math.max(0, width - visibleWidth(head) - visibleWidth(label) - 1));
 	return truncateToWidth(`${theme.fg("planMode", head)}${label}${theme.fg("planMode", ` ${tail}`)}`, width, "");
 }
 
@@ -155,10 +149,9 @@ export function renderPlanProgressBar(plan: PlanState, width: number, maxBarWidt
 	const count = ` ${completed}/${total}`;
 	const barWidth = Math.max(4, Math.min(maxBarWidth, width - visibleWidth(count)));
 	const filled = total === 0 ? 0 : Math.round((completed / total) * barWidth);
-	const [full, empty] = usesAsciiPlanMarkers() ? ["#", "-"] : ["█", "░"];
 	const fill = total > 0 && completed === total ? "success" : "accent";
 	return truncateToWidth(
-		theme.fg(fill, full.repeat(filled)) + theme.fg("muted", empty.repeat(barWidth - filled) + count),
+		theme.fg(fill, "█".repeat(filled)) + theme.fg("muted", "░".repeat(barWidth - filled) + count),
 		width,
 		"",
 	);
@@ -205,16 +198,16 @@ export function appendWrappedPlanLine(
 	}
 }
 
-const ITEM_GLYPHS: Readonly<Record<PlanStepStatus, { unicode: string; ascii: string; color: ThemeColor }>> = {
-	completed: { unicode: "✓", ascii: "[x]", color: "success" },
-	in_progress: { unicode: "●", ascii: "[>]", color: "accent" },
-	pending: { unicode: "○", ascii: "[ ]", color: "muted" },
+const ITEM_GLYPHS: Readonly<Record<PlanStepStatus, { glyph: string; color: ThemeColor }>> = {
+	completed: { glyph: "✓", color: "success" },
+	in_progress: { glyph: "●", color: "accent" },
+	pending: { glyph: "○", color: "muted" },
 };
 
 /** An item's status glyph, as the cards draw a step's. */
 export function planItemGlyph(status: PlanStepStatus): string {
-	const glyph = ITEM_GLYPHS[status];
-	return theme.fg(glyph.color, usesAsciiPlanMarkers() ? glyph.ascii : glyph.unicode);
+	const { glyph, color } = ITEM_GLYPHS[status];
+	return theme.fg(color, glyph);
 }
 
 /** An outcome's task count as the cards give it: done of all. */
@@ -272,10 +265,9 @@ export function appendPlanItemLines(
 		appendWrappedPlanLine(lines, " ".repeat(textColumn), theme.fg("muted", item.detail.replace(/\s+/g, " ")), width);
 	}
 	if (item.note) {
-		const arrow = usesAsciiPlanMarkers() ? "->" : "↳";
 		appendWrappedPlanLine(
 			lines,
-			`${" ".repeat(textColumn)}${theme.fg("dim", arrow)} `,
+			`${" ".repeat(textColumn)}${theme.fg("dim", "↳")} `,
 			theme.fg("dim", item.note),
 			width,
 		);

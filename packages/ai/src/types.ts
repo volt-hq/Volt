@@ -137,8 +137,9 @@ export interface StreamOptions {
 	 */
 	cacheRetention?: CacheRetention;
 	/**
-	 * Record redacted diagnostics of each request sent, for providers that support them
-	 * (OpenAI Codex). Providers that do not support this option ignore it. Default: false.
+	 * Add redacted fingerprints to the diagnostic record of each request sent, for providers
+	 * that support them (OpenAI Codex). OpenAI Codex records the transport and continuation
+	 * reason without it. Providers that do not support this option ignore it. Default: false.
 	 */
 	requestDiagnostics?: boolean;
 	/**
@@ -841,6 +842,18 @@ export interface Model<TApi extends Api> {
 		output: number; // $/million tokens
 		cacheRead: number; // $/million tokens
 		cacheWrite: number; // $/million tokens
+		/**
+		 * Long-context prices. A request whose whole input (input plus cache reads and writes) is strictly above
+		 * `inputTokensAbove` pays the tier's prices for all of its tokens, output included. The highest tier passed
+		 * applies, and a price it leaves out is the base price.
+		 */
+		tiers?: {
+			inputTokensAbove: number;
+			input?: number;
+			output?: number;
+			cacheRead?: number;
+			cacheWrite?: number;
+		}[];
 	};
 	contextWindow: number;
 	maxTokens: number;

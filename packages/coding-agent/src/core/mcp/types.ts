@@ -82,8 +82,8 @@ export interface McpServerConfig {
 	idleTimeoutMs?: number;
 	metadataRefreshMs?: number;
 	/**
-	 * Calls from code mode scripts to this server that may run at once, counted across the process. Unset means
-	 * `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
+	 * Tool calls, resource reads, and prompt reads of this server that may run at once, counted across the process.
+	 * Unset means `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
 	 */
 	maxConcurrentCalls?: number;
 	command?: string;
@@ -251,7 +251,8 @@ export interface McpAuthRequestDetails {
 /**
  * Lifecycle events emitted by the MCP manager. These flow through
  * AgentSession's event stream so TUI, RPC, daemon, and mobile clients
- * observe MCP state changes without polling.
+ * observe MCP state changes without polling. A call's events carry the
+ * `toolCallId` of its execution context when it has one.
  */
 export type McpManagerEvent =
 	| { type: "mcp_servers_changed"; servers: McpServerSummary[] }
@@ -265,13 +266,14 @@ export type McpManagerEvent =
 			message?: string;
 			server?: McpServerSummary;
 	  }
-	| { type: "mcp_call_start"; call: McpRecentCallSummary }
+	| { type: "mcp_call_start"; toolCallId?: string; call: McpRecentCallSummary }
 	| {
 			type: "mcp_call_update";
+			toolCallId?: string;
 			call: Pick<McpRecentCallSummary, "id" | "server" | "tool">;
 			progress: McpCallProgress;
 	  }
-	| { type: "mcp_call_end"; call: McpRecentCallSummary; cacheId?: string };
+	| { type: "mcp_call_end"; toolCallId?: string; call: McpRecentCallSummary; cacheId?: string };
 
 export type McpManagerEventListener = (event: McpManagerEvent) => void;
 
@@ -391,6 +393,8 @@ export interface McpGatewayExecutionContext {
 	codeModeBinding?: (server: string, tool: string) => string | undefined;
 	/** Host-owned observer of a `call` action's result as the server sent it, before it becomes one bounded text. */
 	onCallResult?: (result: CallToolResult) => void;
+	/** The gateway or direct tool call that made the server call; unset for a script's, which has `parentToolCallId`. */
+	toolCallId?: string;
 	/** The `run_code` call whose script made the call; set only for a code mode script's nested call. */
 	parentToolCallId?: string;
 }

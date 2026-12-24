@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { test } from "node:test";
 import {
+	addChangeset,
 	applyReleaseSection,
 	assertNoPendingChangesets,
 	assertReleaseSectionNotices,
@@ -55,6 +56,49 @@ test("parseChangeset rejects malformed or inconsistent changesets", () => {
 	];
 	for (const [content, expected] of cases) {
 		assert.throws(() => parseChangeset(".changeset/bad.md", content), expected, content);
+	}
+});
+
+test("addChangeset names a fragment after the first linked issue or pull request", () => {
+	const directory = mkdtempSync(join(tmpdir(), "volt-changelog-test-"));
+	try {
+		const add = (folder, kind, sentence) => {
+			const changesetDir = join(directory, folder);
+			mkdirSync(changesetDir, { recursive: true });
+			return addChangeset({ kind, sentence, changesetDir }).file;
+		};
+
+		const sentence =
+			"Opening a long conversation now allocates less memory. ([#1465](https://github.com/volt-hq/Volt/issues/1465))";
+		const issue = add("issue", "improvement", sentence);
+		assert.equal(basename(issue), "improvement-1465-opening-a-long-conversation-now.md");
+		assert.equal(readFileSync(issue, "utf8"), changeset(`improvement: ${sentence}`));
+
+		const otherIssue = add(
+			"other-issue",
+			"improvement",
+			"Opening a long conversation now takes less time. ([#1462](https://github.com/volt-hq/Volt/issues/1462))",
+		);
+		assert.equal(basename(otherIssue), "improvement-1462-opening-a-long-conversation-now.md");
+
+		const pullRequest = add(
+			"pull-request",
+			"feature",
+			"Added pairing for a second phone. ([#456](https://github.com/volt-hq/Volt/pull/456) by [@username](https://github.com/username))",
+		);
+		assert.equal(basename(pullRequest), "feature-456-added-pairing-for-a-second.md");
+
+		const twoLinks = add(
+			"two-links",
+			"fix",
+			"Fixed lease cleanup after a restart. ([#12](https://github.com/volt-hq/Volt/issues/12), [#7](https://github.com/volt-hq/Volt/issues/7))",
+		);
+		assert.equal(basename(twoLinks), "fix-12-fixed-lease-cleanup-after-a.md");
+
+		assert.equal(basename(add("no-link", "fix", "Fixed lease cleanup.")), "fix-fixed-lease-cleanup.md");
+		assert.equal(basename(add("no-link", "fix", "Fixed lease cleanup.")), "fix-fixed-lease-cleanup-2.md");
+	} finally {
+		rmSync(directory, { force: true, recursive: true });
 	}
 });
 

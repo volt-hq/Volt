@@ -1032,8 +1032,11 @@ export const CONTROL_REQUEST_SCHEMAS = {
 		/** Admission refused before opening a log, executing extensions or asking the opener. */
 		requiresProcess: Type.Optional(Type.Literal(true)),
 		sessionId: LogSessionIdSchema,
-		/** A phone handshake outcome, such as conversation_locked or session_unavailable. */
-		outcome: Type.Optional(stringEnum(IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES)),
+		/**
+		 * A phone handshake outcome, such as conversation_locked or session_unavailable; or session_exists, which no
+		 * phone is sent: the store has the id of the conversation the worker was to create.
+		 */
+		outcome: Type.Optional(stringEnum([...IROH_REMOTE_HOST_HANDSHAKE_FAILURE_OUTCOMES, "session_exists"])),
 		message: codePoints(0, 1024),
 	}),
 	/** Worker: the conversations it hosts that are active now (a turn, running work, or a hold). */

@@ -81,11 +81,15 @@ import {
 	type WorkerSpawnSpec,
 	type WorkerStopReason,
 } from "./control-protocol.ts";
+import { TREE_SWEEP_TIMEOUT_MS } from "./process-tree.ts";
 import type { LaunchedWorker, WorkerExit, WorkerLauncher } from "./worker-launcher.ts";
 import { splitWorkerEnvironment, type WorkerCompatibility, workerCompatibilityKey } from "./worker-spawn-options.ts";
 
-/** How long a forced stop may take before the daemon stops waiting for the worker: its 60 s turn cap, and margin. */
+/** How long a forced stop may take before the daemon kills the worker: its 60 s turn cap, and margin. */
 export const WORKER_FORCED_STOP_TIMEOUT_MS = 75_000;
+
+/** How long the daemon, as it stops, waits for its workers to exit: a forced stop, then the kill of a stuck worker. */
+export const WORKERS_STOP_TIMEOUT_MS = WORKER_FORCED_STOP_TIMEOUT_MS + TREE_SWEEP_TIMEOUT_MS;
 
 /**
  * How long a close of one conversation, forced or not, may take before the
@@ -182,7 +186,7 @@ export interface WorkerTrustPreflight {
 
 /** An open failed: the worker could not open its conversation, or it exited first. */
 export class WorkerOpenError extends Error {
-	/** A phone handshake outcome the worker reported, such as conversation_locked. */
+	/** What the worker reported: a phone handshake outcome, such as conversation_locked, or session_exists. */
 	readonly outcome: string | undefined;
 	constructor(message: string, outcome?: string) {
 		super(message);
@@ -378,6 +382,7 @@ export class WorkerRegistry {
 	>();
 	private readonly hostsListeners = new Set<(workspaceName: string, sessionId: string, hosted: boolean) => void>();
 	private closed = false;
+	private stopped: Promise<void> | undefined;
 
 	constructor(options: WorkerRegistryOptions) {
 		this.options = options;
@@ -1961,26 +1966,24 @@ export class WorkerRegistry {
 
 	/**
 	 * The daemon stops: admission closes, and every worker retires without the
-	 * option to refuse. Resolves once each exited, or after the forced-stop
-	 * timeout, by which `retire` killed a worker that had not exited.
+	 * option to refuse. Resolves once each exited, one that `retire` had to
+	 * kill after the forced-stop timeout included, or after
+	 * `WORKERS_STOP_TIMEOUT_MS`, by which that kill is done. A later call
+	 * waits for the first: no worker starts after it.
 	 */
-	async stopAll(): Promise<void> {
+	stopAll(): Promise<void> {
 		this.closed = true;
-		const records = [...this.workers.values()];
-		await Promise.allSettled(
-			records.map(async (record) => {
-				let timer: ReturnType<typeof setTimeout> | undefined;
-				const timedOut = new Promise<void>((resolve) => {
-					timer = setTimeout(resolve, WORKER_FORCED_STOP_TIMEOUT_MS);
-					timer.unref?.();
-				});
-				try {
-					await Promise.race([this.retire(record, "shutdown"), timedOut]);
-				} finally {
-					clearTimeout(timer);
-				}
-			}),
-		);
+		this.stopped ??= (async () => {
+			const exits = [...this.workers.values()].map((record) => this.retire(record, "shutdown"));
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			const timedOut = new Promise<void>((resolve) => {
+				timer = setTimeout(resolve, WORKERS_STOP_TIMEOUT_MS);
+				timer.unref?.();
+			});
+			await Promise.race([Promise.allSettled(exits), timedOut]);
+			clearTimeout(timer);
+		})();
+		return this.stopped;
 	}
 
 	/**

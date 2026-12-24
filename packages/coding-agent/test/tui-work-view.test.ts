@@ -167,12 +167,12 @@ describe("the TUI's work from its client", () => {
 	});
 
 	it.each([
-		["cancelled", "printed"],
+		["cancelled", "recorded"],
 		["interrupted", "printed"],
 		["completed", "recorded"],
 		["failed", "recorded"],
 	] as const)(
-		"keeps printed output until its work is known to have completed or failed (%s)",
+		"keeps printed output until its work is known to have ended, and once it was interrupted (%s)",
 		async (outcome, shown) => {
 			let state = stateWith([item("w1")]);
 			let answer = { text: "printed", final: false };

@@ -11,7 +11,7 @@
 
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import {
 	type ControlRelayFrame,
 	type ControlRelayOutcome,
@@ -459,7 +459,7 @@ describe("listRemoteWorkspaceSessions", () => {
 			authorizationFor(cutWorkspace),
 		);
 		expect(cut?.firstMessage).toContain(" /workspace/");
-		expect(cut?.sessionName).toContain(" /workspace/");
+		expect(cut?.sessionName).toContain(` /workspace${sep}`);
 		// Without redaction first, the cut would have left the first half of each root.
 		expect(JSON.stringify(cut)).not.toContain(cutWorkspace.slice(0, Math.floor(cutWorkspace.length / 2)));
 		expect(JSON.stringify(cut)).not.toContain(checkout.slice(0, Math.floor(checkout.length / 2)));
@@ -961,6 +961,7 @@ describe("remote intent services over protocol frames", () => {
 			id: "fix-login",
 			branch: "volt/fix-login",
 			baseRef: "main",
+			repositoryPath: "Volt",
 			createdAt: 1,
 			sessionIds: ["s-1"],
 		};

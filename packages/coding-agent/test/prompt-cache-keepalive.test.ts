@@ -226,6 +226,10 @@ describe("PromptCacheKeepAlive", () => {
 		// (5 - 0.2) / 0.2 for 5-minute writes; 1-hour writes bill at twice input: (8 - 0.2) / 0.2.
 		expect(promptCacheRefreshBudget(opus, "short")).toBe(24);
 		expect(promptCacheRefreshBudget(opus, "long")).toBe(39);
+		// The budget comes from the base prices: the volume it is computed with must not reach a long-context tier.
+		const tiered = priced({ ...opus.cost, tiers: [{ inputTokensAbove: 200_000, cacheRead: 1 }] });
+		expect(promptCacheRefreshBudget(tiered, "short")).toBe(24);
+		expect(promptCacheRefreshBudget(tiered, "long")).toBe(39);
 		// Without a write charge, a miss reprocesses the prefix as input: (1.25 - 0.125) / 0.125.
 		expect(
 			promptCacheRefreshBudget(priced({ input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 0 }), "short"),

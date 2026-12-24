@@ -225,10 +225,14 @@ export const RpcPromptCacheStatusSchema = Type.Union([
 ]);
 export type RpcPromptCacheStatus = Static<typeof RpcPromptCacheStatusSchema>;
 
-/** volt-ai model metadata with `compat` opaque: provider tuning that clients never interpret. */
+/**
+ * volt-ai model metadata with `compat` opaque: provider tuning that clients never interpret. `cost` has the
+ * base prices alone: clients have no use for its long-context tiers.
+ */
 export const RpcModelSchema = Type.Object(
 	{
 		...ModelSchema.properties,
+		cost: Type.Omit(ModelSchema.properties.cost, ["tiers"], { additionalProperties: false }),
 		compat: Type.Optional(
 			opaque<NonNullable<Model<Api>["compat"]>>("provider compatibility tuning; clients never interpret this"),
 		),

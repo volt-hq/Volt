@@ -5,15 +5,19 @@
  * would run in, and lists what the `review` intent's `base` and `ref`
  * completions list there: commits only for a phone that may start a review, in
  * a trusted project.
+ *
+ * #1627: a worktree's folder that is no Git checkout is refused to a phone as a
+ * missing one is, also inside another repository, whose refs stay private.
  */
 
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { uuidv7 } from "@hansjm10/volt-agent-core";
 import { type IntentOption, QUERY_SCHEMAS, type QueryResult } from "@hansjm10/volt-protocol";
 import { Compile } from "typebox/compile";
 import { afterEach, describe, expect, it } from "vitest";
+import { getDefaultSessionDir, SessionManager } from "../../../src/core/session-manager.ts";
 import { ProjectTrustStore } from "../../../src/core/trust-manager.ts";
 import type { ExtensionInventoryProbeOutput } from "../../../src/daemon/extension-inventory.ts";
 import { createIrohDaemonService } from "../../../src/daemon/iroh-service.ts";
@@ -22,6 +26,7 @@ import type {
 	LaunchedExtensionInventory,
 	WorkerLauncher,
 } from "../../../src/daemon/worker-launcher.ts";
+import { WorktreeManager } from "../../../src/daemon/worktree-manager.ts";
 import { nativeIrohAvailable, type PairedPhone, pairPhone } from "../../utilities/daemon-phone.ts";
 import type { RemotePhone } from "../../utilities/remote-phone.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
@@ -151,6 +156,27 @@ async function createWorktree(paired: PairedPhone, worktreeName: string, working
 	});
 	expect(created).toMatchObject({ type: "accepted" });
 	return (created as { result: { worktree: { branch: string } } }).result.worktree.branch;
+}
+
+/** The checkout path of the harness workspace's worktree `id`. */
+async function checkoutPath(harness: DaemonHarness, id: string): Promise<string> {
+	const worktrees = await harness.services.stateManager.listWorktrees(harness.workspaceName);
+	return worktrees.find((worktree) => worktree.id === id)!.path;
+}
+
+/** A stored conversation in the worktree `worktreeId`, bound to it. */
+async function boundSession(harness: DaemonHarness, worktreeId: string): Promise<string> {
+	const manager = await SessionManager.create(
+		await checkoutPath(harness, worktreeId),
+		getDefaultSessionDir(harness.agentDir),
+	);
+	await manager.logWriter.appendMessage({ role: "user", content: "work there", timestamp: Date.now() });
+	const { sessionId } = manager.getSessionRef()!;
+	await manager.closePersistence();
+	const { workspaceName } = harness;
+	const bound = await harness.control.request({ type: "worktree_bind", workspaceName, worktreeId, sessionId });
+	expect(bound).toMatchObject({ type: "ok" });
+	return sessionId;
 }
 
 const unavailable = { type: "query_error", reason: { code: "unavailable" } };
@@ -359,5 +385,97 @@ describe.runIf(nativeIrohAvailable)("#1390 review_refs on a review workspace str
 			commits: [],
 			truncated: false,
 		});
+	}, 120_000);
+
+	it.each([{ around: "no repository" }, { around: "another repository" }])(
+		"refuses a worktree's folder that is no checkout as a missing one, with $around around it",
+		async ({ around }) => {
+			const harness = await daemon(new TrustEchoLauncher());
+			repository(harness.workspacePath);
+			const paired = await pair(harness);
+			const worktrees: Array<{ id: string; path: string; sessionId: string }> = [];
+			for (const id of ["missing", "stale", "rewritten"]) {
+				await createWorktree(paired, id);
+				const sessionId = await boundSession(harness, id);
+				worktrees.push({ id, path: await checkoutPath(harness, id), sessionId });
+			}
+			const enclosing = dirname(harness.workspacePath);
+			if (around === "another repository") {
+				repository(enclosing, ["refs/heads/enclosing-branch"], ["enclosing subject"]);
+			}
+			for (const { id, path } of worktrees) {
+				const pointer = readFileSync(join(path, ".git"));
+				git(harness.workspacePath, ["worktree", "remove", "--force", path]);
+				if (id === "missing") continue;
+				mkdirSync(path);
+				// What a failed removal leaves, and what a program writes there after one that worked.
+				if (id === "stale") writeFileSync(join(path, ".git"), pointer);
+				writeFileSync(join(path, "output.txt"), "output\n");
+			}
+
+			const reviews = await reviewStream(paired);
+			const inventories = await workspaceStream(paired, "workspaceDiscovery", "extensions");
+			const handshakes: unknown[] = [];
+			for (const { id, sessionId } of worktrees) {
+				const created = await paired.openConversation({ target: "new", sessionId: uuidv7(), worktreeId: id });
+				expect(created.handshake, id).toMatchObject({ success: false, outcome: "invalid_conversation_target" });
+				const resumed = await paired.openConversation({ target: "session", sessionId });
+				expect(resumed.handshake, id).toMatchObject({ success: false, outcome: "session_unavailable" });
+				handshakes.push(created.handshake, resumed.handshake);
+				expect(await reviews.query("review_refs", { sourceWorktreeId: id }), id).toMatchObject(failed);
+				expect(await inventories.query("extension_inventory", { worktreeId: id }), id).toMatchObject({
+					type: "query_error",
+					reason: { code: "failed", message: "worktree_not_found" },
+				});
+			}
+			expect((await harness.status()).workers).toEqual([]);
+
+			if (around === "another repository") {
+				const received = JSON.stringify([...handshakes, ...reviews.frames, ...inventories.frames]);
+				const commitId = git(enclosing, ["rev-parse", "--short", "HEAD"]);
+				for (const text of ["enclosing-branch", "enclosing subject", commitId])
+					expect(received).not.toContain(text);
+			}
+		},
+		120_000,
+	);
+
+	it("opens an adopted worktree and a restored one, and lists their refs", async () => {
+		const harness = await daemon();
+		repository(harness.workspacePath, ["refs/heads/topic"]);
+		const paired = await pair(harness);
+		const { workspaceName } = harness;
+		const outside = join(dirname(harness.workspacePath), "outside");
+		git(harness.workspacePath, ["worktree", "add", "-q", outside, "-b", "adopted"]);
+		expect(
+			await harness.control.request({
+				type: "worktree_adopt",
+				workspaceName,
+				path: outside,
+				worktreeName: "adopted",
+			}),
+		).toMatchObject({ type: "worktree_result" });
+		const restoredBranch = await createWorktree(paired, "restored");
+		const sessionId = await boundSession(harness, "restored");
+		const path = await checkoutPath(harness, "restored");
+		const archiver = new WorktreeManager({
+			agentDir: harness.agentDir,
+			stateManager: harness.services.stateManager,
+			auditLogger: harness.services.auditLogger,
+			reserveSessionsForRemoval: () => () => {},
+		});
+		expect(await archiver.archiveDisposable(workspaceName, "restored")).toEqual({ removed: true });
+		expect(existsSync(path)).toBe(false);
+
+		const branches = ["main", "adopted", "topic", restoredBranch];
+		expect((await conversationAt(paired, { worktreeId: "adopted" })).baseCompletions).toEqual(branches);
+		const resumed = await paired.openConversation({ target: "session", sessionId });
+		expect(resumed.handshake).toMatchObject({ success: true, sessionId });
+		expect(existsSync(path)).toBe(true);
+
+		const reviews = await reviewStream(paired);
+		for (const sourceWorktreeId of ["adopted", "restored"]) {
+			expect((await reviewRefs(reviews, { sourceWorktreeId })).baseBranches, sourceWorktreeId).toEqual(branches);
+		}
 	}, 120_000);
 });

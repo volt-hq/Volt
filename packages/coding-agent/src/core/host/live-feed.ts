@@ -15,16 +15,16 @@
  * pieces whole; a block's end carries its whole text.
  *
  * The feed also raises the host's own notices (source `host`): a compaction
- * cancelled or failed, retries that gave up, and an Anthropic subscription
- * login on a model the conversation changed to (once per conversation). A
- * `models.json` error names the agent directory, so only the local-only
- * `resources` query reports it.
+ * cancelled or failed, retries that gave up, prompt-cache reads that stay flat
+ * while the context grows (`prompt_cache_flatline`, once per streak), and an
+ * Anthropic subscription login on a model the conversation changed to (once per
+ * conversation). A `models.json` error names the agent directory, so only the
+ * local-only `resources` query reports it.
  */
 
 import type { AssistantMessageEvent, DeepReadonly } from "@hansjm10/volt-ai";
 import { HOST_NOTICE_SOURCE, type LiveItem, type LiveToolPartial, type LiveValue } from "@hansjm10/volt-protocol";
 import type { AgentSession, AgentSessionEvent } from "../agent-session.ts";
-import { getMcpDirectToolName } from "../mcp/config.ts";
 import { liveIntentAvailability } from "../protocol/intents/state.ts";
 import type { CommittedSessionEntry } from "../session-manager.ts";
 import { ArgumentPresentations, ToolPresentationState } from "../ui/presentation-state.ts";
@@ -102,22 +102,6 @@ export function slimAssistantEvent(event: DeepReadonly<AssistantMessageEvent>): 
  */
 function mcpCallId(callId: string): string {
 	return `mcp_call:${callId}`;
-}
-
-/** Whether the running tool `item` is the gateway or the direct tool that made `call`. */
-function callsServerTool(
-	{ toolName, args }: { readonly toolName: string; readonly args?: Record<string, unknown> },
-	call: { readonly server: string; readonly tool: string },
-): boolean {
-	if (toolName === getMcpDirectToolName(call.server, call.tool)) return true;
-	return (
-		toolName === "mcp" &&
-		args?.action === "call" &&
-		typeof args.server === "string" &&
-		args.server.trim() === call.server &&
-		typeof args.tool === "string" &&
-		args.tool.trim() === call.tool
-	);
 }
 
 /** A tool's result as its presenter sees it: its content blocks and details. */
@@ -267,9 +251,6 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 		stream([{ type: "tool", op: "end", toolCallId, toolName, isError, ...change, endedAt: Date.now() }]);
 	};
 
-	// The gateway and the direct tools run sequentially. The single server call of one reports
-	// progress on that tool's row; only the tool's own result should end that row.
-	let rowCall: { serverCallId: string; toolCallId: string; toolName: string } | undefined;
 	const onEvent = (event: DeepReadonly<AgentSessionEvent>): void => {
 		switch (event.type) {
 			case "message_start":
@@ -375,14 +356,8 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				}
 				return;
 			case "mcp_call_start": {
-				const running = [...live.snapshot().tools].filter(([, item]) => !item.ended);
-				if (!rowCall && running.length === 1) {
-					const [toolCallId, item] = running[0];
-					if (callsServerTool(item, event.call)) {
-						rowCall = { serverCallId: event.call.id, toolCallId, toolName: item.toolName };
-						return;
-					}
-				}
+				// The gateway or direct tool that made the call has a row already, which its own result ends.
+				if (event.toolCallId !== undefined) return;
 				const toolCallId = mcpCallId(event.call.id);
 				const args = { server: event.call.server, tool: event.call.tool };
 				stream([
@@ -399,14 +374,12 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				return;
 			}
 			case "mcp_call_update": {
-				const { toolCallId, toolName } =
-					rowCall?.serverCallId === event.call.id
-						? rowCall
-						: { toolCallId: mcpCallId(event.call.id), toolName: "mcp" };
-				if (live.snapshot().tools.get(toolCallId)?.ended !== false) return;
+				const toolCallId = event.toolCallId ?? mcpCallId(event.call.id);
+				const row = live.snapshot().tools.get(toolCallId);
+				if (row?.ended !== false) return;
 				const { progress, total, message } = event.progress;
 				const content: LiveToolPartial["content"] = message === undefined ? [] : [{ type: "text", text: message }];
-				stream([{ type: "tool", op: "update", toolCallId, toolName, partial: { content } }]);
+				stream([{ type: "tool", op: "update", toolCallId, toolName: row.toolName, partial: { content } }]);
 				presentations.update(toolCallId, {
 					content,
 					details: { progress, ...(total === undefined ? {} : { total }) },
@@ -414,10 +387,7 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 				return;
 			}
 			case "mcp_call_end": {
-				if (rowCall?.serverCallId === event.call.id) {
-					rowCall = undefined;
-					return;
-				}
+				if (event.toolCallId !== undefined) return;
 				const toolCallId = mcpCallId(event.call.id);
 				const ended = live.snapshot().tools.get(toolCallId);
 				endTool(toolCallId, "mcp", { content: ended?.partial?.content ?? [] }, event.call.status !== "completed");
@@ -440,6 +410,18 @@ export function feedLiveState(session: AgentSession): LiveFeed {
 			case "prompt_cache_changed":
 				update("prompt_cache", () => ({ kind: "prompt_cache", promptCache: event.promptCache }));
 				return;
+			case "prompt_cache_flatline": {
+				const requests = event.requests.toLocaleString("en-US");
+				const cacheRead = event.cacheRead.toLocaleString("en-US");
+				const uncachedTokens = event.uncachedTokens.toLocaleString("en-US");
+				const continuation =
+					event.continuationReason === undefined ? "" : ` Last Codex continuation: ${event.continuationReason}.`;
+				notice(
+					"warning",
+					`Prompt cache reads have not grown for ${requests} requests while the context did: the last request read ${cacheRead} tokens from the cache, and the ${requests} requests sent ${uncachedTokens} tokens uncached.${continuation}`,
+				);
+				return;
+			}
 			case "thinking_level_changed":
 			case "planning_state_changed":
 			case "fast_mode_changed":

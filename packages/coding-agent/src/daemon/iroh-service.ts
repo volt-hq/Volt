@@ -12,6 +12,7 @@ import type {
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
+import { isGitWorktreeRoot } from "../core/git-repository.ts";
 import {
 	type IntentContext,
 	IntentRejectedError,
@@ -59,6 +60,7 @@ import {
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import {
 	IROH_REMOTE_ALPN,
+	isIrohRemoteHostHandshakeFailureOutcome,
 	isIrohRemoteHostStorageFullError,
 	isIrohRemoteRuntimeToolPolicyWithin,
 	normalizeIrohRemoteAllowTools,
@@ -121,6 +123,7 @@ import { IrohConnectionSupervisor } from "./iroh-connection-supervisor.ts";
 import { createIrohEndpointTicket } from "./iroh-endpoint-ticket.ts";
 import { IrohLanDiscovery, type LanDiscoveryDependencies } from "./iroh-lan-discovery.ts";
 import {
+	classifyIrohHandshakeError,
 	formatIrohLoadError,
 	type IrohBoundEndpointLike,
 	type IrohConnectionLike,
@@ -3069,7 +3072,19 @@ class IrohDaemonService {
 			ReturnType<IrohRemoteResourceGuard["tryAcquireUnauthenticatedConnection"]>,
 			{ ok: true }
 		>;
+		// The relay's word for who is calling. No handshake has authenticated it, so
+		// the audit log must not name it as a clientNodeId.
+		let relayEndpointId: string | undefined;
 		try {
+			try {
+				// Accepting consumes the incoming, and its address with it.
+				const remoteAddr = await runLifecycleFencedPhysicalOperation(
+					() => incoming.remoteAddr?.(),
+					admission.signal,
+					(task) => this.trackNativeLifecycleTask(task),
+				);
+				if (remoteAddr?.kind === "relay") relayEndpointId = remoteAddr.endpointId;
+			} catch {}
 			try {
 				const accepting = await runLifecycleFencedPhysicalOperation(
 					() => incoming.accept(),
@@ -3087,7 +3102,11 @@ class IrohDaemonService {
 						type: "iroh_security_transport_rejected",
 						success: false,
 						error: "incoming transport handshake failed",
-						details: { phase: "transport_connect" },
+						details: {
+							phase: "transport_connect",
+							errorClass: classifyIrohHandshakeError(error),
+							...(relayEndpointId === undefined ? {} : { relayEndpointId }),
+						},
 					});
 				}
 				return;
@@ -3729,13 +3748,13 @@ class IrohDaemonService {
 		}
 	}
 
-	/** A managed worktree of the workspace whose checkout is on disk; `worktree_not_found` otherwise. */
+	/** A managed worktree of the workspace whose folder is a Git checkout; `worktree_not_found` otherwise. */
 	private async requireWorktreeCheckout(
 		workspaceName: string,
 		worktreeId: string,
 	): Promise<IrohRemoteWorkspaceWorktree> {
 		const worktree = await this.worktrees.findWorktree(workspaceName, worktreeId);
-		if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
+		if (!worktree || !isGitWorktreeRoot(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
 		return worktree;
 	}
 
@@ -3971,10 +3990,10 @@ class IrohDaemonService {
 
 	/**
 	 * Worktree resolution for conversation opens: explicit worktreeId on "new"
-	 * (must exist AND be on disk), persisted binding on resume (missing checkout
-	 * fails with session_unavailable). Availability is an open-time failure, not
-	 * an authorization failure. `placement`, read from the target session's
-	 * summary, stands in for the binding when there is none.
+	 * (must exist AND its folder be a Git checkout), persisted binding on resume
+	 * (no checkout there fails with session_unavailable). Availability is an
+	 * open-time failure, not an authorization failure. `placement`, read from
+	 * the target session's summary, stands in for the binding when there is none.
 	 */
 	private async resolveConversationWorktree(
 		workspaceName: string,
@@ -4000,7 +4019,7 @@ class IrohDaemonService {
 			}
 			if (requestedWorktreeId === undefined) return undefined;
 			const worktree = boundWorktree ?? (await this.worktrees.findWorktree(workspaceName, requestedWorktreeId));
-			if (!worktree || !existsSync(worktree.path)) {
+			if (!worktree || !isGitWorktreeRoot(worktree.path)) {
 				throw createConversationOpenError("invalid_conversation_target", "unknown or unavailable worktree", {
 					workspace: workspaceName,
 				});
@@ -4014,7 +4033,7 @@ class IrohDaemonService {
 		if (worktree === undefined) {
 			return undefined;
 		}
-		if (!existsSync(worktree.path)) {
+		if (!isGitWorktreeRoot(worktree.path)) {
 			throw createConversationOpenError("session_unavailable", "worktree checkout is unavailable", {
 				workspace: workspaceName,
 				sessionId: targetSessionId,
@@ -4123,7 +4142,8 @@ class IrohDaemonService {
 		// stringify to "[object Object]".
 		const message =
 			error instanceof Error ? error.message : typeof record.message === "string" ? record.message : String(error);
-		const outcome = typeof record.outcome === "string" ? record.outcome : undefined;
+		// A worker's session_exists answers a TUI's open; a phone waiting on that open knows no such outcome.
+		const outcome = isIrohRemoteHostHandshakeFailureOutcome(record.outcome) ? record.outcome : undefined;
 		const workspace = typeof record.workspace === "string" ? record.workspace : undefined;
 		const sessionId = typeof record.sessionId === "string" ? record.sessionId : undefined;
 		const retryAfterMs = typeof record.retryAfterMs === "number" ? record.retryAfterMs : undefined;
@@ -4131,7 +4151,7 @@ class IrohDaemonService {
 			stream,
 			createIrohRemoteHandshakeFailure(message, {
 				hostNodeId: this.hostNodeId,
-				...(outcome === undefined ? {} : { outcome: outcome as never }),
+				...(outcome === undefined ? {} : { outcome }),
 				...(workspace === undefined ? {} : { workspace }),
 				...(sessionId === undefined ? {} : { sessionId }),
 				...(retryAfterMs === undefined ? {} : { retryAfterMs }),

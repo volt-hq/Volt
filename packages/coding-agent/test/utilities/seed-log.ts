@@ -300,16 +300,24 @@ export class LogSeed {
 		);
 	}
 
-	/** A custom message, which enters the model context; `display` says whether transcripts show it. */
+	/**
+	 * A custom message, which enters the model context; `display` says whether transcripts show it, and `startsRun`
+	 * that it started a run.
+	 */
 	customMessage(
 		customType: string,
 		content: string,
 		display: boolean,
-		options: { readonly id?: string; readonly details?: JsonValue } = {},
+		options: { readonly id?: string; readonly details?: JsonValue; readonly startsRun?: true } = {},
 	): this {
 		const details = options.details === undefined ? {} : { details: options.details };
 		return this.add(
-			{ type: "custom_message", visibility: "public", payload: { customType, content, display, ...details } },
+			{
+				type: "custom_message",
+				visibility: "public",
+				...(options.startsRun === undefined ? {} : { startsRun: options.startsRun }),
+				payload: { customType, content, display, ...details },
+			},
 			options.id,
 		);
 	}
@@ -409,6 +417,30 @@ export async function seedSession(
 			}),
 		true,
 	);
+}
+
+/**
+ * Seed a long session that reads a file in every turn: a user message, a `read`
+ * call, its result of `resultBytes`, and a closing reply. A compaction then
+ * keeps the last `keptTurns` turns.
+ */
+export function seedReadTurns(
+	seed: LogSeed,
+	options: { readonly turns: number; readonly resultBytes: number; readonly keptTurns: number },
+): void {
+	const { turns, resultBytes, keptTurns } = options;
+	if (keptTurns < 1 || keptTurns > turns) throw new Error("A session keeps between one and all of its turns");
+	let firstKeptEntryId = "";
+	for (let turn = 0; turn < turns; turn += 1) {
+		seed.user(`Read file ${turn}`);
+		if (turn === turns - keptTurns) firstKeptEntryId = seed.lastId;
+		const id = `read-${turn}`;
+		seed
+			.assistant("", { toolCalls: [{ type: "toolCall", id, name: "read", arguments: { path: `file-${turn}.ts` } }] })
+			.toolResult(id, `${turn}\n`.padEnd(resultBytes, "x"))
+			.assistant(`File ${turn} is read`);
+	}
+	seed.compaction({ firstKeptEntryId });
 }
 
 /** The leaf of the log's existing entries: the newest leaf move or conversation entry. */

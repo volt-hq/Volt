@@ -1,5 +1,5 @@
 import { setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanState } from "../src/core/planning.ts";
@@ -86,10 +86,6 @@ function createDetails(
 	});
 }
 
-afterEach(() => {
-	vi.unstubAllEnvs();
-});
-
 describe("Plan TUI components", () => {
 	it("shows the strip only once there is a plan and bounds it at narrow widths", () => {
 		initTheme("dark");
@@ -101,9 +97,7 @@ describe("Plan TUI components", () => {
 		const rendered = new PlanStatusComponent({ mode: "build", plan: active }).render(80).lines;
 		expect(plain(rendered)).toMatch(/PLAN · EXECUTING {2}Native Plan Mode +\S+ 4\/12\n/);
 		// The item execution is on, numbered as the cards number it, between the one before it and the one after.
-		expect(plain(rendered.slice(1))).toMatch(
-			/^ {2}(\[x\]|✓) 4 Plan step 4\n {2}(\[>\]|●) 5 Plan step 5\n {2}(\[ \]|○) 6 Plan step 6$/,
-		);
+		expect(plain(rendered.slice(1))).toMatch(/^ {2}✓ 4 Plan step 4\n {2}● 5 Plan step 5\n {2}○ 6 Plan step 6$/);
 		for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(80);
 
 		// The strip keeps to an item's text; its detail is the plan pane's to show.
@@ -142,7 +136,7 @@ describe("Plan TUI components", () => {
 		let rows = 40;
 		const status = new PlanStatusComponent({ mode: "build", plan }, { getTerminalRows: () => rows });
 		const body = (): string[] => plain(status.render(80).lines.slice(1)).split("\n");
-		const [done, on, todo] = ["(?:\\[x\\]|✓)", "(?:\\[>\\]|●)", "(?:\\[ \\]|○)"];
+		const [done, on, todo] = ["✓", "●", "○"];
 		const matches = (lines: string[], patterns: string[]): void => {
 			expect(lines).toHaveLength(patterns.length);
 			for (const [index, pattern] of patterns.entries()) expect(lines[index]).toMatch(new RegExp(`^${pattern}$`));
@@ -211,7 +205,7 @@ describe("Plan TUI components", () => {
 			}
 			// A long title gives way to the size.
 			const long = plain(new PlanStatusComponent({ mode: "plan", plan: longPlan() }).render(60).lines);
-			expect(long).toMatch(/^(◆ )?PLAN · READY {2}A deliberately.*… +3 steps$/);
+			expect(long).toMatch(/^◆ PLAN · READY {2}A deliberately.*… +3 steps$/);
 		} finally {
 			setKeybindings(new KeybindingsManager());
 		}
@@ -228,8 +222,8 @@ describe("Plan TUI components", () => {
 				const rendered = status.render(width).lines;
 				const text = plain(rendered);
 				expect(text).toMatch(/PLAN · DRAFT {2}Native Plan Mode +12 steps\n/);
-				expect(text).toMatch(/^ {2}(\[x\]|✓) 1 Plan step 1$/m);
-				expect(text).toMatch(/^ {2}(\[>\]|●) 5 Plan step 5$/m);
+				expect(text).toMatch(/^ {2}✓ 1 Plan step 1$/m);
+				expect(text).toMatch(/^ {2}● 5 Plan step 5$/m);
 				expect(text).not.toContain("Plan step 6");
 				expect(text).toMatch(/^ {2}… 7 more · revision 4 · (alt|option)\+x details$/m);
 				for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
@@ -293,7 +287,7 @@ describe("Plan TUI components", () => {
 		const rendered = normalized(createDetails(grouped, 30).render(80).lines);
 		expect(rendered).toContain("1 Implement hierarchy 1/2 tasks");
 		expect(rendered).toContain("1.1 Persist hierarchy");
-		expect(rendered).toMatch(/(↳|->) Stored/);
+		expect(rendered).toContain("↳ Stored");
 		expect(rendered).toContain("1.2 Render hierarchy");
 	});
 
@@ -399,7 +393,7 @@ describe("Plan TUI components", () => {
 		for (const width of [80, 120]) {
 			const rendered = plain(createDetails(readyPlan(), 36).render(width).lines);
 			// The badge rides the top rule, as the composer's label rides its border.
-			expect(rendered).toMatch(/^(--|──) (◆ )?PLAN · READY (-|─)+$/m);
+			expect(rendered).toMatch(/^── ◆ PLAN · READY ─+$/m);
 			expect(rendered).toMatch(/^ 12 steps *$/m);
 			expect(rendered).toMatch(/\[ Execute Plan \] +Execute Plan & Clear Context +Change Plan/);
 			expect(rendered).toMatch(
@@ -417,7 +411,7 @@ describe("Plan TUI components", () => {
 
 		const completed = plain(createDetails(finishedPlan("completed"), 36).render(120).lines);
 		expect(completed).toContain("PLAN · COMPLETE");
-		expect(completed).toMatch(/^ (#|█)+ 12\/12/m);
+		expect(completed).toMatch(/^ █+ 12\/12/m);
 		expect(completed).not.toContain("READY");
 	});
 
@@ -535,20 +529,12 @@ describe("Plan TUI components", () => {
 		expect(plain(handedOff.render(80).lines)).toContain("Executing in session target-session · /plan-close to close");
 	});
 
-	it("renders Unicode markers normally and ASCII markers when requested", () => {
+	it("renders Unicode markers in plan details", () => {
 		initTheme("dark");
-		vi.stubEnv("TERM", "xterm-256color");
-		vi.stubEnv("TERM_PROGRAM", "iTerm.app");
-		vi.stubEnv("VOLT_ASCII", "0");
-		const unicode = plain(createDetails(longPlan(), 60).render(120).lines);
-		expect(unicode).toContain("✓");
-		expect(unicode).toContain("→");
-		expect(unicode).toContain("○");
-
-		vi.stubEnv("VOLT_ASCII", "1");
-		const ascii = plain(createDetails(longPlan(), 60).render(120).lines);
-		expect(ascii).toContain("[x]");
-		expect(ascii).toContain("[>]");
-		expect(ascii).toContain("[ ]");
+		const rendered = plain(createDetails(longPlan(), 60).render(120).lines);
+		expect(rendered).toContain("✓");
+		expect(rendered).toContain("●");
+		expect(rendered).toContain("→");
+		expect(rendered).toContain("○");
 	});
 });

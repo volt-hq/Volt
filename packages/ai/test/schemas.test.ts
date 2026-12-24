@@ -224,4 +224,13 @@ describe("ai model schema", () => {
 		expect(Value.Check(ModelSchema, { ...model, input: ["text", "audio"] })).toBe(false);
 		expect(Value.Check(ModelSchema, { ...model, thinkingLevelMap: { ultra: "x" } })).toBe(false);
 	});
+
+	it("accepts cost tiers and rejects a malformed one", () => {
+		const model = getModel("anthropic", "claude-opus-4-8");
+		const accepts = (tier: object) => Value.Check(ModelSchema, { ...model, cost: { ...model.cost, tiers: [tier] } });
+		expect(accepts({ inputTokensAbove: 272_000, input: 10, output: 40, cacheRead: 1, cacheWrite: 12 })).toBe(true);
+		expect(accepts({ inputTokensAbove: 272_000 })).toBe(true);
+		expect(accepts({ inputTokensAbove: 272_000, unexpected: true })).toBe(false);
+		expect(accepts({ input: 10 })).toBe(false);
+	});
 });

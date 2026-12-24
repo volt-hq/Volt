@@ -2837,6 +2837,8 @@ process.exitCode = result.status ?? 1;
 			`import { spawnSync } from "node:child_process";
 const args = process.argv.slice(2);
 if (args[0] === "reset") {
+  // As Git does once a checkout takes a while: its error then ends a line of progress.
+  if (!args.includes("--quiet")) process.stderr.write("Updating files:  50% (1/2)   \\r");
   process.stderr.write(process.env.LC_ALL === "C" ? ${JSON.stringify(testCase.stderr)} : "Fehler: Datei kann nicht erstellt werden\\n");
   process.exitCode = 128;
 } else {

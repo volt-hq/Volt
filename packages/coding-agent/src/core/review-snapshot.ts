@@ -468,6 +468,8 @@ function streamGit(
 		const stop = (): void => {
 			stopped = true;
 			proc.stdin?.destroy();
+			// Ending the tree reads `ps` first. With its output closed, the command cannot run on to its end meanwhile.
+			proc.stdout?.destroy();
 			// A process that already exited has no tree left to end, and its id may by now be another's.
 			if (terminationPromise || proc.exitCode !== null || proc.signalCode !== null) return;
 			terminationPromise = proc.pid
@@ -2937,9 +2939,9 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		if (!commit.ok || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(commitOid)) {
 			throw new Error(`Could not create review checkout commit: ${commandError(commit)}`);
 		}
-		const reset = await runGit(this.limits, ["reset", "--hard", commitOid], directory, {
+		const reset = await runGit(this.limits, ["reset", "--hard", "--quiet", commitOid], directory, {
 			...commandOptions(this.limits, this.source.signal),
-			// Untranslated, and one line for each name Git could not write: a head may have many.
+			// Untranslated, without progress, and one line for each name Git could not write: a head may have many.
 			env: { LC_ALL: "C" },
 			maxStderrBytes: this.limits.maxMetadataBytes,
 		});

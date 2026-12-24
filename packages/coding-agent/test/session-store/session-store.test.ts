@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
+import type { Worker } from "node:worker_threads";
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SessionInfo } from "../../src/core/session-manager.ts";
@@ -787,6 +788,22 @@ describe("SQLite session store", () => {
 		expect(replacement.client).not.toBe(failed.client);
 		await failed.release();
 		expect(await replacement.client.listSessionSummaries({ includeHidden: true })).toEqual([]);
+	});
+
+	it("rejects a worker response that is not canonical JSON", async () => {
+		const client = await openStore();
+		const { worker } = client as unknown as { worker: Worker };
+		let resultJson = "null";
+		const postMessage = vi.spyOn(worker, "postMessage").mockImplementation((request: { requestId: number }) => {
+			worker.emit("message", { requestId: request.requestId, ok: true, resultJson });
+		});
+		try {
+			expect(await client.findSessionSummaryById("missing")).toBeNull();
+			resultJson = " null";
+			await expect(client.findSessionSummaryById("missing")).rejects.toMatchObject({ code: "invalid_response" });
+		} finally {
+			postMessage.mockRestore();
+		}
 	});
 
 	it("permits immediate directory deletion after the final release", async () => {

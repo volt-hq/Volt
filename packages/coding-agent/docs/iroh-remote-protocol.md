@@ -271,7 +271,7 @@ Every stream a paired device opens is served on the remote profile, chosen by th
 
 ### What the client sees
 
-- **Transcript fidelity.** Message-like entries (`message`, `compaction`, `branch_summary`, remote-visible `custom_message`) carry their transcript `view` only, never the raw message `payload`; state entries (`model_change`, `thinking_level_change`, `fast_mode_change`, `planning_state_change`, `session_info`, `label`, `leaf`, `client_input_*`, `forked_from`, and work entries) carry their payloads; work entries carry no input, output, result data, or child log locator. Queued inputs carry their text and image count, not image data or the host messages they deliver. A `work_notice` view's text is rebuilt from the notice's details (title, kind, work id, outcome, summary, and error), never taken from its content. Extension `custom` entries, product entries (review state, host records), and custom messages other than the remote-visible ones (`review`, `work_notice`, `subagent_recovery`) stay on the host; `head` frames advance the client's position over them, and `parentId` and leaf targets name the nearest visible ancestor.
+- **Transcript fidelity.** Message-like entries (`message`, `compaction`, `branch_summary`, remote-visible `custom_message`) carry their transcript `view` only, never the raw message `payload`; state entries (`model_change`, `thinking_level_change`, `fast_mode_change`, `planning_state_change`, `session_info`, `label`, `leaf`, `client_input_*`, `forked_from`, and work entries) carry their payloads; work entries carry no input, output, result data, or child log locator. Queued inputs carry their text and image count, not image data or the host messages they deliver. A `work_notice` view's text is rebuilt from the notice's details (title, kind, work id, outcome, summary, and error), never taken from its content. `view.startsRun: true` marks where a run starts, so a client can group a turn apart from the next run even when a tool ended it without a reply: it is on the message that started the run (a prompt, or a `work_notice` that woke the agent), or, when that message stays on the host, on the next `message` or `custom_message` the device is sent. The run's later messages, steering and follow-ups included, do not carry it, and neither do compactions and branch summaries. It follows from the log alone, so an entry carries it alike in a snapshot, an `entry` frame, and `history`. Extension `custom` entries, product entries (review state, host records), and custom messages other than the remote-visible ones (`review`, `work_notice`, `subagent_recovery`) stay on the host; `head` frames advance the client's position over them, and `parentId` and leaf targets name the nearest visible ancestor.
 - **Bounded snapshots.** A snapshot carries at most the last 100 entries of the active branch (`earlier: true` when older entries exist; page them with `history`). A resume with a different `sessionGeneration`, a position beyond the head, or a gap greater than 1,000 ordinals is answered with a snapshot at the current ordinal instead of every entry, exactly as `after: "snapshot"` would be. Generation is compared before selecting the replay and its read-budget cost; a mismatch on an open conversation costs one snapshot read, not the stale ordinal's replay cost. Transcript text is bounded to 12,000 Unicode scalars per item (`truncated`; the `content` query returns the rest), live tool arguments to a fixed budget, and a streaming assistant message to 384 KiB in a live reset and 256 KiB streamed. A tool call's presentation (`view.presentation`, and the `presentation` and `patch` of live `tool` items) is presented from the redacted call, without image data, within 16 KB: a presentation that does not fit is cut, then becomes its tool's name, and the generic presentation shows no arguments. Extension status items, panels, titles, and dialogs arrive as the same [`UiNode`](ui-nodes.md) data as on the local profile, redacted.
 - **Path redaction at one send.** Every frame passes through the stream's redactor before it is written: entries, snapshots, live items, intent outcomes, query results, and errors. See [Outbound path handling](#outbound-path-handling).
 - **Frame limit.** A frame that would exceed the frame limit is never written whole: a query result becomes `query_error{code: "failed"}`, an accepted intent drops its `result`, a snapshot drops its oldest entries, a live frame drops its largest items, and an entry is skipped with a `head` frame.
@@ -752,14 +752,16 @@ reaches the merge and leaves no such entry, and an invalid input is
 
 ## Worktree management (`manage_worktrees`, worktrees.v1)
 
-A `manage_worktrees` management stream drives daemon-managed git worktrees for the stream workspace with the `create_worktree` and `remove_worktree` intents and the `worktrees` query. Checkout paths are computed host-side under the agent dir and never cross the wire in either direction; inputs carry ids and git refs only, and summaries never carry a path. If `workingDirectory` is inside a nested git repository or submodule under the registered workspace, the daemon creates the worktree from that nested repository root while keeping the worktree record and sessions under the registered parent workspace.
+A `manage_worktrees` management stream drives daemon-managed git worktrees for the stream workspace with the `create_worktree` and `remove_worktree` intents and the `worktrees` query. Checkout paths are computed host-side under the agent dir and never cross the wire in either direction; inputs carry ids, git refs, and a workspace-relative `workingDirectory` only, and summaries never carry a checkout path. If `workingDirectory` is inside a nested git repository or submodule under the registered workspace, the daemon creates the worktree from that nested repository root while keeping the worktree record and sessions under the registered parent workspace.
 
 `create_worktree` runs `git worktree add` in the selected source checkout on a new branch (default `volt/<id>`; the base defaults to the source checkout's current branch and is recorded for later merge-back guidance):
 
 ```json
-{"type":"create_worktree","intentId":"wt-1","input":{"worktreeName":"fix-login","baseRef":"main"}}
-{"type":"accepted","intentId":"wt-1","ordinals":[],"result":{"worktree":{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","createdAt":1751900000000,"sessionIds":[]}}}
+{"type":"create_worktree","intentId":"wt-1","input":{"worktreeName":"fix-login","baseRef":"main","workingDirectory":"Volt"}}
+{"type":"accepted","intentId":"wt-1","ordinals":[],"result":{"worktree":{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","repositoryPath":"Volt","createdAt":1751900000000,"sessionIds":[]}}}
 ```
+
+A summary's `repositoryPath` is the workspace-relative root of the repository the worktree was made from, whichever folder inside it was selected (`Volt` for `Volt/packages/app` too). It is absent for the workspace root. It equals the `workingDirectory` that the `repositories` query gives for that checkout. Do not expect a `repositories` entry for every `repositoryPath`: that query lists only first-level checkouts on a known code host, and each repository once.
 
 Failures are rejected `failed` with reasons such as `not_a_git_repository`, `worktree_exists`, `worktree_branch_conflict`, `worktree_limit_reached`, `invalid_worktree_id`, `invalid_working_directory`, or `git_failed`. The wire `workingDirectory` remains registered-workspace-relative for both root and nested-repo worktrees; host-local nested repo roots and checkout paths are never exposed.
 
@@ -778,7 +780,7 @@ The `worktrees` query reports each worktree with availability, dirtiness, bound 
 ```
 
 ```json
-{"type":"result","queryId":"wt-2","data":{"worktrees":[{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","createdAt":1751900000000,"sessionIds":["s-abc"],"available":true,"dirty":false,"aheadBehind":{"ahead":1,"behind":0}}]}}
+{"type":"result","queryId":"wt-2","data":{"worktrees":[{"id":"fix-login","branch":"volt/fix-login","baseRef":"main","repositoryPath":"Volt","createdAt":1751900000000,"sessionIds":["s-abc"],"available":true,"dirty":false,"aheadBehind":{"ahead":1,"behind":0}}]}}
 ```
 
 `remove_worktree` refuses dirty or in-use worktrees unless `force:true`, which first closes the worktree's conversations in their workers:
@@ -858,7 +860,16 @@ Pairing snapshots either an explicit agent-tool/capability selection or one immu
 
 Every frame a remote stream writes passes through that stream's redactor once, at the send; nothing reaches the stream around it. The redactor normalizes remote-meaningful workspace paths and keeps generic host paths intact:
 
-- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root. In text, a root is recognized by its names, with any run of slashes and backslashes between them.
+- Paths under the selected stream's hosted workspace are rewritten under `/workspace`. A worktree stream also rewrites its parent checkout and the daemon's worktrees root.
+- In text, a root is found however the text spells it, plain or in JSON nested to any depth:
+  - with any run of slashes between its names, each escaped or not (`\/`), and on Windows any run of slashes and backslashes;
+  - with composed or decomposed letters, and on Windows in upper or lower case;
+  - with a shell's backslashes and quotes (`/Users/bob/My\ Project`, `/Users/bob/"My Project"`), as `\u` escapes, or percent-encoded, as in a `file:` link;
+  - through `.` and `..`, before and between its names;
+  - on Windows also as Git Bash, WSL and Cygwin name its drive (`/c/`, `/mnt/c/`, `/cygdrive/c/`), and without its drive or share when the host process runs there.
+- In text, only the root is replaced, from its first to its last character, with any folder that a `..` leaves again. What follows stays as the host wrote it, `.` and `..` included: `/workspace\src\a.ts` from a Windows host.
+- A field that is one path is resolved, `.` and `..` included, below whichever root holds it, and is sent with forward slashes. A field that holds more than one path is handled as text.
+- A root without folder names, `/` or a whole Windows drive such as `D:\`, is replaced in path fields only: text that names a path on it stays as it is.
 - A multi-stream host applies this mapping independently per stream; sibling workspace paths are not rewritten to `/workspace` unless they are the selected workspace for that stream.
 - Host-local paths outside the workspace are left unchanged; Volt does not emit a generic placeholder for them.
 - Export paths are redacted when recognized with `[redacted export path]`.

@@ -1,7 +1,8 @@
 /**
  * The process table on macOS and Linux, read in one pass: each process's parent and whether it still runs. Linux
- * reads `/proc` directly; macOS runs `ps`. A read that fails (no `/proc`, no `ps`, or `ps` past its timeout) gives
- * no table, never a partial one. Windows walks its process table through the workspace-fs addon
+ * reads `/proc` directly; macOS runs `ps`, which can take seconds on a very busy machine: `readProcessTable` waits
+ * 5 s for it, `readProcessTableSync` 1 s, since it blocks. A read that fails (no `/proc`, no `ps`, or `ps` past its
+ * limit) gives no table, never a partial one. Windows walks its process table through the workspace-fs addon
  * (`src/daemon/process-tree.ts`).
  */
 
@@ -9,10 +10,13 @@ import { execFile, spawnSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 
-/** Cap on a `ps` read, so that it cannot stall a shutdown path. */
-const PS_TIMEOUT_MS = 1000;
-const PS_MAX_BUFFER = 8 * 1024 * 1024;
+/** The limit of `readProcessTableSync`: it blocks the event loop, for exits that cannot wait. */
+const PS_SYNC_TIMEOUT_MS = 1000;
+/** The limit of `readProcessTable`: it blocks nothing, so it outlasts a `ps` that a busy machine slows down. */
+export const PS_TIMEOUT_MS = 5000;
 const PS_ARGS = ["-Ao", "pid=,ppid=,stat="];
+/** Past its limit `ps` is killed: Node waits for it to exit, which one that ignores SIGTERM would never do. */
+const PS_OPTIONS = { encoding: "utf8", killSignal: "SIGKILL", maxBuffer: 8 * 1024 * 1024 } as const;
 /** Process states that mean exited, though still listed: a zombie (not reaped yet), and dead. */
 const EXITED_STATES = new Set(["Z", "X", "x"]);
 
@@ -96,7 +100,10 @@ function isProcessId(name: string): boolean {
 	return /^\d+$/.test(name);
 }
 
-/** The process table now, read synchronously (signal handlers cannot wait); undefined when it cannot be read. */
+/**
+ * The process table now, read synchronously (signal handlers cannot wait), for at most 1 s on macOS; undefined when
+ * it cannot be read.
+ */
 export function readProcessTableSync(): ProcessTable | undefined {
 	if (process.platform === "win32") return undefined;
 	if (process.platform === "linux") {
@@ -118,12 +125,15 @@ export function readProcessTableSync(): ProcessTable | undefined {
 		}
 		return processTableFrom(entries);
 	}
-	const result = spawnSync("ps", PS_ARGS, { encoding: "utf8", timeout: PS_TIMEOUT_MS, maxBuffer: PS_MAX_BUFFER });
+	const result = spawnSync("ps", PS_ARGS, { ...PS_OPTIONS, timeout: PS_SYNC_TIMEOUT_MS });
 	if (result.error || result.status !== 0 || typeof result.stdout !== "string") return undefined;
 	return processTableFrom(parsePsOutput(result.stdout));
 }
 
-/** The process table now, without blocking the event loop; undefined when it cannot be read. */
+/**
+ * The process table now, without blocking the event loop, for at most 5 s on macOS; undefined when it cannot be
+ * read.
+ */
 export async function readProcessTable(): Promise<ProcessTable | undefined> {
 	if (process.platform === "win32") return undefined;
 	if (process.platform === "linux") {
@@ -145,7 +155,7 @@ export async function readProcessTable(): Promise<ProcessTable | undefined> {
 		return processTableFrom(entries.filter((entry) => entry !== undefined));
 	}
 	return new Promise((resolve) => {
-		execFile("ps", PS_ARGS, { encoding: "utf8", timeout: PS_TIMEOUT_MS, maxBuffer: PS_MAX_BUFFER }, (error, stdout) =>
+		execFile("ps", PS_ARGS, { ...PS_OPTIONS, timeout: PS_TIMEOUT_MS }, (error, stdout) =>
 			resolve(error ? undefined : processTableFrom(parsePsOutput(stdout))),
 		);
 	});

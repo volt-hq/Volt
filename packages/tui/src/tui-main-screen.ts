@@ -333,8 +333,13 @@ export class TuiMainScreen extends TuiBase implements TUI {
 		const firstRender = this.previousWidth === 0;
 		const widthChanged = this.previousWidth !== 0 && this.previousWidth !== width;
 		const heightChanged = this.previousHeight !== 0 && this.previousHeight !== height;
-		const previousBufferLength = this.previousHeight > 0 ? this.previousViewportTop + this.previousHeight : height;
-		let prevViewportTop = heightChanged ? Math.max(0, previousBufferLength - height) : this.previousViewportTop;
+		let prevViewportTop = this.previousViewportTop;
+		if (height < this.previousHeight) {
+			// A shrinking terminal drops the blank rows below a short frame before it scrolls any of the frame away.
+			prevViewportTop = Math.max(prevViewportTop, this.previousLines.length - height);
+		} else if (heightChanged) {
+			prevViewportTop = Math.max(0, prevViewportTop + this.previousHeight - height);
+		}
 		let viewportTop = prevViewportTop;
 		let hardwareCursorRow = this.hardwareCursorRow;
 		const computeLineDiff = (targetRow: number): number => {
@@ -474,7 +479,7 @@ export class TuiMainScreen extends TuiBase implements TUI {
 
 		const resetViewport = this.preserveScrollbackOnNextRender;
 		this.preserveScrollbackOnNextRender = false;
-		const repaint = this.repaintRequested;
+		const repaint = this.repaintRequested || (source !== undefined && heightChanged);
 		this.repaintRequested = false;
 
 		if (replay) {
@@ -552,9 +557,14 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			// Repaint every row from the viewport top: the screen, not the scrollback above it, which keeps what it
 			// shows. An image block the viewport top cuts keeps its rows as they are.
 			const repaintStart = this.getRepaintStart(prevViewportTop, newImages);
-			if (repaintStart >= newLines.length) {
-				logRedraw(`repaint above the viewport (${newLines.length} <= ${repaintStart})`);
-				fullRender(true);
+			// A live frame that got shorter with the rows can start above the viewport top: redraw the screen to show all
+			// of it. When only committed lines are above, the repaint shows the whole live frame without repeating them.
+			// An overlay covers committed lines too, so the screen is redrawn while one shows.
+			const committedLines = this.hasOverlayEntries ? 0 : this.committedFrame.lines.length;
+			const startsAbove = heightChanged && prevViewportTop > Math.max(committedLines, newLines.length - height);
+			if (startsAbove || repaintStart >= newLines.length) {
+				logRedraw("repaint above the viewport");
+				fullRender(true, heightChanged);
 				return;
 			}
 			firstChanged = repaintStart;
