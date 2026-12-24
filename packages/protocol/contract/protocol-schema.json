@@ -5226,6 +5226,9 @@
 						}
 					},
 					"additionalProperties": false
+				},
+				"cleanupSkipped": {
+					"type": "string"
 				}
 			},
 			"additionalProperties": false
@@ -5557,6 +5560,10 @@
 						"pattern": {
 							"type": "string",
 							"maxLength": 512
+						},
+						"format": {
+							"type": "string",
+							"const": "model"
 						}
 					},
 					"additionalProperties": false

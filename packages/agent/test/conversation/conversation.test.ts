@@ -1,13 +1,24 @@
-import { type Context, fauxAssistantMessage, fauxToolCall, type SimpleStreamOptions } from "@hansjm10/volt-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	fauxAssistantMessage,
+	fauxToolCall,
+	type SimpleStreamOptions,
+} from "@hansjm10/volt-ai";
 import { defineLogEntryType } from "@hansjm10/volt-protocol/entries";
 import { Type } from "typebox";
 import { describe, expect, it } from "vitest";
-import type { ConversationAgentEvent, ConversationEvent } from "../../src/conversation/api.ts";
+import type {
+	ConversationAgentEvent,
+	ConversationEntryInput,
+	ConversationEvent,
+	ConversationPolicy,
+} from "../../src/conversation/api.ts";
 import { Conversation } from "../../src/conversation/conversation.ts";
 import { fold } from "../../src/conversation/fold.ts";
 import { InMemoryConversationLog } from "../../src/conversation/in-memory-log.ts";
 import { isCoreLogEntry } from "../../src/conversation/log.ts";
-import type { AgentTool } from "../../src/types.ts";
+import type { AgentMessage, AgentTool } from "../../src/types.ts";
 import { calculateTool } from "../utils/calculate.ts";
 import {
 	deferred,
@@ -16,6 +27,7 @@ import {
 	promptAndSettle,
 	readLog,
 	registerFauxProvider,
+	type TestConversation,
 	textOf,
 	userTexts,
 } from "./conversation-test-utils.ts";
@@ -621,6 +633,182 @@ describe("Conversation client input", () => {
 			state: "failed",
 			error: "lost by the previous runtime",
 		});
+	});
+});
+
+describe("Conversation messages the host adds after the exchange", () => {
+	const entry = (message: AgentMessage): ConversationEntryInput => ({ type: "message", payload: { message } });
+	const USER = entry({ role: "user", content: "question", timestamp: 1 });
+	const REPLY = entry(fauxAssistantMessage("reply", { timestamp: 2 }));
+	const TOOL_RESULT = [
+		entry(
+			fauxAssistantMessage(fauxToolCall("calculate", { expression: "1 + 1" }, { id: "call-1" }), {
+				stopReason: "toolUse",
+				timestamp: 2,
+			}),
+		),
+		entry({
+			role: "toolResult",
+			toolCallId: "call-1",
+			toolName: "calculate",
+			content: [{ type: "text", text: "1 + 1 = 2" }],
+			isError: false,
+			timestamp: 3,
+		}),
+	];
+	const NOTE: ConversationEntryInput = {
+		type: "custom_message",
+		payload: { customType: "note", content: "host note", display: true },
+	};
+	const TOOL_CALL = fauxAssistantMessage(fauxToolCall("calculate", { expression: "2 + 3" }, { id: "call-2" }), {
+		stopReason: "toolUse",
+	});
+
+	/** Answers requests in words, and records the message texts each of them held. */
+	function recorder(): { requests: string[][]; answer: (context: Context) => AssistantMessage } {
+		const requests: string[][] = [];
+		return {
+			requests,
+			answer: (context) => {
+				requests.push((context.messages as AgentMessage[]).map(textOf));
+				return fauxAssistantMessage("answered");
+			},
+		};
+	}
+
+	/** A conversation with a tool, whose compactions run `beforeNote`, then keep only a note the host adds. */
+	async function openKeepingOnlyNote(
+		policy: ConversationPolicy,
+		beforeNote: (conversation: Conversation) => Promise<unknown> = async () => {},
+	): Promise<TestConversation> {
+		const opened: TestConversation = await openConversation({
+			policy,
+			summarizer: {
+				compact: async () => {
+					await beforeNote(opened.conversation);
+					const [note] = await opened.conversation.append([NOTE]);
+					return { summary: "compacted", firstKeptEntryId: note!.id, tokensBefore: 10 };
+				},
+				summarizeBranch: async () => ({ summary: "branch summary", readFiles: [], modifiedFiles: [] }),
+			},
+		});
+		opened.conversation.setTools([calculateTool]);
+		return opened;
+	}
+
+	/** Compact in the middle of a turn, once a tool has run. */
+	const COMPACT_AFTER_TOOL: ConversationPolicy = {
+		compaction: (_usage, _cause, check) => (check.message.stopReason === "toolUse" ? {} : undefined),
+	};
+
+	const contextRoles = (conversation: Conversation) =>
+		conversation.state.context.messages.map((message) => message.role);
+
+	it.each([
+		{ name: "an unanswered user message", exchange: [USER] },
+		{ name: "a tool result", exchange: [USER, ...TOOL_RESULT] },
+	])("answers $name before a follow-up", async ({ exchange }) => {
+		const { conversation, faux } = await openConversation();
+		await conversation.append([...exchange, NOTE]);
+		const { requests, answer } = recorder();
+		faux.setResponses([answer, answer, answer]);
+
+		await conversation.followUp({ message: "later" });
+		await conversation.waitForIdle();
+
+		expect(requests.map((request) => request.includes("later"))).toEqual([false, true]);
+	});
+
+	it("makes a paused request before a follow-up when a compaction kept only a note", async () => {
+		let paused = false;
+		const { conversation, faux } = await openKeepingOnlyNote({
+			nextAction: (context) => {
+				if (!context.completedTurn?.toolResults.length || paused) return undefined;
+				paused = true;
+				return { type: "pause" };
+			},
+		});
+		const { requests, answer } = recorder();
+		faux.setResponses([TOOL_CALL, answer, answer, answer]);
+		await promptAndSettle(conversation, "work");
+		await conversation.compact();
+		expect(contextRoles(conversation)).toEqual(["compactionSummary", "custom"]);
+		expect(requests).toEqual([]);
+
+		await conversation.followUp({ message: "later" });
+		await conversation.waitForIdle();
+
+		expect(requests.map((request) => request.includes("later"))).toEqual([false, true]);
+	});
+
+	it("goes on with a turn before a follow-up when a compaction in its middle kept only a note", async () => {
+		let compacted: string[] = [];
+		const { conversation, faux } = await openKeepingOnlyNote(
+			COMPACT_AFTER_TOOL,
+			async (running) => await running.followUp({ message: "later" }),
+		);
+		conversation.subscribe((event) => {
+			if (event.type === "compaction_end") compacted = contextRoles(conversation);
+		});
+		const { requests, answer } = recorder();
+		faux.setResponses([TOOL_CALL, answer, answer, answer]);
+
+		await promptAndSettle(conversation, "work");
+
+		expect(compacted).toEqual(["compactionSummary", "custom"]);
+		expect(requests.map((request) => request.includes("later"))).toEqual([false, true]);
+	});
+
+	it("delivers a follow-up first after a reply, also when a stopped compaction left a request pending", async () => {
+		const { conversation, faux, events } = await openKeepingOnlyNote(COMPACT_AFTER_TOOL, async (running) => {
+			running.abort("host_action");
+		});
+		const { requests, answer } = recorder();
+		faux.setResponses([fauxAssistantMessage("first reply"), TOOL_CALL, answer, answer]);
+		await promptAndSettle(conversation, "first");
+		const firstReplyId = conversation.state.leafId;
+		await promptAndSettle(conversation, "work");
+		expect(events.filter((event) => event.type === "compaction_end")).toMatchObject([{ status: "aborted" }]);
+
+		await conversation.navigate(firstReplyId, {
+			summarize: true,
+			prepare: async () => {
+				await conversation.followUp({ message: "later" });
+				return undefined;
+			},
+		});
+		await conversation.waitForIdle();
+
+		expect(requests).toEqual([["first", "first reply", expect.stringContaining("branch summary"), "later"]]);
+	});
+
+	it.each(["prompt", "steer"] as const)("delivers a %s after a reply and a note in one request", async (kind) => {
+		const { conversation, faux } = await openConversation();
+		await conversation.append([USER, REPLY, NOTE]);
+		const { requests, answer } = recorder();
+		faux.setResponses([answer, answer]);
+
+		await conversation[kind]({ message: "now" });
+		await conversation.waitForIdle();
+
+		expect(requests).toEqual([["question", "reply", "host note", "now"]]);
+	});
+
+	it.each([
+		{ name: "a reply", tail: [REPLY], requested: 0 },
+		{ name: "a reply and a note", tail: [REPLY, NOTE], requested: 1 },
+		{ name: "a user message", tail: [], requested: 1 },
+		{ name: "a tool result", tail: TOOL_RESULT, requested: 1 },
+	])("continues without queued input after $name with $requested requests", async ({ tail, requested }) => {
+		const { conversation, faux } = await openConversation();
+		await conversation.append([USER, ...tail]);
+		const { requests, answer } = recorder();
+		faux.setResponses([answer, answer]);
+
+		await conversation.continue();
+		await conversation.waitForIdle();
+
+		expect(requests).toHaveLength(requested);
 	});
 });
 

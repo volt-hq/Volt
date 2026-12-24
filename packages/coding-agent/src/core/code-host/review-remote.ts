@@ -10,7 +10,7 @@ const REMOTE_NAME_PATTERN = /^(?!-)[A-Za-z0-9][A-Za-z0-9._/-]*$/;
 
 export type ReviewTargetFailure = { ok: false; error: string; remoteError: string };
 
-export type ReviewRemoteOptions = Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "signal" | "probeGit">;
+export type ReviewRemoteOptions = Pick<ReviewCodeHostContextCaptureOptions, "cwd" | "remote" | "signal" | "probeGit">;
 
 export function reviewTargetFailure(message: string): ReviewTargetFailure {
 	return { ok: false, error: message, remoteError: message };
@@ -103,10 +103,11 @@ export async function selectCurrentReviewRemote(
 	return { ok: true, remote, headBranch: remoteRef.slice("refs/heads/".length) };
 }
 
-/** Select the base repository remote for a numbered PR. Throws when Git metadata cannot be read. */
+/** Select the base repository remote for a numbered PR: the named one, if any. Throws when Git metadata cannot be read. */
 export async function selectNumberedReviewRemote(
 	options: ReviewRemoteOptions,
 ): Promise<{ ok: true; remote: string } | ReviewTargetFailure> {
+	if (options.remote !== undefined) return { ok: true, remote: options.remote };
 	const ref = await readReviewGit(["symbolic-ref", "--quiet", "HEAD"], options);
 	let remote: string | undefined;
 	if (ref !== undefined) {

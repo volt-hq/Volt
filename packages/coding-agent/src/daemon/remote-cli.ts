@@ -603,6 +603,23 @@ async function resolveWorkspaceNameForCwd(session: RemoteControlSession): Promis
 	return match.name;
 }
 
+/** What each `cleanupSkipped` code of a worktree means. The text list leaves `busy` out. */
+const CLEANUP_SKIP_EXPLANATIONS: Readonly<Record<string, string | undefined>> = {
+	dirty: "uncommitted, untracked or ignored files that Volt will not delete",
+	session_directory: "a conversation may work in a directory Git cannot restore",
+	ownership_changed: "not on the branch Volt recorded, or moved or replaced",
+	pending_launch: "Volt has no conversation recorded for it",
+	not_disposable: "adopted, or not recorded as created by Volt",
+	index_flags: "sparse or assume-unchanged files",
+	submodule: "contains submodules",
+	locked: 'locked with "git worktree lock"',
+	operation_in_progress: "an unfinished Git operation",
+	source_unavailable: "its source repository is unavailable",
+	recovery_required: "an interrupted cleanup kept its files; resume its conversation",
+	git_failed: "Volt could not inspect it",
+	inspection_failed: "Volt could not inspect it",
+};
+
 async function handleWorktreeCommand(args: string[]): Promise<void> {
 	const subcommand = args[0];
 	if (
@@ -714,6 +731,7 @@ async function handleWorktreeCommand(args: string[]): Promise<void> {
 				console.log(JSON.stringify(response.worktrees, null, 2));
 				return;
 			}
+			let skipShown = false;
 			for (const worktree of response.worktrees) {
 				const aheadBehind =
 					worktree.aheadBehind === undefined
@@ -723,6 +741,19 @@ async function handleWorktreeCommand(args: string[]): Promise<void> {
 					`${worktree.workspaceName}/${worktree.id}: ${worktree.branch}${aheadBehind}` +
 						`${worktree.available === false ? " (missing)" : ""}${worktree.dirty === true ? " (dirty)" : ""}` +
 						` -> ${worktree.path}`,
+				);
+				const skipCode = worktree.cleanupSkipped;
+				if (skipCode !== undefined && skipCode !== "busy") {
+					const explanation = CLEANUP_SKIP_EXPLANATIONS[skipCode];
+					console.error(`  cleanup skipped (${skipCode})${explanation === undefined ? "" : `: ${explanation}`}`);
+					skipShown = true;
+				}
+			}
+			if (skipShown) {
+				console.error(
+					'cleanup keeps these until you act; "volt remote worktree remove <id> --workspace <name>" ' +
+						"removes one you no longer need, once its changes are committed or discarded, " +
+						"unless a review prepared there has not opened",
 				);
 			}
 			if (response.worktrees.length === 0) {

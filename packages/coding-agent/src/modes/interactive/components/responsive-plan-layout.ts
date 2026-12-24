@@ -4,14 +4,11 @@ import {
 	concatRenderFrames,
 	createRenderFrame,
 	HStack,
-	mapRenderFrameLines,
 	type RenderFrame,
 	type ScrollbackCommit,
 	type ScrollbackSource,
 	sliceRenderFrame,
-	truncateToWidth,
 	VStack,
-	visibleWidth,
 } from "@hansjm10/volt-tui";
 import type { PlanningState } from "../../../core/planning.ts";
 import { theme } from "../../../core/theme/runtime.ts";
@@ -20,54 +17,13 @@ import type { PlanInspectorComponent } from "./plan-inspector.ts";
 
 export const PLAN_SPLIT_MIN_COLUMNS = 129;
 export const PLAN_SPLIT_MIN_ROWS = 24;
+/** Most rows regular mode's plan panel takes; a terminal's third is less below 36 rows. */
+export const PLAN_PANEL_MAX_ROWS = 12;
 export const PLAN_PANE_MIN_COLUMNS = 48;
 export const PLAN_PANE_MAX_COLUMNS = 72;
-export const PLAN_PANE_MAX_RATIO = 0.4;
 export const CONVERSATION_PANE_MIN_COLUMNS = 80;
 export const PLAN_PANE_DIVIDER_COLUMNS = 1;
 const CONVERSATION_PANE_BASIS_COLUMNS = 108;
-const PANE_SEGMENT_RESET = "\x1b[0m\x1b]8;;\x07";
-
-export interface ResponsivePlanDimensions {
-	conversationColumns: number;
-	dividerColumns: number;
-	planColumns: number;
-}
-
-/**
- * Resolve the exact responsive contract for a plan in any phase, so a working
- * draft shows beside the conversation as it evolves; research before the
- * first draft keeps the conversation full width.
- */
-export function getResponsivePlanDimensions(
-	terminalColumns: number,
-	terminalRows: number,
-	planning: PlanningState,
-): ResponsivePlanDimensions | undefined {
-	if (terminalColumns < PLAN_SPLIT_MIN_COLUMNS || terminalRows < PLAN_SPLIT_MIN_ROWS) return undefined;
-	if (!planning.plan) return undefined;
-
-	const planColumns = Math.min(
-		PLAN_PANE_MAX_COLUMNS,
-		Math.floor(terminalColumns * PLAN_PANE_MAX_RATIO),
-		terminalColumns - PLAN_PANE_DIVIDER_COLUMNS - CONVERSATION_PANE_MIN_COLUMNS,
-	);
-	if (planColumns < PLAN_PANE_MIN_COLUMNS) return undefined;
-	return {
-		conversationColumns: terminalColumns - PLAN_PANE_DIVIDER_COLUMNS - planColumns,
-		dividerColumns: PLAN_PANE_DIVIDER_COLUMNS,
-		planColumns,
-	};
-}
-
-function protectedImageRows(frame: RenderFrame): Set<number> {
-	const rows = new Set<number>();
-	for (const image of frame.images) {
-		const end = Math.min(frame.lines.length, image.top + image.rows);
-		for (let row = Math.max(0, image.top); row < end; row++) rows.add(row);
-	}
-	return rows;
-}
 
 function safeTailStart(frame: RenderFrame, maximumRows: number): number {
 	let start = Math.max(0, frame.lines.length - Math.max(0, maximumRows));
@@ -86,16 +42,7 @@ function renderComponents(components: readonly Component[], width: number): Rend
 	return concatRenderFrames(components.map((component) => component.render(width)));
 }
 
-function fitLine(line: string, width: number): string {
-	const fitted = truncateToWidth(line, width, "");
-	return `${fitted}${" ".repeat(Math.max(0, width - visibleWidth(fitted)))}`;
-}
-
-/** The divider glyph between the panes: the plan's chrome color while the pane holds attention, else quiet. */
-function paneDivider(highlighted: boolean): string {
-	return theme.fg(highlighted ? "planMode" : "borderMuted", "│");
-}
-
+/** Fullscreen's divider between the panes: the plan's chrome color while the pane holds attention, else quiet. */
 class PlanPaneDivider implements Component {
 	private readonly getTerminalRows: () => number;
 	private readonly isHighlighted: () => boolean;
@@ -111,7 +58,7 @@ class PlanPaneDivider implements Component {
 
 	render(width: number): RenderFrame {
 		if (width <= 0) return createRenderFrame([]);
-		const divider = paneDivider(this.isHighlighted());
+		const divider = theme.fg(this.isHighlighted() ? "planMode" : "borderMuted", "│");
 		return createRenderFrame(Array.from({ length: Math.max(1, this.getTerminalRows()) }, () => divider));
 	}
 }
@@ -119,45 +66,49 @@ class PlanPaneDivider implements Component {
 /**
  * Renderer-aware interactive plan layout. Main-screen mode writes finished
  * transcript rows to native terminal scrollback once and renders only the live
- * rows, the controls, and the footer, at conversation width beside the plan
- * pane when the terminal splits; fullscreen mode uses constrained stacks and
- * scroll views.
+ * rows, the controls, and the footer, all at the terminal's width: a terminal
+ * large enough shows the plan as a panel among the controls, a smaller one the
+ * compact plan in its place. Fullscreen mode uses constrained stacks and
+ * scroll views, with the plan in a pane beside the conversation.
  */
 export class ResponsivePlanLayoutComponent extends Container implements ScrollbackSource {
 	private planning: PlanningState;
 	private readonly footer: Component;
 	private readonly transcript: TranscriptRows;
-	private readonly controlComponents: readonly Component[];
-	private readonly compactComponents: readonly Component[];
+	private readonly abovePlan: readonly Component[];
+	private readonly compactPlan: readonly Component[];
+	private readonly belowPlan: readonly Component[];
 	private readonly inspector: PlanInspectorComponent;
 	private readonly getTerminalColumns: () => number;
 	private readonly getTerminalRows: () => number;
-	private readonly onSplitChange: (split: boolean, preserveScrollback: boolean) => void;
+	private readonly onSplitChange: (split: boolean) => void;
 	private readonly fullscreenRoot: VStack;
 	private lastSplit: boolean | undefined;
-	private lastWidth: number | undefined;
-	private lastRows: number | undefined;
 
 	constructor(options: {
 		planning: PlanningState;
 		/** The transcript, header first: main-screen mode renders its live rows above the controls. */
 		transcript: TranscriptRows;
-		/** What shows below the transcript beside the plan pane. */
-		controlComponents: readonly Component[];
-		/** What shows below the transcript without the plan pane. */
-		compactComponents: readonly Component[];
+		/** The controls between the transcript and the plan. */
+		abovePlan: readonly Component[];
+		/** What shows the plan where the plan panel does not fit. */
+		compactPlan: readonly Component[];
+		/** The controls between the plan and the footer, the editor first. */
+		belowPlan: readonly Component[];
 		fullscreenConversation: Component;
 		inspector: PlanInspectorComponent;
 		footer: Component;
 		getTerminalColumns: () => number;
 		getTerminalRows: () => number;
-		onSplitChange: (split: boolean, preserveScrollback: boolean) => void;
+		/** The plan panel or pane opened (`true`) or closed since the last render. */
+		onSplitChange: (split: boolean) => void;
 	}) {
 		super();
 		this.planning = options.planning;
 		this.transcript = options.transcript;
-		this.controlComponents = options.controlComponents;
-		this.compactComponents = options.compactComponents;
+		this.abovePlan = options.abovePlan;
+		this.compactPlan = options.compactPlan;
+		this.belowPlan = options.belowPlan;
 		this.inspector = options.inspector;
 		this.footer = options.footer;
 		this.getTerminalColumns = options.getTerminalColumns;
@@ -196,7 +147,7 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 				grow: 1,
 				shrink: 1,
 				minSize: 0,
-				visible: (viewport) => !this.resolveFullscreenSplit(viewport.width, viewport.height),
+				visible: (viewport) => !this.resolveSplit(viewport.width, viewport.height),
 			},
 			{
 				component: fullscreenSplit,
@@ -204,7 +155,7 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 				grow: 1,
 				shrink: 1,
 				minSize: 0,
-				visible: (viewport) => this.resolveFullscreenSplit(viewport.width, viewport.height),
+				visible: (viewport) => this.resolveSplit(viewport.width, viewport.height),
 			},
 		]);
 		this.fullscreenRoot = new VStack([
@@ -212,13 +163,12 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 			{ component: this.footer, shrink: 1, minSize: 0 },
 		]);
 		this.children = [
-			...new Set([
-				this.transcript,
-				...this.compactComponents,
-				...this.controlComponents,
-				this.inspector,
-				this.footer,
-			]),
+			this.transcript,
+			...this.abovePlan,
+			...this.compactPlan,
+			this.inspector,
+			...this.belowPlan,
+			this.footer,
 		];
 	}
 
@@ -226,8 +176,12 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 		this.planning = planning;
 	}
 
-	isSplit(width: number, rows = this.getTerminalRows()): boolean {
-		return getResponsivePlanDimensions(width, rows, this.planning) !== undefined;
+	/**
+	 * Whether a terminal of this size shows the plan as a panel (fullscreen: a pane) of its own. A plan in any phase
+	 * does, so a working draft shows as it evolves; research before the first draft has none to show.
+	 */
+	isSplit(width: number, rows: number): boolean {
+		return width >= PLAN_SPLIT_MIN_COLUMNS && rows >= PLAN_SPLIT_MIN_ROWS && this.planning.plan !== null;
 	}
 
 	isTerminalSplit(): boolean {
@@ -241,73 +195,40 @@ export class ResponsivePlanLayoutComponent extends Container implements Scrollba
 	override render(width: number): RenderFrame {
 		if (width <= 0) return createRenderFrame([]);
 		const rows = this.getTerminalRows();
-		const dimensions = getResponsivePlanDimensions(width, rows, this.planning);
-		this.syncSplit(dimensions !== undefined, this.lastWidth === width);
-		this.lastWidth = width;
-		// The main screen replays scrollback for a row resize except where it keeps it (Termux, whose keyboard resizes
-		// the rows), so the transcript must not replay for the width a split change gives it then.
-		const keepScrollback = this.lastRows !== undefined && this.lastRows !== rows;
-		this.lastRows = rows;
-		const footerFrame = this.footer.render(width);
-		if (!dimensions) {
-			const controls = renderComponents(this.compactComponents, width);
-			const transcriptRows = Math.max(0, rows - controls.lines.length - footerFrame.lines.length);
-			return concatRenderFrames([
-				this.transcript.renderLive(width, transcriptRows, { keepScrollback }),
-				controls,
-				footerFrame,
-			]);
+		// A split change opens or closes Plan Details, so it resolves before any component renders.
+		const split = this.resolveSplit(width, rows);
+		const footer = this.footer.render(width);
+		const bodyRows = Math.max(0, rows - footer.lines.length);
+		const above = renderComponents(this.abovePlan, width);
+		const below = renderComponents(this.belowPlan, width);
+		let controls: RenderFrame;
+		if (split) {
+			// The panel gives up its rows before any other control does.
+			const freeRows = bodyRows - above.lines.length - below.lines.length;
+			this.inspector.setViewportRows(Math.max(0, Math.min(PLAN_PANEL_MAX_ROWS, Math.floor(rows / 3), freeRows)));
+			controls = concatRenderFrames([above, this.inspector.render(width), below]);
+			controls = sliceRenderFrame(controls, safeTailStart(controls, bodyRows));
+		} else {
+			controls = concatRenderFrames([above, renderComponents(this.compactPlan, width), below]);
 		}
-
-		const mainRows = Math.max(0, rows - footerFrame.lines.length);
-		if (mainRows === 0) return footerFrame;
-		const controls = renderComponents(this.controlComponents, dimensions.conversationColumns);
-		const controlStart = safeTailStart(controls, mainRows);
-		const visibleControls = sliceRenderFrame(controls, controlStart);
-		const transcriptRows = Math.max(0, mainRows - visibleControls.lines.length);
-		// The split fills the screen, so rows committed now would land above it: final rows stay live while they fit.
-		const visibleTranscript = this.transcript.renderLive(dimensions.conversationColumns, transcriptRows, {
-			keepScrollback,
-			commitFinal: false,
-		});
-		const padding = createRenderFrame(
-			Array.from({ length: Math.max(0, transcriptRows - visibleTranscript.lines.length) }, () => ""),
-		);
-		const visibleConversation = concatRenderFrames([visibleTranscript, padding, visibleControls]);
-		const protectedVisibleRows = protectedImageRows(visibleConversation);
-		const availableInspectorRows = Math.max(0, mainRows - protectedVisibleRows.size);
-		this.inspector.setViewportRows(availableInspectorRows);
-		const inspectorFrame = this.inspector.render(dimensions.planColumns);
-		const divider = paneDivider(this.inspector.highlighted);
-		let inspectorIndex = 0;
-		const visibleFrame = mapRenderFrameLines(visibleConversation, (line, row) => {
-			if (protectedVisibleRows.has(row)) return line;
-			const right = inspectorFrame.lines[inspectorIndex++] ?? "";
-			return `${fitLine(line, dimensions.conversationColumns)}${PANE_SEGMENT_RESET}${divider}${fitLine(right, dimensions.planColumns)}`;
-		});
-		return concatRenderFrames([visibleFrame, footerFrame]);
+		const transcript = this.transcript.renderLive(width, Math.max(0, bodyRows - controls.lines.length));
+		return concatRenderFrames([transcript, controls, footer]);
 	}
 
 	requestReplay(): void {
 		this.transcript.requestReplay();
 	}
 
-	/** Committed transcript rows, at conversation width while the terminal splits. */
 	takeCommitted(width: number): ScrollbackCommit {
-		const dimensions = getResponsivePlanDimensions(width, this.getTerminalRows(), this.planning);
-		return this.transcript.takeCommitted(dimensions?.conversationColumns ?? width);
+		return this.transcript.takeCommitted(width);
 	}
 
-	private resolveFullscreenSplit(width: number, rows: number): boolean {
+	/** Whether the plan panel or pane shows at this size, after telling `onSplitChange` when that changed. */
+	private resolveSplit(width: number, rows: number): boolean {
 		const split = this.isSplit(width, rows);
-		this.syncSplit(split, false);
-		this.lastWidth = width;
-		return split;
-	}
-
-	private syncSplit(split: boolean, preserveScrollback: boolean): void {
 		const previous = this.lastSplit;
 		this.lastSplit = split;
-		if (previous !== undefined && previous !== split) this.onSplitChange(split, preserveScrollback);
+		if (previous !== undefined && previous !== split) this.onSplitChange(split);
+		return split;
 	}
 }

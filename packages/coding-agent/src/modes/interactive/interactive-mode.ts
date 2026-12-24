@@ -104,8 +104,10 @@ import {
 } from "../../client/intent-command.ts";
 import {
 	findReviewEngine,
+	modelFieldOptions,
 	type ReviewEngineStart,
 	reviewEngineInput,
+	reviewEngineModelFields,
 	reviewEngineParameterNames,
 	reviewEngineWord,
 	reviewEngineWords,
@@ -960,28 +962,15 @@ export class InteractiveMode {
 		this.mainView = new ResponsivePlanLayoutComponent({
 			planning: this.planning(),
 			transcript: this.chatContainer,
-			controlComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
-			compactComponents: [
-				this.pendingMessagesContainer,
-				this.statusContainer,
-				this.widgetContainerAbove,
-				this.planStatusContainer,
-				this.planDetailsContainer,
-				this.editorContainer,
-				this.widgetContainerBelow,
-			],
+			abovePlan: [this.pendingMessagesContainer, this.statusContainer, this.widgetContainerAbove],
+			compactPlan: [this.planStatusContainer, this.planDetailsContainer],
+			belowPlan: [this.editorContainer, this.widgetContainerBelow],
 			fullscreenConversation: this.fullscreenConversationRoot,
 			inspector: this.planInspector,
 			footer: this.footerContainer,
 			getTerminalColumns: () => this.ui.terminal.columns,
 			getTerminalRows: () => this.ui.terminal.rows,
-			onSplitChange: (split, preserveScrollback) => this.handlePlanSplitChange(split, preserveScrollback),
+			onSplitChange: (split) => this.handlePlanSplitChange(split),
 		});
 		this.conversationView = {
 			regularComponents: [this.mainView],
@@ -2113,6 +2102,23 @@ export class InteractiveMode {
 	}
 
 	/**
+	 * Ask what opening a conversation waits on, drawn even during a move: a
+	 * move holds rendering until its conversation shows, and a question asked
+	 * meanwhile must be seen.
+	 */
+	private async drawWhileAsking<T>(ask: () => Promise<T>): Promise<T> {
+		const suspension = this.sessionRenderSuspension;
+		this.sessionRenderSuspension = undefined;
+		suspension?.release();
+		try {
+			return await ask();
+		} finally {
+			// Still moving: rendering waits for the conversation again.
+			if (this.store.moving !== undefined) this.holdRendering();
+		}
+	}
+
+	/**
 	 * The conversation's directory is sensitive and no workspace holds it
 	 * (D17): yes registers it shared with paired devices, no registers it
 	 * local to this host; dismissing it opens nothing.
@@ -2121,9 +2127,11 @@ export class InteractiveMode {
 		const local = "No, register it for this computer only";
 		const shared = "Yes, register it for paired devices too";
 		// The safe answer comes first, so a keystroke meant for the editor cannot share the directory.
-		const answer = await this.showExtensionSelector(
-			`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
-			[local, shared],
+		const answer = await this.drawWhileAsking(() =>
+			this.showExtensionSelector(
+				`Register ${directory} as a Volt workspace? Paired devices with access to all workspaces could read files there`,
+				[local, shared],
+			),
 		);
 		return answer === shared ? "shared" : answer === local ? "local" : undefined;
 	}
@@ -2131,23 +2139,15 @@ export class InteractiveMode {
 	/**
 	 * A question the host opening the conversation asks before it is open: its
 	 * project trust prompt, or a `project_trust` hook's dialog (P7-8b). It
-	 * shows even while the TUI waits for the conversation a move leads to
-	 * (which holds rendering until that conversation shows), and it can show
-	 * while the user types, so keys typed as a choice appears do not answer
-	 * its selector: letters do not move the selection, and nothing but
+	 * can show while the user types, so keys typed as a choice appears do not
+	 * answer its selector: letters do not move the selection, and nothing but
 	 * cancelling counts for its first moment (a confirmation puts "No" first,
 	 * and the trust prompt lists its untrusting answers first itself).
 	 */
-	private async askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
-		const suspension = this.sessionRenderSuspension;
-		this.sessionRenderSuspension = undefined;
-		suspension?.release();
-		try {
-			return await answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal);
-		} finally {
-			// Still moving: rendering waits for the conversation again.
-			if (this.store.moving !== undefined) this.holdRendering();
-		}
+	private askOpenRequest(request: HostPromptRequest, signal: AbortSignal): Promise<HostResponse | undefined> {
+		return this.drawWhileAsking(() =>
+			answerHostPrompt(this.hostPromptDialogs({ guardTyping: true }), request, signal),
+		);
 	}
 
 	/** An extension asked to shut down: at once when the conversation is idle, else once it settles. */
@@ -5047,10 +5047,8 @@ export class InteractiveMode {
 		else if (this.planning().plan) this.showPlanDetails();
 	}
 
-	private handlePlanSplitChange(split: boolean, preserveScrollback: boolean): void {
-		if (preserveScrollback && this.renderer instanceof TuiMainScreen) {
-			this.renderer.resetViewportOnNextRender();
-		}
+	private handlePlanSplitChange(split: boolean): void {
+		if (this.renderer instanceof TuiMainScreen) this.renderer.resetViewportOnNextRender();
 		this.planInspector.setFullscreenActive(split && this.ui.mode === "fullscreen");
 		if (split) {
 			const hadPlanDetails = this.planDetails !== undefined;
@@ -7861,20 +7859,18 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * The review's options in one form, from the grammar's declaration, starting at the `remembered` values, with
-	 * `extraFields` (such as the review models) after them: the review's input and every value the form answered.
-	 * Undefined when it is cancelled.
+	 * The review's options in one form of `fields`: the review's input, read by the grammar's declaration, and every
+	 * value the form answered. Undefined when it is cancelled.
 	 */
 	private async promptForReviewOptions(
 		command: IntentCommand,
-		remembered: Readonly<Record<string, IntentCommandValue>>,
-		extraFields: readonly UiNodeFormField[] = [],
+		fields: UiNodeFormField[],
 	): Promise<{ input: IntentCommandInput; values: Readonly<Record<string, IntentCommandValue>> } | undefined> {
 		const response = await this.showHostRequestDialog(
 			{
 				kind: "form",
 				title: "Review options (Enter starts the review)",
-				fields: [...intentCommandForm(command, remembered), ...extraFields],
+				fields,
 			},
 			{},
 		);
@@ -7895,19 +7891,12 @@ export class InteractiveMode {
 		} catch {
 			return undefined;
 		}
-		const references = models.map((model) => `${model.provider}/${model.id}`);
 		const current: ReviewModels = {
 			reviewModel: settings.reviewModel ?? null,
 			reviewVerifierModel: settings.reviewVerifierModel ?? null,
 		};
-		const options = (fallback: { value: string; label: string }, selected: string | null) => [
-			fallback,
-			// A setting that names a model the host no longer has stays, so the form does not change it unasked.
-			...(selected !== null && !references.includes(selected)
-				? [{ value: selected, label: `${selected} (unavailable)` }]
-				: []),
-			...references.map((value) => ({ value })),
-		];
+		const options = (fallback: { value: string; label: string }, selected: string | null) =>
+			modelFieldOptions(models, selected === null ? [] : [selected], (value) => `${value} (unavailable)`, fallback);
 		return {
 			current,
 			fields: [
@@ -7932,6 +7921,22 @@ export class InteractiveMode {
 				},
 			],
 		};
+	}
+
+	/**
+	 * `fields` with the options `engine` marks as models listing the host's models, which are read only for such an
+	 * engine. The options stay text when the host cannot say.
+	 */
+	private async withEngineModels(fields: UiNodeFormField[], engine: RpcReviewEngine): Promise<UiNodeFormField[]> {
+		const marked = Object.values(engine.parameters?.properties ?? {}).some(
+			(setting) => "format" in setting && setting.format === "model",
+		);
+		if (!marked) return fields;
+		try {
+			return reviewEngineModelFields(fields, engine, (await this.store.client.query("models")).models);
+		} catch {
+			return fields;
+		}
 	}
 
 	/**
@@ -8136,10 +8141,12 @@ export class InteractiveMode {
 			// The form opens with what the launcher last started this engine with; the built-in review adds its models.
 			const engineKey = chosen === STANDARD_ENGINE_WORD ? STANDARD_ENGINE_WORD : chosen.id;
 			const models = chosen === STANDARD_ENGINE_WORD ? await this.reviewModelFields() : undefined;
+			const fields = intentCommandForm(command, this.settingsManager.getReviewLastOptions(engineKey));
 			const answered = await this.promptForReviewOptions(
 				command,
-				this.settingsManager.getReviewLastOptions(engineKey),
-				models?.fields,
+				chosen === STANDARD_ENGINE_WORD
+					? [...fields, ...(models?.fields ?? [])]
+					: await this.withEngineModels(fields, chosen),
 			);
 			if (answered === undefined) {
 				this.showStatus("Review cancelled");

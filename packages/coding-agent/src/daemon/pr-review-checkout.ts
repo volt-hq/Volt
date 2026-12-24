@@ -242,16 +242,17 @@ export class PrReviewCheckoutManager {
 		};
 	}
 
-	/** Resolve through the bound provider when one is known, otherwise through the source remote's provider. */
+	/** Resolve through a placement's provider and remote when given, otherwise through those the source selects. */
 	private async target(
 		source: Source,
 		request: PrReviewSource,
 		signal?: AbortSignal,
-		boundProviderId?: string,
+		placement?: PrReviewPlacement,
 	): Promise<ResolvedPullRequestCheckout> {
 		let provider =
-			this.options.provider ?? (boundProviderId === undefined ? undefined : findCodeHostProvider(boundProviderId));
-		if (!provider && boundProviderId === undefined) {
+			this.options.provider ??
+			(placement === undefined ? undefined : findCodeHostProvider(placement.pullRequest.provider));
+		if (!provider && placement === undefined) {
 			const resolved = await resolveCodeHostProvider({ cwd: source.cwd, number: request.number, signal }).catch(
 				() => undefined,
 			);
@@ -261,6 +262,7 @@ export class PrReviewCheckoutManager {
 		const result = await provider.resolvePullRequestCheckout({
 			cwd: source.cwd,
 			number: request.number,
+			remote: placement?.remote,
 			maxPullRequestNumber: 2147483647,
 			signal,
 		});
@@ -614,7 +616,7 @@ export class PrReviewCheckoutManager {
 		try {
 			return await this.prepareFromSource(workspace, request, authority, fingerprint);
 		} finally {
-			// Persisted launches take over source protection; failures must not leak the reservation.
+			// A prepared review no longer needs the worktree it was started from; failures must not leak the reservation.
 			releaseSource?.();
 		}
 	}
@@ -638,7 +640,7 @@ export class PrReviewCheckoutManager {
 			workspaceGeneration: authority.workspaceGeneration,
 			worktreeId: worktree.id,
 			cwd: worktree.path,
-			sourceCwd: source.cwd,
+			sourceCwd: source.root,
 			...(source.rootRelativePath === undefined ? {} : { sourceRootRelativePath: source.rootRelativePath }),
 			commonDirectory: source.commonDirectory,
 			pullRequest: target.pullRequest,
@@ -771,7 +773,7 @@ export class PrReviewCheckoutManager {
 			{ ...root, cwd: placement.sourceCwd },
 			{ number: String(placement.pullRequest.number) },
 			authority.signal,
-			placement.pullRequest.provider,
+			placement,
 		);
 		if (
 			current.repository.canonicalId !== placement.repositoryId ||
