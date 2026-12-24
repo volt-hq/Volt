@@ -617,6 +617,8 @@ export class InteractiveMode {
 	private planInspector: PlanInspectorComponent;
 	private mainView: ResponsivePlanLayoutComponent;
 	private planPaneReturnFocus: Component | undefined;
+	/** Whether the editor's border says that the plan panel has no row: until the next key, a row, or the panel closes. */
+	private planHasNoRoom = false;
 	private planPaneInputUnsubscribe: (() => void) | undefined;
 	private globalInputUnsubscribe: (() => void) | undefined;
 	private readyPlanFocusKey: string | undefined;
@@ -914,6 +916,15 @@ export class InteractiveMode {
 			onReturnFocus: () => this.focusConversation(),
 			onToggleFocus: () => this.togglePlanPaneFocus(),
 			onTextInput: (data) => this.composeFromPlanChooser(data),
+			onHidden: (hidden) => {
+				if (!hidden) {
+					this.setPlanHasNoRoom(false);
+					return;
+				}
+				// Under an overlay the panel is only where the keys return to, so there is nothing to explain.
+				if (this.planInspector.focused) this.setPlanHasNoRoom(true);
+				this.focusConversation(true);
+			},
 			requestRender: () => this.ui.requestRender(),
 		});
 		this.footer = new FooterComponent(
@@ -3630,6 +3641,7 @@ export class InteractiveMode {
 	private setupPlanPaneInputRouting(): void {
 		this.planPaneInputUnsubscribe?.();
 		this.planPaneInputUnsubscribe = this.ui.addInputListener((data) => {
+			if (this.planHasNoRoom && !isKeyRelease(data)) this.setPlanHasNoRoom(false);
 			if (
 				isKeyRelease(data) ||
 				this.activeView !== this.conversationView ||
@@ -4839,9 +4851,17 @@ export class InteractiveMode {
 				agentMode: planning.mode,
 				planReady: planning.plan?.phase === "ready",
 				planChooserFocused: focused !== null && (focused === this.planInspector || focused === this.planDetails),
+				planHasNoRoom: this.planHasNoRoom,
 			}),
 		);
 		this.ui.requestRender();
+	}
+
+	/** Every frame that shows the plan panel calls this, so an unchanged value must not request another. */
+	private setPlanHasNoRoom(planHasNoRoom: boolean): void {
+		if (this.planHasNoRoom === planHasNoRoom) return;
+		this.planHasNoRoom = planHasNoRoom;
+		this.updateEditorBorderColor();
 	}
 
 	/** Stop what the interrupt key stops now; a stopped run's queued input comes back into the editor. */
@@ -5064,6 +5084,7 @@ export class InteractiveMode {
 		}
 		this.fullscreenTranscript.setPrimary(true);
 		this.focusConversation(true);
+		if (this.planHasNoRoom) this.setPlanHasNoRoom(false);
 		if (this.planning().plan?.phase === "ready" && !this.planDetails && this.activeView === this.conversationView) {
 			this.showPlanDetails();
 		}

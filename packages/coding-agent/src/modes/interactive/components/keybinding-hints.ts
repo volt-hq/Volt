@@ -61,7 +61,11 @@ export function editorTopBorderLabelForState(state: {
 	planReady: boolean;
 	/** The ready-plan chooser (plan pane or Plan Details) holds focus; typing there still reaches the composer. */
 	planChooserFocused?: boolean;
+	/** The plan panel was asked for, or had the focus, on a screen without a row for it. */
+	planHasNoRoom?: boolean;
 }): string {
+	// This answers the user's last key, and goes with the next one.
+	if (state.planHasNoRoom) return "No room to show the plan · enlarge the terminal";
 	if (state.bashMode) return editorTopBorderLabel("shell");
 	// A ready plan blocks on the user in either mode, so its cue outranks the mode label.
 	if (state.planReady && !state.streaming) {
