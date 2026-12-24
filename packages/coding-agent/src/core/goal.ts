@@ -109,7 +109,7 @@ const GOAL_INSTRUCTIONS: Readonly<Record<GoalEvent, string>> = {
 	resume:
 		"The user resumed this goal. Work on it until it is complete; earlier instructions to stop, pause, or wait no longer apply. Check the current state first, since it may have changed.",
 	continue:
-		"The goal is not finished, so the host started another turn. Do not summarize or ask; take the next step. When no outcome is open, call update_goal with finish: true.",
+		"The goal is not finished, so the host started another turn. Do not summarize or ask; take the next step. If the last turn was cut short, check the current state before repeating anything. When no outcome is open, call update_goal with finish: true.",
 	end: "This goal ended. Do not continue it unless the user asks.",
 };
 

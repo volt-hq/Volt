@@ -750,7 +750,7 @@ volt.on("before_agent_start", async (event, ctx) => {
 
 The `systemPromptOptions` field gives extensions access to the same structured data Volt uses to build the system prompt. This lets you inspect what Volt has loaded — custom prompts, guidelines, tool snippets, context files, skills — without re-discovering resources or re-parsing flags. Use it when your extension needs to make deep, informed changes to the system prompt while respecting user-provided configuration. Each handler receives its own copy: changing it does not change the skills or context files Volt loaded, or what later handlers see. Change the prompt by returning `systemPrompt`.
 
-Inside `before_agent_start`, `event.systemPrompt` and `ctx.getSystemPrompt()` both reflect the chained system prompt as of the current handler. Later `before_agent_start` handlers can still modify it again. An injected message must satisfy the [JSON data boundary](#json-data-boundary); Volt diagnoses and skips only the invalid optional message while continuing the turn. An injected message of one of the host's message types (`work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, or `volt-plan-execution`) is refused the same way, with the error `volt.sendMessage()` gives.
+Inside `before_agent_start`, `event.systemPrompt` and `ctx.getSystemPrompt()` both reflect the chained system prompt as of the current handler. Later `before_agent_start` handlers can still modify it again. An injected message must satisfy the [JSON data boundary](#json-data-boundary); Volt diagnoses and skips only the invalid optional message while continuing the turn. An injected message of one of the host's message types (`work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, `volt-plan-execution`, or `volt-goal`) is refused the same way, with the error `volt.sendMessage()` gives.
 
 #### agent_start / agent_end
 
@@ -784,7 +784,7 @@ Fired for message lifecycle updates.
 
 - `message_start` and `message_end` fire for user, assistant, and toolResult messages, and for custom messages delivered to a turn: [`volt.sendMessage()`](#voltsendmessagemessage-options) messages queued while the agent streams or sent with `triggerTurn`, `"nextTurn"` and [`before_agent_start`](#before_agent_start) messages with the prompt that carries them, and the host's own custom messages delivered the same way, such as `volt-plan-execution`. A custom message appended while the agent is idle, such as a `volt.sendMessage()` message without `triggerTurn`, gets neither.
 - `message_update` fires for assistant streaming updates. A handler slower than the stream receives fewer updates: the deltas that queued for one block while it ran arrive combined in one `assistantMessageEvent`.
-- `message_end` handlers can return `{ message }` to replace the finalized message. The replacement must keep the same `role` and satisfy the [JSON data boundary](#json-data-boundary). An invalid replacement fails message preparation before it commits. A custom message's replacement cannot change its `customType` to one of the host's message types (`work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, or `volt-plan-execution`), and the host's own messages commit as the host sent them: a handler can pass one through unchanged, but Volt refuses any other replacement. Volt reports the handler's error and keeps the message as it was.
+- `message_end` handlers can return `{ message }` to replace the finalized message. The replacement must keep the same `role` and satisfy the [JSON data boundary](#json-data-boundary). An invalid replacement fails message preparation before it commits. A custom message's replacement cannot change its `customType` to one of the host's message types (`work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, `volt-plan-execution`, or `volt-goal`), and the host's own messages commit as the host sent them: a handler can pass one through unchanged, but Volt refuses any other replacement. Volt reports the handler's error and keeps the message as it was.
 
 ```typescript check extension
 volt.on("message_start", async (event, ctx) => {
@@ -1701,6 +1701,8 @@ Register a custom tool callable by the LLM. See [Custom Tools](#custom-tools) fo
 
 Use `volt.setActiveTools()` to enable or disable tools (including dynamically added tools) at runtime.
 
+The names of the tools that drive plans and goals are reserved: `update_plan`, `submit_plan`, `update_plan_progress`, `request_replan`, and `update_goal`. An extension that registers one fails to load.
+
 Use `promptSnippet` to opt a custom tool into a one-line entry in `Available tools`, and `promptGuidelines` to append tool-specific bullets to the default `Guidelines` section when the tool is active.
 
 **Important:** `promptGuidelines` bullets are appended flat to the `Guidelines` section with no tool name prefix. Each guideline must name the tool it refers to — avoid "Use this tool when..." because the LLM cannot tell which tool "this" means. Write "Use my_tool when..." instead.
@@ -1853,7 +1855,7 @@ Labels persist in the session and survive restarts. Use them to mark important p
 
 ### volt.registerCommand(name, options)
 
-Register a command. `name` is the slash-command token without the leading `/`: a letter or digit, then at most 63 letters, digits, `_`, and `-`. Invalid names are rejected while the extension loads. For example, use `deploy`, not `/deploy` or `deploy now`.
+Register a command. `name` is the slash-command token without the leading `/`: a letter or digit, then at most 63 letters, digits, `_`, and `-`. Invalid names are rejected while the extension loads. For example, use `deploy`, not `/deploy` or `deploy now`. The names `plan`, `build`, and `goal` are reserved: an extension that registers one fails to load.
 
 Clients invoke the command as the intent `extension.command.<id>.<name>`, where `<id>` is the extension's manifest id. When an extension loaded earlier registered the same name, the command is `/<id>:<name>` instead, and volt reports the conflict.
 
@@ -3141,7 +3143,7 @@ volt.registerMessagePresenter<{ level: string }>("status-update", (message) => {
 volt.sendMessage({ customType: "status-update", content: "Deployed", display: true, details: { level: "info" } });
 ```
 
-The presenter receives `{ customType, content, details? }` and returns `{ title?, summary?, body }`: clients show `summary` while the message is collapsed and `body` while it is expanded. The rules of [tool presentation](#tool-presentation) apply: the presenter is pure, synchronous, and stateless, and what it returns is normalized and bounded on the host. A message of a type without a presenter, or one its presenter throws for, shows its text. The host's own message types (`work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, and `volt-plan-execution`) are not an extension's: `registerMessagePresenter()` throws for them, and `volt.sendMessage()` and the writer `ctx.newSession({ setup })` gives you refuse them. See [message-presenter.ts](../examples/extensions/message-presenter.ts).
+The presenter receives `{ customType, content, details? }` and returns `{ title?, summary?, body }`: clients show `summary` while the message is collapsed and `body` while it is expanded. The rules of [tool presentation](#tool-presentation) apply: the presenter is pure, synchronous, and stateless, and what it returns is normalized and bounded on the host. A message of a type without a presenter, or one its presenter throws for, shows its text. The host's own message types (`work_notice`, `review`, `subagent_recovery`, `volt-plan-checkpoint`, `volt-plan-execution`, and `volt-goal`) are not an extension's: `registerMessagePresenter()` throws for them, and `volt.sendMessage()` and the writer `ctx.newSession({ setup })` gives you refuse them. See [message-presenter.ts](../examples/extensions/message-presenter.ts).
 
 ### Work Detail
 

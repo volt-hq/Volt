@@ -8,9 +8,9 @@ import {
 	fauxToolCall,
 	type JsonObject,
 } from "@hansjm10/volt-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
-import { createAgentSession } from "../../src/core/sdk.ts";
+import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createAgentSessionTestControl } from "../agent-session-test-control.ts";
 import { createTestResourceLoader } from "../utilities.ts";
@@ -30,7 +30,9 @@ describe("a goal's final check", () => {
 	});
 
 	/** A session as the SDK creates it, which brings the checker, over the harness's faux provider. */
-	async function open(): Promise<{ harness: Harness; session: AgentSession }> {
+	async function open(
+		options: Pick<CreateAgentSessionOptions, "tools" | "excludeTools"> = {},
+	): Promise<{ harness: Harness; session: AgentSession }> {
 		const harness = await createHarness();
 		cleanups.push(() => harness.cleanup());
 		const { session } = await createAgentSession({
@@ -46,6 +48,7 @@ describe("a goal's final check", () => {
 				getAgentsFiles: () => ({ agentsFiles: [{ path: "AGENTS.md", content: "Project rule 7" }] }),
 			},
 			disableMcp: true,
+			...options,
 		});
 		cleanups.push(async () => {
 			session.dispose();
@@ -110,6 +113,53 @@ describe("a goal's final check", () => {
 		}
 		expect(request).not.toContain("Private conversation text");
 		expect(getMessageText(checks[1]!.messages.at(-1))).toContain("count = 0");
+	});
+
+	it("knows how background jobs ended, and which commands scripts ran", async () => {
+		const { harness, session } = await open({ tools: ["bash", "jobs", "run_code"] });
+		await createAgentSessionTestControl(session).planning.startGoal("Complete the retry fix");
+		const background = (command: string) => call("bash", { command, background: true, description: "Job" });
+		script(harness, [
+			call("update_goal", { add: ["Outcome"] }),
+			background("echo passes"),
+			background("exit 4"),
+			fauxAssistantMessage(fauxToolCall("run_code", { code: 'await tools.bash({ command: "echo scripted" });' }), {
+				stopReason: "toolUse",
+			}),
+			fauxAssistantMessage("Waiting for the jobs."),
+		]);
+		await session.prompt("Go");
+		await vi.waitFor(() => expect(session.jobs.list().every((job) => job.endedAt !== undefined)).toBe(true));
+		await session.stopGoal();
+		await session.waitForIdle();
+		await createAgentSessionTestControl(session).planning.startGoal();
+		const checks = script(harness, [
+			finish(),
+			call("report_goal_check", { gaps: [] }),
+			fauxAssistantMessage("Done."),
+		]);
+		await session.prompt("Finish");
+
+		const request = checks[0]!.messages.map(getMessageText).join("\n");
+		expect(request).toContain("background job completed: echo passes");
+		expect(request).toContain("background job failed: exit 4");
+		expect(request).toMatch(/ran in a script, exit code not recorded: .*echo scripted/);
+	});
+
+	it.each([
+		{ options: { excludeTools: ["read", "grep"] }, expected: ["find", "inspect", "ls", "report_goal_check"] },
+		{ options: { tools: ["ls", "edit"] }, expected: ["ls", "report_goal_check"] },
+	])("gets no tool the goal's session may not use: $options", async ({ options, expected }) => {
+		const { harness, session } = await open(options);
+		await createAgentSessionTestControl(session).planning.startGoal("Complete the retry fix");
+		const checks = script(harness, [
+			call("update_goal", { add: ["Outcome"] }),
+			finish(),
+			call("report_goal_check", { gaps: [] }),
+			fauxAssistantMessage("Done."),
+		]);
+		await session.prompt("Go");
+		expect(checks[0]!.tools!.map((tool) => tool.name).sort()).toEqual(expected);
 	});
 
 	it("returns the gaps to the goal, which fixes them and finishes", async () => {

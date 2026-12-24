@@ -49,6 +49,7 @@ Type `/` in the editor to open command completion. Extensions can register custo
 | `/name <name>` | Set session display name |
 | `/session` | Show session store, ID, messages, tokens, and cost |
 | `/usage` | Show remaining subscription quota and local reset times |
+| `/goal <objective>` | Work on an objective without further input until it is complete; `/goal` alone resumes it. See [Goals](#goals) |
 | `/work` | Inspect work (background jobs, subagents, reviews, host actions, extension work): output, cancel, open, or resume |
 | `/tree` | Jump to any point in the session and continue from there |
 | `/fork` | Create a new session from a previous user message |
@@ -87,6 +88,25 @@ You can submit messages while the agent is still working:
 On Windows Terminal, Alt+Enter is fullscreen by default. Remap it as described in [Terminal setup](terminal-setup.md) if you want volt to receive the shortcut.
 
 Configure delivery in [Settings](settings.md) with `steeringMode` and `followUpMode`.
+
+## Goals
+
+`/goal <objective>` starts work that needs no further input from you, such as `/goal Complete the CSV export, with tests and docs`. Volt lists the outcomes that must hold for your words to be satisfied, records the assumptions it makes instead of asking you, and starts another turn whenever one ends, until the goal ends:
+
+- **Complete**: every outcome has evidence, and a separate session that can only read found nothing missing when it compared the work with your words. It runs on the same model.
+- **Incomplete**: an outcome could not be finished, the check found gaps three times, or five turns in a row made no progress. The report says what is left and why.
+
+The composer shows the progress, such as `GOAL · 2/5`. Messages you send steer the goal without stopping it. Escape stops it, also while it waits between turns, and `/goal` resumes it. `/build` or `/plan` ends it, and a new `/goal <objective>` replaces it.
+
+A goal can run unattended for hours:
+
+- There is no time or spending limit. Use one with a clear end state.
+- After an outage or at a usage limit it waits, up to 15 minutes between attempts, and goes on once requests succeed again.
+- After a crash or restart it goes on when its conversation is opened again, which an open terminal does by itself.
+- The computer stays awake while the goal is active. A Mac on battery still sleeps when its lid is closed.
+- Volt's built-in tools do not ask for approval. The agent is told to leave publishing, deploying, force-pushing, and deleting data to you unless you asked for them, but that is an instruction, not a sandbox. Use a [container](containerization.md) when you need one.
+
+Finish or discard an open plan before you start a goal. Goals do not run in print mode (`volt -p`).
 
 ## Background Jobs
 

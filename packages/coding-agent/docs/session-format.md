@@ -67,7 +67,7 @@ Core types are defined by `@hansjm10/volt-protocol` and folded by the conversati
 | `model_change` | public | core | Model selection |
 | `thinking_level_change` | public | core | Thinking level |
 | `fast_mode_change` | public | core | Fast mode |
-| `planning_state_change` | public | core | Plan mode snapshot |
+| `planning_state_change` | public | core | Plan mode and goal snapshot |
 | `compaction` | public | core | Summary of earlier context |
 | `branch_summary` | public | core | Summary of a branch left behind |
 | `custom` | public | core | Extension or host state outside model context |
@@ -126,7 +126,7 @@ The model of a branch is its latest `model_change` or assistant message. Before 
 
 | Field | Type | Notes |
 |-------|------|-------|
-| `planning` | object | A complete Plan mode snapshot `{mode, plan}`: `mode` is `build` or `plan`, and `plan` is the plan state or `null`. Stored in canonical form. |
+| `planning` | object | A complete Plan mode and goal snapshot `{mode, plan, goal?}`: `mode` is `build` or `plan`, and `plan` is the plan state or `null`. A session with a goal adds `goal`: its objective, status, outcomes, and assumptions. Stored in canonical form. |
 
 The latest snapshot on the branch is the session's plan state. A session with a plan state is listed even before its first message.
 

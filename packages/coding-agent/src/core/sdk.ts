@@ -750,7 +750,11 @@ async function createAgentSessionWithTrackedResources(
 			if (!session.model) throw new Error(formatNoModelsAvailableMessage());
 			return await runGoalCheck({
 				goal,
-				commands: goalCommands(session.sessionManager.getBranch(), goal.id),
+				commands: goalCommands(session.sessionManager.getBranch(), goal.id, session.jobs.list()),
+				// A session that may run commands can already read what the read tools do.
+				allowsTool: (name) =>
+					!excludedToolNameSet?.has(name) &&
+					(allowedToolNames === undefined || allowedToolNames.includes(name) || allowedToolNames.includes("bash")),
 				cwd: session.workDirectory,
 				agentDir,
 				model: session.model,
