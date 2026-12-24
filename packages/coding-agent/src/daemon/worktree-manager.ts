@@ -24,6 +24,7 @@ import type { NativeFileLock } from "../core/workspace-fs/native-loader.ts";
 import { spawnProcess, waitForChildProcess } from "../utils/child-process.ts";
 import { writeDurableAtomicFile } from "../utils/durable-atomic-write.ts";
 import { ensurePrivateDirectorySync } from "../utils/private-files.ts";
+import { sleep } from "../utils/sleep.ts";
 import type { ControlRequest, ControlWorktreeStatus } from "./control-protocol.ts";
 import { type ControlConnection, retainControlConnectionResource } from "./control-server.ts";
 import { runPrReviewGit } from "./pr-review-git.ts";
@@ -1209,6 +1210,31 @@ export class WorktreeManager {
 		return knownCheckouts;
 	}
 
+	/**
+	 * Whether the source repository still lists the checkout, its list cannot be
+	 * read, or the folder is a checkout of another repository.
+	 */
+	private async mayBeKnownWorktreeCheckout(sourceRootPath: string, checkoutPath: string): Promise<boolean> {
+		// A source without its own .git can lie in another repository, whose list says nothing about this checkout.
+		const prefix = await this.runGit(["rev-parse", "--show-prefix"], sourceRootPath);
+		if (!prefix.ok || prefix.stdout.trim().length > 0) return true;
+		// Nor does the list of the repository now at the source's path, when the checkout belongs to another one.
+		const checkoutCommonGitDir = await this.resolveRepositoryCommonGitDir(checkoutPath);
+		if (checkoutCommonGitDir !== undefined) {
+			const commonGitDir = await this.resolveRepositoryCommonGitDir(sourceRootPath);
+			if (commonGitDir === undefined || !isSamePath(checkoutCommonGitDir, commonGitDir)) return true;
+		}
+		const knownCheckouts = await this.getKnownWorktreeCheckouts(sourceRootPath, new Map());
+		if (knownCheckouts === undefined) return true;
+		// Git can spell the path another way than the record: with symlinks resolved, or in composed Unicode on macOS.
+		const realCheckoutPath = await realpathOrResolve(checkoutPath);
+		for (const known of knownCheckouts) {
+			if (isSamePath(known, checkoutPath) || isSamePath(await realpathOrResolve(known), realCheckoutPath))
+				return true;
+		}
+		return false;
+	}
+
 	private async resolveRecordSourceRootPath(
 		workspace: IrohRemoteWorkspace,
 		record: IrohRemoteWorkspaceWorktree,
@@ -1303,7 +1329,14 @@ export class WorktreeManager {
 		return false;
 	}
 
-	/** Refuses dirty/busy unless force; `git worktree remove [--force]`, then drops the record. */
+	/**
+	 * Refuses dirty/busy unless force, then drops the record. Without force the
+	 * checkout moves aside under recovery/. With force `git worktree remove
+	 * --force` deletes it. Git gives the checkout up even when it cannot delete
+	 * every file, such as while a program still writes there. A checkout it no
+	 * longer lists therefore counts as removed, and what is left of it is deleted
+	 * when it is under the worktrees root.
+	 */
 	async remove(
 		workspace: IrohRemoteWorkspace,
 		worktreeId: string,
@@ -1375,9 +1408,14 @@ export class WorktreeManager {
 						if (force) {
 							const removed = await this.runGit(["worktree", "remove", "--force", record.path], sourceRootPath);
 							if (!removed.ok) {
-								return {
-									result: this.mapGitFailure(removed.stderr, current.workspace, record.path, [sourceRootPath]),
-								};
+								if (await this.mayBeKnownWorktreeCheckout(sourceRootPath, record.path)) {
+									return {
+										result: this.mapGitFailure(removed.stderr, current.workspace, record.path, [
+											sourceRootPath,
+										]),
+									};
+								}
+								if (isPathUnderWorktreesRoot(this.agentDir, record.path)) await removeLeftovers(record.path);
 							}
 						} else {
 							try {
@@ -1887,6 +1925,20 @@ export class WorktreeManager {
 			await this.auditLogger.log(event);
 		} catch {
 			// Audit logging is best-effort.
+		}
+	}
+}
+
+/** Delete what is left of a removed checkout, as far as a program still writing there lets it. */
+async function removeLeftovers(path: string): Promise<void> {
+	// Not rm's own maxRetries: it retries at every directory level, so one blocked file would multiply the
+	// wait by its depth while the workspace's lifecycle lock is held.
+	for (let attempt = 0; attempt < 10; attempt += 1) {
+		try {
+			await rm(path, { recursive: true, force: true });
+			return;
+		} catch {
+			await sleep(20);
 		}
 	}
 }

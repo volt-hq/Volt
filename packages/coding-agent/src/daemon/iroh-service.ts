@@ -12,6 +12,7 @@ import type {
 import { isStandaloneBinary } from "../config.ts";
 import { AuthStorage } from "../core/auth-storage.ts";
 import type { ExtensionInventory } from "../core/extensions/inventory.ts";
+import { isGitWorktreeRoot } from "../core/git-repository.ts";
 import {
 	type IntentContext,
 	IntentRejectedError,
@@ -3747,13 +3748,13 @@ class IrohDaemonService {
 		}
 	}
 
-	/** A managed worktree of the workspace whose checkout is on disk; `worktree_not_found` otherwise. */
+	/** A managed worktree of the workspace whose folder is a Git checkout; `worktree_not_found` otherwise. */
 	private async requireWorktreeCheckout(
 		workspaceName: string,
 		worktreeId: string,
 	): Promise<IrohRemoteWorkspaceWorktree> {
 		const worktree = await this.worktrees.findWorktree(workspaceName, worktreeId);
-		if (!worktree || !existsSync(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
+		if (!worktree || !isGitWorktreeRoot(worktree.path)) throw new WorkspaceIntentError("worktree_not_found");
 		return worktree;
 	}
 
@@ -3989,10 +3990,10 @@ class IrohDaemonService {
 
 	/**
 	 * Worktree resolution for conversation opens: explicit worktreeId on "new"
-	 * (must exist AND be on disk), persisted binding on resume (missing checkout
-	 * fails with session_unavailable). Availability is an open-time failure, not
-	 * an authorization failure. `placement`, read from the target session's
-	 * summary, stands in for the binding when there is none.
+	 * (must exist AND its folder be a Git checkout), persisted binding on resume
+	 * (no checkout there fails with session_unavailable). Availability is an
+	 * open-time failure, not an authorization failure. `placement`, read from
+	 * the target session's summary, stands in for the binding when there is none.
 	 */
 	private async resolveConversationWorktree(
 		workspaceName: string,
@@ -4018,7 +4019,7 @@ class IrohDaemonService {
 			}
 			if (requestedWorktreeId === undefined) return undefined;
 			const worktree = boundWorktree ?? (await this.worktrees.findWorktree(workspaceName, requestedWorktreeId));
-			if (!worktree || !existsSync(worktree.path)) {
+			if (!worktree || !isGitWorktreeRoot(worktree.path)) {
 				throw createConversationOpenError("invalid_conversation_target", "unknown or unavailable worktree", {
 					workspace: workspaceName,
 				});
@@ -4032,7 +4033,7 @@ class IrohDaemonService {
 		if (worktree === undefined) {
 			return undefined;
 		}
-		if (!existsSync(worktree.path)) {
+		if (!isGitWorktreeRoot(worktree.path)) {
 			throw createConversationOpenError("session_unavailable", "worktree checkout is unavailable", {
 				workspace: workspaceName,
 				sessionId: targetSessionId,
