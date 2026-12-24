@@ -98,12 +98,16 @@ export function cloneGoalState(goal: GoalState): GoalState {
 	return { ...goal, items: goal.items.map((item) => ({ ...item })), assumptions: [...goal.assumptions] };
 }
 
-/** The trusted policy text of an active goal's requests. */
+/**
+ * The trusted policy text of an active goal's requests. It is part of the
+ * cached prompt prefix, so it is the same whatever the goal's list holds.
+ */
 export function formatGoalPolicy(): string {
 	return [
 		"[VOLT GOAL MODE — TRUSTED HOST POLICY]",
 		"Work on the goal's objective without the user. Nobody will answer: never ask a question, request confirmation, or end a turn to wait for the user.",
-		"Begin with a brief look at the relevant code. Then call update_goal to add the outcomes that must hold for the objective to be met in the user's own words, and the assumptions you make. Add outcomes, not tasks: usually two to seven, each one checkable. You can add more later, but no outcome can be removed or reworded.",
+		"When the goal has no outcomes yet, begin with a brief look at the relevant code. Then call update_goal to add the outcomes that must hold for the objective to be met in the user's own words, and the assumptions you make. Add outcomes, not tasks: usually two to seven, each one checkable. You can add more later, but no outcome can be removed or reworded.",
+		"When the goal already has outcomes, go on with that list, and add an outcome only when the objective needs one the list lacks.",
 		"When something needs a decision, decide instead of asking: take the most sensible option for this project and record it as an assumption.",
 		"Project instructions still apply, and the goal grants no extra permission.",
 		"Mark an outcome done only after verifying it against the current state, with the evidence as its note: the command and its result, or the file and what it shows. After later changes, verify the outcomes they affect again, and reopen those that no longer hold.",

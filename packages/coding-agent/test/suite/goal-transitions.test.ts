@@ -3,14 +3,19 @@ import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { formatGoalCheckpoint, formatGoalList, type GoalState } from "../../src/core/goal.ts";
-import { PLAN_CHECKPOINT_CUSTOM_TYPE, type PlanningState, type PlanPhase } from "../../src/core/planning.ts";
+import {
+	PLAN_CHECKPOINT_CUSTOM_TYPE,
+	type PlanExecution,
+	type PlanningState,
+	type PlanPhase,
+} from "../../src/core/planning.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager, type SessionReference } from "../../src/core/session-manager.ts";
 import { anchorReviewRun, recordReviewDiscussion } from "../utilities/review-runs.ts";
-import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
+import { createHarness, getMessageText, type Harness, type HarnessOptions, holdBuildPreparation } from "./harness.ts";
 
 const OBJECTIVE = "Complete the CSV export, with tests and docs";
 const ITEMS: GoalState["items"] = [
@@ -121,18 +126,6 @@ async function expectRefused(harness: Harness, transition: () => Promise<Plannin
 	const before = observed(harness);
 	await expect(transition()).rejects.toThrow(error);
 	expect(observed(harness)).toEqual(before);
-}
-
-/** Hold the MCP preparation a switch out of Plan mode awaits. */
-function holdBuildPreparation(harness: Harness): { reached: Promise<void>; release: () => void } {
-	const tools = (harness.session as unknown as { _tools: { prepareUnrestrictedMcpForBuild(): Promise<void> } })._tools;
-	const reached = Promise.withResolvers<void>();
-	const released = Promise.withResolvers<void>();
-	tools.prepareUnrestrictedMcpForBuild = async () => {
-		reached.resolve();
-		await released.promise;
-	};
-	return { reached: reached.promise, release: released.resolve };
 }
 
 describe("goal transitions", () => {
@@ -264,7 +257,7 @@ describe("goal transitions", () => {
 	it("refuses to start a goal over a plan that opened while Build mode was prepared", async () => {
 		const harness = await open();
 		await harness.session.setAgentMode("plan");
-		const preparation = holdBuildPreparation(harness);
+		const preparation = holdBuildPreparation(harness.session);
 		const starting = harness.session.startGoal(OBJECTIVE);
 		await preparation.reached;
 		await harness.session.sessionWriter.appendPlanningState(planState(harness.session.sessionId, "draft"));
@@ -363,6 +356,190 @@ describe("goals and branches", () => {
 			expect(sessionManager.getLeafId()).toBe(target);
 		}
 		expect(planningEntries(sessionManager)).toHaveLength(entries);
+	});
+});
+
+describe("planning changes and branches", () => {
+	const MOVED = "moved to another branch";
+	const NO_PLAN = "no current plan";
+	const PLAN_MODE: PlanningState = { mode: "plan", plan: null };
+	const READY_PLAN = planState("any-session", "ready");
+	const READY = READY_PLAN.plan!;
+	const EXECUTION: PlanExecution = {
+		id: "execution-1",
+		approvedRevision: READY.revision,
+		strategy: "retain_context",
+		sourceSessionId: "any-session",
+		targetSessionId: "any-session",
+	};
+
+	/** The kinds of branch the user moves to. */
+	const TARGETS = {
+		"in Plan mode without a plan": PLAN_MODE,
+		"in Plan mode with the same ready plan": READY_PLAN,
+		"in Build mode without a goal": { mode: "build", plan: null },
+		"in Build mode with a stopped goal": {
+			mode: "build",
+			plan: null,
+			goal: goalState("any-session", { status: "stopped" }),
+		},
+	} satisfies Record<string, PlanningState>;
+	type Target = keyof typeof TARGETS;
+
+	interface Change {
+		name: string;
+		/** The state of the branch it is asked for on. */
+		from: PlanningState;
+		ask: (session: AgentSession) => Promise<PlanningState>;
+		/** What it commits there. */
+		commits: PlanningState;
+		/** What it ends with after a move to each kind of branch: the error's text, or undefined when it resolves. */
+		afterMove: Record<Target, string | undefined>;
+	}
+	const CHANGES: Change[] = [
+		{
+			name: "the switch to Build",
+			from: PLAN_MODE,
+			ask: (session) => session.setAgentMode("build"),
+			commits: { mode: "build", plan: null },
+			afterMove: {
+				"in Plan mode without a plan": MOVED,
+				"in Plan mode with the same ready plan": MOVED,
+				"in Build mode without a goal": undefined,
+				"in Build mode with a stopped goal": MOVED,
+			},
+		},
+		{
+			name: "a plan approval",
+			from: READY_PLAN,
+			ask: async (session) => (await session.activatePlan(READY.id, READY.revision, EXECUTION)).planning,
+			commits: {
+				mode: "build",
+				plan: { ...READY, revision: READY.revision + 1, phase: "active", execution: EXECUTION },
+			},
+			afterMove: {
+				"in Plan mode without a plan": NO_PLAN,
+				"in Plan mode with the same ready plan": MOVED,
+				"in Build mode without a goal": NO_PLAN,
+				"in Build mode with a stopped goal": NO_PLAN,
+			},
+		},
+		{
+			name: "a plan hand-off",
+			from: READY_PLAN,
+			ask: (session) => session.markPlanHandedOff(READY.id, READY.revision, EXECUTION),
+			commits: {
+				mode: "build",
+				plan: { ...READY, revision: READY.revision + 1, phase: "handed_off", execution: EXECUTION },
+			},
+			afterMove: {
+				"in Plan mode without a plan": NO_PLAN,
+				"in Plan mode with the same ready plan": MOVED,
+				"in Build mode without a goal": NO_PLAN,
+				"in Build mode with a stopped goal": NO_PLAN,
+			},
+		},
+		{
+			name: "a goal start",
+			from: PLAN_MODE,
+			ask: (session) => session.startGoal(OBJECTIVE),
+			commits: {
+				mode: "build",
+				plan: null,
+				goal: expect.objectContaining({ objective: OBJECTIVE, status: "active", items: [] }),
+			},
+			afterMove: {
+				"in Plan mode without a plan": MOVED,
+				"in Plan mode with the same ready plan": "the ready plan",
+				"in Build mode without a goal": MOVED,
+				"in Build mode with a stopped goal": MOVED,
+			},
+		},
+	];
+
+	/** A session on a branch in state `from`, and the leaf of a sibling branch in state `to`. */
+	async function openBranches(from: PlanningState, to: PlanningState): Promise<{ harness: Harness; target: string }> {
+		const harness = await open();
+		const { session, sessionManager } = harness;
+		await session.sessionWriter.appendCustomEntry("shared");
+		const shared = sessionManager.getLeafId()!;
+		await session.sessionWriter.appendPlanningState(to);
+		const target = sessionManager.getLeafId()!;
+		await session.navigateTree(shared, { summarize: false });
+		await session.sessionWriter.appendPlanningState(from);
+		return { harness, target };
+	}
+
+	/** What a change could alter of the branch the session is on. */
+	const onBranch = ({ session, sessionManager }: Harness) => ({
+		leaf: sessionManager.getLeafId(),
+		planning: session.planningState,
+		entries: planningEntries(sessionManager).length,
+	});
+
+	it.each(CHANGES.flatMap((change) => (Object.keys(TARGETS) as Target[]).map((to) => ({ ...change, to }))))(
+		"does not apply $name to a branch $to that the user moved to meanwhile",
+		async ({ from, ask, afterMove, to }) => {
+			const { harness, target } = await openBranches(from, TARGETS[to]);
+			const preparation = holdBuildPreparation(harness.session);
+			const asked = ask(harness.session);
+			await preparation.reached;
+			await harness.session.navigateTree(target, { summarize: false });
+			const before = onBranch(harness);
+			expect(before).toMatchObject({ leaf: target, planning: TARGETS[to] });
+			preparation.release();
+			const error = afterMove[to];
+			if (error === undefined) expect(await asked).toEqual(TARGETS[to]);
+			else await expect(asked).rejects.toThrow(error);
+			expect(onBranch(harness)).toEqual(before);
+			expect(harness.session.agentMode).toBe(TARGETS[to].mode);
+		},
+	);
+
+	it.each(["in Build mode without a goal", "in Build mode with a stopped goal"] as const)(
+		"does not apply a change queued behind the waiting one to a branch %s",
+		async (to) => {
+			const { harness, target } = await openBranches(PLAN_MODE, TARGETS[to]);
+			const preparation = holdBuildPreparation(harness.session);
+			const waiting = harness.session.setAgentMode("build");
+			const queued = harness.session.setAgentMode("plan");
+			const settled = Promise.allSettled([waiting, queued]);
+			await preparation.reached;
+			await harness.session.navigateTree(target, { summarize: false });
+			const before = onBranch(harness);
+			preparation.release();
+			await settled;
+			await expect(queued).rejects.toThrow(MOVED);
+			expect(onBranch(harness)).toEqual(before);
+			expect(harness.session.agentMode).toBe("build");
+		},
+	);
+
+	it.each(CHANGES)("applies $name once the wait ends on the same branch", async ({ from, ask, commits }) => {
+		const harness = await open();
+		await harness.session.sessionWriter.appendPlanningState(from);
+		const preparation = holdBuildPreparation(harness.session);
+		const asked = ask(harness.session);
+		await preparation.reached;
+		expect(harness.session.planningState).toEqual(from);
+		preparation.release();
+		expectCommitted(harness, await asked, commits);
+	});
+
+	it("stops the active goal of a branch the user moves to while a change waits", async () => {
+		const active: PlanningState = { mode: "build", plan: null, goal: goalState("any-session") };
+		const { harness, target } = await openBranches(PLAN_MODE, active);
+		const { session } = harness;
+		const preparation = holdBuildPreparation(session);
+		const building = session.setAgentMode("build");
+		await preparation.reached;
+		// The move ends only after the release, since the stop it asks for queues behind the waiting change.
+		const moving = session.navigateTree(target, { summarize: false });
+		await vi.waitFor(() => expect(session.agentMode).toBe("build"));
+		preparation.release();
+		await expect(building).rejects.toThrow(MOVED);
+		await moving;
+		expect(session.planningState).toEqual({ ...active, goal: { ...active.goal, status: "stopped" } });
 	});
 });
 

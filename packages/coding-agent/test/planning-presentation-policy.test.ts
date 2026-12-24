@@ -38,7 +38,14 @@ describe("goal policy", () => {
 
 	it.each([
 		["never asks or waits for the user", "never ask a question, request confirmation, or end a turn to wait"],
-		["looks at the code only briefly first", "Begin with a brief look at the relevant code"],
+		[
+			"looks at the code only briefly before it adds the first outcomes",
+			"When the goal has no outcomes yet, begin with a brief look at the relevant code. Then call update_goal to add",
+		],
+		[
+			"goes on with the outcomes of a resumed goal",
+			"When the goal already has outcomes, go on with that list, and add an outcome only when the objective needs one the list lacks",
+		],
 		["adds outcomes, usually two to seven", "add the outcomes that must hold"],
 		["adds outcomes, usually two to seven", "usually two to seven"],
 		["knows that outcomes stay as they are", "no outcome can be removed or reworded"],

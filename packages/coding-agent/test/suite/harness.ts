@@ -324,6 +324,18 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
 	return harness;
 }
 
+/** Hold the MCP preparation that a session's switch out of Plan mode awaits. */
+export function holdBuildPreparation(session: AgentSession): { reached: Promise<void>; release: () => void } {
+	const tools = (session as unknown as { _tools: { prepareUnrestrictedMcpForBuild(): Promise<void> } })._tools;
+	const reached = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	tools.prepareUnrestrictedMcpForBuild = async () => {
+		reached.resolve();
+		await released.promise;
+	};
+	return { reached: reached.promise, release: released.resolve };
+}
+
 /** Whether the harness session still serves its log: not disposed, not lost, and quiescent. */
 function servesLog(harness: Harness): boolean {
 	const session = harness.session as unknown as { _disposed: boolean; _lostError: Error | undefined };

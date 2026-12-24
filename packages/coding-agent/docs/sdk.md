@@ -154,7 +154,7 @@ interface AgentSession {
 }
 ```
 
-Always await `setAgentMode()` before reading `planningState`, `agentMode`, or active tools. In particular, a Plan-to-Build transition waits for unrestricted MCP startup and direct-tool restoration before the returned Build state is exposed. Mode and plan-execution transitions are serialized in invocation order: a later `setAgentMode()` applies only after earlier transitions commit.
+Always await `setAgentMode()` before reading `planningState`, `agentMode`, or active tools. In particular, a Plan-to-Build transition waits for unrestricted MCP startup and direct-tool restoration before the returned Build state is exposed. Mode and plan-execution transitions are serialized in invocation order: a later `setAgentMode()` applies only after earlier transitions commit. A mode or plan change is refused with an error, and changes nothing, when the conversation moved to another branch before it applied. Selecting a mode drops the session's goal, also when it is the mode the session is already in.
 
 An `AgentSession` serves one log for its whole life. New-session, resume, fork, clone, and import open another conversation in a `ConversationHost` and move the client that asked there (see below). Approving a ready plan also goes through the host, since a `new_session` execution moves the client:
 

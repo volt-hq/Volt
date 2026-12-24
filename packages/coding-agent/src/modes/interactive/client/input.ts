@@ -442,7 +442,7 @@ export class TuiInput {
 	/** Switch between Build and Plan mode; resolves the mode switched to. */
 	async toggleAgentMode(): Promise<"build" | "plan"> {
 		const mode = this.store.state.planning?.mode === "plan" ? "build" : "plan";
-		await this.store.client.intent("set_agent_mode", { mode });
+		await this.store.client.intent("set_agent_mode", { mode }, { expectedOrdinal: this.store.state.ordinal });
 		return mode;
 	}
 
