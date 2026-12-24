@@ -1030,7 +1030,9 @@ supported.
   issue, then restart the daemon.
 - `host_storage_full` → free computer disk/quota capacity, then retry. Rejected
   handshakes do not create an in-memory authorization, and the phone keeps its
-  saved pairing, selected agent, and transcript.
+  saved pairing, selected agent, and transcript. The status stays until a
+  pairing is next saved or the daemon restarts; a paired phone can reconnect
+  meanwhile.
 - `volt daemon status` reports that the daemon is not running → run `volt daemon
   start` and check `volt daemon logs`.
 - Stale socket after a crash: `volt daemon start` probes the socket, unlinks

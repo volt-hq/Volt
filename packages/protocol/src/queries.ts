@@ -253,6 +253,8 @@ export const QUERY_SCHEMAS = {
 			{
 				models: Type.Array(RpcCatalogModelSchema),
 				cycleScope: Type.Array(ScopedModelSchema),
+				/** Why `models.json` could not be read, with its path; reaches local clients only. */
+				error: Type.Optional(Type.String()),
 			},
 			closed,
 		),

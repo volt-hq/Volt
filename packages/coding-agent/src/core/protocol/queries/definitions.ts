@@ -10,6 +10,7 @@ import {
 } from "@hansjm10/volt-protocol";
 import { remoteReviewEngineView, reviewEngineView, standardReviewOptions } from "../../extensions/inventory.ts";
 import type { ExtensionRunner } from "../../extensions/runner.ts";
+import type { SessionPage, SessionPageRange } from "../../host/session-summaries.ts";
 import { getMcpRpcCapabilities, listMcpRpcServers } from "../../mcp/rpc.ts";
 import type { McpGatewayExecutionContext } from "../../mcp/types.ts";
 import { listAuthProviders } from "../../provider-auth.ts";
@@ -126,6 +127,8 @@ export const modelsQuery = defineQuery({
 		const scoped = session.scopedModels.filter((scopedModel) => registry.hasConfiguredAuth(scopedModel.model));
 		const cycleScope: ReadonlyArray<{ model: Model<Api>; thinkingLevel?: ThinkingLevel }> =
 			session.scopedModels.length > 0 ? scoped : models.map((model) => ({ model }));
+		// It names a path on this machine, so it stays with clients in the host's trust domain.
+		const error = ctx.profile.name === "local" ? registry.getError() : undefined;
 		return {
 			models: models.map((model) => ({
 				...toIrohRemoteAgentOptionsCatalogModel(model),
@@ -136,6 +139,7 @@ export const modelsQuery = defineQuery({
 				modelId: model.id,
 				...(thinkingLevel === undefined ? {} : { thinkingLevel }),
 			})),
+			...(error === undefined ? {} : { error }),
 		};
 	},
 });
@@ -162,13 +166,6 @@ export const sessionsQuery = defineQuery({
 		if (listWorkspace && (params.scope !== undefined || params.search !== undefined)) {
 			throw new QueryRejectedError("invalid_input", "This host lists its workspace's sessions alone");
 		}
-		const listed: RpcSessionListItem[] = listWorkspace
-			? await listWorkspace()
-			: await targetOf(ctx).conversation.listSessions({
-					...(params.scope === undefined ? {} : { scope: params.scope }),
-					...(params.search === undefined ? {} : { search: params.search }),
-				});
-		const sessions = remote ? listed.map(remoteSessionItem) : listed;
 		const start = params.cursor === undefined ? 0 : Number(params.cursor);
 		if (
 			!Number.isSafeInteger(start) ||
@@ -177,9 +174,18 @@ export const sessionsQuery = defineQuery({
 		) {
 			throw new QueryRejectedError("invalid_input", "Unknown sessions cursor");
 		}
-		const end = params.limit === undefined ? sessions.length : Math.min(sessions.length, start + params.limit);
-		const hasMore = end < sessions.length;
-		return { sessions: sessions.slice(start, end), hasMore, nextCursor: hasMore ? String(end) : null };
+		const range: SessionPageRange = { start, ...(params.limit === undefined ? {} : { limit: params.limit }) };
+		const { sessions, hasMore }: SessionPage<RpcSessionListItem> = listWorkspace
+			? await listWorkspace(range)
+			: await targetOf(ctx).conversation.listSessions(range, {
+					...(params.scope === undefined ? {} : { scope: params.scope }),
+					...(params.search === undefined ? {} : { search: params.search }),
+				});
+		return {
+			sessions: remote ? sessions.map(remoteSessionItem) : sessions,
+			hasMore,
+			nextCursor: hasMore ? String(start + sessions.length) : null,
+		};
 	},
 });
 

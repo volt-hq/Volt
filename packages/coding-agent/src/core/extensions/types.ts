@@ -10,6 +10,7 @@
 
 import type {
 	AgentMessage,
+	AgentTool,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ThinkingLevel,
@@ -874,9 +875,12 @@ export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = un
 	 * - "sequential": this tool must execute one at a time with other tool calls.
 	 * - "parallel": this tool can execute concurrently with other tool calls.
 	 *
+	 * A function decides for each call. It receives the arguments as the model sent them, before preparation and
+	 * validation. One that throws counts as "sequential".
+	 *
 	 * If omitted, the default execution mode applies.
 	 */
-	executionMode?: ToolExecutionMode;
+	executionMode?: AgentTool["executionMode"];
 
 	/** Execute the tool. Final details and all streamed updates must contain only JSON-compatible data. */
 	execute(

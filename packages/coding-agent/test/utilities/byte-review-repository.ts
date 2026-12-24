@@ -20,20 +20,40 @@ export const BYTE_REVIEW_PATHS = {
 	type: "type-%FF",
 } as const;
 
-/** Object-only fixture: none of its unusual filenames needs to exist on the host filesystem. */
-export function createByteReviewRepository(repository: string): string {
-	const git = (args: string[], input?: string | Buffer): string => {
+/** A file name longer than any filesystem Volt runs on can hold. */
+export const TOO_LONG_NAME = "a".repeat(300);
+
+const gitIn =
+	(repository: string) =>
+	(args: string[], input?: string | Buffer): string => {
 		const result = spawnSync("git", args, { cwd: repository, input, encoding: "utf8" });
 		if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
 		return result.stdout.trim();
 	};
+
+const entry = (path: string | Buffer, oid: string, mode = "100644", type = "blob"): Buffer =>
+	Buffer.concat([Buffer.from(`${mode} ${type} ${oid}\t`), Buffer.from(path), Buffer.from([0])]);
+
+/**
+ * Commit the index of `repository` and beside it a one-line file for each of `names`, on top of `HEAD`, and return the
+ * commit. No name is written to disk, so the filesystem need not hold it; neither the index nor `HEAD` changes.
+ */
+export function commitUnwrittenFiles(repository: string, names: readonly string[]): string {
+	const git = gitIn(repository);
+	const listed = git(["ls-tree", "-z", git(["write-tree"])]);
+	const added = names.map((name) => entry(name, git(["hash-object", "-w", "--stdin"], "unwritten\n")));
+	const tree = git(["mktree", "-z"], Buffer.concat([Buffer.from(listed), ...added]));
+	return git(["commit-tree", tree, "-p", "HEAD", "-m", "add names the filesystem may refuse"]);
+}
+
+/** Object-only fixture: none of its unusual filenames needs to exist on the host filesystem. */
+export function createByteReviewRepository(repository: string): string {
+	const git = gitIn(repository);
 	git(["init", "--initial-branch=main"]);
 	git(["config", "user.email", "review@example.com"]);
 	git(["config", "user.name", "Review Test"]);
 	git(["config", "commit.gpgsign", "false"]);
 	const blob = (content: string): string => git(["hash-object", "-w", "--stdin"], content);
-	const entry = (path: string | Buffer, oid: string, mode = "100644", type = "blob"): Buffer =>
-		Buffer.concat([Buffer.from(`${mode} ${type} ${oid}\t`), Buffer.from(path), Buffer.from([0])]);
 	const tree = (entries: Buffer[]): string => git(["mktree", "-z"], Buffer.concat(entries));
 	const odd = (prefix: string, byte: number, suffix = ".txt"): Buffer =>
 		Buffer.concat([Buffer.from(prefix), Buffer.from([byte]), Buffer.from(suffix)]);

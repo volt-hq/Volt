@@ -40,8 +40,19 @@ import {
 
 export interface IrohRemoteHostStateStore {
 	read(): IrohRemoteHostState | Promise<IrohRemoteHostState>;
-	/** Resolve only after the supplied snapshot is durably persisted. */
-	write(state: IrohRemoteHostState): void | Promise<void>;
+	/**
+	 * Make the supplied snapshot current. Resolve only after it is durably persisted, unless `mayWait` is true: then
+	 * it may be saved later.
+	 */
+	write(state: IrohRemoteHostState, mayWait: boolean): void | Promise<void>;
+}
+
+/**
+ * Whether an authorization was a paired device's plain reconnect: accepted, with no pairing made and no expired
+ * ticket retired. It changes no authority, only when the device was last seen and its label, so its save may wait.
+ */
+export function isPlainIrohRemoteReconnect(result: IrohRemoteClientAuthorizationResult): boolean {
+	return result.ok && !result.paired && result.expiredPairingTickets === undefined;
 }
 
 export class IrohRemoteStatePersistenceAmbiguousError extends Error {
@@ -500,7 +511,7 @@ export class IrohRemoteHostStateManager {
 				workspaceStatuses,
 			});
 			try {
-				await this.saveUnlocked(state);
+				await this.saveUnlocked(state, isPlainIrohRemoteReconnect(result));
 			} catch (error) {
 				await this.restoreAfterFailedPersistence(previousState);
 				throw error;
@@ -588,6 +599,9 @@ export class IrohRemoteHostStateManager {
 			const client = state.clients.find((entry) => entry.nodeId === nodeId);
 			if (!client) {
 				return undefined;
+			}
+			if (client.lastSessionIdByWorkspace?.[workspace] === sessionId) {
+				return cloneClient(client);
 			}
 			const previousState = cloneHostState(state);
 			client.lastSessionIdByWorkspace = {
@@ -982,11 +996,12 @@ export class IrohRemoteHostStateManager {
 		return this.state;
 	}
 
-	private async saveUnlocked(state: IrohRemoteHostState | undefined): Promise<void> {
+	/** Save `state`, durably before it resolves unless `mayWait` lets a custom store save it later. */
+	private async saveUnlocked(state: IrohRemoteHostState | undefined, mayWait = false): Promise<void> {
 		const stateToSave = state ? cloneHostState(state) : createEmptyIrohRemoteHostState();
 		this.state = stateToSave;
 		if (this.store) {
-			await this.store.write(cloneHostState(stateToSave));
+			await this.store.write(cloneHostState(stateToSave), mayWait);
 			return;
 		}
 		if (this.statePath) {
@@ -999,7 +1014,7 @@ export class IrohRemoteHostStateManager {
 		this.state = restoredState;
 		try {
 			if (this.store) {
-				await this.store.write(cloneHostState(restoredState));
+				await this.store.write(cloneHostState(restoredState), false);
 			} else if (this.statePath) {
 				await writeIrohRemoteHostState(this.statePath, restoredState);
 			}

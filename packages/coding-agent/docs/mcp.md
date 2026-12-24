@@ -225,6 +225,7 @@ Common fields:
 - `callTimeoutMs?: number`
 - `idleTimeoutMs?: number`
 - `metadataRefreshMs?: number`
+- `maxConcurrentCalls?: number`: how many calls to the server may run at once, 4 by default. It counts calls through the `mcp` tool and direct tools, calls from [scripts](code-mode.md#mcp-tools), and resource and prompt requests, across every conversation in the process.
 
 Stdio fields:
 

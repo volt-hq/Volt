@@ -1213,6 +1213,70 @@ bar`,
 		});
 	});
 
+	describe("Compact headings", () => {
+		// Brackets mark what takes the heading style.
+		const theme = { ...defaultMarkdownTheme, heading: (text: string) => `[${text}]` };
+		const render = (text: string, compactHeadings: boolean): string[] =>
+			new Markdown(text, 0, 0, theme, undefined, { compactHeadings })
+				.render(80)
+				.lines.map((line) => stripAnsi(line).trimEnd());
+
+		it("sets headings of every level without markers or an added blank row", () => {
+			const text = "## Two\n- item\n\n### Three\nText\n\n#### Four\n\nLast";
+			// The blank row under the last heading is the author's own.
+			assert.deepStrictEqual(render(text, true), [
+				"[Two]",
+				"- item",
+				"",
+				"[Three]",
+				"Text",
+				"",
+				"[Four]",
+				"",
+				"Last",
+			]);
+			assert.deepStrictEqual(render("### Three\nText", false), ["[### ][Three]", "", "Text"]);
+		});
+
+		it("gives section labels the heading style only when asked to", () => {
+			const text = "**Why:** because\n\n**Approach**\n- item\n\n**Scope**: small";
+			assert.deepStrictEqual(render(text, true), [
+				"[Why:] because",
+				"",
+				"[Approach]",
+				"- item",
+				"",
+				"[Scope]: small",
+			]);
+			assert.deepStrictEqual(render(text, false), ["Why: because", "", "Approach", "- item", "", "Scope: small"]);
+		});
+
+		it("finds labels on any line of a paragraph and ignores the spaces around them", () => {
+			assert.deepStrictEqual(render("**Why:** a\n  **How:** b", true), ["[Why:] a", "  [How:] b"]);
+			assert.deepStrictEqual(render("**Approach**  \n- item", true), ["[Approach]", "- item"]);
+			assert.deepStrictEqual(render("**One**  \n**Two**", true), ["[One]", "[Two]"]);
+		});
+
+		it("sets a label without the underline of a level 1 heading", () => {
+			const label = new Markdown("**Why:** a", 0, 0, defaultMarkdownTheme, undefined, { compactHeadings: true });
+			const line = label.render(20).lines[0] ?? "";
+			assert.ok(line.includes("\x1b[36m") && line.includes("\x1b[1m"), JSON.stringify(line));
+			assert.ok(!line.includes("\x1b[4m"), JSON.stringify(line));
+		});
+
+		it("leaves other bold text as it is", () => {
+			for (const text of [
+				"A **bold:** word",
+				"**Bold** starts a sentence",
+				"- **Label:** tight",
+				"- **Label:** loose\n\n- **Other:** item",
+				"> **Label:** quoted",
+			]) {
+				assert.deepStrictEqual(render(text, true), render(text, false), text);
+			}
+		});
+	});
+
 	describe("Strikethrough syntax", () => {
 		it("should render ~~text~~ as strikethrough", () => {
 			const markdown = new Markdown("Use ~~strikethrough~~ here", 0, 0, defaultMarkdownTheme);

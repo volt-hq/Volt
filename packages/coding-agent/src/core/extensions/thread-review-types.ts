@@ -1,4 +1,5 @@
 import type { MessagePort } from "node:worker_threads";
+import type { ToolExecutionMode } from "@hansjm10/volt-agent-core";
 import type { ModelThinkingLevel } from "@hansjm10/volt-ai";
 import type { ReviewEngineContext } from "../review-engine.ts";
 import type { ToolDefinition } from "./types.ts";
@@ -9,8 +10,8 @@ export interface ReviewModel {
 }
 export type ReviewTool = Pick<
 	ToolDefinition,
-	"name" | "label" | "description" | "parameters" | "promptSnippet" | "promptGuidelines" | "executionMode"
->;
+	"name" | "label" | "description" | "parameters" | "promptSnippet" | "promptGuidelines"
+> & { executionMode?: ToolExecutionMode };
 export interface ReviewStart {
 	kind: "review";
 	port: MessagePort;

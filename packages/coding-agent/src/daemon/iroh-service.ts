@@ -60,6 +60,7 @@ import {
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import {
 	IROH_REMOTE_ALPN,
+	isIrohRemoteHostHandshakeFailureOutcome,
 	isIrohRemoteHostStorageFullError,
 	isIrohRemoteRuntimeToolPolicyWithin,
 	normalizeIrohRemoteAllowTools,
@@ -83,6 +84,7 @@ import {
 	IROH_REMOTE_WORKSPACE_HAS_WORKTREES_ERROR,
 	type IrohRemoteHostStateManager,
 	isIrohRemoteWorkspaceHasWorktreesError,
+	isPlainIrohRemoteReconnect,
 } from "../core/remote/iroh/state-manager.ts";
 import {
 	getIrohRemoteWorkspaceAvailabilityStatus,
@@ -122,6 +124,7 @@ import { IrohConnectionSupervisor } from "./iroh-connection-supervisor.ts";
 import { createIrohEndpointTicket } from "./iroh-endpoint-ticket.ts";
 import { IrohLanDiscovery, type LanDiscoveryDependencies } from "./iroh-lan-discovery.ts";
 import {
+	classifyIrohHandshakeError,
 	formatIrohLoadError,
 	type IrohBoundEndpointLike,
 	type IrohConnectionLike,
@@ -3070,7 +3073,19 @@ class IrohDaemonService {
 			ReturnType<IrohRemoteResourceGuard["tryAcquireUnauthenticatedConnection"]>,
 			{ ok: true }
 		>;
+		// The relay's word for who is calling. No handshake has authenticated it, so
+		// the audit log must not name it as a clientNodeId.
+		let relayEndpointId: string | undefined;
 		try {
+			try {
+				// Accepting consumes the incoming, and its address with it.
+				const remoteAddr = await runLifecycleFencedPhysicalOperation(
+					() => incoming.remoteAddr?.(),
+					admission.signal,
+					(task) => this.trackNativeLifecycleTask(task),
+				);
+				if (remoteAddr?.kind === "relay") relayEndpointId = remoteAddr.endpointId;
+			} catch {}
 			try {
 				const accepting = await runLifecycleFencedPhysicalOperation(
 					() => incoming.accept(),
@@ -3088,7 +3103,11 @@ class IrohDaemonService {
 						type: "iroh_security_transport_rejected",
 						success: false,
 						error: "incoming transport handshake failed",
-						details: { phase: "transport_connect" },
+						details: {
+							phase: "transport_connect",
+							errorClass: classifyIrohHandshakeError(error),
+							...(relayEndpointId === undefined ? {} : { relayEndpointId }),
+						},
 					});
 				}
 				return;
@@ -3389,7 +3408,8 @@ class IrohDaemonService {
 			await this.writeTerminalHandshakeResponse(stream, handshake.response);
 			return;
 		}
-		this.clearStorageCapacityDegradation();
+		// A plain reconnect is accepted before its save, so it does not show that the disk takes writes again.
+		if (!isPlainIrohRemoteReconnect(handshake.authorization)) this.clearStorageCapacityDegradation();
 		if (!(await markAuthenticated())) {
 			await owner.close("handshake_timeout").catch(() => {});
 			return;
@@ -4124,7 +4144,8 @@ class IrohDaemonService {
 		// stringify to "[object Object]".
 		const message =
 			error instanceof Error ? error.message : typeof record.message === "string" ? record.message : String(error);
-		const outcome = typeof record.outcome === "string" ? record.outcome : undefined;
+		// A worker's session_exists answers a TUI's open; a phone waiting on that open knows no such outcome.
+		const outcome = isIrohRemoteHostHandshakeFailureOutcome(record.outcome) ? record.outcome : undefined;
 		const workspace = typeof record.workspace === "string" ? record.workspace : undefined;
 		const sessionId = typeof record.sessionId === "string" ? record.sessionId : undefined;
 		const retryAfterMs = typeof record.retryAfterMs === "number" ? record.retryAfterMs : undefined;
@@ -4132,7 +4153,7 @@ class IrohDaemonService {
 			stream,
 			createIrohRemoteHandshakeFailure(message, {
 				hostNodeId: this.hostNodeId,
-				...(outcome === undefined ? {} : { outcome: outcome as never }),
+				...(outcome === undefined ? {} : { outcome }),
 				...(workspace === undefined ? {} : { workspace }),
 				...(sessionId === undefined ? {} : { sessionId }),
 				...(retryAfterMs === undefined ? {} : { retryAfterMs }),

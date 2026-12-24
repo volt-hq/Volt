@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
-import type { AgentTool, AgentToolResult, ToolCallOrigin } from "@hansjm10/volt-agent-core";
+import {
+	type AgentTool,
+	type AgentToolResult,
+	type ToolCallOrigin,
+	toolExecutionMode,
+} from "@hansjm10/volt-agent-core";
 import {
 	type ImageContent,
 	type JsonObject,
@@ -73,7 +78,7 @@ export interface CodeModeDispatchHost {
 		parentToolCallId: string,
 		signal: AbortSignal,
 	): Promise<CallToolResult>;
-	/** Calls to the MCP server from scripts that may run at once, across the process. */
+	/** Calls to the MCP server that may run at once, across the process, from scripts or not. */
 	mcpServerLimit(server: string): number;
 }
 
@@ -233,7 +238,7 @@ export function createCodeModeCallHandler(
 		const schedule = async <T>(serverLimit: number, start: () => Promise<T>): Promise<T> => {
 			try {
 				return await scheduler.schedule(
-					schedulingClassFor(target, registered.tool.executionMode, serverLimit),
+					schedulingClassFor(target, toolExecutionMode(registered.tool, input), serverLimit),
 					() => {
 						started = true;
 						return start();

@@ -10,7 +10,6 @@ import type { ControlRelayFrame, ControlRelayOutcome, HostPromptRequest, HostRes
 import { VERSION } from "../../config.ts";
 import type { CodeHostLinkedPullRequest } from "../../core/code-host/types.ts";
 import type { ReviewFindingsChatRun, ReviewFindingsChatSlot } from "../../core/host/review-handoff.ts";
-import type { IrohRemoteHostHandshakeFailureOutcome } from "../../core/remote/iroh/protocol.ts";
 import type {
 	IrohRemotePushNotificationDeliveryStatus,
 	IrohRemotePushNotificationIntent,
@@ -52,6 +51,9 @@ export interface WorkerCloseEvent {
 	readonly reason: WorkerStopReason;
 	readonly force: boolean;
 }
+
+/** Why a conversation could not open, when the daemon tells it apart from other failures. */
+export type WorkerOpenFailureOutcome = NonNullable<Extract<ControlRequest, { type: "worker_open_failed" }>["outcome"]>;
 
 /** A relay the daemon offered the worker for a client of a conversation it hosts. */
 export type WorkerRelayOffer = Extract<ControlEvent, { type: "relay_offer" }>;
@@ -180,7 +182,7 @@ export class WorkerDaemonClient {
 	openFailed(
 		sessionId: string,
 		message: string,
-		outcome?: IrohRemoteHostHandshakeFailureOutcome,
+		outcome?: WorkerOpenFailureOutcome,
 		requiresProcess = false,
 	): Promise<ControlResponse> {
 		return this.request({

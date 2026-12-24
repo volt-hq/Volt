@@ -1,6 +1,6 @@
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import type { TestProject } from "vitest/node";
@@ -68,6 +68,15 @@ async function bundleTestCli(outdir: string): Promise<void> {
 	});
 }
 
+// Deleting a stored session starts the first `trash` on PATH. Give the tests one that refuses, so that none reaches
+// the user's Trash and all see the same outcome on every machine.
+async function installRefusingTrash(packageDir: string): Promise<void> {
+	const binDir = resolve(packageDir, "bin");
+	await mkdir(binDir);
+	await writeFile(resolve(binDir, "trash"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+	process.env.PATH = `${binDir}${delimiter}${process.env.PATH ?? ""}`;
+}
+
 export default async function setup(project: TestProject): Promise<() => Promise<void>> {
 	const agentDir = requireTestAgentDir(project);
 	const packageDir = requireTestPackageDir(project, agentDir);
@@ -84,6 +93,7 @@ export default async function setup(project: TestProject): Promise<() => Promise
 		await mkdir(dirname(packageDir), { recursive: true });
 		await mkdir(packageDir, { mode: 0o700 });
 		ownedDirs.push(packageDir);
+		await installRefusingTrash(packageDir);
 		await bundleTestCli(bundleDir);
 		project.onTestsRerun(() => bundleTestCli(bundleDir));
 	} catch (error) {

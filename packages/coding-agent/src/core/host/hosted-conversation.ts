@@ -23,6 +23,8 @@ import type { LiveState } from "./live-state.ts";
 import {
 	listSessionSummaries,
 	type SessionListingOptions,
+	type SessionPage,
+	type SessionPageRange,
 	summarizeOpenSession,
 	type WorkspaceSessionSummary,
 } from "./session-summaries.ts";
@@ -281,12 +283,15 @@ export class HostedConversation {
 	}
 
 	/**
-	 * The stored sessions of the conversation's workspace, or of every session
-	 * directory with `scope: "all"`, possibly searched, with this
+	 * A page of the stored sessions of the conversation's workspace, or of every
+	 * session directory with `scope: "all"`, possibly searched, with this
 	 * conversation's live summary.
 	 */
-	listSessions(options?: SessionListingOptions): Promise<WorkspaceSessionSummary[]> {
-		return listSessionSummaries(this.session, this.cwd, options);
+	listSessions(
+		range: SessionPageRange,
+		options?: SessionListingOptions,
+	): Promise<SessionPage<WorkspaceSessionSummary>> {
+		return listSessionSummaries(this.session, this.cwd, range, options);
 	}
 
 	/**

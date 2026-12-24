@@ -558,7 +558,7 @@ export function createRunCodeToolDefinition(
 			"Always give run_code a short description of what the script does; the user sees it as the call's title instead of the code.",
 		],
 		parameters: runCodeSchema,
-		// Sibling calls never run during a script, where a sibling MCP call would bypass the per-server limit.
+		// Sibling calls never run during a script.
 		executionMode: "sequential",
 		present: presentRunCode,
 		async execute(toolCallId, params, signal, onUpdate, _ctx, origin) {

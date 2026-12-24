@@ -52,6 +52,7 @@ import type { InputSource } from "../../extensions/types.ts";
 import type { ConversationHost } from "../../host/conversation-host.ts";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
 import type { ReviewFindingsChatService } from "../../host/review-handoff.ts";
+import type { SessionPage, SessionPageRange } from "../../host/session-summaries.ts";
 import type { HostClient } from "../../host/targets.ts";
 import type { PlanningState } from "../../planning.ts";
 import type { ReviewRunControls, ReviewTarget, ReviewWorkflowResult } from "../../review.ts";
@@ -191,8 +192,8 @@ export interface IntentWorkspaceServices {
 	/** Merge an open pull request of the source repository, as the account the host is signed in as. */
 	mergePullRequest?(request: PullRequestMergeRequest): Promise<PullRequestMergeResponse>;
 	uploadDeviceLogs?(request: { fileName?: string; content: string }): Promise<{ path: string; byteCount: number }>;
-	/** The workspace's sessions, newest first, as the host lists them to its remote clients. */
-	listSessions?(): Promise<Static<typeof RpcSessionListItemSchema>[]>;
+	/** A page of the workspace's sessions, newest first, as the host lists them to its remote clients. */
+	listSessions?(range: SessionPageRange): Promise<SessionPage<Static<typeof RpcSessionListItemSchema>>>;
 	/** Whether the workspace owns the stored session `sessionId`: one its remote clients' `sessions` query lists. */
 	ownsSession?(sessionId: string): Promise<boolean>;
 }

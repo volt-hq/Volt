@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { CallToolResult, GetPromptResult, ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { omitUndefined } from "../../utils/json.ts";
 import { CODE_MODE_MCP_RESULT_SHAPE } from "../code-mode/bindings.ts";
+import { CodeModeCallScheduler } from "../code-mode/scheduler.ts";
 import { oneLine } from "../tools/present-utils.ts";
 import type { McpAuditLogger } from "./audit.ts";
 import {
@@ -457,9 +458,21 @@ export class McpManager {
 		return server?.enabled === true && serverTrustsResourceReads(server);
 	}
 
-	/** Calls from code mode scripts to the server that may run at once, across the process. */
+	/** Tool calls and resource and prompt requests of the server that may run at once, across the process. */
 	getMaxConcurrentCalls(serverId: string): number {
 		return this.findServerConfig(serverId)?.maxConcurrentCalls ?? DEFAULT_MCP_MAX_CONCURRENT_CALLS;
+	}
+
+	/**
+	 * Runs a request to the server once fewer than its limit run in the process, scripts' calls included. A request
+	 * cancelled while it waits is never sent. `callToolRaw` and `runToolCall` take no slot: a script's call already
+	 * holds one when it gets there, and with a limit of 1 would wait for itself.
+	 */
+	private withServerSlot<T>(serverId: string, run: () => Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+		// Scripts' calls are counted under the configured id, however this caller spelled it.
+		const server = this.findServerConfig(serverId)?.id ?? serverId;
+		const limit = this.getMaxConcurrentCalls(serverId);
+		return new CodeModeCallScheduler().schedule({ kind: "server", server, limit }, run, signal);
 	}
 
 	isTrustedToolRead(serverId: string, toolName: string): boolean {
@@ -1024,7 +1037,11 @@ export class McpManager {
 		if (this.config.settings.resources === "disabled") {
 			throw new Error("MCP resources are disabled by config");
 		}
-		const result = await this.getSupervisor(serverId).listResources(cursor, signal);
+		const result = await this.withServerSlot(
+			serverId,
+			() => this.getSupervisor(serverId).listResources(cursor, signal),
+			signal,
+		);
 		return omitUndefined({
 			action: "list_resources" as const,
 			server: serverId,
@@ -1053,7 +1070,11 @@ export class McpManager {
 		}
 		const startedAt = Date.now();
 		try {
-			const result = await this.getSupervisor(serverId).readResource(uri, signal);
+			const result = await this.withServerSlot(
+				serverId,
+				() => this.getSupervisor(serverId).readResource(uri, signal),
+				signal,
+			);
 			const text = readResourceResultToText(result);
 			const shaped = this.outputStore.shapeOutput(text);
 			await this.writeAudit({
@@ -1091,7 +1112,11 @@ export class McpManager {
 		if (this.config.settings.prompts === "disabled") {
 			throw new Error("MCP prompts are disabled by config");
 		}
-		const result = await this.getSupervisor(serverId).listPrompts(cursor, signal);
+		const result = await this.withServerSlot(
+			serverId,
+			() => this.getSupervisor(serverId).listPrompts(cursor, signal),
+			signal,
+		);
 		return omitUndefined({
 			action: "list_prompts" as const,
 			server: serverId,
@@ -1124,7 +1149,11 @@ export class McpManager {
 		const args = parseArguments(input);
 		const startedAt = Date.now();
 		try {
-			const result = await this.getSupervisor(serverId).getPrompt(name, args, signal);
+			const result = await this.withServerSlot(
+				serverId,
+				() => this.getSupervisor(serverId).getPrompt(name, args, signal),
+				signal,
+			);
 			const text = getPromptResultToText(result);
 			const shaped = this.outputStore.shapeOutput(text);
 			await this.writeAudit({
@@ -1209,8 +1238,13 @@ export class McpManager {
 		const serverId = requireString(input.server, "server");
 		const toolName = requireString(input.tool, "tool");
 		const args = parseArguments(input);
-		const { result, risk, shaped } = await this.runToolCall(serverId, toolName, args, context, signal, (text, raw) =>
-			this.outputStore.shapeOutput(text, raw.structuredContent),
+		const { result, risk, shaped } = await this.withServerSlot(
+			serverId,
+			() =>
+				this.runToolCall(serverId, toolName, args, context, signal, (text, raw) =>
+					this.outputStore.shapeOutput(text, raw.structuredContent),
+				),
+			signal,
 		);
 		context.onCallResult?.(result);
 		return {
@@ -1301,10 +1335,13 @@ export class McpManager {
 			throw new McpToolUnavailableError(`MCP tool is not an effectively trusted read: ${serverId}.${toolName}`);
 		}
 		const callId = makeCallId();
+		// Left out when unset: session events admit no undefined property.
+		const madeBy = context.toolCallId === undefined ? {} : { toolCallId: context.toolCallId };
 		const startedAt = Date.now();
 		let status: McpRecentCallStatus = "completed";
 		this.emit({
 			type: "mcp_call_start",
+			...madeBy,
 			call: {
 				id: callId,
 				timestamp: new Date(startedAt).toISOString(),
@@ -1324,6 +1361,7 @@ export class McpManager {
 			const result = await supervisor.callTool(toolName, args, signal, (progress) =>
 				this.emit({
 					type: "mcp_call_update",
+					...madeBy,
 					call: { id: callId, server: serverId, tool: toolName },
 					progress,
 				}),
@@ -1346,6 +1384,7 @@ export class McpManager {
 			supervisor.recordCall(recent);
 			this.emit({
 				type: "mcp_call_end",
+				...madeBy,
 				call: recent,
 				...(shaped?.cache ? { cacheId: shaped.cache.id } : {}),
 			});
@@ -1376,7 +1415,7 @@ export class McpManager {
 				durationMs,
 			};
 			supervisor.recordCall(recent);
-			this.emit({ type: "mcp_call_end", call: recent });
+			this.emit({ type: "mcp_call_end", ...madeBy, call: recent });
 			await this.writeAudit({
 				callerSurface: context.surface,
 				...parentOf(context),

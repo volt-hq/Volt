@@ -34,8 +34,7 @@ export function createMcpDirectToolDefinitions(manager: McpManager): ToolDefinit
 		],
 		parameters: schemaForCandidate(candidate),
 		present: presentMcpTool({ server: candidate.server, tool: candidate.tool.name }),
-		executionMode: "sequential",
-		async execute(_toolCallId, params, signal) {
+		async execute(toolCallId, params, signal) {
 			const target = { server: candidate.server, tool: candidate.tool.name };
 			const called = { ...target, metadataHash: candidate.metadataHash };
 			let result: McpGatewayCallResult;
@@ -46,6 +45,7 @@ export function createMcpDirectToolDefinitions(manager: McpManager): ToolDefinit
 					{
 						surface: "model",
 						caller: "model",
+						toolCallId,
 						onCallResult: (raw) => {
 							label = callResultLabel(raw);
 						},
