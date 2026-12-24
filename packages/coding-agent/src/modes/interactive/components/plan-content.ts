@@ -304,6 +304,17 @@ export function appendPlanItemLines(
 }
 
 /**
+ * The item an executing plan is on, as the one line a plan view's header keeps
+ * in sight while its body scrolls; no line for a plan that is not executing.
+ */
+export function renderPlanCurrentStep(plan: PlanState | null, width: number): string[] {
+	const lines: string[] = [];
+	const position = plan?.phase === "active" ? getPlanExecutionPosition(plan) : undefined;
+	if (position) appendPlanItemLines(lines, position.current, width, { singleLine: true });
+	return lines;
+}
+
+/**
  * A plan's outcomes as single item lines, with the cards' task counts. `steps`
  * are consecutive outcomes of the plan, the first at position `start` (0 by default).
  */
@@ -353,20 +364,35 @@ export class PlanSummaryView {
 	}
 }
 
+/** Whether a plan in `phase` is still being decided on: its summary leads its body, where an approved plan's checklist does. */
+function isPlanUnderReview(phase: PlanPhase): boolean {
+	return phase === "draft" || phase === "ready";
+}
+
+/** Whether a view that showed `previous` starts at the top for `next`: another plan, or the same one with its body reordered. */
+export function planBodyRestarts(previous: PlanState | null, next: PlanState | null): boolean {
+	if (previous?.id !== next?.id) return true;
+	return previous !== null && next !== null && isPlanUnderReview(previous.phase) !== isPlanUnderReview(next.phase);
+}
+
 /**
- * A plan's body, as the plan pane and Plan Details show it: its title and
- * summary, where an execution session runs it, then its checklist under the
- * cards' heading. A draft or ready plan shows every group; execution opens
- * only the group it is on.
+ * A plan's body, as the plan pane and Plan Details show it: its title, where
+ * an execution session runs it, then its summary and its checklist under the
+ * cards' heading. The summary leads while the plan is a draft or ready, and
+ * the checklist once it is approved. A draft or ready plan shows every group;
+ * execution opens only the group it is on.
  */
 export function renderPlanBody(plan: PlanState, width: number, summaryView: PlanSummaryView): string[] {
 	if (width <= 0) return [];
 	const lines: string[] = [];
 	appendWrappedPlanLine(lines, "", theme.bold(theme.fg("text", plan.title ?? "Untitled plan")), width);
-	if (plan.summary) {
+	const appendSummary = (): void => {
+		if (!plan.summary) return;
 		lines.push("");
 		for (const line of summaryView.render(plan.summary, width)) lines.push(line);
-	}
+	};
+	const underReview = isPlanUnderReview(plan.phase);
+	if (underReview) appendSummary();
 	if (plan.phase === "handed_off" && plan.execution) {
 		lines.push("");
 		appendWrappedPlanLine(
@@ -377,6 +403,13 @@ export function renderPlanBody(plan: PlanState, width: number, summaryView: Plan
 		);
 	}
 	lines.push("");
+	appendPlanChecklist(lines, plan, width);
+	if (!underReview) appendSummary();
+	return lines;
+}
+
+/** A plan's checklist under the cards' heading. */
+function appendPlanChecklist(lines: string[], plan: PlanState, width: number): void {
 	const progress = getPlanProgress(plan);
 	const started = getPlanLeafSteps(plan).some((leaf) => leaf.status !== "pending");
 	lines.push(
@@ -391,7 +424,7 @@ export function renderPlanBody(plan: PlanState, width: number, summaryView: Plan
 	);
 	if (plan.steps.length === 0) {
 		lines.push(truncateToWidth(theme.fg("muted", "No steps yet"), width, ""));
-		return lines;
+		return;
 	}
 	const current =
 		plan.phase === "active"
@@ -406,8 +439,7 @@ export function renderPlanBody(plan: PlanState, width: number, summaryView: Plan
 			numberWidth,
 			...(aside === undefined ? {} : { aside }),
 		});
-		const open =
-			step.substeps !== undefined && (plan.phase === "draft" || plan.phase === "ready" || current === step);
+		const open = step.substeps !== undefined && (isPlanUnderReview(plan.phase) || current === step);
 		if (!open) continue;
 		const substepNumberWidth = `${number}.${step.substeps!.length}`.length;
 		for (const [subindex, substep] of step.substeps!.entries()) {
@@ -417,5 +449,4 @@ export function renderPlanBody(plan: PlanState, width: number, summaryView: Plan
 			});
 		}
 	}
-	return lines;
 }

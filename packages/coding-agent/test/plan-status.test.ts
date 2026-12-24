@@ -373,6 +373,85 @@ describe("Plan TUI components", () => {
 		expect(plain(details.render(80).lines)).not.toContain("Edited in place");
 	});
 
+	it("leads with the checklist once a plan is approved, from the top when that reorders it", () => {
+		initTheme("dark");
+		const ready = readyPlan(40);
+		const order = (plan: PlanState): boolean => {
+			const text = plain(createDetails(plan, 80).render(80).lines);
+			expect(text).toContain("Keep planning durable");
+			return text.indexOf("Checklist ·") < text.indexOf("Keep planning durable");
+		};
+		const active: PlanState = { ...ready, phase: "active" };
+		expect([ready, { ...ready, phase: "draft" as const }].map(order)).toEqual([false, false]);
+		expect([active, finishedPlan("completed", 40), finishedPlan("handed_off", 40)].map(order)).toEqual([
+			true,
+			true,
+			true,
+		]);
+
+		const details = createDetails(ready, 24);
+		const rows = (): string | undefined => /rows (\d+)–/.exec(plain(details.render(80).lines))?.[1];
+		const scroll = (): void => {
+			details.render(80);
+			details.handleInput("\u001b[B");
+			expect(rows()).toBe("2");
+		};
+		scroll();
+		details.setPlan(active);
+		expect(rows()).toBe("1");
+		scroll();
+		details.setPlan({ ...active, revision: 5 });
+		expect(rows()).toBe("2");
+		details.setPlan(finishedPlan("completed", 40));
+		expect(rows()).toBe("2");
+		details.setPlan({ ...ready, phase: "draft" });
+		expect(rows()).toBe("1");
+	});
+
+	it("keeps an executing plan's current step above the scrolling body where there is a row for it", async () => {
+		initTheme("dark");
+		const active: PlanState = { ...readyPlan(40), phase: "active" };
+		active.steps[4]!.text = "Render `renderPlanBody()` and `appendPlanItemLines()` in every single plan view";
+		const details = createDetails(active, 24);
+		const headerRow = (width = 80): string => plain(details.render(width).lines).split("\n")[2]!.trimEnd();
+		for (const width of [48, 72, 120]) {
+			for (const line of details.render(width).lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			expect(headerRow(width)).toMatch(/^ ● 5 Render renderPlanBody\(\) and /);
+		}
+		details.handleInput("\u001b[6~");
+		expect(headerRow()).toMatch(/^ ● 5 Render/);
+		for (const plan of [readyPlan(40), finishedPlan("completed", 40), finishedPlan("handed_off", 40)]) {
+			details.setPlan(plan);
+			expect(headerRow()).toBe("");
+		}
+
+		// The view is as tall with the step as without it, down to its shortest, which leaves the step out.
+		const paused: PlanState = { ...active, phase: "draft" };
+		for (const rows of [30, 24, 15, 14, 8]) {
+			const lines = createDetails(active, rows).render(80).lines;
+			expect(lines).toHaveLength(createDetails(paused, rows).render(80).lines.length);
+			expect(plain(lines).includes(" ● 5 Render")).toBe(rows >= 15);
+		}
+
+		const terminal = new VirtualTerminal(80, 16);
+		const fullscreen = createDetails(active, 16);
+		fullscreen.setFullscreenActive(true);
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		tui.addChild(fullscreen);
+		tui.setLayoutRoot(fullscreen.getFullscreenLayout());
+		tui.setFocus(fullscreen);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			terminal.sendInput("\u001b[6~");
+			await terminal.waitForRender();
+			expect(terminal.getViewport()[1]).toMatch(/rows (?!1–)\d+–/);
+			expect(terminal.getViewport()[2]).toMatch(/^ ● 5 Render/);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+	});
+
 	it("recolors the summary when the theme changes in fullscreen or while the view is hidden", async () => {
 		initTheme("dark");
 		const terminal = new VirtualTerminal(80, 24);
