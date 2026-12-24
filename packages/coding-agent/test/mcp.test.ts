@@ -2038,6 +2038,65 @@ describe("MCP support", () => {
 		await manager.dispose();
 	});
 
+	it("names the gateway or direct tool call on the events of its server call, and no call on those of others", async () => {
+		const tempDir = makeTempDir();
+		tempDirs.push(tempDir);
+		const config = createTestConfig(tempDir, { directTools: ["read_note"] });
+		const connection = await createFakeFactory("unused").connect(config.servers.fake, {});
+		connection.callTool = async (params, options) => {
+			options.onProgress?.({ progress: 1, total: 2, message: "halfway" });
+			if (params.arguments?.fail === true) throw new Error("server failed");
+			return { content: [{ type: "text", text: "note" }] };
+		};
+		const manager = new McpManager({
+			config,
+			clientFactory: { connect: async () => connection },
+			metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+			outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024, maxOutputLines: 100 }),
+		});
+		await manager.connectServer("fake");
+		const gateway = createMcpTool({ manager });
+		const direct = wrapToolDefinition(createMcpDirectToolDefinitions(manager)[0]);
+		const target = { server: "fake", tool: "read_note" };
+		const script: McpGatewayExecutionContext = { surface: "model", caller: "model", parentToolCallId: "run-1" };
+		const events: McpManagerEvent[] = [];
+		manager.subscribe((event) => events.push(event));
+
+		for (const fail of [false, true]) {
+			const args = { fail };
+			for (const { toolCallId, call } of [
+				{
+					toolCallId: "gateway-1",
+					call: () => gateway.execute("gateway-1", { action: "call", ...target, arguments: args }),
+				},
+				{ toolCallId: "direct-1", call: () => direct.execute("direct-1", args) },
+				{ call: () => manager.callToolRaw(target.server, target.tool, args, script) },
+				{ call: () => manager.callTool({ action: "call", ...target, arguments: args }, createGatewayContext()) },
+			]) {
+				events.length = 0;
+				// The tools return a failure as their result; the manager's own callers get it thrown.
+				if (fail && toolCallId === undefined) await expect(call()).rejects.toThrow("server failed");
+				else await call();
+				expect(events).toMatchObject([
+					{ type: "mcp_call_start", call: { ...target, status: "started" } },
+					{ type: "mcp_call_update", call: target, progress: { message: "halfway" } },
+					{ type: "mcp_call_end", call: { ...target, status: fail ? "failed" : "completed" } },
+				]);
+				for (const event of events) {
+					if (toolCallId === undefined) expect(event).not.toHaveProperty("toolCallId");
+					else expect(event).toHaveProperty("toolCallId", toolCallId);
+					expect(event).not.toHaveProperty("call.toolCallId");
+					expectJsonData(event, `${event.type} event`);
+				}
+			}
+		}
+		// The record of recent calls, which phones receive, stays as it is.
+		const { recentCalls } = manager.getServer("fake");
+		expect(recentCalls).toHaveLength(8);
+		for (const recent of recentCalls) expect(recent).not.toHaveProperty("toolCallId");
+		await manager.dispose();
+	});
+
 	it("tells a server whose tools could not be loaded from one that has none", async () => {
 		const args = { action: "list_tools", server: "fake" } as const;
 		const list = async (clientFactory: McpClientFactory) => {

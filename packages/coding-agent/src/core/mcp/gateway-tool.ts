@@ -138,7 +138,7 @@ export function createMcpToolDefinition(
 		parameters: mcpGatewaySchema,
 		present: presentMcp,
 		executionMode: "sequential",
-		async execute(_toolCallId, params, signal) {
+		async execute(toolCallId, params, signal) {
 			if (signal?.aborted) {
 				throw new Error("Operation aborted");
 			}
@@ -149,6 +149,7 @@ export function createMcpToolDefinition(
 					params as McpGatewayInput,
 					{
 						...createExecutionContext(options),
+						toolCallId,
 						onCallResult: (raw) => {
 							label = callResultLabel(raw);
 						},
