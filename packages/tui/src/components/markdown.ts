@@ -102,6 +102,23 @@ interface RenderedBlock {
 	readonly type: string;
 	readonly nextType: string | undefined;
 	readonly lines: readonly string[];
+	/** How many of the first lines stay as they are while the block, the last one, grows: only code has any. */
+	readonly settledLines: number;
+}
+
+/**
+ * A last line that may still join its block to those before: `3` after a list becomes its next item with a `.`, and a
+ * `#`, `***`, or half a table delimiter row under a paragraph becomes its text with another character.
+ */
+const JOINING_LINE_REGEX = /(?:^|\n)[ \d#*_|:.)+-]*$/;
+
+/**
+ * Whether an `===` line further down can make one heading of the block and those next to it, when no blank line parts
+ * them: of text, rules, and HTML, and of a list that starts with a bare marker.
+ */
+function canJoinHeading(token: Token | undefined): boolean {
+	if (token?.type === "list") return /^ *\S+(?:\n|$)/.test(token.raw);
+	return token?.type === "paragraph" || token?.type === "hr" || token?.type === "html";
 }
 
 function findRenderedBlock(
@@ -125,6 +142,7 @@ export class Markdown implements Component {
 	private cachedText: string | undefined;
 	private cachedWidth: number | undefined;
 	private cachedLines: string[] | undefined;
+	private cachedSettledLines = 0;
 	/**
 	 * The blocks of the last render by their source text. A streamed message grows at its end, so
 	 * the next render reuses every block whose source, following block type, and context are unchanged.
@@ -155,6 +173,7 @@ export class Markdown implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.cachedSettledLines = 0;
 	}
 
 	/** Forget everything rendered: the theme or the default style may render differently now. */
@@ -162,8 +181,19 @@ export class Markdown implements Component {
 		this.cachedText = undefined;
 		this.cachedWidth = undefined;
 		this.cachedLines = undefined;
+		this.cachedSettledLines = 0;
 		this.renderedBlocks = undefined;
 		this.renderedBlocksContext = undefined;
+	}
+
+	/**
+	 * How many of the first lines of `render(width)` stay as they are when text is added at the end: every block
+	 * before the last one, and of a code block at the end all but its last code line and its closing line. A link
+	 * definition that arrives later can still change them.
+	 */
+	settledLines(width: number): number {
+		this.render(width);
+		return this.cachedSettledLines;
 	}
 
 	render(width: number): RenderFrame {
@@ -182,6 +212,7 @@ export class Markdown implements Component {
 			this.cachedText = this.text;
 			this.cachedWidth = width;
 			this.cachedLines = result;
+			this.cachedSettledLines = 0;
 			return createRenderFrame(result);
 		}
 
@@ -198,6 +229,15 @@ export class Markdown implements Component {
 		const blocks = new Map<string, RenderedBlock[]>();
 		const bgFn = this.defaultTextStyle?.bgColor;
 		const contentLines: string[] = [];
+		/**
+		 * The last block, blank lines aside, and where in `contentLines` it starts. Blocks that can still become one
+		 * heading count as one.
+		 */
+		let lastBlock: RenderedBlock | undefined;
+		let lastStart = 0;
+		/** Where the blocks since the last blank line start, and those since the one before it. */
+		let runStart = 0;
+		let previousRunStart = 0;
 
 		for (let i = 0; i < tokens.length; i++) {
 			const token = tokens[i];
@@ -208,11 +248,20 @@ export class Markdown implements Component {
 				block = findRenderedBlock(previousBlocks, token, nextType) ?? {
 					type: token.type,
 					nextType,
-					lines: this.renderBlock(token, contentWidth, width, nextType),
+					...this.renderBlock(token, contentWidth, width, nextType),
 				};
 				const sameSource = blocks.get(token.raw);
 				if (sameSource) sameSource.push(block);
 				else blocks.set(token.raw, [block]);
+			}
+			if (token.type !== "space") {
+				lastBlock = block;
+				const above = tokens[i - 1];
+				if (above === undefined || above.type === "space") {
+					previousRunStart = runStart;
+					runStart = contentLines.length;
+				}
+				if (!canJoinHeading(token) || !canJoinHeading(above)) lastStart = contentLines.length;
 			}
 			for (const line of block.lines) {
 				contentLines.push(line);
@@ -237,16 +286,30 @@ export class Markdown implements Component {
 		this.cachedText = this.text;
 		this.cachedWidth = width;
 		this.cachedLines = result;
+		const joining = lastBlock?.type !== "code" && JOINING_LINE_REGEX.test(normalizedText);
+		this.cachedSettledLines =
+			emptyLines.length + (joining ? previousRunStart : lastStart + (lastBlock?.settledLines ?? 0));
 
 		return createRenderFrame(result.length > 0 ? result : [""]);
 	}
 
 	/** One top-level block as finished output lines: styled, wrapped, and padded to `width`. */
-	private renderBlock(token: Token, contentWidth: number, width: number, nextTokenType?: string): string[] {
+	private renderBlock(
+		token: Token,
+		contentWidth: number,
+		width: number,
+		nextTokenType?: string,
+	): Pick<RenderedBlock, "lines" | "settledLines"> {
 		// Wrap lines (NO padding, NO background yet)
 		const wrappedLines: string[] = [];
 		const sectionLabels = this.options.compactHeadings === true;
-		for (const line of this.renderToken(token, contentWidth, nextTokenType, undefined, sectionLabels)) {
+		const blockLines = this.renderToken(token, contentWidth, nextTokenType, undefined, sectionLabels);
+		// Code at the end of the text: its last code line stands above the closing line. The language on the opening
+		// line can still grow until that line ends.
+		const lastCodeLine = token.type === "code" && token.raw.includes("\n") ? blockLines.length - 2 : 0;
+		let settledLines = 0;
+		for (const [index, line] of blockLines.entries()) {
+			if (index === lastCodeLine) settledLines = wrappedLines.length;
 			if (isImageLine(line)) {
 				wrappedLines.push(line);
 			} else {
@@ -279,7 +342,7 @@ export class Markdown implements Component {
 				contentLines.push(lineWithMargins + " ".repeat(paddingNeeded));
 			}
 		}
-		return contentLines;
+		return { lines: contentLines, settledLines };
 	}
 
 	/**

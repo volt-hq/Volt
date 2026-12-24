@@ -827,8 +827,15 @@ export class TranscriptView {
 		// While a turn holds the conversation, the command's entry commits after the turn's.
 		const inTranscript = this.store.phase?.operation !== "turn";
 		// A running command has no entry to stand for yet: its row is new to the list until `appendShell` identifies it.
-		if (inTranscript) this.container.addChild(component, { final: () => !component.running });
-		else this.host.pendingShellRows.addChild(component);
+		// An ended one waits for its entry, which draws it again, and only then is final. While a turn holds the
+		// conversation, the entry commits after the turn's: the row is final as it ended, and commits whole.
+		if (inTranscript) {
+			this.container.addChild(component, {
+				final: () =>
+					!component.running &&
+					(this.store.phase?.operation === "turn" || !this.shellRows.some((row) => row.component === component)),
+			});
+		} else this.host.pendingShellRows.addChild(component);
 		const row: ShellRow = { command: value.command, component, inTranscript, value };
 		this.shellRows.push(row);
 		this.liveShell = row;
@@ -923,6 +930,7 @@ export class TranscriptView {
 				this.add(component, {
 					key: `${this.log}:stream:${assistant.message.timestamp}`,
 					final: () => this.streaming?.component !== component,
+					settled: (width) => component.settledLines(width),
 				});
 				const coalescer = new StreamingRenderCoalescer<DeepReadonly<AssistantMessage>>((message) => {
 					component.updateContent(message);

@@ -97,6 +97,21 @@ export class AssistantMessageComponent extends Container {
 		});
 	}
 
+	/**
+	 * How many of the first lines of `render(width)` stay as they are while the message streams on: every part before
+	 * the last one, and what the last one settled itself.
+	 */
+	settledLines(width: number): number {
+		if (this.contentDirty) {
+			this.rebuildContent();
+		}
+		const parts = this.contentContainer.children;
+		const last = parts.at(-1);
+		let settled = last instanceof Markdown ? last.settledLines(width) : 0;
+		for (const part of parts.slice(0, -1)) settled += part.render(width).lines.length;
+		return settled;
+	}
+
 	updateContent(message: DeepReadonly<AssistantMessage>): void {
 		this.lastMessage = message;
 		this.contentDirty = true;

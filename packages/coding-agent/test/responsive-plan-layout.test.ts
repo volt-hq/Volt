@@ -1,3 +1,4 @@
+import type { AssistantMessage } from "@hansjm10/volt-ai";
 import {
 	type Component,
 	concatRenderFrames,
@@ -17,7 +18,8 @@ import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanningState, PlanState } from "../src/core/planning.ts";
 import { initTheme, theme } from "../src/core/theme/runtime.ts";
-import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
+import { type TranscriptRowOptions, TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
+import { AssistantMessageComponent } from "../src/modes/interactive/components/assistant-message.ts";
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsAction } from "../src/modes/interactive/components/plan-status.ts";
 import { ResponsivePlanLayoutComponent } from "../src/modes/interactive/components/responsive-plan-layout.ts";
@@ -147,7 +149,8 @@ function createLayout(options: {
 	columns: number;
 	rows: number;
 	planning?: PlanningState;
-	transcript?: LinesComponent;
+	transcript?: Component;
+	transcriptOptions?: TranscriptRowOptions;
 	header?: Component;
 	above?: LinesComponent[];
 	compact?: LinesComponent[];
@@ -161,7 +164,7 @@ function createLayout(options: {
 	const planning = options.planning ?? { mode: "build", plan: plan() };
 	const transcript = options.transcript ?? new LinesComponent(["conversation"]);
 	const transcriptRows = new TranscriptRows(options.header ?? new LinesComponent([]));
-	transcriptRows.addChild(transcript);
+	transcriptRows.addChild(transcript, options.transcriptOptions);
 	const inspector = new PlanInspectorComponent({
 		planning,
 		onAction: (action) => options.actions?.push(action),
@@ -799,6 +802,69 @@ describe("ResponsivePlanLayoutComponent", () => {
 			expect(tui.fullRedraws).toBe(initialFullRedraws);
 			const streamed = terminal.getScrollBuffer().filter((line) => /^(assistant chunk|continued|ended)/.test(line));
 			expect(streamed.map((line) => line.trimEnd())).toEqual(["assistant chunk", "continued", "ended"]);
+		} finally {
+			tui.stop();
+		}
+	});
+
+	it("keeps all of a streaming message under the plan panel when the controls leave it one row or none", async () => {
+		const columns = 129;
+		const rows = 24;
+		const words = Array.from({ length: 200 }, (_, index) => `word-${index + 1}`).join(" ");
+		const code = Array.from({ length: 30 }, (_, index) => `code ${index + 1}`).join("\n");
+		const text = `${words}\n\n\`\`\`\n${code}\n\`\`\`\n\n| a |\n| - |\n| wide |\n| wider cell |\n\n${words}`;
+		const message = (length: number): AssistantMessage => ({
+			role: "assistant",
+			content: [{ type: "text", text: text.slice(0, length) }],
+			api: "test-api",
+			provider: "test-provider",
+			model: "test-model",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 0,
+		});
+		const plain = (lines: readonly string[]): string[] => lines.map((line) => stripAnsi(line).trimEnd());
+		const streaming = new AssistantMessageComponent();
+		let ended = false;
+		const above = new LinesComponent([]);
+		const { layout } = createLayout({
+			columns,
+			rows,
+			planning: { mode: "build", plan: longPlan() },
+			transcript: streaming,
+			transcriptOptions: { final: () => ended, settled: (width) => streaming.settledLines(width) },
+			above: [above],
+		});
+		const terminal = new VirtualTerminal(columns, rows);
+		const tui = new TuiMainScreen(terminal);
+		tui.setScrollback(layout);
+		tui.addChild(layout);
+		tui.start();
+		try {
+			// The panel keeps its 8 rows: beside it, the editor, and the footer, the transcript has 14, 1, or 0.
+			const controls = [0, 13, 14, 14, 13, 0];
+			for (let step = 0, length = 0; !ended; step++) {
+				length += 40;
+				ended = length >= text.length;
+				streaming.updateContent(message(length));
+				above.lines = Array.from({ length: ended ? 0 : controls[step % controls.length]! }, () => "CONTROL");
+				const shown = layout.render(columns).lines;
+				expect(shown.length).toBeLessThanOrEqual(rows);
+				expect(panelRows(shown)).toHaveLength(8);
+				tui.requestRender();
+				await terminal.waitForRender();
+			}
+			const buffer = plain(terminal.getScrollBuffer());
+			const panel = buffer.findIndex((line) => line.startsWith(" ◆ PLAN"));
+			const fresh = new AssistantMessageComponent(message(text.length)).render(columns).lines;
+			expect(buffer.slice(0, panel)).toEqual(plain(fresh));
 		} finally {
 			tui.stop();
 		}
