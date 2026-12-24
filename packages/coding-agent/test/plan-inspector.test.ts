@@ -1,5 +1,5 @@
 import { setKeybindings, visibleWidth } from "@hansjm10/volt-tui";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanningState, PlanPhase, PlanState } from "../src/core/planning.ts";
 import { initTheme } from "../src/core/theme/runtime.ts";
@@ -64,14 +64,10 @@ beforeAll(() => {
 	setKeybindings(new KeybindingsManager());
 });
 
-afterEach(() => {
-	vi.unstubAllEnvs();
-});
-
 describe("PlanInspectorComponent", () => {
 	it("renders Plan mode before its first draft from PlanningState", () => {
 		const output = text(createInspector({ mode: "plan", plan: null }));
-		expect(output.split("\n")[0]).toMatch(/^ (◆ )?PLAN +/);
+		expect(output.split("\n")[0]).toMatch(/^ ◆ PLAN +/);
 		expect(output).not.toContain("DRAFT");
 		expect(output).toContain("No plan yet");
 		expect(output.replace(/\s+/g, " ")).toContain("initial research orientation");
@@ -83,8 +79,8 @@ describe("PlanInspectorComponent", () => {
 			expect(output).toContain(`${phase} lifecycle title`);
 			expect(output).toContain(`Canonical ${phase} lifecycle summary`);
 			// Items read as the cards draw them: glyph, checklist number, text; notes below.
-			expect(output).toMatch(/^ (\[x\]|✓) 1 Lifecycle step 1$/m);
-			expect(output).toMatch(/^ {5,}(->|↳) Observed verification note$/m);
+			expect(output).toMatch(/^ ✓ 1 Lifecycle step 1$/m);
+			expect(output).toMatch(/^ {5,}↳ Observed verification note$/m);
 			expect(output).not.toContain("Elapsed");
 			expect(output).not.toContain("Pause");
 			expect(output).not.toContain("Maximize");
@@ -103,7 +99,7 @@ describe("PlanInspectorComponent", () => {
 		const output = lines.map(stripAnsi).join("\n");
 		// Focused, the header says how to leave; the progress bar and the cards' heading carry progress.
 		expect(output.split("\n")[0]).toMatch(/escape back$/);
-		expect(output.split("\n")[1]).toMatch(/^ (#|█)+(-|░)+ 1\/3/);
+		expect(output.split("\n")[1]).toMatch(/^ █+░+ 1\/3/);
 		expect(output).toContain("Checklist · 1/3 complete");
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(48);
 	});
@@ -296,14 +292,10 @@ describe("PlanInspectorComponent", () => {
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(60);
 		const output = lines.map(stripAnsi).join("\n");
 		expect(output).not.toContain("FINISHED_DETAIL");
-		expect(output).toMatch(/^ (\[x\]|✓) 1 Parse config\n {5,}(->|↳) Verified$/m);
+		expect(output).toMatch(/^ ✓ 1 Parse config\n {5,}↳ Verified$/m);
 		// Each detail starts under its item's text and wraps there.
-		expect(output).toMatch(
-			/^( +)(\[>\]|●) 2 (Fetch client) {2}0\/1 task\n {5,}Retries are bounded and observable\.$/m,
-		);
-		const leaf = /^( +(?:\[>\]|●) 2\.1 )Retry transient errors\n( +)Retry idempotent requests .*\n( +)\S/m.exec(
-			output,
-		);
+		expect(output).toMatch(/^( +)● 2 (Fetch client) {2}0\/1 task\n {5,}Retries are bounded and observable\.$/m);
+		const leaf = /^( +● 2\.1 )Retry transient errors\n( +)Retry idempotent requests .*\n( +)\S/m.exec(output);
 		expect(leaf?.[2]).toHaveLength(leaf?.[1]?.length ?? -1);
 		expect(leaf?.[3]).toBe(leaf?.[2]);
 		expect(output.replace(/\s+/g, " ")).toContain("capped backoff; the fetch tests cover each status.");
@@ -415,13 +407,5 @@ describe("PlanInspectorComponent", () => {
 		} finally {
 			setKeybindings(new KeybindingsManager());
 		}
-	});
-
-	it("uses ASCII status markers when requested", () => {
-		vi.stubEnv("VOLT_ASCII", "1");
-		const output = text(createInspector(planning("active")));
-		expect(output).toContain("[x]");
-		expect(output).toContain("[>]");
-		expect(output).toContain("[ ]");
 	});
 });

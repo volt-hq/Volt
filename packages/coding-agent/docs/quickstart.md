@@ -100,7 +100,7 @@ volt remote pair --workspace my-project
 <img src="images/shared-session-phone.png" alt="Volt on an iPhone shows three passing slug tests and a follow-up about accented letters in the Accented slugs session." width="169">
 <img src="images/shared-session-terminal.png" alt="The Volt terminal shows the same test results and the question sent from the phone. The footer reads [phone 1]." width="580">
 </p>
-<p align="center"><em>The tests ran on the computer. The follow-up came from the iPhone. <code>[phone 1]</code> in the terminal shows the phone is connected.</em></p>
+<p align="center"><em>The tests ran on the computer. The follow-up came from the iPhone. The phone count in the terminal footer shows the phone is connected.</em></p>
 
 You can also open `/remote` in the terminal to register the current directory, pair a phone, or revoke a device. Interactive Volt starts the daemon automatically.
 
