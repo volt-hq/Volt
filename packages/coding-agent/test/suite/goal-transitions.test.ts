@@ -14,6 +14,7 @@ import {
 } from "../../src/core/planning.ts";
 import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
 import { SessionManager, type SessionReference } from "../../src/core/session-manager.ts";
+import { appendsEntryType } from "../utilities/faulty-log.ts";
 import { anchorReviewRun, recordReviewDiscussion } from "../utilities/review-runs.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions, holdBuildPreparation } from "./harness.ts";
 
@@ -458,8 +459,12 @@ describe("planning changes and branches", () => {
 	];
 
 	/** A session on a branch in state `from`, and the leaf of a sibling branch in state `to`. */
-	async function openBranches(from: PlanningState, to: PlanningState): Promise<{ harness: Harness; target: string }> {
-		const harness = await open();
+	async function openBranches(
+		from: PlanningState,
+		to: PlanningState,
+		options: HarnessOptions = {},
+	): Promise<{ harness: Harness; target: string }> {
+		const harness = await open(options);
 		const { session, sessionManager } = harness;
 		await session.sessionWriter.appendCustomEntry("shared");
 		const shared = sessionManager.getLeafId()!;
@@ -493,6 +498,31 @@ describe("planning changes and branches", () => {
 			else await expect(asked).rejects.toThrow(error);
 			expect(onBranch(harness)).toEqual(before);
 			expect(harness.session.agentMode).toBe(TARGETS[to].mode);
+		},
+	);
+
+	it.each(CHANGES)(
+		"does not apply $name when its wait ends while the move to another branch is being written",
+		async ({ from, ask }) => {
+			const stopped = TARGETS["in Build mode with a stopped goal"];
+			const { harness, target } = await openBranches(from, stopped, { log: "memory" });
+			const { session } = harness;
+			const { entries } = onBranch(harness);
+			const preparation = holdBuildPreparation(session);
+			const refused = expect(ask(session)).rejects.toThrow(MOVED);
+			await preparation.reached;
+			const move = harness.log!.holdNext(appendsEntryType("leaf"));
+			const moving = session.navigateTree(target, { summarize: false });
+			await move.started;
+			// The change asks for its write while the branch is still the one it was asked for on.
+			const setPlanning = vi.spyOn(harness.control.conversation, "setPlanning");
+			preparation.release();
+			await vi.waitFor(() => expect(setPlanning).toHaveBeenCalledOnce());
+			expect(session.planningState).toEqual(from);
+			move.release();
+			await Promise.all([refused, moving]);
+			expect(onBranch(harness)).toEqual({ leaf: target, planning: stopped, entries });
+			expect(session.agentMode).toBe("build");
 		},
 	);
 
