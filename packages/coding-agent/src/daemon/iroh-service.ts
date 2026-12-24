@@ -84,6 +84,7 @@ import {
 	IROH_REMOTE_WORKSPACE_HAS_WORKTREES_ERROR,
 	type IrohRemoteHostStateManager,
 	isIrohRemoteWorkspaceHasWorktreesError,
+	isPlainIrohRemoteReconnect,
 } from "../core/remote/iroh/state-manager.ts";
 import {
 	getIrohRemoteWorkspaceAvailabilityStatus,
@@ -3407,7 +3408,8 @@ class IrohDaemonService {
 			await this.writeTerminalHandshakeResponse(stream, handshake.response);
 			return;
 		}
-		this.clearStorageCapacityDegradation();
+		// A plain reconnect is accepted before its save, so it does not show that the disk takes writes again.
+		if (!isPlainIrohRemoteReconnect(handshake.authorization)) this.clearStorageCapacityDegradation();
 		if (!(await markAuthenticated())) {
 			await owner.close("handshake_timeout").catch(() => {});
 			return;

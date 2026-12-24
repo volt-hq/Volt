@@ -10,7 +10,9 @@ import {
 	type IrohBiStreamLike,
 	readIrohJsonlLine,
 } from "../src/core/protocol/transport/iroh-transport.ts";
+import { createIrohRemotePresetAccess } from "../src/core/remote/iroh/access-grant.ts";
 import type { IrohRemoteAuditEvent } from "../src/core/remote/iroh/audit.ts";
+import { hashIrohRemotePairingSecret } from "../src/core/remote/iroh/authorization.ts";
 import { IROH_REMOTE_ALPN } from "../src/core/remote/iroh/protocol.ts";
 import { decodeIrohRemoteTicketPayload } from "../src/core/remote/iroh/ticket.ts";
 import { createDaemonClient, type DaemonClient } from "../src/daemon/control-client.ts";
@@ -49,7 +51,9 @@ import {
 	VOLT_PRODUCTION_RELAY_URLS,
 } from "../src/daemon/relay-deployments.ts";
 import { type DaemonProbeResult, probeDaemon } from "../src/daemon/spawn.ts";
+import { createDaemonHarness } from "./suite/daemon-harness.ts";
 import { InProcessWorkerLauncher } from "./suite/in-process-worker-launcher.ts";
+import { type PairedPhone, pairPhone } from "./utilities/daemon-phone.ts";
 import { createIrohStreamPair } from "./utilities/iroh-stream-pair.ts";
 import { connectRemotePhone } from "./utilities/remote-phone.ts";
 
@@ -3051,6 +3055,54 @@ describe.skipIf(!nativeAvailable)("voltd iroh pairing storage recovery", () => {
 		},
 		30_000,
 	);
+
+	it("accepts a paired phone while storage is full, and stays degraded until a handshake is saved", async () => {
+		const harness = await createDaemonHarness({
+			extensions: [createIrohDaemonService({ relayMode: "disabled" })],
+		});
+		const storageFull = { state: "degraded", reasonCode: "host_storage_full" };
+		const persistHostState = vi.spyOn(harness.services.state, "persistHostState");
+		let phone: PairedPhone | undefined;
+		try {
+			phone = await pairPhone(harness);
+			expect((await harness.status()).remoteTransport).toMatchObject({ state: "ready" });
+
+			persistHostState.mockRejectedValue(
+				Object.assign(new Error("ENOSPC: injected persistence failure"), { code: "ENOSPC" }),
+			);
+			expect(
+				await harness.control.request({ type: "pair_request", workspaceName: harness.workspaceName }),
+			).toMatchObject({ type: "error", code: "iroh_unavailable" });
+			expect((await harness.status()).remoteTransport).toMatchObject(storageFull);
+
+			const whileFull = await phone.openWorkspace("workspaceDiscovery", "list_sessions");
+			expect(whileFull.handshake).toMatchObject({ success: true });
+			expect((await harness.status()).remoteTransport).toMatchObject(storageFull);
+
+			// The disk takes writes again, but a plain reconnect does not wait for one.
+			persistHostState.mockRestore();
+			const afterSpace = await phone.openWorkspace("workspaceDiscovery", "list_sessions");
+			expect(afterSpace.handshake).toMatchObject({ success: true });
+			expect((await harness.status()).remoteTransport).toMatchObject(storageFull);
+
+			// Retiring an expired ticket is saved before the phone is answered.
+			const now = Date.now();
+			await harness.services.stateManager.addPendingPairingTicket({
+				secretHash: hashIrohRemotePairingSecret("expired-secret"),
+				workspace: harness.workspaceName,
+				rpcGrant: createIrohRemotePresetAccess("coding").rpcGrant,
+				createdAt: now - 2,
+				expiresAt: now - 1,
+			});
+			const retiring = await phone.openWorkspace("workspaceDiscovery", "list_sessions");
+			expect(retiring.handshake).toMatchObject({ success: true });
+			expect((await harness.status()).remoteTransport).toMatchObject({ state: "ready" });
+		} finally {
+			await phone?.close();
+			persistHostState.mockRestore();
+			await harness.dispose();
+		}
+	}, 30_000);
 });
 
 describe.skipIf(!nativeAvailable)("voltd iroh control pairing ownership", () => {
