@@ -113,7 +113,15 @@ describe("issue #452 tool argument JSON feedback", () => {
 
 		// The rejected call never runs; the corrected retry runs exactly once in the same prompt.
 		expect(execute).toHaveBeenCalledTimes(1);
-		expect(execute.mock.calls[0]).toEqual(expect.arrayContaining(["toolu_452", { text: "a\tb" }]));
+		// The retry repeats the rejected call's id, so it is stored and runs under an id of its own (#1707).
+		const corrected = harness.session.messages
+			.flatMap((message) =>
+				message.role === "assistant" && message.stopReason === "toolUse" ? message.content : [],
+			)
+			.find((block) => block.type === "toolCall");
+		if (!corrected) throw new Error("Expected the stored corrected call");
+		expect(corrected.id).not.toBe("toolu_452");
+		expect(execute.mock.calls[0]).toEqual(expect.arrayContaining([corrected.id, { text: "a\tb" }]));
 		expect(harness.faux.state.callCount).toBe(3);
 		expect(harness.eventsOfType("auto_retry_start")).toMatchObject([
 			{
