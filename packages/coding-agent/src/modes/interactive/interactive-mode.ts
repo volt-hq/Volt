@@ -3780,12 +3780,7 @@ export class InteractiveMode {
 					const unchanged = this.planning().mode === mode;
 					const dropsGoal = this.hasGoalToDrop();
 					// The plan UI follows the mode as the client fold applies it; the transcript marks the switch.
-					// The position keeps a change that waits behind another on the branch it was asked for.
-					await this.store.client.intent(
-						"set_agent_mode",
-						{ mode },
-						{ expectedOrdinal: this.store.state.ordinal },
-					);
+					await this.store.client.intent("set_agent_mode", { mode });
 					if (dropsGoal) this.showStatus(unchanged ? "Goal dropped; already in Build mode" : "Goal dropped");
 					else if (unchanged) this.showStatus(mode === "plan" ? "Already in Plan mode" : "Already in Build mode");
 				} catch (error: unknown) {
@@ -5167,17 +5162,13 @@ export class InteractiveMode {
 		try {
 			const revision = { planId: plan.id, expectedRevision: plan.revision };
 			if (action === "change") {
-				await this.store.client.intent("plan_change", revision, { expectedOrdinal: this.store.state.ordinal });
+				await this.store.client.intent("plan_change", revision);
 				this.closePlanDetails();
 				this.showStatus("Describe the changes you want in the normal composer");
 				return;
 			}
 			this.closePlanDetails();
-			const accepted = await this.store.client.intent(
-				"plan_execute",
-				{ ...revision, strategy: action },
-				{ expectedOrdinal: this.store.state.ordinal },
-			);
+			const accepted = await this.store.client.intent("plan_execute", { ...revision, strategy: action });
 			// A plan executed in a new session moves the TUI there: the status shows in it.
 			if (accepted.conversation !== undefined) await this.store.showing(accepted.conversation);
 			this.showStatus(

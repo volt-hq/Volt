@@ -51,7 +51,7 @@ import type { ExtensionRegistry } from "./extensions/registry.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
-import type { GoalGap, GoalState, GoalUpdate } from "./goal.ts";
+import { formatGoalEnd, GOAL_CUSTOM_TYPE, type GoalGap, type GoalState, type GoalUpdate } from "./goal.ts";
 import { checkGoal, GOAL_CHECK_TOOL_NAMES, type GoalCheck, goalCommands } from "./goal-check.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
@@ -84,6 +84,7 @@ import {
 } from "./session/extension-binding.ts";
 import { SessionExtensionServices } from "./session/extension-services.ts";
 import { SessionGitContext } from "./session/git-context.ts";
+import { SessionGoal } from "./session/goal.ts";
 import { HOST_ACTION_WORK_KIND, type HostActions, SessionHostActions } from "./session/host-actions.ts";
 import { SessionJobs } from "./session/jobs.ts";
 import { SessionLifecycle } from "./session/lifecycle.ts";
@@ -429,7 +430,7 @@ export class AgentSession {
 	/** The log the conversation writes, held from `takeLog` until the conversation closes it. */
 	private _log: ConversationLog | undefined;
 	/** Writes of this session's log through its conversation. */
-	private _sessionWriter!: SessionWriter;
+	private _sessionWriter!: ConversationSessionWriter;
 	private readonly _streamFn: StreamFn;
 	private readonly _toolProgressDiagnostics: ToolProgressDiagnostics;
 	private readonly _diagnostics: BackgroundJobDiagnostics;
@@ -448,6 +449,7 @@ export class AgentSession {
 	private readonly _clientInputs: SessionClientInputs;
 	private readonly _prompting: SessionPrompting;
 	private readonly _planning: SessionPlanning;
+	private readonly _goal: SessionGoal;
 	private readonly _compaction: SessionCompaction;
 	private readonly _navigation: SessionNavigation;
 
@@ -898,6 +900,7 @@ export class AgentSession {
 			clientInputs: () => this._clientInputs,
 			prompting: () => this._prompting,
 			compaction: () => this._compaction,
+			goal: () => this._goal,
 			isDisposed: () => this._disposed,
 			isLost: () => this._lostError !== undefined,
 			assertActive: () => this._assertActive(),
@@ -949,6 +952,18 @@ export class AgentSession {
 			prompt: (text, options) => this.prompt(text, options),
 			emit: (event) => this._events.emit(event),
 		});
+		this._goal = new SessionGoal({
+			admissionGate: this._admissionGate,
+			conversation: () => this._conversation,
+			planning: () => this._planning,
+			prompting: () => this._prompting,
+			clientInputs: () => this._clientInputs,
+			hasRunningJobs: () => this._jobs.runtime.hasRunning,
+			isClosed: () => this._disposed || this._lostError !== undefined,
+			hasSessionOperationBarrier: () => this._hasSessionOperationBarrier,
+			model: () => this.model,
+			captureGenerationAssertion: () => this._captureConversationGenerationAssertion(),
+		});
 		this._compaction = new SessionCompaction({
 			sessionManager: this.sessionManager,
 			settingsManager: this.settingsManager,
@@ -983,6 +998,7 @@ export class AgentSession {
 			extensionRunner: () => this.extensionRunner,
 			extensionServices: () => this._extensionServices,
 			planning: () => this._planning,
+			stopGoal: (goalId) => this._goal.stop(goalId),
 			restoreWorkDirectory: () => this._restoreWorkDirectory(),
 			turnActive: () => this._turnActive,
 			isBashRunning: () => this.isBashRunning,
@@ -1094,6 +1110,7 @@ export class AgentSession {
 			await this._clientInputs.readmitRecovered();
 			this._clientInputs.fenceRecovered();
 			this._clientInputs.publishAmbiguous();
+			await this._stopReopenedGoal();
 		} catch (error) {
 			this._disposed = true;
 			this._scratch?.release();
@@ -1152,7 +1169,7 @@ export class AgentSession {
 	}
 
 	/** The session's writer while it is open: each write is a conversation intent. */
-	private _createSessionWriter(): SessionWriter {
+	private _createSessionWriter(): ConversationSessionWriter {
 		const conversation = this._conversation;
 		// Writes end with the session, and a write after the log is lost reports the loss. The
 		// session's own teardown writes go to the conversation.
@@ -1170,7 +1187,7 @@ export class AgentSession {
 			},
 			setThinkingLevel: async (thinkingLevel) => await active().setThinkingLevel(thinkingLevel),
 			setFastMode: async (enabled) => await active().setFastMode(enabled),
-			setPlanning: async (planning) => await active().setPlanning(planning),
+			setPlanning: async (planning, guard) => await active().setPlanning(planning, guard),
 			setName: async (name) => await active().setName(name),
 			setLabel: async (targetId, label) => await active().setLabel(targetId, label),
 		});
@@ -1289,6 +1306,27 @@ export class AgentSession {
 			`This conversation worked in the worktree ${target.path}, but ${problem}. It works in ${this._cwd} again, where it started; use the worktree tool to enter another worktree.`,
 			true,
 			{ path: target.path, home: this._cwd },
+		);
+	}
+
+	/**
+	 * Stop a goal the log left active, which its last host, or the session it was copied from, worked on, and say so.
+	 * A message queued for that goal starts no turn any more.
+	 */
+	private async _stopReopenedGoal(): Promise<void> {
+		const { inputs, queued } = this._conversation.state.clientInputs;
+		for (const clientMessageId of [...queued]) {
+			const messages = inputs.get(clientMessageId)?.queuedInput?.messages ?? [];
+			if (messages.some((message) => message.role === "custom" && message.customType === GOAL_CUSTOM_TYPE)) {
+				await this._conversation.settleClientInput(clientMessageId, { state: "withdrawn" });
+			}
+		}
+		if (this._planning.current.goal?.status !== "active") return;
+		await this._planning.stopGoal();
+		await this._sessionWriter.appendCustomMessageEntry(
+			GOAL_CUSTOM_TYPE,
+			formatGoalEnd("The goal stopped when this conversation was opened."),
+			true,
 		);
 	}
 
@@ -1588,6 +1626,7 @@ export class AgentSession {
 				this._disposed = true;
 				this._extensionServices.invalidate();
 				this._events.endOperation();
+				this._goal.dispose();
 				this._promptCache.dispose();
 				this._lifetimeAbort.abort(new Error("AgentSession is disposed"));
 				// Teardown never releases its hold, even if an overlapping abort finishes.
@@ -1891,6 +1930,15 @@ export class AgentSession {
 		return this._planning.setAgentMode(mode);
 	}
 
+	/**
+	 * Start a goal in place of an earlier one, or resume the last one without an `objective`, and work on it turn after
+	 * turn until it ends or is stopped. Resolves once it committed, with its first turn claimed; rejects, with an
+	 * earlier goal as it was, while a run is going, without a model, or while a goal is active.
+	 */
+	runGoal(objective?: string): Promise<PlanningState> {
+		return this._goal.start(objective);
+	}
+
 	/** Start a goal in place of an earlier one, in Build mode; resolves after it commits. It starts no turn. */
 	startGoal(objective: string): Promise<PlanningState> {
 		return this._planning.startGoal(objective);
@@ -1901,9 +1949,12 @@ export class AgentSession {
 		return this._planning.resumeGoal();
 	}
 
-	/** Stop the active goal, only when it is `goalId` if given; resolves with the state then current. */
+	/**
+	 * Stop the active goal, only when it is `goalId` if given; resolves with the state then current. No settlement
+	 * starts another turn of it from the call on, and the turn that runs goes on.
+	 */
 	stopGoal(goalId?: string): Promise<PlanningState> {
-		return this._planning.stopGoal(goalId);
+		return this._goal.stop(goalId);
 	}
 
 	/** End the active goal as incomplete; resolves with the state then current. */

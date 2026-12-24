@@ -277,6 +277,8 @@ describe("the session that checks a goal", () => {
 			disableMcp: true,
 		});
 		sessions.push(session);
+		// Opening the session stopped the goal.
+		await session.resumeGoal();
 		const requests: Context[] = [];
 		provider.setResponses([finishing(), capture(requests, report()), fauxAssistantMessage("Closing words")]);
 		await session.prompt("Go on");

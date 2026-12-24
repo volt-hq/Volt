@@ -55,7 +55,7 @@ import {
 } from "../planning.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionUsageTotals } from "../session-usage.ts";
-import type { SessionWriter } from "../session-writer.ts";
+import type { ConversationSessionWriter } from "../session-writer.ts";
 import { ToolRejectionError } from "../tool-rejection.ts";
 import { canonicalizePlanSteps, type PlanStepInput, planStepsSemanticallyEqual } from "../tools/planning.ts";
 import { ellipsize } from "../tools/present-utils.ts";
@@ -67,7 +67,7 @@ export interface SessionPlanningHost {
 	/** Whether a background job runs. */
 	hasRunningJobs(): boolean;
 	conversation(): Conversation<AgentTool>;
-	sessionWriter(): SessionWriter;
+	sessionWriter(): ConversationSessionWriter;
 	tools(): SessionToolRuntime;
 	clientInputs(): SessionClientInputs;
 	isDisposed(): boolean;
@@ -229,20 +229,24 @@ export class SessionPlanning {
 
 	/**
 	 * Commit a Plan mode snapshot. Runs inside a planning transition, and
-	 * refuses one asked for on another branch than the active one; the
-	 * committed snapshot becomes the runtime's plan state and is published as
-	 * it commits.
+	 * refuses one asked for on another branch than the active one, compared on
+	 * the commit lane just before the write, so a move being written counts;
+	 * the committed snapshot becomes the runtime's plan state and is published
+	 * as it commits.
 	 */
 	private async commit(next: PlanningState): Promise<PlanningState> {
 		this.host.assertActive();
-		if (this.host.generation() !== this.transitionGeneration) {
-			throw new Error("The conversation moved to another branch before this change applied; nothing was changed");
-		}
 		const parsed = parsePlanningState(next);
 		if (parsed.mode === "plan" && this.host.hasRunningJobs()) {
 			throw new Error("Cannot enter Plan mode while background jobs are active; abort or wait for them to finish");
 		}
-		await this.host.sessionWriter().appendPlanningState(parsed);
+		const onAskedBranch = (): boolean => {
+			if (this.host.generation() !== this.transitionGeneration) {
+				throw new Error("The conversation moved to another branch before this change applied; nothing was changed");
+			}
+			return true;
+		};
+		await this.host.sessionWriter().guarded(onAskedBranch).appendPlanningState(parsed);
 		this.host.assertActive();
 		return clonePlanningState(this.state);
 	}
