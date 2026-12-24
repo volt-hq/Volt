@@ -6,6 +6,9 @@
  *
  * #1669: `volt remote workspace add` without a name was refused with it, though
  * it could have picked a free name as `/remote` does.
+ *
+ * #1670: so was `volt remote pair` in a folder that no workspace contains, and
+ * in a managed worktree it registered the checkout as a workspace of its own.
  */
 
 import { execFileSync } from "node:child_process";
@@ -17,6 +20,7 @@ import { openDaemonConversation } from "../../../src/client/daemon-conversation.
 import { ProtocolClient } from "../../../src/client/protocol-client.ts";
 import { ENV_AGENT_DIR } from "../../../src/config.ts";
 import type { ControlResponse, ControlWorktreeStatus } from "../../../src/daemon/control-protocol.ts";
+import type { VoltdServiceExtension } from "../../../src/daemon/main.ts";
 import { handleRemoteControlCommand } from "../../../src/daemon/remote-cli.ts";
 import { createDaemonHarness, type DaemonHarness } from "../daemon-harness.ts";
 
@@ -29,9 +33,30 @@ function git(cwd: string, ...args: string[]): void {
 	execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd, stdio: "ignore" });
 }
 
+interface DaemonWithApi {
+	harness: DaemonHarness;
+	first: string;
+	second: string;
+	/** The workspaces a phone was paired with, in order. */
+	paired: string[];
+}
+
 /** A daemon, and two folders called `api` beside its workspace; the first is a Git repository, registered as `api`. */
-async function daemonWithApi(): Promise<{ harness: DaemonHarness; first: string; second: string }> {
-	const harness = await createDaemonHarness();
+async function daemonWithApi(): Promise<DaemonWithApi> {
+	const paired: string[] = [];
+	/** Phone transport that is ready and pairs at once. Every other request reaches the daemon. */
+	const phoneTransport: VoltdServiceExtension = () => ({
+		statusExtras: () => ({ remoteTransport: { state: "ready" } }),
+		handleRequest(connection, request) {
+			if (request.type !== "pair_request") return false;
+			paired.push(request.workspaceName);
+			const requestId = "pairing";
+			connection.send({ type: "pair_started", id: request.id, requestId });
+			connection.send({ type: "pairing_progress", requestId, phase: "completed", clientNodeId: "phone" });
+			return true;
+		},
+	});
+	const harness = await createDaemonHarness({ extensions: [phoneTransport] });
 	cleanups.push(() => harness.dispose());
 	const [first, second] = ["work", "play"].map((parent) => {
 		const path = join(dirname(harness.workspacePath), parent, "api");
@@ -44,32 +69,40 @@ async function daemonWithApi(): Promise<{ harness: DaemonHarness; first: string;
 	const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false"];
 	git(first, ...identity, "commit", "-q", "-m", "base");
 	expect(await register(harness, "api", first)).toMatchObject({ type: "ok" });
-	return { harness, first, second };
+	return { harness, first, second, paired };
 }
 
 const register = (harness: DaemonHarness, name: string, path: string): Promise<ControlResponse> =>
 	harness.control.request({ type: "workspace_register", name, path });
 
-/** Run `volt remote workspace add <path> [--name <name>]` against the harness's daemon. */
-async function workspaceAdd(
-	harness: DaemonHarness,
-	path: string,
-	name?: string,
-): Promise<{ exitCode: typeof process.exitCode; printed: string }> {
+interface CommandResult {
+	exitCode: typeof process.exitCode;
+	printed: string;
+}
+
+/** Run `volt remote <args>` against the harness's daemon, in `folder` when it is given. */
+async function remote(harness: DaemonHarness, args: string[], folder?: string): Promise<CommandResult> {
 	const exitCode = process.exitCode;
+	const cwd = process.cwd();
 	const error = vi.spyOn(console, "error").mockImplementation(() => {});
 	vi.stubEnv(ENV_AGENT_DIR, harness.agentDir);
 	process.exitCode = 0;
 	try {
-		const named = name === undefined ? [] : ["--name", name];
-		await handleRemoteControlCommand(["remote", "workspace", "add", path, ...named]);
+		if (folder !== undefined) process.chdir(folder);
+		await handleRemoteControlCommand(["remote", ...args]);
 		return { exitCode: process.exitCode, printed: error.mock.calls.map((call) => call.join(" ")).join("\n") };
 	} finally {
+		process.chdir(cwd);
 		process.exitCode = exitCode;
 		vi.unstubAllEnvs();
 		error.mockRestore();
 	}
 }
+
+const workspaceAdd = (harness: DaemonHarness, path: string, name?: string): Promise<CommandResult> =>
+	remote(harness, ["workspace", "add", path, ...(name === undefined ? [] : ["--name", name])]);
+
+const pair = (harness: DaemonHarness, folder: string): Promise<CommandResult> => remote(harness, ["pair"], folder);
 
 async function createWorktree(harness: DaemonHarness): Promise<void> {
 	const created = await harness.control.request({
@@ -239,5 +272,61 @@ describe("#1669 workspace add", () => {
 			printed: `registered workspace: private -> ${second}`,
 		});
 		expect(await registered()).toEqual([{ name: "private", path: second }]);
+	}, 60_000);
+});
+
+describe("#1670 pair", () => {
+	it("registers a second folder of the same name under a free name, and pairs with that", async () => {
+		const { harness, first, second, paired } = await daemonWithApi();
+
+		expect(await pair(harness, second)).toEqual({
+			exitCode: 0,
+			printed: `registered workspace: api-2 -> ${second}\npaired: phone`,
+		});
+		expect(paired).toEqual(["api-2"]);
+		const registered = (await harness.status()).workspaces.filter(({ path }) => path === first || path === second);
+		expect(registered).toEqual([
+			{ name: "api", path: first },
+			{ name: "api-2", path: second },
+		]);
+
+		const state = harness.services.state.getHostState();
+		expect(await pair(harness, second)).toEqual({ exitCode: 0, printed: "paired: phone" });
+		expect(paired).toEqual(["api-2", "api-2"]);
+		expect(harness.services.state.getHostState()).toEqual(state);
+	}, 60_000);
+
+	it("refuses a managed worktree that no workspace contains, and closes its connection", async () => {
+		const { harness, paired } = await daemonWithApi();
+		await createWorktree(harness);
+		const [{ path }] = await worktrees(harness);
+		const state = harness.services.state.getHostState();
+		const connections = harness.services.controlServer.connections().length;
+
+		const { exitCode, printed } = await pair(harness, path);
+		expect(exitCode).toBe(1);
+		expect(printed).toMatch(/^Error: workspace register: /);
+		expect(printed).toContain("managed worktree feature");
+		expect(printed).toContain("Use parent workspace api");
+		expect(paired).toEqual([]);
+		expect(harness.services.state.getHostState()).toEqual(state);
+		await vi.waitFor(() => expect(harness.services.controlServer.connections()).toHaveLength(connections));
+	}, 60_000);
+
+	it("pairs with the workspace that contains the folder, also in a worktree adopted inside it", async () => {
+		const { harness, first, paired } = await daemonWithApi();
+		const subfolder = join(first, "src");
+		mkdirSync(subfolder);
+		const checkout = join(first, "adopted");
+		git(first, "worktree", "add", "-q", checkout, "-b", "adopted");
+		const adopted = await harness.control.request({ type: "worktree_adopt", workspaceName: "api", path: checkout });
+		expect(adopted).toMatchObject({ type: "worktree_result" });
+		const state = harness.services.state.getHostState();
+
+		for (const folder of [subfolder, checkout]) {
+			expect(await pair(harness, folder)).toEqual({ exitCode: 0, printed: "paired: phone" });
+		}
+		expect(paired).toEqual(["api", "api"]);
+		expect(harness.services.state.getHostState()).toEqual(state);
 	}, 60_000);
 });

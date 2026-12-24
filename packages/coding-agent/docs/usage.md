@@ -453,7 +453,7 @@ volt remote pair --workspace volt
 Options to know:
 
 - Daemon behavior: the global setting `remote.denyTools` takes named tools away from conversations a phone opens (see [Settings](settings.md#remote-access-daemon)), and a conversation no client is attached to stays open for 30 minutes by default once it is idle (see [Background daemon](daemon.md#retention-and-background)).
-- Pair: `--workspace <name>` selects the initial workspace for the ticket.
+- Pair: `--workspace <name>` selects the initial workspace for the ticket. Without it, the ticket is for the registered workspace that contains the current folder. If there is none, `pair` registers the folder first, under its own name or with a numeric suffix such as `api-2` when another workspace has that name. In a managed worktree that no registered workspace contains, `pair` is refused: pass the parent workspace with `--workspace`.
 - Daemon file layout, conversation workers, and troubleshooting live in [Background daemon](daemon.md).
 
 Security and support boundary:

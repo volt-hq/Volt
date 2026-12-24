@@ -12,7 +12,7 @@ export interface WorkspaceRegistration {
 	connect(): Promise<Pick<DaemonClient, "request">>;
 }
 
-/** Register a folder explicitly, as `volt remote workspace add` and `/remote` do: paired devices may reach it. */
+/** Register a folder explicitly, as `volt remote workspace add`, `volt remote pair` and `/remote` do: paired devices may reach it. */
 export async function registerWorkspace(registration: WorkspaceRegistration): Promise<{ name: string; path: string }> {
 	const directory = await realpath(registration.path);
 	if (!(await stat(directory)).isDirectory()) throw new Error(`Not a directory: ${directory}`);

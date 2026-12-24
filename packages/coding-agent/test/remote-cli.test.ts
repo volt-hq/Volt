@@ -159,10 +159,22 @@ describe("remote CLI (daemon control client)", () => {
 	});
 
 	it("blocks pairing before workspace mutation when phone transport is unavailable", async () => {
-		await main(["remote", "pair", "--workspace", "missing"]);
-		expect(process.exitCode).toBe(1);
-		expect(loggedLines(errorSpy)).toContain("phone transport is unavailable");
-		expect(loggedLines(errorSpy)).toContain("Phone transport is not enabled in this daemon");
+		const listWorkspaces = async (): Promise<unknown> => {
+			logSpy.mockClear();
+			await main(["remote", "workspace", "list"]);
+			return JSON.parse(loggedLines(logSpy));
+		};
+		const before = await listWorkspaces();
+		// Without --workspace, pairing would register this folder.
+		for (const args of [["--workspace", "missing"], []]) {
+			process.exitCode = undefined;
+			errorSpy.mockClear();
+			await main(["remote", "pair", ...args]);
+			expect(process.exitCode).toBe(1);
+			expect(loggedLines(errorSpy)).toContain("phone transport is unavailable");
+			expect(loggedLines(errorSpy)).toContain("Phone transport is not enabled in this daemon");
+		}
+		expect(await listWorkspaces()).toEqual(before);
 	});
 
 	it("lists paired clients as JSON", async () => {
