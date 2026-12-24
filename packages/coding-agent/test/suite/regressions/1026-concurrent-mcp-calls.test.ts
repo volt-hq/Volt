@@ -10,16 +10,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fauxAssistantMessage, fauxToolCall, type JsonObject, type ToolCall } from "@hansjm10/volt-ai";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-	createEmptyMcpMergedConfig,
-	finalizeMcpConfig,
-	mergeMcpConfigFile,
-	sourceForMcpConfigPath,
-} from "../../../src/core/mcp/config.ts";
-import { McpConfigWriter } from "../../../src/core/mcp/config-writer.ts";
-import { McpManager } from "../../../src/core/mcp/manager.ts";
-import { McpMetadataCache } from "../../../src/core/mcp/metadata-cache.ts";
-import { McpOutputStore } from "../../../src/core/mcp/output-store.ts";
 import { HeldMcpServer } from "../../utilities/held-mcp-server.ts";
 import { createHarness, getMessageText, type Harness } from "../harness.ts";
 
@@ -42,27 +32,7 @@ describe("MCP calls of one response", () => {
 
 	/** A session with Volt's own tools, connected to the held server as `fake`, whose `wait` is also a direct tool. */
 	async function createSession(serverConfig: { maxConcurrentCalls?: number } = {}): Promise<Harness> {
-		const merged = createEmptyMcpMergedConfig();
-		mergeMcpConfigFile(
-			merged,
-			{ servers: { fake: { command: "fake-mcp", directTools: ["wait"], ...serverConfig } } },
-			sourceForMcpConfigPath(join(mcpDir, "mcp.json"), {
-				scope: "user",
-				label: "test",
-				precedence: 1,
-				shared: false,
-			}),
-		);
-		const mcpManager = new McpManager({
-			config: finalizeMcpConfig(merged),
-			clientFactory: server.clientFactory,
-			metadataCache: new McpMetadataCache({ agentDir: mcpDir }),
-			outputStore: new McpOutputStore({ agentDir: mcpDir, maxOutputBytes: 4096, maxOutputLines: 100 }),
-			configWriter: new McpConfigWriter({ cwd: mcpDir, agentDir: mcpDir, projectTrusted: true }),
-		});
-		// The session offers the direct tools the server's metadata names when it is created.
-		await mcpManager.connectServer("fake");
-		harness = await createHarness({ mcpManager });
+		harness = await createHarness({ mcpManager: await server.connectManager(mcpDir, serverConfig) });
 		return harness;
 	}
 
