@@ -1885,6 +1885,26 @@ export class AgentSession {
 		return this._planning.setAgentMode(mode);
 	}
 
+	/** Start a goal in place of an earlier one, in Build mode; resolves after it commits. It starts no turn. */
+	startGoal(objective: string): Promise<PlanningState> {
+		return this._planning.startGoal(objective);
+	}
+
+	/** Resume a stopped or incomplete goal with its list; resolves after it commits. It starts no turn. */
+	resumeGoal(): Promise<PlanningState> {
+		return this._planning.resumeGoal();
+	}
+
+	/** Stop the active goal, only when it is `goalId` if given; resolves with the state then current. */
+	stopGoal(goalId?: string): Promise<PlanningState> {
+		return this._planning.stopGoal(goalId);
+	}
+
+	/** End the active goal as incomplete; resolves with the state then current. */
+	endGoalIncomplete(reason: string): Promise<PlanningState> {
+		return this._planning.endGoalIncomplete(reason);
+	}
+
 	/** Commit a draft plan update; resolves after the new revision commits. */
 	updatePlan(input: {
 		planId?: string;

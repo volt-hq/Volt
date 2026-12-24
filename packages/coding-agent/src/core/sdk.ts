@@ -40,6 +40,7 @@ import {
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	PLAN_EXECUTION_CUSTOM_TYPE,
 	type PlanningState,
+	planningStateNeedsCheckpoint,
 } from "./planning.ts";
 import { mergeProviderAttributionHeaders } from "./provider-attribution.ts";
 import type { ResourceLoader } from "./resource-loader.ts";
@@ -75,7 +76,14 @@ function hasCanonicalPlanningMessage(
 	planning: PlanningState,
 	checkpoint: string,
 ): boolean {
-	const plan = planning.plan;
+	const { plan, goal } = planning;
+	if (goal) {
+		// A goal has no revision, and its list may go back to an earlier state, so only the newest checkpoint counts.
+		const newest = messages.findLast(
+			(message) => message.role === "custom" && message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE,
+		);
+		return newest?.role === "custom" && newest.content === checkpoint;
+	}
 	if (!plan) return true;
 	return messages.some((message) => {
 		if (
@@ -88,10 +96,6 @@ function hasCanonicalPlanningMessage(
 		const details = message.details as { plan?: { id?: unknown; revision?: unknown } } | undefined;
 		return details?.plan?.id === plan.id && details.plan.revision === plan.revision;
 	});
-}
-
-function planningStateNeedsCheckpoint(planning: PlanningState): boolean {
-	return planning.plan !== null && (planning.mode === "plan" || planning.plan.phase === "active");
 }
 
 export interface CreateAgentSessionOptions {
@@ -451,8 +455,9 @@ async function createAgentSessionWithTrackedResources(
 	// seeded handoff owns its Fast policy, even when off is implicit in the log.
 	const freshSession = sessionManager.getOrdinal() === 0;
 	let planning = branchPlanningState(sessionManager.getConversationState().planning);
-	if (options.agentMode !== undefined && planning.mode !== options.agentMode) {
-		await sessionManager.logWriter.appendPlanningState({ ...planning, mode: options.agentMode });
+	if (options.agentMode !== undefined && (planning.mode !== options.agentMode || planning.goal)) {
+		// Selecting a mode drops the goal, as `setAgentMode` does.
+		await sessionManager.logWriter.appendPlanningState({ mode: options.agentMode, plan: planning.plan });
 		planning = branchPlanningState(sessionManager.getConversationState().planning);
 	}
 	if (options.sessionStartEvent?.reason !== "new" && planningStateNeedsCheckpoint(planning)) {

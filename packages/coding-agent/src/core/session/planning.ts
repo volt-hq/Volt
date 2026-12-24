@@ -1,11 +1,11 @@
 /**
  * The session's Plan/Build state machine ({@link SessionPlanning}): the plan
- * state the runtime follows (each committed planning snapshot), transitions
- * run one at a time, the plan checkpoint a draft or active plan delivers to
- * the model, and the ready-plan step a user delivery takes: the first
- * user-bearing delivery while a plan is ready returns it to draft in the
- * delivery's own batch. Also the runtime-only Plan research evidence the
- * `submit_plan` gate reads.
+ * state the runtime follows (each committed planning snapshot, with its plan
+ * or goal), transitions run one at a time, the plan checkpoint a draft or
+ * active plan delivers to the model, and the ready-plan step a user delivery
+ * takes: the first user-bearing delivery while a plan is ready returns it to
+ * draft in the delivery's own batch. Also the runtime-only Plan research
+ * evidence the `submit_plan` gate reads.
  */
 
 import { randomUUID } from "node:crypto";
@@ -16,7 +16,9 @@ import type {
 	ConversationDelivery,
 	ConversationPreparedDelivery,
 } from "@hansjm10/volt-agent-core";
+import { RPC_GOAL_NOTE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
 import type { AgentSessionEvent } from "../agent-session.ts";
+import { createGoal, type GoalState, incompleteGoal, resumedGoal, stoppedGoal } from "../goal.ts";
 import type { CustomMessage } from "../messages.ts";
 import { type OperationGrantProfile, RESEARCH_OPERATION_GRANT_PROFILE } from "../operation-authorization.ts";
 import {
@@ -36,11 +38,13 @@ import {
 	type PlanState,
 	type PlanStepStatus,
 	parsePlanningState,
+	planningStateNeedsCheckpoint,
 } from "../planning.ts";
 import type { SessionManager } from "../session-manager.ts";
 import type { SessionWriter } from "../session-writer.ts";
 import { ToolRejectionError } from "../tool-rejection.ts";
 import { canonicalizePlanSteps, type PlanStepInput, planStepsSemanticallyEqual } from "../tools/planning.ts";
+import { ellipsize } from "../tools/present-utils.ts";
 import type { SessionClientInputs } from "./client-inputs.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
 
@@ -175,13 +179,9 @@ export class SessionPlanning {
 		this.host.emit({ type: "planning_state_changed", planning: clonePlanningState(this.state) });
 	}
 
-	private needsCheckpoint(state: PlanningState): boolean {
-		return state.plan !== null && (state.mode === "plan" || state.plan.phase === "active");
-	}
-
-	/** The plan checkpoint the model sees for a planning state, or undefined when it needs none. */
+	/** The plan or goal checkpoint the model sees for a planning state, or undefined when it needs none. */
 	createCheckpointMessage(state: PlanningState): CustomMessage | undefined {
-		if (!this.needsCheckpoint(state)) return undefined;
+		if (!planningStateNeedsCheckpoint(state)) return undefined;
 		const content = formatPlanCheckpoint(state);
 		if (!content) return undefined;
 		return {
@@ -285,7 +285,8 @@ export class SessionPlanning {
 		if (mode === "build" && this.state.mode === "plan") {
 			await this.host.tools().prepareUnrestrictedMcpForBuild();
 		}
-		if (mode === this.state.mode) {
+		// Selecting a mode drops the goal, also the mode the session is in.
+		if (mode === this.state.mode && !this.state.goal) {
 			return this.planningState;
 		}
 		const plan = this.state.plan;
@@ -300,11 +301,58 @@ export class SessionPlanning {
 		if (mode === "plan" && (plan?.phase === "completed" || plan?.phase === "handed_off")) {
 			return this.commit({ mode, plan: null });
 		}
-		const next = await this.commit({ ...clonePlanningState(this.state), mode });
+		const next = await this.commit({ mode, plan });
 		if (mode === "plan" && next.plan?.phase === "draft") {
 			await this.deliverCheckpoint(next);
 		}
 		return next;
+	}
+
+	/** Make `objective` the session's active goal, in Build mode, in place of an earlier goal or a finished plan. */
+	startGoal(objective: string): Promise<PlanningState> {
+		return this.enqueue(async () => {
+			if (this.host.isReviewDiscussion()) {
+				throw new Error("Finding discussions cannot run a goal; start it in another conversation");
+			}
+			const goal = createGoal(objective, this.host.sessionManager.getSessionId());
+			this.assertNoOpenPlan();
+			if (this.state.mode === "plan") {
+				await this.host.tools().prepareUnrestrictedMcpForBuild();
+				this.assertNoOpenPlan();
+			}
+			return this.commitGoal(goal);
+		});
+	}
+
+	private assertNoOpenPlan(): void {
+		const phase = this.state.plan?.phase;
+		if (phase === "draft" || phase === "ready" || phase === "active") {
+			throw new Error(`Finish or discard the ${phase} plan before starting a goal`);
+		}
+	}
+
+	/** Make a stopped or incomplete goal active again in this session, with its list and no checks counted. */
+	resumeGoal(): Promise<PlanningState> {
+		return this.enqueue(async () =>
+			this.commitGoal(resumedGoal(this.state.goal, this.host.sessionManager.getSessionId())),
+		);
+	}
+
+	/** Stop the active goal, only when it is `goalId` if given. Any other goal stays as it is. */
+	stopGoal(goalId?: string): Promise<PlanningState> {
+		return this.enqueue(async () => this.commitGoal(stoppedGoal(this.state.goal, goalId)));
+	}
+
+	/** End the active goal as incomplete; a reason over the limit is cut. A goal that is not active stays as it is. */
+	endGoalIncomplete(reason: string): Promise<PlanningState> {
+		return this.enqueue(async () =>
+			this.commitGoal(incompleteGoal(this.state.goal, ellipsize(reason.trim(), RPC_GOAL_NOTE_MAX_CHARS))),
+		);
+	}
+
+	/** Commit `goal`, or nothing when its transition does not apply. */
+	private async commitGoal(goal: GoalState | undefined): Promise<PlanningState> {
+		return goal ? this.commit({ mode: "build", plan: null, goal }) : this.planningState;
 	}
 
 	/** Commit a draft plan update; resolves after the new revision commits. */

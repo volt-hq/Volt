@@ -1,0 +1,508 @@
+import { mkdtempSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Context, fauxAssistantMessage } from "@hansjm10/volt-ai";
+import { afterEach, describe, expect, it } from "vitest";
+import type { AgentSession } from "../../src/core/agent-session.ts";
+import type { GoalState } from "../../src/core/goal.ts";
+import { PLAN_CHECKPOINT_CUSTOM_TYPE, type PlanningState, type PlanPhase } from "../../src/core/planning.ts";
+import { type CreateAgentSessionOptions, createAgentSession } from "../../src/core/sdk.ts";
+import { SessionManager, type SessionReference } from "../../src/core/session-manager.ts";
+import { anchorReviewRun, recordReviewDiscussion } from "../utilities/review-runs.ts";
+import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
+
+const OBJECTIVE = "Complete the CSV export, with tests and docs";
+const ITEMS: GoalState["items"] = [
+	{ id: "1", text: "The export writes every column", status: "done", note: "export.test.ts passes" },
+	{ id: "2", text: "The docs describe the export", status: "unfinished", note: "The docs do not build" },
+	{ id: "3", text: "The export has a menu entry", status: "open" },
+];
+
+const harnesses: Harness[] = [];
+const sessions: AgentSession[] = [];
+const managers: SessionManager[] = [];
+const roots: string[] = [];
+
+afterEach(async () => {
+	for (const session of sessions.splice(0)) {
+		session.dispose();
+		await session.waitForClosed();
+	}
+	for (const harness of harnesses.splice(0)) await harness.cleanup();
+	for (const manager of managers.splice(0)) await manager.closePersistence();
+	for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+async function open(options: HarnessOptions = {}): Promise<Harness> {
+	const harness = await createHarness(options);
+	harnesses.push(harness);
+	return harness;
+}
+
+function temporaryRoot(): string {
+	const root = mkdtempSync(join(tmpdir(), "volt-goal-"));
+	roots.push(root);
+	return root;
+}
+
+function goalState(sessionId: string, fields: Partial<GoalState> = {}): GoalState {
+	return {
+		id: "seeded-goal",
+		sessionId,
+		objective: OBJECTIVE,
+		status: "active",
+		items: ITEMS,
+		assumptions: ["The separator stays a comma"],
+		checks: 0,
+		...fields,
+	};
+}
+
+/** Commit a goal with outcomes, which no tool adds yet. */
+async function seedGoal(harness: Harness, fields: Partial<GoalState> = {}): Promise<GoalState> {
+	const goal = goalState(harness.session.sessionId, fields);
+	await harness.session.sessionWriter.appendPlanningState({ mode: "build", plan: null, goal });
+	return goal;
+}
+
+function planState(sessionId: string, phase: PlanPhase): PlanningState {
+	const executed = phase !== "draft" && phase !== "ready";
+	return {
+		mode: executed ? "build" : "plan",
+		plan: {
+			id: "plan-1",
+			revision: 2,
+			phase,
+			title: "Export",
+			summary: "Write the export.",
+			steps: [{ id: "step-1", text: "Write it", status: phase === "completed" ? "completed" : "pending" }],
+			...(executed
+				? {
+						execution: {
+							id: "execution-1",
+							approvedRevision: 1,
+							strategy: "retain_context",
+							sourceSessionId: sessionId,
+							targetSessionId: sessionId,
+						},
+					}
+				: {}),
+		},
+	};
+}
+
+function planningEntries(manager: SessionManager) {
+	return manager.getEntries().filter((entry) => entry.type === "planning_state_change");
+}
+
+function checkpoints(session: AgentSession): string[] {
+	return session.messages.flatMap((message) =>
+		message.role === "custom" && message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE ? [getMessageText(message)] : [],
+	);
+}
+
+/** The transition's result, the session's state, and its last event are all `expected`. */
+function expectCommitted(harness: Harness, returned: PlanningState, expected: PlanningState): void {
+	expect(returned).toEqual(expected);
+	expect(harness.session.planningState).toEqual(expected);
+	expect(harness.eventsOfType("planning_state_changed").at(-1)?.planning).toEqual(expected);
+}
+
+function observed(harness: Harness) {
+	return {
+		branch: harness.sessionManager.getBranch(),
+		planning: harness.session.planningState,
+		events: harness.eventsOfType("planning_state_changed").length,
+	};
+}
+
+async function expectRefused(harness: Harness, transition: () => Promise<PlanningState>, error: string): Promise<void> {
+	const before = observed(harness);
+	await expect(transition()).rejects.toThrow(error);
+	expect(observed(harness)).toEqual(before);
+}
+
+/** Hold the MCP preparation a switch out of Plan mode awaits. */
+function holdBuildPreparation(harness: Harness): { reached: Promise<void>; release: () => void } {
+	const tools = (harness.session as unknown as { _tools: { prepareUnrestrictedMcpForBuild(): Promise<void> } })._tools;
+	const reached = Promise.withResolvers<void>();
+	const released = Promise.withResolvers<void>();
+	tools.prepareUnrestrictedMcpForBuild = async () => {
+		reached.resolve();
+		await released.promise;
+	};
+	return { reached: reached.promise, release: released.resolve };
+}
+
+describe("goal transitions", () => {
+	it.each(["build", "plan"] as const)("starts a goal from %s mode", async (mode) => {
+		const harness = await open();
+		await harness.session.setAgentMode(mode);
+		const objective = `\n${OBJECTIVE}\n`;
+		const started = await harness.session.startGoal(objective);
+		expectCommitted(harness, started, {
+			mode: "build",
+			plan: null,
+			goal: {
+				id: expect.any(String),
+				sessionId: harness.session.sessionId,
+				objective,
+				status: "active",
+				items: [],
+				assumptions: [],
+				checks: 0,
+			},
+		});
+		// The host message that starts the work will carry the goal.
+		expect(checkpoints(harness.session)).toEqual([]);
+	});
+
+	it("replaces an earlier goal", async () => {
+		const harness = await open();
+		const earlier = await seedGoal(harness);
+		const started = await harness.session.startGoal("Fix the import");
+		expect(started.goal).toMatchObject({ objective: "Fix the import", items: [], assumptions: [] });
+		expect(started.goal?.id).not.toBe(earlier.id);
+		expectCommitted(harness, started, harness.session.planningState);
+	});
+
+	it.each(["completed", "handed_off"] as const)("drops a %s plan for a goal", async (phase) => {
+		const harness = await open();
+		await harness.session.sessionWriter.appendPlanningState(planState(harness.session.sessionId, phase));
+		const started = await harness.session.startGoal(OBJECTIVE);
+		expect(started).toMatchObject({ mode: "build", plan: null, goal: { objective: OBJECTIVE } });
+		expectCommitted(harness, started, harness.session.planningState);
+	});
+
+	it.each(["stopped", "incomplete"] as const)("resumes a goal that is %s, with its list", async (status) => {
+		const harness = await open();
+		const goal = await seedGoal(harness, {
+			sessionId: "source-session",
+			status,
+			checks: 3,
+			...(status === "incomplete" ? { reason: "no progress" } : {}),
+		});
+		const { reason: _reason, ...kept } = goal;
+		expectCommitted(harness, await harness.session.resumeGoal(), {
+			mode: "build",
+			plan: null,
+			goal: { ...kept, sessionId: harness.session.sessionId, status: "active", checks: 0 },
+		});
+	});
+
+	it("stops the active goal", async () => {
+		const harness = await open();
+		const goal = await seedGoal(harness);
+		expectCommitted(harness, await harness.session.stopGoal(), {
+			mode: "build",
+			plan: null,
+			goal: { ...goal, status: "stopped" },
+		});
+	});
+
+	it("ends the active goal as incomplete, with a reason cut to its limit", async () => {
+		const harness = await open();
+		const goal = await seedGoal(harness);
+		expectCommitted(harness, await harness.session.endGoalIncomplete(" no progress in 5 turns "), {
+			mode: "build",
+			plan: null,
+			goal: { ...goal, status: "incomplete", reason: "no progress in 5 turns" },
+		});
+
+		await harness.session.resumeGoal();
+		const ended = await harness.session.endGoalIncomplete(`The provider failed: ${"x".repeat(5_000)}`);
+		expect(ended.goal).toMatchObject({ status: "incomplete", reason: expect.stringMatching(/^The provider.*x…$/) });
+		expect(ended.goal?.reason).toHaveLength(1_000);
+	});
+
+	it("neither stops nor ends a goal that is not active, or another one", async () => {
+		const harness = await open();
+		const unchanged = async (transition: () => Promise<PlanningState>) => {
+			const before = observed(harness);
+			expect(await transition()).toEqual(before.planning);
+			expect(observed(harness)).toEqual(before);
+		};
+		await unchanged(() => harness.session.stopGoal());
+		await unchanged(() => harness.session.endGoalIncomplete("no progress"));
+		for (const status of ["stopped", "complete", "incomplete"] as const) {
+			await seedGoal(harness, { status });
+			await unchanged(() => harness.session.stopGoal());
+			await unchanged(() => harness.session.endGoalIncomplete("no progress"));
+		}
+		await seedGoal(harness);
+		await unchanged(() => harness.session.stopGoal("another-goal"));
+	});
+
+	it("refuses to start a goal in a review discussion", async () => {
+		const root = temporaryRoot();
+		const source = await SessionManager.create(root, join(root, "sessions"));
+		managers.push(source);
+		await anchorReviewRun(source, "run");
+		const discussion = { discussionId: "discussion", runId: "run", findingId: "finding", contextSnapshot: {} };
+		const child = await recordReviewDiscussion(source, discussion);
+		const harness = await open({ sessionManager: await SessionManager.open(child) });
+		expect(harness.session.isReviewDiscussion).toBe(true);
+		await expectRefused(harness, () => harness.session.startGoal(OBJECTIVE), "cannot run a goal");
+	});
+
+	it("refuses an objective that is empty or too long, and keeps the earlier goal", async () => {
+		const harness = await open();
+		await seedGoal(harness);
+		for (const objective of ["", " \n\t"]) {
+			await expectRefused(harness, () => harness.session.startGoal(objective), "needs an objective");
+		}
+		await expectRefused(harness, () => harness.session.startGoal("x".repeat(8_001)), "at most 8000 characters");
+	});
+
+	it.each(["draft", "ready", "active"] as const)("refuses to start a goal while a plan is %s", async (phase) => {
+		const harness = await open();
+		await harness.session.sessionWriter.appendPlanningState(planState(harness.session.sessionId, phase));
+		await expectRefused(harness, () => harness.session.startGoal(OBJECTIVE), `the ${phase} plan`);
+	});
+
+	it("refuses to start a goal over a plan that opened while Build mode was prepared", async () => {
+		const harness = await open();
+		await harness.session.setAgentMode("plan");
+		const preparation = holdBuildPreparation(harness);
+		const starting = harness.session.startGoal(OBJECTIVE);
+		await preparation.reached;
+		await harness.session.sessionWriter.appendPlanningState(planState(harness.session.sessionId, "draft"));
+		await expectRefused(
+			harness,
+			() => {
+				preparation.release();
+				return starting;
+			},
+			"the draft plan",
+		);
+	});
+
+	it("refuses to resume a goal that is missing, active, or complete", async () => {
+		const harness = await open();
+		await expectRefused(harness, () => harness.session.resumeGoal(), "no goal to resume");
+		for (const status of ["active", "complete"] as const) {
+			await seedGoal(harness, { status });
+			await expectRefused(harness, () => harness.session.resumeGoal(), `this one is ${status}`);
+		}
+	});
+
+	it("refuses to end a goal as incomplete without a reason", async () => {
+		const harness = await open();
+		await seedGoal(harness);
+		await expectRefused(harness, () => harness.session.endGoalIncomplete(" \n"), "needs a reason");
+	});
+
+	it.each(["active", "stopped"] as const)(
+		"drops a goal that is %s with a mode switch, also to Build",
+		async (status) => {
+			const harness = await open();
+			for (const mode of ["build", "plan"] as const) {
+				await seedGoal(harness, { status });
+				expectCommitted(harness, await harness.session.setAgentMode(mode), { mode, plan: null });
+				expect(harness.session.planningState).not.toHaveProperty("goal");
+			}
+			await harness.session.setAgentMode("build");
+			const before = observed(harness);
+			await harness.session.setAgentMode("build");
+			expect(observed(harness)).toEqual(before);
+		},
+	);
+
+	it.each([
+		["emoji", "\u{1f600}"],
+		["control characters", "\u0001"],
+	])("stops a goal with the longest objective in %s", async (_name, char) => {
+		const harness = await open();
+		const objective = char.repeat(8_000);
+		await harness.session.startGoal(objective);
+		expect((await harness.session.stopGoal()).goal).toMatchObject({ objective, status: "stopped" });
+	});
+});
+
+describe("goals and branches", () => {
+	it("stops the goal of a branch that left it active", async () => {
+		const leaves: Array<string | null> = [];
+		const harness = await open({
+			extensionFactories: [
+				(volt) => {
+					volt.on("session_tree", (event) => {
+						leaves.push(event.newLeafId);
+					});
+				},
+			],
+		});
+		const { session, sessionManager } = harness;
+		harness.setResponses([
+			fauxAssistantMessage("first"),
+			fauxAssistantMessage("second"),
+			fauxAssistantMessage("third"),
+		]);
+		await session.prompt("one");
+		const withoutGoal = sessionManager.getLeafId()!;
+		const goal = await seedGoal(harness);
+		await session.prompt("two");
+		const whileActive = sessionManager.getLeafId()!;
+		await session.stopGoal();
+		await session.prompt("three");
+		const afterStop = sessionManager.getLeafId()!;
+
+		await session.navigateTree(whileActive, { summarize: false });
+		const stopped: PlanningState = { mode: "build", plan: null, goal: { ...goal, status: "stopped" } };
+		expectCommitted(harness, session.planningState, stopped);
+		expect(sessionManager.getBranch().at(-1)).toMatchObject({
+			type: "planning_state_change",
+			parentId: whileActive,
+			planning: stopped,
+		});
+		expect(leaves).toEqual([sessionManager.getLeafId()]);
+
+		const entries = planningEntries(sessionManager).length;
+		for (const target of [withoutGoal, afterStop]) {
+			await session.navigateTree(target, { summarize: false });
+			expect(sessionManager.getLeafId()).toBe(target);
+		}
+		expect(planningEntries(sessionManager)).toHaveLength(entries);
+	});
+});
+
+describe("goals in the model's context", () => {
+	/** The text of the next request the session sends. */
+	async function nextRequest(provider: Harness, session: AgentSession): Promise<string> {
+		const requests: Context[] = [];
+		provider.setResponses([
+			(context) => {
+				requests.push(structuredClone({ messages: context.messages }));
+				return fauxAssistantMessage("Working on it");
+			},
+		]);
+		await session.prompt("Go on");
+		expect(requests).toHaveLength(1);
+		return requests[0]!.messages.map(getMessageText).join("\n");
+	}
+
+	function expectGoalOnce(text: string): void {
+		for (const part of [OBJECTIVE, ...ITEMS.flatMap(({ id, text }) => [text, `(id: ${id})`])]) {
+			expect(text.split(part), part).toHaveLength(2);
+		}
+	}
+
+	it("holds the goal once after compaction", async () => {
+		const harness = await open({
+			extensionFactories: [
+				(volt) => {
+					volt.on("session_before_compact", ({ preparation }) => ({
+						compaction: {
+							summary: "Earlier work.",
+							firstKeptEntryId: preparation.firstKeptEntryId,
+							tokensBefore: preparation.tokensBefore,
+						},
+					}));
+				},
+			],
+		});
+		await seedGoal(harness);
+		harness.setResponses([fauxAssistantMessage("first"), fauxAssistantMessage("second")]);
+		await harness.session.prompt("one");
+		await harness.session.prompt("two");
+		await harness.session.compact();
+		expectGoalOnce(await nextRequest(harness, harness.session));
+	});
+
+	/** A stored session with a user message and `goal`, closed again. */
+	async function storeSession(fields: Partial<GoalState> = {}): Promise<SessionReference> {
+		const root = temporaryRoot();
+		const manager = await SessionManager.create(root, join(root, "sessions"));
+		managers.push(manager);
+		await manager.logWriter.appendSessionInfo("Export");
+		await manager.logWriter.appendMessage({ role: "user", content: "Begin", timestamp: 1 });
+		const goal = goalState(manager.getSessionId(), fields);
+		await manager.logWriter.appendPlanningState({ mode: "build", plan: null, goal });
+		await manager.closePersistence();
+		return manager.getSessionRef()!;
+	}
+
+	async function withSession<T>(
+		provider: Harness,
+		ref: SessionReference,
+		use: (session: AgentSession) => T | Promise<T>,
+		options: Partial<CreateAgentSessionOptions> = {},
+	): Promise<T> {
+		const { session } = await createAgentSession({
+			cwd: provider.tempDir,
+			agentDir: provider.tempDir,
+			sessionManager: await SessionManager.open(ref),
+			model: provider.getModel(),
+			authStorage: provider.authStorage,
+			modelRegistry: provider.session.modelRegistry,
+			settingsManager: provider.settingsManager,
+			resourceLoader: provider.session.resourceLoader,
+			disableMcp: true,
+			...options,
+		});
+		sessions.push(session);
+		try {
+			return await use(session);
+		} finally {
+			session.dispose();
+			await session.waitForClosed();
+			sessions.splice(sessions.indexOf(session), 1);
+		}
+	}
+
+	it("holds the goal once after reopening", async () => {
+		const provider = await open();
+		const ref = await storeSession();
+		const entries = await withSession(provider, ref, (session) => {
+			expect(session.planningState.goal).toMatchObject({ status: "active", items: ITEMS });
+			expect(checkpoints(session)).toHaveLength(1);
+			return session.sessionManager.getEntries();
+		});
+		await withSession(provider, ref, async (session) => {
+			expect(session.sessionManager.getEntries()).toEqual(entries);
+			expectGoalOnce(await nextRequest(provider, session));
+		});
+	});
+
+	it("compares a reopened goal with the newest checkpoint", async () => {
+		const provider = await open();
+		const ref = await storeSession();
+		const reopened: string[][] = [];
+		for (const status of ["open", "done", "open"] as const) {
+			const manager = await SessionManager.open(ref);
+			managers.push(manager);
+			const items: GoalState["items"] = [{ id: "1", text: "Tested", status, note: "export.test.ts" }];
+			const goal = goalState(ref.sessionId, { items });
+			await manager.logWriter.appendPlanningState({ mode: "build", plan: null, goal });
+			await manager.closePersistence();
+			reopened.push(await withSession(provider, ref, checkpoints));
+		}
+		const [first, second, third] = reopened;
+		expect(first).toHaveLength(1);
+		expect(second).toEqual([first![0], expect.stringContaining("[done] Tested")]);
+		expect(third).toEqual([...second!, first![0]]);
+	});
+
+	it("leaves out a goal that is not active", async () => {
+		const provider = await open();
+		for (const status of ["stopped", "complete", "incomplete"] as const) {
+			const ref = await storeSession({ status });
+			await withSession(provider, ref, (session) => {
+				expect(session.planningState.goal?.status).toBe(status);
+				expect(checkpoints(session)).toEqual([]);
+			});
+		}
+	});
+
+	it.each(["build", "plan"] as const)("drops the goal of a session opened in %s mode", async (agentMode) => {
+		const provider = await open();
+		const ref = await storeSession();
+		const check = (session: AgentSession) => {
+			expect(session.planningState).toEqual({ mode: agentMode, plan: null });
+			expect(checkpoints(session)).toEqual([]);
+			return planningEntries(session.sessionManager).length;
+		};
+		const committed = await withSession(provider, ref, check, { agentMode });
+		expect(await withSession(provider, ref, check, { agentMode })).toBe(committed);
+	});
+});

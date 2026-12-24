@@ -2,6 +2,10 @@ import { Buffer } from "node:buffer";
 
 import type {
 	AgentMode,
+	GoalItem,
+	GoalItemStatus,
+	GoalState,
+	GoalStatus,
 	PlanExecution,
 	PlanExecutionStrategy,
 	PlanItem,
@@ -12,6 +16,14 @@ import type {
 	PlanStepStatus,
 	PlanSubstep,
 } from "@hansjm10/volt-protocol";
+import {
+	RPC_GOAL_ASSUMPTIONS_MAX,
+	RPC_GOAL_ITEM_TEXT_MAX_CHARS,
+	RPC_GOAL_ITEMS_MAX,
+	RPC_GOAL_NOTE_MAX_CHARS,
+	RPC_GOAL_OBJECTIVE_MAX_CHARS,
+} from "@hansjm10/volt-protocol/wire-limits";
+import { cloneGoalState, formatGoalCheckpoint } from "./goal.ts";
 import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type {
@@ -45,6 +57,8 @@ const AGENT_MODES = new Set<AgentMode>(["build", "plan"]);
 const PLAN_PHASES = new Set<PlanPhase>(["draft", "ready", "active", "completed", "handed_off"]);
 const PLAN_STEP_STATUSES = new Set<PlanStepStatus>(["pending", "in_progress", "completed"]);
 const PLAN_EXECUTION_STRATEGIES = new Set<PlanExecutionStrategy>(["retain_context", "new_session"]);
+const GOAL_STATUSES = new Set<GoalStatus>(["active", "stopped", "complete", "incomplete"]);
+const GOAL_ITEM_STATUSES = new Set<GoalItemStatus>(["open", "done", "unfinished"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -203,11 +217,90 @@ function parsePlanState(value: unknown): PlanState {
 	};
 }
 
+/** Refuse text over `max` characters, counted as code points. */
+function requireMaxChars(text: string, max: number, field: string): string {
+	if ([...text].length > max) throw new Error(`${field} must have at most ${max} characters`);
+	return text;
+}
+
+function parseGoalNote(value: unknown, field: string): string {
+	return requireMaxChars(requireString(value, field, { nonempty: true }).trim(), RPC_GOAL_NOTE_MAX_CHARS, field);
+}
+
+function requireGoalList(value: unknown, max: number, field: string): unknown[] {
+	if (!Array.isArray(value) || value.length > max) {
+		throw new Error(`${field} must be an array of at most ${max} entries`);
+	}
+	return value;
+}
+
+function parseGoalItem(value: unknown, index: number): GoalItem {
+	const field = `planning.goal.items[${index}]`;
+	if (!isRecord(value)) {
+		throw new Error(`${field} must be an object`);
+	}
+	assertExactKeys(value, new Set(["id", "text", "status", "note"]), field);
+	const status = requireString(value.status, `${field}.status`);
+	if (!GOAL_ITEM_STATUSES.has(status as GoalItemStatus)) {
+		throw new Error(`${field}.status is invalid`);
+	}
+	return {
+		id: requireString(value.id, `${field}.id`, { nonempty: true }),
+		text: requireMaxChars(
+			requireString(value.text, `${field}.text`, { nonempty: true }).trim(),
+			RPC_GOAL_ITEM_TEXT_MAX_CHARS,
+			`${field}.text`,
+		),
+		status: status as GoalItemStatus,
+		...(value.note === undefined ? {} : { note: parseGoalNote(value.note, `${field}.note`) }),
+	};
+}
+
+function parseGoalState(value: unknown): GoalState {
+	if (!isRecord(value)) {
+		throw new Error("planning.goal must be an object");
+	}
+	assertExactKeys(
+		value,
+		new Set(["id", "sessionId", "objective", "status", "items", "assumptions", "checks", "reason"]),
+		"planning.goal",
+	);
+	const status = requireString(value.status, "planning.goal.status");
+	if (!GOAL_STATUSES.has(status as GoalStatus)) {
+		throw new Error("planning.goal.status is invalid");
+	}
+	const items = requireGoalList(value.items, RPC_GOAL_ITEMS_MAX, "planning.goal.items").map(parseGoalItem);
+	const itemIds = new Set<string>();
+	for (const { id } of items) {
+		if (itemIds.has(id)) {
+			throw new Error(`Goal item id is duplicated: ${id}`);
+		}
+		itemIds.add(id);
+	}
+	return {
+		id: requireString(value.id, "planning.goal.id", { nonempty: true }),
+		sessionId: requireString(value.sessionId, "planning.goal.sessionId", { nonempty: true }),
+		// The user's own words, so never trimmed.
+		objective: requireMaxChars(
+			requireString(value.objective, "planning.goal.objective", { nonempty: true }),
+			RPC_GOAL_OBJECTIVE_MAX_CHARS,
+			"planning.goal.objective",
+		),
+		status: status as GoalStatus,
+		items,
+		assumptions: requireGoalList(value.assumptions, RPC_GOAL_ASSUMPTIONS_MAX, "planning.goal.assumptions").map(
+			(assumption, index) => parseGoalNote(assumption, `planning.goal.assumptions[${index}]`),
+		),
+		checks: requireSafeRevision(value.checks, "planning.goal.checks"),
+		...(value.reason === undefined ? {} : { reason: parseGoalNote(value.reason, "planning.goal.reason") }),
+	};
+}
+
 export function parsePlanningState(value: unknown): PlanningState {
 	if (!isRecord(value)) {
 		throw new Error("planning state must be an object");
 	}
-	assertExactKeys(value, new Set(["mode", "plan"]), "planning state");
+	assertExactKeys(value, new Set(["mode", "plan", "goal"]), "planning state");
 	const mode = requireString(value.mode, "planning.mode");
 	if (!AGENT_MODES.has(mode as AgentMode)) {
 		throw new Error("planning.mode is invalid");
@@ -215,7 +308,11 @@ export function parsePlanningState(value: unknown): PlanningState {
 	const parsed: PlanningState = {
 		mode: mode as AgentMode,
 		plan: value.plan === null ? null : parsePlanState(value.plan),
+		...(value.goal === undefined ? {} : { goal: parseGoalState(value.goal) }),
 	};
+	if (parsed.goal && (parsed.mode !== "build" || parsed.plan !== null)) {
+		throw new Error("A goal requires Build mode without a plan");
+	}
 	assertPlanningStateWithinBounds(parsed);
 	return parsed;
 }
@@ -236,7 +333,11 @@ export function clonePlanState(plan: PlanState): PlanState {
 }
 
 export function clonePlanningState(state: PlanningState): PlanningState {
-	return { mode: state.mode, plan: state.plan === null ? null : clonePlanState(state.plan) };
+	return {
+		mode: state.mode,
+		plan: state.plan === null ? null : clonePlanState(state.plan),
+		...(state.goal === undefined ? {} : { goal: cloneGoalState(state.goal) }),
+	};
 }
 
 /** A copy of a branch's latest Plan mode snapshot, or Build mode without a plan when it has none. */
@@ -343,7 +444,16 @@ export function formatPlanPolicy(mode: AgentMode, phase?: PlanPhase, scratchWrit
 	return "";
 }
 
+/** Whether the model needs the state's checkpoint in its context: for a draft or active plan, or an active goal. */
+export function planningStateNeedsCheckpoint(state: PlanningState): boolean {
+	return (
+		state.goal?.status === "active" ||
+		(state.plan !== null && (state.mode === "plan" || state.plan.phase === "active"))
+	);
+}
+
 export function formatPlanCheckpoint(state: PlanningState): string {
+	if (state.goal) return formatGoalCheckpoint(state.goal);
 	if (!state.plan) return "";
 	const marker = (status: PlanStepStatus): string =>
 		status === "completed" ? "[x]" : status === "in_progress" ? "[>]" : "[ ]";
