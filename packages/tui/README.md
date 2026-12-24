@@ -481,10 +481,15 @@ const md = new Markdown(
   1,              // paddingX
   1,              // paddingY
   theme,          // MarkdownTheme
-  defaultStyle    // optional DefaultTextStyle
+  defaultStyle,   // optional DefaultTextStyle
+  options         // optional MarkdownOptions
 );
 md.setText("Updated markdown");
 ```
+
+**Options:**
+- `preserveOrderedListMarkers` - Keep the source's list markers instead of normalizing them
+- `compactHeadings` - Set headings without `#` markers or an added blank row below, and give the heading style to bold text that labels a section: alone on its line, or ending in a colon at the start of one
 
 **Features:**
 - Headings, bold, italic, code blocks, lists, links, blockquotes

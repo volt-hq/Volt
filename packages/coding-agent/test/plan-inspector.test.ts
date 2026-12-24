@@ -1,8 +1,9 @@
-import { setKeybindings, visibleWidth } from "@hansjm10/volt-tui";
+import { setKeybindings, TuiAltScreen, visibleWidth } from "@hansjm10/volt-tui";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { VirtualTerminal } from "../../tui/test/virtual-terminal.ts";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import type { PlanningState, PlanPhase, PlanState } from "../src/core/planning.ts";
-import { initTheme } from "../src/core/theme/runtime.ts";
+import { initTheme, setTheme, theme } from "../src/core/theme/runtime.ts";
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsAction } from "../src/modes/interactive/components/plan-status.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
@@ -299,6 +300,140 @@ describe("PlanInspectorComponent", () => {
 		expect(leaf?.[2]).toHaveLength(leaf?.[1]?.length ?? -1);
 		expect(leaf?.[3]).toBe(leaf?.[2]);
 		expect(output.replace(/\s+/g, " ")).toContain("capped backoff; the fetch tests cover each status.");
+	});
+
+	it("renders the summary as Markdown at every pane width", () => {
+		const state = planning("ready");
+		state.plan!.summary = [
+			"**Why:** `/plan` output is hard to read.",
+			"",
+			"**Approach**",
+			"- Render the summary with the Markdown component that the transcript already uses for the same text",
+			"",
+			"### Constraints",
+			"| Mode | Body |",
+			"| --- | --- |",
+			"| regular | `render()` |",
+			"",
+			"```ts",
+			"const ready = true;",
+			"```",
+		].join("\n");
+		const inspector = createInspector(state);
+		inspector.setViewportRows(60);
+		for (const width of [48, 72, 120]) {
+			const lines = inspector.render(width).lines;
+			for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			const output = lines.map((line) => stripAnsi(line).trimEnd()).join("\n");
+			expect(output).toContain(" Why: /plan output is hard to read.");
+			// A label or heading sits directly above what it heads.
+			expect(output).toMatch(/^ Approach\n - Render the summary/m);
+			expect(output).toMatch(/^ Constraints\n ┌/m);
+			expect(output).toMatch(/│ regular │ render\(\) │/);
+			expect(output).toContain("const ready = true;");
+			expect(output).not.toContain("**");
+			expect(output).not.toContain("###");
+			expect(output).not.toContain("`render()`");
+		}
+		// A wrapped list item continues under its text.
+		expect(text(inspector, 48)).toMatch(/^ - Render the summary .*\n {3}\S/m);
+	});
+
+	it("follows the summary when it changes, goes away, or comes with another plan", () => {
+		const state = planning("active", 30);
+		const inspector = createInspector(state);
+		expect(text(inspector)).toContain("Canonical active lifecycle summary");
+
+		// The same plan object, edited in place.
+		state.plan!.summary = "Edited **summary**";
+		inspector.setPlanning(state);
+		expect(text(inspector)).toContain("Edited summary");
+		expect(text(inspector)).not.toContain("Canonical active");
+
+		inspector.handleInput("\x1b[B");
+		inspector.handleInput("\x1b[B");
+		expect(text(inspector)).toContain("rows 3–");
+		inspector.setPlanning({ ...state, plan: { ...state.plan!, revision: 5, summary: "Edited again" } });
+		expect(text(inspector)).toContain("rows 3–");
+		expect(text(inspector)).toContain("Edited again");
+
+		const { summary: _summary, ...bare } = state.plan!;
+		inspector.setPlanning({ ...state, plan: bare });
+		expect(text(inspector)).not.toContain("Edited");
+
+		inspector.setPlanning({ ...state, plan: { ...state.plan!, id: "plan-2", summary: "Another plan" } });
+		expect(text(inspector)).toContain("rows 1–");
+		expect(text(inspector)).toContain("Another plan");
+	});
+
+	it("recolors the summary when the theme changes in fullscreen", async () => {
+		const terminal = new VirtualTerminal(60, 24);
+		const inspector = createInspector(planning("ready"));
+		inspector.setFullscreenActive(true);
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		tui.addChild(inspector);
+		tui.setLayoutRoot(inspector.getFullscreenLayout());
+		const colorOf = (word: string): number | undefined => {
+			const rows = terminal.getViewport();
+			const row = rows.findIndex((line) => line.includes(word));
+			return terminal.getCellStyle(rows[row]!.indexOf(word), row).foreground;
+		};
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const dark = colorOf("Canonical");
+			expect(dark).toBe(colorOf("Lifecycle step 3"));
+
+			setTheme("light");
+			tui.invalidate();
+			tui.requestRender();
+			await terminal.waitForRender();
+			expect(colorOf("Canonical")).not.toBe(dark);
+			expect(colorOf("Canonical")).toBe(colorOf("Lifecycle step 3"));
+		} finally {
+			tui.stop({ preserveScreen: true });
+			initTheme("dark");
+		}
+	});
+
+	it("recolors the summary when the theme changed while the pane was hidden", () => {
+		const state = planning("ready");
+		state.plan!.summary = "**Why:** `code` and prose";
+		const inspector = createInspector(state);
+		const dark = inspector.render(60).lines;
+		try {
+			setTheme("light");
+			const light = inspector.render(60).lines;
+			expect(light).not.toEqual(dark);
+			expect(light).toEqual(createInspector(state).render(60).lines);
+		} finally {
+			initTheme("dark");
+		}
+	});
+
+	it("styles code spans in checklist items and leaves other Markdown as written", () => {
+		const state = planning("draft", 1);
+		state.plan!.steps = [
+			{ id: "done", text: "Parse `config`", status: "completed", note: "Ran `npm test`" },
+			{
+				id: "next",
+				text: "Call `settle()` next",
+				detail: "Match *.ts and **/*.js, not ``a`b``; an open ` stays",
+				status: "pending",
+			},
+		];
+		const rendered = createInspector(state).render(72).lines.join("\n");
+		const output = stripAnsi(rendered);
+		expect(output).toContain("1 Parse config");
+		expect(output).toContain("↳ Ran npm test");
+		expect(output).toContain("2 Call settle() next");
+		expect(output).toContain("Match *.ts and **/*.js, not a`b; an open ` stays");
+		// The text after a span returns to its own color, and a finished item stays muted throughout.
+		expect(rendered).toContain(
+			`${theme.fg("text", "Call ")}${theme.fg("mdCode", "settle()")}${theme.fg("text", " next")}`,
+		);
+		expect(rendered).toContain(`${theme.fg("dim", "Ran ")}${theme.fg("mdCode", "npm test")}`);
+		expect(rendered).toContain(`${theme.fg("muted", "Parse ")}${theme.fg("muted", "config")}`);
 	});
 
 	it("keeps an outcome's task count whole: beside its text where it fits, else below it", () => {

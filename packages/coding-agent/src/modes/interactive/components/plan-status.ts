@@ -20,6 +20,7 @@ import {
 	getPlanExecutionPosition,
 	insetPlanLines,
 	type NumberedPlanLeaf,
+	PlanSummaryView,
 	planSizeText,
 	renderPlanBadge,
 	renderPlanBody,
@@ -270,6 +271,7 @@ export class PlanDetailsComponent implements Component {
 	private readonly onClose: () => void;
 	private readonly onTextInput: ((data: string) => void) | undefined;
 	private readonly requestRender: () => void;
+	private readonly summaryView = new PlanSummaryView();
 	private readonly bodyScroll: ScrollView;
 	private readonly fullscreenLayout: VStack;
 	private actionIndex = 0;
@@ -392,7 +394,7 @@ export class PlanDetailsComponent implements Component {
 
 	/** The shared plan body, inset, after a blank row below the header. */
 	private renderBody(width: number): string[] {
-		return insetPlanLines(width, (inner) => ["", ...renderPlanBody(this.plan, inner)]);
+		return insetPlanLines(width, (inner) => ["", ...renderPlanBody(this.plan, inner, this.summaryView)]);
 	}
 
 	private renderFullscreenHeader(width: number): string[] {
