@@ -1,5 +1,5 @@
 import assert from "node:assert";
-import { describe, it } from "node:test";
+import { after, before, describe, it } from "node:test";
 import { type Component, type ScrollbackCommit, type ScrollbackSource, TuiMainScreen } from "../src/index.ts";
 import { createRenderFrame, type RenderFrame } from "../src/render-frame.ts";
 import { VirtualTerminal } from "./virtual-terminal.ts";
@@ -316,4 +316,161 @@ describe("TuiMainScreen scrollback", () => {
 			tui.stop();
 		}
 	});
+});
+
+describe("TuiMainScreen scrollback when the Termux keyboard changes the rows", () => {
+	let termuxVersion: string | undefined;
+
+	before(() => {
+		termuxVersion = process.env["TERMUX_VERSION"];
+		process.env["TERMUX_VERSION"] = "1";
+	});
+
+	after(() => {
+		if (termuxVersion === undefined) delete process.env["TERMUX_VERSION"];
+		else process.env["TERMUX_VERSION"] = termuxVersion;
+	});
+
+	/** `length` distinct lines: `name-1`, `name-2`, and so on. */
+	function numbered(name: string, length: number): string[] {
+		return Array.from({ length }, (_, index) => `${name}-${index + 1}`);
+	}
+
+	/** Lines as they read on a screen of `rows` rows: blank below the last one. */
+	function padded(lines: readonly string[], rows: number): string[] {
+		return [...lines, ...Array.from({ length: rows - lines.length }, () => "")];
+	}
+
+	/**
+	 * Show `live` on 40 rows, below a line the shell wrote and any `committed` rows, then run `change`: scrollback is
+	 * neither cleared nor replayed, and the shell's line is still there once.
+	 */
+	async function keepsScrollback(
+		content: { live: string[]; committed?: string[] },
+		change: (context: ReturnType<typeof setup>) => Promise<void>,
+	): Promise<void> {
+		const context = setup(40, 40);
+		const { terminal, tui, source } = context;
+		terminal.write("SHELL_SENTINEL\r\n");
+		source.live = content.live;
+		source.commit(...(content.committed ?? []));
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const replaysBefore = source.replays;
+			terminal.clearWrites();
+
+			await change(context);
+
+			assert.ok(!terminal.getWrites().includes("\x1b[3J"), "scrollback is not cleared");
+			assert.strictEqual(source.replays, replaysBefore, "scrollback is not replayed");
+			assert.strictEqual(count(terminal.getScrollBuffer(), "SHELL_SENTINEL"), 1);
+		} finally {
+			tui.stop();
+		}
+	}
+
+	it("keeps scrollback when a frame shorter than the screen changes after a shrink", async () => {
+		await keepsScrollback({ live: numbered("live", 24) }, async ({ terminal, tui, source }) => {
+			terminal.resize(40, 30);
+			await terminal.waitForRender();
+			source.live.splice(1, 0, "inserted");
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			assert.deepStrictEqual(
+				terminal.getScrollBuffer().filter((line) => line),
+				["SHELL_SENTINEL", "live-1", "inserted", ...numbered("live", 24).slice(1)],
+			);
+		});
+	});
+
+	it("shows the newest lines when a line above the new viewport arrives with the shrink", async () => {
+		await keepsScrollback({ live: numbered("live", 24) }, async ({ terminal, source }) => {
+			source.live.splice(1, 0, "inserted");
+			terminal.resize(40, 20);
+			await terminal.waitForRender();
+
+			assert.deepStrictEqual(terminal.getViewport(), numbered("live", 24).slice(-20));
+		});
+	});
+
+	it("shows the same screen again when the rows shrink and return", async () => {
+		await keepsScrollback({ live: numbered("live", 24) }, async ({ terminal }) => {
+			const viewportBefore = terminal.getViewport();
+			for (const rows of [20, 40]) {
+				terminal.resize(40, rows);
+				await terminal.waitForRender();
+			}
+
+			assert.deepStrictEqual(terminal.getViewport(), viewportBefore);
+			const buffer = terminal.getScrollBuffer();
+			for (const line of numbered("live", 24)) assert.strictEqual(count(buffer, line), 1, line);
+		});
+	});
+
+	it("keeps scrollback when a long conversation's rows shrink a second time", async () => {
+		const committed = numbered("row", 60);
+		await keepsScrollback({ live: numbered("live", 3), committed }, async ({ terminal, tui, source }) => {
+			for (const rows of [20, 40, 20]) {
+				terminal.resize(40, rows);
+				await terminal.waitForRender();
+			}
+			source.live.splice(1, 0, "inserted");
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			assert.deepStrictEqual(terminal.getViewport().slice(-4), ["live-1", "inserted", "live-2", "live-3"]);
+			const buffer = terminal.getScrollBuffer();
+			for (const line of committed) assert.strictEqual(count(buffer, line), 1, line);
+		});
+	});
+
+	it("keeps committed rows once when the live frame loses a line with the shrink and is still on screen", async () => {
+		const committed = numbered("row", 37);
+		await keepsScrollback({ live: numbered("live", 3), committed }, async ({ terminal, source }) => {
+			source.live = numbered("live", 2);
+			terminal.resize(40, 20);
+			await terminal.waitForRender();
+
+			const buffer = terminal.getScrollBuffer();
+			for (const line of committed) assert.strictEqual(count(buffer, line), 1, line);
+			assert.deepStrictEqual(terminal.getViewport(), padded([...committed.slice(20), ...source.live], 20));
+		});
+	});
+
+	it("keeps an overlay and the committed lines under it on screen when the rows shrink", async () => {
+		const committed = numbered("row", 25);
+		const live = numbered("live", 3);
+		await keepsScrollback({ live, committed }, async ({ terminal, tui }) => {
+			tui.showOverlay(
+				{ render: () => createRenderFrame(["OVERLAY"]), invalidate: () => {} },
+				{ anchor: "top-left" },
+			);
+			await terminal.waitForRender();
+			terminal.resize(40, 20);
+			await terminal.waitForRender();
+			const firstRow = terminal.getViewport()[0];
+			assert.ok(firstRow?.startsWith("OVERLAY"), `the first row is ${firstRow}`);
+
+			tui.hideOverlay();
+			await terminal.waitForRender();
+			assert.deepStrictEqual(terminal.getViewport(), [...committed.slice(8), ...live]);
+		});
+	});
+
+	for (const { lines, rows } of [
+		{ lines: 24, rows: 24 },
+		{ lines: 8, rows: 20 },
+	]) {
+		it(`shows the whole frame when it goes from 40 to ${lines} lines as the rows go from 40 to ${rows}`, async () => {
+			await keepsScrollback({ live: numbered("tall", 40) }, async ({ terminal, source }) => {
+				source.live = numbered("short", lines);
+				terminal.resize(40, rows);
+				await terminal.waitForRender();
+
+				assert.deepStrictEqual(terminal.getViewport(), padded(source.live, rows));
+			});
+		});
+	}
 });
