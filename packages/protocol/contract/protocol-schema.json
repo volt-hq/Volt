@@ -19310,6 +19310,9 @@
 					"items": {
 						"$ref": "#/$defs/ScopedModel"
 					}
+				},
+				"error": {
+					"type": "string"
 				}
 			},
 			"additionalProperties": false

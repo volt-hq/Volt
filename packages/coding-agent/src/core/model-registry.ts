@@ -288,18 +288,13 @@ export type ResolvedRequestAuth =
 			error: string;
 	  };
 
-/** Result of loading custom models from models.json */
+/** What the models.json in use adds to the built-in models */
 interface CustomModelsResult {
 	models: Model<Api>[];
 	/** Providers with baseUrl/headers/apiKey overrides for built-in models */
 	overrides: Map<string, ProviderOverride>;
 	/** Per-model overrides: provider -> modelId -> override */
 	modelOverrides: Map<string, Map<string, ModelOverride>>;
-	error: string | undefined;
-}
-
-function emptyCustomModelsResult(error?: string): CustomModelsResult {
-	return { models: [], overrides: new Map(), modelOverrides: new Map(), error };
 }
 
 function mergeCompat(
@@ -385,6 +380,8 @@ export class ModelRegistry {
 	private modelRequestHeaders: Map<string, Record<string, string>> = new Map();
 	private registeredProviders: Map<string, ProviderConfigInput> = new Map();
 	private loadError: string | undefined = undefined;
+	/** The last models.json that could be read: it stays in use while the file cannot be. Empty without a file. */
+	private modelsConfig: ModelsConfig = { providers: {} };
 	readonly authStorage: AuthStorage;
 	private modelsJsonPath: string | undefined;
 
@@ -441,25 +438,16 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Get any error from loading models.json (undefined if no error).
+	 * Why models.json could not be read (undefined if no error). Until it can be, the registry keeps
+	 * the last version it read; one created while the file is broken has only built-in models.
 	 */
 	getError(): string | undefined {
 		return this.loadError;
 	}
 
 	private loadModels(): void {
-		// Load custom models and overrides from models.json
-		const {
-			models: customModels,
-			overrides,
-			modelOverrides,
-			error,
-		} = this.modelsJsonPath ? this.loadCustomModels(this.modelsJsonPath) : emptyCustomModelsResult();
-
-		if (error) {
-			this.loadError = error;
-			// Keep built-in models even if custom models failed to load
-		}
+		if (this.modelsJsonPath) this.readModelsConfig(this.modelsJsonPath);
+		const { models: customModels, overrides, modelOverrides } = this.applyModelsConfig(this.modelsConfig);
 
 		const builtInModels = this.loadBuiltInModels(overrides, modelOverrides);
 		let combined = this.mergeCustomModels(builtInModels, customModels);
@@ -526,9 +514,11 @@ export class ModelRegistry {
 		return merged;
 	}
 
-	private loadCustomModels(modelsJsonPath: string): CustomModelsResult {
+	/** Read models.json into `modelsConfig`. A file that cannot be read sets `loadError` and leaves the last one. */
+	private readModelsConfig(modelsJsonPath: string): void {
 		if (!existsSync(modelsJsonPath)) {
-			return emptyCustomModelsResult();
+			this.modelsConfig = { providers: {} };
+			return;
 		}
 
 		try {
@@ -541,7 +531,8 @@ export class ModelRegistry {
 						.Errors(parsed)
 						.map((error) => `  - ${formatValidationPath(error)}: ${error.message}`)
 						.join("\n") || "Unknown schema error";
-				return emptyCustomModelsResult(`Invalid models.json schema:\n${errors}\n\nFile: ${modelsJsonPath}`);
+				this.loadError = `Invalid models.json schema:\n${errors}\n\nFile: ${modelsJsonPath}`;
+				return;
 			}
 
 			const config = parsed as ModelsConfig;
@@ -549,37 +540,41 @@ export class ModelRegistry {
 			// Additional validation
 			this.validateConfig(config);
 
-			const overrides = new Map<string, ProviderOverride>();
-			const modelOverrides = new Map<string, Map<string, ModelOverride>>();
-
-			for (const [providerName, providerConfig] of Object.entries(config.providers)) {
-				if (providerConfig.baseUrl || providerConfig.compat || providerConfig.promptCache !== undefined) {
-					overrides.set(providerName, {
-						baseUrl: providerConfig.baseUrl,
-						compat: providerConfig.compat,
-						promptCache: providerConfig.promptCache,
-					});
-				}
-
-				this.storeProviderRequestConfig(providerName, providerConfig);
-
-				if (providerConfig.modelOverrides) {
-					modelOverrides.set(providerName, new Map(Object.entries(providerConfig.modelOverrides)));
-					for (const [modelId, modelOverride] of Object.entries(providerConfig.modelOverrides)) {
-						this.storeModelHeaders(providerName, modelId, modelOverride.headers);
-					}
-				}
-			}
-
-			return { models: this.parseModels(config), overrides, modelOverrides, error: undefined };
+			this.modelsConfig = config;
 		} catch (error) {
 			if (error instanceof SyntaxError) {
-				return emptyCustomModelsResult(`Failed to parse models.json: ${error.message}\n\nFile: ${modelsJsonPath}`);
+				this.loadError = `Failed to parse models.json: ${error.message}\n\nFile: ${modelsJsonPath}`;
+				return;
 			}
-			return emptyCustomModelsResult(
-				`Failed to load models.json: ${error instanceof Error ? error.message : error}\n\nFile: ${modelsJsonPath}`,
-			);
+			this.loadError = `Failed to load models.json: ${error instanceof Error ? error.message : error}\n\nFile: ${modelsJsonPath}`;
 		}
+	}
+
+	/** Store the request keys and headers `config` holds; returns its models and overrides. */
+	private applyModelsConfig(config: ModelsConfig): CustomModelsResult {
+		const overrides = new Map<string, ProviderOverride>();
+		const modelOverrides = new Map<string, Map<string, ModelOverride>>();
+
+		for (const [providerName, providerConfig] of Object.entries(config.providers)) {
+			if (providerConfig.baseUrl || providerConfig.compat || providerConfig.promptCache !== undefined) {
+				overrides.set(providerName, {
+					baseUrl: providerConfig.baseUrl,
+					compat: providerConfig.compat,
+					promptCache: providerConfig.promptCache,
+				});
+			}
+
+			this.storeProviderRequestConfig(providerName, providerConfig);
+
+			if (providerConfig.modelOverrides) {
+				modelOverrides.set(providerName, new Map(Object.entries(providerConfig.modelOverrides)));
+				for (const [modelId, modelOverride] of Object.entries(providerConfig.modelOverrides)) {
+					this.storeModelHeaders(providerName, modelId, modelOverride.headers);
+				}
+			}
+		}
+
+		return { models: this.parseModels(config), overrides, modelOverrides };
 	}
 
 	private validateConfig(config: ModelsConfig): void {
@@ -694,7 +689,7 @@ export class ModelRegistry {
 
 	/**
 	 * Get all models (built-in + custom).
-	 * If models.json had errors, returns only built-in models.
+	 * While models.json cannot be read, the custom ones are those of the last version that could be.
 	 */
 	getAll(): Model<Api>[] {
 		return this.client.getModels();
