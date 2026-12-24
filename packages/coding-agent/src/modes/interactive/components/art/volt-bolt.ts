@@ -50,9 +50,9 @@ export const SNAP_PULSE_START_MS = 640;
 export const SNAP_PULSE_END_MS = 1320;
 const SNAP_PULSE_DURATION_MS = SNAP_PULSE_END_MS - SNAP_PULSE_START_MS;
 
-type Point = readonly [x: number, y: number];
+export type Point = readonly [x: number, y: number];
 
-interface BoltHalf {
+export interface BoltHalf {
 	readonly kind: "dark" | "light";
 	readonly points: readonly Point[];
 	readonly center: Point;
@@ -61,7 +61,7 @@ interface BoltHalf {
 }
 
 /** The Volt lightning bolt halves in 102x134 design space (matching site/public/volt-mark.svg). */
-const BOLT_HALVES: readonly BoltHalf[] = [
+export const BOLT_HALVES: readonly BoltHalf[] = [
 	{
 		kind: "dark",
 		points: [
@@ -150,7 +150,7 @@ export function snapImpactAt(elapsedMs: number): number {
 	return clamp(envelope > 0 ? envelope ** 1.25 : 0, 0, 1);
 }
 
-function isInsidePolygon(points: readonly Point[], x: number, y: number): boolean {
+export function isInsidePolygon(points: readonly Point[], x: number, y: number): boolean {
 	let inside = false;
 	for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
 		const [xi, yi] = points[i]!;
@@ -181,12 +181,12 @@ function distanceToPolygon(points: readonly Point[], x: number, y: number): numb
 	return minDist;
 }
 
-interface TransformedHalf {
+export interface TransformedHalf {
 	readonly kind: "dark" | "light";
 	readonly points: readonly Point[];
 }
 
-function transformHalves(separation: number): readonly TransformedHalf[] {
+export function transformHalves(separation: number): readonly TransformedHalf[] {
 	return BOLT_HALVES.map((half) => {
 		const radians = (half.apartDegrees * separation * Math.PI) / 180;
 		const cos = Math.cos(radians);
@@ -211,7 +211,7 @@ function transformHalves(separation: number): readonly TransformedHalf[] {
  */
 type BoltRegion = 0 | 1 | 2 | 3 | 4;
 
-interface BoltPalette {
+export interface BoltPalette {
 	readonly auraDim: Rgb;
 	readonly auraBright: Rgb;
 	readonly boltDarkLo: Rgb;
@@ -221,7 +221,7 @@ interface BoltPalette {
 	readonly sheen: Rgb;
 }
 
-function getBoltPalette(lightTheme: boolean): BoltPalette {
+export function getBoltPalette(lightTheme: boolean): BoltPalette {
 	const accent = resolveThemeRgb("accent", lightTheme ? "#7c3aed" : "#bf5af2");
 	const border = resolveThemeRgb("border", "#7d6bfa");
 
