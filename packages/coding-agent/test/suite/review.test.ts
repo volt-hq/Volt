@@ -35,7 +35,7 @@ import type {
 	ReviewPresentationReport,
 	ReviewVerificationReport,
 } from "../../src/core/review-report.ts";
-import { type ReviewSnapshot, resolveReviewSnapshot } from "../../src/core/review-snapshot.ts";
+import { type ReviewSnapshot, type ReviewTarget, resolveReviewSnapshot } from "../../src/core/review-snapshot.ts";
 import {
 	createReviewRunRecord,
 	followUpReviewPlan,
@@ -45,6 +45,7 @@ import {
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createSessionManagerTestOwner } from "../session-manager-owner.ts";
 import { createTestBodyOwner } from "../test-body-owner.ts";
+import { commitUnwrittenFiles, TOO_LONG_NAME } from "../utilities/byte-review-repository.ts";
 import { gitFixture } from "../utilities/git-fixture.ts";
 import { createHarness, type Harness } from "./harness.ts";
 
@@ -154,9 +155,10 @@ function initializeSnapshotRepository(cwd: string, agentsPolicy = "BASE AGENT PO
 
 const initializeDefaultSnapshotRepository = gitFixture(initializeSnapshotRepository);
 
+/** The uncommitted change, or, with `unwritten`, a commit of it that adds files of these names, which are not on disk. */
 async function createSnapshotRepository(
 	harness: Harness,
-	options: { agentsPolicy?: string; maxBlobBytes?: number; signal?: AbortSignal } = {},
+	options: { agentsPolicy?: string; maxBlobBytes?: number; signal?: AbortSignal; unwritten?: readonly string[] } = {},
 ): Promise<ReviewSnapshot> {
 	options.signal?.throwIfAborted();
 	if (options.agentsPolicy === undefined) initializeDefaultSnapshotRepository(harness.tempDir);
@@ -166,7 +168,12 @@ async function createSnapshotRepository(
 		join(harness.tempDir, "src", "value.ts"),
 		"export function divide(amount: number, divisor: number) {\n\tif (divisor === 0) return amount;\n\treturn amount / divisor;\n}\n",
 	);
-	const snapshot = await resolveReviewSnapshot({ kind: "uncommitted" }, harness.tempDir, {
+	let target: ReviewTarget = { kind: "uncommitted" };
+	if (options.unwritten) {
+		git(harness.tempDir, "add", "REVIEW.md", "src");
+		target = { kind: "commit", sha: commitUnwrittenFiles(harness.tempDir, options.unwritten) };
+	}
+	const snapshot = await resolveReviewSnapshot(target, harness.tempDir, {
 		maxCommitRefBytes: 1_024,
 		maxPullRequestNumber: MAX_PULL_REQUEST_NUMBER,
 		signal: options.signal,
@@ -1115,10 +1122,13 @@ describe("review pipeline", () => {
 		});
 	});
 
-	it("follows an earlier run: reviews everything, keeps the id of a finding still open, and returns the fixed ones", async () => {
+	it.each([
+		{ head: "a head without tools", unwritten: undefined, tools: [] },
+		{ head: "a head the filesystem cannot hold, with tools granted", unwritten: [TOO_LONG_NAME], tools: ["bash"] },
+	])("follows an earlier run: reviews everything, settles its findings ($head)", async ({ unwritten, tools }) => {
 		const harness = await createHarness();
 		harnesses.push(harness);
-		const snapshot = await createSnapshotRepository(harness);
+		const snapshot = await createSnapshotRepository(harness, { unwritten });
 		snapshots.push(snapshot);
 		const prior = (id: string, fingerprint: string): ReviewFinding => ({
 			id,
@@ -1163,13 +1173,14 @@ describe("review pipeline", () => {
 			},
 		});
 		const prompts: string[] = [];
-		const pageDiffs = [
-			fauxAssistantMessage(fauxToolCall("review_diff", { path: "src/value.ts" }), { stopReason: "toolUse" }),
-			fauxAssistantMessage(fauxToolCall("review_diff", { path: "REVIEW.md" }), { stopReason: "toolUse" }),
-		];
+		const offered: string[] = [];
+		const pageDiffs = ["src/value.ts", "REVIEW.md", ...(unwritten ?? [])].map((path) =>
+			fauxAssistantMessage(fauxToolCall("review_diff", { path }), { stopReason: "toolUse" }),
+		);
 		// Each pass pages the changed files first, and its prompt is recorded.
 		const recordPrompt: FauxResponseFactory = (context) => {
 			prompts.push(JSON.stringify(context.messages));
+			offered.push(...(context.tools ?? []).map((tool) => tool.name));
 			return fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" });
 		};
 		harness.setResponses([
@@ -1216,6 +1227,7 @@ describe("review pipeline", () => {
 			resolved: snapshot,
 			controls: { scopeMode: "full" },
 			incrementalPlan: followUpReviewPlan(previousRun, snapshot, []),
+			tools,
 		});
 		snapshots.splice(snapshots.indexOf(snapshot), 1);
 		expect(run.errorMessage).toBeUndefined();
@@ -1234,15 +1246,25 @@ describe("review pipeline", () => {
 		]);
 		expect(run.fixedPriorFindings).toEqual([expect.objectContaining({ findingId: "was-fixed", outcome: "fixed" })]);
 		expect(run.parsed).toMatchObject({ completionStatus: "complete", overallCorrectness: "incorrect" });
+		expect(offered).toContain("review_diff");
+		expect(offered).not.toContain("bash");
+		expect(run.parsed?.coverage.residualRisk.filter((risk) => risk.includes(TOO_LONG_NAME))).toHaveLength(
+			unwritten ? 1 : 0,
+		);
 	});
 
 	describe("the checkout of a review that runs commands", () => {
-		async function reviewWithSetup(setup: { command: string; timeoutMs?: number }, responses: FauxResponseFactory[]) {
+		async function reviewWithSetup(
+			setup: { command: string; timeoutMs?: number },
+			responses: FauxResponseFactory[],
+			unwritten?: readonly string[],
+		) {
 			const harness = await createHarness();
 			harnesses.push(harness);
-			const snapshot = await createSnapshotRepository(harness);
+			const snapshot = await createSnapshotRepository(harness, { unwritten });
 			snapshots.push(snapshot);
 			harness.setResponses(responses);
+			const onSetup = vi.fn();
 			const run = await runReview({
 				cwd: harness.tempDir,
 				agentDir: harness.tempDir,
@@ -1252,13 +1274,111 @@ describe("review pipeline", () => {
 				modelRegistry: harness.session.modelRegistry,
 				settingsManager: harness.settingsManager,
 				resolved: snapshot,
-				controls: { scopeMode: "full", scope: ["src/**"] },
+				controls: { scopeMode: "full", scope: ["src/**", ...(unwritten ?? [])] },
 				tools: ["bash"],
 				setup,
+				onSetup,
 			});
 			snapshots.splice(snapshots.indexOf(snapshot), 1);
-			return { run, workspace: harness.tempDir };
+			return { run, workspace: harness.tempDir, onSetup };
 		}
+
+		/** A review with `bash` and a setup that would fail it, of a head with files `names`: it runs neither. */
+		async function expectReviewWithoutCheckout(names: readonly string[], reason: string) {
+			const passes: Array<{ prompt: string; tools: string[] }> = [];
+			const startPass: FauxResponseFactory = (context) => {
+				passes.push({
+					prompt: JSON.stringify(context.messages),
+					tools: (context.tools ?? []).map((tool) => tool.name),
+				});
+				return fauxAssistantMessage(fauxToolCall("review_changed_files", {}), { stopReason: "toolUse" });
+			};
+			const pageDiffs = ["src/value.ts", ...names].map(
+				(path) => () => fauxAssistantMessage(fauxToolCall("review_diff", { path }), { stopReason: "toolUse" }),
+			);
+			const { run, onSetup } = await reviewWithSetup(
+				{ command: "exit 3" },
+				[
+					startPass,
+					...pageDiffs,
+					() =>
+						fauxAssistantMessage(
+							fauxToolCall("report_review_candidates", { summary: "Nothing.", candidates: [], limitations: [] }),
+							{ stopReason: "toolUse" },
+						),
+					startPass,
+					...pageDiffs,
+					() =>
+						fauxAssistantMessage(
+							fauxToolCall("report_review_verification", {
+								summary: "Nothing omitted.",
+								assessment: "complete",
+								decisions: [],
+								priorFindingDecisions: [],
+								limitations: [],
+							}),
+							{ stopReason: "toolUse" },
+						),
+				],
+				names,
+			);
+			expect(run.errorMessage).toBeUndefined();
+			expect(onSetup).not.toHaveBeenCalled();
+			expect(passes).toHaveLength(2);
+			for (const pass of passes) {
+				expect(pass.tools).toContain("review_diff");
+				expect(pass.tools).not.toContain("bash");
+				expect(pass.prompt).toContain("No command-capable tool is available");
+			}
+			expect(run.parsed).toMatchObject({ completionStatus: "complete", overallCorrectness: "correct" });
+			expect(run.parsed?.coverage.commandsRun).toEqual([]);
+			// The reason comes first: a compacted record keeps only the first residual risks.
+			expect(run.parsed?.coverage.residualRisk).toEqual([
+				expect.stringContaining("ran without its auxiliary tools"),
+				STATIC_REVIEW_LIMITATION,
+			]);
+			expect(run.parsed?.coverage.residualRisk[0]).toContain(reason);
+			expect(names.some((name) => run.parsed?.coverage.residualRisk[0]?.includes(name))).toBe(true);
+		}
+
+		it("is left out, with the tools and the setup, when no system can hold a file name of the head", async () => {
+			await expectReviewWithoutCheckout(
+				[TOO_LONG_NAME],
+				process.platform === "win32" ? "cannot be represented in this Windows checkout" : "File name too long",
+			);
+		});
+
+		it.runIf(process.platform === "win32")(
+			"is left out, with the tools and the setup, when Windows cannot hold a file name of the head",
+			async () => {
+				await expectReviewWithoutCheckout(["aux.c"], "cannot be represented in this Windows checkout");
+				await expectReviewWithoutCheckout(["Value.txt", "value.txt"], "cannot represent distinct snapshot paths");
+			},
+		);
+
+		it("fails the review when it cannot be made for another reason", async () => {
+			const harness = await createHarness();
+			harnesses.push(harness);
+			const snapshot = await createSnapshotRepository(harness);
+			snapshots.push(snapshot);
+			// From here on `git init` fails, on a head any filesystem can hold.
+			vi.stubEnv("GIT_DEFAULT_HASH", "no-such-hash");
+			const run = await runReview({
+				cwd: harness.tempDir,
+				agentDir: harness.tempDir,
+				model: harness.getModel(),
+				authStorage: harness.authStorage,
+				modelRegistry: harness.session.modelRegistry,
+				settingsManager: harness.settingsManager,
+				resolved: snapshot,
+				controls: { scopeMode: "full" },
+				tools: ["bash"],
+			});
+			snapshots.splice(snapshots.indexOf(snapshot), 1);
+			expect(run.errorMessage).toMatch(/^Could not initialize review checkout: /);
+			expect(run.parsed).toBeUndefined();
+			expect(harness.faux.state.callCount).toBe(0);
+		});
 
 		it("is set up before the first pass, so the passes' commands find what the setup made", async () => {
 			const seen: string[] = [];

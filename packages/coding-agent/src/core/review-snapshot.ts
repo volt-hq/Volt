@@ -180,6 +180,11 @@ export interface ReviewSnapshot {
 	 * is the first 500 characters of its line.
 	 */
 	search(options: ReviewSnapshotSearchOptions): Promise<ReviewSnapshotSearchResult>;
+	/**
+	 * A new disposable checkout of the reviewed head, removed with the snapshot. Rejects with a
+	 * {@link ReviewHeadUnrepresentableError} when the filesystem cannot hold a name of the head, and with an ordinary
+	 * error for any other failure.
+	 */
 	materializeHead(): Promise<string>;
 	/**
 	 * Return `directory`, a checkout {@link materializeHead} made, to the reviewed head: tracked files restored and
@@ -463,6 +468,8 @@ function streamGit(
 		const stop = (): void => {
 			stopped = true;
 			proc.stdin?.destroy();
+			// Ending the tree reads `ps` first. With its output closed, the command cannot run on to its end meanwhile.
+			proc.stdout?.destroy();
 			// A process that already exited has no tree left to end, and its id may by now be another's.
 			if (terminationPromise || proc.exitCode !== null || proc.signalCode !== null) return;
 			terminationPromise = proc.pid
@@ -610,6 +617,14 @@ class ReviewSnapshotResolutionCancelledError extends Error {
 	constructor() {
 		super("Review snapshot resolution was cancelled.");
 		this.name = "ReviewSnapshotResolutionCancelledError";
+	}
+}
+
+/** The filesystem cannot hold a name of the reviewed head. The message says why, and at which path where it is known. */
+export class ReviewHeadUnrepresentableError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "ReviewHeadUnrepresentableError";
 	}
 }
 
@@ -2889,7 +2904,7 @@ class GitReviewSnapshot implements ReviewSnapshot {
 				const native = nativeReviewCheckoutPath(entry.path);
 				const folded = native.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
 				if (names.has(folded))
-					throw new Error(
+					throw new ReviewHeadUnrepresentableError(
 						`The Windows checkout cannot represent distinct snapshot paths at ${JSON.stringify(entry.path)}.`,
 					);
 				names.add(folded);
@@ -2924,13 +2939,13 @@ class GitReviewSnapshot implements ReviewSnapshot {
 		if (!commit.ok || !CANONICAL_GIT_OBJECT_ID_PATTERN.test(commitOid)) {
 			throw new Error(`Could not create review checkout commit: ${commandError(commit)}`);
 		}
-		const reset = await runGit(
-			this.limits,
-			["reset", "--hard", commitOid],
-			directory,
-			commandOptions(this.limits, this.source.signal),
-		);
-		if (!reset.ok) throw new Error(`Could not materialize review checkout: ${commandError(reset)}`);
+		const reset = await runGit(this.limits, ["reset", "--hard", "--quiet", commitOid], directory, {
+			...commandOptions(this.limits, this.source.signal),
+			// Untranslated, without progress, and one line for each name Git could not write: a head may have many.
+			env: { LC_ALL: "C" },
+			maxStderrBytes: this.limits.maxMetadataBytes,
+		});
+		if (!reset.ok) throw materializeError(reset);
 		this.materializedCommits.set(directory, commitOid);
 		return directory;
 	}
@@ -3087,23 +3102,46 @@ export function pageUtf8(textValue: string, offset: number, maxBytes: number): R
 	};
 }
 
+/**
+ * The error of a failed `git reset`, run with `LC_ALL=C`: a {@link ReviewHeadUnrepresentableError} when Git says that
+ * the filesystem cannot hold a name. The reason comes before the path, since readers may cut a long message.
+ */
+function materializeError(reset: CommandResult): Error {
+	for (const line of reset.stderr.split("\n")) {
+		const message = /^(?:error|fatal): (.+)$/s.exec(line.trimEnd())?.[1];
+		if (message === undefined) continue;
+		if (message.startsWith("invalid path '")) return new ReviewHeadUnrepresentableError(message);
+		const refused =
+			/^(.+): (File ?name too long|Illegal byte sequence|Invalid or incomplete multibyte or wide character)$/s.exec(
+				message,
+			);
+		if (refused) return new ReviewHeadUnrepresentableError(`${refused[2]}: ${refused[1]}`);
+	}
+	return new Error(`Could not materialize review checkout: ${commandError(reset)}`);
+}
+
 /** A path for a string-based checkout operation, never a lossy replacement or a Windows path alias. */
 function nativeReviewCheckoutPath(path: string): string {
 	const native = reviewPathToUtf8(path);
 	if (native === undefined)
-		throw new Error(`Snapshot path ${JSON.stringify(path)} is not valid UTF-8 for this checkout operation.`);
+		throw new ReviewHeadUnrepresentableError(
+			`Snapshot path ${JSON.stringify(path)} is not valid UTF-8 for this checkout operation.`,
+		);
 	if (
 		process.platform === "win32" &&
 		native
 			.split("/")
 			.some(
 				(component) =>
+					component.length > 255 ||
 					/[\\:*?"<>|\u0000-\u001f]/.test(component) ||
 					/[. ]$/.test(component) ||
 					/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(component),
 			)
 	) {
-		throw new Error(`Snapshot path ${JSON.stringify(path)} cannot be represented in this Windows checkout.`);
+		throw new ReviewHeadUnrepresentableError(
+			`Snapshot path ${JSON.stringify(path)} cannot be represented in this Windows checkout.`,
+		);
 	}
 	return native;
 }

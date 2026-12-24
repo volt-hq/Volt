@@ -83,6 +83,7 @@ import {
 } from "./review-report.ts";
 import {
 	isReviewProbeEligible,
+	ReviewHeadUnrepresentableError,
 	type ReviewSnapshot,
 	type ReviewSnapshotResolutionError,
 	type ReviewTarget,
@@ -781,6 +782,35 @@ export async function setUpReviewCheckout(
 		const how = result.cancelled ? "timed out" : `failed (exit ${result.exitCode ?? "unknown"})`;
 		throw new ReviewCheckoutSetupError(`The review checkout's setup ${how}${output ? `: ${output}` : ""}`);
 	}
+}
+
+/**
+ * Where a review's passes run and the auxiliary tools they get. With tools granted that is a new checkout of the
+ * reviewed head, set up; without, the snapshot's root. When the filesystem cannot hold the head, the review goes on
+ * without tools and setup, and `limitation` says why. Any other failure throws, and the review with it.
+ */
+async function prepareReviewPasses(
+	snapshot: ResolvedReview,
+	tools: readonly string[],
+	options: Pick<RunReviewOptions, "setup" | "onSetup" | "settingsManager" | "signal">,
+): Promise<{ cwd: string; tools: readonly string[]; limitation?: string }> {
+	if (tools.length === 0) return { cwd: snapshot.root, tools };
+	let cwd: string;
+	try {
+		cwd = await snapshot.materializeHead();
+	} catch (error) {
+		if (!(error instanceof ReviewHeadUnrepresentableError)) throw error;
+		return {
+			cwd: snapshot.root,
+			tools: [],
+			limitation: `This review ran without its auxiliary tools or a setup command, because no checkout of the reviewed head can be made here. ${error.message}`,
+		};
+	}
+	if (options.setup) {
+		options.onSetup?.();
+		await setUpReviewCheckout(cwd, options.setup, options.settingsManager.getShellPath(), options.signal);
+	}
+	return { cwd, tools };
 }
 
 export type ReviewPass = "discovery" | "verification" | "presentation";
@@ -1620,8 +1650,6 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 		(tool) => !WITHHELD_REVIEW_TOOLS.has(tool.name),
 	);
 	const requestedAuxiliaryTools = [...new Set(options.tools ?? [])].filter((name) => !WITHHELD_REVIEW_TOOLS.has(name));
-	const commandCapable = requestedAuxiliaryTools.includes("bash");
-	let reviewCwd = snapshot.root;
 	let phase: ReviewPass | "preparation" = "preparation";
 	try {
 		if (
@@ -1632,13 +1660,12 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 				!options.probe.checkSnapshot(options.workflowId, snapshot))
 		)
 			return { aborted: true, raw: "" };
-		if (requestedAuxiliaryTools.length > 0) {
-			reviewCwd = await snapshot.materializeHead();
-			if (options.setup) {
-				options.onSetup?.();
-				await setUpReviewCheckout(reviewCwd, options.setup, options.settingsManager.getShellPath(), options.signal);
-			}
-		}
+		const {
+			cwd: reviewCwd,
+			tools: auxiliaryTools,
+			limitation,
+		} = await prepareReviewPasses(snapshot, requestedAuxiliaryTools, options);
+		const commandCapable = auxiliaryTools.includes("bash");
 		const contextFiles = await loadReviewContextFiles(snapshot, options.cwd, options.agentDir);
 		// Only streamlined verification needs the replay tool and its code mode runtime.
 		const replayModule = streamlined ? await import("./review-replay.ts") : undefined;
@@ -1723,7 +1750,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					inspectionTools: discoveryTools,
 					activeTools: [
 						...discoveryTools.map((tool) => tool.name),
-						...requestedAuxiliaryTools,
+						...auxiliaryTools,
 						candidateCollector.tool.name,
 					],
 					collector: candidateCollector,
@@ -1870,7 +1897,7 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 					inspectionTools: verificationTools,
 					activeTools: [
 						...verificationTools.map((tool) => tool.name),
-						...requestedAuxiliaryTools,
+						...auxiliaryTools,
 						...(replay ? [replay.tool.name] : []),
 						...(probeTool ? [probeTool.name] : []),
 						verificationCollector.tool.name,
@@ -2087,6 +2114,8 @@ export async function runReview(options: RunReviewOptions): Promise<ReviewRunRes
 			excludedPaths: reviewExclusions(snapshot, controls, options.incrementalPlan),
 		});
 		if (staticInspectionOnly) parsed.coverage.residualRisk.unshift(STATIC_REVIEW_LIMITATION);
+		// First, since a compacted record keeps only the first of these.
+		if (limitation !== undefined) parsed.coverage.residualRisk.unshift(limitation);
 		// At most one host-generated line, from a committed round. Never a model-supplied method string.
 		const probeLine =
 			committedProbe &&
@@ -2208,6 +2237,8 @@ export interface PreviousFindingDecisions {
 	decisions: ReviewPriorFindingDecision[];
 	commandsRun: string[];
 	failedVerificationAttempts: string[];
+	/** Why the pass ran without the review's tools, when the filesystem cannot hold the reviewed head. */
+	limitation?: string;
 }
 
 /** An `uncertain` decision on `finding`, saying `rationale`: what a host that cannot decide an earlier finding records. */
@@ -2258,10 +2289,12 @@ export async function decidePreviousFindings(
 	const { snapshot, findings } = options;
 	const commandsRun: string[] = [];
 	const failedVerificationAttempts: string[] = [];
+	let limitation: string | undefined;
 	const decided = (decisions: ReviewPriorFindingDecision[]): PreviousFindingDecisions => ({
 		decisions,
 		commandsRun,
 		failedVerificationAttempts,
+		...(limitation === undefined ? {} : { limitation }),
 	});
 	if (findings.length === 0) return decided([]);
 	try {
@@ -2278,7 +2311,7 @@ export async function decidePreviousFindings(
 			);
 		}
 		const controls = controlsWithDefaults(options.controls);
-		const auxiliary = [...new Set(options.tools ?? [])].filter((name) => !WITHHELD_REVIEW_TOOLS.has(name));
+		const requested = [...new Set(options.tools ?? [])].filter((name) => !WITHHELD_REVIEW_TOOLS.has(name));
 		const inherited = collectParentExtensionTools(options.parentResourceLoader).filter(
 			(tool) => !WITHHELD_REVIEW_TOOLS.has(tool.name),
 		);
@@ -2287,19 +2320,14 @@ export async function decidePreviousFindings(
 		const collector = createReviewVerificationReportCollector();
 		const linkable = new Set(options.candidates.map((candidate) => candidate.candidateId));
 		const pendingCommands = new Map<string, string>();
-		let cwd = snapshot.root;
-		if (auxiliary.length > 0) {
-			cwd = await snapshot.materializeHead();
-			if (options.setup) {
-				await setUpReviewCheckout(cwd, options.setup, options.settingsManager.getShellPath(), options.signal);
-			}
-		}
+		const prepared = await prepareReviewPasses(snapshot, requested, options);
+		limitation = prepared.limitation;
 		const contextFiles = await loadReviewContextFiles(snapshot, options.cwd, options.agentDir);
 		const pass = await runReviewPass({
 			name: "verification",
 			accounting: options.accounting,
 			identity: { passId: 1, phase: "verification", purpose: "findings", round: 1 },
-			cwd,
+			cwd: prepared.cwd,
 			agentDir: options.agentDir,
 			model,
 			thinkingLevel: effortThinkingLevel(options.thinkingLevel, controls.effort),
@@ -2310,14 +2338,14 @@ export async function decidePreviousFindings(
 			resourceLoader: createReviewResourceLoader(REVIEW_VERIFIER_SYSTEM_PROMPT, contextFiles),
 			customTools: [...tools, ...inherited, collector.tool],
 			inspectionTools: tools,
-			activeTools: [...tools.map((tool) => tool.name), ...auxiliary, collector.tool.name],
+			activeTools: [...tools.map((tool) => tool.name), ...prepared.tools, collector.tool.name],
 			collector,
 			prompt: buildPreviousFindingsPrompt(
 				snapshot,
 				controls,
 				findings,
 				options.candidates,
-				auxiliary.includes("bash"),
+				prepared.tools.includes("bash"),
 			),
 			repair: (report) =>
 				report
