@@ -8,6 +8,7 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	openSync,
+	readdirSync,
 	readFileSync,
 	realpathSync,
 	rmSync,
@@ -671,10 +672,11 @@ describe("#414 prepared PR checkouts", () => {
 			const fifo = join(f.root, "git-running");
 			const started = join(f.root, "git-started");
 			mkdirSync(bin);
+			mkdirSync(started);
 			execFileSync("mkfifo", [fifo]);
 			writeFileSync(
 				join(bin, "git"),
-				`#!/bin/sh\nsh -c 'exec 3<>"${fifo}"; : > "${started}"; exec sleep 30' &\nwait\n`,
+				`#!/bin/sh\nsh -c 'exec 3<>"${fifo}"; : > "${started}/$$"; exec sleep 30' &\nwait\n`,
 				{ mode: 0o755 },
 			);
 			vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH}`);
@@ -694,7 +696,8 @@ describe("#414 prepared PR checkouts", () => {
 				record.path,
 				controller.signal,
 			);
-			await vi.waitFor(() => expect(existsSync(started)).toBe(true), { timeout: 10_000 });
+			// A child started while Volt reads the process list would be missed, so all four must run before the cancel.
+			await vi.waitFor(() => expect(readdirSync(started)).toHaveLength(4), { timeout: 10_000 });
 			expect(gitRunning()).toBe(true);
 			controller.abort();
 			await expect(validation).rejects.toThrow(PR_CHECKOUT_UNAVAILABLE);

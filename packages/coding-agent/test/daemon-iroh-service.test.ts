@@ -3676,9 +3676,10 @@ describe.skipIf(!nativeAvailable)("voltd iroh pre-registration ownership", () =>
 			});
 			await expectIrohEndpointReady(control);
 			phone = await createPhoneEndpoint();
-			await expect(
-				phone.connect(endpoint?.addr(), Array.from(Buffer.from("volt/other-alpn", "utf8"))),
-			).rejects.toThrow();
+			// A first packet that arrives over two addresses can be refused, and so audited, twice.
+			const hostAddr = endpoint!.addr();
+			const singleAddr = new native.iroh!.EndpointAddr(hostAddr.id(), null, [hostAddr.directAddresses()[0]]);
+			await expect(phone.connect(singleAddr, Array.from(Buffer.from("volt/other-alpn", "utf8")))).rejects.toThrow();
 			await expect
 				.poll(() => readAuditEvents(agentDir, "iroh_security_transport_rejected").map((event) => event.details), {
 					timeout: 15_000,
