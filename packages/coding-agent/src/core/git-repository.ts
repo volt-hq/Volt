@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { RPC_GIT_CONTEXT_REPOSITORY_MAX_CHARS } from "@hansjm10/volt-protocol";
+import { canonicalizePath } from "../utils/paths.ts";
 
 const MAX_GIT_POINTER_BYTES = 4096;
 
@@ -86,6 +87,17 @@ export function discoverGitWorktree(cwd: string): GitWorktreeLocation | null {
 		currentRefPath: resolveCurrentRefPath(gitDir, commonGitDir),
 		reftableDir: existsSync(reftableDir) ? reftableDir : null,
 	});
+}
+
+/**
+ * Whether `path` is the root of a usable Git worktree. False for a folder that
+ * is missing, is only part of a repository around it, or whose `.git` names a
+ * Git directory that is gone.
+ */
+export function isGitWorktreeRoot(path: string): boolean {
+	// Git writes a relative pointer from the folder's real location.
+	const root = resolve(canonicalizePath(path));
+	return discoverGitWorktree(root)?.worktreeRoot === root;
 }
 
 function isUnsafeDisplayName(value: string): boolean {
