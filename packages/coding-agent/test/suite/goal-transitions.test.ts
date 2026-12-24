@@ -5,7 +5,14 @@ import { join } from "node:path";
 import { type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
-import { formatGoalCheckpoint, formatGoalList, type GoalState } from "../../src/core/goal.ts";
+import {
+	createGoalMessage,
+	formatGoalCheckpoint,
+	formatGoalList,
+	GOAL_CONTINUE_TEXT,
+	GOAL_CUSTOM_TYPE,
+	type GoalState,
+} from "../../src/core/goal.ts";
 import {
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	type PlanExecution,
@@ -627,12 +634,25 @@ describe("goals in the model's context", () => {
 		}
 	}
 
-	it("holds the goal once after reopening", async () => {
+	/** The text of the goal messages the user sees. */
+	const goalNotices = (session: AgentSession) =>
+		session.sessionManager
+			.getEntries()
+			.flatMap((entry) =>
+				entry.type === "custom_message" && entry.customType === GOAL_CUSTOM_TYPE && entry.display
+					? [getMessageText(entry)]
+					: [],
+			);
+
+	it("stops an active goal on reopening, says so once, and holds the goal once", async () => {
 		const provider = await open();
 		const ref = await storeSession();
 		const entries = await withSession(provider, ref, (session) => {
-			expect(session.planningState.goal).toMatchObject({ status: "active", items: ITEMS });
+			expect(session.planningState.goal).toMatchObject({ status: "stopped", items: ITEMS });
 			expect(checkpoints(session)).toHaveLength(1);
+			expect(goalNotices(session)).toEqual([
+				"The goal stopped when this conversation was opened.\n\n/goal resumes it.",
+			]);
 			return session.sessionManager.getEntries();
 		});
 		await withSession(provider, ref, async (session) => {
@@ -640,6 +660,24 @@ describe("goals in the model's context", () => {
 			expectGoalOnce(await nextRequest(provider, session));
 		});
 	});
+
+	it.each(["active", "stopped"] as const)(
+		"sends no message queued for a goal that is %s on reopening",
+		async (status) => {
+			const provider = await open();
+			const ref = await storeSession({ status });
+			const manager = await SessionManager.open(ref);
+			managers.push(manager);
+			await manager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT, false)]);
+			await manager.closePersistence();
+			await withSession(provider, ref, async (session) => {
+				await session.resumeRecoveredClientInputs();
+				expect(provider.faux.state.callCount).toBe(0);
+				expect(session.planningState.goal?.status).toBe("stopped");
+				expect(await nextRequest(provider, session)).not.toContain(GOAL_CONTINUE_TEXT);
+			});
+		},
+	);
 
 	it("compares a reopened goal with the newest checkpoint", async () => {
 		const provider = await open();
@@ -664,7 +702,8 @@ describe("goals in the model's context", () => {
 		const provider = await open();
 		const ref = await storeSession();
 		const added = "The export is listed in the menu";
-		const entries = await withSession(provider, ref, async (session) => {
+		const before = await withSession(provider, ref, async (session) => {
+			await session.resumeGoal();
 			const call = fauxToolCall("update_goal", { add: [added] });
 			provider.setResponses([
 				fauxAssistantMessage(call, { stopReason: "toolUse" }),
@@ -672,10 +711,10 @@ describe("goals in the model's context", () => {
 			]);
 			await session.prompt("Begin");
 			expect(session.planningState.goal?.items).toHaveLength(ITEMS.length + 1);
-			return session.sessionManager.getEntries();
+			return checkpoints(session);
 		});
 		await withSession(provider, ref, async (session) => {
-			expect(session.sessionManager.getEntries()).toEqual(entries);
+			expect(checkpoints(session)).toEqual(before);
 			const text = await nextRequest(provider, session);
 			for (const once of [OBJECTIVE, `${added} (id: ${ITEMS.length + 1})`]) {
 				expect(text.split(once), once).toHaveLength(2);
@@ -685,6 +724,8 @@ describe("goals in the model's context", () => {
 
 	const goalOf = (items: GoalState["items"], objective = OBJECTIVE) => goalState("any-session", { items, objective });
 	const checkpointOf = (goal: GoalState) => ({ checkpoint: formatGoalCheckpoint(goal) });
+	const startOf = (goal: GoalState) => ({ message: formatGoalCheckpoint(goal) });
+	const CONTINUE = { message: GOAL_CONTINUE_TEXT };
 	const resultOf = (goal: GoalState, isError = false) => ({ result: [formatGoalList(goal)], isError });
 	/** The result of a finish whose check found gaps: the list, then what the check says about it. */
 	const checkOf = (goal: GoalState) => ({
@@ -694,8 +735,17 @@ describe("goals in the model's context", () => {
 	const earlier = goalOf([{ ...ITEMS[0]!, status: "open" }]);
 
 	it.each<
-		[name: string, history: Array<{ checkpoint: string } | { result: string[]; isError: boolean }>, given: boolean]
+		[
+			name: string,
+			history: Array<{ checkpoint: string } | { message: string } | { result: string[]; isError: boolean }>,
+			given: boolean,
+		]
 	>([
+		["the message that started the goal gave the list", [startOf(goalOf(ITEMS))], true],
+		["a message that continues the goal is newer than it", [startOf(goalOf(ITEMS)), CONTINUE], true],
+		["the message that started the goal gave an earlier list", [startOf(earlier), CONTINUE], false],
+		["the result follows the message that started the goal", [startOf(earlier), resultOf(goalOf(ITEMS))], true],
+		["another goal started since", [checkpointOf(goalOf(ITEMS)), startOf(goalOf([], "Fix the import"))], false],
 		["the result follows the objective's checkpoint", [checkpointOf(earlier), resultOf(goalOf(ITEMS))], true],
 		["a final check that found gaps gave the list", [checkpointOf(earlier), checkOf(goalOf(ITEMS))], true],
 		["a final check that found gaps gave an earlier list", [checkpointOf(goalOf(ITEMS)), checkOf(earlier)], false],
@@ -734,6 +784,10 @@ describe("goals in the model's context", () => {
 		for (const [index, step] of history.entries()) {
 			if ("checkpoint" in step) {
 				await manager.logWriter.appendCustomMessageEntry(PLAN_CHECKPOINT_CUSTOM_TYPE, step.checkpoint, false);
+				continue;
+			}
+			if ("message" in step) {
+				await manager.logWriter.appendCustomMessageEntry(GOAL_CUSTOM_TYPE, step.message, true);
 				continue;
 			}
 			const call = fauxToolCall("update_goal", { add: ["Any"] }, { id: `call-${index}` });

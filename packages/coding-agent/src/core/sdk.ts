@@ -20,7 +20,7 @@ import type { ExtensionRunner, LoadExtensionsResult, SessionStartEvent, ToolDefi
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
-import { formatGoalList, isCheckpointOfObjective } from "./goal.ts";
+import { formatGoalList, GOAL_CUSTOM_TYPE, isCheckpointOfObjective, isGoalCheckpoint } from "./goal.ts";
 import { accountInference, type InferenceAccounting } from "./inference-accounting.ts";
 import type { LspServerPool } from "./lsp/server-pool.ts";
 import { McpAuditLogger } from "./mcp/audit.ts";
@@ -80,9 +80,15 @@ function hasCanonicalPlanningMessage(
 	const { plan, goal } = planning;
 	if (goal) {
 		// A goal has no revision, and its list may go back to an earlier state, so only the newest message with a list
-		// counts: a checkpoint, or the result of an update_goal call that was not refused.
+		// counts: a checkpoint, which the message that starts or resumes a goal is too, or the result of an update_goal
+		// call that was not refused.
 		const newestCheckpoint = messages.findLast(
-			(message) => message.role === "custom" && message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE,
+			(message) =>
+				message.role === "custom" &&
+				(message.customType === PLAN_CHECKPOINT_CUSTOM_TYPE ||
+					(message.customType === GOAL_CUSTOM_TYPE &&
+						typeof message.content === "string" &&
+						isGoalCheckpoint(message.content))),
 		);
 		const given = newestCheckpoint?.role === "custom" ? newestCheckpoint.content : undefined;
 		if (typeof given !== "string") return false;

@@ -9,12 +9,20 @@
 import { randomUUID } from "node:crypto";
 import type { GoalItemStatus, GoalState } from "@hansjm10/volt-protocol";
 import { RPC_GOAL_OBJECTIVE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
+import type { CustomMessage } from "./messages.ts";
 import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type { GoalState };
 
 /** The final checks that may find gaps: the last of them ends the goal as incomplete. */
 export const GOAL_CHECKS_MAX = 3;
+/** The custom type of the host messages that start, resume, continue, and end a goal. */
+export const GOAL_CUSTOM_TYPE = "volt-goal";
+/** The message that has the model go on with an active goal. The checkpoint and the results after it hold the goal. */
+export const GOAL_CONTINUE_TEXT = [
+	"[VOLT GOAL — TRUSTED HOST MESSAGE]",
+	"The goal is still active, and the last turn ended without finishing it. Go on with it: add its outcomes if it has none, work on the open ones, and call update_goal with finish: true once none is open. A goal whose turns change nothing in it ends as incomplete.",
+].join("\n");
 
 /** What one `update_goal` call changes. Outcomes can be added, but not removed or reworded. */
 export interface GoalUpdate {
@@ -180,8 +188,10 @@ function oneLine(text: string): string {
 	return text.trim().replace(/\s+/g, " ");
 }
 
+const CHECKPOINT_HEADING = "[VOLT GOAL CHECKPOINT — TRUSTED HOST STATE]\n\nObjective, in the user's words:\n";
+
 function formatObjective(objective: string): string {
-	return `[VOLT GOAL CHECKPOINT — TRUSTED HOST STATE]\n\nObjective, in the user's words:\n${objective}`;
+	return `${CHECKPOINT_HEADING}${objective}`;
 }
 
 /**
@@ -191,6 +201,11 @@ function formatObjective(objective: string): string {
  */
 export function formatGoalCheckpoint(goal: GoalState): string {
 	return `${formatObjective(goal.objective)}\n\n${formatGoalList(goal)}`;
+}
+
+/** Whether `text` is a goal checkpoint, as the message that starts or resumes a goal is. */
+export function isGoalCheckpoint(text: string): boolean {
+	return text.startsWith(CHECKPOINT_HEADING);
 }
 
 /** Whether `text` is a goal checkpoint with this objective, whatever its list was. */
@@ -210,4 +225,14 @@ export function formatGoalList(goal: Pick<GoalState, "items" | "assumptions">): 
 			? []
 			: [`Assumptions:\n${goal.assumptions.map((assumption) => `- ${oneLine(assumption)}`).join("\n")}`]),
 	].join("\n\n");
+}
+
+/** A host message about the goal. The user sees those that start, resume, or end one. */
+export function createGoalMessage(content: string, display = true): CustomMessage {
+	return { role: "custom", customType: GOAL_CUSTOM_TYPE, content, display, timestamp: Date.now() };
+}
+
+/** What the user and the model read when the host stopped or ended a goal: `what` happened, and how it goes on. */
+export function formatGoalEnd(what: string): string {
+	return `${what}\n\n/goal resumes it.`;
 }

@@ -568,7 +568,7 @@ export default function(volt) {
 						try { volt.registerMessagePresenter("other", "not a function"); error = undefined; } catch (caught) { error = caught; }
 						if (!error) throw new Error("A presenter must be a function");
 						// The host's own message types are the host's to present.
-						for (const host of ["work_notice", "review", "subagent_recovery", "volt-plan-execution"]) {
+						for (const host of ["work_notice", "review", "subagent_recovery", "volt-plan-execution", "volt-goal"]) {
 							error = undefined;
 							try { volt.registerMessagePresenter(host, () => ({ body: [] })); } catch (caught) { error = caught; }
 							if (!String(error).includes("host's")) throw new Error("A host message type must be refused: " + host);

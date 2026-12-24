@@ -10,6 +10,7 @@
 
 import type { JsonValue } from "@hansjm10/volt-ai";
 import { type UiNode, WORK_NOTICE_CUSTOM_TYPE, type WorkNoticeDetails } from "@hansjm10/volt-protocol";
+import { GOAL_CUSTOM_TYPE } from "../goal.ts";
 import { PLAN_CHECKPOINT_CUSTOM_TYPE, PLAN_EXECUTION_CUSTOM_TYPE } from "../planning.ts";
 import { formatReviewUsage } from "../review-presentation.ts";
 import { presentPlanExecution } from "../tools/planning-presenters.ts";
@@ -29,6 +30,7 @@ export const HOST_CUSTOM_MESSAGE_TYPES: ReadonlySet<string> = new Set([
 	SUBAGENT_RECOVERY_NOTICE_CUSTOM_TYPE,
 	PLAN_CHECKPOINT_CUSTOM_TYPE,
 	PLAN_EXECUTION_CUSTOM_TYPE,
+	GOAL_CUSTOM_TYPE,
 	LSP_DIAGNOSTICS_CUSTOM_TYPE,
 ]);
 
