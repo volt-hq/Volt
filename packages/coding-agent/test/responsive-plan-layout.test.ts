@@ -125,14 +125,19 @@ function plan(phase: PlanState["phase"] = "active"): PlanState {
 	};
 }
 
-/** An executing plan of 30 one-row steps, the first of them in progress. */
-function longPlan(): PlanState {
+/** An executing plan of one-row steps, on step `running`. */
+function longPlan(running = 1, stepCount = 30): PlanState {
 	return {
 		...plan("active"),
-		steps: Array.from({ length: 30 }, (_, index) => ({
+		steps: Array.from({ length: stepCount }, (_, index) => ({
 			id: `step-${index + 1}`,
 			text: `Long plan step ${index + 1}`,
-			status: index === 0 ? ("in_progress" as const) : ("pending" as const),
+			status:
+				index + 1 < running
+					? ("completed" as const)
+					: index + 1 === running
+						? ("in_progress" as const)
+						: ("pending" as const),
 		})),
 	};
 }
@@ -307,6 +312,23 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(panel.at(-2)).toBe(" ● 1 Only step");
 	});
 
+	it("shows the running step on the panel's page in the smallest terminal that has the panel", () => {
+		const { layout, inspector } = createLayout({
+			columns: 129,
+			rows: 24,
+			planning: { mode: "build", plan: longPlan(1, 12) },
+		});
+		for (let running = 1; running <= 12; running++) {
+			const planning: PlanningState = { mode: "build", plan: longPlan(running, 12) };
+			inspector.setPlanning(planning);
+			layout.setPlanning(planning);
+			const panel = panelRows(layout.render(129).lines);
+			expect(panel).toHaveLength(8);
+			expect(panel[2]).toBe(` ● ${running} Long plan step ${running}`);
+			expect(panel.slice(3, -1)).toContain(` ● ${`${running}`.padEnd(2)} Long plan step ${running}`);
+		}
+	});
+
 	it("takes the panel's rows first when the controls grow, then cuts the controls from the top", () => {
 		const rows = 36;
 		const above = new LinesComponent([]);
@@ -389,7 +411,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(viewport.join("\n")).not.toContain("message-1\n");
 		expect(viewport.join("\n")).toContain("EDITOR_BOTTOM");
 		expect(viewport.join("\n")).toContain("◆ PLAN · EXECUTING");
-		expect(viewport.join("\n")).toContain("Responsive Plan");
+		expect(panelRows(live, "EDITOR_TOP").slice(3, -1).join("\n")).toContain("● 2 Current work");
 		expect(viewport.at(-1)).toBe("F".repeat(160));
 		for (const line of [...committed, ...live]) expect(visibleWidth(line)).toBeLessThanOrEqual(160);
 	});
@@ -459,6 +481,60 @@ describe("ResponsivePlanLayoutComponent", () => {
 		} finally {
 			tui.stop({ preserveScreen: true });
 		}
+	});
+
+	it("moves the fullscreen pane only for the user, and the panel follows again after it", async () => {
+		const terminal = new VirtualTerminal(160, 30);
+		const { layout, inspector } = createLayout({
+			columns: 160,
+			rows: 30,
+			planning: { mode: "build", plan: longPlan() },
+		});
+		const run = (step: number): void => {
+			const planning: PlanningState = { mode: "build", plan: longPlan(step) };
+			inspector.setPlanning(planning);
+			layout.setPlanning(planning);
+		};
+		const tui = new TuiAltScreen(terminal, false, "/tmp", { mouse: false });
+		const screen = async (): Promise<string> => {
+			tui.requestRender();
+			await terminal.waitForRender();
+			return terminal.getViewport().map(stripAnsi).join("\n");
+		};
+		const position = async (): Promise<string | undefined> => /rows \d+–\d+\/\d+/.exec(await screen())?.[0];
+		tui.addChild(layout);
+		tui.setLayoutRoot(layout.getFullscreenLayout());
+		inspector.setFullscreenActive(true);
+		tui.start();
+		try {
+			await terminal.waitForRender();
+			const top = await position();
+			expect(top).toMatch(/^rows 1–/);
+			for (const step of [2, 29, 30]) {
+				run(step);
+				expect(await screen()).toContain(`● ${step} Long plan step ${step}`);
+				expect(await position()).toBe(top);
+			}
+
+			run(2);
+			tui.setFocus(inspector);
+			terminal.sendInput("\x1b[6~");
+			const scrolled = await position();
+			expect(scrolled).not.toBe(top);
+			tui.setFocus(null);
+			run(3);
+			expect(await position()).toBe(scrolled);
+			tui.setFocus(inspector);
+			terminal.sendInput("\x1b[A");
+			expect(await position()).not.toBe(scrolled);
+			tui.setFocus(null);
+		} finally {
+			tui.stop({ preserveScreen: true });
+		}
+
+		// Back in regular mode while the step the user scrolled away from still runs.
+		inspector.setFullscreenActive(false);
+		expect(panelRows(layout.render(160).lines).slice(3, -1)).toContain(" ● 3  Long plan step 3");
 	});
 
 	it("keeps the selected plan pane searchable while the search overlay owns focus", async () => {

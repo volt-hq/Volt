@@ -16,7 +16,10 @@ import { keyText, primaryKeyText } from "./keybinding-hints.ts";
 import {
 	appendWrappedPlanLine,
 	fitPlanSides,
+	getPlanRunningStep,
 	insetPlanLines,
+	type PlanBody,
+	type PlanRowRange,
 	PlanSummaryView,
 	planBodyRestarts,
 	renderPlanBadge,
@@ -61,8 +64,9 @@ class PlanInspectorSection implements Component {
  * execution is on, the shared plan body, then its actions and one hint row,
  * every row inset one column from its edges. Regular mode shows it as a panel
  * of at most the viewport rows it is given, fullscreen as a pane that fills
- * its height. Only the user scrolls either, until another plan or a reordered
- * body starts at the top.
+ * its height. Another plan or a reordered body starts either at the top. From
+ * there only the user scrolls the pane, while the panel follows the step
+ * execution is on, unless the user scrolled it since that step started.
  */
 export class PlanInspectorComponent implements Component, Focusable {
 	private planning: PlanningState;
@@ -81,6 +85,8 @@ export class PlanInspectorComponent implements Component, Focusable {
 	private regularPageSize = 1;
 	private selectedActionVisible = false;
 	private fullscreenActive = false;
+	/** The id of the step that ran when the user last scrolled, while the panel stays where that left it. */
+	private heldStepId: string | undefined;
 
 	constructor(options: {
 		planning: PlanningState;
@@ -99,7 +105,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 		this.onTextInput = options.onTextInput;
 		this.requestRender = options.requestRender;
 
-		this.bodyScroll = new ScrollView(new PlanInspectorSection((width) => this.renderBody(width)), {
+		this.bodyScroll = new ScrollView(new PlanInspectorSection((width) => this.renderBody(width).lines), {
 			overscroll: "contain",
 			scrollbar: options.fullscreenScrollbar ?? "auto",
 			scrollbarStyle: (text) => theme.bg("scrollbarThumb", text),
@@ -137,6 +143,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 		if (planBodyRestarts(this.planning.plan, planning.plan)) this.bodyScroll.scrollToStart();
 		if (planning.plan?.id !== this.planning.plan?.id || planning.plan?.phase !== this.planning.plan?.phase) {
 			this.actionIndex = 0;
+			this.heldStepId = undefined;
 		}
 		this.planning = planning;
 		this.selectedActionVisible = false;
@@ -149,6 +156,8 @@ export class PlanInspectorComponent implements Component, Focusable {
 	}
 
 	setFullscreenActive(active: boolean): void {
+		// Panel and pane share a scroll position, but not a hold on it.
+		if (active !== this.fullscreenActive) this.heldStepId = undefined;
 		this.fullscreenActive = active;
 		this.bodyScroll.setPrimary(active && this.selected);
 	}
@@ -171,7 +180,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 			return createRenderFrame([]);
 		}
 
-		const body = this.renderBody(width);
+		const { lines: body, runningStep } = this.renderBody(width);
 		const footer = this.renderFooter(width);
 		// The current step gives up its row before the body and the hint do.
 		const stepRows = this.regularViewportRows < 5 ? 0 : renderPlanCurrentStep(this.planning.plan, width).length;
@@ -181,6 +190,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 		const pageSize = Math.max(1, this.regularViewportRows - headerRows - footerRows);
 		this.regularPageSize = pageSize;
 		this.bodyScroll.updateLayout(body.length, pageSize, this.requestRender);
+		if (runningStep) this.followRunningStep(runningStep, pageSize);
 		const end = Math.min(body.length, this.bodyScroll.scrollTop + pageSize);
 		const header = this.renderHeader(width, body.length, end).slice(0, headerRows);
 		const page = body.slice(this.bodyScroll.scrollTop, end);
@@ -224,17 +234,35 @@ export class PlanInspectorComponent implements Component, Focusable {
 			if (selected && (this.fullscreenActive || this.selectedActionVisible)) this.onAction(selected.action);
 			return;
 		}
-		if (kb.matches(data, "tui.select.up")) {
-			this.bodyScroll.scrollBy(-1);
-		} else if (kb.matches(data, "tui.select.down")) {
-			this.bodyScroll.scrollBy(1);
-		} else if (kb.matches(data, "tui.editor.pageUp")) {
-			this.bodyScroll.scrollBy(-this.getPageSize());
-		} else if (kb.matches(data, "tui.editor.pageDown")) {
-			this.bodyScroll.scrollBy(this.getPageSize());
+		let scrollRows = 0;
+		if (kb.matches(data, "tui.select.up")) scrollRows = -1;
+		else if (kb.matches(data, "tui.select.down")) scrollRows = 1;
+		else if (kb.matches(data, "tui.editor.pageUp")) scrollRows = -this.getPageSize();
+		else if (kb.matches(data, "tui.editor.pageDown")) scrollRows = this.getPageSize();
+		if (scrollRows !== 0) {
+			this.heldStepId = getPlanRunningStep(this.planning.plan)?.item.id;
+			this.bodyScroll.scrollBy(scrollRows);
 		} else if (this.planning.plan?.phase === "ready" && isComposerInput(data)) {
 			this.onTextInput?.(data);
 		}
+	}
+
+	/**
+	 * Scroll the running step's `rows` onto the panel's page when they are not
+	 * wholly there, with one row above them where they do not fill the page. A
+	 * position the user scrolled to holds until another step runs or this one
+	 * is on the page, and in either case for as long as the panel is highlighted.
+	 */
+	private followRunningStep(rows: PlanRowRange, pageSize: number): void {
+		const top = this.bodyScroll.scrollTop;
+		const height = rows.end - rows.start;
+		// Of a step taller than the page, the first row is the one to see.
+		const inView = height > pageSize ? top === rows.start : top <= rows.start && rows.end <= top + pageSize;
+		if (!this.highlighted && (inView || this.heldStepId !== getPlanRunningStep(this.planning.plan)?.item.id)) {
+			this.heldStepId = undefined;
+		}
+		if (this.heldStepId !== undefined || inView) return;
+		this.bodyScroll.scrollTo(height < pageSize ? rows.start - 1 : rows.start);
 	}
 
 	private getPageSize(): number {
@@ -242,7 +270,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 	}
 
 	private renderFullscreenHeader(width: number): string[] {
-		const bodyLength = this.renderBody(this.bodyScroll.getContentWidth(width)).length;
+		const bodyLength = this.renderBody(this.bodyScroll.getContentWidth(width)).lines.length;
 		const end = Math.min(bodyLength, this.bodyScroll.scrollTop + this.bodyScroll.viewportHeight);
 		return this.renderHeader(width, bodyLength, end);
 	}
@@ -267,10 +295,16 @@ export class PlanInspectorComponent implements Component, Focusable {
 	}
 
 	/** The shared plan body, inset, after a blank row below the header. */
-	private renderBody(width: number): string[] {
+	private renderBody(width: number): PlanBody {
 		const plan = this.planning.plan;
-		return insetPlanLines(width, (inner) => {
-			if (plan) return ["", ...renderPlanBody(plan, inner, this.summaryView)];
+		let runningStep: PlanRowRange | undefined;
+		const inset = insetPlanLines(width, (inner) => {
+			if (plan) {
+				const body = renderPlanBody(plan, inner, this.summaryView);
+				const rows = body.runningStep;
+				runningStep = rows && { start: rows.start + 1, end: rows.end + 1 };
+				return ["", ...body.lines];
+			}
 			const lines = [""];
 			appendWrappedPlanLine(lines, "", theme.bold(theme.fg("text", "No plan yet")), inner);
 			appendWrappedPlanLine(
@@ -281,6 +315,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 			);
 			return lines;
 		});
+		return { lines: inset, runningStep };
 	}
 
 	/**
