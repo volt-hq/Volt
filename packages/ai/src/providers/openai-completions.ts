@@ -185,7 +185,9 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions", OpenA
 				const streamIndex = typeof toolCall.index === "number" ? toolCall.index : undefined;
 				let state = streamIndex !== undefined ? toolCallStatesByIndex.get(streamIndex) : undefined;
 				if (!state && toolCall.id) {
-					state = toolCallStatesById.get(toolCall.id);
+					// Two indexes are two calls, even when the server sends one id for both.
+					const sameId = toolCallStatesById.get(toolCall.id);
+					if (streamIndex === undefined || sameId?.streamIndex === undefined) state = sameId;
 				}
 				if (!state) {
 					state = {
@@ -867,7 +869,8 @@ export function convertMessages(
 					.filter((tc) => tc.thoughtSignature)
 					.map((tc) => {
 						try {
-							return JSON.parse(tc.thoughtSignature!);
+							// The detail names its call by the id the provider sent, which the call may not have kept.
+							return { ...JSON.parse(tc.thoughtSignature!), id: tc.id };
 						} catch {
 							return null;
 						}

@@ -12,6 +12,7 @@ export function buildBaseOptions(_model: Model<Api>, options?: SimpleStreamOptio
 		requestDiagnostics: options?.requestDiagnostics,
 		sessionId: options?.sessionId,
 		headers: options?.headers,
+		usedToolCallIds: options?.usedToolCallIds,
 		onPayload: options?.onPayload,
 		onProviderPrefixRejected: options?.onProviderPrefixRejected,
 		onResponse: options?.onResponse,
