@@ -545,7 +545,7 @@ describe("conversation host client characterization", () => {
 		});
 		await foreignSession.logWriter.appendMessage({ role: "user", content: "foreign prompt", timestamp: Date.now() });
 
-		const sessions = await runtime.conversation.listSessions();
+		const { sessions } = await runtime.conversation.listSessions({ start: 0 });
 		expect(sessions).toEqual(
 			expect.arrayContaining([
 				expect.objectContaining({
@@ -589,9 +589,8 @@ describe("conversation host client characterization", () => {
 		const newSessionResult = await runtime.newSession();
 		expect(newSessionResult.cancelled).toBe(false);
 		await runtime.session.attachExtensionClient({ id: "test", mode: "print" }).ready;
-		expect((await runtime.conversation.listSessions()).some((session) => session.sessionId === fastSessionId)).toBe(
-			false,
-		);
+		const { sessions } = await runtime.conversation.listSessions({ start: 0 });
+		expect(sessions.some((session) => session.sessionId === fastSessionId)).toBe(false);
 
 		const switchResult = await runtime.switchSessionById(fastSessionId);
 		expect(switchResult.cancelled).toBe(false);
@@ -614,9 +613,8 @@ describe("conversation host client characterization", () => {
 			await target.closePersistence();
 		}
 
-		expect(
-			(await runtime.conversation.listSessions()).some((session) => session.sessionId === target.getSessionId()),
-		).toBe(true);
+		const { sessions } = await runtime.conversation.listSessions({ start: 0 });
+		expect(sessions.some((session) => session.sessionId === target.getSessionId())).toBe(true);
 		await expect(runtime.switchSessionById(target.getSessionId())).resolves.toEqual({
 			cancelled: false,
 			sessionId: target.getSessionId(),

@@ -219,7 +219,7 @@ export interface TestDaemonRuntimeParts {
 	/** Runs when the daemon closes the conversation; resolves by default. */
 	close?: () => Promise<void>;
 	startRecoveredClientInputs?: () => Promise<void>;
-	listSessions?: () => Promise<object[]>;
+	listSessions?: () => Promise<{ sessions: object[]; hasMore: boolean }>;
 	/** Never resolves by default. */
 	lost?: Promise<Error>;
 	/** The retention check; by default whether the session is busy. */
@@ -251,7 +251,7 @@ export function createTestDaemonRuntime(parts: TestDaemonRuntimeParts, host?: Co
 		closed: false,
 		lost: parts.lost ?? new Promise<Error>(() => {}),
 		startRecoveredClientInputs: parts.startRecoveredClientInputs ?? (async () => {}),
-		listSessions: parts.listSessions ?? (async () => []),
+		listSessions: parts.listSessions ?? (async () => ({ sessions: [], hasMore: false })),
 		isActive: parts.isActive ?? (() => (parts.session as { isBusy?: boolean }).isBusy === true),
 		waitForIdle:
 			parts.waitForIdle ??

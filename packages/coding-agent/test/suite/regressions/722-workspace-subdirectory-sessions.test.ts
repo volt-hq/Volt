@@ -155,15 +155,17 @@ function authorization(f: Fixture, name = f.harness.workspaceName): IrohRemoteCl
 async function listed(
 	f: Fixture,
 	name = f.harness.workspaceName,
-): Promise<Awaited<ReturnType<typeof listRemoteWorkspaceSessions>>> {
-	return listRemoteWorkspaceSessions(
+): Promise<Awaited<ReturnType<typeof listRemoteWorkspaceSessions>>["sessions"]> {
+	const { sessions } = await listRemoteWorkspaceSessions(
 		{
 			agentDir: f.harness.agentDir,
 			workspaceSessions: f.harness.services.workspaceSessions,
 			stateManager: f.harness.services.stateManager,
 		},
 		authorization(f, name),
+		{ start: 0 },
 	);
+	return sessions;
 }
 
 describe("#722 sessions started anywhere in a workspace", () => {

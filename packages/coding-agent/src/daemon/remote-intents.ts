@@ -60,6 +60,7 @@ import {
 	remoteExtensionInventoryView,
 	standardReviewOptions,
 } from "../core/extensions/inventory.ts";
+import { cutSessionPage, type SessionPage, type SessionPageRange } from "../core/host/session-summaries.ts";
 import {
 	type IntentHostTheme,
 	type IntentKeepAwakeService,
@@ -95,7 +96,7 @@ import { getReviewDiscussionLink } from "../core/review-discussion-link.ts";
 import { canonicalizePath } from "../utils/paths.ts";
 import type { KeepAwakeStatus } from "./keep-awake.ts";
 import { listWorkspaceDirectories } from "./workspace-directory.ts";
-import type { WorkspaceSessions } from "./workspace-sessions.ts";
+import type { WorkspaceSession, WorkspaceSessions } from "./workspace-sessions.ts";
 import { getRegisteredWorkingDirectoryForWorktree, getWorktreesRootSpellings } from "./worktree-manager.ts";
 
 type SessionListItem = Static<typeof RpcSessionListItemSchema>;
@@ -381,11 +382,12 @@ function timestamp(value: string | Date): string {
 }
 
 /**
- * The sessions of the stream's workspace, newest first: the stored sessions
- * it owns, wherever under it or its worktrees they were started
+ * A page of the sessions of the stream's workspace, newest first: the stored
+ * sessions it owns, wherever under it or its worktrees they were started
  * (`currentId` the stream's own), the worktree each is in or bound to,
  * whether a worker hosts it with a client on it and whether it runs, and the
- * daemon's change association.
+ * daemon's change association. What a row shows beyond its stored summary is
+ * looked up for the page alone.
  */
 export async function listRemoteWorkspaceSessions(
 	host: Pick<
@@ -393,8 +395,9 @@ export async function listRemoteWorkspaceSessions(
 		"agentDir" | "workspaceSessions" | "stateManager" | "listRuntimeStates" | "getChangeContext"
 	>,
 	authorization: IrohRemoteClientAuthorizationSuccess,
+	range: SessionPageRange,
 	currentId?: string,
-): Promise<SessionListItem[]> {
+): Promise<SessionPage<SessionListItem>> {
 	const workspace = authorization.workspace;
 	// Titles are redacted before they are cut, so a cut never leaves part of a root.
 	const titles = createIrohRemoteProjectionSanitizer({
@@ -421,7 +424,13 @@ export async function listRemoteWorkspaceSessions(
 			cwd,
 		});
 	};
-	for (const info of await host.workspaceSessions.list(workspace.name)) {
+	// A date that cannot be read counts as the epoch, as `timestamp` shows it.
+	const modified = (info: WorkspaceSession): number => info.modified.getTime() || 0;
+	const stored = (await host.workspaceSessions.list(workspace.name)).sort(
+		(left, right) => modified(right) - modified(left) || left.id.localeCompare(right.id),
+	);
+	const page = cutSessionPage(stored, range);
+	for (const info of page.sessions) {
 		const reviewDiscussion = await getReviewDiscussionLink(info.ref);
 		// Its directory relative to the root it runs in: the workspace, or the worktree checkout it is in.
 		const { root, worktree } = info.placement;
@@ -477,12 +486,7 @@ export async function listRemoteWorkspaceSessions(
 			if (changeContext) item.changeContext = projectChangeContext(changeContext);
 		}
 	}
-	return [...sessions.values()]
-		.map(({ item }) => item)
-		.sort(
-			(left, right) =>
-				Date.parse(right.modifiedAt) - Date.parse(left.modifiedAt) || left.sessionId.localeCompare(right.sessionId),
-		);
+	return { sessions: [...sessions.values()].map(({ item }) => item), hasMore: page.hasMore };
 }
 
 export interface RemoteIntentServicesOptions {
@@ -588,8 +592,8 @@ export function remoteIntentServices(
 		}
 	};
 	const current = scope.kind === "relay" ? scope.sessionId : undefined;
-	const listSessions: IntentWorkspaceServices["listSessions"] = () =>
-		listRemoteWorkspaceSessions(host, authorization, current);
+	const listSessions: IntentWorkspaceServices["listSessions"] = (range) =>
+		listRemoteWorkspaceSessions(host, authorization, range, current);
 	const resolvePrReview: IntentWorkspaceServices["resolvePrReview"] = async (request: PrReviewSourceRequest) => {
 		let resolved: PrReviewResolveResponse;
 		try {
