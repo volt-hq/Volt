@@ -29,12 +29,14 @@ describe("operation authorization", () => {
 		const inspect = getTrustedToolOperationResolver("inspect");
 		const updatePlan = getTrustedToolOperationResolver("update_plan");
 		const updateProgress = getTrustedToolOperationResolver("update_plan_progress");
+		const updateGoal = getTrustedToolOperationResolver("update_goal");
 		expect(isToolVisibleUnderGrant(read, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(true);
 		expect(isToolVisibleUnderGrant(write, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(false);
 		expect(isToolVisibleUnderGrant(bash, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(false);
 		expect(isToolVisibleUnderGrant(inspect, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(true);
 		expect(isToolVisibleUnderGrant(updatePlan, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(true);
 		expect(isToolVisibleUnderGrant(updateProgress, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(false);
+		expect(isToolVisibleUnderGrant(updateGoal, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(false);
 		expect(isToolVisibleUnderGrant(undefined, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(false);
 
 		expect(resolverCanProvideResearchEvidence(read, RESEARCH_OPERATION_GRANT_PROFILE)).toBe(true);
@@ -61,10 +63,12 @@ describe("operation authorization", () => {
 			allowed: true,
 			resolution: { capabilities: ["session.plan"] },
 		});
-		expect(authorizeToolOperation(updateProgress, {}, RESEARCH_OPERATION_GRANT_PROFILE)).toMatchObject({
-			allowed: false,
-			missingCapabilities: ["session.execution"],
-		});
+		for (const resolver of [updateProgress, updateGoal]) {
+			expect(authorizeToolOperation(resolver, {}, RESEARCH_OPERATION_GRANT_PROFILE)).toMatchObject({
+				allowed: false,
+				missingCapabilities: ["session.execution"],
+			});
+		}
 		expect(
 			authorizeToolOperation(
 				getTrustedToolOperationResolver("custom_extension_operation"),

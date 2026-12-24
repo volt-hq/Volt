@@ -9,7 +9,7 @@ it("separates eligible built-in schemas from executable tools", async () => {
 		const runtime = h.control.toolRuntime;
 		const initial = runtime.providerCatalog()!;
 		const names = initial.tools.map((t) => t.name);
-		expect(names).toEqual(expect.arrayContaining(["bash", "read", "update_plan", "request_replan"]));
+		expect(names).toEqual(expect.arrayContaining(["bash", "read", "update_plan", "request_replan", "update_goal"]));
 		for (const omitted of ["find", "jobs", "image_gen", "request_user_input"]) expect(names).not.toContain(omitted);
 		for (const tool of initial.tools) expect(Object.keys(tool)).toEqual(["name", "description", "parameters"]);
 		expect(initial.selections.build).toEqual(h.session.getActiveToolNames());
@@ -49,6 +49,38 @@ it("keeps code mode schemas and base stable while replacing binding guidance", a
 		await h.cleanup();
 	}
 });
+
+it.each([false, true])(
+	"keeps the catalog and base through a goal, whose selection is its active tools (questions answered: %s)",
+	async (answered) => {
+		const h = await createHarness({ resourceLoader: createTestResourceLoader() });
+		try {
+			if (answered) {
+				h.session.liveState.attach("tui", {
+					acceptsHostRequest: (kind) => kind === "user_input",
+					apply: () => {},
+				});
+			}
+			const runtime = h.control.toolRuntime;
+			const base = runtime.providerBase();
+			const catalog = runtime.providerCatalog()!;
+			expect(catalog.tools.some((tool) => tool.name === "request_user_input")).toBe(answered);
+			expect(catalog.selections.goal).not.toContain("request_user_input");
+			await h.session.startGoal("Complete the export");
+			expect([runtime.providerBase(), runtime.providerCatalog()]).toEqual([base, catalog]);
+			expect(h.session.getActiveToolNames()).toEqual(catalog.selections.goal);
+			const instructions = runtime.providerInstructions("goal", catalog.selections.goal);
+			expect(instructions).toContain("[VOLT HOST MODE: goal]");
+			expect(instructions).toContain("[VOLT GOAL MODE — TRUSTED HOST POLICY]");
+			expect(instructions).not.toMatch(/VOLT PLAN MODE|VOLT APPROVED PLAN/);
+			await h.session.stopGoal();
+			expect([runtime.providerBase(), runtime.providerCatalog()]).toEqual([base, catalog]);
+			expect(h.session.getActiveToolNames()).toEqual(catalog.selections.build);
+		} finally {
+			await h.cleanup();
+		}
+	},
+);
 
 it("does not carry an extension's same-name replacement into another mode", async () => {
 	const h = await createHarness({

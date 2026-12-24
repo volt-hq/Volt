@@ -12,9 +12,10 @@ import {
 	type ProviderPrefix,
 } from "@hansjm10/volt-ai";
 import { estimateMessagesTokens } from "../compaction/index.ts";
+import { type ProviderMode, providerMode } from "../planning.ts";
 import type { SessionToolRuntime } from "./tool-runtime.ts";
 
-type Mode = "build" | "plan" | "approved" | "final";
+type Mode = ProviderMode | "final";
 interface Boundary {
 	before: number;
 	mode: Mode;
@@ -44,16 +45,16 @@ export function policyTimeline(
 	const record = (before: number, mode: Mode) => {
 		if (boundaries.at(-1)?.mode !== mode) boundaries.push({ before, mode });
 	};
-	let mode: Mode = "build";
+	let mode: ProviderMode = "build";
 	let cursor = 0;
 	let completing = false;
 	for (const [index, id] of state.branch.entries()) {
 		const entry = state.tree.byId.get(id);
 		if (!entry || !isCoreLogEntry(entry)) continue;
 		if (entry.type === "planning_state_change") {
-			const { mode: selected, plan } = entry.payload.planning;
-			completing = mode === "approved" && plan?.phase === "completed";
-			mode = selected === "plan" ? "plan" : plan?.phase === "active" ? "approved" : "build";
+			const { planning } = entry.payload;
+			completing = mode === "approved" && planning.plan?.phase === "completed";
+			mode = providerMode(planning);
 		} else if (entry.type === "message") {
 			const message = entry.payload.message;
 			if (message.role === "user") completing = false;
