@@ -2096,7 +2096,18 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			...(loopOptions?.maxTokens === undefined ? {} : { maxTokens: loopOptions.maxTokens }),
 			...(loopOptions?.temperature === undefined ? {} : { temperature: loopOptions.temperature }),
 			...(signal === undefined ? {} : { signal }),
+			usedToolCallIds: () => this.loggedToolCallIds(),
 		};
+	}
+
+	/** The id of every tool call in the log: on other branches, in failed responses, and before a compaction too. */
+	private *loggedToolCallIds(): Generator<string> {
+		for (const entry of this.foldState.tree.byId.values()) {
+			if (!isCoreLogEntry(entry) || entry.type !== "message") continue;
+			const message = entry.payload.message;
+			if (message.role !== "assistant") continue;
+			for (const block of message.content) if (block.type === "toolCall") yield block.id;
+		}
 	}
 
 	private baseOptions(): SimpleStreamOptions {
@@ -2138,7 +2149,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 		state: ConversationState,
 		configurationEpoch: number,
 	): void {
-		const { signal: _signal, onPayload: _onPayload, onResponse: _onResponse, ...replayOptions } = options;
+		const {
+			signal: _signal,
+			usedToolCallIds: _usedToolCallIds,
+			onPayload: _onPayload,
+			onResponse: _onResponse,
+			...replayOptions
+		} = options;
 		this.lastRequest = {
 			planning: state.planning,
 			model,

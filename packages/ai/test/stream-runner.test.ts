@@ -7,7 +7,15 @@ import {
 	type StopReasonMapping,
 	type StreamProvider,
 } from "../src/stream/runner.ts";
-import type { AssistantMessageEvent, Model, StreamOptions, Usage } from "../src/types.ts";
+import type {
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Model,
+	StreamOptions,
+	ToolCall,
+	Usage,
+} from "../src/types.ts";
 
 const model: Model<"test-api"> = {
 	id: "test-model",
@@ -281,6 +289,149 @@ describe("stream runner abort mapping", () => {
 		controller.abort();
 		expect(await result).toMatchObject({ stopReason: "aborted", error: { kind: "aborted" } });
 		expect(sent).toHaveLength(1);
+	});
+});
+
+describe("stream runner tool call ids", () => {
+	const FRESH_ID = /^[A-Za-z0-9_-]{1,40}$/;
+
+	/** A context that holds a call with each of `ids`. */
+	function contextWith(...ids: string[]): Context {
+		const message: AssistantMessage = {
+			role: "assistant",
+			content: ids.map((id) => ({ type: "toolCall", id, name: "read", arguments: {} })),
+			api: "test-api",
+			provider: "test-provider",
+			model: "test-model",
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 1,
+		};
+		return { messages: [message] };
+	}
+
+	/** Whole calls, each with its id on its start and on its end. */
+	function calls(...ids: (string | undefined)[]): NonNullable<Script["parse"]> {
+		return async (sink) => {
+			for (const [contentIndex, id] of ids.entries()) {
+				sink.push({ type: "toolcall_start", contentIndex, name: "read", ...(id === undefined ? {} : { id }) });
+				sink.push({ type: "toolcall_delta", contentIndex, argsTextDelta: "{}" });
+				sink.push({
+					type: "toolcall_end",
+					contentIndex,
+					...(id === undefined ? {} : { toolCall: { type: "toolCall", id, name: "read", arguments: {} } }),
+				});
+			}
+			sink.stop("end");
+		};
+	}
+
+	/** Run `parse`: the ids its message ends with, once every call's start, end and snapshots agree with them. */
+	async function idsOf(
+		parse: NonNullable<Script["parse"]>,
+		context: Context = { messages: [] },
+		options?: StreamOptions,
+	): Promise<string[]> {
+		const events = await collect(scriptedStream({ parse }).stream(model, context, options));
+		const last = events.at(-1);
+		if (last?.type !== "done") throw new Error("Expected the stream to complete");
+		const ids = last.message.content.map((block) => (block as ToolCall).id);
+		for (const event of events) {
+			if (event.type === "toolcall_start") expect(event.id).toBe(ids[event.contentIndex]);
+			if (event.type === "toolcall_end") expect(event.toolCall.id).toBe(ids[event.contentIndex]);
+		}
+		return ids;
+	}
+
+	it("keeps new ids exactly as the provider sent them", async () => {
+		const sent = ["call_0", "call_abc|fc_0123456789abcdef0123456789abcdef0123456789abcdef"];
+		expect(await idsOf(calls(...sent), contextWith("other"), { usedToolCallIds: () => ["another"] })).toEqual(sent);
+	});
+
+	it.each([
+		{ name: "missing", ids: [undefined, undefined], context: contextWith(), used: [] },
+		{ name: "empty", ids: ["", ""], context: contextWith(), used: [] },
+		{ name: "taken in the context", ids: ["call_0", "call_1"], context: contextWith("call_0", "call_1"), used: [] },
+		{
+			name: "among usedToolCallIds",
+			ids: ["call_0", "call_1"],
+			context: contextWith(),
+			used: ["call_0", "call_1"],
+		},
+	])("gives calls whose ids are $name fresh ones", async ({ ids, context, used }) => {
+		const fresh = await idsOf(calls(...ids), context, { usedToolCallIds: () => used });
+		expect(new Set([...fresh, "call_0", "call_1"]).size).toBe(4);
+		for (const id of fresh) expect(id).toMatch(FRESH_ID);
+	});
+
+	it("gives only the later calls of a response that repeats an id fresh ones", async () => {
+		const [first, second, third] = await idsOf(calls("call_x", "call_x", "call_x"));
+		expect(first).toBe("call_x");
+		expect(new Set([first, second, third]).size).toBe(3);
+		expect(second).toMatch(FRESH_ID);
+		expect(third).toMatch(FRESH_ID);
+	});
+
+	it("draws a fresh id again while another call has it", async () => {
+		const drawn = vi.spyOn(globalThis.crypto, "randomUUID");
+		drawn.mockReturnValueOnce("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+		drawn.mockReturnValueOnce("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+		expect(await idsOf(calls(""), contextWith("aaaaaaaaa"))).toEqual(["bbbbbbbbb"]);
+	});
+
+	it("takes an id that arrives after the start, unless another call has it", async () => {
+		const late = (id: string): NonNullable<Script["parse"]> => {
+			return async (sink) => {
+				sink.push({ type: "toolcall_start", contentIndex: 0, name: "read" });
+				sink.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: "{", id });
+				sink.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: "}" });
+				sink.push({ type: "toolcall_end", contentIndex: 0 });
+				sink.stop("end");
+			};
+		};
+		const run = async (id: string) =>
+			await collect(scriptedStream({ parse: late(id) }).stream(model, contextWith("call_0")));
+		const startAndEnd = (events: AssistantMessageEvent[]) =>
+			events.flatMap((event) =>
+				event.type === "toolcall_start" ? [event.id] : event.type === "toolcall_end" ? [event.toolCall.id] : [],
+			);
+
+		const [fresh, taken] = startAndEnd(await run("call_1"));
+		expect(fresh).toMatch(FRESH_ID);
+		expect(taken).toBe("call_1");
+
+		const [kept, stillKept] = startAndEnd(await run("call_0"));
+		expect(kept).toMatch(FRESH_ID);
+		expect(stillKept).toBe(kept);
+	});
+
+	it("names a call that a delta opens without a start", async () => {
+		const events = await collect(
+			scriptedStream({
+				parse: async (sink) => {
+					sink.push({ type: "toolcall_delta", contentIndex: 0, argsTextDelta: "{}", name: "read" });
+					sink.push({ type: "toolcall_end", contentIndex: 0 });
+					sink.stop("end");
+				},
+			}).stream(model, { messages: [] }),
+		);
+		const last = events.at(-1);
+		expect(last?.type === "done" && (last.message.content[0] as ToolCall).id).toMatch(FRESH_ID);
+	});
+
+	it("reads the used ids once, at the first call, and never for a response without calls", async () => {
+		const usedToolCallIds = vi.fn(() => ["call_0"]);
+		await scriptedStream({}).stream(model, { messages: [] }, { usedToolCallIds }).result();
+		expect(usedToolCallIds).not.toHaveBeenCalled();
+		await idsOf(calls("call_0", "call_1"), { messages: [] }, { usedToolCallIds });
+		expect(usedToolCallIds).toHaveBeenCalledOnce();
 	});
 });
 
