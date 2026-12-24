@@ -242,6 +242,14 @@ function expectLinearInNames(sanitizeText: (text: string) => string, root: strin
 	expect(redacted(`${root}${dotted}${separator}..${end}`)).toBe(`/workspace[dotted]${separator}..${end}`);
 }
 
+/** How long this thread works on `work`: a clock would also count what else the computer did, and more so in a longer run. */
+function processorMilliseconds(work: () => void): number {
+	const before = process.threadCpuUsage();
+	work();
+	const { user, system } = process.threadCpuUsage(before);
+	return (user + system) / 1_000;
+}
+
 interface WindowsRoots {
 	readonly kind: string;
 	/** The working directory: a Windows path without its drive is on this one's. */
@@ -371,9 +379,10 @@ describe("a redacted root in text on Windows", () => {
 	it("is found in under a second past a .. on a share whose name very many backslashes follow", () => {
 		const { sanitizeText } = createIrohRemoteProjectionSanitizer({ workspacePath: String.raw`\\nas\team\repo` });
 		const text = String.raw`\\nas${"\\".repeat(100_000)}team\repo\src\..\file`;
-		const start = performance.now();
-		expect(sanitizeText(text)).toBe(String.raw`/workspace\src\..\file`);
-		expect(performance.now() - start).toBeLessThan(1_000);
+		const time = processorMilliseconds(() => {
+			expect(sanitizeText(text)).toBe(String.raw`/workspace\src\..\file`);
+		});
+		expect(time).toBeLessThan(1_000);
 	});
 
 	it("is not a lone slash when it is the working directory's drive", () => {
@@ -1227,23 +1236,32 @@ describe("redaction of very long text", () => {
 					root.slice(0, root.lastIndexOf("my") - 1) + piece.repeat(repeats),
 					root.slice(0, inside) + piece.repeat(repeats) + root.slice(inside),
 				];
-				// The time this thread worked: a clock would also count what else the computer did, and more so in a longer run.
-				const milliseconds = (repeats: number): number[] =>
-					texts(repeats).flatMap((text) =>
-						ways.map((redact) => {
-							const before = process.threadCpuUsage();
-							redact(text);
-							const { user, system } = process.threadCpuUsage(before);
-							return (user + system) / 1_000;
-						}),
+				// The time of one call for each text and way. Windows counts processor time in steps of about 16 ms, which one
+				// call on a short text does not reach: a shorter text is redacted as many times as make up the whole length.
+				const milliseconds = (repeats: number): number[] => {
+					const calls = REPEATS / repeats;
+					return texts(repeats).flatMap((text) =>
+						ways.map(
+							(redact) =>
+								processorMilliseconds(() => {
+									for (let call = 0; call < calls; call++) redact(text);
+								}) / calls,
+						),
 					);
+				};
 				// Both lengths in turn, so that a slow moment of the computer meets both.
-				const rounds = [1, 2, 3].map(() => ({ half: milliseconds(REPEATS / 2), whole: milliseconds(REPEATS) }));
-				expect(Math.max(...rounds.flatMap(({ whole }) => whole))).toBeLessThan(1_000);
-				const fastest = (length: "half" | "whole"): number =>
-					Math.min(...rounds.map((round) => round[length].reduce((sum, time) => sum + time, 0)));
-				// What takes no time at all says nothing about how it grows.
-				expect(fastest("whole")).toBeLessThan(3 * Math.max(fastest("half"), 100));
+				const rounds = [1, 2, 3].map(() => ({
+					short: milliseconds(REPEATS / 16),
+					whole: milliseconds(REPEATS),
+				}));
+				/** The fastest of its three rounds for each call. */
+				const fastest = (length: "short" | "whole"): number[] =>
+					rounds[0][length].map((_, call) => Math.min(...rounds.map((round) => round[length][call])));
+				const sum = (times: number[]): number => times.reduce((total, time) => total + time, 0);
+				expect(Math.max(...fastest("whole"))).toBeLessThan(1_000);
+				// 16 times the text takes 16 times as long, and 256 times when the work grows with the square of the length.
+				// What takes almost no time says nothing about how it grows.
+				expect(sum(fastest("whole"))).toBeLessThan(40 * Math.max(sum(fastest("short")), 10));
 			},
 			120_000,
 		);
