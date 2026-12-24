@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CallToolResult, Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
 import { cloneCanonicalData } from "../src/core/canonical-data.ts";
 import { McpAuditLogger } from "../src/core/mcp/audit.ts";
@@ -49,6 +49,7 @@ import type {
 import { wrapToolDefinition } from "../src/core/tools/tool-definition-wrapper.ts";
 import type { HostToolPresenter } from "../src/core/ui/presentation.ts";
 import { tryCreateFileSymlinkSync } from "./symlink-utils.ts";
+import { HeldMcpServer } from "./utilities/held-mcp-server.ts";
 import { expectCompleteBody, mcpCard, plainText } from "./utilities/mcp-card.ts";
 
 function makeTempDir(): string {
@@ -1108,6 +1109,144 @@ describe("MCP support", () => {
 				}),
 			]);
 		}
+	});
+
+	describe("limits the requests a server runs at once", () => {
+		let server: HeldMcpServer;
+		let tempDir: string;
+		let managers: McpManager[];
+
+		beforeEach(() => {
+			server = new HeldMcpServer();
+			tempDir = makeTempDir();
+			tempDirs.push(tempDir);
+			managers = [];
+		});
+
+		afterEach(async () => {
+			server.releaseAll();
+			await Promise.all(managers.map((manager) => manager.dispose()));
+		});
+
+		/** A manager, with an audit log, connected to the held server as `fake`. */
+		async function connectManager(serverOverrides: Record<string, unknown> = {}): Promise<McpManager> {
+			const manager = new McpManager({
+				config: createTestConfig(tempDir, serverOverrides, { prompts: "model" }),
+				clientFactory: server.clientFactory,
+				metadataCache: new McpMetadataCache({ agentDir: tempDir }),
+				outputStore: new McpOutputStore({ agentDir: tempDir, maxOutputBytes: 1024, maxOutputLines: 10 }),
+				auditLogger: new McpAuditLogger(tempDir),
+			});
+			managers.push(manager);
+			await manager.connectServer("fake");
+			return manager;
+		}
+
+		const callWait = (manager: McpManager, label: string, serverId = "fake") =>
+			manager.callTool(
+				{ action: "call", server: serverId, tool: "wait", arguments: { label } },
+				createGatewayContext(),
+			);
+
+		const auditEntries = () =>
+			readFileSync(join(tempDir, "mcp", "audit.jsonl"), "utf-8")
+				.trim()
+				.split("\n")
+				.map((line) => JSON.parse(line) as Record<string, unknown>);
+
+		it("runs at most 4 calls at once when the server sets no limit", async () => {
+			const manager = await connectManager();
+			const labels = ["1", "2", "3", "4", "5", "6"];
+			const calls = Promise.all(labels.map((label) => callWait(manager, label)));
+
+			await server.expectArrivals(["1", "2", "3", "4"]);
+			server.release("2");
+			await server.expectArrivals(["1", "2", "3", "4", "5"]);
+			server.releaseAll();
+
+			expect((await calls).map((result) => result.content)).toEqual(labels.map((label) => `${label} done`));
+			expect(server.arrivals).toEqual(labels);
+			expect(server.peak).toBe(4);
+		});
+
+		it("counts calls, resource reads, and prompt reads of every session toward one limit", async () => {
+			const first = await connectManager({ maxConcurrentCalls: 1 });
+			const second = await connectManager({ maxConcurrentCalls: 1 });
+			const requests = Promise.all([
+				callWait(first, "call"),
+				// The same server, as the manager looks it up.
+				callWait(second, "other spelling", "FAKE"),
+				first.readResource("fake", "file:///note", createGatewayContext()),
+				second.getPrompt("fake", "summarize", { action: "get_prompt" }, createGatewayContext()),
+			]);
+
+			const labels = ["call", "other spelling", "file:///note", "summarize"];
+			for (const [index, label] of labels.entries()) {
+				await server.expectArrivals(labels.slice(0, index + 1));
+				server.release(label);
+			}
+
+			expect(await requests).toMatchObject([
+				{ content: "call done" },
+				{ content: "other spelling done" },
+				{ content: expect.stringContaining("file:///note done") },
+				{ content: expect.stringContaining("summarize done") },
+			]);
+			expect(server.peak).toBe(1);
+		});
+
+		it("never sends or records a call cancelled while it waits, and keeps its slot free for later calls", async () => {
+			const manager = await connectManager({ maxConcurrentCalls: 1 });
+			const events: McpManagerEvent[] = [];
+			manager.subscribe((event) => events.push(event));
+			const running = callWait(manager, "running");
+			await server.expectArrivals(["running"]);
+
+			const controller = new AbortController();
+			const waiting = createMcpTool({ manager }).execute(
+				"waiting",
+				{ action: "call", server: "fake", tool: "wait", arguments: { label: "waiting" } },
+				controller.signal,
+			);
+			await server.expectArrivals(["running"]);
+			controller.abort();
+			await expect(waiting).rejects.toThrow("Operation aborted");
+
+			server.release("running");
+			await running;
+			const later = callWait(manager, "later");
+			await server.expectArrivals(["running", "later"]);
+			server.release("later");
+			expect(await later).toMatchObject({ status: "completed", content: "later done" });
+
+			expect(events.map((event) => event.type)).toEqual([
+				"mcp_call_start",
+				"mcp_call_end",
+				"mcp_call_start",
+				"mcp_call_end",
+			]);
+			expect(manager.getServer("fake").recentCalls).toHaveLength(2);
+			expect(auditEntries().map((entry) => entry.arguments)).toEqual([{ label: "running" }, { label: "later" }]);
+		});
+
+		it("never sends a resource read cancelled while it waits, and audits it as cancelled", async () => {
+			const manager = await connectManager({ maxConcurrentCalls: 1 });
+			const running = callWait(manager, "running");
+			await server.expectArrivals(["running"]);
+
+			const controller = new AbortController();
+			const waiting = manager.readResource("fake", "file:///note", createGatewayContext(), controller.signal);
+			await server.expectArrivals(["running"]);
+			controller.abort();
+			await expect(waiting).rejects.toThrow("The call was cancelled before it ran");
+			expect(auditEntries()).toEqual([
+				expect.objectContaining({ kind: "resource", item: "file:///note", status: "cancelled" }),
+			]);
+
+			server.release("running");
+			await running;
+			expect(server.arrivals).toEqual(["running"]);
+		});
 	});
 
 	it("names the run_code call in the audit entries of a script's calls, completed or failed, and only theirs", async () => {

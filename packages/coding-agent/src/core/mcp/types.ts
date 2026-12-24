@@ -82,8 +82,8 @@ export interface McpServerConfig {
 	idleTimeoutMs?: number;
 	metadataRefreshMs?: number;
 	/**
-	 * Calls from code mode scripts to this server that may run at once, counted across the process. Unset means
-	 * `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
+	 * Tool calls, resource reads, and prompt reads of this server that may run at once, counted across the process.
+	 * Unset means `DEFAULT_MCP_MAX_CONCURRENT_CALLS`.
 	 */
 	maxConcurrentCalls?: number;
 	command?: string;
