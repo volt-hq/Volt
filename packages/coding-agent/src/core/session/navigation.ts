@@ -58,6 +58,8 @@ export interface SessionNavigationHost {
 	extensionRunner(): ExtensionRunner;
 	extensionServices(): SessionExtensionServices;
 	planning(): SessionPlanning;
+	/** Stop the active goal when it is `goalId`, with the turns the session starts for it. */
+	stopGoal(goalId: string): Promise<unknown>;
 	/** Move the conversation's work to the directory the active branch records. */
 	restoreWorkDirectory(): Promise<void>;
 	/** A turn holds the conversation, a prompt's reservation included. */
@@ -302,7 +304,7 @@ export class SessionNavigation {
 		this.host.planning().restoreFromBranch();
 		// A goal the branch left active stops, since only the user resumes one. Its id spares a goal started meanwhile.
 		const { goal } = this.host.planning().current;
-		if (goal?.status === "active") await this.host.planning().stopGoal(goal.id);
+		if (goal?.status === "active") await this.host.stopGoal(goal.id);
 		await this.host.restoreWorkDirectory();
 		if (this.host.thinkingLevel() !== previousThinkingLevel) {
 			this.host.emit({ type: "thinking_level_changed", level: this.host.thinkingLevel() });
