@@ -18,8 +18,10 @@ import {
 	fitPlanSides,
 	insetPlanLines,
 	PlanSummaryView,
+	planBodyRestarts,
 	renderPlanBadge,
 	renderPlanBody,
+	renderPlanCurrentStep,
 	renderPlanMeta,
 } from "./plan-content.ts";
 import {
@@ -56,8 +58,9 @@ class PlanInspectorSection implements Component {
 /**
  * Persistent, focusable rendering of canonical branch-local planning state in
  * the plan pane: the plan's badge with its focus key, its size or progress,
- * the shared plan body, then its actions and one hint row, every row inset
- * one column from the divider and the terminal's edge.
+ * the step execution is on, the shared plan body, then its actions and one
+ * hint row, every row inset one column from the divider and the terminal's
+ * edge.
  */
 export class PlanInspectorComponent implements Component, Focusable {
 	private planning: PlanningState;
@@ -129,7 +132,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 	}
 
 	setPlanning(planning: PlanningState): void {
-		if (planning.plan?.id !== this.planning.plan?.id) this.bodyScroll.scrollToStart();
+		if (planBodyRestarts(this.planning.plan, planning.plan)) this.bodyScroll.scrollToStart();
 		if (planning.plan?.id !== this.planning.plan?.id || planning.plan?.phase !== this.planning.plan?.phase) {
 			this.actionIndex = 0;
 		}
@@ -168,7 +171,9 @@ export class PlanInspectorComponent implements Component, Focusable {
 
 		const body = this.renderBody(width);
 		const footer = this.renderFooter(width);
-		const headerRows = Math.min(2, this.regularViewportRows);
+		// The current step gives up its row before the body and the hint do.
+		const stepRows = this.regularViewportRows < 5 ? 0 : renderPlanCurrentStep(this.planning.plan, width).length;
+		const headerRows = Math.min(2 + stepRows, this.regularViewportRows);
 		const footerRows = Math.min(footer.lines.length, Math.max(0, this.regularViewportRows - headerRows - 1));
 		const pageSize = Math.max(1, this.regularViewportRows - headerRows - footerRows);
 		this.regularPageSize = pageSize;
@@ -255,6 +260,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 			return [
 				fitPlanSides(renderPlanBadge(plan), theme.fg("dim", hint), inner),
 				fitPlanSides(plan ? renderPlanMeta(plan, metaWidth) : "", position, inner),
+				...renderPlanCurrentStep(plan, inner),
 			];
 		});
 	}
