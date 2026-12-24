@@ -6,7 +6,7 @@ Every hook is optional. Treat arguments as read-only and return changes instead 
 
 ## Order within a turn
 
-1. `nextAction` decides at the dispatch boundary. At the turn's first decision, `compaction` may run first when the context ends with an assistant message.
+1. `nextAction` decides at the dispatch boundary. At the turn's first decision, `compaction` may run first when the [last exchange message](#nextaction) is the assistant's.
 2. Each delivery: `messageEnd` (origin `"delivery"`) on each message, then `prepareDelivery`, then one commit.
 3. Each request: `transformContext`, conversion, `requestBoundary`, `beforeProviderPayload`, the provider, `afterProviderResponse`.
 4. The response: `messageEnd` (origin `"loop"`), then its commit.
@@ -29,7 +29,9 @@ Runs before the first request of a turn and after every completed request. `cont
 - `stop` when there is nothing to request;
 - `pause` when threshold compaction is due between requests (see [compaction](#compaction)).
 
-At each decision the kernel selects every pending prompt, then steering input by the steer queue mode. Follow-ups are selected, by their queue mode, only when nothing else is, and only when the turn would otherwise stop (or at the first decision of a turn whose context ends with an assistant message).
+At each decision the kernel selects every pending prompt, then steering input by the steer queue mode. Follow-ups are selected, by their queue mode, only when nothing else is, and only when the turn would otherwise stop, or at a turn's first decision when no reply is owed.
+
+The last exchange message decides whether one is: the last message in the context of role `user`, `assistant`, or `toolResult`. Messages the host added after it (custom messages, shell output, summaries) ask for nothing. A reply is owed after a user message or a tool result, so follow-ups wait for it. After an assistant message follow-ups go first. When a compaction kept no exchange message, they go first too, unless a paused continuation still has a request pending.
 
 `context` is the turn's own, not a copy: it shares its messages with the log and changes as the turn goes on. Copy what the hook wants to edit or keep.
 
@@ -146,7 +148,7 @@ compaction?: (
 
 Consulted only when the conversation has a `summarizer`. `check` carries the assistant `message`, the `model`, the `state`, and `continuing` (whether the turn would otherwise make another request). Return `undefined` to skip, or `{ resume?, instructions? }` to compact now inside the turn operation. The hook runs:
 
-- At a turn's first decision, when the context ends with an assistant message (an earlier overflow, abort, or large response). The cause is `overflow` when that message overflowed the current model, otherwise `threshold`.
+- At a turn's first decision, when the [last exchange message](#nextaction) is the assistant's (an earlier overflow, abort, or large response), also when the host added messages after it. The cause is `overflow` when that message overflowed the current model, otherwise `threshold`.
 - Between requests, when the turn would continue after a completed request from the current model (`threshold`, `continuing: true`). A decision makes `pause` the default action, so `nextAction` can still act first (for example, ask for a final report). If the resolved action is `pause`, the kernel compacts and resumes.
 - After the turn's final message: an overflow error on the current model (`overflow`), or any message from the current model that did not fail or abort (`threshold`).
 - When a turn stops right after a tool batch (a `stop` disposition or a policy stop), measured with its tool results (`threshold`, `continuing: false`).
