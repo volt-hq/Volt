@@ -31,6 +31,14 @@ import { inspectVoltdStateFiles, regenerateInvalidVoltdState } from "./state.ts"
 const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS;
 const STOP_SIGNAL_GRACE_TIMEOUT_MS = 5_000;
 const DEFAULT_LOG_TAIL_LINES = 200;
+const COMMANDS_WITHOUT_ARGUMENTS: ReadonlySet<string> = new Set([
+	"start",
+	"stop",
+	"restart",
+	"regenerate-state",
+	"install-service",
+	"uninstall-service",
+]);
 
 type StatusResult = ControlResponse & { type: "status_result" };
 
@@ -575,12 +583,19 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 		return false;
 	}
 	const command = args[1];
-	if (command === undefined || command === "--help" || command === "-h") {
+	if (command === undefined || args.includes("--help") || args.includes("-h")) {
 		printDaemonUsage();
 		return true;
 	}
 	const agentDir = options.agentDir ?? getAgentDir();
 	const rest = args.slice(2);
+	// `main.ts` applies `--offline` to every command and leaves it in the arguments.
+	const unknown = COMMANDS_WITHOUT_ARGUMENTS.has(command) ? rest.find((arg) => arg !== "--offline") : undefined;
+	if (unknown !== undefined) {
+		console.error(`Error: Unknown argument for volt daemon ${command}: ${unknown}`);
+		process.exitCode = 1;
+		return true;
+	}
 
 	switch (command) {
 		case "start":
