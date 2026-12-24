@@ -758,7 +758,7 @@ describe("relay config resolution", () => {
 				VOLT_CANARY_RELAY_URLS,
 				VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
 			),
-		).toThrowError("explicit managed relay credential service URL conflicts with the canary relay deployment");
+		).toThrowError("explicit managed relay credential service URL conflicts with the testflight relay deployment");
 		expect(() =>
 			resolveIrohRelayCredentialServiceUrl(
 				"production",
@@ -789,7 +789,7 @@ describe("relay config resolution", () => {
 				VOLT_CANARY_RELAY_URLS,
 				VOLT_LOCAL_RELAY_CREDENTIAL_SERVICE_URL,
 			),
-		).toThrowError("explicit managed relay credential service URL conflicts with the canary relay deployment");
+		).toThrowError("explicit managed relay credential service URL conflicts with the testflight relay deployment");
 	});
 
 	it("does not assign a managed broker to self-managed or disabled relay sets", () => {
@@ -821,6 +821,36 @@ describe("relay config resolution", () => {
 		expect(
 			resolveIrohRelayConfig({}, { VOLT_IROH_RELAY_URLS: "https://explicit.example.com" }, VOLT_CANARY_RELAY_URLS),
 		).toEqual({ relayMode: "production", relayUrls: ["https://explicit.example.com"] });
+	});
+
+	it("uses the relays remote.relay names when nothing else chooses them", () => {
+		expect(resolveIrohRelayConfig({}, {}, undefined, "testflight")).toEqual({
+			relayMode: "production",
+			relayUrls: VOLT_CANARY_RELAY_URLS,
+		});
+		expect(resolveIrohRelayConfig({}, {}, undefined, "production")).toEqual({
+			relayMode: "production",
+			relayUrls: VOLT_PRODUCTION_RELAY_URLS,
+		});
+	});
+
+	it("ranks service config, VOLT_IROH_RELAY_URLS and persisted origins above remote.relay", () => {
+		const config = { relayUrls: ["https://config.example.com"] };
+		const env = { VOLT_IROH_RELAY_URLS: "https://env.example.com" };
+		const persisted = [...VOLT_PRODUCTION_RELAY_URLS];
+		const relayUrls = (...args: Parameters<typeof resolveIrohRelayConfig>) =>
+			resolveIrohRelayConfig(...args).relayUrls;
+		expect(relayUrls(config, env, persisted, "testflight")).toEqual(["https://config.example.com"]);
+		expect(relayUrls({}, env, persisted, "testflight")).toEqual(["https://env.example.com"]);
+		expect(relayUrls({}, {}, persisted, "testflight")).toEqual(VOLT_PRODUCTION_RELAY_URLS);
+	});
+
+	it.each(["development", "disabled"] as const)("ignores remote.relay in relay mode %s", (relayMode) => {
+		const expected = { relayMode, relayUrls: [] };
+		expect(resolveIrohRelayConfig({ relayMode }, {}, undefined, "testflight")).toEqual(expected);
+		expect(resolveIrohRelayConfig({}, { VOLT_IROH_RELAY_MODE: relayMode }, undefined, "testflight")).toEqual(
+			expected,
+		);
 	});
 
 	it("opts into the n0 public relays only via VOLT_IROH_RELAY_MODE=development", () => {

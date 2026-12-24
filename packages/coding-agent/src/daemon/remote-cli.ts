@@ -13,7 +13,7 @@ import {
 	type RemoteTransportHealth,
 } from "./control-protocol.ts";
 import { getDaemonPaths } from "./paths.ts";
-import { formatRelayAccessStatus, isRemoteAccessReady } from "./relay-access-status.ts";
+import { formatRelayAccessStatus, formatRelayEnvironmentGuidance, isRemoteAccessReady } from "./relay-access-status.ts";
 import { ensureDaemonRunning, probeDaemon } from "./spawn.ts";
 
 function printRemoteUsage(): void {
@@ -327,6 +327,11 @@ async function handleStatusCommand(args: string[]): Promise<void> {
 		console.error(`voltd ${response.version} (pid ${response.pid})`);
 		console.error(`remote transport: ${formatRemoteTransport(response.remoteTransport)}`);
 		if (response.remoteTransport?.message) console.error(`  ${response.remoteTransport.message}`);
+		if (response.relayEnvironment) {
+			console.error(`relay environment: ${response.relayEnvironment.inUse}`);
+			const guidance = formatRelayEnvironmentGuidance(response.relayEnvironment);
+			if (guidance) console.error(`  ${guidance}`);
+		}
 		if (response.relayCredential) {
 			const relayAccess = formatRelayAccessStatus(response.relayCredential);
 			console.error(`relay access: ${relayAccess.summary}`);

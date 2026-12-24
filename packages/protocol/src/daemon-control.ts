@@ -195,6 +195,23 @@ export const ControlRelayCredentialStatusSchema = Type.Object(
 );
 export type ControlRelayCredentialStatus = Static<typeof ControlRelayCredentialStatusSchema>;
 
+/** The relay environment the daemon uses, beside the one the user's `remote.relay` setting names. */
+export const ControlRelayEnvironmentStatusSchema = Type.Object(
+	{
+		/** A Volt-operated deployment, `custom` relays, or the relay mode where that is not `production`. */
+		inUse: stringEnum(["production", "testflight", "local development", "custom", "development", "disabled"]),
+		/** `remote.relay` as the user's settings hold it now; absent when it is not set. */
+		setting: Type.Optional(stringEnum(["production", "testflight"])),
+		/**
+		 * What brings the daemon to `setting` from another environment: `reset` its stored relay
+		 * credentials and restart, or only `restart`. Absent when nothing would, or nothing has to.
+		 */
+		move: Type.Optional(stringEnum(["reset", "restart"])),
+	},
+	closed,
+);
+export type ControlRelayEnvironmentStatus = Static<typeof ControlRelayEnvironmentStatusSchema>;
+
 export const REMOTE_TRANSPORT_REASON_CODES = [
 	"extension_missing",
 	"native_binding_missing",
@@ -1292,6 +1309,8 @@ export const CONTROL_RESPONSE_SCHEMAS = {
 		remoteTransport: RemoteTransportHealthSchema,
 		/** Omitted for non-managed relay setups. */
 		relayCredential: Type.Optional(ControlRelayCredentialStatusSchema),
+		/** Omitted by a daemon without the Iroh service. */
+		relayEnvironment: Type.Optional(ControlRelayEnvironmentStatusSchema),
 		remotePolicy: DaemonRemotePolicyStatusSchema,
 		keepAwake: ControlKeepAwakeStatusSchema,
 		/** Conversation workers the daemon supervises. */

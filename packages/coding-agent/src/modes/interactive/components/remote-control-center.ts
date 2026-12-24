@@ -40,6 +40,7 @@ import {
 	type ControlResponse,
 	isRemoteTransportPairingAvailable,
 } from "../../../daemon/control-protocol.ts";
+import { formatRelayEnvironmentGuidance } from "../../../daemon/relay-access-status.ts";
 import {
 	describeBlockedWorkspace,
 	describeLeftoverRemoteAllowTools,
@@ -466,9 +467,12 @@ function relayAccessNeedsRecovery(status: RemoteStatus): boolean {
 	return status.relayCredential?.state === "expired" || status.relayCredential?.state === "subscription_inactive";
 }
 
-/** Relay access never blocks pairing: without it a ticket pairs the phone for direct connections only. */
+/**
+ * Relay access never blocks pairing: without it a ticket pairs the phone for direct connections only.
+ * A pending move does: until the daemon restarts, a ticket names the relay environment being left.
+ */
 function supportsSafePairing(status: RemoteStatus): boolean {
-	return isRemoteTransportPairingAvailable(status.remoteTransport);
+	return isRemoteTransportPairingAvailable(status.remoteTransport) && status.relayEnvironment?.move !== "restart";
 }
 
 const ACCESS_PRESET_DETAILS: Readonly<Record<IrohRemoteAccessPresetName, { label: string; description: string }>> =
@@ -924,7 +928,10 @@ export class RemoteControlCenterComponent implements Component {
 				this.view = {
 					kind: "overview",
 					status: snapshot.status,
-					notice: "Relay credentials reset. Register a workspace or restore phone transport, then pair a phone.",
+					notice:
+						snapshot.status.relayEnvironment?.move === "restart"
+							? "Relay credentials reset. Restart the daemon, then pair a phone."
+							: "Relay credentials reset. Register a workspace or restore phone transport, then pair a phone.",
 				};
 				this.selectedKey = snapshot.status.workspaces.length === 0 ? "register-current" : "refresh";
 			}
@@ -1280,6 +1287,10 @@ export class RemoteControlCenterComponent implements Component {
 			];
 		}
 		if (this.view.kind === "confirm-credential-reset") {
+			const { relayCredential, relayEnvironment } = this.view.status;
+			const moves = relayEnvironment?.move === "reset";
+			const action =
+				this.view.error || relayCredential?.state === "revocation_pending" ? "Retry reset" : "Reset credentials";
 			return [
 				{ text: "RESET RELAY CREDENTIALS", tone: "warning" },
 				...(this.view.error ? [{ text: this.view.error, tone: "error" as const, wrap: true }] : []),
@@ -1304,17 +1315,16 @@ export class RemoteControlCenterComponent implements Component {
 					wrap: true,
 				},
 				{
-					text: "After reset, pair using a phone with an active Volt Pro subscription. No daemon restart is needed.",
+					text: moves
+						? `After reset, a daemon restart is needed to move to ${relayEnvironment.setting}: run \`volt daemon restart\`, then pair using a phone with an active Volt Pro subscription.`
+						: "After reset, pair using a phone with an active Volt Pro subscription. No daemon restart is needed.",
 					tone: "text",
 					wrap: true,
 				},
 				{ key: "cancel-credential-reset", text: "Cancel", tone: "text" },
 				{
 					key: "confirm-credential-reset",
-					text:
-						this.view.error || this.view.status.relayCredential?.state === "revocation_pending"
-							? "Retry reset and pair again"
-							: "Reset credentials and pair again",
+					text: moves ? action : `${action} and pair again`,
 					tone: "warning",
 				},
 			];
@@ -1380,6 +1390,8 @@ export class RemoteControlCenterComponent implements Component {
 		const status = this.view.status;
 		const remotePolicy = status.remotePolicy;
 		const relayCredential = status.relayCredential;
+		const relayEnvironment = status.relayEnvironment;
+		const relayEnvironmentGuidance = relayEnvironment && formatRelayEnvironmentGuidance(relayEnvironment);
 		const relayDetails = relayCredential === undefined ? undefined : RELAY_CREDENTIAL_DETAILS[relayCredential.state];
 		const currentWorker = status.workers.find((worker) => worker.sessionIds.includes(this.options.currentSessionId));
 		const currentWorkspace =
@@ -1406,6 +1418,10 @@ export class RemoteControlCenterComponent implements Component {
 			},
 			...(status.remoteTransport?.message
 				? [{ text: status.remoteTransport.message, tone: "warning" as const, wrap: true }]
+				: []),
+			...(relayEnvironment ? [{ text: `Relay environment: ${relayEnvironment.inUse}`, tone: "text" as const }] : []),
+			...(relayEnvironmentGuidance
+				? [{ text: relayEnvironmentGuidance, tone: "warning" as const, wrap: true }]
 				: []),
 			...(relayDetails
 				? [
@@ -1441,8 +1457,13 @@ export class RemoteControlCenterComponent implements Component {
 				? [{ key: "check-relay-access", text: "Check relay access now", tone: "text" as const }]
 				: []),
 			{ key: "register-current", text: "Register current directory", tone: "text" },
-			...(!isRemoteTransportPairingAvailable(status.remoteTransport)
-				? [{ text: "Pairing is disabled until phone transport is ready.", tone: "warning" as const }]
+			...(!supportsSafePairing(status)
+				? [
+						{
+							text: `Pairing is disabled until ${relayEnvironment?.move === "restart" ? "the daemon restarts" : "phone transport is ready"}.`,
+							tone: "warning" as const,
+						},
+					]
 				: status.workspaces.length === 0
 					? [{ text: "Pairing needs a registered workspace.", tone: "warning" as const }]
 					: [{ key: "pair", text: "Pair a phone", tone: "text" as const }]),

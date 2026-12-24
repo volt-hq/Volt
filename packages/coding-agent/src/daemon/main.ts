@@ -35,6 +35,7 @@ import { ChangeStore } from "./changes-store.ts";
 import type {
 	ControlClientStatus,
 	ControlRelayCredentialStatus,
+	ControlRelayEnvironmentStatus,
 	ControlRequest,
 	ControlRevokedClientStatus,
 	ControlWorkspaceStatus,
@@ -211,6 +212,7 @@ export interface VoltdServiceExtensionInstance {
 		relayCount?: number;
 		remoteTransport?: RemoteTransportHealth;
 		relayCredential?: ControlRelayCredentialStatus;
+		relayEnvironment?: ControlRelayEnvironmentStatus;
 	};
 	/** Redeem a relay hello by its proof of the offer's token on this connection; true when the socket was taken over. */
 	admitRelay?(
@@ -398,6 +400,12 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 	}
 	if (remoteSettings.lanDiscovery !== undefined && typeof remoteSettings.lanDiscovery !== "boolean") {
 		log("error", "invalid remote.lanDiscovery setting: expected a boolean");
+		return finishBeforeServing(1);
+	}
+	try {
+		settingsManager.getRemoteRelay();
+	} catch (error) {
+		log("error", error instanceof Error ? error.message : String(error));
 		return finishBeforeServing(1);
 	}
 	const lanDiscoveryEnabled = remoteSettings.lanDiscovery !== false && process.env.VOLT_DISABLE_LAN_DISCOVERY !== "1";
@@ -766,6 +774,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 				}));
 				let phoneConnections = 0;
 				let relayCredential: ControlRelayCredentialStatus | undefined;
+				let relayEnvironment: ControlRelayEnvironmentStatus | undefined;
 				let remoteTransport: RemoteTransportHealth = {
 					state: "unavailable",
 					reasonCode: "extension_missing",
@@ -775,6 +784,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					const extras = extension.statusExtras?.();
 					phoneConnections += extras?.phoneConnections ?? 0;
 					relayCredential = extras?.relayCredential ?? relayCredential;
+					relayEnvironment = extras?.relayEnvironment ?? relayEnvironment;
 					if (extras?.remoteTransport) {
 						remoteTransport = extras.remoteTransport;
 					}
@@ -790,6 +800,7 @@ export async function runVoltDaemon(config: VoltdConfig, extensions: VoltdServic
 					phoneConnections,
 					remoteTransport,
 					...(relayCredential === undefined ? {} : { relayCredential }),
+					...(relayEnvironment === undefined ? {} : { relayEnvironment }),
 					workspaces,
 					clients: toClientStatuses(),
 					revokedClients: toRevokedClientStatuses(),

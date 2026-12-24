@@ -46,6 +46,7 @@ export type {
 	ControlHelloChallenge,
 	ControlKeepAwakeStatus,
 	ControlRelayCredentialStatus,
+	ControlRelayEnvironmentStatus,
 	ControlRequest,
 	ControlResponse,
 	ControlRevokedClientStatus,
