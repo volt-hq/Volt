@@ -7,6 +7,7 @@ import { Container, getKeybindings, Spacer, Text, type TUI } from "@hansjm10/vol
 import { theme } from "../../../core/theme/runtime.ts";
 import { CountdownTimer } from "./countdown-timer.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
+import type { ListDialog } from "./fitted-dialog.ts";
 import { keyHint, rawKeyHint } from "./keybinding-hints.ts";
 
 export interface ExtensionSelectorOptions {
@@ -21,7 +22,11 @@ export interface ExtensionSelectorOptions {
 	typingGuard?: { readonly ignoreInputMs: number };
 }
 
-export class ExtensionSelectorComponent extends Container {
+export class ExtensionSelectorComponent extends Container implements ListDialog {
+	readonly mostEntries: number;
+	readonly leastEntries = 5;
+	/** Called first with every key the selector receives. */
+	onInput?: () => void;
 	private options: string[];
 	private selectedIndex = 0;
 	private maxVisible: number;
@@ -57,7 +62,8 @@ export class ExtensionSelectorComponent extends Container {
 		// scroll indicator, leaving at least a few rows on tiny terminals.
 		const rows = opts?.tui?.terminal.rows ?? 24;
 		const titleLines = title.split("\n").length;
-		this.maxVisible = Math.max(5, rows - (titleLines + 8));
+		this.mostEntries = Math.max(this.leastEntries, rows - (titleLines + 8));
+		this.maxVisible = this.mostEntries;
 
 		this.addChild(new DynamicBorder());
 		this.addChild(new Spacer(1));
@@ -95,6 +101,12 @@ export class ExtensionSelectorComponent extends Container {
 		this.updateList();
 	}
 
+	showEntries(count: number): void {
+		if (count === this.maxVisible) return;
+		this.maxVisible = count;
+		this.updateList();
+	}
+
 	private updateList(): void {
 		this.listContainer.clear();
 
@@ -120,6 +132,7 @@ export class ExtensionSelectorComponent extends Container {
 	}
 
 	handleInput(keyData: string): void {
+		this.onInput?.();
 		const kb = getKeybindings();
 		const acceptsInputAt = this.acceptsInputAt;
 		const guarded = acceptsInputAt !== undefined;
