@@ -51,12 +51,19 @@ describe("goal policy", () => {
 		["tries a blocked outcome once more", "try each one you set aside once more"],
 		["takes no irreversible action", "no irreversible or outward-facing action the user did not ask for"],
 		["waits for background jobs", "Wait for background jobs with the jobs tool"],
+		["finishes through the check", "When no outcome is open, call update_goal with finish: true"],
+		[
+			"goes on with the gaps a check found",
+			"Close the gaps it reports, which are open outcomes again, and finish again",
+		],
 	])("%s: %s", (_rule, text) => {
 		expect(policy).toContain(text);
 	});
 
 	it("is the policy of a goal alone, and Build has none", () => {
-		for (const mode of ["plan", "approved"] as const) expect(formatPlanPolicy(mode)).not.toContain("GOAL MODE");
+		for (const mode of ["plan", "approved"] as const) {
+			expect(formatPlanPolicy(mode)).not.toMatch(/GOAL MODE|update_goal|finish: true/);
+		}
 		expect(policy).not.toMatch(/VOLT PLAN MODE|VOLT APPROVED PLAN/);
 		expect(formatPlanPolicy("build")).toBe("");
 	});

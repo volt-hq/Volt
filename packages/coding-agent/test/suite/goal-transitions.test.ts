@@ -508,13 +508,20 @@ describe("goals in the model's context", () => {
 
 	const goalOf = (items: GoalState["items"], objective = OBJECTIVE) => goalState("any-session", { items, objective });
 	const checkpointOf = (goal: GoalState) => ({ checkpoint: formatGoalCheckpoint(goal) });
-	const resultOf = (goal: GoalState, isError = false) => ({ result: formatGoalList(goal), isError });
+	const resultOf = (goal: GoalState, isError = false) => ({ result: [formatGoalList(goal)], isError });
+	/** The result of a finish whose check found gaps: the list, then what the check says about it. */
+	const checkOf = (goal: GoalState) => ({
+		result: [formatGoalList(goal), "The final check found gaps."],
+		isError: false,
+	});
 	const earlier = goalOf([{ ...ITEMS[0]!, status: "open" }]);
 
 	it.each<
-		[name: string, history: Array<{ checkpoint: string } | { result: string; isError: boolean }>, given: boolean]
+		[name: string, history: Array<{ checkpoint: string } | { result: string[]; isError: boolean }>, given: boolean]
 	>([
 		["the result follows the objective's checkpoint", [checkpointOf(earlier), resultOf(goalOf(ITEMS))], true],
+		["a final check that found gaps gave the list", [checkpointOf(earlier), checkOf(goalOf(ITEMS))], true],
+		["a final check that found gaps gave an earlier list", [checkpointOf(goalOf(ITEMS)), checkOf(earlier)], false],
 		["no checkpoint holds the objective", [resultOf(goalOf(ITEMS))], false],
 		[
 			"the checkpoint before it has a longer objective",
@@ -558,7 +565,7 @@ describe("goals in the model's context", () => {
 				role: "toolResult",
 				toolCallId: call.id,
 				toolName: call.name,
-				content: [{ type: "text", text: step.result }],
+				content: step.result.map((text) => ({ type: "text", text })),
 				isError: step.isError,
 				timestamp: 1,
 			});

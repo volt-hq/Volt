@@ -712,7 +712,7 @@ async function loadReviewContextFiles(
 	return files;
 }
 
-function createReviewResourceLoader(
+export function createReviewResourceLoader(
 	systemPrompt: string,
 	agentsFiles: Array<{ path: string; content: string }>,
 ): ResourceLoader {
@@ -1277,7 +1277,7 @@ function addSessionUsage(left: SessionUsageTotals, right: SessionUsageTotals): S
 	};
 }
 
-function collectSessionUsage(session: AgentSession): {
+export function collectSessionUsage(session: AgentSession): {
 	totals: SessionUsageTotals;
 	contextUsage: ReturnType<AgentSession["getContextUsage"]>;
 	latestCacheHitRate: number | undefined;
