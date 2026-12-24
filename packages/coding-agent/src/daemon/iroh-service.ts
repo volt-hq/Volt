@@ -59,6 +59,7 @@ import {
 } from "../core/remote/iroh/pr-review-rpc.ts";
 import {
 	IROH_REMOTE_ALPN,
+	isIrohRemoteHostHandshakeFailureOutcome,
 	isIrohRemoteHostStorageFullError,
 	isIrohRemoteRuntimeToolPolicyWithin,
 	normalizeIrohRemoteAllowTools,
@@ -4123,7 +4124,8 @@ class IrohDaemonService {
 		// stringify to "[object Object]".
 		const message =
 			error instanceof Error ? error.message : typeof record.message === "string" ? record.message : String(error);
-		const outcome = typeof record.outcome === "string" ? record.outcome : undefined;
+		// A worker's session_exists answers a TUI's open; a phone waiting on that open knows no such outcome.
+		const outcome = isIrohRemoteHostHandshakeFailureOutcome(record.outcome) ? record.outcome : undefined;
 		const workspace = typeof record.workspace === "string" ? record.workspace : undefined;
 		const sessionId = typeof record.sessionId === "string" ? record.sessionId : undefined;
 		const retryAfterMs = typeof record.retryAfterMs === "number" ? record.retryAfterMs : undefined;
@@ -4131,7 +4133,7 @@ class IrohDaemonService {
 			stream,
 			createIrohRemoteHandshakeFailure(message, {
 				hostNodeId: this.hostNodeId,
-				...(outcome === undefined ? {} : { outcome: outcome as never }),
+				...(outcome === undefined ? {} : { outcome }),
 				...(workspace === undefined ? {} : { workspace }),
 				...(sessionId === undefined ? {} : { sessionId }),
 				...(retryAfterMs === undefined ? {} : { retryAfterMs }),

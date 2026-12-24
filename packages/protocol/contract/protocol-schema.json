@@ -3088,7 +3088,8 @@
 						"session_unavailable",
 						"duplicate_conversation_connection",
 						"conversation_in_use",
-						"conversation_locked"
+						"conversation_locked",
+						"session_exists"
 					]
 				},
 				"message": {

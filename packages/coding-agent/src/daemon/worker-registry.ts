@@ -186,7 +186,7 @@ export interface WorkerTrustPreflight {
 
 /** An open failed: the worker could not open its conversation, or it exited first. */
 export class WorkerOpenError extends Error {
-	/** A phone handshake outcome the worker reported, such as conversation_locked. */
+	/** What the worker reported: a phone handshake outcome, such as conversation_locked, or session_exists. */
 	readonly outcome: string | undefined;
 	constructor(message: string, outcome?: string) {
 		super(message);

@@ -82,12 +82,10 @@ import { closeExtensionGroup, processRequired } from "../../core/extensions/thre
 import { hostRequestTrustContext } from "../../core/host/trust-prompts.ts";
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import type { AuthorityLoss, ProtocolConnection } from "../../core/protocol/server/connection.ts";
-import {
-	type IrohRemoteHostHandshakeFailureOutcome,
-	isIrohRemoteHostHandshakeFailureOutcome,
-} from "../../core/remote/iroh/protocol.ts";
+import { isIrohRemoteHostHandshakeFailureOutcome } from "../../core/remote/iroh/protocol.ts";
 import { DefaultResourceLoader } from "../../core/resource-loader.ts";
 import { SessionManager, type SessionReference } from "../../core/session-manager.ts";
+import { SessionStoreError } from "../../core/session-store/index.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core/trust-manager.ts";
 import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
@@ -114,6 +112,7 @@ import {
 import {
 	type WorkerCloseEvent,
 	WorkerDaemonClient,
+	type WorkerOpenFailureOutcome,
 	type WorkerRelayOffer,
 	type WorkerStopEvent,
 } from "./daemon-client.ts";
@@ -157,8 +156,14 @@ function errorMessage(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
 
-/** The phone-facing outcome an open failure carries, if any. */
-function failureOutcome(error: unknown): IrohRemoteHostHandshakeFailureOutcome | undefined {
+/**
+ * The outcome the failed open of `spec` is reported with, if any: `session_exists` when the store has the id of the
+ * conversation it was to create, else the phone-facing one the error carries.
+ */
+function failureOutcome(error: unknown, spec: WorkerSpawnSpec): WorkerOpenFailureOutcome | undefined {
+	if ("create" in spec.session && error instanceof SessionStoreError && error.code === "session_already_exists") {
+		return "session_exists";
+	}
 	const outcome = typeof error === "object" && error !== null ? (error as { outcome?: unknown }).outcome : undefined;
 	return isIrohRemoteHostHandshakeFailureOutcome(outcome) ? outcome : undefined;
 }
@@ -729,7 +734,12 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 				if (spec.origin === "tui" && spec.terminalEnv) closeExtensionGroup(spec.terminalEnv);
 				if (!stopping) {
 					await client
-						.openFailed(sessionId, errorMessage(error), failureOutcome(error), error instanceof AdmissionDeclined)
+						.openFailed(
+							sessionId,
+							errorMessage(error),
+							failureOutcome(error, spec),
+							error instanceof AdmissionDeclined,
+						)
 						.catch(() => undefined);
 				}
 				return;
@@ -892,7 +902,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			if (!stopping) await client.trustPreflighted(sessionId, store);
 		} catch (error) {
 			if (stopping) return exit.promise;
-			await client.openFailed(sessionId, errorMessage(error), failureOutcome(error)).catch(() => undefined);
+			await client.openFailed(sessionId, errorMessage(error), failureOutcome(error, first)).catch(() => undefined);
 			const run = await stop("failed", undefined);
 			return { ...run, exit: { reason: "failed", error: errorMessage(error) } };
 		}
@@ -946,7 +956,7 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 			.openFailed(
 				first.session.sessionId,
 				errorMessage(failure),
-				failureOutcome(failure),
+				failureOutcome(failure, first),
 				failure instanceof AdmissionDeclined,
 			)
 			.catch(() => undefined);
