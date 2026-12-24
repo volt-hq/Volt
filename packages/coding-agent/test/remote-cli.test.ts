@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
 import { ENV_AGENT_DIR } from "../src/config.ts";
 import { runVoltDaemon } from "../src/daemon/main.ts";
+import { getDaemonPaths } from "../src/daemon/paths.ts";
 import { probeDaemon } from "../src/daemon/spawn.ts";
 import { main } from "../src/main.ts";
 
@@ -92,9 +93,38 @@ describe("remote CLI (daemon control client)", () => {
 		expect(afterRemove.some((workspace) => workspace.name === "ws")).toBe(false);
 	});
 
-	it("rejects workspace registration for a missing path", async () => {
-		await main(["remote", "workspace", "add", join(agentDir, "does-not-exist")]);
+	it("rejects workspace registration for a missing path, before it looks for a daemon", async () => {
+		const missing = join(agentDir, "does-not-exist");
+		await main(["remote", "workspace", "add", missing]);
 		expect(process.exitCode).toBe(1);
+
+		// No daemon runs here, and none can start: an invalid state file is refused before a spawn.
+		const brokenAgentDir = mkdtempSync(join(tmpdir(), "volt-remote-broken-"));
+		const statePath = join(brokenAgentDir, "daemon", "state.json");
+		mkdirSync(join(brokenAgentDir, "daemon"));
+		writeFileSync(statePath, "not JSON");
+		process.env[ENV_AGENT_DIR] = brokenAgentDir;
+		try {
+			process.exitCode = undefined;
+			errorSpy.mockClear();
+			await main(["remote", "workspace", "add", missing]);
+			expect(process.exitCode).toBe(1);
+			expect(errorSpy).toHaveBeenCalledTimes(1);
+			expect(loggedLines(errorSpy)).toContain(missing);
+			expect(loggedLines(errorSpy)).not.toContain(statePath);
+
+			// A good path gets as far as the daemon, and why that failed is said once.
+			process.exitCode = undefined;
+			errorSpy.mockClear();
+			await main(["remote", "workspace", "add", workspaceDir]);
+			expect(process.exitCode).toBe(1);
+			expect(errorSpy.mock.calls).toEqual([
+				[expect.stringContaining(statePath)],
+				[`Check the log: ${getDaemonPaths(brokenAgentDir).logPath}`],
+			]);
+		} finally {
+			rmSync(brokenAgentDir, { recursive: true, force: true });
+		}
 	});
 
 	it("prints daemon status and exits nonzero when phone transport is unavailable", async () => {

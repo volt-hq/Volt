@@ -63,6 +63,18 @@ volt remote worktree diff <id> [--workspace <name>]
 `live`, or `retiring`), whether a TUI or a phone opened it, its workspace and
 sessions, its attached clients, and its log.
 
+Without `--name`, `volt remote workspace add` uses the folder's name, with a
+numeric suffix such as `api-2` when another workspace has that name. A folder
+that is already registered keeps the name it has. A managed worktree or a folder
+in it is refused, with or without `--name`: use its parent workspace.
+
+With `--name`, a name that belongs to another folder is refused; choose another
+name, or remove the workspace that has it first. If that folder is gone, for
+example because you moved the repository, `--name` moves the name to the new
+folder and keeps its worktree records. Without `--name`, the name of a folder
+that is gone still counts as taken, so give a moved repository its name with
+`--name`.
+
 `volt remote host` is gone; running it prints a pointer to `volt daemon
 start`. Phone transport requires a Node.js npm install or source checkout with
 the exact required `@hansjm10/volt-iroh` wrapper and its optional selected
