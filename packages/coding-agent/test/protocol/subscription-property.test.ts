@@ -6,7 +6,8 @@
  *   subscription ends, which is the client fold of the projected log;
  * - a snapshot at N plus the entries after N equals the fold of every entry;
  * - a log snapshot, which projects in full only the entries it carries, is the
- *   bytes of the snapshot of the whole log's projection, bounded to its tail;
+ *   bytes of the snapshot of the whole log's projection, bounded to its tail,
+ *   also when it carries on the fold an earlier snapshot of the log kept;
  * - an entry's frame bytes depend only on the log before it and the profile;
  * - every live frame follows the entries it builds on (invariant W), and a
  *   subscriber's live view equals the host's live state.
@@ -40,7 +41,12 @@ import { describe, expect, it } from "vitest";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
 import { LiveState } from "../../src/core/host/live-state.ts";
 import { localProfile, type Profile, remoteProfile } from "../../src/core/protocol/profiles.ts";
-import { projectEntry, sessionProjectionSource } from "../../src/core/protocol/projection/entries.ts";
+import { ProjectionCache } from "../../src/core/protocol/projection/cache.ts";
+import {
+	type ProjectionSource,
+	projectEntry,
+	sessionProjectionSource,
+} from "../../src/core/protocol/projection/entries.ts";
 import { logSnapshot, projectLog, Subscription } from "../../src/core/protocol/server/subscription.ts";
 import { type CommittedSessionEntry, SessionManager } from "../../src/core/session-manager.ts";
 import { type LogSeed, seedSession } from "../utilities/seed-log.ts";
@@ -505,14 +511,21 @@ describe.each(TAILED_PROFILES)("log snapshots on the %s profile", (_name, profil
 						requests: [],
 						hiddenWritten: false,
 					};
-					for (const batch of batches) await commit(host, batch, run);
 					const profile = profileWithTail(tail);
-					const head = host.manager.getOrdinal();
-					for (const ordinal of [head, cut % (head + 1)]) {
-						const snapshot = logSnapshot(host.manager, profile, ordinal, sessionProjectionSource(host.manager));
-						expect(JSON.stringify(snapshot)).toBe(
+					const cached = sessionProjectionSource(host.manager, undefined, new ProjectionCache());
+					const expectSnapshot = (ordinal: number, source: ProjectionSource): void => {
+						expect(JSON.stringify(logSnapshot(host.manager, profile, ordinal, source))).toBe(
 							JSON.stringify(foldedLogSnapshot(host.manager, profile, ordinal)),
 						);
+					};
+					for (const batch of batches) {
+						await commit(host, batch, run);
+						expectSnapshot(host.manager.getOrdinal(), cached);
+					}
+					const head = host.manager.getOrdinal();
+					for (const ordinal of [head, cut % (head + 1)]) {
+						expectSnapshot(ordinal, sessionProjectionSource(host.manager));
+						expectSnapshot(ordinal, cached);
 					}
 				},
 			),

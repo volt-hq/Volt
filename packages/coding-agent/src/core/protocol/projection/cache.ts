@@ -8,9 +8,13 @@
  * {@link PROJECTION_CACHE_MAX_ENTRIES} entries and
  * {@link PROJECTION_CACHE_MAX_BYTES} of what projecting made, the least
  * recently used evicted first.
+ *
+ * Beside them it keeps each projection's newest client fold of the log, so a
+ * later snapshot folds only what was committed since. That costs one fold per
+ * projection in memory while the conversation is open.
  */
 
-import type { ProjectedEntry } from "@hansjm10/volt-protocol";
+import { type ClientState, clientFold, type FoldEntry, type ProjectedEntry } from "@hansjm10/volt-protocol";
 import { serializedBytes } from "../../ui/presentation.ts";
 import type { Projection } from "../profiles.ts";
 
@@ -31,6 +35,12 @@ interface ProjectionEntries {
 	bytes: number;
 }
 
+interface KeptFold {
+	/** The log position the fold read to: past `state.ordinal` when the entries it read last are hidden. */
+	readonly ordinal: number;
+	readonly state: ClientState<FoldEntry>;
+}
+
 /**
  * The serialized bytes a projected entry holds of its own: on a full
  * projection only its view, as its payload is the log's, held by reference.
@@ -40,9 +50,13 @@ function retainedBytes(entry: ProjectedEntry, projection: Projection): number {
 	return "view" in entry && entry.view !== undefined ? serializedBytes(entry.view) : 0;
 }
 
-/** Projected entries by projection and entry id, the least recently used evicted first. */
+/**
+ * Projected entries by projection and entry id, the least recently used
+ * evicted first, and each projection's newest fold of the log.
+ */
 export class ProjectionCache {
 	private readonly byProjection = new WeakMap<Projection, ProjectionEntries>();
+	private readonly folds = new WeakMap<Projection, KeptFold>();
 
 	/**
 	 * The projection of entry `id` for `projection`: the cached one while the
@@ -81,5 +95,23 @@ export class ProjectionCache {
 			cache.bytes -= entry.bytes;
 		}
 		return value;
+	}
+
+	/**
+	 * The client fold of the log up to `ordinal` for `projection`, where
+	 * `entriesAfter(after)` reads the fold entries after `after` up to it. The
+	 * kept fold is carried on over the entries after it, and the result kept. A
+	 * position before the kept one is folded in full, and the kept fold stays.
+	 */
+	fold(
+		projection: Projection,
+		ordinal: number,
+		entriesAfter: (after: number) => readonly FoldEntry[],
+	): ClientState<FoldEntry> {
+		const kept = this.folds.get(projection);
+		if (kept && kept.ordinal > ordinal) return clientFold(entriesAfter(0));
+		const state = clientFold(entriesAfter(kept?.ordinal ?? 0), kept?.state);
+		this.folds.set(projection, { ordinal, state });
+		return state;
 	}
 }

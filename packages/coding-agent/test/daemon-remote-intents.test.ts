@@ -55,6 +55,7 @@ import type { IrohRemoteWorkspaceWorktree } from "../src/core/remote/iroh/state.
 import { IrohRemoteHostStateManager } from "../src/core/remote/iroh/state-manager.ts";
 import type { IrohRemoteWorktreeRpcBackend, IrohRemoteWorktreeSummary } from "../src/core/remote/iroh/worktree-rpc.ts";
 import { getDefaultSessionDir, SessionManager } from "../src/core/session-manager.ts";
+import { SQLiteSessionStoreClient } from "../src/core/session-store/index.ts";
 import type { KeepAwakeStatus } from "../src/daemon/keep-awake.ts";
 import {
 	admitRemoteIntent,
@@ -281,8 +282,19 @@ describe("listRemoteWorkspaceSessions", () => {
 		rmSync(root, { recursive: true, force: true });
 	});
 
+	/** The whole listing, as one page. */
+	async function listAll(
+		host: Parameters<typeof listRemoteWorkspaceSessions>[0],
+		authorization: IrohRemoteClientAuthorizationSuccess,
+		currentId?: string,
+	) {
+		const { sessions, hasMore } = await listRemoteWorkspaceSessions(host, authorization, { start: 0 }, currentId);
+		expect(hasMore).toBe(false);
+		return sessions;
+	}
+
 	it("lists the workspace's stored sessions newest first, with working directories relative to the workspace", async () => {
-		const sessions = await listRemoteWorkspaceSessions(
+		const sessions = await listAll(
 			{
 				agentDir,
 				workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
@@ -330,7 +342,7 @@ describe("listRemoteWorkspaceSessions", () => {
 		await stateManager.bindWorktreeSession("ws", "fix-login", "s-unlisted");
 
 		const sessionsById = byId(
-			await listRemoteWorkspaceSessions(
+			await listAll(
 				{
 					agentDir,
 					workspaceSessions: workspaceSessionsFor(agentDir, workspacePath, () => stateManager.listWorktrees()),
@@ -386,10 +398,7 @@ describe("listRemoteWorkspaceSessions", () => {
 			getChangeContext,
 		};
 
-		const sessions = await listRemoteWorkspaceSessions(
-			host,
-			authorizationFor(workspacePath, { workspaceGeneration: 7 }),
-		);
+		const sessions = await listAll(host, authorizationFor(workspacePath, { workspaceGeneration: 7 }));
 		const sessionsById = byId(sessions);
 
 		expect(listRuntimeStates).toHaveBeenCalledWith("ws");
@@ -414,14 +423,50 @@ describe("listRemoteWorkspaceSessions", () => {
 
 		// Without the workspace's registration generation, no work association is looked up.
 		getChangeContext.mockClear();
-		const withoutGeneration = await listRemoteWorkspaceSessions(host, authorizationFor(workspacePath));
+		const withoutGeneration = await listAll(host, authorizationFor(workspacePath));
 		expect(getChangeContext).not.toHaveBeenCalled();
 		expect(withoutGeneration.some((session) => session.changeContext !== undefined)).toBe(false);
 	});
 
+	it("cuts a page of the ordered sessions, and looks up review links and work associations for its rows alone", async () => {
+		const reviewLookups = vi.spyOn(SQLiteSessionStoreClient.prototype, "findReviewDiscussionChild");
+		const getChangeContext = vi.fn((_workspaceName: string, _generation: number, _sessionId: string) => undefined);
+		const host = {
+			agentDir,
+			workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
+			stateManager: new IrohRemoteHostStateManager(),
+			getChangeContext,
+		};
+		try {
+			for (const [range, ids, hasMore] of [
+				[{ start: 0, limit: 1 }, ["s-long"], true],
+				[{ start: 1, limit: 2 }, ["s-subagent", "s-sub"], true],
+				[{ start: 2, limit: 2 }, ["s-sub", "s-root"], false],
+				[{ start: 3, limit: 2 }, ["s-root"], false],
+				[{ start: 1 }, ["s-subagent", "s-sub", "s-root"], false],
+				[{ start: 9, limit: 2 }, [], false],
+				[{ start: 9 }, [], false],
+			] as const) {
+				reviewLookups.mockClear();
+				getChangeContext.mockClear();
+				const page = await listRemoteWorkspaceSessions(
+					host,
+					authorizationFor(workspacePath, { workspaceGeneration: 7 }),
+					range,
+				);
+				expect(page.sessions.map((session) => session.sessionId)).toEqual(ids);
+				expect(page.hasMore).toBe(hasMore);
+				expect(reviewLookups.mock.calls.map(([child]) => child.sessionId)).toEqual(ids);
+				expect(getChangeContext.mock.calls.map(([, , sessionId]) => sessionId)).toEqual(ids);
+			}
+		} finally {
+			reviewLookups.mockRestore();
+		}
+	});
+
 	it("bounds session titles and first messages to 160 Unicode scalars", async () => {
 		const sessionsById = byId(
-			await listRemoteWorkspaceSessions(
+			await listAll(
 				{
 					agentDir,
 					workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
@@ -450,7 +495,7 @@ describe("listRemoteWorkspaceSessions", () => {
 			firstMessage: `${"x".repeat(160 - Math.floor(cutWorkspace.length / 2) - 1)} ${cutWorkspace}/src/index.ts`,
 			name: `${"y".repeat(160 - Math.floor(checkout.length / 2) - 1)} ${checkout}/src/index.ts`,
 		});
-		const [cut] = await listRemoteWorkspaceSessions(
+		const [cut] = await listAll(
 			{
 				agentDir: cutAgentDir,
 				workspaceSessions: workspaceSessionsFor(cutAgentDir, cutWorkspace),
@@ -465,10 +510,38 @@ describe("listRemoteWorkspaceSessions", () => {
 		expect(JSON.stringify(cut)).not.toContain(checkout.slice(0, Math.floor(checkout.length / 2)));
 	});
 
+	it("redacts the titles of every page's rows", async () => {
+		// Under the suite's root, removed once the session store drained.
+		const pagedWorkspace = join(root, "paged", "repo");
+		const pagedAgentDir = join(root, "paged", "agent");
+		mkdirSync(pagedWorkspace, { recursive: true });
+		for (const [index, id] of ["s-first", "s-second"].entries()) {
+			await storeSession(getDefaultSessionDir(pagedAgentDir), {
+				id,
+				cwd: pagedWorkspace,
+				at: T0 - index * MINUTE,
+				firstMessage: `read ${pagedWorkspace}/${id}.ts`,
+				name: `${id} in ${pagedWorkspace}`,
+			});
+		}
+		const host = {
+			agentDir: pagedAgentDir,
+			workspaceSessions: workspaceSessionsFor(pagedAgentDir, pagedWorkspace),
+			stateManager: new IrohRemoteHostStateManager(),
+		};
+		for (const [start, id] of ["s-first", "s-second"].entries()) {
+			const page = await listRemoteWorkspaceSessions(host, authorizationFor(pagedWorkspace), { start, limit: 1 });
+			expect(page).toMatchObject({
+				sessions: [{ sessionId: id, firstMessage: `read /workspace/${id}.ts`, sessionName: `${id} in /workspace` }],
+				hasMore: start === 0,
+			});
+		}
+	});
+
 	it("keeps the listing when worktree attribution or runtime presence fails", async () => {
 		const stateManager = new IrohRemoteHostStateManager();
 		vi.spyOn(stateManager, "listWorktrees").mockRejectedValue(new Error("state unavailable"));
-		const sessions = await listRemoteWorkspaceSessions(
+		const sessions = await listAll(
 			{
 				agentDir,
 				workspaceSessions: workspaceSessionsFor(agentDir, workspacePath),
@@ -599,10 +672,8 @@ describe("remote intent services over protocol frames", () => {
 		await storeSession(getDefaultSessionDir(agentDir), { id: "s-root", cwd: workspacePath, at: T0 });
 		await conversation.session.prompt("hello from the phone");
 
-		const phone = await conversationStream(
-			setup,
-			fakeHost(agentDir, { workspaceSessions: workspaceSessionsFor(agentDir, workspacePath) }),
-		);
+		const workspaceSessions = workspaceSessionsFor(agentDir, workspacePath);
+		const phone = await conversationStream(setup, fakeHost(agentDir, { workspaceSessions }));
 		const first = await phone.query("sessions", { limit: 1 });
 		expect(first).toMatchObject({
 			type: "result",
@@ -628,10 +699,13 @@ describe("remote intent services over protocol frames", () => {
 		const all = (await phone.query("sessions")) as Frame<"result">;
 		const listed = (all.data as { sessions: Array<{ sessionId: string }> }).sessions.map((item) => item.sessionId);
 		expect(listed).toEqual([conversation.id, "s-root"]);
+		// An unknown cursor is refused before anything is listed.
+		const list = vi.spyOn(workspaceSessions, "list");
 		expect(await phone.query("sessions", { cursor: "later" })).toMatchObject({
 			type: "query_error",
 			reason: { code: "invalid_input" },
 		});
+		expect(list).not.toHaveBeenCalled();
 		expect(JSON.stringify(phone.frames)).not.toContain(setup.harness.tempDir);
 	});
 

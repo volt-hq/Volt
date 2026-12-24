@@ -264,6 +264,8 @@ export function createPlanningToolDefinitions(
 			promptSnippet: "Pause implementation, automatically revise read-only, and submit for reapproval",
 			parameters: requestReplanSchema,
 			present: presentPlanning("request_replan"),
+			// Calls after it in the response must be checked against the draft it commits.
+			executionMode: "sequential",
 			async execute(_toolCallId, input) {
 				await controller.requestReplan({
 					planId: input.planId,
