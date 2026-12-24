@@ -1531,14 +1531,20 @@ async function captureWorktreeTree(
 	originalIndex: string,
 	baseTree: string,
 ): Promise<{ tree?: string; error?: ReviewSnapshotResolutionError }> {
+	// Staging changes what a status of the temporary index says. Both statuses read the user's index instead, which
+	// capture never writes, so they differ only when the working tree or that index changed meanwhile.
+	const statusSource: GitSource = {
+		...source,
+		env: { ...source.env, GIT_INDEX_FILE: originalIndex, GIT_OPTIONAL_LOCKS: "0" },
+	};
 	for (let attempt = 1; attempt <= MAX_STABLE_CAPTURE_ATTEMPTS; attempt++) {
-		const before = await git(source, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+		const before = await git(statusSource, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
 		if (!before.ok) return { error: commandFailure("git status failed", before) };
 		const firstStageError = await stageWorktree(source, originalIndex, baseTree, before.stdout);
 		if (firstStageError) return { error: firstStageError };
 		const firstTreeResult = await git(source, ["write-tree"]);
 		if (!firstTreeResult.ok) return { error: commandFailure("git write-tree failed", firstTreeResult) };
-		const after = await git(source, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
+		const after = await git(statusSource, ["status", "--porcelain=v2", "-z", "--untracked-files=all"]);
 		if (!after.ok) return { error: commandFailure("git status failed", after) };
 		const secondStageError = await stageWorktree(source, originalIndex, baseTree, after.stdout);
 		if (secondStageError) return { error: secondStageError };
