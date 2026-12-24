@@ -60,9 +60,13 @@ class WrappedRow implements Component {
 }
 
 /** Regular mode's frame: the live lines in `budget`, then the lines committed to scrollback during it. */
-function frame(rows: TranscriptRows, budget: number): { live: string[]; committed: string[]; replay: boolean } {
-	const live = [...rows.renderLive(20, budget).lines];
-	const commit = rows.takeCommitted(20);
+function frame(
+	rows: TranscriptRows,
+	budget: number,
+	width = 20,
+): { live: string[]; committed: string[]; replay: boolean } {
+	const live = [...rows.renderLive(width, budget).lines];
+	const commit = rows.takeCommitted(width);
 	return { live, committed: commit.frames.flatMap((committed) => committed.lines), replay: commit.replay };
 }
 
@@ -218,30 +222,11 @@ describe("TranscriptRows scrollback", () => {
 		expect(frame(rows, 10)).toEqual({ live: ["last"], committed: ["tool: running", "notice"], replay: false });
 	});
 
-	it("keeps final rows live while they fit when final rows must not commit first, as the plan split asks", () => {
-		const rows = new TranscriptRows(new Row("header"));
-		rows.addChild(new Row("question"), { key: "question" });
-		rows.addChild(new Row("tool", "output"), { key: "tool" });
-		rows.addChild(new Row("answer"));
-		const take = (budget: number): { live: string[]; committed: string[] } => {
-			const live = [...rows.renderLive(20, budget, { commitFinal: false }).lines];
-			return { live, committed: rows.takeCommitted(20).frames.flatMap((committed) => committed.lines) };
-		};
-		expect(take(10)).toEqual({ live: ["header", "question", "tool", "output", "answer"], committed: [] });
-
-		// Rows above what fits commit, oldest first; a final row that fits only in part commits its first lines.
-		expect(take(2)).toEqual({ live: ["output", "answer"], committed: ["header", "question", "tool"] });
-		expect(take(2)).toEqual({ live: ["output", "answer"], committed: [] });
-
-		// Final rows commit first again once the layout allows it.
-		expect(frame(rows, 10)).toEqual({ live: ["answer"], committed: ["output"], replay: false });
-	});
-
-	it("commits rows that no longer fit whether or not they are final, and the first lines of a taller row", () => {
+	it("commits rows that no longer fit whether or not they are final, and the settled lines of a taller last row", () => {
 		const rows = new TranscriptRows(new Row());
 		rows.addChild(new Row("tool"), { final: () => false });
 		const streaming = new Row("line 1", "line 2", "line 3");
-		rows.addChild(streaming, { final: () => false });
+		rows.addChild(streaming, { final: () => false, settled: () => streaming.lines.length - 1 });
 		expect(frame(rows, 2)).toEqual({ live: ["line 2", "line 3"], committed: ["tool", "line 1"], replay: false });
 
 		streaming.lines = ["line 1", "line 2", "line 3", "line 4"];
@@ -256,7 +241,7 @@ describe("TranscriptRows scrollback", () => {
 	it("cuts the row at the commit point afresh after it changed above its lines in scrollback, keeping scrollback", () => {
 		const rows = new TranscriptRows(new Row());
 		const tool = new Row("tool", "out 1", "out 2");
-		rows.addChild(tool, { key: "tool", final: () => false });
+		rows.addChild(tool, { key: "tool", final: () => false, settled: () => tool.lines.length });
 		expect(frame(rows, 1)).toEqual({ live: ["out 2"], committed: ["tool", "out 1"], replay: false });
 
 		// Expanded, as a toggle does: the row shows whole again rather than cut at the old line count.
@@ -280,15 +265,14 @@ describe("TranscriptRows scrollback", () => {
 		expect(frame(rows, 1)).toEqual({ live: ["chunk 2"], committed: [], replay: false });
 	});
 
-	it("replays scrollback when the row cut at the commit point renders at another width, as a plan split changes it", () => {
+	it("replays scrollback when the row cut at the commit point renders at another width", () => {
 		const rows = new TranscriptRows(new Row());
 		const streaming = new WrappedRow("abcdefghijklmnopqrstuvwx");
-		rows.addChild(streaming, { final: () => false });
-		const take = (width: number, budget: number): { live: string[]; committed: string[]; replay: boolean } => {
-			const live = [...rows.renderLive(width, budget).lines];
-			const commit = rows.takeCommitted(width);
-			return { live, committed: commit.frames.flatMap((committed) => committed.lines), replay: commit.replay };
-		};
+		rows.addChild(streaming, {
+			final: () => false,
+			settled: (width) => Math.floor(streaming.text.length / width),
+		});
+		const take = (width: number, budget: number) => frame(rows, budget, width);
 		expect(take(8, 1)).toEqual({ live: ["qrstuvwx"], committed: ["abcdefgh", "ijklmnop"], replay: false });
 
 		// Narrower: the lines in scrollback cover less of the row than before, so none repeat live.
@@ -306,17 +290,112 @@ describe("TranscriptRows scrollback", () => {
 		expect(take(12, 1)).toEqual({ live: ["yz"], committed: ["mnopqrstuvwx"], replay: false });
 	});
 
-	it("cuts the row at the commit point afresh at another width when scrollback must stay, repeating rather than losing lines", () => {
+	it("causes no replay at another width when nothing of the last row is in scrollback", () => {
 		const rows = new TranscriptRows(new Row());
 		rows.addChild(new WrappedRow("abcdefghijklmnopqrstuvwx"), { final: () => false });
-		const take = (width: number, budget: number): { live: string[]; committed: string[]; replay: boolean } => {
-			const live = [...rows.renderLive(width, budget, { keepScrollback: true }).lines];
-			const commit = rows.takeCommitted(width);
-			return { live, committed: commit.frames.flatMap((committed) => committed.lines), replay: commit.replay };
+		expect(frame(rows, 1, 8)).toEqual({ live: ["qrstuvwx"], committed: [], replay: false });
+		expect(frame(rows, 1, 4)).toEqual({ live: ["uvwx"], committed: [], replay: false });
+		expect(frame(rows, 1, 12)).toEqual({ live: ["mnopqrstuvwx"], committed: [], replay: false });
+	});
+
+	it("holds back what a changing last row has not settled until it settles, is final, or another row follows", () => {
+		const draw = () => {
+			const rows = new TranscriptRows(new Row());
+			const row = new Row("[running]", "out 1", "out 2", "out 3");
+			const state = { final: false, settled: 0 };
+			rows.addChild(row, { final: () => state.final, settled: () => state.settled });
+			expect(frame(rows, 2)).toEqual({ live: ["out 2", "out 3"], committed: [], replay: false });
+			return { rows, row, state };
 		};
-		expect(take(12, 1)).toEqual({ live: ["mnopqrstuvwx"], committed: ["abcdefghijkl"], replay: false });
-		expect(take(8, 1)).toEqual({ live: ["qrstuvwx"], committed: ["abcdefgh", "ijklmnop"], replay: false });
-		expect(take(8, 1)).toEqual({ live: ["qrstuvwx"], committed: [], replay: false });
+
+		const settling = draw();
+		settling.state.settled = 1;
+		expect(frame(settling.rows, 2)).toEqual({ live: ["out 2", "out 3"], committed: ["[running]"], replay: false });
+		// More of the row settled than has to leave the screen: only what does not fit is written.
+		settling.state.settled = 4;
+		expect(frame(settling.rows, 2)).toEqual({ live: ["out 2", "out 3"], committed: ["out 1"], replay: false });
+
+		const ending = draw();
+		ending.row.lines[0] = "[done]";
+		ending.state.final = true;
+		expect(frame(ending.rows, 2)).toEqual({
+			live: ["out 2", "out 3"],
+			committed: ["[done]", "out 1"],
+			replay: false,
+		});
+
+		const followed = draw();
+		followed.rows.addChild(new Row("next"));
+		expect(frame(followed.rows, 2)).toEqual({
+			live: ["out 3", "next"],
+			committed: ["[running]", "out 1", "out 2"],
+			replay: false,
+		});
+	});
+
+	it.each([
+		["with settled lines", 1],
+		["without settled lines", Number.POSITIVE_INFINITY],
+	])(
+		"keeps every line of a growing last row %s when the room goes to no row, to one, and back",
+		(_name, unsettled) => {
+			const rows = new TranscriptRows(new Row());
+			const streaming = new Row();
+			let final = false;
+			rows.addChild(streaming, {
+				final: () => final,
+				settled: () => Math.max(0, streaming.lines.length - unsettled),
+			});
+			const scrollback: string[] = [];
+			let live: string[] = [];
+			const draw = (budget: number): void => {
+				const drawn = frame(rows, budget);
+				expect(drawn.replay).toBe(false);
+				scrollback.push(...drawn.committed);
+				live = drawn.live;
+				expect(live).toEqual(streaming.lines.slice(streaming.lines.length - live.length));
+			};
+			for (const [step, budget] of [4, 0, 1, 4, 0, 0, 1, 1, 4, 4].entries()) {
+				// The line being written changes until the next one starts.
+				if (step > 0) streaming.lines[streaming.lines.length - 1] = `line ${step}`;
+				streaming.lines.push("li");
+				draw(budget);
+				expect(scrollback).toEqual(streaming.lines.slice(0, scrollback.length));
+			}
+			expect(scrollback.length > 0).toBe(unsettled === 1);
+			final = true;
+			draw(4);
+			expect([...scrollback, ...live]).toEqual(streaming.lines);
+		},
+	);
+
+	it.each([
+		["in the middle", ["text 1", "IMAGE", "", "", "text 2", "text 3"], 1],
+		["at the end", ["text 1", "text 2", "IMAGE", "", ""], 2],
+	])("writes an image %s of a changing last row whole or not at all", (_place, lines, top) => {
+		const sequence = "IMAGE";
+		const placement = { top, anchor: top, left: 0, columns: 2, rows: 3, sequence, exactSequence: true };
+		const image = createRenderFrame(lines, [{ ...placement, protocol: "kitty" }]);
+		const row = { render: () => image, invalidate: () => {} };
+		for (let budget = 0; budget <= lines.length; budget++) {
+			for (let settled = 0; settled <= lines.length; settled++) {
+				const rows = new TranscriptRows(new Row());
+				rows.addChild(row, { final: () => false, settled: () => settled });
+				const live = rows.renderLive(20, budget);
+				const { frames } = rows.takeCommitted(20);
+				for (const drawn of [live, ...frames]) {
+					const start = drawn.lines.indexOf(sequence);
+					expect(drawn.images.map(({ top, rows }) => ({ top, rows }))).toEqual(
+						start === -1 ? [] : [{ top: start, rows: 3 }],
+					);
+					if (start !== -1) expect(drawn.lines.length).toBeGreaterThanOrEqual(start + 3);
+				}
+				// What is written is the start of the row, and never a line that still shows.
+				const committed = frames.flatMap((drawn) => drawn.lines);
+				expect(committed).toEqual(lines.slice(0, committed.length));
+				expect(committed.length + live.lines.length).toBeLessThanOrEqual(lines.length);
+			}
+		}
 	});
 
 	it("replays the newest committed rows up to the cap, under a notice when older rows were left out", () => {

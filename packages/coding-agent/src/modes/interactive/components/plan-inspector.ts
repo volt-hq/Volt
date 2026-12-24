@@ -74,6 +74,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 	private readonly onReturnFocus: () => void;
 	private readonly onToggleFocus: () => void;
 	private readonly onTextInput: ((data: string) => void) | undefined;
+	private readonly onHidden: ((hidden: boolean) => void) | undefined;
 	private readonly requestRender: () => void;
 	private readonly summaryView = new PlanSummaryView();
 	private readonly bodyScroll: ScrollView;
@@ -96,6 +97,8 @@ export class PlanInspectorComponent implements Component, Focusable {
 		onToggleFocus: () => void;
 		/** Receives text typed or pasted while a ready plan is focused, so it can reach the composer. */
 		onTextInput?: (data: string) => void;
+		/** The panel rendered: `true` when it is highlighted and has no row to show it, `false` whenever it has rows. */
+		onHidden?: (hidden: boolean) => void;
 		requestRender: () => void;
 	}) {
 		this.planning = options.planning;
@@ -103,6 +106,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 		this.onReturnFocus = options.onReturnFocus;
 		this.onToggleFocus = options.onToggleFocus;
 		this.onTextInput = options.onTextInput;
+		this.onHidden = options.onHidden;
 		this.requestRender = options.requestRender;
 
 		this.bodyScroll = new ScrollView(new PlanInspectorSection((width) => this.renderBody(width).lines), {
@@ -177,8 +181,10 @@ export class PlanInspectorComponent implements Component, Focusable {
 	render(width: number): RenderFrame {
 		if (width <= 0 || this.regularViewportRows <= 0) {
 			this.selectedActionVisible = false;
+			if (this.highlighted) this.onHidden?.(true);
 			return createRenderFrame([]);
 		}
+		this.onHidden?.(false);
 
 		const { lines: body, runningStep } = this.renderBody(width);
 		const footer = this.renderFooter(width);

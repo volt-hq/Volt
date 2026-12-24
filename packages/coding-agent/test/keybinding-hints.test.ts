@@ -111,6 +111,21 @@ describe("editorTopBorderLabel", () => {
 		).toBe("SHELL");
 	});
 
+	it("says that the plan has no room whatever the label would be otherwise", () => {
+		const idle = { bashMode: false, streaming: false, hasText: true, agentMode: "build", planReady: false } as const;
+		for (const state of [
+			idle,
+			{ ...idle, bashMode: true },
+			{ ...idle, agentMode: "plan" },
+			{ ...idle, planReady: true },
+			{ ...idle, planReady: true, planChooserFocused: true },
+			{ ...idle, streaming: true },
+		] as const) {
+			expect(editorTopBorderLabelForState(state)).not.toContain("No room");
+			expect(editorTopBorderLabelForState({ ...state, planHasNoRoom: true })).toMatch(/^No room to show the plan/);
+		}
+	});
+
 	it("keeps idle and shell labels concise", () => {
 		expect(editorTopBorderLabel("ask")).toBe("ASK VOLT");
 		expect(

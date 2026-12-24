@@ -1,5 +1,4 @@
-import { realpath, stat } from "node:fs/promises";
-import { basename, isAbsolute, relative, resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import {
 	type Component,
 	concatRenderFrames,
@@ -21,7 +20,6 @@ import {
 	type IrohRemoteAccessPresetName,
 	isIrohRemoteAccessPresetName,
 } from "../../../core/remote/iroh/access-grant.ts";
-import { isIrohRemoteWorkspaceName } from "../../../core/remote/iroh/handshake.ts";
 import {
 	createIrohRemoteTicketQrCode,
 	encodeIrohRemoteTicketQrCodePng,
@@ -30,7 +28,6 @@ import {
 	type IrohRemoteTicketQrCode,
 } from "../../../core/remote/iroh/qr.ts";
 import { getIrohRemotePairingVerificationDetails } from "../../../core/remote/iroh/ticket.ts";
-import { getIrohRemoteWorkspaceNameAlias } from "../../../core/remote/iroh/workspace.ts";
 import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { createDaemonClient, type DaemonClient } from "../../../daemon/control-client.ts";
@@ -40,6 +37,7 @@ import {
 	type ControlResponse,
 	isRemoteTransportPairingAvailable,
 } from "../../../daemon/control-protocol.ts";
+import { formatRelayEnvironmentGuidance } from "../../../daemon/relay-access-status.ts";
 import {
 	describeBlockedWorkspace,
 	describeLeftoverRemoteAllowTools,
@@ -52,6 +50,7 @@ import {
 	recoverVoltdStateFromBackup,
 	regenerateInvalidVoltdState,
 } from "../../../daemon/state.ts";
+import { registerWorkspace } from "../../../daemon/workspace-registration.ts";
 import { stripAnsi } from "../../../utils/ansi.ts";
 import { DynamicBorder } from "./dynamic-border.ts";
 import { keyHint } from "./keybinding-hints.ts";
@@ -258,41 +257,7 @@ export function createRemoteControlBackend(
 			}
 			return { preservedIdentity: recovered.preservedIdentity };
 		},
-		async registerCurrentWorkspace(path) {
-			const directory = await realpath(path);
-			if (!(await stat(directory)).isDirectory()) throw new Error(`Not a directory: ${directory}`);
-			const active = await connect();
-			const worktree = await active.request({ type: "worktree_resolve", path: directory });
-			if (worktree.type === "worktree_resolve_result") {
-				throw new Error(
-					`This directory belongs to managed worktree ${worktree.worktreeId}. Use parent workspace ${worktree.workspaceName}; managed worktrees cannot be registered separately.`,
-				);
-			}
-			if (worktree.type !== "error") throw new Error(`unexpected ${worktree.type} response`);
-			if (worktree.code !== "not_found") throw new RemoteControlRequestError(worktree.code, worktree.message);
-
-			const status = await active.request({ type: "status" });
-			if (status.type === "error") throw new RemoteControlRequestError(status.code, status.message);
-			if (status.type !== "status_result") throw new Error(`unexpected ${status.type} response`);
-			// Explicit registration must not reuse an enclosing workspace. Daemon
-			// registration stores canonical paths, so aliases reuse the exact entry.
-			const existing = status.workspaces.find((workspace) => workspace.path === directory);
-			if (existing) return { name: existing.name, path: existing.path };
-			const takenNames = new Set(
-				status.workspaces.map((workspace) => getIrohRemoteWorkspaceNameAlias(workspace.name)),
-			);
-			const directoryName = basename(directory);
-			const base = isIrohRemoteWorkspaceName(directoryName) ? directoryName : "workspace";
-			let name = base;
-			for (let suffix = 2; takenNames.has(getIrohRemoteWorkspaceNameAlias(name)); suffix++) {
-				name = `${base}-${suffix}`;
-				if (!isIrohRemoteWorkspaceName(name)) name = `workspace-${suffix}`;
-			}
-			const registered = await active.request({ type: "workspace_register", name, path: directory });
-			if (registered.type === "error") throw new RemoteControlRequestError(registered.code, registered.message);
-			if (registered.type !== "ok") throw new Error(`unexpected ${registered.type} response`);
-			return { name, path: directory };
-		},
+		registerCurrentWorkspace: (path) => registerWorkspace({ path, connect }),
 		async beginPairing(workspaceName, access, onProgress) {
 			const queued: PairingProgress[] = [];
 			let requestId: string | undefined;
@@ -466,9 +431,12 @@ function relayAccessNeedsRecovery(status: RemoteStatus): boolean {
 	return status.relayCredential?.state === "expired" || status.relayCredential?.state === "subscription_inactive";
 }
 
-/** Relay access never blocks pairing: without it a ticket pairs the phone for direct connections only. */
+/**
+ * Relay access never blocks pairing: without it a ticket pairs the phone for direct connections only.
+ * A pending move does: until the daemon restarts, a ticket names the relay environment being left.
+ */
 function supportsSafePairing(status: RemoteStatus): boolean {
-	return isRemoteTransportPairingAvailable(status.remoteTransport);
+	return isRemoteTransportPairingAvailable(status.remoteTransport) && status.relayEnvironment?.move !== "restart";
 }
 
 const ACCESS_PRESET_DETAILS: Readonly<Record<IrohRemoteAccessPresetName, { label: string; description: string }>> =
@@ -924,7 +892,10 @@ export class RemoteControlCenterComponent implements Component {
 				this.view = {
 					kind: "overview",
 					status: snapshot.status,
-					notice: "Relay credentials reset. Register a workspace or restore phone transport, then pair a phone.",
+					notice:
+						snapshot.status.relayEnvironment?.move === "restart"
+							? "Relay credentials reset. Restart the daemon, then pair a phone."
+							: "Relay credentials reset. Register a workspace or restore phone transport, then pair a phone.",
 				};
 				this.selectedKey = snapshot.status.workspaces.length === 0 ? "register-current" : "refresh";
 			}
@@ -1280,6 +1251,10 @@ export class RemoteControlCenterComponent implements Component {
 			];
 		}
 		if (this.view.kind === "confirm-credential-reset") {
+			const { relayCredential, relayEnvironment } = this.view.status;
+			const moves = relayEnvironment?.move === "reset";
+			const action =
+				this.view.error || relayCredential?.state === "revocation_pending" ? "Retry reset" : "Reset credentials";
 			return [
 				{ text: "RESET RELAY CREDENTIALS", tone: "warning" },
 				...(this.view.error ? [{ text: this.view.error, tone: "error" as const, wrap: true }] : []),
@@ -1304,17 +1279,16 @@ export class RemoteControlCenterComponent implements Component {
 					wrap: true,
 				},
 				{
-					text: "After reset, pair using a phone with an active Volt Pro subscription. No daemon restart is needed.",
+					text: moves
+						? `After reset, a daemon restart is needed to move to ${relayEnvironment.setting}: run \`volt daemon restart\`, then pair using a phone with an active Volt Pro subscription.`
+						: "After reset, pair using a phone with an active Volt Pro subscription. No daemon restart is needed.",
 					tone: "text",
 					wrap: true,
 				},
 				{ key: "cancel-credential-reset", text: "Cancel", tone: "text" },
 				{
 					key: "confirm-credential-reset",
-					text:
-						this.view.error || this.view.status.relayCredential?.state === "revocation_pending"
-							? "Retry reset and pair again"
-							: "Reset credentials and pair again",
+					text: moves ? action : `${action} and pair again`,
 					tone: "warning",
 				},
 			];
@@ -1380,6 +1354,8 @@ export class RemoteControlCenterComponent implements Component {
 		const status = this.view.status;
 		const remotePolicy = status.remotePolicy;
 		const relayCredential = status.relayCredential;
+		const relayEnvironment = status.relayEnvironment;
+		const relayEnvironmentGuidance = relayEnvironment && formatRelayEnvironmentGuidance(relayEnvironment);
 		const relayDetails = relayCredential === undefined ? undefined : RELAY_CREDENTIAL_DETAILS[relayCredential.state];
 		const currentWorker = status.workers.find((worker) => worker.sessionIds.includes(this.options.currentSessionId));
 		const currentWorkspace =
@@ -1406,6 +1382,10 @@ export class RemoteControlCenterComponent implements Component {
 			},
 			...(status.remoteTransport?.message
 				? [{ text: status.remoteTransport.message, tone: "warning" as const, wrap: true }]
+				: []),
+			...(relayEnvironment ? [{ text: `Relay environment: ${relayEnvironment.inUse}`, tone: "text" as const }] : []),
+			...(relayEnvironmentGuidance
+				? [{ text: relayEnvironmentGuidance, tone: "warning" as const, wrap: true }]
 				: []),
 			...(relayDetails
 				? [
@@ -1441,8 +1421,13 @@ export class RemoteControlCenterComponent implements Component {
 				? [{ key: "check-relay-access", text: "Check relay access now", tone: "text" as const }]
 				: []),
 			{ key: "register-current", text: "Register current directory", tone: "text" },
-			...(!isRemoteTransportPairingAvailable(status.remoteTransport)
-				? [{ text: "Pairing is disabled until phone transport is ready.", tone: "warning" as const }]
+			...(!supportsSafePairing(status)
+				? [
+						{
+							text: `Pairing is disabled until ${relayEnvironment?.move === "restart" ? "the daemon restarts" : "phone transport is ready"}.`,
+							tone: "warning" as const,
+						},
+					]
 				: status.workspaces.length === 0
 					? [{ text: "Pairing needs a registered workspace.", tone: "warning" as const }]
 					: [{ key: "pair", text: "Pair a phone", tone: "text" as const }]),

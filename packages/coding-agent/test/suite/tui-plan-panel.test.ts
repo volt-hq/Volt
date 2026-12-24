@@ -7,6 +7,7 @@ import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { Component, TuiMode } from "@hansjm10/volt-tui";
 import { visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ExtensionFactory, ExtensionUIContext } from "../../src/core/extensions/index.ts";
 import type { CustomEditor } from "../../src/modes/interactive/components/custom-editor.ts";
 import type { PlanInspectorComponent } from "../../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsComponent } from "../../src/modes/interactive/components/plan-status.ts";
@@ -31,6 +32,9 @@ const PLAN_TITLE = "Panel check";
 const LONG_REPLY = `LONG_START ${"words ".repeat(22)}LONG_END`;
 const MESSAGES = ["question one", "answer one", "question two", LONG_REPLY, "question three", "answer three"];
 
+const NO_ROOM = "No room to show the plan";
+const DRAFT = Array.from({ length: 10 }, (_, index) => `draft line ${index + 1}`).join("\n");
+
 const ALT_P = "\x1bp";
 const ESCAPE = "\x1b";
 const DOWN = "\x1b[B";
@@ -44,11 +48,15 @@ afterEach(async () => {
 });
 
 /**
- * The TUI at 160x40 on a conversation of three turns with an executing plan of 12 steps on step `running`. The
- * panel names that step in its header and shows 8 of the plan's 18 rows, whose first step is on the fifth.
+ * The TUI at 160x40, or `rows`, on a conversation of three turns with an executing plan of 12 steps on step `running`.
+ * At 40 rows, the panel names that step in its header and shows 8 of the plan's 18 rows, whose first step is on the
+ * fifth.
  */
-async function start(running: number) {
-	const harness = await createTuiHarness({ globalSettings: { theme: "dark", quietStartup: true } });
+async function start(running: number, options: { rows?: number; extension?: ExtensionFactory } = {}) {
+	const harness = await createTuiHarness({
+		globalSettings: { theme: "dark", quietStartup: true },
+		...(options.extension === undefined ? {} : { extension: options.extension }),
+	});
 	harnesses.push(harness);
 	const session = harness.startup.session;
 	await session.setAgentMode("plan");
@@ -94,7 +102,7 @@ async function start(running: number) {
 	};
 	for (let step = 1; step <= running; step++) await startStep(step);
 
-	const tui = await harness.startMode({ columns: 160, rows: 40 });
+	const tui = await harness.startMode({ columns: 160, rows: options.rows ?? 40 });
 	for (let index = 0; index < MESSAGES.length; index += 2) {
 		harness.faux.setResponses([fauxAssistantMessage(MESSAGES[index + 1]!)]);
 		await session.prompt(MESSAGES[index]!);
@@ -102,6 +110,23 @@ async function start(running: number) {
 	}
 	await waitForScreen(tui, MESSAGES.at(-1)!, "◆ PLAN · EXECUTING");
 	return { tui, control: tui.mode as unknown as ModeControl, startStep, noteStep };
+}
+
+/** `start` at 160x24, with `setBox` to show or remove an extension panel of 12 rows above the editor. */
+async function startSmall() {
+	let ui: ExtensionUIContext | undefined;
+	const started = await start(1, {
+		rows: 24,
+		extension: (volt) => {
+			volt.on("session_start", (_event, ctx) => {
+				ui = ctx.ui;
+			});
+		},
+	});
+	const text = Array.from({ length: 14 }, (_, index) => `box line ${index + 1}`).join("\n");
+	const setBox = (name: string, shown: boolean): void =>
+		ui!.setPanel(name, shown ? { node: { type: "text", text } } : undefined);
+	return { ...started, setBox };
 }
 
 async function panelRows(tui: TuiModeFixture): Promise<string[]> {
@@ -291,5 +316,64 @@ describe("the plan panel in regular mode", () => {
 		expect(control.switchTuiMode("regular")).toBe(true);
 		await vi.waitFor(async () => expect(await panelRows(tui)).toHaveLength(12), { timeout: 5_000 });
 		expect(await page(tui)).toMatch(/● 6 +Panel step 6/);
+	});
+
+	it("leaves the keys with the editor and says why when Alt+P finds no row for it", async () => {
+		const { tui, control, setBox } = await startSmall();
+		control.defaultEditor.setText(DRAFT);
+		setBox("one", true);
+		const full = await waitForScreen(tui, "box line 1", "draft line 10", "ASK VOLT · BUILD");
+		expect(planPanelRows(full)).toEqual([]);
+
+		tui.terminal.sendInput(ALT_P);
+		await waitForScreen(tui, NO_ROOM);
+		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
+		tui.terminal.sendInput(" typed");
+		expect(control.defaultEditor.getText()).toBe(`${DRAFT} typed`);
+		await waitForScreen(tui, "draft line 10 typed", "ASK VOLT · BUILD");
+		// The reason was on the border alone: the conversation has none of it.
+		expect(tui.terminal.getScrollBuffer().join("\n")).not.toContain(NO_ROOM);
+
+		// It shows again for the same key, and goes without one when the panel closes.
+		tui.terminal.sendInput(ALT_P);
+		await waitForScreen(tui, NO_ROOM);
+		tui.terminal.resize(120, 24);
+		expect(await waitForScreen(tui, "ASK VOLT · BUILD")).not.toContain(NO_ROOM);
+		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
+		expect(control.defaultEditor.getText()).toBe(`${DRAFT} typed`);
+	});
+
+	it("gives the keys back to the editor when it loses its last row", async () => {
+		const { tui, control, setBox } = await startSmall();
+		control.defaultEditor.setText(DRAFT);
+		tui.terminal.sendInput(ALT_P);
+		await waitForScreen(tui, "escape back");
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
+
+		setBox("one", true);
+		expect(planPanelRows(await waitForScreen(tui, "box line 1", NO_ROOM))).toEqual([]);
+		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
+		tui.terminal.sendInput(" typed");
+		expect(control.defaultEditor.getText()).toBe(`${DRAFT} typed`);
+	});
+
+	it("says why /plan-details shows nothing until it has rows again", async () => {
+		const { tui, control, setBox } = await startSmall();
+		// The command empties the editor, so it takes two panels to fill the screen.
+		setBox("one", true);
+		setBox("two", true);
+		await vi.waitFor(async () => expect(await panelRows(tui)).toEqual([]), { timeout: 5_000 });
+		await tui.submit("/plan-details");
+		await waitForScreen(tui, NO_ROOM);
+		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
+
+		setBox("one", false);
+		setBox("two", false);
+		const shown = await waitForScreen(tui, "◆ PLAN · EXECUTING", "ASK VOLT · BUILD");
+		expect(shown).not.toContain(NO_ROOM);
+		expect(control.renderer.getFocusedComponent()).toBe(control.defaultEditor);
+		tui.terminal.sendInput(ALT_P);
+		await waitForScreen(tui, "escape back");
+		expect(control.renderer.getFocusedComponent()).toBe(control.planInspector);
 	});
 });

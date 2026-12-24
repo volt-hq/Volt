@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { getAgentDir, VERSION } from "../config.ts";
 import { type IrohRemoteAccessPresetName, isIrohRemoteAccessPresetName } from "../core/remote/iroh/access-grant.ts";
 import { formatIrohRemoteTicketQrCode } from "../core/remote/iroh/qr.ts";
@@ -13,8 +13,9 @@ import {
 	type RemoteTransportHealth,
 } from "./control-protocol.ts";
 import { getDaemonPaths } from "./paths.ts";
-import { formatRelayAccessStatus, isRemoteAccessReady } from "./relay-access-status.ts";
+import { formatRelayAccessStatus, formatRelayEnvironmentGuidance, isRemoteAccessReady } from "./relay-access-status.ts";
 import { ensureDaemonRunning, probeDaemon } from "./spawn.ts";
+import { registerWorkspace } from "./workspace-registration.ts";
 
 function printRemoteUsage(): void {
 	console.error(`Usage: volt remote <command>
@@ -215,24 +216,23 @@ async function handlePairCommand(args: string[]): Promise<void> {
 			process.exitCode = 1;
 			return;
 		}
-		// Default the pairing workspace to the daemon workspace registered for the cwd,
-		// registering the cwd when nothing matches (name = basename).
+		// Default the pairing workspace to the registered workspace that contains the cwd,
+		// registering the cwd when there is none.
 		if (workspaceName === undefined) {
 			const cwd = await getCanonicalCwd();
 			const match = findWorkspaceForPath(status.workspaces, cwd);
 			if (match) {
 				workspaceName = match.name;
 			} else {
-				workspaceName = basename(cwd) || "workspace";
-				const registered = await session.client.request({
-					type: "workspace_register",
-					name: workspaceName,
-					path: cwd,
-				});
-				if (reportControlError(registered, "workspace register")) {
+				try {
+					const registered = await registerWorkspace({ path: cwd, connect: async () => session.client });
+					console.error(`registered workspace: ${registered.name} -> ${registered.path}`);
+					workspaceName = registered.name;
+				} catch (error) {
+					console.error(`Error: workspace register: ${error instanceof Error ? error.message : String(error)}`);
+					process.exitCode = 1;
 					return;
 				}
-				console.error(`registered workspace: ${workspaceName} -> ${cwd}`);
 			}
 		}
 
@@ -327,6 +327,11 @@ async function handleStatusCommand(args: string[]): Promise<void> {
 		console.error(`voltd ${response.version} (pid ${response.pid})`);
 		console.error(`remote transport: ${formatRemoteTransport(response.remoteTransport)}`);
 		if (response.remoteTransport?.message) console.error(`  ${response.remoteTransport.message}`);
+		if (response.relayEnvironment) {
+			console.error(`relay environment: ${response.relayEnvironment.inUse}`);
+			const guidance = formatRelayEnvironmentGuidance(response.relayEnvironment);
+			if (guidance) console.error(`  ${guidance}`);
+		}
 		if (response.relayCredential) {
 			const relayAccess = formatRelayAccessStatus(response.relayCredential);
 			console.error(`relay access: ${relayAccess.summary}`);
@@ -492,6 +497,9 @@ async function handleApproveRepairCommand(args: string[]): Promise<void> {
 	}
 }
 
+/** There is no session, and `connectToDaemon` has printed why. */
+class DaemonUnavailableError extends Error {}
+
 async function handleWorkspaceCommand(args: string[]): Promise<void> {
 	const subcommand = args[0];
 	if (subcommand === "add") {
@@ -508,19 +516,26 @@ async function handleWorkspaceCommand(args: string[]): Promise<void> {
 			rest.splice(nameIndex, 2);
 		}
 		const path = resolve(rest[0] ?? process.cwd());
-		const workspaceName = name ?? basename(path) ?? "workspace";
-		const session = await connectToDaemon({ autoStart: true });
-		if (!session) {
-			return;
-		}
+		let closeSession = async (): Promise<void> => {};
 		try {
-			const response = await session.client.request({ type: "workspace_register", name: workspaceName, path });
-			if (reportControlError(response, "workspace add")) {
-				return;
+			const registered = await registerWorkspace({
+				path,
+				name,
+				connect: async () => {
+					const session = await connectToDaemon({ autoStart: true });
+					if (!session) throw new DaemonUnavailableError();
+					closeSession = () => session.close();
+					return session.client;
+				},
+			});
+			console.error(`registered workspace: ${registered.name} -> ${registered.path}`);
+		} catch (error) {
+			if (!(error instanceof DaemonUnavailableError)) {
+				console.error(`Error: workspace add: ${error instanceof Error ? error.message : String(error)}`);
 			}
-			console.error(`registered workspace: ${workspaceName} -> ${path}`);
+			process.exitCode = 1;
 		} finally {
-			await session.close();
+			await closeSession();
 		}
 		return;
 	}
@@ -861,7 +876,7 @@ export async function handleRemoteControlCommand(args: string[]): Promise<boolea
 		return false;
 	}
 	const command = args[1];
-	if (command === undefined || command === "--help" || command === "-h") {
+	if (command === undefined || args.includes("--help") || args.includes("-h")) {
 		printRemoteUsage();
 		return true;
 	}

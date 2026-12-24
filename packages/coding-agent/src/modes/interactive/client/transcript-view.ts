@@ -715,6 +715,7 @@ export class TranscriptView {
 		const key = this.entryKey(entryId, "assistant");
 		if (live && streaming !== undefined) {
 			this.streaming = undefined;
+			this.dropStreamedCalls(streaming, message);
 			streaming.coalescer.finish(shown);
 			this.container.identify(streaming.component, key);
 			this.assistants.set(entryId, streaming.component);
@@ -827,8 +828,15 @@ export class TranscriptView {
 		// While a turn holds the conversation, the command's entry commits after the turn's.
 		const inTranscript = this.store.phase?.operation !== "turn";
 		// A running command has no entry to stand for yet: its row is new to the list until `appendShell` identifies it.
-		if (inTranscript) this.container.addChild(component, { final: () => !component.running });
-		else this.host.pendingShellRows.addChild(component);
+		// An ended one waits for its entry, which draws it again, and only then is final. While a turn holds the
+		// conversation, the entry commits after the turn's: the row is final as it ended, and commits whole.
+		if (inTranscript) {
+			this.container.addChild(component, {
+				final: () =>
+					!component.running &&
+					(this.store.phase?.operation === "turn" || !this.shellRows.some((row) => row.component === component)),
+			});
+		} else this.host.pendingShellRows.addChild(component);
 		const row: ShellRow = { command: value.command, component, inTranscript, value };
 		this.shellRows.push(row);
 		this.liveShell = row;
@@ -923,6 +931,7 @@ export class TranscriptView {
 				this.add(component, {
 					key: `${this.log}:stream:${assistant.message.timestamp}`,
 					final: () => this.streaming?.component !== component,
+					settled: (width) => component.settledLines(width),
 				});
 				const coalescer = new StreamingRenderCoalescer<DeepReadonly<AssistantMessage>>((message) => {
 					component.updateContent(message);
@@ -937,6 +946,7 @@ export class TranscriptView {
 			} else {
 				streaming.coalescer.update(assistant.message);
 			}
+			this.dropStreamedCalls(streaming, assistant.message);
 			for (const block of assistant.message.content) {
 				if (block.type !== "toolCall") continue;
 				let row = this.tools.get(block.id);
@@ -969,7 +979,16 @@ export class TranscriptView {
 		if (this.streaming === streaming) this.streaming = undefined;
 		streaming.coalescer.dispose();
 		this.container.removeChild(streaming.component);
+		this.dropStreamedCalls(streaming);
+	}
+
+	/**
+	 * Remove the rows of the calls `streaming` made that `message` does not hold: every one without a message, and
+	 * else the row of a call that has another id now, since a provider can send a call's id after the call started.
+	 */
+	private dropStreamedCalls(streaming: Streaming, message?: DeepReadonly<AssistantMessage>): void {
 		for (const toolCallId of streaming.calls) {
+			if (message?.content.some((block) => block.type === "toolCall" && block.id === toolCallId)) continue;
 			const row = this.tools.get(toolCallId);
 			if (!row || this.committed.has(toolCallId)) continue;
 			row.dispose();

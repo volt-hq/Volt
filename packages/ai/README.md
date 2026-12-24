@@ -346,6 +346,18 @@ context.messages.push({
 });
 ```
 
+#### Tool Call IDs
+
+Every tool call has an `id` that no other call of its response or of `context.messages` has. A call keeps the ID the provider sent, exactly as sent. A call whose ID is missing, empty, or taken by another call gets a fresh one of letters and digits instead. An ID can arrive after the call started, so take it from `toolcall_end` or the final message, and use it as the `toolCallId` of the result.
+
+IDs are checked against the context of the request. When the context no longer holds every call of the conversation, such as after a compaction or a failed response you dropped, supply the other IDs with `usedToolCallIds`. It is called at the first tool call of a response:
+
+```typescript
+const stream = client.stream(model, context, {
+  usedToolCallIds: () => droppedCalls.map((call) => call.id)
+});
+```
+
 ### Streaming Tool Calls with Partial JSON
 
 During streaming, tool call arguments are progressively parsed as they arrive. This enables real-time UI updates before the complete arguments are available:
@@ -392,7 +404,7 @@ for await (const event of s) {
 
 ### Validating Tool Arguments
 
-When using `agentLoop`, tool arguments are automatically validated against your TypeBox schemas before execution. If validation fails, the error is returned to the model as a tool result, allowing it to retry.
+When using `runAgentLoop`, tool arguments are automatically validated against your TypeBox schemas before execution. If validation fails, the error is returned to the model as a tool result, allowing it to retry.
 
 When implementing your own tool execution loop with `stream()` or `complete()`, find the tool by name and validate its arguments with `validateToolArguments` before passing them to it:
 

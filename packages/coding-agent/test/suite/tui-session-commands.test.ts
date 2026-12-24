@@ -202,11 +202,7 @@ describe("the TUI's session commands as intents", () => {
 		tui.terminal.sendInput(CTRL_D);
 		await waitForScreen(tui, "Delete session?");
 		tui.terminal.sendInput(ENTER);
-		// Which one shows depends on whether this machine has a `trash` command that works.
-		await vi.waitFor(
-			async () => expect(await screen(tui)).toMatch(/Session deleted|Session snapshot moved to trash/),
-			{ timeout: 5_000 },
-		);
+		await waitForScreen(tui, "Session deleted");
 		const listed = await tui.store.client.query("sessions");
 		expect(listed.sessions.map((session) => session.sessionId)).not.toContain(doomed.sessionId);
 

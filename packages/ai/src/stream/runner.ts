@@ -164,11 +164,12 @@ async function runProviderStream<TApi extends Api, TOptions extends StreamOption
 		started = true;
 		normalizer.push({ type: "start", init });
 	};
+	const withToolCallId = createToolCallIdRule(context, options);
 	const fragments: ProviderFragmentSink = {
 		push(fragment) {
 			if (fragment.type === "start") started = true;
 			else ensureStarted();
-			normalizer.push(fragment);
+			normalizer.push(withToolCallId(fragment));
 		},
 		checkToolArgumentsText: (contentIndex, text) => normalizer.checkToolArgumentsText(contentIndex, text),
 		checkToolArgumentsObject: (contentIndex, value) => normalizer.checkToolArgumentsObject(contentIndex, value),
@@ -255,6 +256,63 @@ async function runProviderStream<TApi extends Api, TOptions extends StreamOption
 	} finally {
 		normalizer.end();
 	}
+}
+
+/**
+ * The one rule for tool call ids: a call keeps the id its provider sends, exactly as sent, unless it is empty or
+ * another call of the conversation has it; then the call gets a fresh one. An id can arrive with any fragment of its
+ * call, and a usable one replaces a fresh one.
+ */
+function createToolCallIdRule(
+	context: Context,
+	options: StreamOptions,
+): (fragment: ProviderContentFragment) => ProviderContentFragment {
+	/** The ids of this response's calls, by content index. */
+	const ids = new Map<number, string>();
+	/** Every id of the conversation, read once the response makes its first call. */
+	let taken: Set<string> | undefined;
+	const resolve = (contentIndex: number, sent: string | undefined): string => {
+		taken ??= new Set([
+			...context.messages.flatMap((message) =>
+				message.role === "assistant"
+					? message.content.flatMap((block) => (block.type === "toolCall" ? [block.id] : []))
+					: [],
+			),
+			...(options.usedToolCallIds?.() ?? []),
+		]);
+		const current = ids.get(contentIndex);
+		let id = sent;
+		if (!id || taken.has(id)) {
+			if (current !== undefined) return current;
+			// Mistral accepts only ids of nine letters or digits, and a replay to the same model sends them as they are.
+			do id = globalThis.crypto.randomUUID().replaceAll("-", "").slice(0, 9);
+			while (taken.has(id));
+		}
+		if (current !== undefined) taken.delete(current);
+		taken.add(id);
+		ids.set(contentIndex, id);
+		return id;
+	};
+	return (fragment) => {
+		switch (fragment.type) {
+			case "toolcall_start":
+				return { ...fragment, id: resolve(fragment.contentIndex, fragment.id) };
+			case "toolcall_delta":
+				// A delta that names no id says nothing new about a call that has one.
+				return fragment.id === undefined && ids.has(fragment.contentIndex)
+					? fragment
+					: { ...fragment, id: resolve(fragment.contentIndex, fragment.id) };
+			case "toolcall_end":
+				return fragment.toolCall === undefined
+					? fragment
+					: {
+							...fragment,
+							toolCall: { ...fragment.toolCall, id: resolve(fragment.contentIndex, fragment.toolCall.id) },
+						};
+			default:
+				return fragment;
+		}
+	};
 }
 
 /** A throwing `mapError` must not cost the stream its terminal; fall back to the shared classification. */

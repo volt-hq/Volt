@@ -571,6 +571,95 @@ describe("RemoteControlCenterComponent", () => {
 		}
 	});
 
+	describe("relay environment", () => {
+		const STAYS = { inUse: "production", setting: "testflight", move: "reset" } as const;
+		const RESTART = { inUse: "production", setting: "testflight", move: "restart" } as const;
+		/** The screen as one line, so that wrapped guidance reads as a sentence. */
+		const screen = (component: RemoteControlCenterComponent) =>
+			component
+				.render(120)
+				.lines.map((line) => stripAnsi(line).trim())
+				.join(" ");
+
+		it.each([
+			{ remoteTransport: { state: "ready" } },
+			{ remoteTransport: { state: "unavailable", reasonCode: "endpoint_start_failed" } },
+		] as const)("names it without a disagreement: $remoteTransport.state", async ({ remoteTransport }) => {
+			const backend = new FakeBackend({
+				kind: "online",
+				status: status({ remoteTransport, relayEnvironment: { inUse: "testflight" } }),
+			});
+			const { component } = createComponent(backend, 60);
+			await component.start();
+			expect(screen(component)).toContain("Relay environment: testflight");
+			expect(screen(component)).not.toContain("remote.relay");
+		});
+
+		it("shows an enrolled computer how to move and still pairs in the environment it uses", async () => {
+			const backend = new FakeBackend({
+				kind: "online",
+				status: status({ relayCredential: { state: "active" }, relayEnvironment: STAYS }),
+			});
+			const { component } = createComponent(backend, 60);
+			await component.start();
+			for (const text of [
+				"Relay environment: production",
+				"`remote.relay` is `testflight`, but this computer has relay credentials for production",
+				"keep `remote.relay` at `testflight`, run `volt remote credential revoke`, run `volt daemon restart`, and pair again",
+				"Phones that use relay access must scan a new code",
+			]) {
+				expect(screen(component)).toContain(text);
+			}
+			selectAction(component, "Pair a phone");
+			expect(screen(component)).toContain("PAIR A PHONE · ACCESS");
+		});
+
+		it("asks for the restart after a reset, and pairs no phone until the daemon has restarted", async () => {
+			const backend = new FakeBackend({
+				kind: "online",
+				status: status({ relayCredential: { state: "active" }, relayEnvironment: STAYS }),
+			});
+			const { component } = createComponent(backend, 60);
+			await component.start();
+			selectAction(component, "Reset credentials and pair again…");
+			expect(screen(component)).toContain(
+				"a daemon restart is needed to move to testflight: run `volt daemon restart`",
+			);
+			expect(screen(component)).not.toContain("No daemon restart is needed");
+			expect(screen(component)).not.toContain("and pair again");
+			backend.nextSnapshot = {
+				kind: "online",
+				status: status({ relayCredential: { state: "unpaired" }, relayEnvironment: RESTART }),
+			};
+			selectAction(component, "Reset credentials");
+			await settle();
+
+			expect(backend.resetCalls).toBe(1);
+			for (const text of [
+				"Relay credentials reset. Restart the daemon, then pair a phone.",
+				"CONNECTION",
+				"Relay environment: production",
+				"the running daemon still uses production. Run `volt daemon restart`, then pair a phone.",
+				"Pairing is disabled until the daemon restarts.",
+			]) {
+				expect(screen(component)).toContain(text);
+			}
+			expect(screen(component)).not.toMatch(/Pair a phone|PAIR A PHONE/);
+			expect(backend.pairWorkspace).toBeUndefined();
+
+			backend.nextSnapshot = {
+				kind: "online",
+				status: status({ relayEnvironment: { inUse: "testflight", setting: "testflight" } }),
+			};
+			selectAction(component, "Refresh status");
+			await settle();
+			expect(screen(component)).toContain("Relay environment: testflight");
+			expect(screen(component)).not.toContain("remote.relay");
+			selectAction(component, "Pair a phone");
+			expect(screen(component)).toContain("PAIR A PHONE · ACCESS");
+		});
+	});
+
 	it("defaults reset confirmation to Cancel and leaves credentials untouched", async () => {
 		const backend = new FakeBackend({ kind: "online", status: status({ relayCredential: { state: "active" } }) });
 		const { component } = createComponent(backend, 24);

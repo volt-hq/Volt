@@ -130,6 +130,8 @@ export class HostFormDialogComponent extends HostRequestDialog {
 
 /** A dialog request: its body as `UiNode` data, and the actions that answer it. */
 export class HostDialogComponent extends HostRequestDialog {
+	/** Called first with every key the dialog receives. */
+	onInput?: () => void;
 	private readonly actions: ActionBar;
 	private readonly disposeBody: () => void;
 
@@ -170,6 +172,7 @@ export class HostDialogComponent extends HostRequestDialog {
 	}
 
 	handleInput(data: string): void {
+		this.onInput?.();
 		this.actions.handleInput(data);
 	}
 

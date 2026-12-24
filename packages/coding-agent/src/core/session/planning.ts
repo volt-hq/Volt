@@ -19,7 +19,10 @@ import type {
 import { RPC_GOAL_NOTE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
 import type { AgentSessionEvent } from "../agent-session.ts";
 import {
+	assertFinishable,
+	checkedGoal,
 	createGoal,
+	type GoalGap,
 	type GoalState,
 	type GoalUpdate,
 	incompleteGoal,
@@ -27,6 +30,7 @@ import {
 	stoppedGoal,
 	updatedGoal,
 } from "../goal.ts";
+import type { GoalCheck } from "../goal-check.ts";
 import type { CustomMessage } from "../messages.ts";
 import { type OperationGrantProfile, RESEARCH_OPERATION_GRANT_PROFILE } from "../operation-authorization.ts";
 import {
@@ -50,6 +54,7 @@ import {
 	planningStateNeedsCheckpoint,
 } from "../planning.ts";
 import type { SessionManager } from "../session-manager.ts";
+import type { SessionUsageTotals } from "../session-usage.ts";
 import type { ConversationSessionWriter } from "../session-writer.ts";
 import { ToolRejectionError } from "../tool-rejection.ts";
 import { canonicalizePlanSteps, type PlanStepInput, planStepsSemanticallyEqual } from "../tools/planning.ts";
@@ -76,10 +81,15 @@ export interface SessionPlanningHost {
 	generation(): number;
 	/** Whether the session is a review finding discussion. */
 	isReviewDiscussion(): boolean;
+	/** Check a goal the model says is finished. `validate` throws for gaps the goal cannot take. */
+	checkGoal(goal: GoalState, validate: (gaps: readonly GoalGap[]) => void, signal?: AbortSignal): Promise<GoalCheck>;
 	/** Track work that must settle before the session's resources close. */
 	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
 	emit(event: AgentSessionEvent): void;
 }
+
+/** How `finishGoal` ended: with the goal as the check left it, or with why the check does not count. */
+export type GoalFinish = { usage: SessionUsageTotals } & ({ goal: GoalState } | { failure: string });
 
 export class SessionPlanning {
 	private readonly host: SessionPlanningHost;
@@ -371,33 +381,64 @@ export class SessionPlanning {
 		);
 	}
 
-	/** Commit an update of the active goal's list, or refuse the whole call; resolves after the goal commits. */
+	/**
+	 * Commit an update of the active goal's list, or refuse the whole call; resolves after the goal commits. Nothing
+	 * commits when a finishing call changes nothing.
+	 */
 	async updateGoal(change: GoalUpdate): Promise<GoalState> {
 		this.assertNoTransitionInFlight("update_goal");
 		return this.enqueue(async () => {
 			const goal = this.goalAfter(change);
-			await this.commitGoal(goal);
+			if (!isDeepStrictEqual(goal, this.state.goal)) await this.commitGoal(goal);
 			return goal;
 		});
 	}
 
-	/** The active goal after `change`, checked in full; a change it refuses, or that changes nothing, is a rejection. */
+	/**
+	 * Have `goal` checked and commit what the check decided, once it did. The check holds no transition back, so its
+	 * result counts only if the same goal is still active.
+	 */
+	async finishGoal(goal: GoalState, signal?: AbortSignal): Promise<GoalFinish> {
+		const check = await this.host.checkGoal(goal, (gaps) => void this.parsedGoal(checkedGoal(goal, gaps)), signal);
+		if ("failure" in check) return check;
+		const { usage, gaps } = check;
+		return this.enqueue(async () => {
+			const current = this.state.goal;
+			if (current?.id !== goal.id || current.status !== "active") {
+				return { usage, failure: "the goal is no longer active, so the check does not count" };
+			}
+			const checked = this.parsedGoal(checkedGoal(current, gaps));
+			await this.commitGoal(checked);
+			return { usage, goal: checked };
+		});
+	}
+
+	/**
+	 * The active goal after `change`, checked in full. A change it refuses is a rejection, and so is one that changes
+	 * nothing, unless it finishes the goal.
+	 */
 	private goalAfter(change: GoalUpdate): GoalState {
 		const { goal } = this.state;
 		if (goal?.status !== "active") {
 			throw new ToolRejectionError("update_goal is available only while a goal is active");
 		}
 		try {
-			const next: PlanningState = { mode: "build", plan: null, goal: updatedGoal(goal, change) };
-			assertGoalLeavesRoomToEnd(this.state, next);
-			const parsed = parsePlanningState(next).goal!;
-			if (isDeepStrictEqual(parsed, goal)) {
+			const parsed = this.parsedGoal(updatedGoal(goal, change));
+			if (change.finish) assertFinishable(parsed);
+			else if (isDeepStrictEqual(parsed, goal)) {
 				throw new ToolRejectionError("the goal already holds everything in this call");
 			}
 			return parsed;
 		} catch (error) {
 			throw new ToolRejectionError(`Nothing was changed: ${error instanceof Error ? error.message : String(error)}`);
 		}
+	}
+
+	/** `goal` as it commits, held to the parser's limits and, while it goes on, to the room its ending needs. */
+	private parsedGoal(goal: GoalState): GoalState {
+		const next: PlanningState = { mode: "build", plan: null, goal };
+		if (goal.status === "active") assertGoalLeavesRoomToEnd(this.state, next);
+		return parsePlanningState(next).goal!;
 	}
 
 	/** Commit `goal`, or nothing when its transition does not apply. */

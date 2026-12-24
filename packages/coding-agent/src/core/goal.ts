@@ -13,6 +13,9 @@ import { ToolRejectionError } from "./tool-rejection.ts";
 
 export type { GoalState };
 
+/** The final checks that may find gaps: the last of them ends the goal as incomplete. */
+export const GOAL_CHECKS_MAX = 3;
+
 /** What one `update_goal` call changes. Outcomes can be added, but not removed or reworded. */
 export interface GoalUpdate {
 	/** Texts of new outcomes. */
@@ -20,6 +23,15 @@ export interface GoalUpdate {
 	/** The new status and note of outcomes, which may be ones `add` adds. */
 	update?: ReadonlyArray<{ id: string; status: GoalItemStatus; note?: string }>;
 	assumptions?: readonly string[];
+	/** Have the goal checked after these changes, which end it unless the check finds gaps. */
+	finish?: boolean;
+}
+
+/** What a final check found missing: a listed outcome that does not hold, by `id`, or the text of one the list lacks. */
+export interface GoalGap {
+	id?: string;
+	outcome?: string;
+	note: string;
 }
 
 /** A new active goal of session `sessionId`. The objective stays exactly as the user wrote it. */
@@ -94,6 +106,52 @@ export function updatedGoal(goal: GoalState, change: GoalUpdate): GoalState {
 	return { ...rest, items, assumptions };
 }
 
+/** Refuse to finish a goal that has no outcomes, or one that is still open. */
+export function assertFinishable(goal: GoalState): void {
+	if (goal.items.length === 0) {
+		throw new ToolRejectionError("a goal without outcomes cannot be finished; add those that must hold first");
+	}
+	const open = goal.items.flatMap((item) => (item.status === "open" ? [item.id] : []));
+	if (open.length > 0) {
+		throw new ToolRejectionError(
+			`the goal cannot be finished while outcomes are open (${open.map((id) => `id ${id}`).join(", ")})`,
+		);
+	}
+}
+
+/**
+ * The goal after a final check. Without gaps it ends: complete when every outcome is done, else incomplete. With gaps
+ * each one's outcome is open again, added when the list lacks it, and the goal goes on until its
+ * {@link GOAL_CHECKS_MAX}th such check, which ends it as incomplete.
+ */
+export function checkedGoal(goal: GoalState, gaps: readonly GoalGap[]): GoalState {
+	if (gaps.length === 0) {
+		const unfinished = goal.items.filter((item) => item.status !== "done").length;
+		if (unfinished === 0) return { ...cloneGoalState(goal), status: "complete" };
+		const reason = `${unfinished} of ${goal.items.length} outcomes could not be finished`;
+		return { ...cloneGoalState(goal), status: "incomplete", reason };
+	}
+	for (const { id, outcome, note } of gaps) {
+		if ((id === undefined) === (outcome === undefined)) {
+			throw new ToolRejectionError("a gap names either the id of a listed outcome or the text of a missing one");
+		}
+		if (note.trim().length === 0) throw new ToolRejectionError("a gap needs a note that says what is missing");
+	}
+	const grown = updatedGoal(goal, { add: gaps.flatMap(({ outcome }) => outcome ?? []) });
+	const reopened = updatedGoal(grown, {
+		update: gaps.map(({ id, outcome, note }) => ({
+			// `grown` lists every missing outcome, under the id of an equal one it had already.
+			id: id ?? grown.items.find((item) => oneLine(item.text) === oneLine(outcome!))!.id,
+			status: "open",
+			note,
+		})),
+	});
+	const checks = goal.checks + 1;
+	return checks < GOAL_CHECKS_MAX
+		? { ...reopened, checks }
+		: { ...reopened, checks, status: "incomplete", reason: `${checks} final checks found gaps` };
+}
+
 export function cloneGoalState(goal: GoalState): GoalState {
 	return { ...goal, items: goal.items.map((item) => ({ ...item })), assumptions: [...goal.assumptions] };
 }
@@ -114,6 +172,7 @@ export function formatGoalPolicy(): string {
 		"When an outcome is blocked, set it aside as unfinished with the exact reason and work on the others. Once no other outcome is open, try each one you set aside once more.",
 		"Take no irreversible or outward-facing action the user did not ask for, such as publishing, deploying, force-pushing, or deleting data. An outcome that needs one is blocked.",
 		"Wait for background jobs with the jobs tool instead of ending the turn.",
+		"When no outcome is open, call update_goal with finish: true. A separate read-only check then compares the goal with the current state. Close the gaps it reports, which are open outcomes again, and finish again.",
 	].join("\n");
 }
 

@@ -557,12 +557,16 @@ export class TuiMainScreen extends TuiBase implements TUI {
 			// Repaint every row from the viewport top: the screen, not the scrollback above it, which keeps what it
 			// shows. An image block the viewport top cuts keeps its rows as they are.
 			const repaintStart = this.getRepaintStart(prevViewportTop, newImages);
-			// A live frame that got shorter with the rows can start above the viewport top: redraw the screen to show all
-			// of it. When only committed lines are above, the repaint shows the whole live frame without repeating them.
-			// An overlay covers committed lines too, so the screen is redrawn while one shows.
+			// A live frame that got shorter, as when a dialog taller than the terminal closes or the rows shrink with it,
+			// can start above the viewport top: redraw the screen to show all of it. When only committed lines are above,
+			// the repaint shows the whole live frame without repeating them. An overlay covers committed lines too, so the
+			// screen is redrawn while one shows.
 			const committedLines = this.hasOverlayEntries ? 0 : this.committedFrame.lines.length;
-			const startsAbove = heightChanged && prevViewportTop > Math.max(committedLines, newLines.length - height);
-			if (startsAbove || repaintStart >= newLines.length) {
+			const startsAbove = prevViewportTop > Math.max(committedLines, newLines.length - height);
+			// The last render trimmed every committed line above the viewport top, so any above it now are new, such as rows
+			// that became final while the dialog showed: a repaint from the viewport top would never write them.
+			const skipsCommitted = !heightChanged && prevViewportTop > 0 && this.committedFrame.lines.length > 0;
+			if (startsAbove || skipsCommitted || repaintStart >= newLines.length) {
 				logRedraw("repaint above the viewport");
 				fullRender(true, heightChanged);
 				return;

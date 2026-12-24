@@ -196,6 +196,7 @@ import { DynamicBorder } from "./components/dynamic-border.ts";
 import { ExtensionEditorComponent } from "./components/extension-editor.ts";
 import { ExtensionInputComponent } from "./components/extension-input.ts";
 import { ExtensionSelectorComponent } from "./components/extension-selector.ts";
+import { FittedDialog } from "./components/fitted-dialog.ts";
 import { FooterComponent, type FooterViewModel } from "./components/footer.ts";
 import { HostDialogComponent, HostFormDialogComponent } from "./components/host-request-dialog.ts";
 import { type HotkeySection, HotkeysComponent } from "./components/hotkeys.ts";
@@ -215,6 +216,7 @@ import { type ModelSelectorCatalog, ModelSelectorComponent } from "./components/
 import { type AuthSelectorProvider, OAuthSelectorComponent } from "./components/oauth-selector.ts";
 import { PlanInspectorComponent } from "./components/plan-inspector.ts";
 import { type PlanDetailsAction, PlanDetailsComponent, PlanStatusComponent } from "./components/plan-status.ts";
+import { QuestionView } from "./components/question-view.ts";
 import { ResponsivePlanLayoutComponent } from "./components/responsive-plan-layout.ts";
 import { type ReviewToolSelectorOption, ReviewToolsSelectorComponent } from "./components/review-tools-selector.ts";
 import { ScopedModelsSelectorComponent } from "./components/scoped-models-selector.ts";
@@ -617,6 +619,8 @@ export class InteractiveMode {
 	private planInspector: PlanInspectorComponent;
 	private mainView: ResponsivePlanLayoutComponent;
 	private planPaneReturnFocus: Component | undefined;
+	/** Whether the editor's border says that the plan panel has no row: until the next key, a row, or the panel closes. */
+	private planHasNoRoom = false;
 	private planPaneInputUnsubscribe: (() => void) | undefined;
 	private globalInputUnsubscribe: (() => void) | undefined;
 	private readyPlanFocusKey: string | undefined;
@@ -914,6 +918,15 @@ export class InteractiveMode {
 			onReturnFocus: () => this.focusConversation(),
 			onToggleFocus: () => this.togglePlanPaneFocus(),
 			onTextInput: (data) => this.composeFromPlanChooser(data),
+			onHidden: (hidden) => {
+				if (!hidden) {
+					this.setPlanHasNoRoom(false);
+					return;
+				}
+				// Under an overlay the panel is only where the keys return to, so there is nothing to explain.
+				if (this.planInspector.focused) this.setPlanHasNoRoom(true);
+				this.focusConversation(true);
+			},
 			requestRender: () => this.ui.requestRender(),
 		});
 		this.footer = new FooterComponent(
@@ -1234,6 +1247,11 @@ export class InteractiveMode {
 				onboarding,
 				expanded: this.getStartupExpansionState(),
 				getTerminalRows: () => this.ui.terminal.rows,
+				requestRender: () => this.ui.requestRender(),
+				shouldAnimate: () =>
+					this.activeView === this.conversationView &&
+					this.chatContainer.children.length === 0 &&
+					!this.chatContainer.hasScrollback,
 			});
 
 			// Setup UI layout
@@ -3021,7 +3039,12 @@ export class InteractiveMode {
 								onError: (message) => this.showError(message),
 							}),
 						});
-			this.activateView(this.createDedicatedView(component), component);
+			this.activateView(
+				component instanceof HostDialogComponent
+					? this.createQuestionView(component)
+					: this.createDedicatedView(component),
+				component,
+			);
 		});
 	}
 
@@ -3219,7 +3242,7 @@ export class InteractiveMode {
 				},
 			);
 
-			this.activateView(this.createDedicatedView(this.extensionSelector), this.extensionSelector);
+			this.activateView(this.createQuestionView(this.extensionSelector), this.extensionSelector);
 		});
 	}
 
@@ -3636,6 +3659,7 @@ export class InteractiveMode {
 	private setupPlanPaneInputRouting(): void {
 		this.planPaneInputUnsubscribe?.();
 		this.planPaneInputUnsubscribe = this.ui.addInputListener((data) => {
+			if (this.planHasNoRoom && !isKeyRelease(data)) this.setPlanHasNoRoom(false);
 			if (
 				isKeyRelease(data) ||
 				this.activeView !== this.conversationView ||
@@ -4848,9 +4872,17 @@ export class InteractiveMode {
 				agentMode: planning.mode,
 				planReady: planning.plan?.phase === "ready",
 				planChooserFocused: focused !== null && (focused === this.planInspector || focused === this.planDetails),
+				planHasNoRoom: this.planHasNoRoom,
 			}),
 		);
 		this.ui.requestRender();
+	}
+
+	/** Every frame that shows the plan panel calls this, so an unchanged value must not request another. */
+	private setPlanHasNoRoom(planHasNoRoom: boolean): void {
+		if (this.planHasNoRoom === planHasNoRoom) return;
+		this.planHasNoRoom = planHasNoRoom;
+		this.updateEditorBorderColor();
 	}
 
 	/** Stop what the interrupt key stops now; a stopped run's queued input comes back into the editor. */
@@ -5076,6 +5108,7 @@ export class InteractiveMode {
 		}
 		this.fullscreenTranscript.setPrimary(true);
 		this.focusConversation(true);
+		if (this.planHasNoRoom) this.setPlanHasNoRoom(false);
 		if (this.planning().plan?.phase === "ready" && !this.planDetails && this.activeView === this.conversationView) {
 			this.showPlanDetails();
 		}
@@ -5366,6 +5399,18 @@ export class InteractiveMode {
 		};
 	}
 
+	/**
+	 * The view of a question. In fullscreen mode one taller than the terminal shows its answers first and scrolls,
+	 * and any key it receives brings the answers back. In regular mode its start is in the terminal's scrollback.
+	 */
+	private createQuestionView(question: ExtensionSelectorComponent | HostDialogComponent): ActiveViewDescriptor {
+		const fullscreenRoot = new QuestionView(
+			question instanceof ExtensionSelectorComponent ? new FittedDialog(question, this.ui) : question,
+		);
+		question.onInput = () => fullscreenRoot.showAnswers();
+		return { regularComponents: [question], fullscreenRoot };
+	}
+
 	private stopInteractiveTui(fullscreenExitOutput: "transcript" | "resume-hint"): void {
 		if (this.renderer.mode === "fullscreen" && fullscreenExitOutput === "transcript") {
 			// The transcript's rows, not the view that shows, go to the main screen one at a time.
@@ -5507,6 +5552,13 @@ export class InteractiveMode {
 			this.fullscreenTranscript.setPrimary(focus !== this.planInspector && this.planDetails === undefined);
 		}
 		this.ui.setFocus(focus);
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			if (view === this.conversationView) {
+				this.builtInHeader.startAnimation();
+			} else {
+				this.builtInHeader.stopAnimation();
+			}
+		}
 		this.ui.requestRender(forceRender);
 	}
 
@@ -6216,7 +6268,7 @@ export class InteractiveMode {
 				},
 				initialSearchInput,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6286,7 +6338,7 @@ export class InteractiveMode {
 					},
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6326,7 +6378,7 @@ export class InteractiveMode {
 				},
 				initialSelectedId,
 			);
-			return { component: selector, focus: selector.getMessageList() };
+			return { component: new FittedDialog(selector, this.ui), focus: selector.getMessageList() };
 		});
 	}
 
@@ -6526,7 +6578,7 @@ export class InteractiveMode {
 				},
 				current,
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6623,7 +6675,7 @@ export class InteractiveMode {
 					this.showLoginAuthTypeSelector();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -6669,7 +6721,7 @@ export class InteractiveMode {
 					this.ui.requestRender();
 				},
 			);
-			return { component: selector, focus: selector };
+			return { component: new FittedDialog(selector, this.ui), focus: selector };
 		});
 	}
 
@@ -8345,6 +8397,9 @@ export class InteractiveMode {
 		}
 		this.loading = undefined;
 		this.loadingScreen.stop();
+		if (this.builtInHeader instanceof StartupHeaderComponent) {
+			this.builtInHeader.stopAnimation();
+		}
 		this.globalInputUnsubscribe?.();
 		this.globalInputUnsubscribe = undefined;
 		this.planPaneInputUnsubscribe?.();

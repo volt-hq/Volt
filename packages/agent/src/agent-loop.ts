@@ -9,7 +9,6 @@ import {
 	type Context,
 	createProviderError,
 	EMPTY_RESPONSE_CODE,
-	EventStream,
 	type JsonObject,
 	type ToolResultMessage,
 	validateToolArguments,
@@ -66,76 +65,10 @@ export class AgentDeliverySettlementError extends Error {
 }
 
 /**
- * Start an agent loop with a new prompt message.
- * The prompt is added to the context and events are emitted for it.
+ * Run the agent loop and return the messages it added.
+ * Prompts are added to the context and events are emitted for them. Without
+ * prompts, the loop continues from the context.
  */
-export function agentLoop(
-	prompts: AgentMessage[],
-	context: AgentContext,
-	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
-	streamFn: StreamFn,
-): EventStream<AgentEvent, AgentMessage[]> {
-	const stream = createAgentStream();
-
-	void runAgentLoop(
-		prompts,
-		context,
-		config,
-		async (event) => {
-			stream.push(event);
-		},
-		signal,
-		streamFn,
-	).then(
-		(messages) => {
-			stream.end(messages);
-		},
-		(error: unknown) => {
-			stream.fail(error);
-		},
-	);
-
-	return stream;
-}
-
-/**
- * Continue an agent loop from the current context without an initial delivery.
- * The next-action dispatcher may still attach a user delivery before the first
- * request, including when the retained transcript ends with an assistant.
- */
-export function agentLoopContinue(
-	context: AgentContext,
-	config: AgentLoopConfig,
-	signal: AbortSignal | undefined,
-	streamFn: StreamFn,
-): EventStream<AgentEvent, AgentMessage[]> {
-	if (context.messages.length === 0) {
-		throw new Error("Cannot continue: no messages in context");
-	}
-
-	const stream = createAgentStream();
-
-	void runAgentLoopContinue(
-		context,
-		config,
-		async (event) => {
-			stream.push(event);
-		},
-		signal,
-		streamFn,
-	).then(
-		(messages) => {
-			stream.end(messages);
-		},
-		(error: unknown) => {
-			stream.fail(error);
-		},
-	);
-
-	return stream;
-}
-
 export async function runAgentLoop(
 	prompts: AgentMessage[],
 	context: AgentContext,
@@ -155,38 +88,6 @@ export async function runAgentLoop(
 	await emit({ type: "agent_start" });
 	await runDispatchedLoop(currentContext, newMessages, config, initialAction, signal, emit, streamFn);
 	return newMessages;
-}
-
-export async function runAgentLoopContinue(
-	context: AgentContext,
-	config: AgentLoopConfig,
-	emit: AgentEventSink,
-	signal: AbortSignal | undefined,
-	streamFn: StreamFn,
-): Promise<AgentMessage[]> {
-	if (context.messages.length === 0) {
-		throw new Error("Cannot continue: no messages in context");
-	}
-	const newMessages: AgentMessage[] = [];
-	const currentContext: AgentContext = { ...context, messages: [...context.messages] };
-	await emit({ type: "agent_start" });
-	await runDispatchedLoop(
-		currentContext,
-		newMessages,
-		config,
-		{ type: "request", reason: "continuation" },
-		signal,
-		emit,
-		streamFn,
-	);
-	return newMessages;
-}
-
-function createAgentStream(): EventStream<AgentEvent, AgentMessage[]> {
-	return new EventStream<AgentEvent, AgentMessage[]>(
-		(event: AgentEvent) => event.type === "agent_end",
-		(event: AgentEvent) => (event.type === "agent_end" ? event.messages : []),
-	);
 }
 
 /** Main request state machine shared by prompt and continuation runs. */
