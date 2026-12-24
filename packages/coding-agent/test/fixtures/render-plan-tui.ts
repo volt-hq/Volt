@@ -241,8 +241,9 @@ const fullscreenConversation = new VStack([
 layout = new ResponsivePlanLayoutComponent({
 	planning,
 	transcript,
-	controlComponents: [editorContainer],
-	compactComponents: [statusContainer, detailsContainer, editorContainer],
+	abovePlan: [],
+	compactPlan: [statusContainer, detailsContainer],
+	belowPlan: [editorContainer],
 	fullscreenConversation,
 	inspector,
 	footer,

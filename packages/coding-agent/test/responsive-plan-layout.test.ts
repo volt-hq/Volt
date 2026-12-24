@@ -20,10 +20,7 @@ import { initTheme, theme } from "../src/core/theme/runtime.ts";
 import { TranscriptRows } from "../src/modes/interactive/client/transcript-rows.ts";
 import { PlanInspectorComponent } from "../src/modes/interactive/components/plan-inspector.ts";
 import type { PlanDetailsAction } from "../src/modes/interactive/components/plan-status.ts";
-import {
-	getResponsivePlanDimensions,
-	ResponsivePlanLayoutComponent,
-} from "../src/modes/interactive/components/responsive-plan-layout.ts";
+import { ResponsivePlanLayoutComponent } from "../src/modes/interactive/components/responsive-plan-layout.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 class LinesComponent implements Component {
@@ -128,6 +125,18 @@ function plan(phase: PlanState["phase"] = "active"): PlanState {
 	};
 }
 
+/** An executing plan of 30 one-row steps, the first of them in progress. */
+function longPlan(): PlanState {
+	return {
+		...plan("active"),
+		steps: Array.from({ length: 30 }, (_, index) => ({
+			id: `step-${index + 1}`,
+			text: `Long plan step ${index + 1}`,
+			status: index === 0 ? ("in_progress" as const) : ("pending" as const),
+		})),
+	};
+}
+
 /** The transcript as one row under an empty header: the row is the last, so it stays live until it no longer fits. */
 function createLayout(options: {
 	columns: number;
@@ -135,20 +144,19 @@ function createLayout(options: {
 	planning?: PlanningState;
 	transcript?: LinesComponent;
 	header?: Component;
-	controls?: LinesComponent[];
+	above?: LinesComponent[];
 	compact?: LinesComponent[];
+	below?: LinesComponent[];
 	fullscreenConversation?: Component;
 	footer?: Component;
 	actions?: PlanDetailsAction[];
-	onSplitChange?: (split: boolean, preserveScrollback: boolean) => void;
+	onSplitChange?: (split: boolean) => void;
 }) {
 	let rows = options.rows;
 	const planning = options.planning ?? { mode: "build", plan: plan() };
 	const transcript = options.transcript ?? new LinesComponent(["conversation"]);
 	const transcriptRows = new TranscriptRows(options.header ?? new LinesComponent([]));
 	transcriptRows.addChild(transcript);
-	const controls = options.controls ?? [new LinesComponent(["editor"])];
-	const compact = options.compact ?? controls;
 	const inspector = new PlanInspectorComponent({
 		planning,
 		onAction: (action) => options.actions?.push(action),
@@ -157,21 +165,20 @@ function createLayout(options: {
 		requestRender: () => undefined,
 	});
 	const splitChanges: boolean[] = [];
-	const preserveScrollbackChanges: boolean[] = [];
 	const layout = new ResponsivePlanLayoutComponent({
 		planning,
 		transcript: transcriptRows,
-		controlComponents: controls,
-		compactComponents: compact,
+		abovePlan: options.above ?? [],
+		compactPlan: options.compact ?? [],
+		belowPlan: options.below ?? [new LinesComponent(["editor"])],
 		fullscreenConversation: options.fullscreenConversation ?? new LinesComponent(["FULLSCREEN_CONVERSATION"]),
 		inspector,
 		footer: options.footer ?? new FullWidthFooter(),
 		getTerminalColumns: () => options.columns,
 		getTerminalRows: () => rows,
-		onSplitChange: (split, preserveScrollback) => {
+		onSplitChange: (split) => {
 			splitChanges.push(split);
-			preserveScrollbackChanges.push(preserveScrollback);
-			options.onSplitChange?.(split, preserveScrollback);
+			options.onSplitChange?.(split);
 		},
 	});
 	return {
@@ -179,9 +186,7 @@ function createLayout(options: {
 		inspector,
 		transcript,
 		transcriptRows,
-		controls,
 		splitChanges,
-		preserveScrollbackChanges,
 		setRows: (next: number) => {
 			rows = next;
 		},
@@ -195,66 +200,145 @@ function renderFrame(layout: ResponsivePlanLayoutComponent, width: number): { co
 	return { committed, live };
 }
 
+/** The plan panel's rows among a frame's `lines`: from the plan's badge to the row above `below`. */
+function panelRows(lines: readonly string[], below = "editor"): string[] {
+	const shown = lines.map(stripAnsi);
+	const start = shown.findIndex((line) => line.startsWith(" ◆ PLAN"));
+	return start === -1 ? [] : shown.slice(start, shown.indexOf(below));
+}
+
 beforeAll(() => {
 	initTheme("dark");
 	setKeybindings(new KeybindingsManager());
 });
 
-describe("responsive plan dimensions", () => {
-	const planning: PlanningState = { mode: "build", plan: plan() };
+describe("plan split", () => {
+	const isSplit = (columns: number, rows: number, planning: PlanningState): boolean =>
+		createLayout({ columns, rows, planning }).layout.isTerminalSplit();
 
-	it("uses the exact column and row boundaries", () => {
-		expect(getResponsivePlanDimensions(128, 24, planning)).toBeUndefined();
-		expect(getResponsivePlanDimensions(129, 23, planning)).toBeUndefined();
-		expect(getResponsivePlanDimensions(129, 24, planning)).toEqual({
-			conversationColumns: 80,
-			dividerColumns: 1,
-			planColumns: 48,
-		});
+	it("shows a plan in any phase from exactly 129 columns and 24 rows", () => {
+		for (const phase of ["draft", "ready", "active", "completed", "handed_off"] as const) {
+			const planning: PlanningState = {
+				mode: phase === "draft" || phase === "ready" ? "plan" : "build",
+				plan: plan(phase),
+			};
+			expect(isSplit(128, 24, planning)).toBe(false);
+			expect(isSplit(129, 23, planning)).toBe(false);
+			expect(isSplit(129, 24, planning)).toBe(true);
+		}
 	});
 
-	it("caps the plan pane at 40 percent and 72 columns while preserving 80 conversation columns", () => {
-		expect(getResponsivePlanDimensions(130, 24, planning)).toEqual({
-			conversationColumns: 80,
-			dividerColumns: 1,
-			planColumns: 49,
-		});
-		expect(getResponsivePlanDimensions(180, 24, planning)).toEqual({
-			conversationColumns: 107,
-			dividerColumns: 1,
-			planColumns: 72,
-		});
-		expect(getResponsivePlanDimensions(220, 24, planning)).toEqual({
-			conversationColumns: 147,
-			dividerColumns: 1,
-			planColumns: 72,
-		});
-	});
-
-	it("splits for a plan in any phase, a working draft included, but not for research before it", () => {
-		expect(getResponsivePlanDimensions(160, 30, { mode: "build", plan: null })).toBeUndefined();
-		expect(getResponsivePlanDimensions(160, 30, { mode: "plan", plan: null })).toBeUndefined();
-		for (const phase of ["draft", "ready"] as const) {
-			expect(getResponsivePlanDimensions(160, 30, { mode: "plan", plan: plan(phase) })).toBeDefined();
-		}
-		for (const phase of ["active", "completed", "handed_off"] as const) {
-			expect(getResponsivePlanDimensions(160, 30, { mode: "build", plan: plan(phase) })).toBeDefined();
-		}
+	it("shows nothing before there is a plan", () => {
+		for (const mode of ["build", "plan"] as const) expect(isSplit(160, 30, { mode, plan: null })).toBe(false);
 	});
 });
 
 describe("ResponsivePlanLayoutComponent", () => {
 	it("retains compact flow below either breakpoint", () => {
-		const compactOnly = new LinesComponent(["COMPACT_PLAN_STATUS"]);
 		for (const [columns, rows] of [
 			[128, 24],
 			[129, 23],
 		] as const) {
-			const { layout } = createLayout({ columns, rows, compact: [compactOnly] });
-			const rendered = layout.render(columns).lines.map(stripAnsi);
-			expect(rendered).toContain("COMPACT_PLAN_STATUS");
-			expect(rendered.at(-1)).toBe("F".repeat(columns));
+			const { layout } = createLayout({
+				columns,
+				rows,
+				above: [new LinesComponent(["WORKING"]), new LinesComponent(["WIDGET_ABOVE"])],
+				compact: [new LinesComponent(["COMPACT_PLAN_STATUS"]), new LinesComponent(["PLAN_DETAILS"])],
+				below: [new LinesComponent(["EDITOR"]), new LinesComponent(["WIDGET_BELOW"])],
+			});
+			expect(layout.render(columns).lines.map(stripAnsi)).toEqual([
+				"conversation",
+				"WORKING",
+				"WIDGET_ABOVE",
+				"COMPACT_PLAN_STATUS",
+				"PLAN_DETAILS",
+				"EDITOR",
+				"WIDGET_BELOW",
+				"F".repeat(columns),
+			]);
 		}
+	});
+
+	it("shows the plan as a full-width panel between the controls above it and the editor", () => {
+		const transcript = new LinesComponent(["conversation"]);
+		const above = [new LinesComponent(["WORKING"]), new LinesComponent(["WIDGET_ABOVE"])];
+		const below = [new LinesComponent(["EDITOR"]), new LinesComponent(["WIDGET_BELOW"])];
+		const compact = new LinesComponent(["COMPACT_PLAN_STATUS"]);
+		const { layout } = createLayout({ columns: 160, rows: 40, transcript, above, compact: [compact], below });
+		const lines = layout.render(160).lines.map(stripAnsi);
+		const panel = panelRows(lines, "EDITOR");
+		expect(lines).toEqual([
+			"conversation",
+			"WORKING",
+			"WIDGET_ABOVE",
+			...panel,
+			"EDITOR",
+			"WIDGET_BELOW",
+			"F".repeat(160),
+		]);
+		// The badge and the focus key stand at the two ends of the terminal's width, and the hint closes the panel.
+		expect(panel[0]).toMatch(/^ ◆ PLAN · EXECUTING .* focus$/);
+		expect(visibleWidth(panel[0] ?? "")).toBe(159);
+		expect(panel.at(-1)).toMatch(/scroll.*page/);
+		expect(lines.join("\n")).not.toContain("│");
+		for (const component of [transcript, ...above, ...below])
+			expect(new Set(component.widths)).toEqual(new Set([160]));
+		expect(compact.widths).toEqual([]);
+	});
+
+	it("gives the panel a third of the rows, at most 12, and no more than a short plan needs", () => {
+		for (const [rows, expected] of [
+			[24, 8],
+			[30, 10],
+			[36, 12],
+			[60, 12],
+		] as const) {
+			const { layout } = createLayout({ columns: 129, rows, planning: { mode: "build", plan: longPlan() } });
+			expect(panelRows(layout.render(129).lines)).toHaveLength(expected);
+		}
+
+		const short = plan();
+		delete short.summary;
+		short.steps = [{ id: "only", text: "Only step", status: "in_progress" }];
+		const { layout } = createLayout({ columns: 129, rows: 60, planning: { mode: "build", plan: short } });
+		const panel = panelRows(layout.render(129).lines);
+		// Header (2), a blank row, the title, a blank row, the heading, the step, and the hint.
+		expect(panel).toHaveLength(8);
+		expect(panel.at(-2)).toBe(" ● 1 Only step");
+	});
+
+	it("takes the panel's rows first when the controls grow, then cuts the controls from the top", () => {
+		const rows = 36;
+		const above = new LinesComponent([]);
+		const { layout } = createLayout({
+			columns: 129,
+			rows,
+			planning: { mode: "build", plan: longPlan() },
+			above: [above],
+		});
+		for (const [controls, panel, cut] of [
+			[22, 12, 0],
+			[24, 10, 0],
+			[32, 2, 0],
+			[33, 1, 0],
+			[34, 0, 0],
+			[36, 0, 2],
+			[60, 0, 26],
+		] as const) {
+			above.lines = Array.from({ length: controls }, (_, index) => `CONTROL_${index + 1}`);
+			const lines = layout.render(129).lines.map(stripAnsi);
+			expect(lines).toHaveLength(rows);
+			expect(panelRows(lines)).toHaveLength(panel);
+			expect(lines.filter((line) => line.startsWith("CONTROL_"))).toEqual(above.lines.slice(cut));
+			expect(lines.slice(-2)).toEqual(["editor", "F".repeat(129)]);
+		}
+	});
+
+	it("does not cut the controls of compact flow", () => {
+		const above = new LinesComponent(Array.from({ length: 40 }, (_, index) => `CONTROL_${index + 1}`));
+		const { layout } = createLayout({ columns: 128, rows: 24, above: [above] });
+		const lines = layout.render(128).lines.map(stripAnsi);
+		expect(lines.slice(-42)).toEqual([...above.lines, "editor", "F".repeat(128)]);
 	});
 
 	it("renders a transcript of 300k lines in the split and compact layouts", () => {
@@ -274,7 +358,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		}
 	});
 
-	it("shows a working draft in the plan pane once the terminal can split", () => {
+	it("shows a working draft in the plan panel once the terminal can split", () => {
 		const compactOnly = new LinesComponent(["COMPACT_WORKING_DRAFT"]);
 		const planning: PlanningState = { mode: "plan", plan: plan("draft") };
 		const { layout } = createLayout({ columns: 160, rows: 30, planning, compact: [compactOnly] });
@@ -296,7 +380,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 	it("pins controls and inspector while committing older conversation rows to scrollback", () => {
 		const transcript = new LinesComponent(Array.from({ length: 40 }, (_, index) => `message-${index + 1}`));
 		const editor = new LinesComponent(["EDITOR_TOP", "EDITOR_BOTTOM"]);
-		const { layout } = createLayout({ columns: 160, rows: 24, transcript, controls: [editor] });
+		const { layout } = createLayout({ columns: 160, rows: 24, transcript, below: [editor] });
 		const { committed, live } = renderFrame(layout, 160);
 		const viewport = live.map(stripAnsi);
 		expect(viewport).toHaveLength(24);
@@ -304,45 +388,28 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(viewport.join("\n")).toContain("message-40");
 		expect(viewport.join("\n")).not.toContain("message-1\n");
 		expect(viewport.join("\n")).toContain("EDITOR_BOTTOM");
+		expect(viewport.join("\n")).toContain("◆ PLAN · EXECUTING");
 		expect(viewport.join("\n")).toContain("Responsive Plan");
 		expect(viewport.at(-1)).toBe("F".repeat(160));
 		for (const line of [...committed, ...live]) expect(visibleWidth(line)).toBeLessThanOrEqual(160);
 	});
 
-	it("keeps finished rows in the split's conversation column until they scroll out, unlike compact flow", () => {
-		const finished = (columns: number) => {
-			const created = createLayout({
+	it("commits finished rows at once, above the plan panel as in compact flow", () => {
+		for (const columns of [160, 100]) {
+			const { layout, transcriptRows } = createLayout({
 				columns,
 				rows: 24,
 				header: new LinesComponent(["HEADER"]),
 				transcript: new LinesComponent(["PROMPT"]),
 			});
-			created.transcriptRows.addChild(new LinesComponent(["TOOL_CALL", "TOOL_OUTPUT"]));
-			created.transcriptRows.addChild(new LinesComponent(["REPLY"]));
-			return created;
-		};
-
-		// The split fills the screen, so a row committed now would land above it, out of view.
-		const split = finished(160);
-		const frame = renderFrame(split.layout, 160);
-		expect(frame.committed).toEqual([]);
-		const conversation = frame.live.map((line) => stripAnsi(line).slice(0, 80).trimEnd());
-		expect(conversation.slice(0, 5)).toEqual(["HEADER", "PROMPT", "TOOL_CALL", "TOOL_OUTPUT", "REPLY"]);
-
-		// Rows commit once they no longer fit, oldest first, and the column still ends with the newest row.
-		for (let index = 1; index <= 20; index++) split.transcriptRows.addChild(new LinesComponent([`ROW_${index}`]));
-		const overflow = renderFrame(split.layout, 160);
-		expect(overflow.committed.map(stripAnsi)).toEqual(["HEADER", "PROMPT", "TOOL_CALL"]);
-		const column = overflow.live.slice(0, 22).map((line) => stripAnsi(line).slice(0, 80).trimEnd());
-		expect(column[0]).toBe("TOOL_OUTPUT");
-		expect(column.at(-1)).toBe("ROW_20");
-
-		// Compact flow shows committed rows right above its live frame, so final rows commit at once.
-		const compact = finished(100);
-		expect(renderFrame(compact.layout, 100)).toEqual({
-			committed: ["HEADER", "PROMPT", "TOOL_CALL", "TOOL_OUTPUT"],
-			live: ["REPLY", "editor", "F".repeat(100)],
-		});
+			transcriptRows.addChild(new LinesComponent(["TOOL_CALL", "TOOL_OUTPUT"]));
+			transcriptRows.addChild(new LinesComponent(["REPLY"]));
+			const { committed, live } = renderFrame(layout, columns);
+			expect(committed).toEqual(["HEADER", "PROMPT", "TOOL_CALL", "TOOL_OUTPUT"]);
+			const panel = panelRows(live);
+			expect(panel).toHaveLength(columns === 160 ? 8 : 0);
+			expect(live.map(stripAnsi)).toEqual(["REPLY", ...panel, "editor", "F".repeat(columns)]);
+		}
 	});
 
 	it("uses native fullscreen layout, plan scrolling, and compact resize fallback", async () => {
@@ -480,11 +547,12 @@ describe("ResponsivePlanLayoutComponent", () => {
 		}
 	});
 
-	it("keeps the divider quiet and lights it in the plan's color while the pane holds attention", () => {
-		const quiet = theme.fg("borderMuted", "│");
-		const lit = theme.fg("planMode", "│");
+	it("keeps fullscreen's divider quiet and lights it in the plan's color while the pane holds attention", () => {
+		// The panes' stack closes the glyph's color with a reset of its own.
+		const quiet = `${theme.getFgAnsi("borderMuted")}│`;
+		const lit = `${theme.getFgAnsi("planMode")}│`;
 		const { layout, inspector } = createLayout({ columns: 160, rows: 24 });
-		const output = () => layout.render(160).lines.join("\n");
+		const output = () => layout.getFullscreenLayout().render(160).lines.join("\n");
 		expect(output()).toContain(quiet);
 		expect(output()).not.toContain(lit);
 
@@ -500,31 +568,12 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(output()).toContain(quiet);
 	});
 
-	it("leaves rows committed to scrollback undecorated so scrollback stays readable", () => {
-		const transcript = new LinesComponent(Array.from({ length: 40 }, (_, index) => `message-${index + 1}`));
-		const editor = new LinesComponent(["EDITOR_TOP", "EDITOR_BOTTOM"]);
-		const { layout } = createLayout({ columns: 160, rows: 24, transcript, controls: [editor] });
-		const frame = renderFrame(layout, 160);
-		const historical = frame.committed.map(stripAnsi);
-		const viewport = frame.live.map(stripAnsi);
-
-		expect(historical.length).toBeGreaterThan(0);
-		// Scrolled-off rows keep only conversation text: no divider and no plan-pane padding.
-		for (const line of historical) {
-			expect(line).not.toContain("│");
-			expect(line).toBe(line.trimEnd());
-		}
-		expect(historical).toContain("message-1");
-		// The divider still separates the two live panes inside the viewport.
-		expect(viewport.some((line) => line.includes("│"))).toBe(true);
-	});
-
 	it("commits each transcript line to scrollback once, in order, as it scrolls out of the viewport", () => {
 		const lines: string[] = [];
 		const transcript = new LinesComponent(lines);
 		const editor = new LinesComponent(["EDITOR_TOP", "EDITOR_BOTTOM"]);
 		const rows = 24;
-		const { layout } = createLayout({ columns: 160, rows, transcript, controls: [editor] });
+		const { layout } = createLayout({ columns: 160, rows, transcript, below: [editor] });
 
 		const scrollback: string[] = [];
 		let live: string[] = [];
@@ -533,7 +582,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 			const frame = renderFrame(layout, 160);
 			scrollback.push(...frame.committed);
 			live = frame.live;
-			expect(live).toHaveLength(rows);
+			expect(live.length).toBeLessThanOrEqual(rows);
 		}
 		expect(scrollback.length).toBeGreaterThan(0);
 		expect(scrollback).toEqual(lines.slice(0, scrollback.length));
@@ -551,7 +600,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 			columns,
 			rows,
 			transcript,
-			controls: [workingLoader, editor],
+			above: [workingLoader],
+			below: [editor],
 		});
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
@@ -587,7 +637,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const rows = 24;
 		const transcript = new LinesComponent(Array.from({ length: 90 }, (_, index) => `message-${index + 1}`));
 		const editor = new LinesComponent(["EDITOR"]);
-		const { layout } = createLayout({ columns, rows, transcript, controls: [editor] });
+		const { layout } = createLayout({ columns, rows, transcript, below: [editor] });
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
@@ -621,7 +671,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
-		const { layout } = createLayout({ columns, rows, transcript, controls: [editor] });
+		const { layout } = createLayout({ columns, rows, transcript, below: [editor] });
 		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
@@ -649,10 +699,10 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const rows = 24;
 		const endMarker = "\x1b]133;D\x07";
 		const transcript = new LinesComponent([`assistant chunk${endMarker}`]);
-		const controls = [new LinesComponent(Array.from({ length: rows - 1 }, (_, index) => `CONTROL_${index + 1}`))];
+		const controls = new LinesComponent(Array.from({ length: rows - 1 }, (_, index) => `CONTROL_${index + 1}`));
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		const tui = new TuiMainScreen(terminal);
-		const { layout } = createLayout({ columns, rows, transcript, controls });
+		const { layout } = createLayout({ columns, rows, transcript, below: [controls] });
 		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
@@ -661,12 +711,18 @@ describe("ResponsivePlanLayoutComponent", () => {
 			const initialFullRedraws = tui.fullRedraws;
 			terminal.clearWrites();
 
-			transcript.lines = ["assistant chunk", `continued${endMarker}`];
+			transcript.lines = ["assistant chunk", "continued", `ended${endMarker}`];
+			tui.requestRender();
+			await terminal.waitForRender();
+
+			// Ten rows come free, and the panel takes 8 of them.
+			controls.lines = controls.lines.slice(10);
 			tui.requestRender();
 			await terminal.waitForRender();
 
 			expect(tui.fullRedraws).toBe(initialFullRedraws);
-			expect(terminal.getScrollBuffer().map(stripAnsi).join("\n")).toContain("continued");
+			const streamed = terminal.getScrollBuffer().filter((line) => /^(assistant chunk|continued|ended)/.test(line));
+			expect(streamed.map((line) => line.trimEnd())).toEqual(["assistant chunk", "continued", "ended"]);
 		} finally {
 			tui.stop();
 		}
@@ -680,7 +736,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const terminal = new LoggingVirtualTerminal(columns, rows);
 		terminal.write("SHELL_SENTINEL\r\n");
 		const tui = new TuiMainScreen(terminal);
-		const { layout } = createLayout({ columns, rows, transcript, controls: [editor] });
+		const { layout } = createLayout({ columns, rows, transcript, below: [editor] });
 		tui.setScrollback(layout);
 		tui.addChild(layout);
 		tui.start();
@@ -692,10 +748,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 			tui.requestRender();
 			await terminal.waitForRender();
 
-			const viewport = terminal.getViewport().map(stripAnsi);
-			const newestLine = viewport.find((line) => line.includes("collapsed-message-5"));
-			expect(newestLine).toBeDefined();
-			expect(newestLine).toContain("│");
+			const viewport = terminal.getViewport();
+			for (const line of transcript.lines) expect(viewport).toContain(line);
 			expect(terminal.getWrites()).not.toContain("\x1b[3J");
 			expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
 		} finally {
@@ -703,7 +757,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 		}
 	});
 
-	it("renders extensions at conversation width and a custom footer at full width", () => {
+	it("renders extensions and a custom footer at full width", () => {
 		const header = new LinesComponent(["EXTENSION_HEADER"]);
 		const widget = new LinesComponent(["EXTENSION_WIDGET"]);
 		const editor = new LinesComponent(["EXTENSION_EDITOR"]);
@@ -719,8 +773,9 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const layout = new ResponsivePlanLayoutComponent({
 			planning,
 			transcript: new TranscriptRows(header),
-			controlComponents: [widget, editor],
-			compactComponents: [widget, editor],
+			abovePlan: [widget],
+			compactPlan: [],
+			belowPlan: [editor],
 			fullscreenConversation: new LinesComponent(["FULLSCREEN_CONVERSATION"]),
 			inspector,
 			footer,
@@ -733,13 +788,13 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(rendered).toContain("EXTENSION_WIDGET");
 		expect(rendered).toContain("EXTENSION_EDITOR");
 		expect(rendered).toContain("EXTENSION_FOOTER");
-		expect(header.widths).toEqual([80]);
-		expect(widget.widths).toEqual([80]);
-		expect(editor.widths).toEqual([80]);
+		expect(header.widths).toEqual([129]);
+		expect(widget.widths).toEqual([129]);
+		expect(editor.widths).toEqual([129]);
 		expect(footer.widths).toEqual([129]);
 	});
 
-	it("preserves Kitty image placement and reserved rows without composing pane text over them", () => {
+	it("preserves Kitty image placement and reserved rows", () => {
 		const image = "\x1b_Ga=T,f=100,q=2,C=1,c=2,r=3,i=42;AAAA\x1b\\";
 		const transcript = new LinesComponent(
 			["before", image, "", "", "after"],
@@ -794,36 +849,28 @@ describe("ResponsivePlanLayoutComponent", () => {
 		expect(historical.find((line) => line.includes("\x1b]1337;File="))).toBe(image);
 	});
 
-	it("keeps the selected ready action visible beside constrained Kitty and iTerm images", () => {
-		const blankImageRows = Array.from({ length: 15 }, () => "");
-		const kittyImage = ["\x1b_Ga=T,f=100,q=2,C=1,c=2,r=16,i=42;AAAA\x1b\\", ...blankImageRows];
-		const iTermImage = [...blankImageRows, "\x1b[15A\x1b]1337;File=inline=1:AAAA\x07"];
-		for (const imageBlock of [kittyImage, iTermImage]) {
-			const transcript = new LinesComponent(["before", ...imageBlock, "after"]);
-			const planning: PlanningState = { mode: "plan", plan: plan("ready") };
-			const controls = [new LinesComponent(["CONTROL_1", "CONTROL_2", "CONTROL_3"])];
-			const actions: PlanDetailsAction[] = [];
-			const { layout, inspector } = createLayout({
-				columns: 129,
-				rows: 24,
-				transcript,
-				planning,
-				controls,
-				actions,
-			});
-			const output = layout.render(129).lines.map(stripAnsi).join("\n");
-			expect(output).toContain("[ Execute Plan ]");
-			expect(output).toContain("CONTROL_3");
-			inspector.handleInput("\r");
-			expect(actions).toEqual(["retain_context"]);
-		}
+	it("offers a ready plan's actions in the panel at the smallest size that shows it", () => {
+		const actions: PlanDetailsAction[] = [];
+		const { layout, inspector } = createLayout({
+			columns: 129,
+			rows: 24,
+			planning: { mode: "plan", plan: plan("ready") },
+			actions,
+		});
+		inspector.focused = true;
+		expect(panelRows(layout.render(129).lines).join("\n")).toContain("[ Execute Plan ]");
+		inspector.handleInput("\r");
+		expect(actions).toEqual(["retain_context"]);
 	});
 
 	it("keeps the inspector present through streaming-like transcript and plan updates", () => {
 		const transcript = new LinesComponent(["assistant chunk 1"]);
 		const planning: PlanningState = { mode: "build", plan: plan("active") };
 		const { layout, inspector } = createLayout({ columns: 160, rows: 24, planning, transcript });
-		expect(layout.render(160).lines.map(stripAnsi).join("\n")).toContain("Current work");
+		const render = (): string => layout.render(160).lines.map(stripAnsi).join("\n");
+		render();
+		inspector.handleInput("\x1b[6~");
+		expect(render()).toContain("Current work");
 		transcript.lines.push("assistant chunk 2");
 		const updated = plan("active");
 		updated.steps[1] = { ...updated.steps[1]!, status: "completed", note: "Stream-safe update" };
@@ -831,10 +878,12 @@ describe("ResponsivePlanLayoutComponent", () => {
 		const nextPlanning = { mode: "build" as const, plan: updated };
 		inspector.setPlanning(nextPlanning);
 		layout.setPlanning(nextPlanning);
-		const output = layout.render(160).lines.map(stripAnsi).join("\n");
+		const output = render();
 		expect(output).toContain("assistant chunk 2");
 		expect(output).toContain("Stream-safe update");
-		expect(output).toContain("Remaining work");
+		// The last step is one row below the page.
+		inspector.handleInput("\x1b[B");
+		expect(render()).toContain("Remaining work");
 	});
 
 	it("does not replay a partial iTerm2 block during a row-triggered viewport reset", async () => {
@@ -850,10 +899,14 @@ describe("ResponsivePlanLayoutComponent", () => {
 					{ maxWidthCells: 2, maxHeightCells: 3 },
 					{ widthPx: 20, heightPx: 30 },
 				);
+				// These counts put the image at the top of the screen at 24 rows, where the viewport top cuts it at 23.
+				const compactPlan = new LinesComponent(
+					Array.from({ length: 9 }, (_, index) => `COMPACT_PLAN_${index + 1}`),
+				);
 				const transcriptFrame = concatRenderFrames([
 					createRenderFrame(["before-image"]),
-					image.render(80),
-					createRenderFrame(Array.from({ length: 19 }, (_, index) => `later-${index + 1}`)),
+					image.render(columns),
+					createRenderFrame(Array.from({ length: 11 }, (_, index) => `later-${index + 1}`)),
 				]);
 				const transcript = new LinesComponent([...transcriptFrame.lines], transcriptFrame.images);
 				const terminal = new LoggingVirtualTerminal(columns, 24);
@@ -863,9 +916,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 					columns,
 					rows: 24,
 					transcript,
-					onSplitChange: (_split, preserveScrollback) => {
-						if (preserveScrollback) tui.resetViewportOnNextRender();
-					},
+					compact: [compactPlan],
+					onSplitChange: () => tui.resetViewportOnNextRender(),
 				});
 				tui.setScrollback(layout);
 				tui.addChild(layout);
@@ -873,6 +925,8 @@ describe("ResponsivePlanLayoutComponent", () => {
 				try {
 					await terminal.waitForRender();
 					expect(terminal.getWrites()).toContain("\x1b]1337;File=");
+					// The image is still on the screen: it holds the three rows above this line.
+					expect(terminal.getViewport()[3]).toBe("later-1");
 					terminal.clearWrites();
 
 					setRows(23);
@@ -882,7 +936,7 @@ describe("ResponsivePlanLayoutComponent", () => {
 					const writes = terminal.getWrites();
 					expect(writes).not.toContain("\x1b[3J");
 					expect(writes).not.toContain("\x1b]1337;File=");
-					expect(terminal.getViewport().map(stripAnsi).join("\n")).toContain("later-19");
+					expect(terminal.getViewport().map(stripAnsi).join("\n")).toContain("later-11");
 					expect(terminal.getScrollBuffer().join("\n")).toContain("SHELL_SENTINEL");
 				} finally {
 					tui.stop();
@@ -907,11 +961,9 @@ describe("ResponsivePlanLayoutComponent", () => {
 				columns,
 				rows: 24,
 				transcript,
-				controls: [editor],
-				compact: [compactStatus, editor],
-				onSplitChange: (_split, preserveScrollback) => {
-					if (preserveScrollback) tui.resetViewportOnNextRender();
-				},
+				compact: [compactStatus],
+				below: [editor],
+				onSplitChange: () => tui.resetViewportOnNextRender(),
 			});
 			tui.setScrollback(layout);
 			tui.addChild(layout);
@@ -937,33 +989,28 @@ describe("ResponsivePlanLayoutComponent", () => {
 		});
 	});
 
-	it("requests scrollback preservation for row-only layout transitions", () => {
-		const { layout, setRows, splitChanges, preserveScrollbackChanges } = createLayout({
-			columns: 129,
-			rows: 24,
-		});
+	it("reports a split change for a row-only layout transition", () => {
+		const { layout, setRows, splitChanges } = createLayout({ columns: 129, rows: 24 });
 		layout.render(129).lines;
 		setRows(23);
 		layout.render(129).lines;
 		setRows(24);
 		layout.render(129).lines;
 		expect(splitChanges).toEqual([false, true]);
-		expect(preserveScrollbackChanges).toEqual([true, true]);
 	});
 
-	it("does not request scrollback preservation for width-triggered layout transitions", () => {
-		const { layout, splitChanges, preserveScrollbackChanges } = createLayout({ columns: 129, rows: 24 });
+	it("reports a split change for a width-triggered layout transition", () => {
+		const { layout, splitChanges } = createLayout({ columns: 129, rows: 24 });
 		layout.render(129).lines;
 		layout.render(128).lines;
 		layout.render(129).lines;
 		expect(splitChanges).toEqual([false, true]);
-		expect(preserveScrollbackChanges).toEqual([false, false]);
 	});
 
-	it("requests scrollback preservation for state-only layout transitions", () => {
-		// Research gives way to the first draft's pane, which leaves when the plan does.
+	it("reports a split change for a state-only layout transition", () => {
+		// Research gives way to the first draft's panel, which leaves when the plan does.
 		const compactPlanning: PlanningState = { mode: "plan", plan: null };
-		const { layout, inspector, splitChanges, preserveScrollbackChanges } = createLayout({
+		const { layout, inspector, splitChanges } = createLayout({
 			columns: 160,
 			rows: 24,
 			planning: compactPlanning,
@@ -977,10 +1024,9 @@ describe("ResponsivePlanLayoutComponent", () => {
 		inspector.setPlanning(compactPlanning);
 		layout.render(160).lines;
 		expect(splitChanges).toEqual([true, false]);
-		expect(preserveScrollbackChanges).toEqual([true, true]);
 	});
 
-	it("replays scrollback at the new transcript width when a state-only split change finds a tall row partly committed", () => {
+	it("keeps scrollback when the panel opens and closes under a tall row partly committed", () => {
 		const compactPlanning: PlanningState = { mode: "plan", plan: null };
 		const splitPlanning: PlanningState = { mode: "plan", plan: plan("draft") };
 		const text = Array.from({ length: 6000 }, (_, index) => String.fromCharCode(97 + (index % 26))).join("");
@@ -990,20 +1036,23 @@ describe("ResponsivePlanLayoutComponent", () => {
 			planning: compactPlanning,
 			transcript: new WrappedLines(text),
 		});
-		// Each frame shows 22 transcript rows above the editor and footer; the split pads the conversation column.
-		const transcriptText = (columns: number): { text: string; replay: boolean } => {
-			const live = layout.render(160).lines.slice(0, 22);
+		const scrollback: string[] = [];
+		const frame = (): { text: string; transcriptRows: number; replay: boolean } => {
+			const live = layout.render(160).lines.map(stripAnsi);
 			const commit = layout.takeCommitted(160);
-			const committed = commit.frames.flatMap((frame) => frame.lines);
-			const shown = live.map((line) => stripAnsi(line).slice(0, columns).trimEnd());
-			return { text: [...committed, ...shown].join(""), replay: commit.replay };
+			scrollback.push(...commit.frames.flatMap((committed) => committed.lines));
+			const shown = live.slice(0, live.indexOf("editor") - panelRows(live).length);
+			return { text: [...scrollback, ...shown].join(""), transcriptRows: shown.length, replay: commit.replay };
 		};
-		expect(transcriptText(160)).toEqual({ text, replay: false });
+		expect(frame()).toEqual({ text, transcriptRows: 22, replay: false });
 
+		// The panel's 8 rows come from the row above it, whose lines commit where they were cut.
 		layout.setPlanning(splitPlanning);
 		inspector.setPlanning(splitPlanning);
-		const columns = getResponsivePlanDimensions(160, 24, splitPlanning)!.conversationColumns;
-		expect(columns).toBeLessThan(160);
-		expect(transcriptText(columns)).toEqual({ text, replay: true });
+		expect(frame()).toEqual({ text, transcriptRows: 14, replay: false });
+
+		layout.setPlanning(compactPlanning);
+		inspector.setPlanning(compactPlanning);
+		expect(frame()).toEqual({ text, transcriptRows: 14, replay: false });
 	});
 });

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PlanStepStatus } from "../../../src/core/planning.ts";
-import { createTuiHarness, type TuiHarness, waitForScreen } from "../tui-harness.ts";
+import { createTuiHarness, planPanelRows, renderedScreen, type TuiHarness, waitForScreen } from "../tui-harness.ts";
 
 describe("regression #757: plan views and the footer draw the same symbols in every terminal", () => {
 	const harnesses: TuiHarness[] = [];
@@ -49,15 +49,21 @@ describe("regression #757: plan views and the footer draw the same symbols in ev
 			{ id: second!.id, status: "in_progress" },
 		]);
 
-		// The plan pane beside the conversation, the mode divider in the transcript, and the footer's phone count.
+		// The plan panel above the editor, the mode divider in the transcript, and the footer's phone count.
 		const tui = await harness.startMode({ columns: 160, rows: 40 });
 		harness.startup.liveState.set("presence", { kind: "presence", remote: 1 });
-		const split = await waitForScreen(tui, "📱 1", "── ◆ Plan mode · ", "│ ◆ PLAN · EXECUTING");
-		expect(split).toMatch(/│ █+░+ 1\/3/);
-		expect(split).toMatch(/│ ✓ 1 First step/);
-		expect(split).toMatch(/│ +↳ Verified first/);
-		expect(split).toMatch(/│ ● 2 Second step/);
-		expect(split).toMatch(/│ ○ 3 Third step/);
+		const split = await waitForScreen(tui, "📱 1", "── ◆ Plan mode · ", "◆ PLAN · EXECUTING");
+		const panel = planPanelRows(split).join("\n");
+		expect(panel).toMatch(/^ ◆ PLAN · EXECUTING /);
+		expect(panel).toMatch(/^ █+░+ 1\/3/m);
+		expect(panel).toMatch(/^ ✓ 1 First step/m);
+		expect(panel).toMatch(/^ +↳ Verified first/m);
+		expect(panel).toMatch(/^ ● 2 Second step/m);
+		// The third step is one row below the page.
+		tui.terminal.sendInput("\x1bp");
+		tui.terminal.sendInput("\x1b[B");
+		expect(planPanelRows(await renderedScreen(tui)).join("\n")).toMatch(/^ ○ 3 Third step/m);
+		tui.terminal.sendInput("\x1bp");
 
 		// The status strip above the editor, where the terminal cannot split.
 		tui.terminal.resize(110, 36);

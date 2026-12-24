@@ -242,6 +242,17 @@ export async function waitForScreen(tui: TuiModeFixture, ...texts: string[]): Pr
 	return shown;
 }
 
+/** The rows of regular mode's plan panel on `screen`: from the plan's badge to the row above the editor's border. */
+export function planPanelRows(screen: string): string[] {
+	const rows = screen.split("\n");
+	const start = rows.findIndex((row) => row.startsWith(" ◆ PLAN · "));
+	if (start === -1) return [];
+	return rows.slice(
+		start,
+		rows.findIndex((row, index) => index > start && row.startsWith("╭")),
+	);
+}
+
 /** Pick `option` in the selector the TUI shows: move its highlight (`→`) there, then press Enter. */
 export async function choose(tui: TuiModeFixture, option: string): Promise<void> {
 	await waitForScreen(tui, option);

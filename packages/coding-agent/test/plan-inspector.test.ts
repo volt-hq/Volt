@@ -387,8 +387,36 @@ describe("PlanInspectorComponent", () => {
 		expect(before).toContain("very long completed lifecycle");
 		inspector.handleInput("\x1b[6~");
 		const after = text(inspector, 48);
-		expect(after).toMatch(/rows (?!1–)\d+–/);
+		const position = /rows (?!1–)\d+–\d+\/\d+/.exec(after)?.[0];
+		expect(position).toBeDefined();
 		expect(after).not.toContain("active lifecycle title");
+
+		// Only the user scrolls: the plan's progress leaves the position alone, and another plan opens at its start.
+		const progressed = structuredClone(state);
+		progressed.plan!.steps[1]!.status = "completed";
+		progressed.plan!.steps[2]!.status = "in_progress";
+		inspector.setPlanning(progressed);
+		const updated = text(inspector, 48);
+		expect(updated).toContain("2/30");
+		expect(updated).toContain(position);
+		inspector.setPlanning({ ...progressed, plan: { ...progressed.plan!, id: "plan-2" } });
+		expect(text(inspector, 48)).toContain("rows 1–");
+	});
+
+	it("never shows more rows than its budget and pads none of them", () => {
+		for (const phase of ["active", "ready"] as const) {
+			const inspector = createInspector(planning(phase));
+			let rows: string[] = [];
+			for (let budget = 1; budget <= 22; budget++) {
+				inspector.setViewportRows(budget);
+				rows = text(inspector, 100).split("\n");
+				expect(rows.length).toBeLessThanOrEqual(budget);
+			}
+			// With rows to spare, the hint still follows the plan's last row, or a ready plan's actions, directly.
+			expect(rows.length).toBeLessThan(22);
+			expect(rows.at(-1)).toContain("up/down scroll");
+			expect(rows.at(-2)).toContain(phase === "ready" ? "[ Execute Plan ]" : "○ 3 Lifecycle step 3");
+		}
 	});
 
 	it("routes focus controls through configurable keybindings", () => {

@@ -53,10 +53,12 @@ class PlanInspectorSection implements Component {
 }
 
 /**
- * Persistent, focusable rendering of canonical branch-local planning state in
- * the plan pane: the plan's badge with its focus key, its size or progress,
- * the shared plan body, then its actions and one hint row, every row inset
- * one column from the divider and the terminal's edge.
+ * Persistent, focusable rendering of canonical branch-local planning state:
+ * the plan's badge with its focus key, its size or progress, the shared plan
+ * body, then its actions and one hint row, every row inset one column from
+ * its edges. Regular mode shows it as a panel of at most the viewport rows it
+ * is given, fullscreen as a pane that fills its height; only the user scrolls
+ * either.
  */
 export class PlanInspectorComponent implements Component, Focusable {
 	private planning: PlanningState;
@@ -168,6 +170,7 @@ export class PlanInspectorComponent implements Component, Focusable {
 		const footer = this.renderFooter(width);
 		const headerRows = Math.min(2, this.regularViewportRows);
 		const footerRows = Math.min(footer.lines.length, Math.max(0, this.regularViewportRows - headerRows - 1));
+		// One row even where the header takes all of them, which keeps the scroll position valid.
 		const pageSize = Math.max(1, this.regularViewportRows - headerRows - footerRows);
 		this.regularPageSize = pageSize;
 		this.bodyScroll.updateLayout(body.length, pageSize, this.requestRender);
@@ -177,12 +180,10 @@ export class PlanInspectorComponent implements Component, Focusable {
 		const shownRows = this.selectVisibleFooterRows(footer, footerRows);
 		const visibleFooter = shownRows.map((row) => footer.lines[row] ?? "");
 		this.selectedActionVisible = footer.selectedRow !== undefined && shownRows.includes(footer.selectedRow);
-		const padding = Array.from(
-			{ length: Math.max(0, this.regularViewportRows - header.length - page.length - visibleFooter.length) },
-			() => "",
-		);
 		return createRenderFrame(
-			[...header, ...page, ...padding, ...visibleFooter].map((line) => truncateToWidth(line, width, "")),
+			[...header, ...page, ...visibleFooter]
+				.slice(0, this.regularViewportRows)
+				.map((line) => truncateToWidth(line, width, "")),
 		);
 	}
 
