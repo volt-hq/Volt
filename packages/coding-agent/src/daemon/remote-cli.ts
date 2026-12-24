@@ -876,7 +876,7 @@ export async function handleRemoteControlCommand(args: string[]): Promise<boolea
 		return false;
 	}
 	const command = args[1];
-	if (command === undefined || command === "--help" || command === "-h") {
+	if (command === undefined || args.includes("--help") || args.includes("-h")) {
 		printRemoteUsage();
 		return true;
 	}
