@@ -24,9 +24,11 @@ import {
 	describeDaemonAccessDenied,
 	ensureDaemonRunning,
 	probeDaemon,
+	spawnDaemonProcess,
 	waitForDaemonExit,
 } from "./spawn.ts";
 import { inspectVoltdStateFiles, regenerateInvalidVoltdState } from "./state.ts";
+import { runWindowsDaemonLauncher } from "./windows-daemon-start.ts";
 
 const STOP_TIMEOUT_MS = DAEMON_SHUTDOWN_TIMEOUT_MS;
 const STOP_SIGNAL_GRACE_TIMEOUT_MS = 5_000;
@@ -667,6 +669,17 @@ export async function handleDaemonCommand(args: string[], options: DaemonCommand
 			// on Windows), leaving a zombie that clients still probe as "draining".
 			// Exit deterministically now that teardown is complete.
 			process.exit(code);
+			return true;
+		}
+		case "launch": {
+			// Internal and unlisted: on Windows a terminal has WMI run it, outside the terminal's job.
+			const [pipePath, program, ...programArgs] = rest;
+			if (pipePath === undefined || program === undefined) {
+				console.error("Error: volt daemon launch is internal to how the daemon is started on Windows");
+				process.exitCode = 1;
+				return true;
+			}
+			await runWindowsDaemonLauncher(pipePath, () => spawnDaemonProcess(agentDir, [program, ...programArgs]));
 			return true;
 		}
 		case "print-env":

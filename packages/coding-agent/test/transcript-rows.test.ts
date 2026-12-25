@@ -512,4 +512,22 @@ describe("TranscriptRows scrollback", () => {
 		rows.setFolds([{ summary: new Row("summary"), hidden: calls, replaced: new Map([[reply, new Row("reply")]]) }]);
 		expect(view(rows, 2)).toEqual(["reply", "after 0"]);
 	});
+
+	it("keeps the header live while headerFinal returns false, then commits once final", () => {
+		let final = false;
+		const header = new Row("header-0");
+		const rows = new TranscriptRows(header, {}, { headerFinal: () => final });
+		rows.addChild(new Row("startup-banner"));
+
+		expect(frame(rows, 10)).toEqual({ live: ["header-0", "startup-banner"], committed: [], replay: false });
+		expect(rows.hasScrollback).toBe(false);
+
+		header.lines = ["header-1"];
+		expect(frame(rows, 10)).toEqual({ live: ["header-1", "startup-banner"], committed: [], replay: false });
+
+		final = true;
+		header.lines = ["header-settled"];
+		expect(frame(rows, 10)).toEqual({ live: ["startup-banner"], committed: ["header-settled"], replay: false });
+		expect(rows.hasScrollback).toBe(true);
+	});
 });

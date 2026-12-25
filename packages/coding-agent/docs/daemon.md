@@ -91,7 +91,28 @@ and standalone Node SEA builds (Iroh is not bundled) still run the daemon and
 its conversation workers for local terminals; their status reports phone
 transport `unavailable` (`native_binding_missing`) and pairing is refused.
 A standalone binary starts the daemon and its workers by re-running itself.
-On Windows the daemon listens on a named pipe instead of a socket.
+On Windows the daemon listens on a named pipe instead of a socket. Only your
+account and SYSTEM can open it: the daemon sets that with Windows PowerShell
+each time it starts. If that fails, the pipe keeps the access Windows gave it,
+which can refuse your normal terminals when an Administrator terminal started
+the daemon, and `voltd.log` says why.
+
+On Windows, too, all your terminals share one daemon, whichever of them started
+it. A daemon started from an Administrator terminal runs the commands of all
+your terminals and phones as Administrator, also those you ask for in a normal
+terminal, and Volt does not show it. Any program that runs as you can read the
+daemon's token and connect, so it can get Administrator rights without Windows
+asking. To end that, close Volt in your Administrator terminals, run `volt
+daemon stop`, and start Volt from a normal terminal.
+
+On Windows the daemon also outlives the terminal that started it when the
+terminal's host ends every process of a terminal it closes. For that, Volt
+starts the daemon through Windows PowerShell and WMI. If one of them is
+missing, blocked (for example by the Microsoft Defender rule for managed
+computers that blocks processes created through WMI) or too slow, the daemon
+starts as part of the terminal instead and may end when that terminal is
+closed; `voltd.log` then has a warning that says why. A daemon you run yourself
+with `volt daemon run --foreground` always ends with its terminal.
 
 `volt daemon install-service` writes a launchd LaunchAgent (macOS) or a
 systemd user unit (Linux) that starts the daemon at login. The service does

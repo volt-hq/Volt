@@ -11,7 +11,13 @@ const TARGET_PATH = process.env.VOLT_MEMORY_BENCHMARK_TARGET_PATH;
 function isTargetProcess() {
 	if (process.env.VOLT_MEMORY_BENCHMARK_PRELOAD !== "1") return false;
 	if (ROLE === "daemon") {
-		return process.argv.includes("daemon") && process.argv.includes("run") && process.argv.includes("--foreground");
+		// On Windows the daemon's launcher has the daemon's whole command among its own arguments.
+		return (
+			process.argv.includes("daemon") &&
+			process.argv.includes("run") &&
+			process.argv.includes("--foreground") &&
+			!process.argv.includes("launch")
+		);
 	}
 	if (ROLE === "conversation-worker") {
 		return process.argv.includes("daemon") && process.argv.includes("worker");

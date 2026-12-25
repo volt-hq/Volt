@@ -10,7 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CallToolResult, Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult, Tool as SdkTool } from "@modelcontextprotocol/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { InMemoryAuthStorageBackend } from "../src/core/auth-storage.ts";
 import { cloneCanonicalData } from "../src/core/canonical-data.ts";

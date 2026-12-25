@@ -6,10 +6,16 @@
  * the call.
  */
 
-import type { ToolPresentation, UiNode, UiNodeStyledText, UiNodeToken } from "@hansjm10/volt-protocol";
+import {
+	PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
+	type ToolPresentation,
+	type UiNode,
+	type UiNodeStyledText,
+	type UiNodeToken,
+} from "@hansjm10/volt-protocol";
 import { getLanguageFromPath } from "../../utils/language.ts";
 import type { UiStyledLine } from "../ui/ansi-tokens.ts";
-import { outputLines, resultText, type ToolPresentInput } from "../ui/presentation.ts";
+import { outputLines, resultText, serializedBytes, type ToolPresentInput } from "../ui/presentation.ts";
 import { DEFAULT_MAX_BYTES, formatSize } from "./truncate.ts";
 
 export type Args = Record<string, unknown>;
@@ -44,6 +50,39 @@ export function ellipsize(text: string, max: number): string {
 /** Text as one line, whitespace collapsed, cut to `max` characters. */
 export function oneLine(text: string, max = TITLE_TEXT_MAX_CHARS): string {
 	return ellipsize(text.replace(/\s+/g, " ").trim(), max);
+}
+
+/** Trimmed text cut to `max` characters, keeping its line breaks. */
+export function clip(text: string, max: number): string {
+	const trimmed = text.trim();
+	return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 1)}…`;
+}
+
+/** `value` clipped to `maxChars`, then to `maxBytes` serialized bytes, cut between characters. */
+export function clipToBytes(value: string, maxChars: number, maxBytes: number): string {
+	const text = clip(value, maxChars);
+	// serializedBytes counts the two quotes JSON wraps a string in.
+	if (serializedBytes(text) - 2 <= maxBytes) return text;
+	let room = maxBytes - (serializedBytes("…") - 2);
+	let end = 0;
+	for (const char of text) {
+		room -= serializedBytes(char) - 2;
+		if (room < 0) break;
+		end += char.length;
+	}
+	return `${text.slice(0, end).trimEnd()}…`;
+}
+
+/** A number of things: "1 task", "2 tasks". */
+export function count(value: number, singular: string, plural = `${singular}s`): string {
+	return `${value} ${value === 1 ? singular : plural}`;
+}
+
+/** A large number in a few characters: "12.3k", "4m". */
+export function compactCount(value: number): string {
+	if (value < 1_000) return String(value);
+	if (value < 1_000_000) return `${(value / 1_000).toFixed(value < 100_000 ? 1 : 0).replace(/\.0$/, "")}k`;
+	return `${(value / 1_000_000).toFixed(value < 100_000_000 ? 1 : 0).replace(/\.0$/, "")}m`;
 }
 
 /** Styled text or an output line as plain text. */
@@ -97,6 +136,45 @@ export function codeNode(key: string, lines: readonly string[], path?: string): 
 /** "… N more lines" under collapsed output. */
 export function moreLines(shown: number, total: number, suffix = ""): UiNode[] {
 	return total > shown ? [textNode("more", `… ${total - shown} more lines${suffix}`, "muted")] : [];
+}
+
+/**
+ * Most serialized bytes of a whole card before the items of its list are
+ * counted instead of shown. The 1 KiB below the remote bound holds the list's
+ * closing lines ("… N more items", "Item details left out…") and the paths
+ * that remote redaction lengthens.
+ */
+export const CARD_MAX_BYTES = PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES - 1024;
+/** Most items, and serialized bytes of them, a collapsed list shows; the rest are counted. */
+export const LIST_MAX_ITEMS = 8;
+const LIST_MAX_BYTES = 2 * 1024;
+
+export type StepsNode = Extract<UiNode, { type: "progress"; kind: "steps" }>;
+export type Step = StepsNode["steps"][number];
+
+/** The first of `values` that fit: at most `maxItems` of them, and `maxBytes` serialized bytes together. */
+export function firstWithin<T>(values: readonly T[], maxItems: number, maxBytes: number): T[] {
+	const shown: T[] = [];
+	let budget = maxBytes;
+	for (const value of values) {
+		const bytes = serializedBytes(value);
+		if (shown.length === maxItems || bytes > budget) break;
+		budget -= bytes;
+		shown.push(value);
+	}
+	return shown;
+}
+
+/** "… N more outcomes" under a list that left `omitted` of them out. */
+export function omittedNodes(key: string, omitted: number, noun: string): UiNode[] {
+	return omitted > 0 ? [textNode(`${key}-more`, `… ${count(omitted, `more ${noun}`)}`, "muted")] : [];
+}
+
+/** Steps as one collapsed list of at most LIST_MAX_ITEMS within LIST_MAX_BYTES, then how many more there are. */
+export function listNodes(key: string, steps: readonly Step[], noun: string): UiNode[] {
+	const shown = firstWithin(steps, LIST_MAX_ITEMS, LIST_MAX_BYTES);
+	const nodes: UiNode[] = shown.length === 0 ? [] : [{ type: "progress", kind: "steps", key, steps: shown }];
+	return [...nodes, ...omittedNodes(key, steps.length - shown.length, noun)];
 }
 
 /** One warning line, such as how a tool truncated its output. */

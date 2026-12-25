@@ -10,7 +10,7 @@ import {
 } from "../src/core/mcp/config.ts";
 import { McpMetadataCache } from "../src/core/mcp/metadata-cache.ts";
 import { McpServerSupervisor } from "../src/core/mcp/server-supervisor.ts";
-import type { McpClientConnection, McpLifecycle, McpRequestOptions } from "../src/core/mcp/types.ts";
+import type { McpClientConnection, McpClientFactory, McpLifecycle, McpRequestOptions } from "../src/core/mcp/types.ts";
 
 function createFixture(lifecycle: McpLifecycle = "lazy") {
 	vi.useFakeTimers();
@@ -39,7 +39,7 @@ function createFixture(lifecycle: McpLifecycle = "lazy") {
 	const close = vi.fn<McpClientConnection["close"]>(async () => undefined);
 	const connection: McpClientConnection = {
 		getServerVersion: () => ({ name: "fake", version: "1" }),
-		listTools: async (_params, options) => {
+		listTools: async (options) => {
 			await wait(options);
 			return { tools: [] };
 		},
@@ -65,13 +65,14 @@ function createFixture(lifecycle: McpLifecycle = "lazy") {
 		},
 		close,
 	};
+	const connect = vi.fn<McpClientFactory["connect"]>(async () => connection);
 	const supervisor = new McpServerSupervisor({
 		server: config.servers.fake,
 		settings: config.settings,
-		clientFactory: { connect: async () => connection },
+		clientFactory: { connect },
 		metadataCache: new McpMetadataCache({ agentDir: directory }),
 	});
-	return { directory, supervisor, connection, close, started, pending };
+	return { directory, supervisor, connection, connect, close, started, pending };
 }
 
 const fixtures: ReturnType<typeof createFixture>[] = [];
@@ -183,5 +184,65 @@ describe("MCP idle disconnects", () => {
 		expect(vi.getTimerCount()).toBe(0);
 		await vi.advanceTimersByTimeAsync(2_000);
 		expect(fixture.close).not.toHaveBeenCalled();
+	});
+});
+
+describe("MCP disconnects while a request waits", () => {
+	it.each(["fails", "answers late"] as const)(
+		"keeps the newer connection when the connect it replaced %s",
+		async (outcome) => {
+			const fixture = createFixture();
+			fixtures.push(fixture);
+			const { supervisor } = fixture;
+			const first = Promise.withResolvers<McpClientConnection>();
+			const firstClose = vi.fn<McpClientConnection["close"]>(async () => undefined);
+			fixture.connect.mockReturnValueOnce(first.promise);
+			const overtaken = supervisor.connect();
+			await supervisor.disconnect();
+			await supervisor.connect();
+			expect(supervisor.status).toBe("connected");
+			const stateChanged = vi.fn();
+			supervisor.setStateChangedListener(stateChanged);
+
+			const rejected = expect(overtaken).rejects.toThrow(
+				outcome === "fails" ? "connect failed" : "MCP connection cancelled: fake",
+			);
+			if (outcome === "fails") first.reject(new Error("connect failed"));
+			else first.resolve({ ...fixture.connection, close: firstClose });
+			await rejected;
+
+			expect(firstClose).toHaveBeenCalledTimes(outcome === "fails" ? 0 : 1);
+			expect(supervisor.status).toBe("connected");
+			expect(stateChanged).not.toHaveBeenCalled();
+			expect(supervisor.lastError).toBeUndefined();
+			expect(supervisor.isConnected).toBe(true);
+			expect(fixture.close).not.toHaveBeenCalled();
+			await supervisor.disconnect();
+			expect(fixture.close).toHaveBeenCalledTimes(1);
+			expect(fixture.connect).toHaveBeenCalledTimes(2);
+		},
+	);
+
+	it("reports no error for a tool listing that a disconnect ended", async () => {
+		const fixture = createFixture();
+		fixtures.push(fixture);
+		fixture.close.mockImplementation(async () => fixture.pending.reject(new Error("Connection closed")));
+		const rejected = expect(fixture.supervisor.refreshMetadata()).rejects.toThrow("Connection closed");
+		await fixture.started.promise;
+		await fixture.supervisor.disconnect();
+		await rejected;
+		expect(fixture.supervisor.status).toBe("disconnected");
+		expect(fixture.supervisor.lastError).toBeUndefined();
+	});
+
+	it("reports the error of a tool listing that failed by itself", async () => {
+		const fixture = createFixture();
+		fixtures.push(fixture);
+		const rejected = expect(fixture.supervisor.refreshMetadata()).rejects.toThrow("listing failed");
+		await fixture.started.promise;
+		fixture.pending.reject(new Error("listing failed"));
+		await rejected;
+		expect(fixture.supervisor.status).toBe("error");
+		expect(fixture.supervisor.lastError).toBe("listing failed");
 	});
 });

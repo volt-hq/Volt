@@ -51,7 +51,14 @@ import type { ExtensionRegistry } from "./extensions/registry.ts";
 import type { ExtensionServicesLimits } from "./extensions/services-types.ts";
 import { GitContextProvider } from "./git-context-provider.ts";
 import type { GitContextProviderFactory } from "./git-context-provider-pool.ts";
-import { formatGoalEnd, GOAL_CUSTOM_TYPE, type GoalGap, type GoalState, type GoalUpdate } from "./goal.ts";
+import {
+	createGoalMessage,
+	formatGoalEnd,
+	GOAL_CUSTOM_TYPE,
+	type GoalGap,
+	type GoalState,
+	type GoalUpdate,
+} from "./goal.ts";
 import { checkGoal, GOAL_CHECK_TOOL_NAMES, type GoalCheck, goalCommands } from "./goal-check.ts";
 import { ClientScope } from "./host/client-scope.ts";
 import { LiveState } from "./host/live-state.ts";
@@ -1335,12 +1342,12 @@ export class AgentSession {
 			this._goal.reopen(goal.id);
 			return;
 		}
-		await this._planning.stopGoal();
-		await this._sessionWriter.appendCustomMessageEntry(
-			GOAL_CUSTOM_TYPE,
+		const { goal: stopped } = await this._planning.stopGoal();
+		const { customType, content, display, details } = createGoalMessage(
 			formatGoalEnd("The goal is stopped here, because this conversation is a copy of another one."),
-			true,
+			stopped,
 		);
+		await this._sessionWriter.appendCustomMessageEntry(customType, content, display, details);
 	}
 
 	/**
@@ -1875,6 +1882,14 @@ export class AgentSession {
 	appendSystemPromptContext(context: string): void {
 		this._assertActive();
 		this._tools.appendSystemPromptContext(context);
+	}
+
+	/**
+	 * Hold this session to a subagent's limits, whatever its factory passed on.
+	 * The host calls it on a conversation it opens as a subagent, before the first turn.
+	 */
+	markSubagent(): void {
+		this._tools.markSubagent();
 	}
 
 	/** Current retry attempt (0 if not retrying) */

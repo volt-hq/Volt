@@ -41,6 +41,7 @@ export {
 	completeMcpOAuthBrowserAuth,
 	type McpOAuthBrowserCompleteResult,
 	type McpOAuthBrowserStartResult,
+	type McpOAuthCallback,
 	type McpOAuthDevicePollResult,
 	type McpOAuthDeviceStartResult,
 	pollMcpOAuthDeviceAuth,

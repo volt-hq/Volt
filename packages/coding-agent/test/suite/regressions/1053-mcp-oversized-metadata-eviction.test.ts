@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Tool as SdkTool } from "@modelcontextprotocol/sdk/types.js";
+import type { Tool as SdkTool } from "@modelcontextprotocol/client";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	createEmptyMcpMergedConfig,

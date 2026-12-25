@@ -9,6 +9,7 @@ import { VOLTD_EXIT_STARTUP_CONTENDED } from "../../../src/daemon/main.ts";
 import { getDaemonPaths } from "../../../src/daemon/paths.ts";
 import { verifyPidfileProcess, verifyVoltdProcessIdentity } from "../../../src/daemon/process-identity.ts";
 import { type EnsureDaemonResult, ensureDaemonRunning, spawnDetachedDaemon } from "../../../src/daemon/spawn.ts";
+import type { startWindowsDaemon } from "../../../src/daemon/windows-daemon-start.ts";
 import { DaemonConnector } from "../../../src/modes/interactive/daemon-connector.ts";
 import { createHarness, type Harness } from "../harness.ts";
 
@@ -29,6 +30,14 @@ vi.mock("../../../src/daemon/process-identity.ts", async (importOriginal) => ({
 	}>()),
 	verifyPidfileProcess: vi.fn(),
 	verifyVoltdProcessIdentity: vi.fn(),
+}));
+
+// Without PowerShell, Windows starts the daemon as every other system does.
+vi.mock("../../../src/daemon/windows-daemon-start.ts", async (importOriginal) => ({
+	...(await importOriginal<{ startWindowsDaemon: typeof startWindowsDaemon }>()),
+	startWindowsDaemon: async () => {
+		throw new Error("no PowerShell today");
+	},
 }));
 
 class DaemonChild extends childProcess.ChildProcess {

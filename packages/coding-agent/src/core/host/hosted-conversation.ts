@@ -183,6 +183,8 @@ export class HostedConversation {
 		this.lifetime = options.lifetime;
 		this.openedAs = options.openedAs;
 		this.localOnly = options.localOnly === true;
+		// The factory may not have passed the context on, so the session learns it here, before its first turn.
+		if (options.subagentContext) this.session.markSubagent();
 		this.liveFeed = feedLiveState(this.session);
 		void this.session.lost.then((error) => {
 			if (this.closePromise) return;

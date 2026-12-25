@@ -93,9 +93,6 @@
 		"@mistralai/mistralai": {
 			"zod": "4.6.7"
 		},
-		"@modelcontextprotocol/sdk": {
-			"zod": "4.6.7"
-		},
 		"rimraf": "6.1.2",
 		"gaxios": {
 			"rimraf": "6.1.2"

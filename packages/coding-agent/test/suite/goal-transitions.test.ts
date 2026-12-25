@@ -664,13 +664,13 @@ describe("goals in the model's context", () => {
 		}
 	}
 
-	/** The text of the goal messages the user sees. */
+	/** The goal messages the user sees: their text, and the state their card shows. */
 	const goalNotices = (session: AgentSession) =>
 		session.sessionManager
 			.getEntries()
 			.flatMap((entry) =>
 				entry.type === "custom_message" && entry.customType === GOAL_CUSTOM_TYPE && entry.display
-					? [getMessageText(entry)]
+					? [{ text: getMessageText(entry), details: entry.details }]
 					: [],
 			);
 
@@ -690,7 +690,7 @@ describe("goals in the model's context", () => {
 		const entries = await withSession(provider, ref, (session) => {
 			expect(session.planningState.goal).toMatchObject({ status, items: ITEMS });
 			expect(checkpoints(session)).toHaveLength(1);
-			expect(goalNotices(session)).toEqual(notices);
+			expect(goalNotices(session)).toEqual(notices.map((text) => ({ text, details: session.planningState })));
 			return session.sessionManager.getEntries();
 		});
 		await withSession(provider, ref, async (session) => {
@@ -707,7 +707,7 @@ describe("goals in the model's context", () => {
 		const ref = await storeSession(fields);
 		const manager = await SessionManager.open(ref);
 		managers.push(manager);
-		await manager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT, false)]);
+		await manager.logWriter.queueHostMessages("steer", [createGoalMessage(GOAL_CONTINUE_TEXT)]);
 		await manager.closePersistence();
 		await withSession(provider, ref, async (session) => {
 			await session.resumeRecoveredClientInputs();

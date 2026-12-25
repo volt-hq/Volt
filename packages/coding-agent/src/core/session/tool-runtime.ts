@@ -267,6 +267,8 @@ export class SessionToolRuntime {
 	/** Where edit/write checks that outlive the inline wait report. */
 	private readonly deferredDiagnostics: SessionDeferredLspDiagnostics;
 	private subagentToolManager?: SubagentToolManager;
+	/** Whether the session is a subagent: its own manager says so, or the host that opened it (`markSubagent`). */
+	private isSubagent: boolean;
 	private mcpManager?: McpManager;
 	private unsubscribeMcpManager?: () => void;
 	private readonly mcpAuthRequests: McpAuthRequests;
@@ -310,6 +312,7 @@ export class SessionToolRuntime {
 		this.baseToolsOverride = options.baseToolsOverride;
 		this.lspServerPool = options.lspServerPool;
 		this.subagentToolManager = options.subagentToolManager;
+		this.isSubagent = options.subagentToolManager?.isSubagentRuntime?.() === true;
 		this.mcpManager = options.mcpManager;
 		this.mcpManagerFactory = options.mcpManagerFactory;
 		this.mcpAuthRequests = new McpAuthRequests(host.liveState);
@@ -319,9 +322,15 @@ export class SessionToolRuntime {
 			isDisposed: () => host.isDisposed(),
 			inlineMs: () => this.lspInlineDiagnosticsMs,
 			// A subagent's result is read once it is idle: a later turn would run unsupervised.
-			wakes: () => this.subagentToolManager?.isSubagentRuntime?.() !== true,
+			wakes: () => !this.isSubagent,
 		});
 		host.liveState.subscribeClients(() => this.liveClientsChanged());
+	}
+
+	/** Hold the session to a subagent's limits, and drop the tools a subagent is not offered. */
+	markSubagent(): void {
+		this.isSubagent = true;
+		this.syncPlanningRuntime();
 	}
 
 	/** request_user_input is offered only while an attached client answers its questions (`user_input`). */
@@ -617,13 +626,12 @@ export class SessionToolRuntime {
 
 	private isToolAvailableToCurrentModel(name: string): boolean {
 		const isBuiltin = this.toolDefinitions.get(name)?.sourceInfo.source === "builtin";
-		const isSubagent = this.subagentToolManager?.isSubagentRuntime?.() === true;
 		if (name === "request_user_input" && isBuiltin) {
 			// Offered while an attached client answers its questions, whatever mode the session was bound in.
-			return this.host.liveState.accepts("user_input") && !isSubagent;
+			return this.host.liveState.accepts("user_input") && !this.isSubagent;
 		}
 		// A child's images stay in its own conversation: its parent gets only the final text.
-		if (name === "display_image" && isBuiltin && isSubagent) return false;
+		if (name === "display_image" && isBuiltin && this.isSubagent) return false;
 		return name !== "image_gen" || isCodexImageGenerationModel(this.host.model());
 	}
 
@@ -750,8 +758,7 @@ export class SessionToolRuntime {
 
 	/** Only the wire catalog spans modes. Never pass it to setTools or dispatch. */
 	providerCatalog() {
-		if (!this.planningRuntimeInitialized || this.baseToolsOverride || this.subagentToolManager?.isSubagentRuntime?.())
-			return undefined;
+		if (!this.planningRuntimeInitialized || this.baseToolsOverride || this.isSubagent) return undefined;
 		const selections: Record<ProviderMode, string[]> = {
 			build: this.modeToolNames("build"),
 			plan: this.modeToolNames("plan"),
@@ -1074,7 +1081,7 @@ export class SessionToolRuntime {
 		// A delegated task is persisted as a user-role message so it can start the
 		// child turn, but its author is the parent model. It must not grant the
 		// child permission to fetch model-constructed URLs.
-		const trustUserMessageUrls = this.subagentToolManager?.isSubagentRuntime?.() !== true;
+		const trustUserMessageUrls = !this.isSubagent;
 		for (const entry of this.host.sessionManager.getBranch()) {
 			if (entry.type !== "message") {
 				continue;

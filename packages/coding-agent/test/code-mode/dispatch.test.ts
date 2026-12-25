@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentTool, AgentToolResult } from "@hansjm10/volt-agent-core";
 import type { ImageContent, JsonObject, JsonValue, TextContent } from "@hansjm10/volt-ai";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { CallToolResult } from "@modelcontextprotocol/client";
 import { Type } from "typebox";
 import { afterAll, describe, expect, it } from "vitest";
 import type { CodeModeBindingSpec } from "../../src/core/code-mode/bindings.ts";

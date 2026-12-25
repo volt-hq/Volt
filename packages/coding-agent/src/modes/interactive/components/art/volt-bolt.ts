@@ -169,7 +169,7 @@ function distanceToSegment(px: number, py: number, ax: number, ay: number, bx: n
 	return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
 
-function distanceToPolygon(points: readonly Point[], x: number, y: number): number {
+export function distanceToPolygon(points: readonly Point[], x: number, y: number): number {
 	if (isInsidePolygon(points, x, y)) return 0;
 	let minDist = Infinity;
 	for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
