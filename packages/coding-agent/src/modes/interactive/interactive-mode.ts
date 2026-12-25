@@ -235,7 +235,13 @@ import { TrustSelectorComponent } from "./components/trust-selector.ts";
 import { promptUserInput, type UserInputDialogFactory } from "./components/user-input-dialog.ts";
 import { UserMessageSelectorComponent } from "./components/user-message-selector.ts";
 import { VoltAnnouncementComponent } from "./components/volt-announcement.ts";
-import { semanticWorkGroups, WorkInspector, type WorkItemView } from "./components/work-inspector.ts";
+import {
+	semanticWorkGroups,
+	WorkInspector,
+	type WorkItemView,
+	workStateLabel,
+	workToCancel,
+} from "./components/work-inspector.ts";
 import { queuedWorkNoticeLine, workOutcomeLine } from "./components/work-notice.ts";
 import { WorkStatus, WorkTabStatus } from "./components/work-status.ts";
 import { MAIN_WORK_TAB, WorkTabStrip } from "./components/work-tab-strip.ts";
@@ -684,22 +690,29 @@ export class InteractiveMode {
 	private workInspector: WorkInspector | undefined;
 	private workOverlay: OverlayHandle | undefined;
 	private dismissWorkInspector: (() => void) | undefined;
-	/** Fullscreen's tabs of open work, above the editor. */
+	/** Fullscreen's tabs of open and unread work, above the editor. */
 	private readonly workTabStrip = new WorkTabStrip({
 		source: () => this.work,
 		activeTab: () => this.workTab?.workId ?? MAIN_WORK_TAB,
+		callReturned: (item) => this.work.callReturned(item),
 		requestRender: () => this.ui.requestRender(),
 		onSelect: (tabId) => this.selectWorkTab(tabId),
+		onDismiss: () => this.pruneWorkTabs(),
 		onOpenInspector: () => this.showWorkInspector(),
 	});
 	/** The work tab shown in place of the transcript, with its bar in place of the editor; undefined on `Main`. */
 	private workTab: WorkTabView | undefined;
 	/** The tabs visited since their pills showed, by work id: a tab returned to shows where it was scrolled to. */
 	private readonly workTabViews = new Map<string, WorkTabView>();
-	private readonly workTabBar = new WorkTabBar(
-		() => this.workTab && this.workPill(this.workTab.workId),
-		() => this.showMainTab(),
-	);
+	private readonly workTabBar = new WorkTabBar({
+		pill: () => this.workTab && this.workPill(this.workTab.workId),
+		following: () => this.workTab?.list.isFollowingEnd === true,
+		cancelId: () => this.workTabCancelId(),
+		onClose: () => this.showMainTab(),
+		onCancel: (workId) => this.cancelWorkInTab(workId),
+		onDetail: () => this.showWorkInspector(this.workTab?.workId),
+		onToggleFollow: () => this.workTab?.toggleFollow(),
+	});
 	private unsubscribeWorkSource: (() => void) | undefined;
 
 	// Tool output expansion state
@@ -5863,6 +5876,7 @@ export class InteractiveMode {
 		}
 		shown?.hide();
 		this.workTab = view;
+		this.workTabBar.reset();
 		fillSlot(this.fullscreenFlexibleSlot, view);
 		view.show();
 		this.pruneWorkTabs();
@@ -5880,6 +5894,7 @@ export class InteractiveMode {
 		if (shown === undefined) return;
 		shown.hide();
 		this.workTab = undefined;
+		this.workTabBar.reset();
 		fillSlot(this.fullscreenFlexibleSlot, this.fullscreenTranscript);
 		this.editorContainer.clear();
 		this.editorContainer.addChild(this.editor as Component);
@@ -5890,13 +5905,30 @@ export class InteractiveMode {
 		this.ui.requestRender();
 	}
 
+	/** The id of what a cancel in the shown tab cancels; undefined when it is being cancelled or cannot be. */
+	private workTabCancelId(): string | undefined {
+		const target = this.workTab && workToCancel(this.work.items(), this.workTab.workId);
+		return target?.actions.cancel && workStateLabel(target) !== "cancelling" ? target.item.workId : undefined;
+	}
+
+	private cancelWorkInTab(workId: string): void {
+		void this.work.cancel(workId).catch((error: unknown) => {
+			const reason =
+				error instanceof Error && error.message ? error.message : "This work can no longer be cancelled";
+			// The transcript, which shows errors otherwise, is not in view.
+			if (this.renderer instanceof TuiAltScreen) this.renderer.flash(reason, 3000);
+		});
+	}
+
 	/**
 	 * The work changed: a tab opened on a job moves on to the first subagent the job started, and one whose work the
-	 * client no longer holds gives way to `Main`.
+	 * client no longer holds gives way to `Main`. In fullscreen the strip reads every change, also while something
+	 * covers it: only a subagent it saw open is unread once it ended.
 	 */
 	private syncWorkTabs(): void {
 		// Between two snapshots the client holds nothing.
-		if (this.workTabViews.size === 0 || this.store.state === emptyClientState()) return;
+		if (this.store.state === emptyClientState()) return;
+		if (this.workTabViews.size === 0 && this.ui.mode !== "fullscreen") return;
 		const shown = this.workTab?.workId;
 		if (shown !== undefined) {
 			const started = semanticWorkGroups(this.work.items()).find(({ job }) => job?.item.workId === shown)
@@ -5909,7 +5941,6 @@ export class InteractiveMode {
 
 	/** Forget the visited tabs whose pill is gone. */
 	private pruneWorkTabs(): void {
-		if (this.workTabViews.size === 0) return;
 		const pills = new Set(this.workTabStrip.works().map((view) => view.item.workId));
 		for (const [workId, view] of this.workTabViews) {
 			if (pills.has(workId)) continue;
@@ -5918,11 +5949,12 @@ export class InteractiveMode {
 		}
 	}
 
-	/** Show `Main` and forget every visited tab: another log shows, or the TUI stops. */
+	/** Show `Main` and forget every visited tab and what is unread: another log shows, or the TUI stops. */
 	private closeWorkTabs(): void {
 		this.showMainTab();
 		for (const view of this.workTabViews.values()) view.dispose();
 		this.workTabViews.clear();
+		this.workTabStrip.forget();
 	}
 
 	/** Show the work inspector over the conversation, or focus it when it shows; `workId` selects an item. */
@@ -7907,6 +7939,9 @@ export class InteractiveMode {
 		const pasteImage = this.getAppKeyDisplay("app.clipboard.pasteImage");
 		const nextWorkTab = this.getAppKeyDisplay("app.work.tab.next");
 		const openWork = this.getAppKeyDisplay("app.work.open");
+		const cancelWorkTab = this.getAppKeyDisplay("app.work.tab.cancel");
+		const showWorkTabDetail = this.getAppKeyDisplay("app.work.tab.detail");
+		const followWorkTab = this.getAppKeyDisplay("app.work.tab.follow");
 		const focusPanels = this.getEditorKeyDisplay("tui.focus.next");
 
 		const sections: HotkeySection[] = [
@@ -7979,6 +8014,10 @@ export class InteractiveMode {
 					{ key: dequeue, action: "Restore queued messages" },
 					{ key: pasteImage, action: "Paste image from clipboard" },
 					{ key: `${openWork} / /work`, action: "Inspect work without interrupting it" },
+					{ key: cancelWorkTab, action: "In a work tab: cancel its work, after confirmation" },
+					{ key: showWorkTabDetail, action: "In a work tab: show its details in the work inspector" },
+					{ key: followWorkTab, action: "In a work tab: pause or follow the latest text" },
+					{ key: "× / middle click", action: "Dismiss a finished subagent's tab" },
 					{ key: `${focusPanels} (empty editor)`, action: "Focus extension panel actions" },
 					{ key: "/", action: "Slash commands" },
 					{ key: "!", action: "Run bash command" },

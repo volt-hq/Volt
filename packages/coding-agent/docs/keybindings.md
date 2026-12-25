@@ -161,13 +161,16 @@ Use `F12` or `/debug` to capture diagnostics while a response or tool is active.
 
 ### Work
 
-In fullscreen mode, open work shows as tabs above the editor, and Alt+J goes from tab to tab: `Main`, each open subagent, job, or other work item, then `Main` again. A tab shows a subagent's transcript or the newest output of other work, read-only: Page Up, Page Down, Home, End, the mouse wheel, search, and selection work as in the transcript, Escape or Ctrl+C (`tui.select.cancel`) goes back to `Main` without stopping anything, and typed text is ignored.
+In fullscreen mode, open work shows as tabs above the editor, and Alt+J goes from tab to tab: `Main`, each open subagent, job, or other work item and each subagent that ended unseen, then `Main` again. A tab shows a subagent's transcript or the newest output of other work, read-only: Page Up, Page Down, Home, End, the mouse wheel, search, and selection work as in the transcript, Escape or Ctrl+C (`tui.select.cancel`) goes back to `Main` without stopping anything, and other typed text is ignored. In a tab, F holds the view or follows the latest text again, D opens the work in the inspector, and C cancels it: Enter (`tui.select.confirm`) confirms, and Escape (`tui.select.cancel`), or anything else you type, keeps the work and the tab. These are the letters alone, without Shift.
 
-`/work` or Alt+Shift+J opens the work inspector, in both modes. So does Alt+J where it has no tab to go to: in regular mode, while no work is open, and while a dialog shows. The inspector lists the conversation's work (background jobs, subagents, reviews, host actions, extension work), also while the model is waiting. Arrow keys select an item; Enter shows its details, and in the details opens the conversation the work runs in or produced (read-only for a subagent). Arrow keys and PageUp/PageDown scroll output or a conversation; End resumes following. Escape goes back or closes the inspector without cancelling work. Cancel and resume show only when the item's kind allows them.
+`/work` or Alt+Shift+J opens the work inspector, in both modes. So does Alt+J where it has no tab to go to: in regular mode, while no work has a tab, and while a dialog shows. The inspector lists the conversation's work (background jobs, subagents, reviews, host actions, extension work), also while the model is waiting. Arrow keys select an item; Enter shows its details, and in the details opens the conversation the work runs in or produced (read-only for a subagent). Arrow keys and PageUp/PageDown scroll output or a conversation; End resumes following. Escape goes back or closes the inspector without cancelling work. Cancel and resume show only when the item's kind allows them.
 
 | Keybinding id | Default | Description |
 |--------|---------|-------------|
 | `app.work.tab.next` | `alt+j` | Switch to the next work tab in fullscreen mode |
+| `app.work.tab.follow` | `f` | Hold the view of a work tab, or follow its latest text again |
+| `app.work.tab.cancel` | `c` | Cancel the work of a work tab, after confirmation |
+| `app.work.tab.detail` | `d` | Open the work of a work tab in the inspector |
 | `app.work.open` | `alt+j`, `alt+shift+j` | Open or close the work inspector |
 | `app.work.cancel` | `ctrl+k` | Cancel the selected work, after confirmation |
 | `app.work.resume` | `ctrl+r` | Resume the selected work suspended since a restart |

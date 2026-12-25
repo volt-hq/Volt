@@ -19,6 +19,8 @@ import {
 	createRenderFrame,
 	type Focusable,
 	getKeybindings,
+	isKeyRepeat,
+	type Keybinding,
 	type RenderFrame,
 	type ScrollViewScrollbar,
 	truncateToWidth,
@@ -149,6 +151,12 @@ export class WorkTabView extends VStack {
 	dispose(): void {
 		this.hide();
 		this.list.dispose();
+	}
+
+	/** Hold the lines in view while the list follows its end; else follow it again. */
+	toggleFollow(): void {
+		if (this.list.isFollowingEnd) this.list.scrollTo(this.list.scrollTop, { disableFollow: true });
+		else this.list.scrollToEnd();
 	}
 
 	/** The client is connected again after a loss, which ended what it observed: open the conversation again. */
@@ -290,31 +298,86 @@ export class WorkTabView extends VStack {
 	}
 }
 
-/** The dim bar in the editor's place while a tab shows. It takes the keyboard: cancel goes back, the rest is ignored. */
+export interface WorkTabBarOptions {
+	/** The work of the tab that shows, as its pill shows it. */
+	readonly pill: () => WorkItemView | undefined;
+	/** Whether the tab follows its latest text. */
+	readonly following: () => boolean;
+	/** The id of the work a cancel in the tab cancels; undefined while there is none to cancel. */
+	readonly cancelId: () => string | undefined;
+	readonly onClose: () => void;
+	/** The cancel of `workId` was confirmed. */
+	readonly onCancel: (workId: string) => void;
+	readonly onDetail: () => void;
+	readonly onToggleFollow: () => void;
+}
+
+/**
+ * The dim bar in the editor's place while a tab shows. It takes the keyboard: its keys act on the tab, cancel goes
+ * back, and the rest is ignored. The key that cancels the work asks in the bar first: the next key answers and does
+ * nothing else, and only confirm cancels.
+ */
 export class WorkTabBar implements Component, Focusable {
 	focused = false;
-	private readonly pill: () => WorkItemView | undefined;
-	private readonly onClose: () => void;
+	private readonly options: WorkTabBarOptions;
+	/** The id of the work whose cancel the bar asks to confirm. */
+	private asked: string | undefined;
 
-	constructor(pill: () => WorkItemView | undefined, onClose: () => void) {
-		this.pill = pill;
-		this.onClose = onClose;
+	constructor(options: WorkTabBarOptions) {
+		this.options = options;
 	}
 
 	invalidate(): void {}
 
+	/** Another tab shows: the question was about the one before. */
+	reset(): void {
+		this.asked = undefined;
+	}
+
+	/** The work the bar asks about, while that is still what a cancel cancels. */
+	private question(): string | undefined {
+		if (this.asked !== this.options.cancelId()) this.asked = undefined;
+		return this.asked;
+	}
+
 	handleInput(data: string): void {
-		if (getKeybindings().matches(data, "tui.select.cancel")) this.onClose();
+		// A key held down acts once, also when its press closed what showed above the bar.
+		if (isKeyRepeat(data)) return;
+		const keys = getKeybindings();
+		const asked = this.question();
+		if (asked !== undefined) {
+			// Any other key keeps the work: text typed here by mistake often ends in the key that confirms.
+			this.asked = undefined;
+			if (keys.matches(data, "tui.select.confirm")) this.options.onCancel(asked);
+		} else if (keys.matches(data, "tui.select.cancel")) this.options.onClose();
+		else if (keys.matches(data, "app.work.tab.cancel")) this.asked = this.options.cancelId();
+		else if (keys.matches(data, "app.work.tab.detail")) this.options.onDetail();
+		else if (keys.matches(data, "app.work.tab.follow")) this.options.onToggleFollow();
 	}
 
 	render(width: number): RenderFrame {
-		const back = primaryKeyText("tui.select.cancel", { capitalize: true }).replace(/^Escape$/, "Esc");
-		const next = primaryKeyText("app.work.tab.next", { capitalize: true });
+		const hint = (keybinding: Keybinding, description: string): string[] => {
+			const key = primaryKeyText(keybinding, { capitalize: true }).replace(/^Escape$/, "Esc");
+			return key ? [`${key} ${description}`] : [];
+		};
+		const line = (parts: readonly string[]): string => parts.join(" · ");
+		if (this.question() !== undefined) {
+			const answers = [...hint("tui.select.confirm", "confirm"), ...hint("tui.select.cancel", "keep")];
+			const question = `Cancel this work? ${line(answers)}`;
+			return createRenderFrame([truncateToWidth(theme.fg("warning", question), Math.max(1, width))]);
+		}
+		const back = hint("tui.select.cancel", "back to Main");
 		const parts = [
-			`Viewing ${workNoun(this.pill()?.item.kind ?? "")} (read-only)`,
-			...(back ? [`${back} back to Main`] : []),
-			...(next ? [`${next} next tab`] : []),
+			`Viewing ${workNoun(this.options.pill()?.item.kind ?? "")} (read-only)`,
+			...back,
+			...(this.options.cancelId() === undefined ? [] : hint("app.work.tab.cancel", "cancel")),
+			...hint("app.work.tab.detail", "detail"),
+			...hint("app.work.tab.follow", this.options.following() ? "pause" : "follow"),
+			...hint("app.work.tab.next", "next tab"),
 		];
-		return createRenderFrame([truncateToWidth(theme.fg("dim", parts.join(" · ")), Math.max(1, width))]);
+		// The hints give way from the right, then what the tab shows; the way back stays.
+		while (parts.length > 1 + back.length && visibleWidth(line(parts)) > width) parts.pop();
+		if (back.length > 0 && visibleWidth(line(parts)) > width) parts.shift();
+		return createRenderFrame([truncateToWidth(theme.fg("dim", line(parts)), Math.max(1, width))]);
 	}
 }

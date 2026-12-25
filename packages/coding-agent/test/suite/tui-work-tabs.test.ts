@@ -1,8 +1,10 @@
 /**
- * Fullscreen's work tabs over a conversation with real background subagents
- * (#1755): choosing a tab shows the subagent's live transcript in place of
- * the conversation and a read-only bar in place of the editor, whatever
- * closes it brings both back, and the TUI observes only what the tab shows.
+ * Fullscreen's work tabs over a conversation with real subagents (#1755):
+ * choosing a tab shows the subagent's live transcript in place of the
+ * conversation and a read-only bar in place of the editor, whatever closes it
+ * brings both back, and the TUI observes only what the tab shows. The bar's
+ * keys act on the tab, and a subagent that ended behind another tab keeps its
+ * pill until it was seen (#1756).
  */
 
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall, type JsonObject } from "@hansjm10/volt-ai";
@@ -42,8 +44,10 @@ const ESCAPE = "\x1b";
 const ENTER = "\r";
 const CTRL_C = "\x03";
 const PAGE_UP = "\x1b[5~";
+const PAGE_DOWN = "\x1b[6~";
 const ALT_J = "\x1bj";
 const ALT_SHIFT_J = "\x1bJ";
+const ALT_O = "\x1bo";
 const ALT_P = "\x1bp";
 const EDITOR = "ASK VOLT";
 const BAR = "Viewing subagent (read-only) · Esc back to Main · ";
@@ -64,8 +68,15 @@ interface Started {
 	readonly session: AgentSession;
 }
 
-async function start(options: TuiHarnessOptions & { columns?: number; keepsOpen?: boolean } = {}): Promise<Started> {
-	const { columns, keepsOpen, ...harnessOptions } = options;
+interface StartOptions extends TuiHarnessOptions {
+	columns?: number;
+	keepsOpen?: boolean;
+	/** What happens in the conversation before the TUI starts on it. */
+	before?: (conversation: Pick<Started, "harness" | "session">) => Promise<void>;
+}
+
+async function start(options: StartOptions = {}): Promise<Started> {
+	const { columns, keepsOpen, before, ...harnessOptions } = options;
 	const harness = await createTuiHarness({
 		globalSettings: SETTINGS,
 		subagents: [scout()],
@@ -73,21 +84,33 @@ async function start(options: TuiHarnessOptions & { columns?: number; keepsOpen?
 		...harnessOptions,
 	});
 	harnesses.push(harness);
+	await before?.({ harness, session: harness.startup.session });
 	const connector = new ResumingConnector(harness.connector, { keepsOpen: keepsOpen === true });
 	const tui = await harness.startMode({ tuiMode: "fullscreen", columns: columns ?? 110, rows: 30, connector });
 	const access = tui.mode as unknown as ModeAccess;
 	return { harness, connector, tui, access, editor: access.editor, session: harness.startup.session };
 }
 
-/** A conversation whose model started a held background subagent for each of `tasks`, in one call. */
-async function delegate(started: Started, tasks: readonly string[], description = "Look around") {
+/**
+ * A conversation whose model started a held subagent for each of `tasks`, in one call: in the background, or, with
+ * `foreground`, in a turn that waits for them and whose end is `run`.
+ */
+async function delegate<T extends Pick<Started, "harness" | "session">>(
+	started: T,
+	tasks: readonly string[],
+	{ foreground = false } = {},
+) {
 	const children = heldChildren(tasks);
-	const call: JsonObject =
-		tasks.length === 1
-			? { agent: "scout", task: tasks[0]!, description }
-			: { tasks: tasks.map((task) => ({ agent: "scout", task })), description };
+	const call: JsonObject = {
+		...(tasks.length === 1
+			? { agent: "scout", task: tasks[0]! }
+			: { tasks: tasks.map((task) => ({ agent: "scout", task })) }),
+		description: "Look around",
+		background: !foreground,
+	};
 	started.harness.faux.setResponses(Array.from({ length: 40 }, () => delegating(call, children)));
-	await started.session.prompt("Delegate it");
+	const run = started.session.prompt("Delegate it");
+	if (!foreground) await run;
 	/** Answer the parent's requests with `steps` from now on, and the children's as before. */
 	const answerParent = (...steps: FauxResponseFactory[]): void => {
 		const pending = [...steps];
@@ -103,10 +126,14 @@ async function delegate(started: Started, tasks: readonly string[], description 
 			),
 		);
 	};
-	return { ...started, children, answerParent };
+	/** What the conversation recorded of the subagent of `task`. */
+	const subagent = (task: string) =>
+		started.session.work.list().find((record) => record.kind === "subagent" && record.title.includes(task));
+	const job = () => started.session.work.list().find((record) => record.kind === "job");
+	return { ...started, children, answerParent, run, subagent, job };
 }
 
-async function delegated(tasks: readonly string[], options: Parameters<typeof start>[0] = {}) {
+async function delegated(tasks: readonly string[], options: StartOptions = {}) {
 	return delegate(await start(options), tasks);
 }
 
@@ -140,15 +167,29 @@ async function waitForScreenWithout(tui: TuiModeFixture, ...texts: string[]): Pr
 	return shown;
 }
 
-/** Press and release the left button on `text` in the row of tabs. */
-async function click(tui: TuiModeFixture, text: string): Promise<void> {
+/** Press and release a button of the mouse on the start of `text` in the row of tabs. */
+async function click(tui: TuiModeFixture, text: string, button: "left" | "middle" = "left"): Promise<void> {
 	const rows = (await renderedScreen(tui)).split("\n");
 	const y = rows.findIndex((row) => row.startsWith("[ Main ]"));
 	const index = rows[y]?.indexOf(text) ?? -1;
 	if (index === -1) throw new Error(`No tab ${text} in ${rows[y]}`);
 	const x = visibleWidth(rows[y]!.slice(0, index));
-	tui.terminal.sendInput(`\x1b[<0;${x + 1};${y + 1}M`);
-	tui.terminal.sendInput(`\x1b[<0;${x + 1};${y + 1}m`);
+	const code = button === "left" ? 0 : 1;
+	tui.terminal.sendInput(`\x1b[<${code};${x + 1};${y + 1}M`);
+	tui.terminal.sendInput(`\x1b[<${code};${x + 1};${y + 1}m`);
+}
+
+/** The pills in the row of tabs, without the time a subagent runs; undefined when there is no row. */
+async function pills(tui: TuiModeFixture): Promise<string[] | undefined> {
+	const row = (await renderedScreen(tui)).split("\n").find((line) => line.startsWith("[ Main ]"));
+	return row
+		?.match(/\[ [^\]]+ \]/g)
+		?.slice(1)
+		.map((pill) => pill.replace(/^\[ [⠀-⣿]+ |( \d+s)? \]$/g, ""));
+}
+
+async function waitForPills(tui: TuiModeFixture, expected: readonly string[] | undefined): Promise<void> {
+	await vi.waitFor(async () => expect(await pills(tui)).toEqual(expected), { timeout: 5_000 });
 }
 
 /** The conversation shows with the editor, which has the keyboard and nothing of a tab around it. */
@@ -230,7 +271,7 @@ describe("switching to a work tab", () => {
 				BAR,
 				"Look around · ⠊⠱ running · read-only · Following latest",
 			);
-			expect(tab).toMatch(/Esc back to Main · (?:Alt|Option)\+J next tab/);
+			expect(tab).toMatch(/Esc back to Main · c cancel · d detail · f pause · (?:Alt|Option)\+J next tab/);
 			expect(tab).not.toContain(EDITOR);
 			expect(tab).not.toContain("Delegate it");
 			expect(tab).not.toContain("Viewing Main conversation");
@@ -266,13 +307,27 @@ describe("switching to a work tab", () => {
 	);
 
 	it("ignores what is typed or pasted in a tab", async () => {
-		const started = await delegated(["inspect the login flow"]);
-		const { tui, editor } = started;
+		const task = "inspect the login flow";
+		const started = await delegated([task]);
+		const { tui, editor, children, subagent, job } = started;
 		await waitForScreen(tui, "[ Main ]");
 		tui.terminal.sendInput(ALT_J);
-		await waitForScreen(tui, BAR);
-		for (const data of ["typed", ENTER, "\x1b[200~pasted\x1b[201~"]) tui.terminal.sendInput(data);
-		expect(await renderedScreen(tui)).toContain(BAR);
+		const before = contentRows(await waitForScreen(tui, `${BAR}c cancel`, `› ${task}`), true);
+		// A terminal sends what is typed key by key: the first of these asks whether to cancel, the last would confirm.
+		const typed = [..."check it", ENTER];
+		for (const data of [...typed, "\x1b[200~pasted\x1b[201~", "\x1b[200~cdf\x1b[201~", "\x1b[200~c\x1b[201~"]) {
+			tui.terminal.sendInput(data);
+		}
+		const after = await renderedScreen(tui);
+		expect(after).toContain(`${BAR}c cancel`);
+		expect(after).toContain("Following latest");
+		expect(after).not.toContain("─ Work ");
+		expect(contentRows(after, true)).toEqual(before);
+		// The subagent goes on.
+		children.say(task, "The login flow has two callers.");
+		await waitForScreen(tui, "The login flow has two callers.", `${BAR}c cancel`);
+		expect(subagent(task)).toMatchObject({ state: "running" });
+		expect([subagent(task)?.outcome, job()?.outcome]).toEqual([undefined, undefined]);
 		tui.terminal.sendInput(ESCAPE);
 		await expectMain(started);
 		expect(editor.getText()).toBe("");
@@ -524,6 +579,263 @@ describe("what a work tab gives way to", () => {
 		const hotkeys = await waitForScreen(tui, "Next work tab in fullscreen");
 		expect(hotkeys).toMatch(/(?:Alt|Option)\+J +Next work tab in fullscreen/);
 		expect(hotkeys).toMatch(/(?:Alt|Option)\+J\/(?:Alt|Option)\+Shift\+J +Inspect work/);
+		// The keys of a tab are further down.
+		for (let page = 0; page < 5; page++) tui.terminal.sendInput(PAGE_DOWN);
+		const last = await waitForScreen(tui, "Dismiss a finished subagent's tab");
+		for (const row of [
+			/^ c +In a work tab: cancel its work, after confirmation/m,
+			/^ d +In a work tab: show its details in the work inspector/m,
+			/^ f +In a work tab: pause or follow the latest text/m,
+			/^ × \/ middle click +Dismiss a finished subagent's tab/m,
+		]) {
+			expect(last).toMatch(row);
+		}
+	});
+});
+
+describe("a subagent that ended", () => {
+	const ONE = "inspect one";
+	const TWO = "inspect two";
+	const THREE = "inspect three";
+	const running = (task: string) => `Subagent: scout: ${task}`;
+	const done = (task: string) => `Subagent: scout: ${task} · done ×`;
+
+	it("keeps its pill until its tab was shown, and the row goes with the last one", async () => {
+		const started = await delegated([ONE, TWO]);
+		const { tui, children } = started;
+		await waitForPills(tui, [running(ONE), running(TWO)]);
+		children.release(ONE);
+		await waitForPills(tui, [done(ONE), running(TWO)]);
+		expect(await renderedScreen(tui)).toContain(`[ ⢾⡷ ${done(ONE)} ]`);
+		expect(await renderedScreen(tui)).toContain("Viewing Main conversation · 2 subagents");
+
+		tui.terminal.sendInput(ALT_J);
+		await waitForScreen(tui, `Report of ${ONE}`, BAR);
+		expect(await pills(tui)).toEqual([`Subagent: scout: ${ONE} · done`, running(TWO)]);
+		tui.terminal.sendInput(ALT_J);
+		await waitForScreen(tui, `› ${TWO}`);
+		expect(await pills(tui)).toEqual([running(TWO)]);
+
+		children.release(TWO);
+		await waitForScreen(tui, `Report of ${TWO}`, "completed · read-only", BAR);
+		await waitForPills(tui, [`Subagent: scout: ${TWO} · done`]);
+		// There is nothing left to cancel, and the key does nothing.
+		expect(await renderedScreen(tui)).not.toContain("c cancel");
+		for (const key of ["c", ENTER]) tui.terminal.sendInput(key);
+		expect(await renderedScreen(tui)).toContain(`${BAR}d detail`);
+		tui.terminal.sendInput(ESCAPE);
+		await expectMain(started);
+		expect(await pills(tui)).toBeUndefined();
+	});
+
+	it("is dismissed with a click on its mark or a middle click, without a change of tab", async () => {
+		const started = await delegated([ONE, TWO, THREE], { columns: 170 });
+		const { tui, children } = started;
+		await waitForPills(tui, [running(ONE), running(TWO), running(THREE)]);
+		children.release(ONE);
+		await waitForPills(tui, [done(ONE), running(TWO), running(THREE)]);
+		await click(tui, "×");
+		await waitForPills(tui, [running(TWO), running(THREE)]);
+		await expectMain(started);
+
+		tui.terminal.sendInput(ALT_J);
+		await waitForScreen(tui, `› ${TWO}`, BAR);
+		children.release(THREE);
+		await waitForPills(tui, [running(TWO), done(THREE)]);
+		await click(tui, running(THREE), "middle");
+		await waitForPills(tui, [running(TWO)]);
+		await waitForScreen(tui, `› ${TWO}`, BAR);
+
+		tui.terminal.sendInput(ESCAPE);
+		await expectMain(started);
+		await click(tui, running(TWO), "middle");
+		expect(await pills(tui)).toEqual([running(TWO)]);
+		await expectMain(started);
+		children.release(TWO);
+		await waitForPills(tui, [done(TWO)]);
+		await click(tui, "×");
+		await waitForPills(tui, undefined);
+		await expectMain(started);
+		await expectTyping(started);
+	});
+
+	it("says that it failed until its tab was shown, and leaves at once when it was cancelled", async () => {
+		const started = await delegated([ONE, TWO, THREE], { columns: 170 });
+		const { tui, children, subagent } = started;
+		await waitForPills(tui, [running(ONE), running(TWO), running(THREE)]);
+		children.fail(ONE);
+		const failed = `${running(ONE)} · failed ×`;
+		await waitForPills(tui, [failed, running(TWO), running(THREE)]);
+		expect(await renderedScreen(tui)).toContain(`[ ⡱⢎ ${failed} ]`);
+		await tui.store.client.intent("cancel_work", { workId: subagent(TWO)!.workId });
+		await waitForPills(tui, [failed, running(THREE)]);
+		expect(subagent(TWO)?.outcome).toBe("cancelled");
+
+		await click(tui, "Subagent:");
+		await waitForScreen(tui, `› ${ONE}`, "⡱⢎ failed · read-only");
+		expect(await pills(tui)).toEqual([`${running(ONE)} · failed`, running(THREE)]);
+		tui.terminal.sendInput(ESCAPE);
+		await expectMain(started);
+		expect(await pills(tui)).toEqual([running(THREE)]);
+	});
+
+	it("keeps its pill while the call that waits for it runs, whose card then shows how each one ended", async () => {
+		const { tui, children, run, session } = await delegate(await start(), [ONE, TWO], { foreground: true });
+		await waitForPills(tui, [running(ONE), running(TWO)]);
+		children.release(ONE);
+		await waitForPills(tui, [done(ONE), running(TWO)]);
+		expect(session.isStreaming).toBe(true);
+		children.fail(TWO);
+		await run;
+		await waitForPills(tui, undefined);
+		await waitForScreen(tui, "The work runs in the background.", EDITOR);
+		tui.terminal.sendInput(ALT_O);
+		await waitForScreen(tui, "⢾⡷ scout · inspect one  done", "⡱⢎ scout · inspect two  failed");
+	});
+
+	it("is unread too when it started and ended behind a dialog that covers the tabs", async () => {
+		const started = await start();
+		const { tui, session } = started;
+		const approval = session.hostActions.run({ action: "test.action", title: "Approve the action?" }, async () => ({
+			outcome: "completed",
+		}));
+		await waitForScreen(tui, "Approve the action?");
+		const { children, subagent, job } = await delegate(started, [ONE]);
+		await vi.waitFor(() => expect(tui.store.state.work.get(subagent(ONE)!.workId)?.state).toBe("running"));
+		children.release(ONE);
+		await vi.waitFor(() => expect(job()?.outcome).toBe("completed"));
+		expect(await waitForScreen(tui, "Approve the action?")).not.toContain("[ Main ]");
+		tui.terminal.sendInput(ENTER);
+		await approval;
+		await waitForPills(tui, ["Subagent: Look around · done ×"]);
+	});
+
+	it("shows no pill once the TUI was in another conversation", async () => {
+		const started = await delegated([ONE], { whenUnattached: "close" });
+		const { harness, tui, children, session } = started;
+		await waitForPills(tui, ["Subagent: Look around"]);
+		children.release(ONE);
+		await waitForPills(tui, ["Subagent: Look around · done ×"]);
+		// The turn that hears of its end goes first: a client leaves no running conversation.
+		await vi.waitFor(() => {
+			expect(session.messages.map((message) => message.role)).toContain("custom");
+			expect(session.isStreaming).toBe(false);
+		});
+		const ref = await harness.storeSession("the other one");
+		expect(await tui.resume(ref)).toMatchObject({ cancelled: false });
+		await waitForScreen(tui, "the other one");
+		expect(await pills(tui)).toBeUndefined();
+		const back = session.sessionManager.getSessionRef()!;
+		await vi.waitFor(() => expect(harness.host.get(back.sessionId)).toBeUndefined());
+		expect(await tui.resume(back)).toMatchObject({ cancelled: false });
+		await waitForScreen(tui, "Delegate it");
+		expect(await pills(tui)).toBeUndefined();
+		await expectMain(started);
+	});
+
+	it("shows no pill in a TUI that starts after it ended", async () => {
+		const { tui } = await start({
+			before: async (conversation) => {
+				const { children, subagent, job } = await delegate(conversation, [ONE]);
+				await vi.waitFor(() => expect(subagent(ONE)).toBeDefined());
+				children.release(ONE);
+				await vi.waitFor(() => expect(job()?.outcome).toBe("completed"));
+			},
+		});
+		await waitForScreen(tui, "Delegate it", EDITOR);
+		expect(await pills(tui)).toBeUndefined();
+	});
+});
+
+describe("the keys of a work tab", () => {
+	const TASK = "inspect the login flow";
+	const QUESTION = "Cancel this work? Enter confirm · Esc keep";
+
+	/** A conversation with a held subagent for each of `tasks`, whose first tab shows. */
+	async function inTab(tasks: readonly string[] = [TASK]) {
+		const started = await delegated(tasks);
+		await waitForScreen(started.tui, "[ Main ]");
+		await vi.waitFor(() => expect(started.subagent(tasks[0]!)).toBeDefined());
+		started.tui.terminal.sendInput(ALT_J);
+		await waitForScreen(started.tui, `› ${tasks[0]}`, `${BAR}c cancel · d detail · f pause · `);
+		return started;
+	}
+
+	it("hold the view with f while output comes in, and follow it again with a second f", async () => {
+		const { tui, children } = await inTab();
+		children.say(TASK, LONG);
+		await waitForScreen(tui, "finding number 60", "⡱⢎ ls");
+		tui.terminal.sendInput("f");
+		const paused = await waitForScreen(tui, "Scroll paused", " · f follow · ");
+		expect(paused).toContain("finding number 60");
+		children.say(TASK, "Something newer.");
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(contentRows(await renderedScreen(tui), true)).toEqual(contentRows(paused, true));
+		tui.terminal.sendInput("f");
+		await waitForScreen(tui, "Following latest", "Something newer.", " · f pause · ");
+	});
+
+	it("cancel a single background subagent together with its job with c, once that is confirmed", async () => {
+		const started = await inTab();
+		const { harness, tui, session, subagent, job } = started;
+		const calls = harness.faux.state.callCount;
+		tui.terminal.sendInput("c");
+		expect(await waitForScreen(tui, QUESTION)).not.toContain(BAR);
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, `› ${TASK}`, `${BAR}c cancel`);
+		expect([subagent(TASK)?.outcome, job()?.outcome]).toEqual([undefined, undefined]);
+
+		for (const key of ["c", ENTER]) tui.terminal.sendInput(key);
+		const ended = await waitForScreen(tui, "cancelled · read-only", "Subagent: Look around · cancelled ]", BAR);
+		expect(ended).not.toContain("c cancel");
+		expect([subagent(TASK)?.outcome, job()?.outcome]).toEqual(["cancelled", "cancelled"]);
+		tui.terminal.sendInput(ESCAPE);
+		await expectMain(started);
+		expect(await pills(tui)).toBeUndefined();
+		// The agent hears nothing of it.
+		await new Promise((resolve) => setTimeout(resolve, 100));
+		expect(session.messages.map((message) => message.role)).not.toContain("custom");
+		expect(session.isStreaming).toBe(false);
+		expect(harness.faux.state.callCount).toBe(calls);
+	});
+
+	it("cancel only the subagent shown of several, and ask anew in another tab", async () => {
+		const tasks = ["inspect one", "inspect two"];
+		const { tui, subagent, job } = await inTab(tasks);
+		tui.terminal.sendInput("c");
+		await waitForScreen(tui, QUESTION);
+		tui.terminal.sendInput(ALT_J);
+		expect(await waitForScreen(tui, `› ${tasks[1]}`, BAR)).not.toContain("Cancel this work?");
+		tui.terminal.sendInput(ENTER);
+		for (const key of ["c", ENTER]) tui.terminal.sendInput(key);
+		await waitForScreen(tui, "cancelled · read-only", BAR);
+		expect(tasks.map((task) => subagent(task)?.outcome)).toEqual([undefined, "cancelled"]);
+		expect(job()?.outcome).toBeUndefined();
+	});
+
+	it("show why a cancel was refused, and stay in the tab", async () => {
+		const { tui, subagent } = await inTab();
+		vi.spyOn(tui.store.client, "intent").mockRejectedValueOnce(new Error("The host is busy"));
+		for (const key of ["c", ENTER]) tui.terminal.sendInput(key);
+		await waitForScreen(tui, "The host is busy", `${BAR}c cancel`, `› ${TASK}`);
+		expect(subagent(TASK)?.outcome).toBeUndefined();
+	});
+
+	it("open the inspector on the tab's work with d, which returns to the tab", async () => {
+		const started = await inTab(["inspect one", "inspect two"]);
+		const { tui, subagent } = started;
+		tui.terminal.sendInput(ALT_J);
+		await waitForScreen(tui, "› inspect two");
+		const bar = tui.ui.getFocusedComponent();
+		tui.terminal.sendInput("d");
+		await waitForScreen(tui, "─ Work ", subagent("inspect two")!.workId, "scout: inspect two");
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, "3 running");
+		tui.terminal.sendInput(ESCAPE);
+		await waitForScreen(tui, `${BAR}c cancel`, "› inspect two");
+		expect(tui.ui.getFocusedComponent() === bar).toBe(true);
+		tui.terminal.sendInput(ESCAPE);
+		await expectMain(started);
 	});
 });
 

@@ -221,7 +221,7 @@ See `/hotkeys` for the full list. Customize via `~/.volt/agent/keybindings.json`
 | Ctrl+Shift+T | Cycle thinking level |
 | Ctrl+O | Collapse/expand tool output |
 | Ctrl+T | Collapse/expand thinking blocks |
-| Alt+J | Fullscreen with open work: switch to the next tab (`Main`, subagents, jobs). Otherwise open the work inspector |
+| Alt+J | Fullscreen with work tabs: switch to the next tab (`Main`, subagents, jobs). Otherwise open the work inspector |
 | Alt+Shift+J | Open the work inspector (`/work`) |
 
 ### Message Queue

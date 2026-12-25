@@ -131,7 +131,7 @@ export class WorkStatus implements Component {
 	}
 }
 
-/** Fullscreen's footer line on `Main`: how much open work there is, and the keys to its tabs and to the inspector. */
+/** Fullscreen's footer line on `Main`: how much work has a tab, and the keys to the tabs and to the inspector. */
 export class WorkTabStatus implements Component {
 	private readonly works: () => readonly WorkItemView[];
 	private readonly switchesTabs: () => boolean;

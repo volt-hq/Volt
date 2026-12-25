@@ -35,6 +35,9 @@ export interface AppKeybindings {
 	"app.session.fork": true;
 	"app.session.resume": true;
 	"app.work.tab.next": true;
+	"app.work.tab.follow": true;
+	"app.work.tab.cancel": true;
+	"app.work.tab.detail": true;
 	"app.work.open": true;
 	"app.work.cancel": true;
 	"app.work.resume": true;
@@ -140,6 +143,9 @@ export const KEYBINDINGS = {
 	"app.session.fork": { defaultKeys: [], description: "Fork current session" },
 	"app.session.resume": { defaultKeys: [], description: "Resume a session" },
 	"app.work.tab.next": { defaultKeys: "alt+j", description: "Switch to the next work tab in fullscreen mode" },
+	"app.work.tab.follow": { defaultKeys: "f", description: "Pause or follow the latest text of the work tab" },
+	"app.work.tab.cancel": { defaultKeys: "c", description: "Cancel the work of the work tab (with confirmation)" },
+	"app.work.tab.detail": { defaultKeys: "d", description: "Open the work tab's item in the work inspector" },
 	"app.work.open": { defaultKeys: ["alt+j", "alt+shift+j"], description: "Open or close the work inspector" },
 	"app.work.cancel": { defaultKeys: "ctrl+k", description: "Cancel the selected work (with confirmation)" },
 	"app.work.resume": { defaultKeys: "ctrl+r", description: "Resume the selected suspended work" },

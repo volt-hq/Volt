@@ -11,7 +11,12 @@ import type {
 	WorkItemView,
 	WorkOpenResult,
 } from "../src/modes/interactive/components/work-inspector.ts";
-import { WorkTabBar, type WorkTabSource, WorkTabView } from "../src/modes/interactive/components/work-tab-view.ts";
+import {
+	WorkTabBar,
+	type WorkTabBarOptions,
+	type WorkTabSource,
+	WorkTabView,
+} from "../src/modes/interactive/components/work-tab-view.ts";
 import { stripAnsi } from "../src/utils/ansi.ts";
 
 const PAGE_UP = "\x1b[5~";
@@ -361,6 +366,40 @@ describe("a job's tab", () => {
 		expect(latest[0]).toContain("Following latest");
 	});
 
+	it("holds the lines in view while following is off, and shows the newest once it is on again", async () => {
+		const source = new FakeSource(job());
+		const { view, screen } = await mount(source);
+		source.text = newest(1_000);
+		view.show();
+		const following = await screen();
+		view.toggleFollow();
+		const paused = await screen();
+		expect(paused[0]).toContain("Scroll paused");
+		expect(paused.slice(1)).toEqual(following.slice(1));
+		source.change({ text: newest(1_001) });
+		expect(await screen()).toEqual(paused);
+		view.toggleFollow();
+		const latest = await screen();
+		expect(latest[0]).toContain("Following latest");
+		expect(latest.at(-1)).toMatch(/^line 1001 /);
+	});
+
+	it("holds content shorter than the screen too, also once it grows past it", async () => {
+		const source = new FakeSource(job());
+		const { view, screen } = await mount(source);
+		source.text = newest(3);
+		view.show();
+		await screen();
+		view.toggleFollow();
+		const paused = await screen();
+		expect(paused[0]).toContain("Scroll paused");
+		expect(paused.join("\n")).toContain("line 3 ");
+		source.change({ text: newest(40) });
+		expect(await screen()).toEqual(paused);
+		view.toggleFollow();
+		expect((await screen()).at(-1)).toMatch(/^line 40 /);
+	});
+
 	it("says that there is no output, with the progress the work reports", async () => {
 		const source = new FakeSource(job({ kind: "review", progress: { text: "Verifying 3 findings" } }));
 		const { view, screen } = await mount(source);
@@ -383,7 +422,36 @@ describe("a job's tab", () => {
 });
 
 describe("the bar below a tab", () => {
-	const text = (bar: WorkTabBar, width = 100) => stripAnsi(bar.render(width).lines.join("\n"));
+	const ESCAPE = "\x1b";
+	const ENTER = "\r";
+	const QUESTION = "Cancel this work? Enter confirm · Esc keep";
+
+	/** A bar over a subagent whose cancel cancels `job-1`; the test changes `state`. */
+	function createBar(options: { view?: WorkItemView; following?: boolean; cancelId?: string } = {}) {
+		const state = { view: work(), following: true, cancelId: "job-1" as string | undefined, ...options };
+		const calls = {
+			onClose: vi.fn<WorkTabBarOptions["onClose"]>(),
+			onCancel: vi.fn<WorkTabBarOptions["onCancel"]>(),
+			onDetail: vi.fn<WorkTabBarOptions["onDetail"]>(),
+			onToggleFollow: vi.fn<WorkTabBarOptions["onToggleFollow"]>(),
+		};
+		const bar = new WorkTabBar({
+			pill: () => state.view,
+			following: () => state.following,
+			cancelId: () => state.cancelId,
+			...calls,
+		});
+		const text = (width = 120) => stripAnsi(bar.render(width).lines.join("\n"));
+		const press = (...keys: string[]) => {
+			for (const key of keys) bar.handleInput(key);
+		};
+		/** How often the bar called for something, by its option's name. */
+		const called = () =>
+			Object.fromEntries(
+				Object.entries(calls).flatMap(([name, call]) => (call.mock.calls.length ? [[name, call.mock.calls]] : [])),
+			);
+		return { bar, state, ...calls, text, press, called };
+	}
 
 	it.each([
 		["subagent", "subagent"],
@@ -391,27 +459,128 @@ describe("the bar below a tab", () => {
 		["review", "review"],
 		["host_action", "action"],
 		["ext:swarm-review/run", "work"],
-	] as const)("names %s work and the keys that leave it", (kind, noun) => {
-		const bar = new WorkTabBar(() => work({ kind }), vi.fn());
-		expect(text(bar)).toMatch(
-			new RegExp(`^Viewing ${noun} \\(read-only\\) · Esc back to Main · (?:Alt|Option)\\+J next tab$`),
-		);
-		for (let width = 1; width <= 80; width++) expect(visibleWidth(text(bar, width))).toBeLessThanOrEqual(width);
+	] as const)("names %s work, the way back, and the keys of the tab", (kind, noun) => {
+		const { text, state } = createBar({ view: work({ kind }) });
+		const keys = "Esc back to Main · c cancel · d detail · f pause";
+		expect(text()).toMatch(new RegExp(`^Viewing ${noun} \\(read-only\\) · ${keys} · (?:Alt|Option)\\+J next tab$`));
+		state.following = false;
+		expect(text()).toContain(" · f follow · ");
+	});
+
+	it("drops hints from the right on a narrow terminal, and never the way back", () => {
+		const { text, state } = createBar({ following: false });
+		const full = text();
+		for (let width = 16; width <= 120; width++) {
+			const shown = text(width);
+			expect(visibleWidth(shown), `${width} columns`).toBeLessThanOrEqual(width);
+			expect(shown, `${width} columns`).toContain("Esc back to Main");
+			// What is left out is at the end, or what the tab shows.
+			expect(full, `${width} columns`).toContain(shown);
+		}
+		expect(text(80)).toBe("Viewing subagent (read-only) · Esc back to Main · c cancel · d detail · f follow");
+		expect(text(79)).toBe("Viewing subagent (read-only) · Esc back to Main · c cancel · d detail");
+		expect(text(46)).toBe("Esc back to Main");
+		for (let width = 1; width < 16; width++) expect(visibleWidth(text(width))).toBeLessThanOrEqual(width);
+		state.cancelId = undefined;
+		expect(text(80)).toBe("Viewing subagent (read-only) · Esc back to Main · d detail · f follow");
 	});
 
 	it("names the first key bound, and none where none is", () => {
-		const bar = new WorkTabBar(() => work(), vi.fn());
-		setKeybindings(new KeybindingsManager({ "tui.select.cancel": ["f7", "escape"], "app.work.tab.next": [] }));
-		expect(text(bar)).toBe("Viewing subagent (read-only) · F7 back to Main");
+		const { text, press, called } = createBar();
+		setKeybindings(
+			new KeybindingsManager({
+				"tui.select.cancel": ["f7", "escape"],
+				"app.work.tab.next": [],
+				"app.work.tab.cancel": ["ctrl+x", "c"],
+				"app.work.tab.detail": [],
+				"app.work.tab.follow": "shift+f",
+			}),
+		);
+		expect(text()).toBe("Viewing subagent (read-only) · F7 back to Main · Ctrl+X cancel · Shift+F pause");
+		press("d", "f");
+		expect(called()).toEqual({});
+		press("\x18");
+		expect(text()).toBe("Cancel this work? Enter confirm · F7 keep");
 	});
 
-	it("goes back on the cancel keys and ignores what is typed or pasted", () => {
-		const onClose = vi.fn();
-		const bar = new WorkTabBar(() => work(), onClose);
-		for (const data of ["x", "\r", "\x1b[A", "\x1b[200~pasted\x1b[201~"]) bar.handleInput(data);
-		expect(onClose).not.toHaveBeenCalled();
-		bar.handleInput("\x1b");
-		bar.handleInput("\x03");
-		expect(onClose).toHaveBeenCalledTimes(2);
+	it("goes back on the cancel keys, and ignores what is typed or pasted", () => {
+		const { press, called, text } = createBar();
+		const before = text();
+		press(
+			"x",
+			"C",
+			"D",
+			"F",
+			ENTER,
+			"\x1b[A",
+			"\x1b[200~pasted\x1b[201~",
+			"\x1b[200~cdf\x1b[201~",
+			"\x1b[200~c\x1b[201~",
+		);
+		expect(called()).toEqual({});
+		expect(text()).toBe(before);
+		press(ESCAPE, "\x03");
+		expect(called()).toEqual({ onClose: [[], []] });
+	});
+
+	it("acts on its keys, once for a key held down", () => {
+		const { press, called, text } = createBar();
+		press("f", "\x1b[102;1:2u", "d", "\x1b[100;1:2u");
+		expect(called()).toEqual({ onToggleFollow: [[]], onDetail: [[]] });
+		press("\x1b[99;1:2u");
+		expect(text()).not.toContain("Cancel this work?");
+	});
+
+	it("asks before it cancels, and takes every key but confirm as a no", () => {
+		const { press, called, text } = createBar();
+		for (const keep of [ESCAPE, "\x03", "c", "d", "f", "y", "\x1b[A", "\x1b[200~\r\x1b[201~"]) {
+			// The key held down is no answer.
+			press("c", "\x1b[99;1:2u");
+			expect(text()).toBe(QUESTION);
+			press(keep);
+			expect(text(), JSON.stringify(keep)).toContain("Esc back to Main");
+			press(ENTER);
+		}
+		expect(called()).toEqual({});
+		press("c", ENTER);
+		expect(called()).toEqual({ onCancel: [["job-1"]] });
+		expect(text()).toContain("Esc back to Main");
+		press(ENTER);
+		expect(called()).toEqual({ onCancel: [["job-1"]] });
+		press("c");
+		for (let width = 1; width <= 60; width++) {
+			expect(visibleWidth(text(width))).toBeLessThanOrEqual(width);
+			expect(text()).toBe(QUESTION);
+		}
+	});
+
+	it("drops its question once another tab shows, the work ended, or a cancel would cancel something else", () => {
+		const { bar, state, press, called, text } = createBar();
+		press("c");
+		bar.reset();
+		expect(text()).toContain("Esc back to Main");
+		press(ENTER);
+
+		for (const cancelId of [undefined, "agent-1"]) {
+			state.cancelId = "job-1";
+			press("c");
+			expect(text()).toBe(QUESTION);
+			state.cancelId = cancelId;
+			press(ENTER);
+			expect(text()).toContain("Esc back to Main");
+			// Nor does it come back with the work, as over a lost connection.
+			state.cancelId = "job-1";
+			expect(text()).toContain("Esc back to Main");
+		}
+		expect(called()).toEqual({});
+	});
+
+	it("neither names nor takes the cancel key without work to cancel", () => {
+		const { state, press, called, text } = createBar({ view: work({ outcome: "completed" }) });
+		state.cancelId = undefined;
+		expect(text()).toMatch(/Esc back to Main · d detail · f pause · /);
+		press("c", ENTER);
+		expect(text()).toMatch(/Esc back to Main · d detail · f pause · /);
+		expect(called()).toEqual({});
 	});
 });

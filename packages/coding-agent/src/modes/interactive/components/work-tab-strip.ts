@@ -4,8 +4,11 @@
  * their place. A call that runs several subagents has a pill for each one
  * still open, and none for the job that runs them; a background subagent
  * shows under its job's title (`semanticWorkGroups`). The active tab's item
- * keeps its pill after it ended, until another tab is active. Nothing shows
- * while no work is open and `Main` is active.
+ * keeps its pill after it ended, until another tab is active. So does a
+ * subagent the strip saw open that completed or failed behind another tab: its
+ * pill says how it ended and stays until its tab was shown, it is dismissed, or
+ * the tool call that waits for it returned. Nothing shows while no work is open
+ * or unread and `Main` is active.
  *
  * A row too long for the terminal gives way in steps: the titles are cut to
  * one width, no less than {@link MIN_TITLE_WIDTH} cells; then the last
@@ -15,6 +18,7 @@
  * of its own: as an entry of a `VStack`, not as a child of a `Container`.
  */
 
+import type { ClientWorkItem } from "@hansjm10/volt-protocol";
 import {
 	type Component,
 	createRenderFrame,
@@ -44,6 +48,9 @@ export const MAIN_WORK_TAB = "main";
 /** The fewest cells a title is cut to while an inactive pill can still go into the badge. */
 const MIN_TITLE_WIDTH = 12;
 
+/** Ends the pill of an unread subagent; a click from here to the bracket dismisses the pill. */
+const DISMISS_MARK = "×";
+
 const KIND_NOUNS: Record<string, string> = {
 	subagent: "subagent",
 	job: "job",
@@ -64,9 +71,13 @@ export interface WorkTabStripOptions {
 	 * conversation changes: the strip keeps the active pill also when the source no longer has its work.
 	 */
 	readonly activeTab: () => string;
+	/** Whether the tool call that started `item` waited for its end, and returned. */
+	readonly callReturned: (item: ClientWorkItem) => boolean;
 	readonly requestRender: () => void;
 	/** `Main` or a pill was clicked, the active one included. */
 	readonly onSelect: (tabId: string) => void;
+	/** An ended subagent's pill was dismissed, and is gone. */
+	readonly onDismiss: () => void;
 	/** The `+N` badge was clicked. */
 	readonly onOpenInspector: () => void;
 }
@@ -75,6 +86,8 @@ export interface WorkTabStripOptions {
 interface WorkPill {
 	readonly view: WorkItemView;
 	readonly active: boolean;
+	/** The pill stays only because nobody read how its work ended. */
+	readonly unread: boolean;
 	/** When the first work of its call started, as an ordinal. */
 	readonly callStart: number;
 }
@@ -85,9 +98,14 @@ interface Tab {
 	/** The state of the tab's work, styled: one or two cells. */
 	readonly glyph?: string;
 	readonly text: string;
+	/** How long the work runs or ran; for an ended subagent how it ended, and the mark that dismisses its pill. */
 	readonly time?: string;
 	readonly running?: boolean;
+	/** The work waits for the user's approval. */
+	readonly waiting?: boolean;
 	readonly onClick: () => void;
+	/** Dismisses the pill, whose `time` then ends in {@link DISMISS_MARK}. */
+	readonly onDismiss?: () => void;
 }
 
 /** A work item's tab, with the title its text ends in. */
@@ -119,10 +137,11 @@ function rowWidth(tabs: readonly Tab[]): number {
 	return tabs.reduce((width, tab) => width + tabWidth(tab) + 1, -1);
 }
 
-function drawTab({ active, glyph, text, time }: Tab): string {
-	const accent = (part: string): string => theme.bold(theme.fg("accent", part));
-	const label = active ? accent : (part: string): string => theme.fg("muted", part);
-	const subtle = active ? accent : (part: string): string => theme.fg("dim", part);
+function drawTab({ active, glyph, text, time, waiting }: Tab): string {
+	const style = (color: "accent" | "muted" | "dim" | "warning") => (part: string) =>
+		active ? theme.bold(theme.fg(color, part)) : theme.fg(color, part);
+	const label = style(waiting ? "warning" : active ? "accent" : "muted");
+	const subtle = style(active ? "accent" : "dim");
 	const content = [glyph, text && label(text), time && subtle(time)].filter(Boolean).join(" ");
 	return `${subtle("[ ")}${content}${subtle(" ]")}`;
 }
@@ -168,8 +187,10 @@ export class WorkTabStrip implements Component {
 	private readonly options: WorkTabStripOptions;
 	/** The active pill as last drawn, and the active tab it was drawn for: the source drops old finished work. */
 	private lastActive?: { readonly tabId: string; readonly pill: WorkPill };
-	/** The columns of the tabs as last drawn, from `start` up to `end`. */
-	private targets: { readonly start: number; readonly end: number; readonly onClick: () => void }[] = [];
+	/** The subagents seen open whose end was not read yet, by id: once they ended, only this keeps their pills. */
+	private readonly unread = new Set<string>();
+	/** The tabs as last drawn, over the columns from `start` up to `end`. */
+	private targets: { readonly start: number; readonly end: number; readonly tab: Tab }[] = [];
 	/** Renders the spinner's next frame; pending only after a render that drew running work. */
 	private timer?: ReturnType<typeof setTimeout>;
 	private disposed = false;
@@ -185,16 +206,26 @@ export class WorkTabStrip implements Component {
 		return this.pills(this.options.activeTab()).map(({ view }) => view);
 	}
 
+	/** Another conversation shows: none of its subagents was seen open yet. */
+	forget(): void {
+		this.unread.clear();
+	}
+
 	dispose(): void {
 		this.disposed = true;
 		this.stopSpinner();
 	}
 
 	handleMouse(event: MouseEvent): boolean {
-		if (event.kind !== "down" || event.button !== "left" || event.y !== 0) return false;
+		if (event.kind !== "down" || event.y !== 0) return false;
 		const target = this.targets.find(({ start, end }) => event.x >= start && event.x < end);
-		target?.onClick();
-		return target !== undefined;
+		if (!target) return false;
+		const { onClick, onDismiss } = target.tab;
+		const onMark = event.x >= target.end - visibleWidth(`${DISMISS_MARK} ]`);
+		let action = event.button === "left" ? onClick : undefined;
+		if (event.button === "middle" || (action && onMark)) action = onDismiss ?? action;
+		action?.();
+		return action !== undefined;
 	}
 
 	render(width: number): RenderFrame {
@@ -214,17 +245,22 @@ export class WorkTabStrip implements Component {
 			text: "Main",
 			onClick: () => this.options.onSelect(MAIN_WORK_TAB),
 		};
-		const works = pills.map(({ view, active }): WorkTab => {
-			const noun = workNoun(view.item.kind);
+		const works = pills.map(({ view, active, unread }): WorkTab => {
+			const { workId, kind, outcome } = view.item;
+			const noun = workNoun(kind);
+			const state = workStateLabel(view);
+			const end = kind === "subagent" && outcome !== undefined && `· ${outcome === "completed" ? "done" : outcome}`;
 			return {
 				active,
 				glyph: styledWorkGlyph(view, spinner),
 				prefix: `${noun.charAt(0).toUpperCase()}${noun.slice(1)}:`,
 				title: workTitle(view.item),
 				text: "",
-				time: workTiming(view, now),
-				running: workStateLabel(view) === "running",
-				onClick: () => this.options.onSelect(view.item.workId),
+				time: end ? `${end}${unread ? ` ${DISMISS_MARK}` : ""}` : workTiming(view, now),
+				running: state === "running",
+				waiting: state === "awaiting approval",
+				onClick: () => this.options.onSelect(workId),
+				...(unread && { onDismiss: () => this.dismiss(workId) }),
 			};
 		});
 		const drawn: string[] = [];
@@ -233,7 +269,7 @@ export class WorkTabStrip implements Component {
 		for (const tab of fitTabs(main, works, this.options.onOpenInspector, width)) {
 			if (start >= width) break;
 			const end = start + tabWidth(tab);
-			this.targets.push({ start, end: Math.min(end, width), onClick: tab.onClick });
+			this.targets.push({ start, end: Math.min(end, width), tab });
 			drawn.push(drawTab(tab));
 			running ||= tab.running === true;
 			start = end + 1;
@@ -252,7 +288,29 @@ export class WorkTabStrip implements Component {
 		return createRenderFrame([truncateToWidth(drawn.join(" "), width, "")]);
 	}
 
-	/** The open work and the active item, in the order their calls started them. */
+	private dismiss(workId: string): void {
+		this.unread.delete(workId);
+		this.options.onDismiss();
+	}
+
+	/**
+	 * Follow one member of a group, not the group: a chain's group shows as open under its first subagent between two
+	 * steps, which must not make that one unread again. Returns whether it ended unread.
+	 */
+	private endedUnread({ item }: WorkItemView, active: boolean, foreground: boolean): boolean {
+		const { workId, kind, outcome } = item;
+		if (outcome === undefined) {
+			if (kind === "subagent") this.unread.add(workId);
+			return false;
+		}
+		if (!this.unread.has(workId)) return false;
+		const news = outcome === "completed" || outcome === "failed";
+		if (!active && news && !(foreground && this.options.callReturned(item))) return true;
+		this.unread.delete(workId);
+		return false;
+	}
+
+	/** The open work, the active item and the unread subagents, in the order their calls started them. */
 	private pills(activeTab: string): WorkPill[] {
 		const pills: WorkPill[] = [];
 		for (const { view, members, job } of semanticWorkGroups(this.options.source()?.items() ?? [])) {
@@ -265,7 +323,10 @@ export class WorkTabStrip implements Component {
 			for (const member of members) {
 				const shown = asGroup && member === first ? view : member;
 				const active = member.item.workId === activeId;
-				if (active || isOpen(shown)) pills.push({ view: shown, active, callStart });
+				const ended = this.endedUnread(member, active, job === undefined);
+				if (active || ended || isOpen(shown)) {
+					pills.push({ view: shown, active, unread: ended && !isOpen(shown), callStart });
+				}
 			}
 		}
 		const active = pills.find((pill) => pill.active);
