@@ -41,6 +41,8 @@ Return `undefined` to keep the suggestion. Any returned action is an explicit ov
 - `pause` ends the loop and keeps the continuation: `continue()` resumes it with the same request authority (or `action.requestAuthority`).
 - `stop` ends the turn; `next_action_resolved` reports `stopReason: "policy"`.
 
+Once the turn's final message committed and neither a retry nor a compaction follows it, an abort is refused. When the turn goes on after all, with a `request` from the hook or with input that arrived meanwhile, aborts are accepted again from this decision on, also during a compaction before that request.
+
 Under `final_response` request authority only `pause` is honored; any other result becomes the final-response request. A synchronous result is copied before the kernel yields, so later changes to it have no effect.
 
 ## messageEnd
@@ -132,9 +134,9 @@ A throwing tool hook produces an error tool result with the thrown message.
 retry?: (error: ProviderError, attempt: number, message: AssistantMessage) => number | undefined;
 ```
 
-Consulted when a turn's final assistant message failed (`stopReason: "error"` with a typed `error`). Return a backoff in milliseconds to retry, or `undefined` to stop. `attempt` counts from 1 within one turn operation. The backoff runs inside the turn operation, so no other operation is admitted between the failure and the retry; an abort during the backoff ends the turn. The kernel publishes `retry_start` before the backoff and `retry_end` when the retries end.
+Consulted when a turn's final assistant message failed (`stopReason: "error"` with a typed `error`). Return a backoff in milliseconds to retry, or `undefined` to stop. `attempt` counts failures in a row: it starts at 1 again after a response that ended with `stop` or `toolUse`, so a limit on it does not add up over a long turn. The backoff runs inside the turn operation, so no other operation is admitted between the failure and the retry; an abort during the backoff ends the turn. The kernel publishes `retry_start` before each backoff and one `retry_end` for each series of retries: as soon as a retried request succeeded, before that response's `message_end`, or when the retries end otherwise.
 
-A context overflow on the current model goes to `compaction` instead, once per turn operation, when the conversation has a summarizer and a `compaction` hook. If the hook declines, the turn ends without a retry.
+A context overflow on the current model goes to `compaction` instead, when the conversation has a summarizer and a `compaction` hook. If the hook declines, the turn ends without a retry. After one such compaction, further overflows go to `retry` until a response ended with `stop` or `toolUse` again.
 
 ## compaction
 
