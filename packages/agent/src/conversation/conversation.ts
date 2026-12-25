@@ -1533,6 +1533,10 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 			{ ...context, requestAuthority, defaultAction },
 			defaultAction,
 		);
+		// The final message sealed the operation. It goes on after all, with a request or a compaction before one.
+		if (action.type === "request" || (midTurn && action.type === "pause")) {
+			this.coordinator.unsealTerminal(run.lease);
+		}
 		if (midTurn && action.type === "pause") {
 			run.pendingCompaction = midTurn;
 			this.continuation = { requestAuthority, providerRequestPending: hasIndependentRequest };
@@ -2197,6 +2201,11 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 				if (message.role === "assistant") run.lastAssistantEntryId = entry?.id;
 				run.committedMessages.add(message);
 				run.newMessages.push(message);
+				if (message.role === "assistant" && (message.stopReason === "stop" || message.stopReason === "toolUse")) {
+					// Retries and overflow recovery are limited per series of failures, which a successful response ends.
+					run.overflowRecovered = false;
+					if (run.retryAttempt > 0) void this.publishRetryEnd(run, true);
+				}
 				// The loop ends on a response's error stop whatever input is queued, so its retry or
 				// compaction is decided even when queued input would otherwise have continued the turn.
 				// A prompt held behind a retried request runs instead of retrying it again.
@@ -2207,8 +2216,13 @@ export class Conversation<TTool extends AgentTool = AgentTool> {
 					!(run.holdPrompts && this.inbox.hasPending("prompt"));
 				if (message.role === "assistant" && !run.signal.aborted && (run.terminalSettling || errorStop)) {
 					run.followUp = await this.decideFollowUp(run, message);
+					// The loop still runs the tools of a response that did not fail, whatever its stop reason.
+					const runsTools =
+						message.stopReason !== "error" &&
+						message.stopReason !== "aborted" &&
+						message.content.some((content) => content.type === "toolCall");
 					// Input queued meanwhile continues this turn, which stays abortable until it settles.
-					if (!run.followUp && run.terminalSettling && !this.hasWakingInput()) {
+					if (!run.followUp && !runsTools && run.terminalSettling && !this.hasWakingInput()) {
 						this.coordinator.sealTerminal(run.lease);
 					}
 				}

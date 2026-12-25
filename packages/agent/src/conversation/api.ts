@@ -296,7 +296,8 @@ export interface ConversationPolicy {
 	) => Promise<ConversationRequestContext | undefined>;
 	/**
 	 * Decides whether a failed request retries: the backoff in milliseconds, or
-	 * undefined to stop. `attempt` counts from 1 within one turn operation.
+	 * undefined to stop. `attempt` counts failures in a row: it starts at 1 again
+	 * after a response that ended with `stop` or `toolUse`.
 	 */
 	readonly retry?: (error: ProviderError, attempt: number, message: AssistantMessage) => number | undefined;
 	/**
