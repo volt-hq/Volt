@@ -144,7 +144,25 @@ describe("regression #1277: state writes of a paired device's reconnect", () => 
 		expect(afterRevocation.revokedClients).toMatchObject([{ nodeId: PHONE, revokedAt: T0 + 50 }]);
 	});
 
-	it("accepts a paired device's reconnect on a full disk, and no pairing", async () => {
+	it("writes a paired device's use of a pairing code before it answers (#1727)", async () => {
+		const harness = await createPairedHarness();
+		await addTicket(harness, "second-secret", T0 + 60_000);
+
+		const scanned = await connect(harness, PHONE, T0 + 1, { secret: "second-secret" });
+		const saved = persisted(harness);
+
+		expect(scanned).toMatchObject({ ok: true, paired: false });
+		expect(saved.pendingPairingTickets).toEqual([]);
+		expect(saved.pairingSecretTombstones).toContainEqual(
+			expect.objectContaining({
+				secretHash: hashIrohRemotePairingSecret("second-secret"),
+				outcome: "pairing_secret_consumed",
+				clientNodeId: PHONE,
+			}),
+		);
+	});
+
+	it("accepts a paired device's reconnect on a full disk, and no use of a pairing code", async () => {
 		const harness = await createPairedHarness();
 		const { state, stateManager } = harness.services;
 		await addTicket(harness, "second-secret", T0 + 60_000);
@@ -153,8 +171,13 @@ describe("regression #1277: state writes of a paired device's reconnect", () => 
 		);
 
 		expect(await connect(harness, PHONE, T0 + 1)).toMatchObject({ ok: true, paired: false });
-		await expect(connect(harness, "second-node", T0 + 2, { secret: "second-secret" })).rejects.toThrow();
-		expect(await stateManager.listClients()).toMatchObject([{ nodeId: PHONE, lastSeenAt: T0 + 1 }]);
+		for (const nodeId of ["second-node", PHONE]) {
+			await expect(connect(harness, nodeId, T0 + 2, { secret: "second-secret" })).rejects.toThrow();
+		}
+		expect(await stateManager.getState()).toMatchObject({
+			clients: [{ nodeId: PHONE, lastSeenAt: T0 + 1 }],
+			pendingPairingTickets: [{ secretHash: hashIrohRemotePairingSecret("second-secret") }],
+		});
 	});
 
 	it("writes a waiting save when the daemon shuts down", async () => {

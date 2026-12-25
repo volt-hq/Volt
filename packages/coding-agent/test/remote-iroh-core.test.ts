@@ -2121,6 +2121,120 @@ describe("Iroh remote core helpers", () => {
 		expect(paired.paired).toBe(true);
 	});
 
+	describe("a paired client that presents a pending pairing ticket (#1727)", () => {
+		const volt: IrohRemoteWorkspace = { name: "volt", path: "/workspace" };
+		const docs: IrohRemoteWorkspace = { name: "docs", path: "/docs" };
+		const secretHash = hashIrohRemotePairingSecret("secret");
+
+		/** A host with a phone that has review access to `volt` and `docs`, and a pending coding ticket for `workspace`. */
+		function pairedHost(workspace: string) {
+			const { allowedTools, rpcGrant } = createIrohRemotePresetAccess("review", 3);
+			const client = {
+				nodeId: "client-node",
+				label: "phone",
+				allowedWorkspaces: ["volt", "docs"],
+				allowedTools,
+				rpcGrant,
+				pairedAt: 10,
+				lastSeenAt: 20,
+			};
+			const ticket = {
+				secretHash,
+				workspace,
+				allowedTools: "read,bash",
+				rpcGrant: CODING_RPC_GRANT,
+				createdAt: 100,
+				expiresAt: 200,
+			};
+			const state = createIrohRemoteHostStateFixture({
+				workspaces: [volt, docs, { name: "private", path: "/private" }],
+				clients: [structuredClone(client)],
+				pendingPairingTickets: [structuredClone(ticket)],
+			});
+			const connect = (nodeId: string, now: number, secret?: string, target = volt) =>
+				authorizeIrohRemoteClient(state, makeHello(target.name, secret), nodeId, {
+					allowTools: DEFAULT_IROH_REMOTE_ALLOW_TOOLS,
+					workspace: target,
+					now,
+				});
+			return { client, ticket, state, connect };
+		}
+
+		test("uses the ticket up once, and keeps the access it has", () => {
+			const { client, ticket, state, connect } = pairedHost("volt");
+
+			expect(connect("client-node", 110)).toMatchObject({ ok: true, paired: false, pairingSecretConsumed: false });
+			expect(state.pendingPairingTickets).toEqual([ticket]);
+
+			expect(connect("client-node", 120, "secret")).toMatchObject({
+				ok: true,
+				allowTools: client.allowedTools,
+				consumedPairingTicket: ticket,
+				paired: false,
+				pairingSecretConsumed: true,
+			});
+			const tombstones = [
+				{
+					secretHash,
+					workspace: "volt",
+					outcome: "pairing_secret_consumed",
+					createdAt: 100,
+					expiresAt: 200,
+					consumedAt: 120,
+					clientNodeId: "client-node",
+					retainUntil: 120 + DEFAULT_IROH_REMOTE_PAIRING_SECRET_TOMBSTONE_RETENTION_MS,
+				},
+			];
+			expect(state).toMatchObject({ pendingPairingTickets: [], pairingSecretTombstones: tombstones });
+
+			const again = connect("client-node", 130, "secret");
+			expect(again).toMatchObject({ ok: true, paired: false, pairingSecretConsumed: false });
+			expect(again).not.toHaveProperty("consumedPairingTicket");
+			expect(connect("other-client", 140, "secret")).toMatchObject({
+				ok: false,
+				outcome: "pairing_secret_consumed",
+			});
+			expect(state.pairingSecretTombstones).toEqual(tombstones);
+			expect(state.clients).toEqual([{ ...client, lastSeenAt: 130 }]);
+		});
+
+		test("does not use up a ticket for a workspace it may not open", () => {
+			const { ticket, state, connect } = pairedHost("private");
+
+			expect(connect("client-node", 120, "secret", { name: "private", path: "/private" })).toMatchObject({
+				ok: false,
+				outcome: "workspace_authorization_removed",
+			});
+			expect(state).toMatchObject({ pendingPairingTickets: [ticket], pairingSecretTombstones: [] });
+		});
+
+		test("does not use up a ticket for another workspace than the one it opens", () => {
+			const { ticket, state, connect } = pairedHost("docs");
+
+			expect(connect("client-node", 120, "secret")).toMatchObject({
+				ok: true,
+				paired: false,
+				pairingSecretConsumed: false,
+			});
+			expect(state).toMatchObject({ pendingPairingTickets: [ticket], pairingSecretTombstones: [] });
+			expect(connect("other-client", 130, "secret", docs)).toMatchObject({ ok: true, paired: true });
+		});
+
+		test("does not use up an expired ticket", () => {
+			const { state, connect } = pairedHost("volt");
+
+			expect(connect("client-node", 201, "secret")).toMatchObject({
+				ok: true,
+				paired: false,
+				pairingSecretConsumed: false,
+			});
+			expect(state).toMatchObject({
+				pendingPairingTickets: [],
+				pairingSecretTombstones: [{ secretHash, outcome: "pairing_secret_expired" }],
+			});
+		});
+	});
+
 	test("host engine persists pending pairing hashes, rejects expired pending tickets, and audits lifecycle", async () => {
 		const sink = new InMemoryAuditSink();
 		const auditLogger = new IrohRemoteAuditLogger({ now: () => 700, sink });

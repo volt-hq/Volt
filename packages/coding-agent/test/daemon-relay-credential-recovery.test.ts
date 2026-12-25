@@ -33,9 +33,10 @@ import {
 	VOLT_PRODUCTION_RELAY_CREDENTIAL_SERVICE_URL,
 	VOLT_PRODUCTION_RELAY_URLS,
 } from "../src/daemon/relay-deployments.ts";
-import { probeDaemon } from "../src/daemon/spawn.ts";
+import { ensureDaemonRunning, probeDaemon, waitForDaemonExit } from "../src/daemon/spawn.ts";
 import { createEmptyVoltdState, type VoltdStateFileV1, VoltdStateStore } from "../src/daemon/state.ts";
 import { main } from "../src/main.ts";
+import { createRemoteControlBackend } from "../src/modes/interactive/components/remote-control-center.ts";
 
 const HOST = "a".repeat(64);
 const OLD_PHONE = "b".repeat(64);
@@ -1561,15 +1562,20 @@ describe("relay environment (#444)", () => {
 		return { ...credential(), relayUrls: [...relayUrls], serviceUrl };
 	}
 
-	/** A credential service that creates claims no phone approves; `revokes` says whether it takes a revocation. */
-	function credentialService(revokes: boolean) {
+	const pendingExchange = () => jsonResponse({ status: "pending", retryAfterSeconds: 30 }, 202);
+
+	/**
+	 * A credential service that creates claims; `revokes` says whether it takes a revocation, and `exchange`
+	 * answers whether a phone approved the claim: none did by default.
+	 */
+	function credentialService(revokes: boolean, exchange: () => Response = pendingExchange) {
 		const requests: string[] = [];
 		vi.mocked(fetch).mockImplementation(async (input) => {
 			const url = String(input);
 			requests.push(url);
 			if (url.endsWith("/v1/pairing-claims"))
 				return jsonResponse({ claimId: CLAIM, expiresAt: new Date(Date.now() + 600_000).toISOString() }, 201);
-			if (url.endsWith("/exchange")) return jsonResponse({ status: "pending", retryAfterSeconds: 30 }, 202);
+			if (url.endsWith("/exchange")) return exchange();
 			if (url.endsWith("/v1/grant/revoke")) return new Response(null, { status: revokes ? 204 : 503 });
 			throw new Error(`unexpected request ${url}`);
 		});
@@ -1620,9 +1626,9 @@ describe("relay environment (#444)", () => {
 		return { text, json: JSON.parse(stdout) as { relayEnvironment?: unknown } };
 	}
 
-	/** Runs `volt remote pair <args>`. A phone scans the ticket it prints, which ends the command. */
-	const remotePair = (fixture: Fixture, args: string[] = []) =>
-		runVolt(fixture, ["remote", "pair", ...args], (ticket) => void fixture.native.pair(ticket, NEW_PHONE));
+	/** Runs `volt remote pair <args>`. `phone` scans the ticket it prints, which ends the command. */
+	const remotePair = (fixture: Fixture, args: string[] = [], phone = NEW_PHONE) =>
+		runVolt(fixture, ["remote", "pair", ...args], (ticket) => void fixture.native.pair(ticket, phone));
 
 	it.each([
 		{ relay: undefined, expected: "production" },
@@ -1983,6 +1989,113 @@ describe("relay environment (#444)", () => {
 			});
 			expect(decodeIrohRemoteTicketPayload(stdout).relayUrls).toEqual(VOLT_PRODUCTION_RELAY_URLS);
 		} finally {
+			await fixture.close();
+		}
+	});
+
+	/** State of a computer with relay access whose paired phone has review access to every workspace. */
+	function pairedHostState() {
+		const { state } = savedHostState();
+		for (const client of state.clients) client.allowedWorkspaces = [];
+		const relayCredential = credential();
+		state.settings.relayCredential = relayCredential;
+		return { state, relayCredential };
+	}
+
+	it.each(
+		[true, false].flatMap((reset) =>
+			[true, false].flatMap((approved) =>
+				(["coding", "review"] as const).map((access) => ({ reset, approved, access })),
+			),
+		),
+	)(
+		"volt remote pair ends when a paired phone scans its code, which then works for no other phone: credential reset $reset, relay approved $approved, --access $access (#1727)",
+		async ({ reset, approved, access }) => {
+			const { state, relayCredential } = pairedHostState();
+			credentialService(true, () => {
+				if (!approved) return pendingExchange();
+				return reset
+					? approvedExchange(OLD_PHONE)
+					: approvedExchange(OLD_PHONE, relayCredential.grantId, relayCredential.endpointId);
+			});
+			let fixture = await startFixture({ state });
+			try {
+				await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+				await registerPairingWorkspace(fixture);
+				if (reset) {
+					expect(await fixture.control.request({ type: "relay_credential_revoke" })).toMatchObject({ type: "ok" });
+				}
+				const phoneAccess = async () => ({
+					grants: await pairedClientGrants(fixture.control),
+					workspaces: fixture.readState().clients.map((client) => client.allowedWorkspaces),
+				});
+				const before = await phoneAccess();
+
+				const { exitCode, stdout, stderr } = await remotePair(
+					fixture,
+					["--workspace", "repo", "--access", access],
+					OLD_PHONE,
+				);
+				expect({ exitCode, stderr }).toEqual({
+					exitCode: 0,
+					stderr: expect.stringContaining(`paired: ${OLD_PHONE}`),
+				});
+				expect(decodeIrohRemoteTicketPayload(stdout).relayCredentialClaim?.claimId).toBe(CLAIM);
+
+				for (const daemon of ["same", "restarted"]) {
+					if (daemon === "restarted") {
+						await fixture.stop();
+						fixture = await startFixture({ agentDir: fixture.agentDir });
+						await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+					}
+					expect(await fixture.native.pair(stdout, NEW_PHONE)).toMatchObject({
+						success: false,
+						outcome: "pairing_secret_consumed",
+					});
+					expect(await fixture.native.pair(stdout, OLD_PHONE)).toMatchObject({
+						success: true,
+						clientNodeId: OLD_PHONE,
+					});
+					expect(await phoneAccess()).toEqual(before);
+					await expect
+						.poll(async () => {
+							const { relayCredentialClaim, relayCredentialAppEndpoints = [] } = fixture.readState().settings;
+							const { relayCredential } = await status(fixture.control);
+							return {
+								state: relayCredential?.state,
+								claim: relayCredentialClaim,
+								endpoints: relayCredentialAppEndpoints.map(({ claimId, nodeId }) => ({ claimId, nodeId })),
+							};
+						})
+						.toEqual({
+							state: reset && !approved ? "unpaired" : "active",
+							claim: undefined,
+							endpoints: approved ? [{ claimId: CLAIM, nodeId: OLD_PHONE }] : [],
+						});
+				}
+			} finally {
+				await fixture.close();
+			}
+		},
+	);
+
+	it("/remote completes a pairing when a paired phone scans its code (#1727)", async () => {
+		credentialService(true);
+		const fixture = await startFixture({ state: pairedHostState().state });
+		const backend = createRemoteControlBackend(
+			{ ensure: ensureDaemonRunning, probe: (agentDir) => probeDaemon(agentDir), waitForExit: waitForDaemonExit },
+			fixture.agentDir,
+		);
+		try {
+			await expect.poll(async () => (await status(fixture.control)).remoteTransport.state).toBe("ready");
+			await registerPairingWorkspace(fixture);
+			const progress: ControlEvent[] = [];
+			await backend.beginPairing("repo", "coding", (event) => progress.push(event));
+			const { ticket } = await pairingTicketEvent(progress, 0);
+			expect(await fixture.native.pair(ticket, OLD_PHONE)).toMatchObject({ success: true });
+			await expect.poll(() => progress.at(-1)).toMatchObject({ phase: "completed", clientNodeId: OLD_PHONE });
+		} finally {
+			await backend.close();
 			await fixture.close();
 		}
 	});
