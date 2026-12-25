@@ -1,25 +1,33 @@
 /**
  * Starting a review as the conversation's `review` work: on the built-in pipeline, or on an engine an extension
  * registered. Both take the one path from the check of the start to the run record. The `review` intent and an
- * extension's `ctx.reviews.start` share it. Target and admission errors throw before any work exists; the review then
- * runs detached from the conversation's turns, and its work id is the run id of the record it ends with.
+ * extension's `ctx.reviews.start` share it. What can be refused without a capture throws before any work exists. The
+ * review then runs detached from the conversation's turns: its work captures what it reviews, titled by the request,
+ * and ends failed, without a run record, when that cannot be captured. Its work id is the run id of the record any
+ * other review ends with.
  */
 
 import type { ExtensionSettingsValues } from "@hansjm10/volt-protocol";
 import type { AgentSession } from "./agent-session.ts";
 import {
+	checkReviewPreparation,
+	createReviewWorkflowId,
 	type executeReviewWorkflow,
+	type PreparedReviewWorkflow,
 	type prepareReviewWorkflow,
 	REMOTE_REVIEW_FAILURE_MESSAGE,
 	type ReviewCheckoutSetup,
 	type ReviewRunControls,
 	type ReviewTarget,
+	reviewActionIdForTarget,
+	reviewRequestTarget,
 	reviewWorkExecution,
 	reviewWorkTarget,
 } from "./review.ts";
 import { type ReviewEngineDeclaration, ReviewStartError, resolveReviewEngineParameters } from "./review-engine.ts";
 import { runEngineReview } from "./review-engine-run.ts";
-import { startReviewWork } from "./review-work.ts";
+import { publishReviewFiles, reviewWorkInput } from "./review-work.ts";
+import type { WorkExecutor } from "./work/registry.ts";
 import type { WorkDirectoryEntryData } from "./work-directory.ts";
 
 /** What of the conversation's session a review start uses. */
@@ -183,10 +191,10 @@ interface ReviewPlace {
 }
 
 /**
- * Start a review of `target` as `session`'s `review` work; resolves once the work is started. The review reviews
- * the directory the conversation works in, the worktree it entered with the `worktree` tool if any, and keeps that
- * worktree locked until it ends, also when the conversation leaves it meanwhile. A pull request review runs where the
- * conversation started, which its pull request checkout is bound to.
+ * Start a review of `target` as `session`'s `review` work; resolves once the work is started, before anything is
+ * captured. The review reviews the directory the conversation works in, the worktree it entered with the `worktree`
+ * tool if any, and keeps that worktree locked until it ends, also when the conversation leaves it meanwhile. A pull
+ * request review runs where the conversation started, which its pull request checkout is bound to.
  */
 export async function startConversationReview(
 	session: ReviewStartSession,
@@ -223,8 +231,7 @@ async function startReviewAt(
 ): Promise<StartedConversationReview> {
 	const { engine, streamlined, tools, setup } = checkReviewStart(session, target, options);
 	const { model } = session;
-	// The fast preflight runs inline so target errors fail the start; the review then runs as the conversation's work.
-	const prepared = await pipeline.prepare({
+	const preparation = {
 		target,
 		...(engine === undefined ? {} : { engine: { id: engine.declaration.id, label: engine.declaration.label } }),
 		...(probeOrigin === undefined ? {} : { probeOrigin }),
@@ -232,6 +239,7 @@ async function startReviewAt(
 		...(options.parentRunId ? { parentRunId: options.parentRunId } : {}),
 		...(options.previousRunId ? { previousRunId: options.previousRunId } : {}),
 		...(options.followUps ? { followUps: true } : {}),
+		workflowId: createReviewWorkflowId(),
 		cwd: place.cwd,
 		...(place.workDirectory === undefined ? {} : { workDirectory: place.workDirectory }),
 		settingsManager: session.settingsManager,
@@ -240,7 +248,8 @@ async function startReviewAt(
 		sessionManager: session.sessionManager,
 		requireProjectTrust: options.remote,
 		sanitizeRemoteErrors: options.remote,
-	});
+	};
+	const check = await checkReviewPreparation(preparation);
 	// What the built-in passes run with, and an engine with the host's own pass after it.
 	const run = {
 		cwd: place.cwd,
@@ -255,63 +264,75 @@ async function startReviewAt(
 		...(setup === undefined ? {} : { setup }),
 		passes: session.reviewPasses,
 	};
-	const title =
-		reviewWorkTarget(prepared.resolution) +
-		(engine === undefined ? (streamlined ? " (streamlined verification)" : "") : ` with ${engine.declaration.label}`);
-	try {
-		await startReviewWork(
-			session.work,
-			{
-				workId: prepared.workflowId,
-				parentWorkId: options.parentWorkId,
-				action: prepared.action,
-				target: title,
-				changedFiles: prepared.resolution.changedFiles,
-			},
-			async (ctx) => {
-				try {
-					const result = await pipeline.execute({
-						...run,
-						prepared,
-						...(engine === undefined
-							? {}
-							: {
-									runEngine: (host) =>
-										runEngineReview({
-											...run,
-											...host,
-											engine: engine.declaration,
-											params: engine.params,
-											currentModel: model,
-											prepared,
-											title,
-											remote: options.remote,
-											work: ctx,
-										}),
-								}),
-						...(streamlined ? { streamlined } : {}),
-						authStorage: session.modelRegistry.authStorage,
-						sessionWriter: session.sessionWriter,
-						sanitizeRemoteErrors: options.remote,
-						signal: ctx.signal,
-						work: ctx,
-					});
-					return reviewWorkExecution(result, title);
-				} catch (error) {
-					// Unlike a failed result, a thrown error's text was not sanitized.
-					if (options.remote) return { outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE };
-					throw error;
-				} finally {
-					place.release();
-				}
-			},
-		);
-	} catch (error) {
-		await prepared.resolution.dispose();
-		throw error;
-	}
-	return {
-		workId: prepared.workflowId,
-		...(prepared.modelWarning === undefined || options.remote ? {} : { message: prepared.modelWarning }),
+	const { workflowId: workId } = preparation;
+	const ending =
+		engine === undefined ? (streamlined ? " (streamlined verification)" : "") : ` with ${engine.declaration.label}`;
+	const execute: WorkExecutor = async (ctx) => {
+		try {
+			// A snapshot keeps the signal it was captured with, and is still read after a cancel: only the capture stops.
+			const capture = new AbortController();
+			const stopCapture = (): void => capture.abort(ctx.signal.reason);
+			ctx.signal.addEventListener("abort", stopCapture, { once: true });
+			if (ctx.signal.aborted) stopCapture();
+			let prepared: PreparedReviewWorkflow;
+			try {
+				prepared = await pipeline.prepare({
+					...preparation,
+					check,
+					signal: capture.signal,
+					onProgress: (text) => ctx.progress({ text }),
+				});
+			} catch (error) {
+				if (ctx.signal.aborted) return { outcome: "cancelled" };
+				// Unlike what `execute` throws, this is already fit for a remote device to read.
+				return { outcome: "failed", error: error instanceof Error ? error.message : String(error) };
+			} finally {
+				ctx.signal.removeEventListener("abort", stopCapture);
+			}
+			publishReviewFiles(session.work, workId, prepared.resolution.changedFiles);
+			const title = reviewWorkTarget(prepared.resolution) + ending;
+			try {
+				const result = await pipeline.execute({
+					...run,
+					prepared,
+					...(engine === undefined
+						? {}
+						: {
+								runEngine: (host) =>
+									runEngineReview({
+										...run,
+										...host,
+										engine: engine.declaration,
+										params: engine.params,
+										currentModel: model,
+										prepared,
+										title,
+										remote: options.remote,
+										work: ctx,
+									}),
+							}),
+					...(streamlined ? { streamlined } : {}),
+					authStorage: session.modelRegistry.authStorage,
+					sessionWriter: session.sessionWriter,
+					sanitizeRemoteErrors: options.remote,
+					signal: ctx.signal,
+					work: ctx,
+				});
+				return reviewWorkExecution(result, title);
+			} catch (error) {
+				// Unlike a failed result, a thrown error's text was not sanitized.
+				if (options.remote) return { outcome: "failed", error: REMOTE_REVIEW_FAILURE_MESSAGE };
+				throw error;
+			}
+		} finally {
+			place.release();
+		}
 	};
+	const input = reviewWorkInput(reviewActionIdForTarget(target), reviewRequestTarget(target) + ending);
+	await session.work.start("review", input, execute, {
+		workId,
+		...(options.parentWorkId === undefined ? {} : { parentWorkId: options.parentWorkId }),
+	});
+	const { modelWarning } = check.reviewer;
+	return { workId, ...(modelWarning === undefined || options.remote ? {} : { message: modelWarning }) };
 }

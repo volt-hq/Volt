@@ -758,10 +758,16 @@ describe("ctx.reviews", () => {
 			]);
 		}
 
-		// A review follows only a review of its own target.
-		await expect(
-			reviewer.reviews.start({ target: { kind: "commit", ref: "HEAD" }, engine: DECIDER, previousRunId: first.id }),
-		).rejects.toThrow(/reviewed another target/);
+		// A review follows only a review of its own target, which its capture shows.
+		const other = await reviewer.reviews.start({
+			target: { kind: "commit", ref: "HEAD" },
+			engine: DECIDER,
+			previousRunId: first.id,
+		});
+		expect(await other.ended).toEqual({
+			status: "failed",
+			error: expect.stringContaining("reviewed another target"),
+		});
 	});
 
 	test("does not report again a finding dismissed rounds ago", async () => {
@@ -845,8 +851,8 @@ describe("ctx.reviews", () => {
 		const work = conversation.session.work;
 		const start = work.start.bind(work);
 		const reloaded = Promise.withResolvers<void>();
-		// The review's start is still under way, as one resolving a pull request is, until the reload removed its
-		// engine, or until the reload ended, had it not waited for the start.
+		// The review's start is still under way until the reload removed its engine, or until the reload ended, had it not
+		// waited for the start.
 		vi.spyOn(work, "start").mockImplementation(async (kind, input, execute, options) => {
 			if (kind === "review") {
 				await Promise.race([

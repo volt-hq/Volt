@@ -11,7 +11,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFauxProvider, type FauxResponseFactory, fauxAssistantMessage } from "@hansjm10/volt-ai";
-import { type HostFrame, type IntentDescriptor, REMOTE_CAPABILITIES, type RemoteGrant } from "@hansjm10/volt-protocol";
+import {
+	type HostFrame,
+	type IntentDescriptor,
+	type IntentInput,
+	REMOTE_CAPABILITIES,
+	type RemoteGrant,
+} from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, test, vi } from "vitest";
 import { createLoopbackClient, ProtocolClient } from "../src/client/protocol-client.ts";
 import { githubCliCodeHostProvider } from "../src/core/code-host/index.ts";
@@ -237,13 +243,17 @@ describe("protocol client of an in-process host", () => {
 
 		await client.prompt("long running");
 		await vi.waitFor(() => expect(conversation.session.isStreaming).toBe(true));
-		// Detached reviews stay available while the agent streams; outside a repository the preflight fails.
-		await expect(client.intent("review", { target: "uncommitted" })).rejects.toMatchObject({
-			reason: { code: "failed", message: "Not inside a git repository." },
-		});
-		await expect(client.intent("review", { target: "branch", base: "main" })).rejects.toMatchObject({
-			reason: { code: "failed", message: "Not inside a git repository." },
-		});
+		// Detached reviews stay available while the agent streams; outside a repository their capture fails.
+		const failsOutsideRepository = async (input: IntentInput<"review">): Promise<void> => {
+			const { result } = await client.intent("review", input);
+			await conversation.work.settled(result!.workId!);
+			expect(conversation.work.get(result!.workId!)).toMatchObject({
+				outcome: "failed",
+				error: "Not inside a git repository.",
+			});
+		};
+		await failsOutsideRepository({ target: "uncommitted" });
+		await failsOutsideRepository({ target: "branch", base: "main" });
 		// A target takes only its own fields, and a commit review needs its ref.
 		await expect(client.intent("review", { target: "commit" })).rejects.toMatchObject({
 			reason: { code: "invalid_input", message: "A commit review needs a ref" },
@@ -255,9 +265,7 @@ describe("protocol client of an in-process host", () => {
 			reason: { code: "invalid_input", message: "ref does not apply to a branch review" },
 		});
 		// A branch review with the uncommitted changes takes a base like a branch review.
-		await expect(client.intent("review", { target: "branch_uncommitted", base: "main" })).rejects.toMatchObject({
-			reason: { code: "failed", message: "Not inside a git repository." },
-		});
+		await failsOutsideRepository({ target: "branch_uncommitted", base: "main" });
 		await expect(client.intent("review", { target: "branch_uncommitted", ref: "abc" })).rejects.toMatchObject({
 			reason: { code: "invalid_input", message: "ref does not apply to a branch_uncommitted review" },
 		});

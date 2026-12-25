@@ -1034,6 +1034,11 @@ async function refNameIsValid(ref: string, cwd: string, limits: GitSettings, sig
 	return result.ok;
 }
 
+/** A stored branch base as a review of it names it: `<remote>/<branch>`, or the local ref. */
+export function reviewBranchBaseName(base: ReviewBranchBase): string {
+	return base.kind === "local" ? base.ref : `${base.remote}/${base.remoteRef.slice("refs/heads/".length)}`;
+}
+
 async function resolveStoredBranchBase(
 	base: ReviewBranchBase,
 	cwd: string,
@@ -1045,7 +1050,7 @@ async function resolveStoredBranchBase(
 		if (typeof base.ref !== "string" || !base.ref.startsWith("refs/")) return undefined;
 		if (!(await refNameIsValid(base.ref, cwd, limits, signal))) return undefined;
 		return (await refExists(base.ref, cwd, limits, signal))
-			? { kind: "local", ref: base.ref, displayRef: base.ref }
+			? { kind: "local", ref: base.ref, displayRef: reviewBranchBaseName(base) }
 			: undefined;
 	}
 	if (
@@ -1058,7 +1063,7 @@ async function resolveStoredBranchBase(
 	}
 	const remotes = await listConfiguredRemotes(cwd, limits, signal);
 	if (!remotes.includes(base.remote)) return undefined;
-	const displayRef = `${base.remote}/${base.remoteRef.slice("refs/heads/".length)}`;
+	const displayRef = reviewBranchBaseName(base);
 	return {
 		kind: "remote",
 		remote: base.remote,
@@ -1591,7 +1596,14 @@ async function createPullRequestSource(
 			commandOptions(limits, signal),
 		);
 		throwIfResolutionCancelled(signal);
-		if (!init.ok) return { error: commandFailure("git init failed", init) };
+		if (!init.ok) {
+			return {
+				error: {
+					...commandFailure("git init failed", init),
+					remoteError: "Could not fetch the exact pull request snapshot.",
+				},
+			};
+		}
 		const objects = join(temporaryDirectory, "objects");
 		const alternatesPath = join(objects, "info", "alternates");
 		const borrowLocalObjects = sourceIsShallow === false && !fetchConfig.partialClone;
@@ -3664,6 +3676,10 @@ export async function resolveReviewSnapshot(
 		if (error instanceof ReviewSnapshotResolutionCancelledError || options.signal?.aborted) {
 			return { error: "Review cancelled.", cancelled: true };
 		}
-		return { error: error instanceof Error ? error.message : String(error) };
+		// An unexpected error can name host paths: only a local user reads it.
+		return {
+			error: error instanceof Error ? error.message : String(error),
+			remoteError: "Could not capture the review snapshot.",
+		};
 	}
 }

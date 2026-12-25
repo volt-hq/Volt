@@ -34,7 +34,7 @@ export interface RunEngineReviewOptions
 	/** The engine's parameters, checked, with its defaults filled in. */
 	params: Readonly<ExtensionSettingsValues>;
 	prepared: PreparedReviewWorkflow;
-	/** What the review's work is titled with: what it reviews, and on which engine. */
+	/** What the capture resolved the review to, and on which engine it runs, as its progress names it. */
 	title: string;
 	/** A paired remote device started it: the run's record does not hold the engine's own error. */
 	remote: boolean;

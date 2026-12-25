@@ -406,12 +406,15 @@ describe("starting a review on the built-in pipeline", () => {
 	/** A session working in `workDirectory` (a worktree of `home` when they differ), recording its holds. */
 	function session(home: string, workDirectory: string) {
 		const holds = { taken: 0, released: 0 };
+		const ended: unknown[] = [];
 		const state =
 			workDirectory === home ? undefined : { path: workDirectory, worktreeRoot: workDirectory, managed: false };
 		const fake = {
 			workDirectory,
 			workDirectoryState: state,
+			model: {},
 			modelRegistry: { authStorage: {} },
+			settingsManager: { getReviewModel: () => undefined, getReviewVerifierModel: () => undefined },
 			holdWorkDirectory: () => {
 				holds.taken++;
 				return () => {
@@ -423,13 +426,13 @@ describe("starting a review on the built-in pipeline", () => {
 				start: async (
 					_kind: string,
 					_input: unknown,
-					execute: (ctx: { signal: AbortSignal }) => Promise<unknown>,
+					execute: (ctx: { signal: AbortSignal; progress: () => void }) => Promise<unknown>,
 				) => {
-					await execute({ signal: new AbortController().signal });
+					ended.push(await execute({ signal: new AbortController().signal, progress: () => {} }));
 				},
 			},
 		};
-		return { session: fake as unknown as ReviewStartSession, holds };
+		return { session: fake as unknown as ReviewStartSession, holds, ended };
 	}
 
 	/** A pipeline that records the directory each step ran in, and fails its preparation when asked. */
@@ -478,13 +481,31 @@ describe("starting a review on the built-in pipeline", () => {
 		expect(holds).toEqual(recorded ? { taken: 1, released: 1 } : { taken: 0, released: 0 });
 	});
 
+	it("releases the worktree when the capture fails", async () => {
+		const { session: fake, holds, ended } = session("/repo", "/worktree");
+		const { pipeline: stub, cwds } = pipeline(true);
+
+		await startConversationReview(fake, environment, stub, { kind: "uncommitted" }, { remote: false });
+		expect(ended).toEqual([{ outcome: "failed", error: "No changes to review" }]);
+		expect(cwds.execute).toEqual([]);
+		expect(holds).toEqual({ taken: 1, released: 1 });
+	});
+
 	it("releases the worktree when the review does not start", async () => {
-		const { session: fake, holds } = session("/repo", "/worktree");
-		const { pipeline: stub } = pipeline(true);
+		const { session: fake, holds, ended } = session("/repo", "/worktree");
+		const { pipeline: stub, cwds } = pipeline();
 
 		await expect(
-			startConversationReview(fake, environment, stub, { kind: "uncommitted" }, { remote: false }),
-		).rejects.toThrow("No changes to review");
+			startConversationReview(
+				fake,
+				environment,
+				stub,
+				{ kind: "uncommitted" },
+				{ remote: false, controls: { focus: "x".repeat(4_001) } },
+			),
+		).rejects.toThrow("Review focus must be at most");
+		expect(ended).toEqual([]);
+		expect(cwds.prepare).toEqual([]);
 		expect(holds).toEqual({ taken: 1, released: 1 });
 	});
 });
