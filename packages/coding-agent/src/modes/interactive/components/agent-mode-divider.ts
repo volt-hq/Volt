@@ -5,12 +5,18 @@ import { theme } from "../../../core/theme/runtime.ts";
 /**
  * A rule across the transcript where the conversation switched between Build
  * and Plan mode, so its history shows where planning began and ended. Plan
- * mode draws in the theme's `planMode` color, as the composer's border does.
+ * mode draws in the theme's `planMode` color, as the composer's border does,
+ * and Build mode in its `accent`.
  */
 export class AgentModeDividerComponent implements Component {
-	private readonly mode: AgentMode;
+	private mode: AgentMode;
 
 	constructor(mode: AgentMode) {
+		this.mode = mode;
+	}
+
+	/** The conversation switched again before anything followed the divider: it shows the newest mode. */
+	setMode(mode: AgentMode): void {
 		this.mode = mode;
 	}
 
@@ -21,11 +27,11 @@ export class AgentModeDividerComponent implements Component {
 	render(width: number): RenderFrame {
 		if (width <= 0) return createRenderFrame([]);
 		const plan = this.mode === "plan";
-		const ruleColor = plan ? "planMode" : "borderMuted";
+		const ruleColor = plan ? "planMode" : "accent";
 		// Plan mode carries the plan's mark, as its badge does.
 		const label = plan
 			? `${theme.bold(theme.fg("planMode", "◆ Plan mode"))}${theme.fg("muted", " · agent tools are read-only")}`
-			: theme.fg("muted", "Build mode");
+			: theme.bold(theme.fg("accent", "Build mode"));
 		const head = " ── ";
 		const tail = "─".repeat(Math.max(0, width - 1 - visibleWidth(head) - visibleWidth(label) - 1));
 		const line = theme.fg(ruleColor, head) + label + theme.fg(ruleColor, ` ${tail}`);

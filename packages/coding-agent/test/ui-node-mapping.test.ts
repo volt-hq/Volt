@@ -161,6 +161,14 @@ const ALL_NODES: UiNode[] = [
 	},
 ];
 
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("UiNode mapping", () => {
 	it("renders the code gutter as a painted cell instead of a copyable glyph", () => {
 		const nodeView = view();
@@ -188,7 +196,7 @@ describe("UiNode mapping", () => {
 			"Half",
 			"50%",
 			"Waves (1/2)",
-			"✗ Two  timeout",
+			"⡱⢎ Two  timeout",
 			"Settings",
 			"your name",
 			"[x]",
@@ -269,7 +277,7 @@ describe("UiNode mapping", () => {
 		// A progress node that changes kind swaps its component in place.
 		nodeView.update([{ type: "progress", key: "p", kind: "determinate", value: 1 }]);
 		nodeView.update([{ type: "progress", key: "p", kind: "steps", steps: [{ label: "Only", status: "active" }] }]);
-		expect(text(nodeView)).toContain("● Only");
+		expect(text(nodeView)).toContain("⠊⠱ Only");
 	});
 
 	it("sends action, card, and form intents to the sink", () => {
@@ -438,26 +446,26 @@ describe("tool card", () => {
 
 	it("shows the summary collapsed and the body expanded, under the state glyph and title", () => {
 		const toolCard = card(base);
-		expect(lines(toolCard, 60)).toEqual(["", " ● $ npm test Executing (2s)", "   last line", "   ctrl+o to expand"]);
+		expect(lines(toolCard, 60)).toEqual(["", "⠊⠱ $ npm test Executing (2s)", "   last line", "   ctrl+o to expand"]);
 		toolCard.setProps({ ...base, expanded: true });
 		expect(text(toolCard)).toContain("   first line\n   last line");
 		expect(text(toolCard)).not.toContain("to expand");
 		// A card the transcript does not ask to say how to expand stays quiet about it.
 		toolCard.setProps({ ...base, expandHint: false });
-		expect(lines(toolCard, 60)).toEqual(["", " ● $ npm test Executing (2s)", "   last line"]);
+		expect(lines(toolCard, 60)).toEqual(["", "⠊⠱ $ npm test Executing (2s)", "   last line"]);
 
 		// A finished call shows its duration from a second on, and only when the presentation asks.
 		toolCard.setProps({ ...base, state: "done", elapsedMs: 400 });
-		expect(lines(toolCard, 60)[1]).toBe(" ✓ $ npm test Executing");
+		expect(lines(toolCard, 60)[1]).toBe("⢾⡷ $ npm test Executing");
 		toolCard.setProps({ ...base, state: "done", isError: true });
-		expect(lines(toolCard, 60)[1]).toBe(" ✗ $ npm test Executing (2.5s)");
+		expect(lines(toolCard, 60)[1]).toBe("⡱⢎ $ npm test Executing (2.5s)");
 		toolCard.setProps({ ...base, presentation: { ...base.presentation, showsDuration: false } });
-		expect(lines(toolCard, 60)[1]).toBe(" ● $ npm test Executing");
+		expect(lines(toolCard, 60)[1]).toBe("⠊⠱ $ npm test Executing");
 		toolCard.setProps({ ...base, state: "pending", elapsedMs: undefined });
-		expect(lines(toolCard, 60)[1]).toBe(" ○ $ npm test Executing");
+		expect(lines(toolCard, 60)[1]).toBe("⢎⡱ $ npm test Executing");
 		// Where the title would shrink to almost nothing, the activity goes on its own line, under the title.
-		expect(lines(toolCard, 20).slice(1, 3)).toEqual([" ○ $ npm test", "   Executing"]);
-		expect(lines(toolCard, 24)[1]).toBe(" ○ $ npm test Executing");
+		expect(lines(toolCard, 20).slice(1, 3)).toEqual(["⢎⡱ $ npm test", "   Executing"]);
+		expect(lines(toolCard, 24)[1]).toBe("⢎⡱ $ npm test Executing");
 		toolCard.setProps({ ...base, presentation: { ...base.presentation, hidden: true } });
 		expect(toolCard.render(60).lines).toEqual([]);
 	});
@@ -479,7 +487,7 @@ describe("tool card", () => {
 		const collapsed = lines(toolCard, 40);
 		expect(collapsed).toEqual([
 			"",
-			" ✓ $ x",
+			"⢾⡷ $ x",
 			"   Traceback",
 			"   word0 word1 word2 word3 word4 word5",
 			"   word6 word7 word8 word9 word10",
@@ -531,7 +539,7 @@ describe("tool card", () => {
 		toolCard.setProps({ ...base, state: "done", isError: true });
 		const afterProps = toolCard.render(60);
 		expect(afterProps).not.toBe(before);
-		expect(stripAnsi(afterProps.lines[1] ?? "")).toContain("✗ $ npm test");
+		expect(stripAnsi(afterProps.lines[1] ?? "")).toContain("⡱⢎ $ npm test");
 
 		// A theme change recolors the card, and the app invalidates the transcript when the theme changes.
 		initTheme("light");

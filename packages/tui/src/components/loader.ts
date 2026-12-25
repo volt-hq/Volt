@@ -11,15 +11,16 @@ export interface LoaderIndicatorOptions {
 	intervalMs?: number;
 }
 
-const DEFAULT_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-const DEFAULT_INTERVAL_MS = 80;
+/** The spinner a loader shows unless it is given an indicator, one frame every {@link LOADER_INTERVAL_MS}. */
+export const LOADER_FRAMES: readonly string[] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+export const LOADER_INTERVAL_MS = 80;
 
 /**
  * Loader component that updates with an optional spinning animation.
  */
 export class Loader extends Text {
-	private frames = [...DEFAULT_FRAMES];
-	private intervalMs = DEFAULT_INTERVAL_MS;
+	private frames = [...LOADER_FRAMES];
+	private intervalMs = LOADER_INTERVAL_MS;
 	private currentFrame = 0;
 	private intervalId: NodeJS.Timeout | null = null;
 	private ui: TUI | null = null;
@@ -66,8 +67,8 @@ export class Loader extends Text {
 
 	setIndicator(indicator?: LoaderIndicatorOptions): void {
 		this.renderIndicatorVerbatim = indicator !== undefined;
-		this.frames = indicator?.frames !== undefined ? [...indicator.frames] : [...DEFAULT_FRAMES];
-		this.intervalMs = indicator?.intervalMs && indicator.intervalMs > 0 ? indicator.intervalMs : DEFAULT_INTERVAL_MS;
+		this.frames = indicator?.frames !== undefined ? [...indicator.frames] : [...LOADER_FRAMES];
+		this.intervalMs = indicator?.intervalMs && indicator.intervalMs > 0 ? indicator.intervalMs : LOADER_INTERVAL_MS;
 		this.currentFrame = 0;
 		this.start();
 	}

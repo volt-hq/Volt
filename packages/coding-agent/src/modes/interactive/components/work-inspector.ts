@@ -23,6 +23,7 @@ import {
 	Markdown,
 	type RenderFrame,
 	SelectList,
+	STATE_GLYPHS,
 	truncateToWidth,
 	visibleWidth,
 	wrapTextWithAnsi,
@@ -128,18 +129,18 @@ export function workStateLabel(view: Pick<WorkItemView, "item" | "live" | "suspe
 }
 
 const STATE_STYLES: Record<string, { glyph: string; color: "accent" | "warning" | "success" | "error" | "muted" }> = {
-	running: { glyph: "●", color: "accent" },
-	cancelling: { glyph: "◌", color: "warning" },
+	running: { glyph: STATE_GLYPHS.active, color: "accent" },
+	cancelling: { glyph: STATE_GLYPHS.pending, color: "warning" },
 	"awaiting approval": { glyph: "?", color: "warning" },
-	suspended: { glyph: "‖", color: "warning" },
-	completed: { glyph: "✓", color: "success" },
-	failed: { glyph: "✗", color: "error" },
-	cancelled: { glyph: "○", color: "muted" },
-	interrupted: { glyph: "○", color: "muted" },
+	suspended: { glyph: "⡇⢸", color: "warning" },
+	completed: { glyph: STATE_GLYPHS.done, color: "success" },
+	failed: { glyph: STATE_GLYPHS.failed, color: "error" },
+	cancelled: { glyph: STATE_GLYPHS.skipped, color: "muted" },
+	interrupted: { glyph: STATE_GLYPHS.skipped, color: "muted" },
 };
 
 function stateStyle(label: string): { glyph: string; color: "accent" | "warning" | "success" | "error" | "muted" } {
-	return STATE_STYLES[label] ?? { glyph: "●", color: "muted" };
+	return STATE_STYLES[label] ?? { glyph: STATE_GLYPHS.active, color: "muted" };
 }
 
 /** An item's state, styled, with its glyph. */
@@ -149,10 +150,11 @@ export function styledWorkState(view: Pick<WorkItemView, "item" | "live" | "susp
 	return theme.fg(style.color, `${style.glyph} ${label}`);
 }
 
-/** An item's state as its glyph alone, styled. */
-export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "suspended">): string {
-	const style = stateStyle(workStateLabel(view));
-	return theme.fg(style.color, style.glyph);
+/** An item's state as its glyph alone, styled; running work shows `spinner` in its place, when given. */
+export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "suspended">, spinner?: string): string {
+	const label = workStateLabel(view);
+	const style = stateStyle(label);
+	return theme.fg(style.color, label === "running" && spinner !== undefined ? spinner : style.glyph);
 }
 
 /** How long an item ran or runs (in whole seconds while it runs); empty for suspended work, and when the log has no start time. */
@@ -375,10 +377,10 @@ export function conversationLines(messages: readonly unknown[], width: number): 
 				!corrected.has(block.id)
 			) {
 				const glyph = failed.has(block.id)
-					? theme.fg("error", "✗")
+					? theme.fg("error", STATE_GLYPHS.failed)
 					: settled.has(block.id)
-						? theme.fg("success", "✓")
-						: theme.fg("accent", "●");
+						? theme.fg("success", STATE_GLYPHS.done)
+						: theme.fg("accent", STATE_GLYPHS.active);
 				const summary = toolSummary(block.arguments);
 				lines.push(
 					truncateToWidth(

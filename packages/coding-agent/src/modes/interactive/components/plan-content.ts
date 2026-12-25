@@ -3,7 +3,7 @@
  * strip, the plan pane, and Plan Details) and matching the planning tools'
  * transcript cards:
  *
- * - a `◆ PLAN · PHASE` badge: the plan's mark in the theme's `planMode`
+ * - a `⠭⠭ PLAN · PHASE` badge: the plan's mark in the theme's `planMode`
  *   color, its phase in the color the cards give it;
  * - checklist items as a status glyph, their checklist number, and their
  *   text, with an outcome's task count muted two spaces after it, then the
@@ -12,13 +12,20 @@
  * - the summary as Markdown, as the expanded cards set it, with its section
  *   labels as compact headings;
  * - the cards' `Checklist · …` heading;
- * - progress as the TUI's block bar.
+ * - progress as the TUI's dotted bar.
  *
  * Plan chrome (the badge mark, rules, the focused pane's divider) is
  * `planMode`; plan content uses the semantic status colors the cards do.
  */
 
-import { Markdown, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@hansjm10/volt-tui";
+import {
+	Markdown,
+	PROGRESS_GLYPHS,
+	STATE_GLYPHS,
+	truncateToWidth,
+	visibleWidth,
+	wrapTextWithAnsi,
+} from "@hansjm10/volt-tui";
 import {
 	getPlanLeafSteps,
 	type PlanItem,
@@ -61,9 +68,9 @@ function planPhaseColor(phase: PlanPhase): ThemeColor {
 	return phase === "ready" ? "warning" : phase === "completed" ? "success" : phase === "draft" ? "muted" : "accent";
 }
 
-/** `◆ PLAN · PHASE`, or the mark alone before there is a plan. */
+/** `⠭⠭ PLAN · PHASE`, or the mark alone before there is a plan. */
 export function renderPlanBadge(plan: PlanState | null | undefined): string {
-	const mark = theme.bold(theme.fg("planMode", "◆ PLAN"));
+	const mark = theme.bold(theme.fg("planMode", "⠭⠭ PLAN"));
 	if (!plan) return mark;
 	return `${mark}${theme.fg("dim", " · ")}${theme.bold(theme.fg(planPhaseColor(plan.phase), planPhaseLabel(plan)))}`;
 }
@@ -148,7 +155,7 @@ export function getPlanRunningStep(plan: PlanState | null): NumberedPlanLeaf | u
 }
 
 /**
- * A plan's progress as the TUI's block bar, at most `maxBarWidth` cells, then
+ * A plan's progress as the TUI's dotted bar, at most `maxBarWidth` cells, then
  * its count: the bar fills the rest of `width`. A finished plan's bar is
  * complete in the success color.
  */
@@ -159,7 +166,8 @@ export function renderPlanProgressBar(plan: PlanState, width: number, maxBarWidt
 	const filled = total === 0 ? 0 : Math.round((completed / total) * barWidth);
 	const fill = total > 0 && completed === total ? "success" : "accent";
 	return truncateToWidth(
-		theme.fg(fill, "█".repeat(filled)) + theme.fg("muted", "░".repeat(barWidth - filled) + count),
+		theme.fg(fill, PROGRESS_GLYPHS.filled.repeat(filled)) +
+			theme.fg("muted", PROGRESS_GLYPHS.remaining.repeat(barWidth - filled) + count),
 		width,
 		"",
 	);
@@ -207,9 +215,9 @@ export function appendWrappedPlanLine(
 }
 
 const ITEM_GLYPHS: Readonly<Record<PlanStepStatus, { glyph: string; color: ThemeColor }>> = {
-	completed: { glyph: "✓", color: "success" },
-	in_progress: { glyph: "●", color: "accent" },
-	pending: { glyph: "○", color: "muted" },
+	completed: { glyph: STATE_GLYPHS.done, color: "success" },
+	in_progress: { glyph: STATE_GLYPHS.active, color: "accent" },
+	pending: { glyph: STATE_GLYPHS.pending, color: "muted" },
 };
 
 /** An item's status glyph, as the cards draw a step's. */

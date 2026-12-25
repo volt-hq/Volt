@@ -6,6 +6,7 @@ import {
 	type RenderFrame,
 	ScrollView,
 	type ScrollViewScrollbar,
+	STATE_GLYPH_WIDTH,
 	truncateToWidth,
 	VStack,
 	visibleWidth,
@@ -36,8 +37,8 @@ function draftOutcomeRows(rows: number): number {
 	return Math.max(2, Math.min(5, Math.floor(rows / 8)));
 }
 
-/** Columns the status strip indents its rows under its badge. */
-const STRIP_INDENT = 2;
+/** Columns the status strip indents its rows under its badge: past the plan's mark. */
+const STRIP_INDENT = 3;
 
 /** The shortest terminal whose strip shows the items before and after the one execution is on. */
 const STRIP_NEIGHBORS_MIN_ROWS = 24;
@@ -115,7 +116,7 @@ export class PlanStatusComponent implements Component {
 				const under = (leaf: NumberedPlanLeaf): boolean => outcome !== undefined && leaf.outcomeIndex === outcome;
 				const row = (leaf: NumberedPlanLeaf): void => {
 					appendPlanItemLines(lines, leaf, width, {
-						indent: STRIP_INDENT + (under(leaf) ? 2 : 0),
+						indent: STRIP_INDENT + (under(leaf) ? STATE_GLYPH_WIDTH + 1 : 0),
 						singleLine: true,
 					});
 				};
