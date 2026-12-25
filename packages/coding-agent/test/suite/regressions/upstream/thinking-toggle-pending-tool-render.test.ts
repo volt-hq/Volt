@@ -9,7 +9,7 @@ import {
 	type ToolPresentation,
 } from "@hansjm10/volt-protocol";
 import { Container, type TUI } from "@hansjm10/volt-tui";
-import { beforeAll, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, test, vi } from "vitest";
 import { getMarkdownTheme, initTheme } from "../../../../src/core/theme/runtime.ts";
 import { TranscriptRows } from "../../../../src/modes/interactive/client/transcript-rows.ts";
 import { TranscriptView } from "../../../../src/modes/interactive/client/transcript-view.ts";
@@ -106,6 +106,14 @@ function createView(transcript: ProjectedEntry[], live: LiveFoldState) {
 	return { state, view, text };
 }
 
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("the transcript drawn afresh while a call runs", () => {
 	beforeAll(() => {
 		initTheme("dark");
@@ -125,7 +133,7 @@ describe("the transcript drawn afresh while a call runs", () => {
 		view.show();
 		// Toggling the thinking blocks draws the transcript afresh while the call runs.
 		view.rebuild();
-		expect(text()).toContain(`● ${TOOL_NAME}`);
+		expect(text()).toContain(`⠊⠱ ${TOOL_NAME}`);
 
 		state.transcript = [assistantEntry(), toolResultEntry("FINAL_RESULT")];
 		state.live = emptyLiveFold(2);
@@ -133,8 +141,8 @@ describe("the transcript drawn afresh while a call runs", () => {
 
 		const shown = text();
 		expect(shown).toContain("FINAL_RESULT");
-		expect(shown).toContain(`✓ ${TOOL_NAME}`);
-		expect(shown).not.toContain(`● ${TOOL_NAME}`);
+		expect(shown).toContain(`⢾⡷ ${TOOL_NAME}`);
+		expect(shown).not.toContain(`⠊⠱ ${TOOL_NAME}`);
 		expect(shown.split(TOOL_NAME).length - 1).toBe(1);
 	});
 
@@ -143,6 +151,6 @@ describe("the transcript drawn afresh while a call runs", () => {
 		view.show();
 
 		expect(text()).toContain("HISTORICAL_RESULT");
-		expect(text()).toContain(`✓ ${TOOL_NAME}`);
+		expect(text()).toContain(`⢾⡷ ${TOOL_NAME}`);
 	});
 });

@@ -14,6 +14,7 @@ import { type Component, createRenderFrame, getCapabilities, type RenderFrame, t
 import { convertToPng } from "../../../utils/image-convert.ts";
 import type { UiIntentSink } from "../ui-node/intents.ts";
 import { ToolCard, type ToolCardImage, type ToolCardState, type ToolCardWork } from "../ui-node/tool-card.ts";
+import { RUNNING_ORBIT_INTERVAL_MS, runningOrbitAnimates } from "./art/running-orbit.ts";
 
 export interface ToolCallRowOptions {
 	readonly showImages?: boolean;
@@ -63,6 +64,8 @@ export class ToolCallRow implements Component {
 	 */
 	private readonly converted = new Map<string, ToolCardImage>();
 	private ticker: ReturnType<typeof setInterval> | undefined;
+	/** Redraws the running call's mark as it orbits. */
+	private orbit: ReturnType<typeof setInterval> | undefined;
 	/** Image conversions still running: the row shows their images once they finish. */
 	private conversions = 0;
 	private disposed = false;
@@ -116,6 +119,15 @@ export class ToolCallRow implements Component {
 			}, 1000);
 			this.ticker.unref?.();
 		}
+		if (update.state !== "running" || !runningOrbitAnimates()) {
+			this.stopOrbit();
+		} else if (this.orbit === undefined) {
+			this.orbit = setInterval(() => {
+				this.options.onChange?.();
+				this.ui.requestRender();
+			}, RUNNING_ORBIT_INTERVAL_MS);
+			this.orbit.unref?.();
+		}
 		if (update.state === "done") this.convertImages();
 		this.sync();
 	}
@@ -155,6 +167,7 @@ export class ToolCallRow implements Component {
 		if (this.disposed) return;
 		this.disposed = true;
 		this.stopTicker();
+		this.stopOrbit();
 		this.card.dispose();
 		this.converted.clear();
 	}
@@ -167,6 +180,11 @@ export class ToolCallRow implements Component {
 	private stopTicker(): void {
 		if (this.ticker !== undefined) clearInterval(this.ticker);
 		this.ticker = undefined;
+	}
+
+	private stopOrbit(): void {
+		if (this.orbit !== undefined) clearInterval(this.orbit);
+		this.orbit = undefined;
 	}
 
 	private createCard(): ToolCard {

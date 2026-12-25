@@ -359,12 +359,12 @@ describe("planning tool presenters", () => {
 		// The pane's header names the current step above the checklist.
 		const paneLines = rows
 			.slice(rows.findIndex((line) => line.startsWith("Checklist ·")))
-			.filter((line) => /^([✓●○] \d|Checklist ·)/.test(line));
+			.filter((line) => /^((?:⢾⡷|⠊⠱|⢎⡱) \d|Checklist ·)/.test(line));
 		expect(paneLines).toEqual([
 			"Checklist · 1/3 complete",
-			"✓ 1 Render the first long planning step without losing EXPANDED_STEP_TAIL",
-			"● 2 Render the active planning step",
-			"○ 3 Render the final pending planning step",
+			"⢾⡷ 1 Render the first long planning step without losing EXPANDED_STEP_TAIL",
+			"⠊⠱ 2 Render the active planning step",
+			"⢎⡱ 3 Render the final pending planning step",
 		]);
 		for (const line of paneLines) expect(cardLines).toContain(line);
 	});
@@ -380,7 +380,7 @@ describe("planning tool presenters", () => {
 		);
 
 		const collapsed = rendered(component);
-		expect(collapsed).toContain("✓ update plan · 3 steps");
+		expect(collapsed).toContain("⢾⡷ update plan · 3 steps");
 		expect(collapsed).not.toContain("new");
 		expect(collapsed).not.toContain("revision");
 		expect(collapsed).not.toContain("DRAFT");
@@ -439,7 +439,7 @@ describe("planning tool presenters", () => {
 		expect(plainTitle(presentation)).toBe(expected);
 		expect(presentation.summary).toBeUndefined();
 		expect(presentation.body).toBeUndefined();
-		expect(rendered(row(name, input))).toContain(`○ ${expected}`);
+		expect(rendered(row(name, input))).toContain(`⢎⡱ ${expected}`);
 	});
 
 	it("titles streaming arguments that are incomplete or of the wrong type", () => {
@@ -518,7 +518,7 @@ describe("planning tool presenters", () => {
 
 		const component = row("update_plan", input);
 		const text = rendered(component);
-		expect(text).toContain("✗ update plan");
+		expect(text).toContain("⡱⢎ update plan");
 		expect(text).toContain("Plan changed; apply the latest planning state and retry");
 		expect(text).not.toContain("planId");
 	});
@@ -646,7 +646,7 @@ describe("planning tool presenters", () => {
 		card.setExpanded(true);
 		const expanded = rendered(card, 60);
 		expect(expanded).toMatch(
-			/^( +)○ 2\.2 Retry transient errors\n\1 {2}Retry idempotent requests on 502, 503, and 504 with\n\1 {2}capped backoff; the fetch tests cover each\.$/m,
+			/^( +)⢎⡱ 2\.2 Retry transient errors\n\1 {3}Retry idempotent requests on 502, 503, and 504 with\n\1 {3}capped backoff; the fetch tests cover each\.$/m,
 		);
 		expect(expanded).toMatch(/^( +)2 Fetch client \(1\/3\)\n\1Retries are bounded and observable\.$/m);
 		expect(expanded).not.toMatch(/FINISHED_DETAIL|FINISHED_LEAF_DETAIL/);
@@ -901,8 +901,8 @@ describe("planning tool presenters", () => {
 
 		const component = row("update_plan_progress", done(planning, args));
 		const collapsed = rendered(component, 80);
-		expect(collapsed).toContain("✓ plan progress · done 2.2 · 3/6");
-		expect(collapsed).toMatch(/^ +✓ 2\.2 Retry transient errors$/m);
+		expect(collapsed).toContain("⢾⡷ plan progress · done 2.2 · 3/6");
+		expect(collapsed).toMatch(/^ +⢾⡷ 2\.2 Retry transient errors$/m);
 		expect(collapsed).toContain("backoff capped at 8s");
 		expect(collapsed).not.toMatch(/EXECUTING|revision|Checklist/);
 	});
@@ -1015,8 +1015,8 @@ describe("planning tool presenters", () => {
 		// At 80 columns nothing is cut: an item's text is at most one row long.
 		const collapsed = rendered(row("update_plan_progress", done({ mode: "build", plan: moved }, args)), 80);
 		expect(collapsed).not.toContain("…");
-		expect(collapsed).toContain(`✓ 2.3 ${longest}`);
-		expect(collapsed).toMatch(/^ +● 3\.1 Update README$/m);
+		expect(collapsed).toContain(`⢾⡷ 2.3 ${longest}`);
+		expect(collapsed).toMatch(/^ +⠊⠱ 3\.1 Update README$/m);
 	});
 
 	it("calls out an outcome once, after both rows, when the two moved items both finished it", () => {
@@ -1339,7 +1339,7 @@ describe("planning tool presenters", () => {
 			],
 		};
 		const collapsed = rendered(row("update_plan", done({ mode: "plan", plan: long }, args)), 80);
-		expect(collapsed).toContain(`○ 3.2 ${longest}`);
+		expect(collapsed).toContain(`⢎⡱ 3.2 ${longest}`);
 		expect(collapsed).not.toContain("…");
 	});
 

@@ -155,8 +155,8 @@ describe("sequential approved-plan progress", () => {
 		const active = status.render(100).lines.map(stripAnsi).join("\n");
 		expect(active).toContain("1/3");
 		// Only the committed current leaf carries the current mark; the one after it is still to do.
-		expect(active).toContain("● 2.1 Second");
-		expect(active).toContain("○ 2.2 Third");
+		expect(active).toContain("⠊⠱ 2.1 Second");
+		expect(active).toContain("⢎⡱ 2.2 Third");
 		await progress(harness, [{ id: second!.id, status: "pending" }]);
 		status.setPlanning(harness.session.planningState);
 		expect(status.render(100).lines.map(stripAnsi).join("\n")).toContain("2.1 Second");

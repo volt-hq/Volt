@@ -116,19 +116,19 @@ describe("a user shell command's transcript row", () => {
 		const { state, view, headers } = createView();
 		state.transcript = [entry];
 		view.show();
-		expect(headers()).toEqual(["$ sleep 2 [success] (2.0s)"]);
+		expect(headers()).toEqual(["⡱ $ sleep 2 [success] (2.0s)"]);
 
 		// A redraw: the thinking-block toggle, or `/reload`.
 		vi.setSystemTime(Date.now() + 5_000);
 		view.rebuild();
-		expect(headers()).toEqual(["$ sleep 2 [success] (2.0s)"]);
+		expect(headers()).toEqual(["⡱ $ sleep 2 [success] (2.0s)"]);
 
 		// A resumed session is another view of the same entry.
 		vi.setSystemTime(Date.now() + 60_000);
 		const resumed = createView();
 		resumed.state.transcript = [entry];
 		resumed.view.show();
-		expect(resumed.headers()).toEqual(["$ sleep 2 [success] (2.0s)"]);
+		expect(resumed.headers()).toEqual(["⡱ $ sleep 2 [success] (2.0s)"]);
 	});
 
 	it.each([
@@ -139,12 +139,12 @@ describe("a user shell command's transcript row", () => {
 		const { view, setBash, headers } = createView();
 		setBash(bashValue("sleep 2", [], exitCode, 2_000));
 		view.show();
-		expect(headers()).toEqual(["$ sleep 2 [success] (2.0s)"]);
+		expect(headers()).toEqual(["⡱ $ sleep 2 [success] (2.0s)"]);
 
 		// The value stays until the turn settles, which adds nothing to the time.
 		vi.setSystemTime(Date.now() + 60_000);
 		view.rebuild();
-		expect(headers()).toEqual(["$ sleep 2 [success] (2.0s)"]);
+		expect(headers()).toEqual(["⡱ $ sleep 2 [success] (2.0s)"]);
 	});
 
 	it("shows no time for a command the host did not time", () => {
@@ -152,25 +152,25 @@ describe("a user shell command's transcript row", () => {
 		const committed = createView();
 		committed.state.transcript = [shellEntry("old", "")];
 		committed.view.show();
-		expect(committed.headers()).toEqual(["$ old [success]"]);
+		expect(committed.headers()).toEqual(["⡱ $ old [success]"]);
 
 		const { view, setBash, headers } = createView();
 		setBash(bashValue("handled", []));
 		view.show();
-		expect(headers()).toEqual(["$ handled [running]"]);
+		expect(headers()).toEqual(["⡱ $ handled [running]"]);
 		vi.setSystemTime(Date.now() + 5_000);
 		setBash(bashValue("handled", [], 0));
 		view.sync();
-		expect(headers()).toEqual(["$ handled [success]"]);
+		expect(headers()).toEqual(["⡱ $ handled [success]"]);
 	});
 
 	it("shows only times of a second or more", () => {
 		const { state, view, headers } = createView();
 		state.transcript = [shellEntry("quick", "", 999)];
 		view.show();
-		expect(headers()).toEqual(["$ quick [success]"]);
+		expect(headers()).toEqual(["⡱ $ quick [success]"]);
 		state.transcript = [shellEntry("quick", "", 1_000)];
 		view.rebuild();
-		expect(headers()).toEqual(["$ quick [success] (1.0s)"]);
+		expect(headers()).toEqual(["⡱ $ quick [success] (1.0s)"]);
 	});
 });

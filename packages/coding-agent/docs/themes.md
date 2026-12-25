@@ -178,7 +178,7 @@ Every theme must define all 54 required color tokens. Fullscreen's optional `scr
 | `scrollbarThumb` | Fullscreen scrollbar thumb background; optional, falls back to `selectedBg` |
 | `searchMatchBg` | Transcript search match background and current-match text; optional, falls back to `selectedBg` |
 | `searchMatchText` | Transcript search match text and current-match background; optional, falls back to `text` |
-| `userMessageBg` | User message background |
+| `userMessageBg` | User message background in `/export` HTML; tints the rule above prompts in the terminal |
 | `userMessageText` | User message text |
 | `customMessageBg` | Extension message background |
 | `customMessageText` | Extension message text |
