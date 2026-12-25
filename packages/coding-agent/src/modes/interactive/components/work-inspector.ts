@@ -269,6 +269,20 @@ function workRows(items: readonly WorkItemView[]): WorkRow[] {
 	return [...new Set(items.map((view) => shared.get(view) ?? view))];
 }
 
+/** The row of the item `workId`, or of the job that shares it. */
+function workRow(rows: readonly WorkRow[], workId: string | undefined): WorkRow | undefined {
+	return rows.find((row) => row.item.workId === workId) ?? rows.find((row) => row.job?.item.workId === workId);
+}
+
+/**
+ * What a cancel of `workId` cancels: the job for its only subagent, since a job cancelled ends its subagent with it and
+ * a subagent cancelled alone fails its job; otherwise the item itself.
+ */
+export function workToCancel(items: readonly WorkItemView[], workId: string): WorkItemView | undefined {
+	const row = workRow(workRows(items), workId);
+	return row?.job?.actions.cancel ? row.job : row;
+}
+
 /** The progress an item reports: its live value's while it runs here, else its latest checkpoint's. */
 function progressOf(view: WorkItemView): { progress?: ClientWorkItem["progress"]; detail?: UiNode } {
 	if (view.live) {
@@ -481,17 +495,9 @@ export class WorkInspector implements Component {
 		this.options.onClose();
 	}
 
-	/** The selected row: the one of the selected item, or of the job it shares its row with. */
-	private selected(rows: readonly WorkRow[]): WorkRow | undefined {
-		return (
-			rows.find((row) => row.item.workId === this.selectedId) ??
-			rows.find((row) => row.job?.item.workId === this.selectedId)
-		);
-	}
-
 	/** Select the selected row by its own id; in the list, the first row once the selected one is gone. */
 	private ensureSelection(rows: readonly WorkRow[]): WorkRow | undefined {
-		const row = this.selected(rows) ?? (this.mode === "list" ? rows[0] : undefined);
+		const row = workRow(rows, this.selectedId) ?? (this.mode === "list" ? rows[0] : undefined);
 		if (row || this.mode === "list") this.selectedId = row?.item.workId;
 		return row;
 	}
@@ -512,8 +518,7 @@ export class WorkInspector implements Component {
 			case "confirm":
 				if (keys.matches(data, "tui.select.confirm") && view) {
 					this.mode = "detail";
-					// A job cancelled ends its subagent with it; a subagent cancelled alone fails its job.
-					const { workId } = (view.job?.actions.cancel ? view.job : view).item;
+					const { workId } = (workToCancel(this.source.items(), view.item.workId) ?? view).item;
 					this.act(() => this.source.cancel(workId), "This work can no longer be cancelled");
 				} else if (keys.matches(data, "tui.select.cancel")) {
 					this.mode = "detail";
@@ -716,7 +721,7 @@ export class WorkInspector implements Component {
 	 */
 	private syncOutput(): void {
 		if (this.mode === "list" || this.selectedId === undefined) return;
-		const view = this.selected(workRows(this.source.items()));
+		const view = workRow(workRows(this.source.items()), this.selectedId);
 		if (!view) return;
 		const workId = view.item.workId;
 		const { detail: _detail, ...live } = view.live ?? { kind: "work", workId };

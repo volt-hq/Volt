@@ -19,6 +19,7 @@ import {
 	HISTORY_PAGE_MAX_ENTRIES,
 	type LiveFoldState,
 	type LiveValue,
+	liveCommitOf,
 	type ProjectedEntry,
 } from "@hansjm10/volt-protocol";
 import type { ConversationObservation, ProtocolClient } from "../../../client/protocol-client.ts";
@@ -136,6 +137,22 @@ export class ConversationWork implements WorkSource {
 	/** The item `workId`, open or finished. */
 	item(workId: string): ClientWorkItem | undefined {
 		return this.options.holder.state.work.get(workId);
+	}
+
+	/**
+	 * Whether the tool call that started `item` returned after `item` ended, by their ordinals, which hold over a lost
+	 * connection. Not so for a subagent resumed after a restart: its call had returned before it ended.
+	 */
+	callReturned({ toolCallId, finishedOrdinal }: ClientWorkItem): boolean {
+		if (toolCallId === undefined || finishedOrdinal === undefined) return false;
+		const { entries } = this.options.holder.state;
+		for (let index = entries.length - 1; index >= 0; index--) {
+			const entry = entries[index]!;
+			if (entry.ordinal < finishedOrdinal) return false;
+			const commit = liveCommitOf(entry);
+			if (commit?.role === "tool" && commit.toolCallId === toolCallId) return true;
+		}
+		return false;
 	}
 
 	/** The last read of `workId`'s newest output that ended: it changes with each, also one that failed or kept the text. */

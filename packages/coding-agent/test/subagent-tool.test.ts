@@ -1645,6 +1645,46 @@ describe("subagent tool", () => {
 		expect(result.details.currentActivity).toBeUndefined();
 	});
 
+	it("shows the description of a child's bash call as its activity, and the command of one without", async () => {
+		const prompts: Array<{ agent: string; task: string }> = [];
+		const controlled = createControlledHandle({
+			id: "sa_scout",
+			sessionId: "session_scout",
+			agent: "scout",
+			prompts,
+		});
+		const manager = {
+			getDefinition: () => createDefinition("scout"),
+			startByName: vi.fn(async () => controlled.handle),
+		} satisfies SubagentToolManager;
+		const tool = createSubagentTool(process.cwd(), { manager });
+		const activities: Array<string | undefined> = [];
+		const execution = tool.execute("call-1", { agent: "scout", task: "press it" }, undefined, (update) =>
+			activities.push(update.details.currentActivity),
+		);
+		await waitUntil(() => prompts.length === 1);
+
+		const command = 'A="$VOLT_SCRATCH_DIR/a"; $A press 1756 M-j';
+		for (const [args, activity] of [
+			[{ command, description: "Press the button" }, "bash Press the button"],
+			[{ command }, `bash ${command}`],
+			[{ command, description: " " }, `bash ${command}`],
+		] as const) {
+			controlled.emit({ type: "tool_execution_start", toolCallId: "bash-1", toolName: "bash", args });
+			await waitUntil(() => activities.at(-1) === activity);
+			controlled.emit({
+				type: "tool_execution_end",
+				toolCallId: "bash-1",
+				toolName: "bash",
+				result: { content: [], details: undefined },
+				isError: false,
+			});
+			await waitUntil(() => activities.at(-1) === undefined);
+		}
+		controlled.complete(createSubagentResult({ id: "sa_scout", sessionId: "session_scout", text: "done" }));
+		await execution;
+	});
+
 	it("does not graft nested registry preflights as completed children", async () => {
 		const prompts: Array<{ agent: string; task: string }> = [];
 		const controlled = createControlledHandle({

@@ -166,6 +166,42 @@ describe("the TUI's work from its client", () => {
 		]);
 	});
 
+	it("tells a call that returned after its work ended from one that had returned before", () => {
+		const toolResult = (ordinal: number, toolCallId: string): ProjectedEntry =>
+			({
+				...message(ordinal, `e${ordinal - 1}`, "user", ""),
+				payload: {
+					message: {
+						role: "toolResult",
+						toolCallId,
+						toolName: "subagent",
+						content: [],
+						isError: false,
+						timestamp: 0,
+					},
+				},
+			}) as ProjectedEntry;
+		const finished = item("sa-1", {
+			kind: "subagent",
+			toolCallId: "call-1",
+			outcome: "completed",
+			finishedOrdinal: 5,
+		});
+		const returned = (work: ClientWorkItem, ...entries: ProjectedEntry[]) =>
+			new ConversationWork({
+				client: () => ({}) as ProtocolClient,
+				holder: holder(stateWith([work], entries)),
+			}).callReturned(work);
+		const asked = message(1, null, "user", "delegate");
+		expect(returned(finished, asked)).toBe(false);
+		expect(returned(finished, asked, toolResult(6, "call-2"))).toBe(false);
+		expect(returned(finished, asked, toolResult(6, "call-1"), message(7, "e6", "assistant", "done"))).toBe(true);
+		// Resumed after a restart, which ended its call, it ended later.
+		expect(returned(finished, asked, toolResult(3, "call-1"), message(7, "e3", "user", "go on"))).toBe(false);
+		expect(returned(item("sa-1", { toolCallId: "call-1" }), asked, toolResult(6, "call-1"))).toBe(false);
+		expect(returned({ ...finished, toolCallId: undefined }, asked, toolResult(6, "call-1"))).toBe(false);
+	});
+
 	it.each([
 		["cancelled", "recorded"],
 		["interrupted", "printed"],

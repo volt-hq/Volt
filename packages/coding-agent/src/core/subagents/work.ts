@@ -67,8 +67,9 @@ export function subagentWorkInput(input: SubagentWorkInput): JsonValue {
 /** Longest activity line, in characters: what a subagent is doing now. */
 export const SUBAGENT_ACTIVITY_MAX_CHARS = 120;
 
-/** The arguments that name what a tool call acts on, in the order an activity line prefers them. */
+/** The arguments that say what a tool call does or acts on, in the order an activity line prefers them. */
 const TOOL_ACTIVITY_ARG_KEYS = [
+	"description",
 	"command",
 	"path",
 	"file_path",
@@ -84,8 +85,9 @@ const TOOL_ACTIVITY_ARG_KEYS = [
 
 /**
  * A subagent's tool call as one activity line, such as `read src/auth.ts`:
- * the tool and the first string argument naming what it acts on, collapsed
- * to one line of at most {@link SUBAGENT_ACTIVITY_MAX_CHARS}.
+ * the tool and the call's description, else the first string argument naming
+ * what it acts on, collapsed to one line of at most
+ * {@link SUBAGENT_ACTIVITY_MAX_CHARS}.
  */
 export function subagentToolActivity(toolName: string, args: unknown): string {
 	let detail: string | undefined;

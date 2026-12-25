@@ -1,7 +1,8 @@
 /**
- * Background subagents a test holds, over the faux provider: the model of a
- * conversation starts them as one background call, and each of them says what
- * the test tells it to, until the test releases its report.
+ * Subagents a test holds, over the faux provider: the model of a conversation
+ * starts them as one call, in the background unless the call says otherwise,
+ * and each of them says what the test tells it to, until the test releases its
+ * report or fails it.
  */
 
 import { join } from "node:path";
@@ -44,8 +45,8 @@ export function confirmation(context: Parameters<FauxResponseFactory>[0]): strin
 	throw new Error("Expected a subagent spawn confirmation in the preflight result");
 }
 
-/** What a held subagent answers next: something it says before it goes on, or its report, which ends it. */
-type Answer = { readonly says: string } | "report";
+/** What a held subagent answers next: something it says before it goes on, or its report or an error, which end it. */
+type Answer = { readonly says: string } | "report" | "error";
 
 /**
  * Subagents a test holds: each answers its report once its task is released, and stops when it is aborted. Until then
@@ -65,6 +66,7 @@ export function heldChildren(tasks: readonly string[]) {
 	};
 	return {
 		release: (task: string) => give(task, "report"),
+		fail: (task: string) => give(task, "error"),
 		say: (task: string, text: string) => give(task, { says: text }),
 		/** The answer of the child `context` is of; undefined for the parent's request. */
 		answer: async (...[context, options]: Parameters<FauxResponseFactory>) => {
@@ -80,6 +82,10 @@ export function heldChildren(tasks: readonly string[]) {
 				return fauxAssistantMessage("", { stopReason: "aborted" });
 			}
 			if (answer === "report") return fauxAssistantMessage(`Report of ${task}`);
+			if (answer === "error") {
+				const error = { kind: "unknown" as const, retryable: false, message: `No answer for ${task}` };
+				return fauxAssistantMessage("", { stopReason: "error", error });
+			}
 			// A tool call keeps the subagent's run going: its result asks for the next answer.
 			return fauxAssistantMessage([fauxText(answer.says), fauxToolCall("ls", {})], { stopReason: "toolUse" });
 		},
@@ -87,8 +93,8 @@ export function heldChildren(tasks: readonly string[]) {
 }
 
 /**
- * The answers of a model that starts `call` as a background subagent call and then ends its turn, and of its held
- * `children`. Parent and children take their answers from one queue, in any order: each answer comes from its context.
+ * The answers of a model that starts `call` as a subagent call, in the background unless `call` says otherwise, and
+ * then ends its turn, and of its held `children`. Parent and children take their answers from one queue, in any order: each answer comes from its context.
  */
 export function delegating(call: JsonObject, children: ReturnType<typeof heldChildren>): FauxResponseFactory {
 	return async (...request) => {
@@ -97,7 +103,7 @@ export function delegating(call: JsonObject, children: ReturnType<typeof heldChi
 		const [context] = request;
 		const results = context.messages.filter((message) => message.role === "toolResult").length;
 		if (results > 1) return fauxAssistantMessage("The work runs in the background.");
-		const spawn = { ...call, background: true };
+		const spawn = { background: true, ...call };
 		return fauxAssistantMessage(
 			fauxToolCall("subagent", results === 0 ? spawn : { ...spawn, confirm: confirmation(context) }),
 			{ stopReason: "toolUse" },

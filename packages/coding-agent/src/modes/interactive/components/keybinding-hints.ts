@@ -16,14 +16,17 @@ function formatKeyPart(part: string, options: KeyTextFormatOptions): string {
 	return options.capitalize ? displayPart.charAt(0).toUpperCase() + displayPart.slice(1) : displayPart;
 }
 
+/** Keys as text; a letter bound on its own stays in lower case, since its capital is another key. */
 export function formatKeyText(key: string, options: KeyTextFormatOptions = {}): string {
 	return key
 		.split("/")
 		.map((k) =>
-			k
-				.split("+")
-				.map((part) => formatKeyPart(part, options))
-				.join("+"),
+			k.length === 1
+				? k
+				: k
+						.split("+")
+						.map((part) => formatKeyPart(part, options))
+						.join("+"),
 		)
 		.join("/");
 }

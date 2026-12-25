@@ -64,8 +64,10 @@ function turnAtWork(ui: TUI, call: { startedAt?: number } = {}) {
 			open: unused,
 		}),
 		activeTab: () => MAIN_WORK_TAB,
+		callReturned: () => false,
 		requestRender: () => ui.requestRender(),
 		onSelect: () => undefined,
+		onDismiss: () => undefined,
 		onOpenInspector: () => undefined,
 	});
 
