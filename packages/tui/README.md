@@ -944,7 +944,7 @@ Scroll for a few seconds before and during the slow workload. Compare those wind
 
 Each line has a UTC end time (`at`), `mode`, elapsed `windowMs`, CPU time for the TUI process only (`cpuMs`), and the renderer's cumulative `getRenderMetrics()` counters (`totals`). Timings are per window, in milliseconds, with `count` and, when nonempty, `p50`, `p95`, and `max`:
 
-- `loopLateMs`: event-loop sampling delay beyond the 10 ms sampling interval. `loaderLateMs`: how late animated loader ticks ran relative to their configured interval (80 ms for **Working**). A loader that survives a restart or mode switch starts a new baseline on its first tick, excluding time spent suspended.
+- `loopLateMs`: event-loop sampling delay beyond the 10 ms sampling interval. `loaderLateMs`: how late animated loader ticks ran relative to the 80 ms interval of the shared animation clock. A loader that survives a restart or mode switch starts a new baseline on its first tick, excluding time spent suspended.
 - `frameMs`: time in the renderer, including synchronous `writeMs` calls for frame output. These passive timings do not measure terminal round trips or when the terminal paints pixels.
 - `scrollToFrameMs` and `inputToFrameMs`: from handling a fullscreen scroll (including prompt lookup, selection auto-scroll and scrollbar drags that move the viewport) or focused-component input to the end of the next frame. Coalesced events count once, from the oldest event of each kind. These exclude time before Volt receives input. Regular mode's native scrollback is outside Volt.
 

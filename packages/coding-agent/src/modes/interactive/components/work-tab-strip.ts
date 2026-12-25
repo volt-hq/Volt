@@ -21,6 +21,7 @@ import {
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
 	type MouseEvent,
+	onAnimationTick,
 	type RenderFrame,
 	sliceByColumn,
 	truncateToWidth,
@@ -170,8 +171,10 @@ export class WorkTabStrip implements Component {
 	private lastActive?: { readonly tabId: string; readonly pill: WorkPill };
 	/** The columns of the tabs as last drawn, from `start` up to `end`. */
 	private targets: { readonly start: number; readonly end: number; readonly onClick: () => void }[] = [];
-	/** Renders the spinner's next frame; pending only after a render that drew running work. */
-	private timer?: ReturnType<typeof setTimeout>;
+	/** Ends the spinner's ticks, which a render that draws running work starts. */
+	private endSpinner?: () => void;
+	/** Running work was drawn since the last tick. Without it the ticks end: a strip is not told that it is hidden. */
+	private spinnerDrawn = false;
 	private disposed = false;
 
 	constructor(options: WorkTabStripOptions) {
@@ -239,13 +242,15 @@ export class WorkTabStrip implements Component {
 			start = end + 1;
 		}
 		if (animated && running) {
-			this.timer ??= setTimeout(
-				() => {
-					this.timer = undefined;
-					this.options.requestRender();
-				},
-				LOADER_INTERVAL_MS - (now % LOADER_INTERVAL_MS),
-			).unref();
+			this.spinnerDrawn = true;
+			this.endSpinner ??= onAnimationTick(() => {
+				if (!this.spinnerDrawn) {
+					this.stopSpinner();
+					return;
+				}
+				this.spinnerDrawn = false;
+				this.options.requestRender();
+			});
 		} else {
 			this.stopSpinner();
 		}
@@ -279,7 +284,7 @@ export class WorkTabStrip implements Component {
 	}
 
 	private stopSpinner(): void {
-		clearTimeout(this.timer);
-		this.timer = undefined;
+		this.endSpinner?.();
+		this.endSpinner = undefined;
 	}
 }

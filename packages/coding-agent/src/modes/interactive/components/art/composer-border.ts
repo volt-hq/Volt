@@ -1,3 +1,4 @@
+import { onAnimationTick } from "@hansjm10/volt-tui";
 import { theme } from "../../../../core/theme/runtime.ts";
 import type { ColorMode, ThemeColor } from "../../../../core/theme/types.ts";
 import {
@@ -21,7 +22,6 @@ import {
  * - Static under REDUCE_MOTION=1 and NO_COLOR.
  */
 
-export const COMPOSER_BORDER_INTERVAL_MS = 60;
 export const COMPOSER_WIPE_DURATION_MS = 550;
 export const COMPOSER_GLINT_CYCLE_MS = 3200;
 
@@ -61,8 +61,8 @@ export function perimeterPosition(edge: ComposerBorderEdge, u: number): number {
 
 /**
  * Stateful animator for the interactive composer border.
- * Keeps zero timers running while idle; schedules ~60ms redraws only during a
- * mode-switch wipe or while a turn is actively running.
+ * Listens to the shared animation clock only during a mode-switch wipe or while
+ * a turn is actively running, and keeps zero timers running while idle.
  */
 export class ComposerBorderAnimator {
 	private readonly requestRender: () => void;
@@ -82,7 +82,7 @@ export class ComposerBorderAnimator {
 	private cachedBrightRgb: Rgb | undefined;
 	private cachedLight: boolean | undefined;
 
-	private timer: NodeJS.Timeout | undefined;
+	private endTicks: (() => void) | undefined;
 
 	constructor(requestRender: () => void, options: ComposerBorderOptions = {}) {
 		this.requestRender = requestRender;
@@ -143,10 +143,10 @@ export class ComposerBorderAnimator {
 		this.cachedLight = undefined;
 	}
 
-	/** Stop any active border animation timer. */
+	/** Stop any active border animation. */
 	stop(): void {
-		clearInterval(this.timer);
-		this.timer = undefined;
+		this.endTicks?.();
+		this.endTicks = undefined;
 		this.wiping = false;
 		this.working = false;
 	}
@@ -204,14 +204,11 @@ export class ComposerBorderAnimator {
 	private syncTimer(): void {
 		const active = !this.reducedMotion && !isNoColor() && (this.wiping || this.working);
 		if (!active) {
-			if (this.timer !== undefined) {
-				clearInterval(this.timer);
-				this.timer = undefined;
-			}
+			this.endTicks?.();
+			this.endTicks = undefined;
 			return;
 		}
-		if (this.timer !== undefined) return;
-		this.timer = setInterval(() => {
+		this.endTicks ??= onAnimationTick(() => {
 			if (this.wiping && this.now() - this.wipeStartedAt >= COMPOSER_WIPE_DURATION_MS) {
 				this.wiping = false;
 				this.previousRgb = undefined;
@@ -220,8 +217,7 @@ export class ComposerBorderAnimator {
 				}
 			}
 			this.requestRender();
-		}, COMPOSER_BORDER_INTERVAL_MS);
-		this.timer.unref();
+		});
 	}
 
 	private styleHorizontalBorder(text: string, edge: "top" | "bottom"): string {
