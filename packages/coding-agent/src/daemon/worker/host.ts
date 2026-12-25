@@ -29,7 +29,7 @@
  * The daemon relays clients to it: a relay offer names a conversation it
  * hosts and the client's kind, and the worker redeems it and serves the
  * stream: a phone's on the remote profile (`serve-phone.ts`), a TUI's on the
- * local profile (`serve-local.ts`). The phone's daemon-backed intents and
+ * terminal profile (`serve-local.ts`). The phone's daemon-backed intents and
  * queries, and its authority, go to the daemon over the worker's connection,
  * scoped to that relay; a lost authority ends the stream with its fatal code.
  * Its completion pushes go the same way, scoped to the conversation and the

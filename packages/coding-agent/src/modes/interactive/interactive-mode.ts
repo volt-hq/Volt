@@ -6520,7 +6520,7 @@ export class InteractiveMode {
 							return;
 						}
 
-						// The transcript drew the branch from its leaf entry.
+						// The transcript drew the branch from the snapshot the host sent for the move.
 						if (result.editorText && !this.editor.getText().trim()) {
 							this.editor.setText(result.editorText);
 						}
