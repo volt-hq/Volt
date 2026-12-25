@@ -68,7 +68,7 @@ export function renderLogo(version: string): string {
 	}
 	const lockup = renderBrailleLockup();
 	const lines = [...lockup.lines];
-	lines[lines.length - 1] = `${lines[lines.length - 1] ?? ""}  ${theme.fg("dim", `v${version}`)}`;
+	lines[lines.length - 1] = `${(lines[lines.length - 1] ?? "").trimEnd()}  ${theme.fg("dim", `v${version}`)}`;
 	return lines.join("\n");
 }
 
@@ -105,6 +105,10 @@ export class StartupHeaderComponent implements Component {
 
 	get isAnimating(): boolean {
 		return this.animating;
+	}
+
+	get isReducedMotion(): boolean {
+		return this.reducedMotion;
 	}
 
 	/** Start the reveal sweep + calm idle sheen animation while the start screen is live and empty. */
@@ -183,14 +187,16 @@ export class StartupHeaderComponent implements Component {
 		if (APP_NAME === "volt" && width >= fullLockupMinWidth && terminalRows >= FULL_LOCKUP_MIN_ROWS) {
 			const lockup = renderBrailleLockup({ elapsedMs, reducedMotion: this.reducedMotion });
 			const versionSheen = elapsedMs === undefined ? 0 : startAnimationStateAt(elapsedMs).versionSheen;
+			let dividerWidth = lockup.width;
 			for (let i = 0; i < lockup.lines.length; i++) {
-				const line = lockup.lines[i]!;
-				const suffix =
-					i === lockup.lines.length - 1 ? `  ${renderVersionLabel(this.options.version, versionSheen)}` : "";
-				addLine(`${line}${suffix}`);
+				const isLast = i === lockup.lines.length - 1;
+				const line = isLast ? lockup.lines[i]!.trimEnd() : lockup.lines[i]!;
+				const rendered = isLast ? `${line}  ${renderVersionLabel(this.options.version, versionSheen)}` : line;
+				if (isLast) dividerWidth = Math.max(lockup.width, visibleWidth(rendered));
+				addLine(rendered);
 			}
 			lines.push("");
-			addLine(renderDivider(Math.min(contentWidth, lockup.width + versionSuffix.length)));
+			addLine(renderDivider(Math.min(contentWidth, dividerWidth)));
 			addWrapped(this.options.compactInstructions, true);
 			addWrapped(this.options.expansionHint);
 			if (width >= 100) {

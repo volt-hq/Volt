@@ -78,6 +78,8 @@ export interface TranscriptScrollbackOptions {
 	readonly replayLines?: () => number;
 	/** What shows above a replay that left older rows out. */
 	readonly replayNotice?: (width: number) => RenderFrame;
+	/** Whether the header (position 0) is final and may commit to scrollback while rows follow it. Default: always. */
+	readonly headerFinal?: () => boolean;
 }
 
 /** Rows fullscreen's list shows as one summary row; regular mode shows them all. */
@@ -448,7 +450,8 @@ export class TranscriptRows implements Component {
 	}
 
 	private isFinal(position: number): boolean {
-		return position === 0 || (this.rows[position - 1]!.final?.() ?? true);
+		if (position === 0) return this.scrollbackOptions.headerFinal?.() ?? true;
+		return this.rows[position - 1]!.final?.() ?? true;
 	}
 
 	/**
