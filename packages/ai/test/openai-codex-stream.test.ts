@@ -1,7 +1,7 @@
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getModel } from "../src/models.ts";
 import {
 	getOpenAICodexWebSocketDebugStats,
@@ -1981,6 +1981,98 @@ describe("openai-codex streaming", () => {
 				providerCode: "usage_limit_reached",
 				message: "You have hit your ChatGPT usage limit (plus plan).",
 			},
+		});
+	});
+
+	describe("a refusal in a WebSocket error event", () => {
+		const model = getModel("openai-codex", "gpt-6.3-astra");
+		const context: Context = { messages: [{ role: "user", content: "Say ok", timestamp: 0 }] };
+		// As received in https://github.com/volt-hq/Volt/issues/1729, which leaves out what the headers held.
+		const usageLimitEvent = {
+			type: "error",
+			error: {
+				type: "usage_limit_reached",
+				message: "The usage limit has been reached",
+				plan_type: "pro",
+				resets_at: 1798322348,
+				limit_window_minutes: 10080,
+				resets_in_seconds: 173940,
+			},
+			status_code: 429,
+			headers: {},
+		};
+
+		beforeEach(() => {
+			vi.spyOn(Date, "now").mockReturnValue(
+				(usageLimitEvent.error.resets_at - usageLimitEvent.error.resets_in_seconds) * 1000,
+			);
+		});
+
+		/** Stub a WebSocket that answers each request with `event`; returns the mock that counts the requests. */
+		function stubWebSocket(event: Record<string, unknown>) {
+			const requested = vi.fn();
+			class RefusingWebSocket extends EventTarget {
+				constructor() {
+					super();
+					queueMicrotask(() => this.dispatchEvent(new Event("open")));
+				}
+				send(): void {
+					requested();
+					queueMicrotask(() => this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) })));
+				}
+				close(): void {}
+			}
+			vi.stubGlobal("WebSocket", RefusingWebSocket);
+			return requested;
+		}
+
+		it("reports a used-up ChatGPT limit as quota, with its sentence, and does not retry it", async () => {
+			const requested = stubWebSocket(usageLimitEvent);
+			const fetchMock = vi.fn();
+			vi.stubGlobal("fetch", fetchMock);
+
+			const result = await streamOpenAICodexResponses(model, context, {
+				apiKey: mockToken(),
+				transport: "auto",
+				maxRetries: 3,
+			}).result();
+
+			expect(result.stopReason).toBe("error");
+			expect(result.error).toEqual({
+				kind: "quota",
+				retryable: false,
+				providerCode: "usage_limit_reached",
+				message: "You have hit your ChatGPT usage limit (pro plan). Try again in ~2899 min.",
+			});
+			expect(requested).toHaveBeenCalledTimes(1);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it.each([
+			{ type: "usage_limit_reached", kind: "quota", retryable: false },
+			{ type: "usage_not_included", kind: "quota", retryable: false },
+			{ type: "rate_limit_exceeded", kind: "rate_limit", retryable: true },
+		])("reports $type as over HTTP", async ({ type, kind, retryable }) => {
+			const event = { ...usageLimitEvent, error: { ...usageLimitEvent.error, type } };
+			const requested = stubWebSocket(event);
+			const fetchMock = vi.fn(async () => Response.json({ error: event.error }, { status: 429 }));
+			vi.stubGlobal("fetch", fetchMock);
+			const options = { apiKey: mockToken() };
+
+			const http = await streamOpenAICodexResponses(model, context, { ...options, transport: "sse" }).result();
+			expect(requested).not.toHaveBeenCalled();
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			const websocket = await streamOpenAICodexResponses(model, context, { ...options, transport: "auto" }).result();
+			expect(requested).toHaveBeenCalledTimes(1);
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+
+			expect(websocket.error).toEqual({
+				kind,
+				retryable,
+				providerCode: type,
+				message: "You have hit your ChatGPT usage limit (pro plan). Try again in ~2899 min.",
+			});
+			expect(websocket.error).toEqual(http.error);
 		});
 	});
 });

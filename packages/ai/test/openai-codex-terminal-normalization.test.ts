@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { streamOpenAICodexResponses } from "../src/providers/openai-codex-responses.ts";
-import type { AssistantMessageEvent, Context, Model } from "../src/types.ts";
+import type { AssistantMessageEvent, Context, Model, ProviderError } from "../src/types.ts";
 
 const model: Model<"openai-codex-responses"> = {
 	id: "gpt-codex-test",
@@ -148,12 +148,79 @@ describe("Codex SSE terminal normalization", () => {
 		expect(message.error?.message).toBe("provider failed");
 	});
 
-	it("preserves explicit protocol error events", async () => {
-		const { events, message } = await runCodexStream([
-			{ type: "error", code: "bad_request", message: "invalid request" },
-		]);
+	it.each<{ name: string; event: Record<string, unknown>; error: ProviderError }>([
+		{
+			name: "a code and a message at the top",
+			event: { type: "error", code: "bad_request", message: "invalid request" },
+			error: {
+				kind: "unknown",
+				retryable: false,
+				providerCode: "bad_request",
+				message: "Codex error: invalid request",
+			},
+		},
+		{
+			name: "a usage limit at the top",
+			event: { type: "error", code: "usage_limit_reached", message: "The usage limit has been reached" },
+			error: {
+				kind: "quota",
+				retryable: false,
+				providerCode: "usage_limit_reached",
+				message: "Codex error: The usage limit has been reached",
+			},
+		},
+		{
+			name: "only a code at the top",
+			event: { type: "error", code: "bad_request" },
+			error: {
+				kind: "unknown",
+				retryable: false,
+				providerCode: "bad_request",
+				message: "Codex error: bad_request",
+			},
+		},
+		{
+			name: "neither a code nor a message",
+			event: { type: "error", status_code: 500 },
+			error: { kind: "unknown", retryable: false, message: 'Codex error: {"type":"error","status_code":500}' },
+		},
+		{
+			name: "a type and a message inside error",
+			event: { type: "error", error: { type: "server_error", message: "provider failed" }, status_code: 500 },
+			error: { kind: "server", retryable: true, providerCode: "server_error", message: "provider failed" },
+		},
+		{
+			name: "a code beside the type inside error",
+			event: {
+				type: "error",
+				error: { type: "invalid_request_error", code: "context_length_exceeded", message: "input refused" },
+			},
+			error: {
+				kind: "context_overflow",
+				retryable: false,
+				providerCode: "context_length_exceeded",
+				message: "input refused",
+			},
+		},
+		{
+			name: "an unlisted type inside error, with status 429",
+			event: { type: "error", error: { type: "account_paused", message: "account paused" }, status_code: 429 },
+			error: { kind: "unknown", retryable: false, providerCode: "account_paused", message: "account paused" },
+		},
+		{
+			name: "only a type inside error",
+			event: { type: "error", error: { type: "server_error" } },
+			error: {
+				kind: "server",
+				retryable: true,
+				providerCode: "server_error",
+				message: "Codex error: server_error",
+			},
+		},
+	])("reads an error event with $name", async ({ event, error }) => {
+		const { events, message } = await runCodexStream([event]);
 
 		expect(events.at(-1)?.type).toBe("error");
-		expect(message.error?.message).toBe("Codex error: invalid request");
+		expect(message.error).toEqual(error);
 	});
 });
