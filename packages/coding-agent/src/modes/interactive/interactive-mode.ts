@@ -98,7 +98,6 @@ import {
 	intentCommandFlagValue,
 	intentCommandForm,
 	intentCommandFormInput,
-	intentCommandUsage,
 	parseIntentCommand,
 	readCommandHints,
 } from "../../client/intent-command.ts";
@@ -8298,7 +8297,7 @@ export class InteractiveMode {
 			);
 		}
 
-		await this.runReview(reviewEngineInput(input, engine), intentCommandUsage(command));
+		await this.runReview(reviewEngineInput(input, engine));
 	}
 
 	/**
@@ -8362,19 +8361,17 @@ export class InteractiveMode {
 	/**
 	 * Start a review as the conversation's detached `review` work (every engine runs the same way) and show the
 	 * job list on it: its progress, steps, and detail, and its cancel key. The command returns once the review has
-	 * started, so the conversation stays usable, and the footer's work line follows the review while the list is
-	 * closed. A review that completes while the list still shows it opens its findings in a new conversation
-	 * (`review_open_session`) and moves the client there; otherwise a status line says how it ended, and Open in
-	 * /work opens its findings.
+	 * started, before it captures what it reviews, so the conversation stays usable, and the footer's work line
+	 * follows the review while the list is closed. A review that completes while the list still shows it opens its
+	 * findings in a new conversation (`review_open_session`) and moves the client there; otherwise a status line says
+	 * how it ended, and Open in /work opens its findings.
 	 */
-	private async runReview(start: ReviewEngineStart, usage: string): Promise<void> {
+	private async runReview(start: ReviewEngineStart): Promise<void> {
 		let workId: string;
 		try {
-			// The host captures what it reviews before the review is work the job list could show.
-			workId = await this.showingReviewWait("Preparing review...", () => this.startReview(start));
+			workId = await this.startReview(start);
 		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			this.showError(message.includes("git") || message.includes("repository") ? `${message} ${usage}` : message);
+			this.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
 		this.showWorkInspector(workId);

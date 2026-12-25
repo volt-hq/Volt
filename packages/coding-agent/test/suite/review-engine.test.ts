@@ -2036,12 +2036,12 @@ export async function run(ctx) {
 			};
 			const ids = [await running(), await running(), await running()];
 			await expect(start(engine(async () => {}))).rejects.toThrow();
-			// The refused review's snapshot was released at once; the others' wait for their runs.
-			expect(snapshots.resolved()).toBe(4);
-			expect(snapshots.disposed()).toBe(1);
+			// The refused review captured nothing; the others' snapshots wait for their runs.
+			expect(snapshots.resolved()).toBe(3);
+			expect(snapshots.disposed()).toBe(0);
 			release.resolve();
 			for (const id of ids) await harness.session.work.settled(id);
-			expect(snapshots.disposed()).toBe(4);
+			expect(snapshots.disposed()).toBe(3);
 		});
 	});
 

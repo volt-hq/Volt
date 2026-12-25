@@ -157,13 +157,17 @@ export async function assertPrReviewCheckout(
 }
 
 /** The provider must still identify the original authorized repository and exact head. */
-export function assertBoundPullRequest(binding: PrReviewPlacement, pullRequest: ReviewPullRequestIdentity): void {
+export function isBoundPullRequest(binding: PrReviewPlacement, pullRequest: ReviewPullRequestIdentity): boolean {
 	const expected = binding.pullRequest;
-	if (
-		pullRequest.providerId !== expected.provider ||
-		pullRequest.number !== expected.number ||
-		pullRequest.url.toLowerCase() !== expected.url.toLowerCase() ||
-		pullRequest.headRefOid !== expected.headRefOid
-	)
-		throw new Error(PR_CHECKOUT_CHANGED);
+	return (
+		pullRequest.providerId === expected.provider &&
+		pullRequest.number === expected.number &&
+		pullRequest.url.toLowerCase() === expected.url.toLowerCase() &&
+		pullRequest.headRefOid === expected.headRefOid
+	);
+}
+
+/** Throws unless `pullRequest` is the bound one, as {@link isBoundPullRequest} says. */
+export function assertBoundPullRequest(binding: PrReviewPlacement, pullRequest: ReviewPullRequestIdentity): void {
+	if (!isBoundPullRequest(binding, pullRequest)) throw new Error(PR_CHECKOUT_CHANGED);
 }

@@ -367,7 +367,7 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 		for (const start of starting) start.retired = true;
 		if (running.length === 0 && starting.length === 0) return;
 		await Promise.all(running.map((runId) => work.cancel(runId).catch(() => undefined)));
-		// A start still resolving its target cancels its review whenever it starts: the grace bounds waiting for it too.
+		// A start still being checked cancels its review whenever it starts: the grace bounds waiting for it too.
 		const stopped = Promise.all([
 			...running.map((runId) => work.settled(runId).catch(() => undefined)),
 			...starting.map(async (start) => {
@@ -477,10 +477,10 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 			const error = errorMessage !== undefined && work?.error?.startsWith(errorMessage) ? work.error : errorMessage;
 			return { status: record.status, ...(error === undefined ? {} : { error }), run: project(record) };
 		}
-		return {
-			status: work?.outcome === "cancelled" ? "cancelled" : "failed",
-			error: work?.error ?? "The review ended without a run record",
-		};
+		// A review cancelled while it captured what it reviews leaves no record, which is no error.
+		const cancelled = work?.outcome === "cancelled";
+		const error = work?.error ?? (cancelled ? undefined : "The review ended without a run record");
+		return { status: cancelled ? "cancelled" : "failed", ...(error === undefined ? {} : { error }) };
 	}
 }
 

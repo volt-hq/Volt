@@ -28,6 +28,7 @@ import { findExactModelReferenceMatch } from "./model-resolver.ts";
 import {
 	assertBoundPullRequest,
 	assertPrReviewCheckout,
+	isBoundPullRequest,
 	PR_CHECKOUT_CHANGED,
 	readPrReviewBinding,
 } from "./pr-review-binding.ts";
@@ -87,6 +88,7 @@ import {
 	type ReviewSnapshotResolutionError,
 	type ReviewTarget,
 	resolveReviewSnapshot,
+	reviewBranchBaseName,
 } from "./review-snapshot.ts";
 import {
 	appendGuardedReviewRun,
@@ -99,6 +101,7 @@ import {
 	dismissedFingerprintsOfFollowedRuns,
 	followUpReviewPlan,
 	getCanonicalReviewRun,
+	type HydratedReviewRunRecord,
 	planCanonicalIncrementalReview,
 	type ReviewIncrementalPlan,
 	type ReviewRunRecord,
@@ -880,6 +883,8 @@ export type ReviewWorkflowResult =
 	  };
 
 export interface PrepareReviewWorkflowOptions {
+	/** What {@link checkReviewPreparation} settled for this review; the preparation checks for itself without it. */
+	check?: ReviewPreparationCheck;
 	probeOrigin?: symbol;
 	target: ReviewTarget;
 	/**
@@ -916,6 +921,19 @@ export interface PrepareReviewWorkflowOptions {
 interface ReviewEngineName {
 	readonly id: string;
 	readonly label: string;
+}
+
+/** What a review runs with that needs no capture, settled by {@link checkReviewPreparation}. */
+export interface ReviewPreparationCheck {
+	readonly controls: ReviewRunControls;
+	/** The models of the built-in pipeline, or the extension engine, which needs none. */
+	readonly reviewer: ReturnType<typeof resolveReviewModels> | { engine: ReviewEngineName; modelWarning?: undefined };
+	/** The reserved origin of a review that may be granted native probes. */
+	readonly probeStart?: ReturnType<typeof prepareProbeAdmission>;
+	/** The run the review follows. */
+	readonly previousRun?: HydratedReviewRunRecord;
+	/** The findings dismissed in that run and those it followed. */
+	readonly dismissedEarlier: Awaited<ReturnType<typeof dismissedFingerprintsOfFollowedRuns>>;
 }
 
 interface PreparedReview {
@@ -1097,6 +1115,24 @@ export function reviewWorkTarget(resolution: Pick<ResolvedReview, "description" 
 	return resolution.workflowDescription ?? resolution.description;
 }
 
+/** What a review of `target` reviews, as its request names it: its work has its title before the capture resolves it. */
+export function reviewRequestTarget(target: ReviewTarget): string {
+	switch (target.kind) {
+		case "uncommitted":
+			return "uncommitted changes";
+		case "branch":
+		case "branch_uncommitted": {
+			const base = target.branchBase ? reviewBranchBaseName(target.branchBase) : target.base;
+			const changes = target.kind === "branch" ? "branch changes" : "branch and uncommitted changes";
+			return base ? `${changes} vs ${base}` : changes;
+		}
+		case "pr":
+			return target.number ? `PR #${target.number}` : "this branch's PR";
+		case "commit":
+			return target.sha ? `commit ${target.sha}` : "commit";
+	}
+}
+
 export class ReviewPreparationCancelledError extends Error {
 	constructor() {
 		super("Review preparation was cancelled.");
@@ -1154,17 +1190,17 @@ export async function resolveBoundReviewSnapshot(
 			expectedUrl: binding.pullRequest.url,
 		});
 		const boundProvider = getCodeHostProvider(binding.pullRequest.provider);
+		// Answered, not thrown: a phone reads why the review ended, where it reads no unexpected error of a capture.
+		const changed = { ok: false, error: PR_CHECKOUT_CHANGED, remoteError: PR_CHECKOUT_CHANGED } as const;
 		codeHostProvider = {
 			...boundProvider,
 			async capturePullRequestContext(captureOptions) {
 				const captured = await boundProvider.capturePullRequestContext(bound(captureOptions));
-				if (captured.ok) assertBoundPullRequest(binding, captured.pullRequest);
-				return captured;
+				return captured.ok && !isBoundPullRequest(binding, captured.pullRequest) ? changed : captured;
 			},
 			async capturePullRequestIdentity(captureOptions) {
 				const captured = await boundProvider.capturePullRequestIdentity(bound(captureOptions));
-				if (captured.ok) assertBoundPullRequest(binding, captured.pullRequest);
-				return captured;
+				return captured.ok && !isBoundPullRequest(binding, captured.pullRequest) ? changed : captured;
 			},
 		};
 	}
@@ -1217,11 +1253,12 @@ export async function verifyBoundPullRequest(
 }
 
 /**
- * Prepare a review, on the built-in pipeline or on `options.engine`: capture what it reviews, find the run it builds on,
- * and name its run. Whoever gets it disposes its snapshot, or has {@link executeReviewWorkflow} do so.
+ * Check what a review asks for as far as it needs no capture, and settle what it runs with: the project's trust, the
+ * bounds of its controls, the run it follows, and its models. Throws what refuses the review.
  */
-export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOptions): Promise<PreparedReviewWorkflow> {
-	throwIfReviewPreparationCancelled(options.signal);
+export async function checkReviewPreparation(
+	options: Omit<PrepareReviewWorkflowOptions, "check">,
+): Promise<ReviewPreparationCheck> {
 	if (options.requireProjectTrust && !options.settingsManager.isProjectTrusted()) {
 		throw new Error("Project trust is required before running a remote review.");
 	}
@@ -1249,6 +1286,24 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 		previousRun && options.sessionManager
 			? await dismissedFingerprintsOfFollowedRuns(options.sessionManager, previousRun)
 			: [];
+	return {
+		controls,
+		reviewer: engine === undefined ? resolveReviewModels(options) : { engine },
+		...(probeStart === undefined ? {} : { probeStart }),
+		...(previousRun === undefined ? {} : { previousRun }),
+		dismissedEarlier,
+	};
+}
+
+/**
+ * Prepare a review, on the built-in pipeline or on `options.engine`: capture what it reviews, find the run it builds on,
+ * and name its run. Whoever gets it disposes its snapshot, or has {@link executeReviewWorkflow} do so.
+ */
+export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOptions): Promise<PreparedReviewWorkflow> {
+	throwIfReviewPreparationCancelled(options.signal);
+	const { engine } = options;
+	const { controls, reviewer, probeStart, previousRun, dismissedEarlier } =
+		options.check ?? (await checkReviewPreparation(options));
 	const { target, resolution } = await resolveBoundReviewSnapshot({
 		target: options.target,
 		cwd: options.cwd,
@@ -1262,7 +1317,6 @@ export async function prepareReviewWorkflow(options: PrepareReviewWorkflowOption
 	});
 	try {
 		if (previousRun) assertFollowsReviewOf(previousRun, resolution, options.workDirectory);
-		const reviewer = engine === undefined ? resolveReviewModels(options) : { engine };
 		const workflowId = options.workflowId ?? createReviewWorkflowId();
 		// A capture that could not keep one Git view is an ordinary review: no grant, no native tool.
 		const probe = isReviewProbeEligible(resolution) ? probeStart?.admit(workflowId, resolution) : undefined;

@@ -5,22 +5,18 @@
  * pinned here where no other test does.
  */
 
-import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
+import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createLoopbackClient } from "../../../src/client/protocol-client.ts";
-import { githubCliCodeHostProvider } from "../../../src/core/code-host/index.ts";
 import { PR_CHECKOUT_CHANGED } from "../../../src/core/pr-review-binding.ts";
-import { serveIrohRemoteConnection } from "../../../src/core/remote/iroh/connection.ts";
 import {
 	executeReviewWorkflow,
 	prepareReviewWorkflow,
 	REMOTE_REVIEW_FAILURE_MESSAGE,
-	type ReviewTarget,
 } from "../../../src/core/review.ts";
 import {
 	type ReviewEngineContext,
@@ -28,169 +24,24 @@ import {
 	ReviewStartError,
 } from "../../../src/core/review-engine.ts";
 import { issueReviewOrigin, prepareProbeAdmission } from "../../../src/core/review-probe/admission.ts";
-import * as snapshots from "../../../src/core/review-snapshot.ts";
-import {
-	type ConversationReviewOptions,
-	type ReviewPipeline,
-	startConversationReview,
-} from "../../../src/core/review-start.ts";
-import { getReviewRun, REVIEW_RUN_CUSTOM_ENTRY_TYPE } from "../../../src/core/review-state.ts";
+import type { ConversationReviewOptions } from "../../../src/core/review-start.ts";
+import { REVIEW_RUN_CUSTOM_ENTRY_TYPE } from "../../../src/core/review-state.ts";
 import { reviewWorkInput } from "../../../src/core/review-work.ts";
-import { createIrohStreamPair } from "../../utilities/iroh-stream-pair.ts";
-import { connectRemotePhone } from "../../utilities/remote-phone.ts";
-import { createHostHarness } from "../host-harness.ts";
 import { probeFixture } from "../probe-fixture.ts";
-
-const LOOK = "ext:reviewer/look";
-const UNCOMMITTED: ReviewTarget = { kind: "uncommitted" };
-const PATHS = ["built-in", "engine"] as const;
-type ReviewPath = (typeof PATHS)[number];
-/** What a start on `path` names besides its target. */
-const on = (path: ReviewPath) => (path === "engine" ? { engine: LOOK } : {});
+import {
+	boundPullRequest,
+	connectPhone,
+	fixture,
+	LOOK,
+	nothingFound,
+	on,
+	PATHS,
+	submit,
+	UNCOMMITTED,
+	watchSnapshots,
+} from "../review-start-fixture.ts";
 
 afterEach(() => vi.restoreAllMocks());
-
-/** A trusted project with one uncommitted change, and its conversation. */
-async function fixture() {
-	const harness = await createHostHarness({ whenUnattached: "keep" });
-	onTestFinished(() => harness.cleanup());
-	const source = await harness.openStartup();
-	const { session, cwd } = source;
-	const { work, sessionManager: manager } = session;
-	session.settingsManager.setProjectTrusted(true);
-	const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: "pipe" }).trim();
-	const file = join(cwd, "value.ts");
-	git("init", "--initial-branch=main");
-	git("config", "user.name", "Test");
-	git("config", "user.email", "test@example.com");
-	git("config", "commit.gpgsign", "false");
-	git("config", "core.autocrlf", "false");
-	// The harness keeps its session database in the working directory.
-	writeFileSync(join(cwd, ".gitignore"), "sessions/\n");
-	git("add", ".gitignore");
-	git("commit", "-m", "initial");
-	writeFileSync(file, "export const value = 1;\n");
-	git("add", "value.ts");
-	git("commit", "-m", "base");
-	writeFileSync(file, "export const value = 2;\n");
-
-	const register = (run: ReviewEngineDeclaration["run"], overrides: Partial<ReviewEngineDeclaration> = {}) =>
-		session.reviewEngines.register({
-			id: LOOK,
-			label: "Look",
-			description: "Looks once.",
-			targets: ["uncommitted", "commit", "pr"],
-			remoteSafe: true,
-			run,
-			...overrides,
-		});
-	const start = (
-		target: ReviewTarget,
-		options: Partial<ConversationReviewOptions> = {},
-		pipeline: ReviewPipeline = { prepare: prepareReviewWorkflow, execute: executeReviewWorkflow },
-	) =>
-		startConversationReview(session, { cwd, agentDir: harness.tempDir }, pipeline, target, {
-			remote: false,
-			...options,
-		});
-	const ended = async (workId: string) => {
-		await work.settled(workId);
-		return { workId, work: work.get(workId), record: getReviewRun(manager, workId) };
-	};
-	return {
-		harness,
-		source,
-		session,
-		cwd,
-		file,
-		git,
-		register,
-		start,
-		ended,
-		/** Start a review and wait for its end. */
-		review: async (...args: Parameters<typeof start>) => ended((await start(...args)).workId),
-		reviews: () => work.list().filter((item) => item.kind === "review"),
-	};
-}
-
-type Fixture = Awaited<ReturnType<typeof fixture>>;
-
-/** What each review captured, with how often the host disposed it. */
-function watchSnapshots() {
-	const captured: Array<{ snapshot: snapshots.ReviewSnapshot; disposals: () => number }> = [];
-	const resolve = snapshots.resolveReviewSnapshot;
-	const capture = vi.spyOn(snapshots, "resolveReviewSnapshot").mockImplementation(async (...args) => {
-		const snapshot = await resolve(...args);
-		if (!("error" in snapshot)) {
-			const dispose = vi.spyOn(snapshot, "dispose");
-			captured.push({ snapshot, disposals: () => dispose.mock.calls.length });
-		}
-		return snapshot;
-	});
-	return { capture, captured, disposals: () => captured.map((entry) => entry.disposals()) };
-}
-
-/** An engine's review of every hunk: with one finding when `found`, and each previous finding fixed. */
-async function submit(ctx: ReviewEngineContext, found = false): Promise<void> {
-	const files = ctx.changedFiles();
-	ctx.pass().diff(
-		files.flatMap((file) => file.hunks.map((hunk) => hunk.id)),
-		64 * 1024,
-	);
-	const checked = { method: "Read it.", rationale: "It is there.", confidence: 0.9 };
-	await ctx.submit({
-		candidates: {
-			summary: "Looked.",
-			limitations: [],
-			candidates: found
-				? [
-						{
-							candidateId: "c1",
-							title: "Value changed",
-							body: "The constant changed from 1 to 2.",
-							trigger: "Read the constant.",
-							impact: "Callers see 2.",
-							category: "correctness",
-							rootCauseKey: "value-changed",
-							priority: 1,
-							confidence: 0.9,
-							changeLocation: { path: "value.ts", side: "head", startLine: 1, endLine: 1 },
-							evidenceLocations: [],
-						},
-					]
-				: [],
-		},
-		verification: {
-			summary: "Checked.",
-			assessment: "complete",
-			decisions: found ? [{ candidateId: "c1", outcome: "accept", ...checked }] : [],
-			priorFindingDecisions: ctx.previousFindings.map(({ id }) => ({
-				findingId: id,
-				outcome: "fixed" as const,
-				...checked,
-			})),
-			limitations: [],
-		},
-	});
-}
-
-/** The model's answers in a built-in review that completes with nothing found. */
-function nothingFound() {
-	const call = (name: string, args: Parameters<typeof fauxToolCall>[1]) =>
-		fauxAssistantMessage(fauxToolCall(name, args), { stopReason: "toolUse" });
-	return [
-		call("report_review_candidates", { summary: "None.", candidates: [], limitations: [] }),
-		call("review_changed_files", {}),
-		call("review_diff", { path: "value.ts" }),
-		call("report_review_verification", {
-			summary: "Done.",
-			assessment: "complete",
-			decisions: [],
-			priorFindingDecisions: [],
-			limitations: [],
-		}),
-	];
-}
 
 describe("a run record that cannot be written", () => {
 	const hostPath = join(homedir(), "volt-1271", "sessions.sqlite");
@@ -211,19 +62,7 @@ describe("a run record that cannot be written", () => {
 
 	it("ends a phone's review on an engine with the host's sentence, not the error's text", async () => {
 		const f = await refusingRecords();
-		const pair = createIrohStreamPair();
-		const connection = serveIrohRemoteConnection({
-			host: f.harness.host,
-			conversation: f.source,
-			stream: pair.host,
-			grant: { schemaVersion: 1, revision: 1, capabilities: ["conversation.observe.v1", "conversation.control.v1"] },
-			redaction: { workspacePath: f.cwd },
-			redirect: {},
-		});
-		onTestFinished(() => connection.close());
-		const phone = connectRemotePhone(pair.phone);
-		await phone.hello();
-		await phone.subscribe(f.source.id);
+		const phone = await connectPhone(f);
 
 		const accepted = await phone.intent("review", { target: "uncommitted", engine: LOOK });
 		if (accepted.type !== "accepted") throw new Error(JSON.stringify(accepted));
@@ -444,100 +283,33 @@ describe.each(PATHS)("the snapshot of a review on the %s path is disposed once",
 		f.register(async (ctx) => await submit(ctx));
 		const other = await f.review({ kind: "commit", sha: "HEAD" }, { engine: LOOK });
 		const { disposals } = watchSnapshots();
-		await expect(f.start(UNCOMMITTED, { ...on(path), previousRunId: other.workId })).rejects.toThrow(
-			"reviewed another target",
-		);
+		// Only the capture shows what the review is of, so it ends the review instead of refusing it.
+		const { work, record } = await f.review(UNCOMMITTED, { ...on(path), previousRunId: other.workId });
+		expect(work).toMatchObject({ outcome: "failed", error: expect.stringContaining("reviewed another target") });
+		expect(record).toBeUndefined();
 		expect(disposals()).toEqual([1]);
-		expect(f.reviews()).toHaveLength(1);
-	});
-
-	it("when three reviews run already", async () => {
-		const f = await fixture();
-		f.register(async (ctx) => await submit(ctx));
-		const release = Promise.withResolvers<void>();
-		onTestFinished(() => release.resolve());
-		for (let running = 0; running < 3; running++) {
-			await f.session.work.start("review", reviewWorkInput("review.uncommitted", "changes"), async () => {
-				await release.promise;
-				return { outcome: "completed" };
-			});
-		}
-		const { disposals } = watchSnapshots();
-		await expect(f.start(UNCOMMITTED, on(path))).rejects.toMatchObject({ code: "limit" });
-		expect(disposals()).toEqual([1]);
-		release.resolve();
 	});
 });
 
-describe("what the built-in review and an engine's still do differently", () => {
-	/** The conversation is bound to a pull request whose head it has checked out; its history is fetched locally. */
-	async function boundPullRequest(f: Fixture) {
-		f.git("checkout", "-b", "topic");
-		f.git("commit", "-am", "change");
-		f.git("remote", "add", "origin", "https://github.com/volt-hq/project.git");
-		const head = f.git("rev-parse", "topic");
-		const pullRequest = {
-			providerId: "github",
-			number: 1271,
-			title: "Change",
-			body: "",
-			url: "https://github.com/volt-hq/project/pull/1271",
-			baseRefName: "main",
-			headRefName: "topic",
-			baseRefOid: f.git("rev-parse", "main"),
-			headRefOid: head,
-		};
-		const fetchPlan = {
-			remote: "origin",
-			remoteUrl: f.cwd,
-			base: { remoteRef: "refs/heads/main", localRef: "refs/review/base" },
-			head: { remoteRef: "refs/heads/topic", localRef: "refs/review/head" },
-			diffCommand: "git diff main...topic",
-		};
-		const manifest = {
-			status: "complete" as const,
-			capturedAt: new Date().toISOString(),
-			linkedIssueCount: 0,
-			discussionEntryCount: 0,
-			renderedLinkedIssueCount: 0,
-			renderedDiscussionEntryCount: 0,
-			renderedBytes: 0,
-			limitations: [],
-			fingerprint: "d".repeat(64),
-		};
-		const context = vi.spyOn(githubCliCodeHostProvider, "capturePullRequestContext").mockResolvedValue({
-			ok: true,
-			pullRequest,
-			fetchPlan,
-			context: { manifest, linkedIssues: [], discussionEntries: [], rendered: "" },
+it.each(PATHS)("captures nothing for a review on the %s path when three run already", async (path) => {
+	const f = await fixture();
+	f.register(async (ctx) => await submit(ctx));
+	const release = Promise.withResolvers<void>();
+	onTestFinished(() => release.resolve());
+	for (let running = 0; running < 3; running++) {
+		await f.session.work.start("review", reviewWorkInput("review.uncommitted", "changes"), async () => {
+			await release.promise;
+			return { outcome: "completed" };
 		});
-		const identity = vi
-			.spyOn(githubCliCodeHostProvider, "capturePullRequestIdentity")
-			.mockResolvedValue({ ok: true, pullRequest, fetchPlan });
-		const verify = vi.spyOn(githubCliCodeHostProvider, "verifyPullRequestHead").mockResolvedValue();
-		await f.session.sessionWriter.recordPrReviewBinding({
-			workspaceName: "project",
-			workspaceGeneration: 1,
-			worktreeId: "review-1271",
-			cwd: f.cwd,
-			sourceCwd: f.cwd,
-			commonDirectory: join(f.cwd, ".git"),
-			pullRequest: {
-				provider: "github",
-				url: pullRequest.url,
-				number: pullRequest.number,
-				title: pullRequest.title,
-				repository: "volt-hq/project",
-				headRefName: "topic",
-				headRefOid: head,
-			},
-			repositoryId: "github:github.com/volt-hq/project",
-			headRepositoryId: "github:github.com/volt-hq/project",
-			remote: "origin",
-		});
-		return { context, identity, verify };
 	}
+	const { capture } = watchSnapshots();
+	await expect(f.start(UNCOMMITTED, on(path))).rejects.toMatchObject({ code: "limit" });
+	expect(capture).not.toHaveBeenCalled();
+	expect(f.reviews()).toHaveLength(3);
+	release.resolve();
+});
 
+describe("what the built-in review and an engine's still do differently", () => {
 	it("captures a pull request for an engine by its identity only, without its discussion", async () => {
 		const f = await fixture();
 		const { context, identity, verify } = await boundPullRequest(f);
@@ -578,10 +350,10 @@ describe("what the built-in review and an engine's still do differently", () => 
 	it("refuses the built-in review without a model, and starts an engine's", async () => {
 		const f = await fixture();
 		vi.spyOn(f.session, "model", "get").mockReturnValue(undefined);
-		const { disposals } = watchSnapshots();
+		const { capture } = watchSnapshots();
 		await expect(f.start(UNCOMMITTED)).rejects.toThrow("No model available for review. Use /model to select one.");
 		expect(f.reviews()).toEqual([]);
-		expect(disposals()).toEqual([1]);
+		expect(capture).not.toHaveBeenCalled();
 
 		let model: ReviewEngineContext["model"] | "not run" = "not run";
 		f.register(async (ctx) => {

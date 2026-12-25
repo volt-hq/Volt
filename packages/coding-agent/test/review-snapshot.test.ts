@@ -36,6 +36,7 @@ import {
 	BYTE_REVIEW_PATHS as P,
 	TOO_LONG_NAME,
 } from "./utilities/byte-review-repository.ts";
+import { installNodeCommandShim } from "./utilities/node-command-shim.ts";
 
 const OPTIONS = { maxCommitRefBytes: 1_024, maxPullRequestNumber: 2_147_483_647 };
 
@@ -58,21 +59,6 @@ function processIsAlive(pidPath: string): boolean {
 	} catch {
 		return false;
 	}
-}
-
-function installNodeCommandShim(directory: string, command: string, source: string): void {
-	const fixture = join(directory, `fake-${command}.mjs`);
-	writeFileSync(fixture, source);
-	if (process.platform === "win32") {
-		writeFileSync(
-			join(directory, `${command}.cmd`),
-			`@echo off\r\n"${process.execPath}" "${fixture}" %*\r\nexit /b %errorlevel%\r\n`,
-		);
-		return;
-	}
-	const executable = join(directory, command);
-	writeFileSync(executable, `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`);
-	chmodSync(executable, 0o755);
 }
 
 interface GitHubShimConfig {
@@ -912,7 +898,11 @@ if (!args.includes("--numstat")) {
 
 		const result = await resolveReviewSnapshot({ kind: "commit", sha: "HEAD" }, repository, OPTIONS);
 		if (!("error" in result)) snapshots.push(result);
-		expect(result).toEqual({ error: "git diff --numstat is missing a changed-file entry." });
+		// Nothing expected this failure, so a phone gets a sentence of the host's own.
+		expect(result).toEqual({
+			error: "git diff --numstat is missing a changed-file entry.",
+			remoteError: "Could not capture the review snapshot.",
+		});
 	});
 
 	it("retains explicit zero line counts for a mode-only change", async () => {
