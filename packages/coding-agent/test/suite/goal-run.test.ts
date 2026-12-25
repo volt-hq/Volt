@@ -1,5 +1,5 @@
 /**
- * A goal the session keeps going (`runGoal`): how it starts and what refuses it, the turns that follow each other
+ * A goal the session keeps going (`start_goal`): how it starts and what refuses it, the turns that follow each other
  * and what they wait for, and what ends or stops it. Only the timers are fake, and a second goes by at a time, so that
  * the goal starts at most one turn in each.
  */
@@ -7,12 +7,16 @@
 import { type AssistantMessage, type Context, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
 import { WORK_NOTICE_CUSTOM_TYPE } from "@hansjm10/volt-protocol";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { ExtensionAPI } from "../../src/core/extensions/index.ts";
+import type { ExtensionAPI, ExtensionContext } from "../../src/core/extensions/index.ts";
 import { formatGoalCheckpoint, GOAL_CONTINUE_TEXT, GOAL_CUSTOM_TYPE, type GoalState } from "../../src/core/goal.ts";
 import { ClientScope } from "../../src/core/host/client-scope.ts";
-import type { ConversationSessionWriter } from "../../src/core/session-writer.ts";
+import type { ConversationHost } from "../../src/core/host/conversation-host.ts";
+import type { PlanningState } from "../../src/core/planning.ts";
+import { type IntentContext, intentRegistry, LOCAL_INTENT_PROFILE } from "../../src/core/protocol/intents/index.ts";
+import { createAgentSession } from "../../src/core/sdk.ts";
 import type { BashOperations } from "../../src/core/tools/bash.ts";
 import * as nativeTools from "../../src/core/tools/index.ts";
+import { createFakeConversation } from "../utilities/fake-conversation-host.ts";
 import { createHarness, getMessageText, type Harness, type HarnessOptions } from "./harness.ts";
 
 const OBJECTIVE = "Complete the CSV export, with tests and docs";
@@ -20,6 +24,17 @@ const ITEMS: GoalState["items"] = [
 	{ id: "1", text: "The export writes every column", status: "done", note: "export.test.ts passes" },
 	{ id: "2", text: "The docs describe the export", status: "open" },
 ];
+const READY_PLAN: PlanningState = {
+	mode: "plan",
+	plan: {
+		id: "plan-1",
+		revision: 1,
+		phase: "ready",
+		title: "Export",
+		summary: "Write the export.",
+		steps: [{ id: "step-1", text: "Write it", status: "pending" }],
+	},
+};
 const OVERLOADED = { kind: "overloaded", retryable: true, message: "overloaded_error" } as const;
 
 const harnesses: Harness[] = [];
@@ -125,7 +140,22 @@ async function passHeld(seconds: number): Promise<void> {
 	}
 }
 
-const startGoal = (harness: Harness, objective?: string) => harness.session.runGoal(objective);
+/** What a local client's intents run on. */
+function localClient({ session }: Harness): IntentContext {
+	return {
+		target: {
+			session,
+			conversation: createFakeConversation(session).conversation,
+			host: {} as ConversationHost,
+			client: { id: "tui", move: { kind: "in_place", onMoved: () => {} } },
+		},
+		services: { abortRun: (target) => target.abort("keyboard_interrupt") },
+		profile: LOCAL_INTENT_PROFILE,
+	};
+}
+
+const startGoal = async (harness: Harness, objective?: string) =>
+	intentRegistry.invoke(localClient(harness), "start_goal", objective === undefined ? {} : { objective });
 
 /** Start a goal and wait for its first turn to settle. */
 async function started(harness: Harness): Promise<void> {
@@ -187,16 +217,53 @@ describe("starting a goal", () => {
 		{ name: "to resume an active goal", goal: { status: "active" }, reason: "already active" },
 		{ name: "to resume a complete goal", goal: { status: "complete" }, reason: "this one is complete" },
 		{ name: "to resume without a goal", reason: "no goal to resume" },
+		{
+			name: "an objective of 8,001 characters",
+			goal: {},
+			objective: "x".repeat(8_001),
+			reason: '"objective" must have 1 to 8000 characters',
+		},
 	])("refuses $name, and keeps what was there", async ({ goal, options, objective, reason }) => {
 		const harness = await open(options);
 		if (goal) await seedGoal(harness, goal);
 		const requests = answer(harness);
 		const before = { branch: harness.sessionManager.getBranch(), planning: harness.session.planningState };
-		await expect(harness.session.runGoal(objective)).rejects.toThrow(reason);
+		await expect(startGoal(harness, objective)).rejects.toThrow(reason);
 		await pass(harness, 2);
 		expect({ branch: harness.sessionManager.getBranch(), planning: harness.session.planningState }).toEqual(before);
 		expect(harness.session.isBusy).toBe(false);
 		expect(requests).toEqual([]);
+	});
+
+	it("refuses while a plan is open, and keeps it", async () => {
+		const harness = await open();
+		await harness.session.sessionWriter.appendPlanningState(READY_PLAN);
+		const requests = answer(harness);
+		const before = { branch: harness.sessionManager.getBranch(), planning: harness.session.planningState };
+		await expect(startGoal(harness, OBJECTIVE)).rejects.toThrow("plan");
+		await pass(harness, 2);
+		expect({ branch: harness.sessionManager.getBranch(), planning: harness.session.planningState }).toEqual(before);
+		expect(requests).toEqual([]);
+	});
+
+	it("takes an objective of 8,000 characters", async () => {
+		const harness = await open();
+		answer(harness);
+		const objective = "x".repeat(8_000);
+		await startGoal(harness, objective);
+		expect(harness.session.planningState.goal).toMatchObject({ objective, status: "active" });
+	});
+
+	it("refuses a second start while the first is starting", async () => {
+		const harness = await open();
+		const requests = answer(harness);
+		const first = startGoal(harness, OBJECTIVE);
+		await expect(startGoal(harness, "Other")).rejects.toThrow("already starting");
+		await first;
+		await harness.session.waitForIdle();
+		expect(requests).toEqual([formatGoalCheckpoint(harness.session.planningState.goal!)]);
+		expect(harness.session.planningState.goal).toMatchObject({ objective: OBJECTIVE, status: "active" });
+		expect(goalMessages(harness)).toHaveLength(1);
 	});
 
 	it("refuses while a run is going, and keeps an earlier goal", async () => {
@@ -208,7 +275,7 @@ describe("starting a goal", () => {
 		await turn.asked;
 		const branch = harness.sessionManager.getBranch();
 		for (const objective of ["Other", undefined]) {
-			await expect(harness.session.runGoal(objective)).rejects.toThrow("only while nothing runs");
+			await expect(startGoal(harness, objective)).rejects.toThrow("only while nothing runs");
 		}
 		expect(harness.sessionManager.getBranch()).toEqual(branch);
 		expect(harness.session.planningState.goal).toEqual(earlier);
@@ -274,6 +341,56 @@ describe("the turns of a goal", () => {
 			{ text: checkpoint, display: true },
 			{ text: GOAL_CONTINUE_TEXT, display: false },
 		]);
+	});
+
+	it.each(["agent_start", "message_start"] as const)(
+		"hold the objective after the first was stopped at its %s",
+		async (event) => {
+			let aborted = false;
+			const abortOnce = (_event: unknown, ctx: ExtensionContext) => {
+				if (aborted) return;
+				aborted = true;
+				ctx.abort();
+			};
+			const harness = await open({
+				extensionFactories: [
+					(volt) => {
+						if (event === "agent_start") volt.on("agent_start", abortOnce);
+						else volt.on("message_start", abortOnce);
+					},
+				],
+			});
+			const objectives: boolean[] = [];
+			harness.setResponses(
+				Array.from({ length: 10 }, () => (context: Context) => {
+					objectives.push(context.messages.some((message) => getMessageText(message).includes(OBJECTIVE)));
+					return done();
+				}),
+			);
+			await started(harness);
+			expect(aborted).toBe(true);
+			await pass(harness, 4);
+			expect(status(harness)).toBe("active");
+			expect(objectives.length).toBeGreaterThanOrEqual(3);
+			expect(objectives).not.toContain(false);
+			const checkpoint = formatGoalCheckpoint(harness.session.planningState.goal!);
+			expect(goalMessages(harness).filter(({ display }) => display)).toEqual([{ text: checkpoint, display: true }]);
+		},
+	);
+
+	it("end once the goal is finished", async () => {
+		const harness = await open({ createSession: createAgentSession });
+		const outcome = { id: "1", status: "done", note: "export.test.ts passes" };
+		const requests = answer(harness, [
+			() => callTool("update_goal", { add: [ITEMS[0]!.text], update: [outcome], finish: true }),
+			// The session that checks the goal finds no gap.
+			() => callTool("report_goal_gaps", { gaps: [] }),
+		]);
+		await started(harness);
+		expect(status(harness)).toBe("complete");
+		expect(requests).toHaveLength(3);
+		await pass(harness, 5);
+		expect(requests).toHaveLength(3);
 	});
 
 	it("are started by messages no extension can send", async () => {
@@ -535,13 +652,13 @@ describe("the turns of a goal", () => {
 describe("stopping a goal", () => {
 	/** An answer that ends only as its request is aborted. */
 	const running = () => {
-		const asked = Promise.withResolvers<void>();
+		const asked = Promise.withResolvers<AbortSignal | undefined>();
 		return {
 			asked: asked.promise,
 			response: (_context: Context, options: { signal?: AbortSignal } | undefined) =>
 				new Promise<AssistantMessage>((_resolve, reject) => {
 					options?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-					asked.resolve();
+					asked.resolve(options?.signal);
 				}),
 		};
 	};
@@ -576,6 +693,14 @@ describe("stopping a goal", () => {
 		},
 		"the session's own abort": ({ session }: Harness) => session.abort("disposal"),
 		"a compaction": ({ session }: Harness) => session.compact(),
+		"the abort intent": (harness: Harness) => intentRegistry.invoke(localClient(harness), "abort", {}),
+		"the abort intent that takes the queue back": (harness: Harness) =>
+			intentRegistry.invoke(localClient(harness), "abort", { withdrawQueued: true }),
+		"the abort intent for a compaction": (harness: Harness) =>
+			intentRegistry.invoke(localClient(harness), "abort", { operation: "compaction" }),
+		"the abort intent for a navigation": (harness: Harness) =>
+			intentRegistry.invoke(localClient(harness), "abort", { operation: "navigation" }),
+		"the abort_retry intent": (harness: Harness) => intentRegistry.invoke(localClient(harness), "abort_retry", {}),
 	};
 
 	it.each<[keyof typeof ABORTS, keyof typeof MOMENTS, "stopped" | "active"]>([
@@ -586,6 +711,13 @@ describe("stopping a goal", () => {
 		["the session's own abort", "between turns", "active"],
 		["the session's own abort", "while a request waits to be retried", "active"],
 		["a compaction", "while a request waits to be retried", "active"],
+		["the abort intent", "during a turn", "stopped"],
+		["the abort intent", "between turns", "stopped"],
+		["the abort intent that takes the queue back", "during a turn", "stopped"],
+		["the abort intent that takes the queue back", "between turns", "stopped"],
+		["the abort intent for a compaction", "between turns", "stopped"],
+		["the abort intent for a navigation", "between turns", "active"],
+		["the abort_retry intent", "while a request waits to be retried", "stopped"],
 	])("%s %s leaves it %s", async (abort, moment, expected) => {
 		const harness = await open({
 			seed: (log) => log.user("What does the export hold?").assistant("The names."),
@@ -608,36 +740,38 @@ describe("stopping a goal", () => {
 		expect(goalMessages(harness).filter(({ display }) => display)).toHaveLength(1);
 	});
 
-	it("lets no settlement start a turn while the stop waits to commit", async () => {
-		const harness = await open();
-		const turn = running();
-		harness.setResponses([turn.response, ...Array.from({ length: 10 }, done)]);
-		await startGoal(harness, OBJECTIVE);
-		await turn.asked;
-		const commit = Promise.withResolvers<void>();
-		const writer = harness.session.sessionWriter as ConversationSessionWriter;
-		const guarded = writer.guarded.bind(writer);
-		vi.spyOn(writer, "guarded").mockImplementationOnce((guard) => {
-			const held = guarded(guard);
-			return {
-				...held,
-				appendPlanningState: async (planning) => {
-					await commit.promise;
-					return held.appendPlanningState(planning);
-				},
-			};
-		});
-		const stopped = Promise.all([harness.session.stopGoal(), harness.session.abort("keyboard_interrupt")]);
-		await until(() => harness.eventsOfType("agent_settled").length === 1);
-		await pass(harness, 3);
-		expect(harness.faux.state.callCount).toBe(1);
-		expect(status(harness)).toBe("active");
-		commit.resolve();
-		await stopped;
-		expect(status(harness)).toBe("stopped");
-		await pass(harness, 3);
-		expect(harness.faux.state.callCount).toBe(1);
-	});
+	it.each(["a stop with an abort", "the abort intent"] as const)(
+		"lets no settlement start a turn while the stop waits to commit: %s",
+		async (abort) => {
+			const harness = await open();
+			const turn = running();
+			harness.setResponses([turn.response, ...Array.from({ length: 10 }, done)]);
+			await startGoal(harness, OBJECTIVE);
+			const signal = await turn.asked;
+			const commit = Promise.withResolvers<void>();
+			const { conversation } = harness.control;
+			const setPlanning = conversation.setPlanning.bind(conversation);
+			vi.spyOn(conversation, "setPlanning").mockImplementationOnce(async (...change) => {
+				await commit.promise;
+				return setPlanning(...change);
+			});
+			let answered = false;
+			const stopped = ABORTS[abort](harness).then(() => {
+				answered = true;
+			});
+			expect(signal?.aborted).toBe(true);
+			await until(() => harness.eventsOfType("agent_settled").length === 1);
+			await pass(harness, 3);
+			expect(harness.faux.state.callCount).toBe(1);
+			expect(answered).toBe(false);
+			expect(status(harness)).toBe("active");
+			commit.resolve();
+			await stopped;
+			expect(status(harness)).toBe("stopped");
+			await pass(harness, 3);
+			expect(harness.faux.state.callCount).toBe(1);
+		},
+	);
 
 	it("happens as it starts too", async () => {
 		const harness = await open();

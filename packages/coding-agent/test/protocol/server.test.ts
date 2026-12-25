@@ -6,11 +6,12 @@
  */
 
 import { join } from "node:path";
+import { fauxAssistantMessage } from "@hansjm10/volt-ai";
 import type { HostFrame } from "@hansjm10/volt-protocol";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createLoopbackClient, ProtocolClient, ProtocolRejectedError } from "../../src/client/protocol-client.ts";
 import type { HostedConversation } from "../../src/core/host/hosted-conversation.ts";
-import { localProfile } from "../../src/core/protocol/profiles.ts";
+import { localProfile, remoteProfile } from "../../src/core/protocol/profiles.ts";
 import { serveConnection } from "../../src/core/protocol/server/connection.ts";
 import { createLoopbackRpcTransportPair, type RpcTransport } from "../../src/core/protocol/transport/index.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
@@ -167,6 +168,70 @@ describe("protocol server on the local profile", () => {
 		// The committed entry ended the stream; the live state holds no streaming message.
 		expect(client.live.assistant).toBeUndefined();
 		expect(client.live.values.get("usage")).toMatchObject({ kind: "usage" });
+	});
+
+	it("lets a client on the remote profile start, stop, and resume a goal, and tells its host of each accepted start", async () => {
+		const { harness, conversation } = await setup({ whenUnattached: "keep" });
+		const { session } = conversation;
+		const status = () => session.planningState.goal?.status;
+		const answer = Promise.withResolvers<void>();
+		cleanups.push(async () => answer.resolve());
+		harness.faux.setResponses(
+			Array.from({ length: 5 }, () => async () => {
+				await answer.promise;
+				return fauxAssistantMessage("Done.");
+			}),
+		);
+		const onInputAccepted = vi.fn();
+		const pair = createLoopbackRpcTransportPair();
+		const connection = serveConnection(
+			pair.server,
+			remoteProfile({
+				grant: {
+					schemaVersion: 1,
+					revision: 1,
+					capabilities: ["conversation.observe.v1", "conversation.control.v1"],
+				},
+				redaction: { workspacePath: conversation.cwd },
+				bound: conversation.id,
+			}),
+			{ host: harness.host, conversation, onInputAccepted },
+		);
+		const client = new ProtocolClient();
+		await client.connect(pair.client);
+		cleanups.push(async () => {
+			await client.stop();
+			await connection.closed.catch(() => undefined);
+		});
+		const here = () => ({ expectedOrdinal: session.sessionManager.getOrdinal() });
+		const objective = "Complete the CSV export";
+
+		await expect(client.intent("start_goal", { objective })).rejects.toMatchObject({
+			reason: { code: "invalid_input" },
+		});
+		await expect(client.intent("start_goal", {}, here())).rejects.toThrow("no goal to resume");
+		const outdated = here();
+		await session.sessionWriter.appendCustomEntry("first branch");
+		const target = session.sessionManager.getLeafId()!;
+		await session.sessionWriter.appendCustomEntry("further on");
+		await session.navigateTree(target, { summarize: false });
+		await expect(client.intent("start_goal", { objective }, outdated)).rejects.toMatchObject({
+			reason: { code: "stale" },
+		});
+		expect(status()).toBeUndefined();
+		expect(onInputAccepted).not.toHaveBeenCalled();
+
+		await client.intent("start_goal", { objective }, here());
+		expect(status()).toBe("active");
+		expect(onInputAccepted.mock.calls).toEqual([[conversation]]);
+		await expect(client.intent("start_goal", { objective }, here())).rejects.toThrow("already active");
+		await client.intent("abort", {}, here());
+		expect(status()).toBe("stopped");
+		expect(onInputAccepted).toHaveBeenCalledTimes(1);
+		await client.intent("start_goal", {}, here());
+		expect(status()).toBe("active");
+		expect(onInputAccepted).toHaveBeenCalledTimes(2);
+		await client.intent("abort", {}, here());
 	});
 
 	it("rejects unknown intents and invalid input, and answers a retried intent id with the same outcome", async () => {

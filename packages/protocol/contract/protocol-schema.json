@@ -218,6 +218,7 @@
 				"plan_execute",
 				"plan_change",
 				"plan_discard",
+				"start_goal",
 				"new_session",
 				"switch_session",
 				"fork",
@@ -6207,6 +6208,9 @@
 					"$ref": "#/$defs/Frame.intent.plan_discard"
 				},
 				{
+					"$ref": "#/$defs/Frame.intent.start_goal"
+				},
+				{
 					"$ref": "#/$defs/Frame.intent.new_session"
 				},
 				{
@@ -8584,6 +8588,34 @@
 				},
 				"input": {
 					"$ref": "#/$defs/IntentInput.set_web_search_key"
+				}
+			},
+			"additionalProperties": false
+		},
+		"Frame.intent.start_goal": {
+			"type": "object",
+			"required": [
+				"type",
+				"intentId"
+			],
+			"properties": {
+				"type": {
+					"type": "string",
+					"const": "start_goal"
+				},
+				"intentId": {
+					"$ref": "#/$defs/RpcConversationIdentifier"
+				},
+				"conversation": {
+					"type": "string",
+					"maxLength": 512,
+					"pattern": "^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$"
+				},
+				"expectedOrdinal": {
+					"$ref": "#/$defs/RpcSafeNonNegativeInteger"
+				},
+				"input": {
+					"$ref": "#/$defs/IntentInput.start_goal"
 				}
 			},
 			"additionalProperties": false
@@ -12930,6 +12962,18 @@
 							"type": "null"
 						}
 					]
+				}
+			},
+			"additionalProperties": false
+		},
+		"IntentInput.start_goal": {
+			"type": "object",
+			"properties": {
+				"objective": {
+					"type": "string",
+					"minLength": 1,
+					"maxLength": 8000,
+					"x-volt-expected": "have 1 to 8000 characters"
 				}
 			},
 			"additionalProperties": false
