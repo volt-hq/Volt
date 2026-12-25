@@ -149,10 +149,11 @@ export function styledWorkState(view: Pick<WorkItemView, "item" | "live" | "susp
 	return theme.fg(style.color, `${style.glyph} ${label}`);
 }
 
-/** An item's state as its glyph alone, styled. */
-export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "suspended">): string {
-	const style = stateStyle(workStateLabel(view));
-	return theme.fg(style.color, style.glyph);
+/** An item's state as its glyph alone, styled; running work shows `spinner` in its place, when given. */
+export function styledWorkGlyph(view: Pick<WorkItemView, "item" | "live" | "suspended">, spinner?: string): string {
+	const label = workStateLabel(view);
+	const style = stateStyle(label);
+	return theme.fg(style.color, label === "running" && spinner !== undefined ? spinner : style.glyph);
 }
 
 /** How long an item ran or runs (in whole seconds while it runs); empty for suspended work, and when the log has no start time. */

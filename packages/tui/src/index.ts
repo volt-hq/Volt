@@ -31,7 +31,7 @@ export {
 export { HStack } from "./components/h-stack.ts";
 export { Image, type ImageOptions, type ImageTheme } from "./components/image.ts";
 export { Input } from "./components/input.ts";
-export { Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
+export { LOADER_FRAMES, LOADER_INTERVAL_MS, Loader, type LoaderIndicatorOptions } from "./components/loader.ts";
 export { type DefaultTextStyle, Markdown, type MarkdownOptions, type MarkdownTheme } from "./components/markdown.ts";
 export { type MultiSelectItem, MultiSelectList, type MultiSelectListProps } from "./components/multi-select-list.ts";
 export {
