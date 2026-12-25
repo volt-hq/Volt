@@ -254,9 +254,8 @@ describe("TUI model, mode, and settings commands", () => {
 		await waitForScreen(tui, "Build mode");
 		await vi.waitFor(() => expect(tui.store.state.planning?.mode).toBe("build"));
 		await vi.waitFor(() => expect(editor.borderColor("─")).not.toBe(planBorder));
-		// The transcript keeps a divider at each switch, in order.
-		const screen = tui.screen();
-		expect(screen.indexOf("Plan mode · agent tools are read-only")).toBeLessThan(screen.indexOf("Build mode"));
+		// Nothing followed the first switch, so its divider shows the second one.
+		expect(tui.screen()).not.toContain("Plan mode · agent tools are read-only");
 		await tui.submit("/build");
 		await waitForScreen(tui, "Already in Build mode");
 

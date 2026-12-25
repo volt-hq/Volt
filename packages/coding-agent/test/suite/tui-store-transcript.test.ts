@@ -268,7 +268,9 @@ describe("the TUI's transcript from its store", () => {
 					title: "Mode marks",
 					steps: [{ id: draft.steps[0]!.id, text: "First step" }, { text: "Second step" }],
 				});
+				await session.sessionWriter.appendMessage({ role: "user", content: "planned", timestamp: Date.now() });
 				await session.setAgentMode("build");
+				await session.sessionWriter.appendMessage({ role: "user", content: "built", timestamp: Date.now() });
 			},
 		});
 		const plan = "Plan mode · agent tools are read-only";
@@ -281,6 +283,37 @@ describe("the TUI's transcript from its store", () => {
 		await vi.waitFor(async () => expect(occurrences(await screen(tui), plan)).toBe(2));
 		expect(occurrences(await screen(tui), "Build mode")).toBe(1);
 	});
+
+	it.each(["regular", "fullscreen"] as const)(
+		"keeps switches with nothing between them on one divider in %s, from the log at startup and live",
+		async (tuiMode) => {
+			const { tui, session } = await start({
+				tuiMode,
+				before: async (session) => {
+					await session.sessionWriter.appendMessage({ role: "user", content: "hello", timestamp: Date.now() });
+					for (const mode of ["plan", "build", "plan"] as const) await session.setAgentMode(mode);
+				},
+			});
+			const plan = "Plan mode · agent tools are read-only";
+			const shown = await waitForScreen(tui, "hello", plan);
+			expect(occurrences(shown, plan)).toBe(1);
+			expect(shown).not.toContain("Build mode");
+
+			await session.setAgentMode("build");
+			expect(await waitForScreen(tui, "Build mode")).not.toContain(plan);
+			await session.setAgentMode("plan");
+			const again = await waitForScreen(tui, plan);
+			expect(occurrences(again, plan)).toBe(1);
+			expect(again).not.toContain("Build mode");
+
+			// A row after the divider keeps it: the next switch draws its own.
+			await session.sessionWriter.appendMessage({ role: "user", content: "research", timestamp: Date.now() });
+			await session.setAgentMode("build");
+			const after = await waitForScreen(tui, plan, "research", "Build mode");
+			expect(after.indexOf(plan)).toBeLessThan(after.indexOf("research"));
+			expect(after.indexOf("research")).toBeLessThan(after.indexOf("Build mode"));
+		},
+	);
 
 	it.each([
 		{ tuiMode: "regular", compactedAtStartup: false },
@@ -327,7 +360,7 @@ describe("the TUI's transcript from its store", () => {
 
 			await session.setAgentMode("plan");
 			await vi.waitFor(async () => expect(occurrences(await screen(tui), plan)).toBe(2));
-			expect(occurrences(await screen(tui), "Build mode")).toBe(1);
+			expect(await screen(tui)).not.toContain("Build mode");
 		},
 	);
 

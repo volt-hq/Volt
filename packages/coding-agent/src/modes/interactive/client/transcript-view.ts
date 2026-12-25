@@ -2,7 +2,8 @@
  * The TUI's transcript (architecture rewrite §10): the store's transcript as
  * rows in the transcript's row model (user and assistant messages, tool calls, user shell
  * commands, custom messages, summaries, and a divider where a planning change
- * switches between Build and Plan mode), then what streams: the
+ * switches between Build and Plan mode, which further switches update while
+ * no row follows it), then what streams: the
  * assistant message the live lane builds and the tool calls it runs. Rows
  * draw the projected entries' payloads and the presentations the host
  * computed: a committed call's `view.presentation`, a running call's live
@@ -341,6 +342,8 @@ export class TranscriptView {
 	private committedShellCommand: string | undefined;
 	/** The agent mode as of the entries drawn; a conversation starts in Build mode. */
 	private agentMode: AgentMode = "build";
+	/** The newest mode divider: while it is the last row, another switch updates it. */
+	private modeDivider: AgentModeDividerComponent | undefined;
 	/** Which log the rows' keys name entries of: each other log drawn takes the next. */
 	private log = 0;
 	/** Assistant message rows, by entry id. */
@@ -567,6 +570,7 @@ export class TranscriptView {
 		this.foldedFor = undefined;
 		this.rendered = [];
 		this.agentMode = "build";
+		this.modeDivider = undefined;
 	}
 
 	/** Every transcript row names what it stands for, so drawing the same log afresh keeps fullscreen's scroll position. */
@@ -638,8 +642,19 @@ export class TranscriptView {
 				const mode = entry.payload?.planning.mode;
 				if (mode === undefined || mode === this.agentMode) return;
 				this.agentMode = mode;
-				if (this.container.children.length > 0) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
-				this.add(new AgentModeDividerComponent(mode), { key: this.entryKey(entry.id, "divider") });
+				const last = this.container.children.at(-1);
+				if (this.modeDivider !== undefined && this.modeDivider === last) {
+					this.modeDivider.setMode(mode);
+					this.container.markDirty(this.modeDivider);
+					return;
+				}
+				if (last !== undefined) this.add(new Spacer(1), { key: this.entryKey(entry.id, "gap") });
+				const divider = new AgentModeDividerComponent(mode);
+				this.modeDivider = divider;
+				this.add(divider, {
+					key: this.entryKey(entry.id, "divider"),
+					final: () => this.container.children.at(-1) !== divider,
+				});
 				return;
 			}
 			default:
