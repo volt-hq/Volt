@@ -1998,7 +1998,10 @@ export class SessionManager {
 		return manager;
 	}
 
-	/** The most recent visible or pending-input session of exactly `cwd`, found without opening it. */
+	/**
+	 * The most recent visible or pending-input session of exactly `cwd`, never a
+	 * subagent's, found without opening it.
+	 */
 	static async findContinuation(cwd: string, sessionDir?: string): Promise<SessionReference | undefined> {
 		const dir = sessionDir ? resolvePath(sessionDir) : getDefaultSessionDir();
 		return scopedSessionStore(dir, async (store) => {
@@ -2008,9 +2011,9 @@ export class SessionManager {
 	}
 
 	/**
-	 * Continue the most recent visible or pending-input session for a cwd, or
-	 * create one. Throws `ConversationLockedError` while the most recent session
-	 * is open elsewhere.
+	 * Continue the most recent visible or pending-input session for a cwd, never
+	 * a subagent's, or create one. Throws `ConversationLockedError` while that
+	 * session is open elsewhere.
 	 */
 	static async continueRecent(cwd: string, sessionDir?: string): Promise<SessionManager> {
 		const latest = await SessionManager.findContinuation(cwd, sessionDir);
