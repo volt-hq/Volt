@@ -13,6 +13,13 @@
  * intent and query, every host request the client accepts, and unbounded
  * snapshots and replay.
  *
+ * The terminal profile (the TUI, in process or relayed to a worker) is the
+ * local profile with one difference (`transcriptOnly`): a snapshot carries in
+ * full only the entries the terminal's transcript shows, from its newest
+ * compaction on (projection/transcript-start.ts), and of the others what the
+ * terminal still reads of them. When a compaction or a branch move has the
+ * transcript start elsewhere, the subscription sends another snapshot.
+ *
  * The remote profile (paired devices over Iroh, directly or relayed through a
  * TUI) has transcript fidelity: message-like entries carry their transcript
  * view only, state entries their payloads, and custom and product entries
@@ -127,6 +134,11 @@ export interface Profile {
 	readonly name: "local" | "remote";
 	/** What the profile's subscriptions and log reads project. */
 	readonly projection: Projection;
+	/**
+	 * Whether snapshots carry in full only the entries the client's transcript
+	 * shows, and the subscription sends another one when it starts elsewhere.
+	 */
+	readonly transcriptOnly?: true;
 	/** A redactor for one connection: every frame passes through it at the connection's send. */
 	redactor(options?: RedactorOptions): FrameRedactor;
 	readonly limits: ProfileLimits;
@@ -201,6 +213,9 @@ export const localProfile: Profile = Object.freeze({
 	intents: LOCAL_INTENT_PROFILE,
 	conversations: () => true,
 });
+
+/** The local profile of a terminal, which holds in full only the entries its transcript shows. */
+export const terminalProfile: Profile = Object.freeze({ ...localProfile, transcriptOnly: true });
 
 /**
  * State entries a remote client folds: their payloads, redacted, reach it.
