@@ -85,6 +85,8 @@ export interface SessionPlanningHost {
 	checkGoal(goal: GoalState, validate: (gaps: readonly GoalGap[]) => void, signal?: AbortSignal): Promise<GoalCheck>;
 	/** Track work that must settle before the session's resources close. */
 	trackAncillaryWork<T>(work: Promise<T>): Promise<T>;
+	/** The plan state the runtime follows changed. */
+	planningChanged(): void;
 	emit(event: AgentSessionEvent): void;
 }
 
@@ -151,6 +153,7 @@ export class SessionPlanning {
 		this.state = branchPlanningState(this.host.sessionManager.getConversationState().planning);
 		this.host.tools().syncPlanningRuntime();
 		if (JSON.stringify(previousPlanningState) !== JSON.stringify(this.state)) {
+			this.host.planningChanged();
 			this.host.emit({ type: "planning_state_changed", planning: this.planningState });
 		}
 	}
@@ -196,6 +199,7 @@ export class SessionPlanning {
 		}
 		this.state = clonePlanningState(planning);
 		this.host.tools().syncPlanningRuntime();
+		this.host.planningChanged();
 		this.host.emit({ type: "planning_state_changed", planning: clonePlanningState(this.state) });
 	}
 

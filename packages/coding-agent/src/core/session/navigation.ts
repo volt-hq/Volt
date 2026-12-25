@@ -302,7 +302,7 @@ export class SessionNavigation {
 		// Restore branch-local runtime policy from the committed branch: model,
 		// thinking level, and fast mode come from it; the plan state follows it.
 		this.host.planning().restoreFromBranch();
-		// A goal the branch left active stops, since only the user resumes one. Its id spares a goal started meanwhile.
+		// A goal the branch left active stops, for the user to resume. Its id spares a goal started meanwhile.
 		const { goal } = this.host.planning().current;
 		if (goal?.status === "active") await this.host.stopGoal(goal.id);
 		await this.host.restoreWorkDirectory();

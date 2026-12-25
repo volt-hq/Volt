@@ -27,6 +27,7 @@ import { type LiveWorker, WorkerRegistry, type WorkerRegistryOptions } from "../
 import { openTestHost } from "../../utilities/host-client.ts";
 import { anchorLiveReviewRun, anchorReviewRun } from "../../utilities/review-runs.ts";
 import { createHarness } from "../harness.ts";
+import { inertKeepAwake } from "../in-process-worker-launcher.ts";
 
 // The harness's in-memory model registry streams its faux provider through a client registration a disk
 // refresh drops: these workers do not watch the agent directory's settings and credentials (D12).
@@ -230,6 +231,7 @@ async function fixture() {
 		workspaceName: "ws",
 		log: () => {},
 		onCatalogChanged: () => {},
+		createKeepAwake: inertKeepAwake,
 	});
 	hosted.adoptTop(worker.spec, { host: source.host, conversation: source.conversation, projectTrusted: () => false });
 

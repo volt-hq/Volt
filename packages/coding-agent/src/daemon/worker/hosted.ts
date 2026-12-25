@@ -12,8 +12,9 @@
  * once it closed; a group closes as one, what it claimed first and its
  * top-level conversation last, which also closes the group when it closes
  * on its own (it lost its log). Each hosted conversation's Git state is
- * reported to the daemon for change association, and its settings and
- * credentials are watched for changes other processes write (D12).
+ * reported to the daemon for change association, its settings and
+ * credentials are watched for changes other processes write (D12), and the
+ * computer stays awake while it keeps a goal going.
  */
 
 import { basename } from "node:path";
@@ -32,6 +33,7 @@ import { SessionManager, type SessionReference } from "../../core/session-manage
 import type { SubagentRuntimeRegistration } from "../../core/subagents/index.ts";
 import { canonicalizePath } from "../../utils/paths.ts";
 import type { ControlRequest, WorkerHostKind, WorkerSpawnSpec } from "../control-protocol.ts";
+import type { KeepAwakeController } from "../keep-awake.ts";
 import type { DaemonLogger } from "../log.ts";
 import { isPathInside } from "../workspace-directory.ts";
 import { observeCompactionFailures } from "./compaction-failure-log.ts";
@@ -122,6 +124,7 @@ export class WorkerConversations {
 	private readonly workspaceName: string;
 	private readonly log: ReturnType<DaemonLogger["child"]>;
 	private readonly onCatalogChanged: (conversation: HostedConversation, catalog: "settings" | "models") => void;
+	private readonly createKeepAwake: () => KeepAwakeController;
 	private readonly hosted = new Map<string, WorkerConversation>();
 	/** What each top-level conversation was opened from, by its id. */
 	private readonly specs = new Map<string, WorkerSpawnSpec>();
@@ -141,11 +144,14 @@ export class WorkerConversations {
 		log: ReturnType<DaemonLogger["child"]>;
 		/** Settings or credentials another process wrote changed what a hosted conversation's clients see. */
 		onCatalogChanged: (conversation: HostedConversation, catalog: "settings" | "models") => void;
+		/** What keeps the computer awake for one hosted conversation, beside the user's own setting, which the daemon holds. */
+		createKeepAwake: () => KeepAwakeController;
 	}) {
 		this.client = options.client;
 		this.workspaceName = options.workspaceName;
 		this.log = options.log;
 		this.onCatalogChanged = options.onCatalogChanged;
+		this.createKeepAwake = options.createKeepAwake;
 		this.reviews = new HostReviewDiscussionService({
 			findRuntime: (ref, requester) => {
 				if (!this.isHosted(requester))
@@ -214,7 +220,7 @@ export class WorkerConversations {
 		return [...this.hosted.values()].filter((hosted) => !hosted.conversation.closed);
 	}
 
-	/** Whether any hosted conversation is active (RFC §7.3): a turn, running work, or a hold. */
+	/** Whether any hosted conversation is active (RFC §7.3): a turn, a goal, running work, or a hold. */
 	active(): boolean {
 		return this.list().some((hosted) => hosted.conversation.isActive());
 	}
@@ -347,9 +353,10 @@ export class WorkerConversations {
 
 	/**
 	 * Track a hosted conversation: report its Git state, record its failed
-	 * compactions, close it once it lost its log (a reconnecting client opens
-	 * it again from the store), and release it once it closed; a top-level
-	 * conversation closes its group first, and goes last.
+	 * compactions, keep the computer awake while its goal is active, close it
+	 * once it lost its log (a reconnecting client opens it again from the
+	 * store), and release it once it closed; a top-level conversation closes
+	 * its group first, and goes last.
 	 */
 	private track(hosted: WorkerConversation): void {
 		const sessionId = hosted.conversation.id;
@@ -361,12 +368,17 @@ export class WorkerConversations {
 			(catalog) => this.onCatalogChanged(hosted.conversation, catalog),
 			projectTrusted,
 		);
+		const { session } = hosted.conversation;
+		const keepAwake = this.createKeepAwake();
+		const followGoal = (): void => void keepAwake.setEnabled(session.runsGoal);
+		const stopFollowingGoal = session.subscribeActivity(followGoal);
+		followGoal();
 		void hosted.conversation.lost.then(() => {
 			if (!hosted.conversation.closed) void hosted.host.close(hosted.conversation).catch(() => undefined);
 		});
 		this.pendingClaims.delete(sessionId);
 		this.hosted.set(sessionId, hosted);
-		const stopObserving = observeSessionCheckout(hosted.conversation.session, (checkout) => {
+		const stopObserving = observeSessionCheckout(session, (checkout) => {
 			if (this.hosted.get(sessionId) !== hosted) return;
 			void this.client.changeObserve(this.workspaceName, sessionId, checkout).catch(() => undefined);
 		});
@@ -374,6 +386,8 @@ export class WorkerConversations {
 			stopCompactionLog();
 			stopWatching();
 			stopObserving();
+			stopFollowingGoal();
+			keepAwake.setEnabled(false);
 			if (this.hosted.get(sessionId) !== hosted) return;
 			if (hosted.kind === "conversation") {
 				// The group closes with its head, what it claimed released first.

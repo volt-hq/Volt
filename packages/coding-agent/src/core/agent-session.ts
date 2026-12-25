@@ -74,7 +74,12 @@ import { startConversationReview } from "./review-start.ts";
 import { reviewWorkKind } from "./review-work.ts";
 import type { createAgentSession } from "./sdk.ts";
 import { SessionBash } from "./session/bash.ts";
-import { type AmbiguousClientInput, SessionClientInputs, type WithdrawnInput } from "./session/client-inputs.ts";
+import {
+	type AmbiguousClientInput,
+	SessionClientInputs,
+	type WithdrawnInput,
+	wakingInputRecovery,
+} from "./session/client-inputs.ts";
 import { SessionCompaction } from "./session/compaction.ts";
 import { SessionEvents } from "./session/events.ts";
 import {
@@ -647,6 +652,7 @@ export class AgentSession {
 			isReviewDiscussion: () => this.isReviewDiscussion,
 			checkGoal: (goal, validate, signal) => this._checkGoal(config.createSession, goal, validate, signal),
 			trackAncillaryWork: (work) => this._trackAdmittedAncillaryWork(work),
+			planningChanged: () => this._goal.planningChanged(),
 			emit: (event) => this._events.emit(event),
 		});
 		this._modelSettings = new ModelSettings(
@@ -963,6 +969,7 @@ export class AgentSession {
 			hasSessionOperationBarrier: () => this._hasSessionOperationBarrier,
 			model: () => this.model,
 			captureGenerationAssertion: () => this._captureConversationGenerationAssertion(),
+			activityChanged: () => this._activityChanged(),
 		});
 		this._compaction = new SessionCompaction({
 			sessionManager: this.sessionManager,
@@ -1110,7 +1117,7 @@ export class AgentSession {
 			await this._clientInputs.readmitRecovered();
 			this._clientInputs.fenceRecovered();
 			this._clientInputs.publishAmbiguous();
-			await this._stopReopenedGoal();
+			await this._reopenGoal();
 		} catch (error) {
 			this._disposed = true;
 			this._scratch?.release();
@@ -1310,10 +1317,11 @@ export class AgentSession {
 	}
 
 	/**
-	 * Stop a goal the log left active, which its last host, or the session it was copied from, worked on, and say so.
-	 * A message queued for that goal starts no turn any more.
+	 * Take up a goal the log left active. The session's own goal goes on once {@link resumeRecoveredClientInputs}
+	 * settled the recovered input, with a message of its own: one queued for it earlier starts no turn any more. A goal
+	 * copied from another session stops here, and the conversation says so.
 	 */
-	private async _stopReopenedGoal(): Promise<void> {
+	private async _reopenGoal(): Promise<void> {
 		const { inputs, queued } = this._conversation.state.clientInputs;
 		for (const clientMessageId of [...queued]) {
 			const messages = inputs.get(clientMessageId)?.queuedInput?.messages ?? [];
@@ -1321,11 +1329,16 @@ export class AgentSession {
 				await this._conversation.settleClientInput(clientMessageId, { state: "withdrawn" });
 			}
 		}
-		if (this._planning.current.goal?.status !== "active") return;
+		const { goal } = this._planning.current;
+		if (goal?.status !== "active") return;
+		if (goal.sessionId === this.sessionId) {
+			this._goal.reopen(goal.id);
+			return;
+		}
 		await this._planning.stopGoal();
 		await this._sessionWriter.appendCustomMessageEntry(
 			GOAL_CUSTOM_TYPE,
-			formatGoalEnd("The goal stopped when this conversation was opened."),
+			formatGoalEnd("The goal is stopped here, because this conversation is a copy of another one."),
 			true,
 		);
 	}
@@ -1794,14 +1807,22 @@ export class AgentSession {
 		return this._conversation.busy;
 	}
 
+	/**
+	 * Whether this session keeps an active goal going, also while the goal waits between its turns. A goal that the
+	 * log holds as active and this session does not work on, such as before input recovery, does not count.
+	 */
+	get runsGoal(): boolean {
+		return this._goal.running;
+	}
+
 	/** The exclusive operation that holds the conversation, if any. */
 	get operation(): ConversationOperationKind | null {
 		return this._conversation?.operation?.kind ?? null;
 	}
 
 	/**
-	 * Observe changes of what `isBusy` and `operation` read, and of the work
-	 * this runtime runs. Listeners run synchronously; their failures are ignored.
+	 * Observe changes of what `isBusy`, `operation`, and `runsGoal` read, and of
+	 * the work this runtime runs. Listeners run synchronously; their failures are ignored.
 	 */
 	subscribeActivity(listener: () => void): () => void {
 		this._activityListeners.add(listener);
@@ -1811,8 +1832,8 @@ export class AgentSession {
 	}
 
 	/**
-	 * An `isBusy` input changed, or work started or stopped running. Prompt-cache keepalive measures its idle
-	 * window from these transitions.
+	 * An `isBusy` input changed, work started or stopped running, or a goal began or ended. Prompt-cache keepalive
+	 * measures its idle window from these transitions.
 	 */
 	private _activityChanged(): void {
 		this._promptCache.activityChanged();
@@ -2126,10 +2147,16 @@ export class AgentSession {
 	 * one turn delivers the recovered steering input, then the follow-ups, in
 	 * their admission order. Interrupted provider/tool work is never resumed. A
 	 * started input without an outcome blocks the replay as ambiguous. Finding
-	 * discussions never replay: their interrupted inputs fail.
+	 * discussions never replay: their interrupted inputs fail. Once no recovered
+	 * input is left, also when one failed, the session goes on with a goal of its
+	 * own that the log left active.
 	 */
-	resumeRecoveredClientInputs(): Promise<void> {
-		return this._clientInputs.resumeRecovered();
+	async resumeRecoveredClientInputs(): Promise<void> {
+		try {
+			await this._clientInputs.resumeRecovered();
+		} finally {
+			if (wakingInputRecovery(this._conversation.state).kind === "idle") this._goal.goOn();
+		}
 	}
 
 	/**

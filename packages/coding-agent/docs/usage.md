@@ -110,11 +110,19 @@ A goal has no time or spending limit. It ends in one of these ways:
 
 - **Complete**: every outcome holds, and a separate read-only check of the current state found no gaps.
 - **Incomplete**: some outcomes could not be finished, three of those checks found gaps, or 5 turns in a row made no progress. A turn makes progress when it changes the goal or you say something in it.
-- **Stopped**: you stopped it, or moved to a branch in `/tree` that had left it active. For now, a goal also stops when a turn fails after its [retries](settings.md#retry), and when its conversation is opened again.
+- **Stopped**: you stopped it, or moved to a branch in `/tree` that had left it active.
+
+A turn that fails after its [retries](settings.md#retry) does not end the goal. The next one follows after 1 minute, and after 2, 4, 8, and then 15 minutes each for further failures in a row. A turn that does not fail ends the waiting. Rate limits, a used-up quota, timeouts, and a provider that is overloaded, broken, or out of reach do not count as turns without progress, so a goal waits them out however long they last. Any other failure counts, and the reason the goal ends with names the last one.
 
 While background jobs run, a goal waits up to 5 minutes before its next turn. A job that finishes starts a turn right away, as it does without a goal.
 
-For now, quitting Volt between two turns leaves the goal running in the background without asking. `/resume` and the other commands that switch sessions leave it running too.
+An active goal keeps its conversation open in the [background daemon](daemon.md#retention-and-background), also between two turns. Quitting Volt asks whether to **Stop goal and quit** (the default) or **Leave running in background**. `/resume` and the other commands that switch sessions leave it running. A `--no-session` conversation, `volt --mode rpc`, and SDK hosts refuse to switch sessions until the goal is stopped.
+
+While a goal is active in the daemon, Volt keeps the computer awake for it, and lets go when the goal ends or stops. This is separate from [`volt daemon keep-awake`](daemon.md#retention-and-background).
+
+When a conversation with an active goal closes, for example because the daemon restarts or its worker crashes, the goal goes on once you open the conversation again. Messages that were still queued run first, and a message that got stuck holds the goal back until you run `/discard-stuck`. Volt tells the agent to check the current state before it repeats anything. A goal you stopped stays stopped, and in a copy of the conversation (`/fork`, `/clone`, or an import) the goal is stopped. `volt -p` and `--mode json` leave an active goal as it is, and run only the prompt you give them.
+
+With `--no-session`, a goal you leave running goes on until it ends. Once its terminal is gone, nobody can see or stop such a goal from Volt. `volt daemon status` lists its worker with the pid. On macOS and Linux, `kill <pid>` ends that conversation only: a turn that runs may finish first, for up to 60 seconds, and other conversations go on. What the goal reports is lost with the conversation. For a goal that is to run unattended, start Volt without `--no-session`.
 
 Nobody watches a goal's turns, and they have all the tools Build mode has. Volt tells the model not to publish, deploy, force-push, or delete data unless you asked for it. That is an instruction to the model, not a sandbox: limit the tools or use a [container](containerization.md) when a goal must not be able to do something.
 
@@ -196,7 +204,7 @@ Useful session commands:
 - `/clone` duplicates the current active branch into a new session.
 - `/compact` summarizes older messages to free context.
 
-Interactive conversations run in the background daemon's conversation workers, not in the terminal ([Where Conversations Run](sessions.md#where-conversations-run)). Quitting while a turn runs asks whether to **Stop turn and quit** (the default) or **Leave running in background**; other running work keeps running without asking, and `volt -c` or `/resume` attaches again, also to a turn still running. Several terminals and paired phones can show the same conversation at once: an extension's dialog goes to each of them, and the first answer counts.
+Interactive conversations run in the background daemon's conversation workers, not in the terminal ([Where Conversations Run](sessions.md#where-conversations-run)). Quitting while a turn runs asks whether to **Stop turn and quit** (the default) or **Leave running in background**, and asks the same about an active [goal](#goals); other running work keeps running without asking, and `volt -c` or `/resume` attaches again, also to a turn still running. Several terminals and paired phones can show the same conversation at once: an extension's dialog goes to each of them, and the first answer counts.
 
 See [Sessions](sessions.md) and [Compaction](compaction.md) for details.
 

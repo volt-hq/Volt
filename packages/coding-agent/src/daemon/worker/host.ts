@@ -24,7 +24,7 @@
  * (`worker_host_request`), and what it decides for a project applies to
  * that TUI's later conversations here (its client key), never to another
  * TUI's. Every hosted conversation's settings and credentials are watched
- * (D12).
+ * (D12), and the computer stays awake while one of them keeps a goal going.
  *
  * The daemon relays clients to it: a relay offer names a conversation it
  * hosts and the client's kind, and the worker redeems it and serves the
@@ -91,6 +91,7 @@ import { hasTrustRequiringProjectResources, ProjectTrustStore } from "../../core
 import { withConversationEnvironment } from "../../utils/conversation-environment.ts";
 import { extensionPlacement } from "../../utils/extension-placement.ts";
 import type { WorkerSpawnSpec } from "../control-protocol.ts";
+import { KeepAwakeController } from "../keep-awake.ts";
 import { createDaemonLogger } from "../log.ts";
 import { getDaemonPaths } from "../paths.ts";
 import { TREE_SWEEP_TIMEOUT_MS } from "../process-tree.ts";
@@ -138,6 +139,8 @@ export interface RunWorkerOptions {
 	readonly lockRetryMs?: number;
 	/** Once aborted, the worker stops as on a forced stop: a running turn finishes, for at most 60 s. */
 	readonly signal?: AbortSignal;
+	/** What keeps the computer awake for one conversation while its goal is active; a process of its own by default. */
+	readonly createKeepAwake?: () => KeepAwakeController;
 	/** The worker began to stop. */
 	onStopping?(reason: WorkerExitReason): void;
 }
@@ -908,11 +911,13 @@ async function serveWorker(request: WorkerLaunchRequest, options: RunWorkerOptio
 		}
 		return stop("stopped", undefined);
 	}
+	const logger = createDaemonLogger({ logPath: getDaemonPaths(request.agentDir).logPath });
 	// Every conversation of the worker is of one workspace (the daemon routes only compatible opens here).
 	conversations = new WorkerConversations({
 		client,
 		workspaceName: first.workspace.name,
-		log: createDaemonLogger({ logPath: getDaemonPaths(request.agentDir).logPath }).child("compaction"),
+		log: logger.child("compaction"),
+		createKeepAwake: options.createKeepAwake ?? (() => new KeepAwakeController({ log: logger.child("keep-awake") })),
 		// Settings or credentials another process wrote: the clients on that conversation refetch them.
 		onCatalogChanged: (conversation, catalog) => {
 			for (const connection of served.values()) {

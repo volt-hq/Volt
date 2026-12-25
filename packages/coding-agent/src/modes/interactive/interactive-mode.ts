@@ -349,7 +349,7 @@ const WORK_SUMMARY_IDLE_MS = 60_000;
 const STDOUT_FLUSH_TIMEOUT_MS = 1000;
 /** How long the loading screen shows at least: until the bolt's first snap has joined its halves and rested. */
 const LOADING_MIN_VISIBLE_MS = 1100;
-/** How long "Stop turn and quit" waits for the stopped turn to settle before the TUI quits anyway. */
+/** How long a quit that stops a turn or a goal waits for the running turn to settle before the TUI quits anyway. */
 const STOP_TURN_WAIT_MS = 60_000;
 /**
  * How long the TUI's client waits for an intent's or query's answer: as long
@@ -807,8 +807,8 @@ export class InteractiveMode {
 	 */
 	private hostWait: { open?: string; reconnect?: string } = {};
 	private hostWaitLoader: { loader: Loader; startedAt: number; timer: ReturnType<typeof setInterval> } | undefined;
-	/** The user left the running turn to run on after the TUI quits (D6). */
-	private leftRunning = false;
+	/** What the user left to run on after the TUI quits (D6). */
+	private leftRunning: "turn" | "goal" | undefined;
 
 	constructor(connector: ConversationConnector, options: InteractiveModeOptions = {}) {
 		this.connector = connector;
@@ -4215,8 +4215,7 @@ export class InteractiveMode {
 
 	/** A run started: the working indicator times it from its start. */
 	private runStarted(startedAt: number): void {
-		this.quitConfirmation = undefined;
-		this.lastSigintTime = 0;
+		this.resetQuit();
 		this.turnStartedAt = startedAt;
 		this.runOutcome = undefined;
 		this.clearWorkSummaryTimer();
@@ -4254,15 +4253,13 @@ export class InteractiveMode {
 	private compactionChanged(): void {
 		// A compaction that starts after a run leaves nothing of its outcome unseen: it ends idle.
 		if (this.shownPhase?.compaction !== undefined) this.runOutcome = undefined;
-		this.quitConfirmation = undefined;
-		this.lastSigintTime = 0;
+		this.resetQuit();
 		this.clearWorkSummaryTimer();
 	}
 
 	/** The run settled: a ready plan is offered, the work summary waits, and a requested shutdown runs. */
 	private async settled(): Promise<void> {
-		this.quitConfirmation = undefined;
-		this.lastSigintTime = 0;
+		this.resetQuit();
 		// A plan submitted during the run is offered only now that the run has settled.
 		const plan = this.planning().plan;
 		if (plan?.phase === "ready") this.presentReadyPlan(plan);
@@ -4434,6 +4431,12 @@ export class InteractiveMode {
 		this.runKeyAction(() => this.requestQuit());
 	}
 
+	/** A run or a compaction began or ended: a quit warns again, unless it warned of a goal, whose turns come and go. */
+	private resetQuit(): void {
+		if (!this.input.goalActive()) this.quitConfirmation = undefined;
+		this.lastSigintTime = 0;
+	}
+
 	private hasQuitConfirmation(now: number): boolean {
 		return (
 			this.quitConfirmation !== undefined &&
@@ -4443,11 +4446,14 @@ export class InteractiveMode {
 	}
 
 	/**
-	 * What the conversation runs, as the store shows it: its operation, the
-	 * run or compaction it started and when, and whether work runs; undefined
-	 * while nothing runs. A quit confirmation holds while this stays the same.
+	 * What the conversation runs, as the store shows it: its active goal, whose
+	 * turns come and go, or its operation, the run or compaction it started and
+	 * when, and whether work runs; undefined while nothing runs. A quit
+	 * confirmation holds while this stays the same.
 	 */
 	private activity(): string | undefined {
+		const { goal } = this.planning();
+		if (goal?.status === "active") return goal.id;
 		const phase = this.store.phase;
 		const working = this.input.workRunning();
 		if (phase?.busy !== true && !working) return undefined;
@@ -4463,19 +4469,24 @@ export class InteractiveMode {
 	 * Every interactive quit path must confirm before disposing active work.
 	 * Phone attachment does not change local runtime ownership or this
 	 * protection. A conversation that keeps running after the TUI quits (a
-	 * daemon worker, D6) asks only while a turn runs: stop it and quit (the
-	 * default), or leave it running in the background; running work alone
-	 * keeps running there.
+	 * daemon worker, D6) asks only while a turn runs or a goal is active, also
+	 * between the goal's turns: stop it and quit (the default), or leave it
+	 * running in the background; running work alone keeps running there.
 	 */
 	private async requestQuit(): Promise<void> {
 		if (this.connector.runsInBackground === true) {
-			if (this.connected && this.store.phase?.operation === "turn") {
-				const stop = "Stop turn and quit";
+			const goal = this.input.goalActive();
+			if (this.connected && (goal || this.store.phase?.operation === "turn")) {
+				const what = goal ? "goal" : "turn";
+				const stop = `Stop ${what} and quit`;
 				const leave = "Leave running in background";
-				const choice = await this.showExtensionSelector("A turn is running", [stop, leave]);
+				const choice = await this.showExtensionSelector(goal ? "A goal is active" : "A turn is running", [
+					stop,
+					leave,
+				]);
 				if (choice === undefined) return;
-				if (choice === stop) await this.stopTurnBeforeQuit();
-				else this.leftRunning = true;
+				if (choice === stop) await this.stopBeforeQuit(what);
+				else this.leftRunning = what;
 			}
 			await this.shutdown();
 			return;
@@ -4493,13 +4504,16 @@ export class InteractiveMode {
 		await this.shutdown();
 	}
 
-	/** Stop the running turn before quitting: `abort`, then wait (at most a minute) for the conversation to settle. */
-	private async stopTurnBeforeQuit(): Promise<void> {
-		this.showStatus("Stopping the turn...");
+	/**
+	 * Stop the running turn or the active goal before quitting: `abort`, which stops both, then wait (at most a minute)
+	 * for the conversation to settle.
+	 */
+	private async stopBeforeQuit(what: "turn" | "goal"): Promise<void> {
+		this.showStatus(`Stopping the ${what}...`);
 		try {
 			await this.store.client.intent("abort");
 		} catch (error) {
-			this.showWarning(`Could not stop the turn: ${errorText(error)}`);
+			this.showWarning(`Could not stop the ${what}: ${errorText(error)}`);
 			return;
 		}
 		await new Promise<void>((resolve) => {
@@ -4606,7 +4620,7 @@ export class InteractiveMode {
 
 		const resumeCommand = info === undefined ? undefined : formatResumeCommand(info, profile);
 		const write = (text: string) => (this.view ? this.view.terminal.write(text) : process.stdout.write(text));
-		if (this.leftRunning) write(`${chalk.dim("The turn keeps running in the background.")}\n`);
+		if (this.leftRunning) write(`${chalk.dim(`The ${this.leftRunning} keeps running in the background.`)}\n`);
 		if (resumeCommand) {
 			write(`${chalk.dim("To resume this session:")} ${resumeCommand}\n`);
 		}

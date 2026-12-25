@@ -1,9 +1,11 @@
 import { type ChildProcess, spawn as nodeSpawn } from "node:child_process";
 
 /**
- * Cross-platform "keep the host awake" assertion held by voltd while enabled.
- * Zero native dependencies: each platform gets a long-lived child process whose
- * lifetime IS the assertion — killing the child releases it.
+ * Cross-platform "keep the host awake" assertion, held by voltd while
+ * `volt daemon keep-awake` is on, and by a conversation worker for each
+ * conversation whose goal is active. Zero native dependencies: each platform
+ * gets a long-lived child process whose lifetime IS the assertion — killing the
+ * child releases it.
  *
  *  - darwin: `caffeinate -i -s` (idle + system sleep on AC; the display may
  *    still sleep). Lid-closed sleep on battery cannot be prevented.
@@ -63,8 +65,8 @@ export function getKeepAwakeCommand(
 				command: "systemd-inhibit",
 				args: [
 					"--what=sleep:idle",
-					"--who=voltd",
-					"--why=volt keep-awake enabled",
+					"--who=volt",
+					"--why=volt daemon keep-awake is on, or a goal is active",
 					"--mode=block",
 					"sleep",
 					"infinity",
