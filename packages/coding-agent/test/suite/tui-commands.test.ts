@@ -1190,7 +1190,7 @@ describe("TUI reviews", () => {
 		await waitForScreen(tui, "Review uncommitted changes", "Discovery pass");
 		// The job list covers the status area: look behind it.
 		await closeJobList(tui);
-		await waitForScreen(tui, "Work · ● running · review");
+		await waitForScreen(tui, "Work · ⠊⠱ running · review");
 		expect(tui.screen()).not.toContain("Preparing review...");
 		await stopReviews(tui);
 	});
@@ -1283,7 +1283,7 @@ describe("TUI reviews", () => {
 		await waitForScreen(tui, "Discovery pass");
 		// Close the list: the conversation is the user's again, and the footer's work line follows the review.
 		access.dismissWorkInspector?.();
-		await waitForScreen(tui, "Work · ● running · review");
+		await waitForScreen(tui, "Work · ⠊⠱ running · review");
 		access.defaultEditor.setText("typing while it runs");
 		await waitForScreen(tui, "typing while it runs");
 		discovery.resolve();

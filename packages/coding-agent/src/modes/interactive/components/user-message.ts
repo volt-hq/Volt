@@ -9,13 +9,15 @@ import {
 	Spacer,
 } from "@hansjm10/volt-tui";
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
-import { railPrefix } from "./rail.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 
-class UserMessageRail implements Component {
+/** The prompt's mark, on its first line only, so text copied from the terminal's scrollback picks up one mark at most. */
+const PROMPT_MARK = "⡱";
+
+class UserMessagePrompt implements Component {
 	private content: Component;
 
 	constructor(content: Component) {
@@ -24,7 +26,10 @@ class UserMessageRail implements Component {
 
 	render(width: number): RenderFrame {
 		if (width <= 2) return this.content.render(width);
-		return prefixRenderFrame(this.content.render(width - 2), railPrefix("borderAccent"));
+		const frame = prefixRenderFrame(this.content.render(width - 2), "  ");
+		return mapRenderFrameLines(frame, (line, row) =>
+			row === 0 ? `${theme.fg("borderAccent", PROMPT_MARK)}${line.slice(1)}` : line,
+		);
 	}
 
 	invalidate(): void {
@@ -40,7 +45,7 @@ export class UserMessageComponent extends Container {
 		super();
 		this.addChild(new Spacer(1));
 		this.addChild(
-			new UserMessageRail(
+			new UserMessagePrompt(
 				new Markdown(
 					text,
 					0,

@@ -7,7 +7,7 @@ const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
 describe("UserMessageComponent", () => {
-	test("renders a quiet user-message rail while preserving OSC 133 zones", () => {
+	test("marks a prompt quietly while preserving OSC 133 zones", () => {
 		initTheme("dark");
 
 		const component = new UserMessageComponent("hello");
@@ -16,10 +16,16 @@ describe("UserMessageComponent", () => {
 		expect(lines).toHaveLength(2);
 		expect(lines[0]).toContain(OSC133_ZONE_START);
 		expect(lines[0]).not.toContain(OSC133_ZONE_END);
-		expect(lines[1]).toMatch(/\x1b\[48;[\d;]+m \x1b\[49m /);
-		expect(stripAnsi(lines[1])).toContain("  hello");
-		expect(stripAnsi(lines[1])).not.toContain("│");
+		expect(stripAnsi(lines[1])).toContain("⡱ hello");
 		expect(stripAnsi(lines[1])).not.toContain("YOU");
 		expect(lines[1].startsWith(OSC133_ZONE_END + OSC133_ZONE_FINAL)).toBe(true);
+	});
+
+	test("marks only the first line of a prompt, with its other lines aligned under it", () => {
+		initTheme("dark");
+
+		const lines = new UserMessageComponent("first\n\nsecond").render(20).lines;
+
+		expect(lines.slice(1).map((line) => stripAnsi(line).trimEnd())).toEqual(["⡱ first", "", "  second"]);
 	});
 });

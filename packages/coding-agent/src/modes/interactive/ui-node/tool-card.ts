@@ -7,8 +7,8 @@
  * presentation binds an `open_work` or `cancel_work` action to is the
  * presentation's to show, and the card does not list it again. Collapsed, the
  * card shows the summary, each terminal line in at most three rows; expanded,
- * the body, or the summary when there is no body, in full. The content sits under the title, past the glyph, in the theme's tool
- * output colors, so it stands apart from the assistant's text. A hidden
+ * the body, or the summary when there is no body, in full. The glyph starts in the margin of the assistant's text,
+ * and the content sits under the title, past the glyph, in the theme's tool output colors, so it stands apart from the assistant's text. A hidden
  * presentation renders nothing.
  */
 
@@ -29,6 +29,8 @@ import {
 	prefixRenderFrame,
 	type RenderFrame,
 	renderStyledText,
+	STATE_GLYPH_WIDTH,
+	STATE_GLYPHS,
 	styledTextWidth,
 	truncateStyledText,
 	truncateToWidth,
@@ -38,6 +40,7 @@ import {
 import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { stripTerminalControls } from "../../../core/ui/ansi-tokens.ts";
+import { renderRunningOrbit, runningOrbitAnimates } from "../components/art/running-orbit.ts";
 import { keyHint } from "../components/keybinding-hints.ts";
 import { createUiNodeView, isRenderVolatile, type UiNodeViewOptions } from "./registry.ts";
 import {
@@ -94,7 +97,7 @@ export interface ToolCardProps {
 const HEADER_TITLE_MIN_WIDTH = 16;
 
 /** What the content is indented by: it sits under the title, past the state glyph. */
-const CONTENT_INDENT = "  ";
+const CONTENT_INDENT = " ".repeat(STATE_GLYPH_WIDTH + 1);
 
 /** Most rows one terminal line takes in a collapsed card: one long line cannot fill the transcript. */
 const COLLAPSED_TERMINAL_ROWS_PER_LINE = 3;
@@ -117,8 +120,9 @@ const LIVE_WORK_STATUSES: ReadonlySet<string> = new Set(["running", "cancelling"
 
 /** The call's state as a glyph, as steps and work items show theirs. */
 function stateGlyph(state: ToolCardState, isError: boolean): string {
-	if (state === "done") return isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
-	return state === "running" ? theme.fg("accent", "●") : theme.fg("muted", "○");
+	if (state === "done")
+		return isError ? theme.fg("error", STATE_GLYPHS.failed) : theme.fg("success", STATE_GLYPHS.done);
+	return state === "running" ? renderRunningOrbit(Date.now()) : theme.fg("muted", STATE_GLYPHS.pending);
 }
 
 /** Output lines a collapsed card shows of the work its call started. */
@@ -211,7 +215,8 @@ function boundWorkIds(presentation: ToolPresentation): Set<string> {
  *
  * A transcript renders every card on every frame, and a card's output changes only when its props do. So the card
  * keeps the frame it last rendered and returns it for the same width until `setProps` or `invalidate`, except
- * while its nodes can render differently on their own (`isRenderVolatile`).
+ * while its nodes can render differently on their own (`isRenderVolatile`). While the call runs, its glyph orbits:
+ * the header renders afresh over the content the card keeps.
  */
 export class ToolCard implements Component {
 	private props: ToolCardProps;
@@ -222,6 +227,8 @@ export class ToolCard implements Component {
 	/** The actions, images, and work below the content. */
 	private readonly extras: ViewReconciler<UiNode>;
 	private cache: { width: number; frame: RenderFrame } | undefined;
+	/** The content below the header, kept as the frame is. */
+	private contentCache: { width: number; frame: RenderFrame } | undefined;
 	/** The nodes shown can render differently from one render to the next, so no frame is kept. */
 	private volatile = false;
 
@@ -250,6 +257,7 @@ export class ToolCard implements Component {
 
 	invalidate(): void {
 		this.cache = undefined;
+		this.contentCache = undefined;
 		this.collapsedContent.invalidate();
 		this.expandedContent.invalidate();
 		this.extras.invalidate();
@@ -257,6 +265,7 @@ export class ToolCard implements Component {
 
 	dispose(): void {
 		this.cache = undefined;
+		this.contentCache = undefined;
 		this.collapsedContent.dispose();
 		this.expandedContent.dispose();
 		this.extras.dispose();
@@ -265,30 +274,42 @@ export class ToolCard implements Component {
 	render(width: number): RenderFrame {
 		if (this.cache?.width === width) return this.cache.frame;
 		const frame = this.renderFrame(width);
-		if (!this.volatile) this.cache = { width, frame };
+		if (!this.volatile && !this.orbits) this.cache = { width, frame };
 		return frame;
 	}
 
+	/** The glyph moves on its own. */
+	private get orbits(): boolean {
+		return this.props.state === "running" && runningOrbitAnimates();
+	}
+
 	private renderFrame(width: number): RenderFrame {
+		if (this.props.presentation.hidden) return createRenderFrame([]);
+		// A column of margin at the right; the glyph takes the left one.
+		return concatRenderFrames([
+			createRenderFrame(["", ...this.header(Math.max(1, width - 1))]),
+			this.contentFrame(width),
+		]);
+	}
+
+	/** The content, under the title. */
+	private contentFrame(width: number): RenderFrame {
+		if (this.contentCache?.width === width) return this.contentCache.frame;
 		const { presentation, expanded, expandHint = true } = this.props;
-		if (presentation.hidden) return createRenderFrame([]);
-		// A column of margin on either side; the content sits under the title.
-		const inner = Math.max(1, width - 2);
-		const contentWidth = Math.max(1, inner - CONTENT_INDENT.length);
+		const contentWidth = Math.max(1, width - 1 - CONTENT_INDENT.length);
 		const content = [(expanded ? this.expandedContent : this.collapsedContent).render(contentWidth)];
 		if (expandHint && !expanded && (presentation.body?.length ?? 0) > 0) {
 			content.push(createRenderFrame([truncateToWidth(keyHint("app.tools.expand", "to expand"), contentWidth, "")]));
 		}
 		content.push(this.extras.render(contentWidth));
-		const card = concatRenderFrames([
-			createRenderFrame(this.header(inner)),
-			prefixRenderFrame(concatRenderFrames(content), CONTENT_INDENT),
-		]);
-		return concatRenderFrames([createRenderFrame([""]), prefixRenderFrame(card, " ")]);
+		const frame = prefixRenderFrame(concatRenderFrames(content), CONTENT_INDENT);
+		if (!this.volatile) this.contentCache = { width, frame };
+		return frame;
 	}
 
 	private sync(): void {
 		this.cache = undefined;
+		this.contentCache = undefined;
 		const { presentation, expanded, images = [], work = [] } = this.props;
 		const shown = expanded && presentation.body !== undefined ? presentation.body : (presentation.summary ?? []);
 		// Only the shown view retains components; the other is reconciled afresh when the card toggles.

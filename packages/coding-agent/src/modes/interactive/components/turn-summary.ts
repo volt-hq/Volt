@@ -4,7 +4,7 @@
  * it made, and how many of them failed.
  */
 
-import { type Component, createRenderFrame, type RenderFrame, truncateToWidth } from "@hansjm10/volt-tui";
+import { type Component, createRenderFrame, type RenderFrame, STATE_GLYPHS, truncateToWidth } from "@hansjm10/volt-tui";
 import { theme } from "../../../core/theme/runtime.ts";
 import { formatDuration } from "../../../core/tools/render-utils.ts";
 import { keyHint, keyText } from "./keybinding-hints.ts";
@@ -33,11 +33,11 @@ export class TurnSummaryComponent implements Component {
 		const { durationMs, toolCalls, failedToolCalls, expandHint } = this.summary;
 		const parts = [durationMs === undefined ? "Worked" : `Worked for ${formatDuration(durationMs)}`];
 		if (toolCalls > 0) parts.push(`${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`);
-		let line = `${theme.fg("muted", "▸")} ${theme.fg("muted", parts.join(" · "))}`;
+		let line = `${theme.fg("muted", STATE_GLYPHS.skipped)} ${theme.fg("muted", parts.join(" · "))}`;
 		if (failedToolCalls > 0) line += theme.fg("muted", " · ") + theme.fg("error", `${failedToolCalls} failed`);
 		if (expandHint && keyText("app.turns.expand") !== "") {
 			line += `${theme.fg("muted", " · ")}${keyHint("app.turns.expand", "to expand")}`;
 		}
-		return createRenderFrame(["", truncateToWidth(` ${line}`, Math.max(1, width), "…")]);
+		return createRenderFrame(["", truncateToWidth(line, Math.max(1, width), "…")]);
 	}
 }

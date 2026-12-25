@@ -139,11 +139,11 @@ describe("work inspector", () => {
 		const { component } = inspector(source);
 		const rendered = text(component);
 		expect(rendered).toContain("1 running · 1 suspended · 1 awaiting approval · 1 completed · 1 failed");
-		expect(rendered).toContain("● running · job");
-		expect(rendered).toContain("‖ suspended · subagent");
+		expect(rendered).toContain("⠊⠱ running · job");
+		expect(rendered).toContain("⡇⢸ suspended · subagent");
 		expect(rendered).toContain("? awaiting approval · host_action");
-		expect(rendered).toContain("✓ completed · review");
-		expect(rendered).toContain("✗ failed · ext:swarm-review/run");
+		expect(rendered).toContain("⢾⡷ completed · review");
+		expect(rendered).toContain("⡱⢎ failed · ext:swarm-review/run");
 		for (const width of [20, 40, 80, 120]) {
 			text(component, width);
 			expect(component.render(width).lines.length).toBeLessThanOrEqual(24);
@@ -195,7 +195,7 @@ describe("work inspector", () => {
 		expect(rendered).toContain("Discovery pass: read");
 		expect(rendered).not.toContain("Checkpointed phase");
 		expect(rendered).toContain("25%");
-		expect(rendered).toContain("✓ Wave 1");
+		expect(rendered).toContain("⢾⡷ Wave 1");
 		expect(rendered).toContain("Requests: 3 (1 pending)");
 		expect(rendered).toContain("Following latest · older output dropped");
 		component.handleInput(PAGE_UP);
@@ -225,7 +225,7 @@ describe("work inspector", () => {
 		source.outputs.set("job-1", { text: "", truncated: false, partial: false, final: true });
 		source.changed();
 		await vi.waitFor(() => expect(text(component)).toContain("No output was produced"));
-		expect(text(component)).toContain("✗ failed");
+		expect(text(component)).toContain("⡱⢎ failed");
 		expect(text(component)).toContain("3 failed");
 		expect(text(component)).toContain("exit 1");
 	});
@@ -317,10 +317,10 @@ describe("work inspector", () => {
 		];
 		for (const listener of listeners) listener();
 		expect(text(component)).toContain("Reading the auth module.");
-		expect(text(component)).toContain("● read  src/auth.ts");
+		expect(text(component)).toContain("⠊⠱ read  src/auth.ts");
 		component.handleInput(ESCAPE);
 		expect(disposed).toHaveBeenCalledOnce();
-		expect(text(component)).toContain("subagent · ● running");
+		expect(text(component)).toContain("subagent · ⠊⠱ running");
 
 		source.open.mockResolvedValueOnce({
 			kind: "view",
@@ -381,8 +381,8 @@ describe("conversation transcript lines", () => {
 			.map(stripAnsi)
 			.join("\n");
 		expect(lines).toContain("› task red");
-		expect(lines).toContain("✓ bash  ls");
-		expect(lines).toContain("✗ read  missing");
+		expect(lines).toContain("⢾⡷ bash  ls");
+		expect(lines).toContain("⡱⢎ read  missing");
 		expect(lines).not.toContain("\x1b");
 	});
 
@@ -416,8 +416,8 @@ describe("conversation transcript lines", () => {
 			.join("\n");
 		expect(lines).not.toContain("echo first");
 		expect(lines).not.toContain("echo second");
-		expect(lines).toContain("✗ bash  echo third");
-		expect(lines).toContain("✓ bash  echo fixed");
+		expect(lines).toContain("⡱⢎ bash  echo third");
+		expect(lines).toContain("⢾⡷ bash  echo fixed");
 	});
 });
 
@@ -449,7 +449,7 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source);
 		expect(text(status)).toMatch(
-			/^Work · ● running · job · npm run check · 12s · PASS 12 of 40\s+(?:Alt|Option)\+J$/,
+			/^Work · ⠊⠱ running · job · npm run check · 12s · PASS 12 of 40\s+(?:Alt|Option)\+J$/,
 		);
 		vi.setSystemTime(101_000);
 		expect(text(status)).toContain("npm run check · 13s · PASS 12 of 40");
@@ -465,7 +465,7 @@ describe("work status list", () => {
 				suspended: true,
 			}),
 		];
-		expect(text(status)).toMatch(/^Work · ‖ suspended · subagent · scout · grep auth\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⡇⢸ suspended · subagent · scout · grep auth\s+(?:Alt|Option)\+J$/);
 		expectFits(status, 1);
 	});
 
@@ -484,7 +484,7 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source);
 		const single = text(status);
-		expect(single).toMatch(/^Work · ● running · job · audit · read src\/auth\.ts\s+(?:Alt|Option)\+J$/);
+		expect(single).toMatch(/^Work · ⠊⠱ running · job · audit · read src\/auth\.ts\s+(?:Alt|Option)\+J$/);
 		expect(single).not.toContain("· +");
 		expectFits(status, 1);
 		// Past two items, the group says how many more it holds.
@@ -494,7 +494,7 @@ describe("work status list", () => {
 				n === 4 ? {} : live(`agent-${n}`, `step ${n}`),
 			),
 		);
-		expect(text(status)).toMatch(/^Work · ● running · subagent · scout 1 · step 3 · \+3\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⠊⠱ running · subagent · scout 1 · step 3 · \+3\s+(?:Alt|Option)\+J$/);
 		expectFits(status, 1);
 	});
 
@@ -525,21 +525,21 @@ describe("work status list", () => {
 		]);
 		const status = new WorkStatus(() => source, { terminalRows: () => 24 });
 		expect(text(status)).toMatch(
-			/^Work · ● running · subagent · scout 1 · 8s · read a\.ts · \+2\s+(?:Alt|Option)\+J$/,
+			/^Work · ⠊⠱ running · subagent · scout 1 · 8s · read a\.ts · \+2\s+(?:Alt|Option)\+J$/,
 		);
 		// The counts and the rows take the same state.
 		source.views.push(view(item("job-1", { title: "npm test", startedOrdinal: 4 })));
 		expect(text(status).split("\n")).toEqual([
 			expect.stringMatching(/^Work · 2 running\s+(?:Alt|Option)\+J$/),
-			"  ● · subagent · scout 1 · 8s · read a.ts · +2",
-			"  ● · job · npm test",
+			"  ⠊⠱ · subagent · scout 1 · 8s · read a.ts · +2",
+			"  ⠊⠱ · job · npm test",
 		]);
 		// Cancelling only the oldest child leaves the group running.
 		source.views = [child(1, { state: "cancelling" }), child(2)];
-		expect(text(status)).toMatch(/^Work · ● running · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⠊⠱ running · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
 		// Cancelling counts before suspended.
 		source.views = [child(1, {}, { suspended: true }), child(2, { state: "cancelling" })];
-		expect(text(status)).toMatch(/^Work · ◌ cancelling · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
+		expect(text(status)).toMatch(/^Work · ⢎⡱ cancelling · subagent · scout 1 · 8s\s+(?:Alt|Option)\+J$/);
 	});
 
 	it("shows several groups as counts per state, then one row each", () => {
@@ -567,8 +567,8 @@ describe("work status list", () => {
 		expect(lines[0]).toMatch(/^Work · 2 running · 1 awaiting approval\s+/);
 		expect(lines[0]).toMatch(HINT);
 		expect(lines.slice(1)).toEqual([
-			"  ● · job · sleep 120 · 5s",
-			"  ● · job · audit · grep TODO",
+			"  ⠊⠱ · job · sleep 120 · 5s",
+			"  ⠊⠱ · job · audit · grep TODO",
 			"  ? awaiting approval · host_action · Install rust-analyzer",
 		]);
 		expectFits(status, 4);
@@ -583,7 +583,7 @@ describe("work status list", () => {
 		const status = new WorkStatus(() => source, { terminalRows: () => 24 });
 		const lines = text(status).split("\n");
 		expect(lines[0]).toMatch(/^Work · 5 running\s+(?:Alt|Option)\+J$/);
-		expect(lines.slice(1)).toEqual(["  ● · job · job 5", "  ● · job · job 4", "  +3 more"]);
+		expect(lines.slice(1)).toEqual(["  ⠊⠱ · job · job 5", "  ⠊⠱ · job · job 4", "  +3 more"]);
 		expectFits(status, 4);
 	});
 
@@ -601,8 +601,8 @@ describe("work status list", () => {
 		rows = 20;
 		expect(text(status).split("\n")).toEqual([
 			expect.stringMatching(/^Work · 1 running · 1 suspended\s+(?:Alt|Option)\+J$/),
-			"  ● · job · npm test",
-			"  ‖ suspended · subagent · scout",
+			"  ⠊⠱ · job · npm test",
+			"  ⡇⢸ suspended · subagent · scout",
 		]);
 	});
 

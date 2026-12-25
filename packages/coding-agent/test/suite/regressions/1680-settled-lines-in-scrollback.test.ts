@@ -141,6 +141,14 @@ function streamText(text: string, rooms: readonly number[]): { shown: string[]; 
 const numbered = (count: number, line: (number: number) => string): string[] =>
 	Array.from({ length: count }, (_, index) => line(index + 1));
 
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("what regular mode writes to scrollback while the last row changes (#1680)", () => {
 	beforeEach(() => {
 		vi.useFakeTimers();
@@ -304,7 +312,7 @@ describe("what regular mode writes to scrollback while the last row changes (#16
 			terminal.draw(room);
 			expect(terminal.scrollback).toEqual([]);
 		}
-		expect(terminal.rendered().find((line) => line !== "")).toContain("● print rows");
+		expect(terminal.rendered().find((line) => line !== "")).toContain("⠊⠱ print rows");
 
 		setTool(40, true);
 		terminal.draw(room);
@@ -320,7 +328,7 @@ describe("what regular mode writes to scrollback while the last row changes (#16
 		terminal.commit(entry("result", result, view));
 		terminal.draw(room);
 		expect(terminal.shown()).toEqual(terminal.rendered());
-		expect(matching(terminal.shown(), "print rows")).toEqual([expect.stringContaining("✓ print rows")]);
+		expect(matching(terminal.shown(), "print rows")).toEqual([expect.stringContaining("⢾⡷ print rows")]);
 		expect(matching(terminal.scrollback, "print rows")).toHaveLength(1);
 		expect(outputRows(terminal.shown())).toEqual(output(40));
 		expect(terminal.replays).toBe(0);

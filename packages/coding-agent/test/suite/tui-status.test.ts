@@ -330,7 +330,7 @@ describe("the work inspector from the store", () => {
 		});
 
 		access.showWorkInspector();
-		await waitForScreen(tui, "─ Work ", "✓ completed", "subagent");
+		await waitForScreen(tui, "─ Work ", "⢾⡷ completed", "subagent");
 		tui.terminal.sendInput(ENTER);
 		await waitForScreen(tui, workId);
 		// The child closed: it opens read-only from its log, with its own work.

@@ -14,7 +14,7 @@ import {
 	type Usage,
 } from "@hansjm10/volt-ai";
 import type { ProjectedEntry } from "@hansjm10/volt-protocol";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSession } from "../../src/core/agent-session.ts";
 import { type TuiStore, transcriptOf } from "../../src/modes/interactive/client/tui-store.ts";
 import { loseLog } from "../lost-conversation-lock.ts";
@@ -108,6 +108,14 @@ function occurrences(text: string, part: string): number {
 	return text.split(part).length - 1;
 }
 
+// Running marks hold still, so a test can name the one it expects.
+beforeEach(() => {
+	vi.stubEnv("REDUCE_MOTION", "1");
+});
+afterEach(() => {
+	vi.unstubAllEnvs();
+});
+
 describe("the TUI's transcript from its store", () => {
 	it("draws the conversation's log at startup from the snapshot: messages, and calls as the host presented them", async () => {
 		const { tui } = await start({
@@ -135,7 +143,7 @@ describe("the TUI's transcript from its store", () => {
 			},
 		});
 
-		const shown = await waitForScreen(tui, "list the files", "✓ $ ls -la", "file-b", "Two files.");
+		const shown = await waitForScreen(tui, "list the files", "⢾⡷ $ ls -la", "file-b", "Two files.");
 		expect(occurrences(shown, "ls -la")).toBe(1);
 		expect(tui.store.transcript().map((entry) => entry.type)).toEqual(["message", "message", "message", "message"]);
 	});
@@ -156,11 +164,11 @@ describe("the TUI's transcript from its store", () => {
 			]);
 
 			const run = session.prompt("run it");
-			await waitForScreen(tui, "run it", "● $ printf", "first");
+			await waitForScreen(tui, "run it", "⠊⠱ $ printf", "first");
 			await run;
 			await session.waitForIdle();
-			const shown = await waitForScreen(tui, "✓ $ printf", "second", "finished");
-			expect(shown).not.toContain("● $ printf");
+			const shown = await waitForScreen(tui, "⢾⡷ $ printf", "second", "finished");
+			expect(shown).not.toContain("⠊⠱ $ printf");
 			expect(occurrences(shown, "sleep 3")).toBe(1);
 		},
 	);
@@ -188,7 +196,7 @@ describe("the TUI's transcript from its store", () => {
 			},
 		]);
 		const shown = await waitForScreen(tui, "$ make check");
-		expect(shown).toContain("○ $ make check");
+		expect(shown).toContain("⢎⡱ $ make check");
 	});
 
 	it("shows why an aborted turn's calls never ran, and a failed turn's error", async () => {
@@ -204,7 +212,7 @@ describe("the TUI's transcript from its store", () => {
 				{ stopReason: "aborted" },
 			),
 		);
-		await waitForScreen(tui, "Starting.", "✗ read", "Operation aborted");
+		await waitForScreen(tui, "Starting.", "⡱⢎ read", "Operation aborted");
 
 		await session.sessionWriter.appendMessage(
 			assistant(session, [{ type: "text", text: "Partial." }], {

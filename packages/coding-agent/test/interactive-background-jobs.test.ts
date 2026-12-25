@@ -417,7 +417,7 @@ function expectCommitted(lines: readonly string[], status: string, output?: stri
 	const card = lines.findIndex((line) => line.startsWith(`${status} · Run focused integration checks`));
 	expect(card).toBeGreaterThan(0);
 	expect(lines.slice(card - 1)).toEqual([
-		"✓ $ Run focused integration checks",
+		"⢾⡷ $ Run focused integration checks",
 		lines[card],
 		...(output === undefined ? [] : [output]),
 		"ROW BELOW THE CARD",
@@ -524,12 +524,12 @@ describe("interactive background jobs", () => {
 			);
 			await terminal.waitForRender();
 			const viewport = terminal.getViewport();
-			const statusRow = viewport.findIndex((line) => line.includes("Work · ● running"));
+			const statusRow = viewport.findIndex((line) => line.includes("Work · ⠊⠱ running"));
 			const editorRow = viewport.findIndex((line) => line.includes("ASK VOLT"));
 			expect(statusRow).toBeGreaterThanOrEqual(0);
 			expect(statusRow).toBeGreaterThan(editorRow);
 			expect(viewport.join("\n")).toContain("Keep the plan visible");
-			expect(viewport.filter((line) => line.includes("Work · ● running"))).toHaveLength(1);
+			expect(viewport.filter((line) => line.includes("Work · ⠊⠱ running"))).toHaveLength(1);
 			expect(viewport[statusRow]).toMatch(/Run focused integration checks · (?:\d+s · )?first live output/);
 			// The output shows only as the work line's progress: not in the transcript or the plan pane.
 			expect(viewport.filter((line) => line.includes("first live output"))).toEqual([viewport[statusRow]]);
@@ -549,7 +549,7 @@ describe("interactive background jobs", () => {
 		"removes the work line once the job finished and keeps it in the inspector (%s)",
 		async (tuiMode) => {
 			const { access, terminal, jobs, job, finish } = await createFixture(tuiMode);
-			expect(terminal.getViewport().join("\n")).toContain("Work · ● running");
+			expect(terminal.getViewport().join("\n")).toContain("Work · ⠊⠱ running");
 			expect(terminal.getViewport().join("\n")).not.toContain("first live output");
 			finish();
 			await jobs.wait([job.id]);
@@ -562,7 +562,7 @@ describe("interactive background jobs", () => {
 			expect(access.ui.getFocusedComponent()).toBe(access.editor);
 			await access.defaultEditor.onSubmit?.("/work");
 			await terminal.waitForRender();
-			expect(terminal.getViewport().join("\n")).toContain("✓ completed");
+			expect(terminal.getViewport().join("\n")).toContain("⢾⡷ completed");
 			terminal.sendInput("\r");
 			await vi.waitFor(async () => {
 				await terminal.waitForRender();
