@@ -37,6 +37,7 @@ for (const { name, args, exitCode } of [
     [[ "$(node -p 'require("node:fs").existsSync(require("node:path").join(require("node:os").homedir(), ".volt"))')" == false ]] || return 92
     [[ -z "\${OPENAI_API_KEY+x}\${GITHUB_TOKEN+x}\${SOME_NEW_PROVIDER_API_KEY+x}\${VOLT_CODING_AGENT_DIR+x}" ]] || return 93
     [[ "$VOLT_NO_LOCAL_LLM" == 1 && "$VITEST_MAX_WORKERS" == 3 ]] || return 94
+    [[ "$RUSTUP_HOME" == "$VOLT_TEST_REAL_HOME/.rustup" ]] || return 95
     printf 'npm-home:%s\\n' "$(node -p 'require("node:os").homedir()')"
     printf 'npm-arg:%s\\n' "$@"
     return "$VOLT_TEST_NPM_EXIT_CODE"
@@ -58,6 +59,7 @@ exec bash ./test.sh "$@"`,
 						SOME_NEW_PROVIDER_API_KEY: "fixture-key",
 						VOLT_CODING_AGENT_DIR: home,
 						VITEST_MAX_WORKERS: "3",
+						RUSTUP_HOME: undefined,
 						VOLT_TEST_REAL_HOME: home.replaceAll("\\", "/"),
 						VOLT_TEST_NPM_EXIT_CODE: String(exitCode),
 					},

@@ -10,6 +10,9 @@ set -e
 TEST_HOME="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/vt.XXXXXX")" && pwd -P)"
 trap 'rm -rf "$TEST_HOME" 2>/dev/null || true' EXIT
 
+# rustc may be rustup's, which finds the compiler through the home folder.
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+
 # On Windows the npm that comes with Node hands over to one installed over it, which it finds through the home folder and
 # npm's own variables. Put that one first while they are there.
 if command -v cygpath >/dev/null; then
@@ -23,6 +26,7 @@ for name in $(compgen -e); do
         PATH | PWD | SHELL | USER | LOGNAME | TMPDIR | TEMP | TMP | TZ | LANG | LC_*) ;;
         TERM | COLORTERM | NO_COLOR | FORCE_COLOR) ;;
         CI | GITHUB_ACTIONS | GITHUB_REPOSITORY | GITHUB_SHA | GITHUB_STEP_SUMMARY | GITHUB_WORKSPACE) ;;
+        RUSTUP_HOME | RUSTUP_TOOLCHAIN) ;;
         # What the tests and their runner are set with.
         NODE_OPTIONS | VITEST_* | VOLT_TEST_* | VOLT_LSP_REAL_*) ;;
         # Windows itself, and Git Bash.
