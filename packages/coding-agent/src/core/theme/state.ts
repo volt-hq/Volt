@@ -87,6 +87,7 @@ export function setTheme(name: string, enableWatcher: boolean = false): { succes
 		return { success: true };
 	} catch (error) {
 		applyTheme("dark", mode);
+		notifyThemeChange();
 		return {
 			success: false,
 			error: error instanceof Error ? error.message : String(error),

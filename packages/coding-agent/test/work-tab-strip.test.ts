@@ -2,6 +2,7 @@
 
 import type { ClientWorkItem } from "@hansjm10/volt-protocol";
 import {
+	ANIMATION_INTERVAL_MS,
 	LOADER_FRAMES,
 	LOADER_INTERVAL_MS,
 	type MouseEvent,
@@ -647,18 +648,18 @@ describe("work tab strip spinner", () => {
 		row();
 		row();
 		expect(vi.getTimerCount()).toBe(1);
-		vi.advanceTimersByTime(LOADER_INTERVAL_MS - 31);
+		vi.advanceTimersByTime(ANIMATION_INTERVAL_MS - 1);
 		expect(requestRender).not.toHaveBeenCalled();
 		vi.advanceTimersByTime(1);
 		expect(requestRender).toHaveBeenCalledTimes(1);
 		for (let frame = 2; frame <= 5; frame++) {
-			vi.advanceTimersByTime(LOADER_INTERVAL_MS);
+			vi.advanceTimersByTime(ANIMATION_INTERVAL_MS);
 			expect(requestRender).toHaveBeenCalledTimes(frame);
 			expect(vi.getTimerCount()).toBe(1);
 		}
 		// A strip that is no longer rendered asks once more and then stops.
 		requestRender.mockImplementation(() => undefined);
-		vi.advanceTimersByTime(LOADER_INTERVAL_MS * 10);
+		vi.advanceTimersByTime(ANIMATION_INTERVAL_MS * 10);
 		expect(requestRender).toHaveBeenCalledTimes(6);
 		expect(vi.getTimerCount()).toBe(0);
 	});

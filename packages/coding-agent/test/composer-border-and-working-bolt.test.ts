@@ -1,9 +1,8 @@
-import { type TUI, visibleWidth } from "@hansjm10/volt-tui";
+import { ANIMATION_INTERVAL_MS, type TUI, visibleWidth } from "@hansjm10/volt-tui";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { KeybindingsManager } from "../src/core/keybindings.ts";
 import { getEditorTheme, initTheme, theme } from "../src/core/theme/runtime.ts";
 import {
-	COMPOSER_BORDER_INTERVAL_MS,
 	COMPOSER_WIPE_DURATION_MS,
 	ComposerBorderAnimator,
 	perimeterPosition,
@@ -30,6 +29,7 @@ describe("ComposerBorderAnimator", () => {
 
 	afterEach(() => {
 		vi.useRealTimers();
+		vi.unstubAllEnvs();
 		if (originalNoColor === undefined) delete process.env.NO_COLOR;
 		else process.env.NO_COLOR = originalNoColor;
 		if (originalReduceMotion === undefined) delete process.env.REDUCE_MOTION;
@@ -37,6 +37,7 @@ describe("ComposerBorderAnimator", () => {
 	});
 
 	it("stays idle with no timer until mode switches or a turn starts", () => {
+		vi.stubEnv("NO_COLOR", "");
 		vi.useFakeTimers();
 		let now = 1000;
 		const requestRender = vi.fn();
@@ -52,7 +53,7 @@ describe("ComposerBorderAnimator", () => {
 			theme.fg("thinkingHigh", "╭─ ASK VOLT · BUILD ───╮"),
 		);
 
-		vi.advanceTimersByTime(COMPOSER_BORDER_INTERVAL_MS * 5);
+		vi.advanceTimersByTime(ANIMATION_INTERVAL_MS * 5);
 		expect(requestRender).not.toHaveBeenCalled();
 
 		// Switching Build -> Plan triggers a temporary left-to-right wipe then settles automatically.
@@ -64,17 +65,18 @@ describe("ComposerBorderAnimator", () => {
 		expect(midWipe).not.toBe(theme.fg("planMode", "╭─ PLAN · READ-ONLY ─────────────╮"));
 		expect(animator.renderSide("left", 0, 1)).toBeDefined();
 
-		vi.advanceTimersByTime(COMPOSER_BORDER_INTERVAL_MS * 2);
+		vi.advanceTimersByTime(ANIMATION_INTERVAL_MS * 2);
 		expect(requestRender).toHaveBeenCalled();
 
 		now += COMPOSER_WIPE_DURATION_MS;
-		vi.advanceTimersByTime(COMPOSER_BORDER_INTERVAL_MS);
+		vi.advanceTimersByTime(ANIMATION_INTERVAL_MS);
 		expect(animator.isAnimating).toBe(false);
 		expect(animator.renderSide("left", 0, 1)).toBeUndefined();
 		expect(animator.renderLine("╰────────────────────╯")).toBe(theme.fg("planMode", "╰────────────────────╯"));
 	});
 
 	it("orbits a perimeter glint while working and stops cleanly when idle", () => {
+		vi.stubEnv("NO_COLOR", "");
 		vi.useFakeTimers();
 		let now = 5000;
 		const requestRender = vi.fn();
@@ -94,7 +96,7 @@ describe("ComposerBorderAnimator", () => {
 		animator.setMode("planMode", false);
 		expect(animator.isAnimating).toBe(false);
 		const calls = requestRender.mock.calls.length;
-		vi.advanceTimersByTime(COMPOSER_BORDER_INTERVAL_MS * 4);
+		vi.advanceTimersByTime(ANIMATION_INTERVAL_MS * 4);
 		expect(requestRender).toHaveBeenCalledTimes(calls);
 	});
 
@@ -154,6 +156,7 @@ describe("Working Braille bolt indicator", () => {
 	});
 
 	afterEach(() => {
+		vi.unstubAllEnvs();
 		if (originalNoColor === undefined) delete process.env.NO_COLOR;
 		else process.env.NO_COLOR = originalNoColor;
 		if (originalReduceMotion === undefined) delete process.env.REDUCE_MOTION;
@@ -180,6 +183,7 @@ describe("Working Braille bolt indicator", () => {
 	});
 
 	it("tints frames differently for Build, Plan, and Bash modes", () => {
+		vi.stubEnv("NO_COLOR", "");
 		const build = renderWorkingBoltFrames({ reducedMotion: true });
 		const plan = renderWorkingBoltFrames({ modeToken: "planMode", reducedMotion: true });
 		const bash = renderWorkingBoltFrames({ modeToken: "bashMode", reducedMotion: true });
