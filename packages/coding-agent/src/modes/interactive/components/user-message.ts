@@ -4,18 +4,15 @@ import {
 	Markdown,
 	type MarkdownTheme,
 	mapRenderFrameLines,
-	prefixRenderFrame,
 	type RenderFrame,
 	Spacer,
 } from "@hansjm10/volt-tui";
 import { getMarkdownTheme, theme } from "../../../core/theme/runtime.ts";
+import { markPrompt } from "./prompt-mark.ts";
 
 const OSC133_ZONE_START = "\x1b]133;A\x07";
 const OSC133_ZONE_END = "\x1b]133;B\x07";
 const OSC133_ZONE_FINAL = "\x1b]133;C\x07";
-
-/** The prompt's mark, on its first line only, so text copied from the terminal's scrollback picks up one mark at most. */
-const PROMPT_MARK = "⡱";
 
 class UserMessagePrompt implements Component {
 	private content: Component;
@@ -26,10 +23,7 @@ class UserMessagePrompt implements Component {
 
 	render(width: number): RenderFrame {
 		if (width <= 2) return this.content.render(width);
-		const frame = prefixRenderFrame(this.content.render(width - 2), "  ");
-		return mapRenderFrameLines(frame, (line, row) =>
-			row === 0 ? `${theme.fg("borderAccent", PROMPT_MARK)}${line.slice(1)}` : line,
-		);
+		return markPrompt(this.content.render(width - 2), "borderAccent", 2);
 	}
 
 	invalidate(): void {

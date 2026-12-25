@@ -71,16 +71,22 @@ describe("BashExecutionComponent width handling (#2569)", () => {
 		}
 	});
 
-	it("renders command outcomes explicitly with a structural output rail", () => {
+	it("marks the command as a prompt and renders its outcome explicitly", () => {
 		const { stub } = createTuiStub(120);
 		const success = new BashExecutionComponent("npm run check", stub);
 		success.appendOutput("No errors found");
 		success.setComplete(0, false);
 		const successLines = success.render(120).lines.filter((line) => stripAnsi(line).trim());
-		const successText = successLines.map(stripAnsi).join("\n");
-		expect(successText).toContain("$ npm run check [success]");
-		expect(successLines.every((line) => /^\x1b\[48;[\d;]+m \x1b\[49m /.test(line))).toBe(true);
-		expect(successText).not.toContain("│");
+		// Only the command's line carries the mark, in the command's color; its output sits under it.
+		expect(successLines.map((line) => stripAnsi(line).trimEnd())).toEqual([
+			"⡱ $ npm run check [success]",
+			"  No errors found",
+		]);
+		expect(successLines[0]).toContain(theme.fg("bashMode", "⡱"));
+
+		const excluded = new BashExecutionComponent("npm run check", stub, true);
+		excluded.setComplete(0, false);
+		expect(excluded.render(120).lines[1]).toContain(theme.fg("dim", "⡱"));
 
 		const failure = new BashExecutionComponent("npm run check", stub);
 		failure.appendOutput("Type error");
