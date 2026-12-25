@@ -2,6 +2,7 @@
  * The TUI's status from its store (architecture rewrite §10, Phase 6 slice
  * 6): the footer, the working, retry, and compaction indicators, the
  * turn-done alert, and the plan come from the client fold and the live lane;
+ * a goal alerts once, at its end, and counts as working until then;
  * the host's notices and its extensions' errors show as they arrive; the work
  * inspector reads the conversation's work and opens the conversations it
  * links, closed ones and their own children included; extension panels take
@@ -15,7 +16,7 @@ import { hostname, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type FauxResponseFactory, fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
-import type { PlanningState } from "@hansjm10/volt-protocol";
+import type { GoalStatus, PlanningState } from "@hansjm10/volt-protocol";
 import type { TerminalProgress } from "@hansjm10/volt-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { APP_NAME } from "../../src/config.ts";
@@ -583,6 +584,183 @@ describe("the TUI's program status (OSC 7501)", () => {
 		tui.mode.stop("resume-hint");
 		await tui.terminal.flush();
 		expect(tui.terminal.programStatusEvents.filter((event) => event.type === "report")).toEqual([]);
+	});
+});
+
+describe("a goal's alert and program status", () => {
+	const app = "volt";
+	const GOAL_WAITS = "GOAL · waiting · Escape stop";
+	const GOAL_STOPPED = "GOAL · stopped · /goal resumes";
+
+	async function startGoalTui(mode: "bell" | "notify", options: Parameters<typeof start>[0] = {}) {
+		const started = await start({
+			...options,
+			globalSettings: { retry: { enabled: false }, ...options.globalSettings, terminal: { turnDoneAlert: mode } },
+		});
+		const { tui, session, harness } = started;
+		await waitForProgramStatus(tui, { state: "idle", app });
+		/** What each alert said, and how the goal was then. */
+		const alerts: Array<{ goal: GoalStatus | undefined; text?: string }> = [];
+		vi.spyOn(tui.terminal, "alert").mockImplementation(() => {
+			alerts.push({ goal: session.planningState.goal?.status });
+		});
+		vi.spyOn(tui.terminal, "notify").mockImplementation((_title, text) => {
+			alerts.push({ goal: session.planningState.goal?.status, text });
+		});
+		const directory = basename(harness.startup.cwd);
+		return {
+			...started,
+			alerts,
+			directory,
+			/** Commit the goal as `status`, a new one when there is none: what ends it here is not what the test is about. */
+			async setGoal(status: GoalStatus): Promise<void> {
+				const goal = session.planningState.goal ?? {
+					id: "goal-1",
+					sessionId: "any-session",
+					objective: "Complete the CSV export",
+					items: [],
+					assumptions: [],
+					checks: 0,
+				};
+				await session.sessionWriter.appendPlanningState({ mode: "build", plan: null, goal: { ...goal, status } });
+				await vi.waitFor(() => expect(tui.store.state.planning?.goal?.status).toBe(status));
+			},
+			/** Run a prompt after the goal. Its own alert comes after any the goal still had to give, and is told from them. */
+			async promptAfterwards(): Promise<void> {
+				const before = alerts.length;
+				harness.faux.setResponses([fauxAssistantMessage("You are welcome")]);
+				await session.prompt("Thanks");
+				await vi.waitFor(() => expect(alerts.length).toBeGreaterThan(before));
+				await waitForScreen(tui, "You are welcome");
+			},
+			/** The states reported from report `from` on, each run of equal ones once. */
+			async reported(from = 0): Promise<string[]> {
+				await tui.terminal.flush();
+				return tui.terminal.programStatusEvents
+					.slice(from)
+					.flatMap((event) => (event.type === "report" ? (/state=(\w+)/.exec(event.body)?.[1] ?? []) : []))
+					.filter((state, index, states) => state !== states[index - 1]);
+			},
+		};
+	}
+
+	it("rings once for a goal of five turns, when it ended between them, and is working until then", async () => {
+		const { tui, harness, alerts, reported, promptAfterwards } = await startGoalTui("bell", {
+			responses: Array.from({ length: 5 }, () => "Nothing changed"),
+		});
+		const from = tui.terminal.programStatusEvents.length;
+		await tui.submit("/goal Complete the CSV export");
+		await waitForScreen(
+			tui,
+			"GOAL · incomplete · /goal resumes",
+			"goal · INCOMPLETE",
+			"no progress in 5 turns in a row",
+		);
+		await waitForProgramStatus(tui, { state: "done", app });
+		await vi.waitFor(() => expect(alerts).toHaveLength(1));
+		expect(harness.faux.state.callCount).toBe(5);
+		expect((await reported(from)).filter((state) => state !== "idle")).toEqual(["working", "done"]);
+
+		await promptAfterwards();
+		expect(alerts).toEqual([{ goal: "incomplete" }, { goal: "incomplete" }]);
+	});
+
+	it("says that a goal is complete once the turn it completed in ended, and nothing of it afterwards", async () => {
+		const { tui, harness, alerts, directory, setGoal, promptAfterwards } = await startGoalTui("notify");
+		const report = held("Here is the report");
+		harness.faux.setResponses([report.step]);
+		await tui.submit("/goal Complete the CSV export");
+		await report.started;
+		await setGoal("complete");
+		await waitForScreen(tui, "ASK VOLT · BUILD");
+		await waitForProgramStatus(tui, { state: "working", app });
+		expect(alerts).toEqual([]);
+
+		report.release();
+		await vi.waitFor(() => expect(alerts).toHaveLength(1));
+		await waitForProgramStatus(tui, { state: "done", app });
+		await promptAfterwards();
+		expect(alerts.map(({ text }) => text)).toEqual([
+			`Goal complete · ${directory}`,
+			`Finished responding · ${directory}`,
+		]);
+	});
+
+	it("alerts for no turn of a goal that waits, and for its end even when an extension aborted the last one", async () => {
+		const { tui, harness, session, alerts, directory, setGoal, promptAfterwards } = await startGoalTui("notify");
+		await setGoal("active");
+		await waitForScreen(tui, GOAL_WAITS);
+		await waitForProgramStatus(tui, { state: "working", app });
+		harness.faux.setResponses([
+			fauxAssistantMessage("A turn that ends"),
+			fauxAssistantMessage("", { stopReason: "aborted" }),
+		]);
+		await session.prompt("one");
+		await session.prompt("two");
+		await waitForScreen(tui, GOAL_WAITS, "A turn that ends");
+		await waitForProgramStatus(tui, { state: "working", app });
+
+		await setGoal("incomplete");
+		await waitForProgramStatus(tui, { state: "done", app });
+		await promptAfterwards();
+		expect(alerts.map(({ text }) => text)).toEqual([
+			`Goal incomplete · ${directory}`,
+			`Finished responding · ${directory}`,
+		]);
+	});
+
+	it.each<{ when: string; turn: "runs" | "ended"; retry?: true; committed?: true }>([
+		{ when: "during its turn", turn: "runs" },
+		{ when: "between its turns", turn: "ended" },
+		{ when: "while a failed request waits to be retried", turn: "runs", retry: true },
+		{ when: "so, with the stop recorded before the run ends", turn: "runs", retry: true, committed: true },
+	])("alerts for no goal the user stopped $when, and reports idle", async ({ turn, retry, committed }) => {
+		const { tui, harness, session, alerts, setGoal, promptAfterwards } = await startGoalTui("bell", {
+			globalSettings: { retry: { enabled: retry === true, maxRetries: 3, baseDelayMs: 30_000 } },
+		});
+		const running = held("Never shown");
+		if (turn === "ended") {
+			await setGoal("active");
+			harness.faux.setResponses([fauxAssistantMessage("A turn that ends")]);
+			await session.prompt("one");
+			await waitForScreen(tui, GOAL_WAITS, "A turn that ends");
+		} else {
+			harness.faux.setResponses([
+				retry
+					? fauxAssistantMessage("", {
+							stopReason: "error",
+							error: { kind: "overloaded", retryable: true, message: "overloaded_error" },
+						})
+					: running.step,
+			]);
+			await tui.submit("/goal Complete the CSV export");
+			if (retry) await waitForScreen(tui, "Retrying (1/3) in");
+			else await running.started;
+		}
+		if (committed) await setGoal("stopped");
+		await waitForProgramStatus(tui, { state: "working", app });
+		tui.terminal.sendInput(ESCAPE);
+		running.release();
+		await waitForScreen(tui, GOAL_STOPPED);
+		await session.waitForIdle();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		await promptAfterwards();
+		expect(alerts).toHaveLength(1);
+	});
+
+	it("alerts for no goal whose last turn the user aborted after it was complete", async () => {
+		const { tui, harness, session, alerts, setGoal, promptAfterwards } = await startGoalTui("bell");
+		const report = held("Never shown");
+		harness.faux.setResponses([report.step]);
+		await tui.submit("/goal Complete the CSV export");
+		await report.started;
+		await setGoal("complete");
+		tui.terminal.sendInput(ESCAPE);
+		report.release();
+		await session.waitForIdle();
+		await waitForProgramStatus(tui, { state: "idle", app });
+		await promptAfterwards();
+		expect(alerts).toHaveLength(1);
 	});
 });
 

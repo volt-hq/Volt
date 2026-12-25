@@ -388,14 +388,18 @@ Completion notifications go through push delivery only; a connected stream sees 
 
 | Outcome | `kind` | Title | Body | Navigation |
 | --- | --- | --- | --- | --- |
-| A run the device's own prompt (or dynamic intent) started completed; for a goal the device started, for now its first turn | `conversation_completed` | `Volt finished` (optionally `in <workspace>`) | `Your conversation is ready.` | session only |
+| A run the device's own prompt (or dynamic intent) started completed | `conversation_completed` | `Volt finished` (optionally `in <workspace>`) | `Your conversation is ready.` | session only |
 | Such a run ended in Plan mode with a ready plan | `plan_ready` | `Your plan is ready` | `Open Volt to review and approve it.` | `planId` |
+| A goal the device started or resumed is complete | `conversation_completed` | `Goal complete` (optionally `in <workspace>`) | `Open Volt to read the report.` | session only |
+| A goal the device started or resumed ended as incomplete | `conversation_completed` | `Goal incomplete` (optionally `in <workspace>`) | `Open Volt to see what is left.` | session only |
 | Completed review, zero findings | `work_finished` | `Your review is ready` | `<target> completed with no issues found.` | `workId`, `workKind: review` |
 | Completed review, one finding | `work_finished` | `Your review is ready` | `<target> completed with 1 finding.` | `workId`, `workKind: review` |
 | Completed review, multiple findings | `work_finished` | `Your review is ready` | `<target> completed with N findings.` | `workId`, `workKind: review` |
 | Completed review, unknown count | `work_finished` | `Your review is ready` | `<target> completed. Open Volt to see the findings.` | `workId`, `workKind: review` |
 
 A failed run sends the `host_notice` error copy, an aborted run sends nothing, and cancelled or failed reviews send no `work_finished`.
+
+A [goal](usage.md#goals) sends one notification, once it ended and its last turn settled, to the device whose `start_goal` started or last resumed it. Its turns send none, and neither does a prompt or other input that any device sends while a goal is active; reviews still do. A goal that is stopped or dropped sends nothing, nor does one that ended in a turn that was then aborted, or one started at the terminal. A resumed goal sends another notification when it ends again. The host waits for the end also after the device's stream detached, but only while the worker keeps the conversation open: a goal that goes on after a worker or daemon restart sends nothing. The objective is never copied into a notification.
 
 Review targets come only from the host's bounded workflow target record: `PR #N`, `uncommitted changes`, a canonical commit, or a path-free branch comparison. Unsafe or unavailable targets fall back to `Review`; commands, diffs, pull request titles/bodies, linked-issue/discussion text, and host paths are never copied into a notification. Notification titles are limited to 128 UTF-8 bytes, bodies to 512, review targets to 256, workspace and navigation/session identifiers to 128, event IDs to 512, and kinds to 64. Host construction removes unsafe copy before delivery, and strict control/relay boundaries reject path separators plus control, format, or surrogate characters; metadata also rejects whitespace.
 

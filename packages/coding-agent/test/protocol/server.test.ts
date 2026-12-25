@@ -223,14 +223,21 @@ describe("protocol server on the local profile", () => {
 
 		await client.intent("start_goal", { objective }, here());
 		expect(status()).toBe("active");
-		expect(onInputAccepted.mock.calls).toEqual([[conversation]]);
+		expect(onInputAccepted.mock.calls).toEqual([[conversation, true]]);
 		await expect(client.intent("start_goal", { objective }, here())).rejects.toThrow("already active");
 		await client.intent("abort", {}, here());
 		expect(status()).toBe("stopped");
 		expect(onInputAccepted).toHaveBeenCalledTimes(1);
 		await client.intent("start_goal", {}, here());
 		expect(status()).toBe("active");
-		expect(onInputAccepted).toHaveBeenCalledTimes(2);
+		await client.intent("abort", {}, here());
+		await client.intent("prompt", { message: "Hello" }, here());
+		// A goal is told apart from other input, resumed or new.
+		expect(onInputAccepted.mock.calls).toEqual([
+			[conversation, true],
+			[conversation, true],
+			[conversation, false],
+		]);
 		await client.intent("abort", {}, here());
 	});
 

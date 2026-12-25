@@ -15,14 +15,12 @@
  * way: the approved plan it starts, not the model's instructions and ids.
  */
 
-import { Buffer } from "node:buffer";
-import {
-	type MessagePresentation,
-	PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES,
-	type ToolPresentation,
-	type UiNode,
-	type UiNodeStyledText,
-	type UiNodeToken,
+import type {
+	MessagePresentation,
+	ToolPresentation,
+	UiNode,
+	UiNodeStyledText,
+	UiNodeToken,
 } from "@hansjm10/volt-protocol";
 import {
 	getPlanLeafSteps,
@@ -34,8 +32,30 @@ import {
 	type PlanStepStatus,
 	parsePlanningState,
 } from "../planning.ts";
-import { type MessagePresenter, resultText, type ToolPresenter, type ToolPresentInput } from "../ui/presentation.ts";
-import { type Args, isFailed, isRecord, oneLine, type StyledSpans, stringArg, textNode } from "./present-utils.ts";
+import {
+	type MessagePresenter,
+	resultText,
+	serializedBytes,
+	type ToolPresenter,
+	type ToolPresentInput,
+} from "../ui/presentation.ts";
+import {
+	type Args,
+	CARD_MAX_BYTES,
+	clip,
+	clipToBytes,
+	count,
+	isFailed,
+	isRecord,
+	LIST_MAX_ITEMS,
+	listNodes,
+	oneLine,
+	type Step,
+	type StepsNode,
+	type StyledSpans,
+	stringArg,
+	textNode,
+} from "./present-utils.ts";
 
 export type PlanningToolName = "update_plan" | "submit_plan" | "update_plan_progress" | "request_replan";
 
@@ -71,16 +91,6 @@ const REASON_MAX_CHARS = 2_000;
 const REASON_MAX_BYTES = 3 * 1024;
 /** Longest error a failed call shows. */
 const ERROR_MAX_CHARS = 2_000;
-/**
- * Most serialized bytes of a whole card before the checklist items it leaves
- * out are counted instead. The 1 KiB below the remote bound holds the
- * checklist's closing lines ("… N more items", "Item details left out…") and
- * the paths that remote redaction lengthens.
- */
-const CARD_MAX_BYTES = PRESENTATION_REMOTE_MAX_SERIALIZED_BYTES - 1024;
-/** Most items, and serialized bytes of them, a collapsed list shows; the rest are counted. */
-const LIST_MAX_ITEMS = 8;
-const LIST_MAX_BYTES = 2 * 1024;
 
 /** How a progress update names the status it moves an item to. */
 const STATUS_VERBS: Readonly<Record<PlanStepStatus, string>> = {
@@ -98,9 +108,6 @@ const STATUS_ORDER: readonly PlanStepStatus[] = ["completed", "in_progress", "pe
 
 const SEPARATOR: StyledSpans[number] = { text: " · ", token: "muted" };
 
-type StepsNode = Extract<UiNode, { type: "progress"; kind: "steps" }>;
-type Step = StepsNode["steps"][number];
-
 /** What a completed call shows; its title defaults to the one its arguments give. */
 interface DonePresentation {
 	readonly title?: UiNodeStyledText;
@@ -109,34 +116,6 @@ interface DonePresentation {
 	readonly head: UiNode[];
 	/** The outcomes whose substeps the checklist lists; all of them by default. */
 	readonly open?: (outcome: PlanStep) => boolean;
-}
-
-function clip(text: string, max: number): string {
-	const trimmed = text.trim();
-	return trimmed.length <= max ? trimmed : `${trimmed.slice(0, max - 1)}…`;
-}
-
-function count(value: number, singular: string, plural = `${singular}s`): string {
-	return `${value} ${value === 1 ? singular : plural}`;
-}
-
-function bytesOf(value: unknown): number {
-	return Buffer.byteLength(JSON.stringify(value), "utf8");
-}
-
-/** `value` clipped to `maxChars`, then to `maxBytes` serialized bytes, cut between characters. */
-function clipToBytes(value: string, maxChars: number, maxBytes: number): string {
-	const text = clip(value, maxChars);
-	// bytesOf counts the two quotes JSON wraps a string in.
-	if (bytesOf(text) - 2 <= maxBytes) return text;
-	let room = maxBytes - Buffer.byteLength("…", "utf8");
-	let end = 0;
-	for (const char of text) {
-		room -= bytesOf(char) - 2;
-		if (room < 0) break;
-		end += char.length;
-	}
-	return `${text.slice(0, end).trimEnd()}…`;
 }
 
 /** What update_plan changes: its outcomes, and its tasks when outcomes have substeps. */
@@ -293,22 +272,6 @@ function numberedLeaves(plan: PlanState): Map<string, NumberedLeaf> {
 	return leaves;
 }
 
-/** Steps as one list of at most LIST_MAX_ITEMS within LIST_MAX_BYTES, then how many more there are. */
-function listNodes(key: string, steps: readonly Step[], noun: string): UiNode[] {
-	const shown: Step[] = [];
-	let budget = LIST_MAX_BYTES;
-	for (const step of steps) {
-		const bytes = bytesOf(step);
-		if (shown.length === LIST_MAX_ITEMS || bytes > budget) break;
-		budget -= bytes;
-		shown.push(step);
-	}
-	const nodes: UiNode[] = shown.length === 0 ? [] : [{ type: "progress", kind: "steps", key, steps: shown }];
-	const omitted = steps.length - shown.length;
-	if (omitted > 0) nodes.push(textNode(`${key}-more`, `… ${count(omitted, `more ${noun}`)}`, "muted"));
-	return nodes;
-}
-
 /** An unfinished item's detail, as the text a checklist shows under it; a finished item keeps to its note. */
 function descriptionOf(item: PlanItem): string | undefined {
 	return item.detail && item.status !== "completed" ? oneLine(item.detail, DETAIL_MAX_CHARS) : undefined;
@@ -351,7 +314,7 @@ function buildChecklist(
 		{ text: "Checklist", bold: true },
 		{ text: ` · ${started ? `${completed}/${total} complete` : planSize(plan)}`, token: "muted" },
 	]);
-	budget -= bytesOf(header);
+	budget -= serializedBytes(header);
 	const nodes: UiNode[] = [header];
 	if (plan.steps.length === 0) {
 		nodes.push(textNode("empty", "No steps yet", "muted"));
@@ -368,7 +331,7 @@ function buildChecklist(
 	/** Open a steps node, spending the budget on all of it but its steps. */
 	const openSteps = (key: string, heading: { title?: string; description?: string } = {}): StepsNode => {
 		const node: StepsNode = { type: "progress", kind: "steps", key, ...heading, steps: [] };
-		budget -= bytesOf(node);
+		budget -= serializedBytes(node);
 		return node;
 	};
 	let run: StepsNode | undefined;
@@ -378,7 +341,7 @@ function buildChecklist(
 	};
 	/** Spend the budget on `step`, which stands for `leafCount` leaves; false when it is spent. */
 	const fits = (step: Step, leafCount: number): boolean => {
-		const bytes = bytesOf(step) + 1;
+		const bytes = serializedBytes(step) + 1;
 		if (bytes > budget) return false;
 		budget -= bytes;
 		shown += leafCount;
@@ -425,7 +388,7 @@ function planCard(
 	{ summary, head, open }: DonePresentation,
 ): ToolPresentation & MessagePresentation {
 	const card = { title, ...(summary.length === 0 ? {} : { summary }), body: head };
-	return { ...card, body: [...head, ...checklistNodes(plan, CARD_MAX_BYTES - bytesOf(card), open)] };
+	return { ...card, body: [...head, ...checklistNodes(plan, CARD_MAX_BYTES - serializedBytes(card), open)] };
 }
 
 /** A plan's title and summary, as Markdown. */

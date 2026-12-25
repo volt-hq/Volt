@@ -1,11 +1,13 @@
 /**
  * Completion notifications for paired devices: when a run a device's own
- * prompt started settles, or a review of a conversation it attached to
- * completes (its `review` work finishes `completed`), the host pushes a
- * notification through the device's push target. Delivery history is kept per
- * conversation and device, so one device's streams to a conversation share
- * it: an event is pushed at most once, and an event whose push failed is
- * retried when the device reconnects.
+ * prompt started settles, a goal the device started or resumed ends, or a
+ * review of a conversation it attached to completes (its `review` work
+ * finishes `completed`), the host pushes a notification through the device's
+ * push target. A goal is one notification however many turns it takes: other
+ * input that arrives while it is active pushes nothing. Delivery history is
+ * kept per conversation and device, so one device's streams to a conversation
+ * share it: an event is pushed at most once, and an event whose push failed
+ * is retried when the device reconnects.
  */
 
 import type { AgentMessage, WorkRecord } from "@hansjm10/volt-agent-core";
@@ -13,7 +15,7 @@ import { MAX_IROH_REMOTE_NOTIFICATION_TITLE_UTF8_BYTES } from "@hansjm10/volt-pr
 import type { AgentSession } from "../../agent-session.ts";
 import type { HostedConversation } from "../../host/hosted-conversation.ts";
 import { reviewWorkData } from "../../review-work.ts";
-import { planReady, type RunOutcome, runOutcome } from "../../run-outcome.ts";
+import { type AnnouncedGoalEnd, goalEnd, planReady, type RunOutcome, runOutcome } from "../../run-outcome.ts";
 import {
 	type IrohRemotePushNotificationDelivery,
 	type IrohRemotePushNotificationIntent,
@@ -53,8 +55,8 @@ export interface CompletionNotificationsOptions {
 
 /** One stream's attachment to its conversation's notifications. */
 export interface CompletionNotifications {
-	/** The device's own input was accepted: notify when the run it started settles. */
-	inputAccepted(): void;
+	/** The device's own input was accepted: notify when the run it started settles, or the goal it started ends. */
+	inputAccepted(startedGoal: boolean): void;
 	detach(): void;
 }
 
@@ -182,9 +184,18 @@ export function attachCompletionNotifications(
 	attached.attach(options);
 	let detached = false;
 	return {
-		inputAccepted() {
+		inputAccepted(startedGoal) {
 			if (detached) return;
 			const session = conversation.session;
+			const { goal } = session.getPlanningState();
+			if (startedGoal && goal?.status === "active") {
+				followGoal(session, goal.id, (ended) => {
+					const notification = goalCompletion(ended, completionState(session), options);
+					if (notification) void attached.deliver(notification).catch(() => undefined);
+				});
+			}
+			// No turn of a goal pushes, whoever's input it takes.
+			if (startedGoal || goal?.status === "active") return;
 			const initial = completionState(session);
 			// The run continues when the stream detaches; its notification is still pushed.
 			void session
@@ -200,6 +211,32 @@ export function attachCompletionNotifications(
 			detached = true;
 		},
 	};
+}
+
+/**
+ * Call `onEnd` once goal `goalId` ended as complete or incomplete and its last turn settled; never when it was
+ * stopped, or when it ended in a turn that was then aborted. The wait goes on after the stream detaches, for as long as
+ * the session is open.
+ */
+function followGoal(session: AgentSession, goalId: string, onEnd: (ended: AnnouncedGoalEnd) => void): void {
+	const unsubscribe = session.subscribe(
+		(event) => {
+			if (event.type !== "planning_state_changed") return;
+			const ended = goalEnd(event.planning, goalId);
+			if (ended === undefined) return;
+			unsubscribe();
+			if (ended === "stopped") return;
+			// Between turns the last one says nothing about the goal: an extension can abort a turn and leave it active.
+			const inTurn = session.operation === "turn";
+			void session
+				.waitForIdle()
+				.then(() => {
+					if (!inTurn || terminalOutcome(session.messages) !== "aborted") onEnd(ended);
+				})
+				.catch(() => undefined);
+		},
+		{ monitorGitContext: false },
+	);
 }
 
 export function completionState(session: AgentSession): IrohRemoteCompletionState {
@@ -266,16 +303,41 @@ export function runCompletion(
 					planId: final.planId,
 				};
 			}
-			return {
-				eventId: `conversation:${final.sessionId}:${runId}:completed`,
-				hostNodeId: options.hostNodeId,
-				kind: "conversation_completed",
-				title: workspaceName === undefined ? "Volt finished" : `Volt finished in ${workspaceName}`,
-				body: "Your conversation is ready.",
-				sessionId: final.sessionId,
-				...workspace,
-			};
+			return conversationCompleted(final.sessionId, runId, "Volt finished", "Your conversation is ready.", options);
 	}
+}
+
+function conversationCompleted(
+	sessionId: string,
+	runId: string,
+	title: string,
+	body: string,
+	options: Pick<CompletionNotificationsOptions, "hostNodeId" | "workspaceName">,
+): IrohRemotePushNotificationIntent {
+	const workspaceName = sanitizeIrohRemoteNotificationWorkspace(options.workspaceName);
+	return {
+		eventId: `conversation:${sessionId}:${runId}:completed`,
+		hostNodeId: options.hostNodeId,
+		kind: "conversation_completed",
+		title: workspaceName === undefined ? title : `${title} in ${workspaceName}`,
+		body,
+		sessionId,
+		...(workspaceName === undefined ? {} : { workspaceName }),
+	};
+}
+
+/** The notification for a goal that ended on its own. It never says what the goal was: a lock screen shows it. */
+function goalCompletion(
+	ended: AnnouncedGoalEnd,
+	final: IrohRemoteCompletionState,
+	options: Pick<CompletionNotificationsOptions, "hostNodeId" | "workspaceName">,
+): IrohRemotePushNotificationIntent | undefined {
+	if (!final.runId) return undefined;
+	const [title, body] =
+		ended === "complete"
+			? ["Goal complete", "Open Volt to read the report."]
+			: ["Goal incomplete", "Open Volt to see what is left."];
+	return conversationCompleted(final.sessionId, final.runId, title, body, options);
 }
 
 /** The notification for completed review work; none for other work, or work whose id cannot be pushed. */

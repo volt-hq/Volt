@@ -257,8 +257,11 @@ export interface ServeConnectionOptions {
 	 * conversation.
 	 */
 	readonly clientKey?: string;
-	/** An intent of this client that starts a run (a prompt, a goal, a dynamic intent) was accepted on `conversation`. */
-	readonly onInputAccepted?: (conversation: HostedConversation) => void;
+	/**
+	 * An intent of this client that starts a run (a prompt, a goal, a dynamic intent) was accepted on `conversation`;
+	 * `startedGoal`: it started or resumed a goal.
+	 */
+	readonly onInputAccepted?: (conversation: HostedConversation, startedGoal: boolean) => void;
 	/** The source of the `input` event the client's prompts raise; `rpc` by default. */
 	readonly inputSource?: InputSource;
 }
@@ -1264,8 +1267,9 @@ export function serveHostConnection(
 				write({ type: "changed", catalog: "sessions" });
 			}
 			// Prompts, goals, and dynamic intents (prompt templates, skills, extension commands) start runs.
-			const startsRun = input || frame.type === "start_goal" || !isBuiltinIntentName(frame.type);
-			if (startsRun && conversation) options.onInputAccepted?.(conversation);
+			const startedGoal = frame.type === "start_goal";
+			const startsRun = input || startedGoal || !isBuiltinIntentName(frame.type);
+			if (startsRun && conversation) options.onInputAccepted?.(conversation, startedGoal);
 		};
 		const rejected = (error: unknown): IntentOutcomeFrame => ({
 			type: "rejected",
