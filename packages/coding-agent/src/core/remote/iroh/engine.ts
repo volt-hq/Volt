@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomBytes } from "node:crypto";
-import type { IrohBiStreamLike, IrohBytes, IrohRecvStreamLike } from "../../protocol/transport/index.ts";
+import type { IrohBytes, IrohRecvStreamLike } from "../../protocol/transport/index.ts";
 import { cloneIrohRemoteRpcGrant, createIrohRemotePresetAccess, type IrohRemoteRpcGrant } from "./access-grant.ts";
 import { type IrohRemoteAuditEventInput, IrohRemoteAuditLogger } from "./audit.ts";
 import {
@@ -9,24 +9,17 @@ import {
 	type IrohRemoteClientAuthorizationSuccess,
 } from "./authorization.ts";
 import {
-	assertIrohRemoteHandshakeHostIdentity,
 	createIrohRemoteHandshakeFailure,
 	createIrohRemoteHandshakeSuccess,
 	type IrohRemoteConversationHandshakeMetadata,
 	type IrohRemoteConversationSelection,
 	IrohRemoteHandshakeError,
 	type IrohRemoteHandshakeFailure,
-	type IrohRemoteHandshakeResponse,
 	type IrohRemoteHandshakeSuccess,
 	type IrohRemoteHello,
-	parseIrohRemoteHandshakeResponseLine,
 	parseIrohRemoteHelloLine,
 } from "./handshake.ts";
-import {
-	type IrohRemoteHandshakeLineReadOptions,
-	readIrohRemoteHandshakeLine,
-	writeIrohRemoteHello,
-} from "./handshake-reader.ts";
+import { type IrohRemoteHandshakeLineReadOptions, readIrohRemoteHandshakeLine } from "./handshake-reader.ts";
 import { createIrohRemoteHostMetadata } from "./metadata.ts";
 import {
 	canonicalizePersistedIrohRemoteAllowTools,
@@ -49,12 +42,7 @@ import type {
 	IrohRemoteClientRevocationResult,
 	IrohRemoteHostStateManager,
 } from "./state-manager.ts";
-import {
-	assertIrohRemoteTicketNotExpired,
-	decodeIrohRemoteTicketPayload,
-	encodeIrohRemoteTicketPayload,
-	type IrohRemoteTicketPayload,
-} from "./ticket.ts";
+import { encodeIrohRemoteTicketPayload, type IrohRemoteTicketPayload } from "./ticket.ts";
 import {
 	findIrohRemoteWorkspace,
 	type IrohRemoteWorkspaceAvailabilityClassifier,
@@ -134,27 +122,6 @@ export interface IrohRemoteHostReadHandshakeOptions extends IrohRemoteHandshakeL
 		selection: IrohRemoteConversationSelection;
 		sessionId: string;
 	};
-}
-
-export interface IrohRemoteClientEngineOptions {
-	auditLogger?: IrohRemoteAuditLogger;
-	clientLabel?: string;
-	clientNodeId?: string;
-	now?: () => number;
-}
-
-export interface IrohRemoteClientTicketHello {
-	hello: IrohRemoteHello;
-	payload: IrohRemoteTicketPayload;
-}
-
-export interface IrohRemoteClientHandshakeResponseResult {
-	initialInput: IrohBytes;
-	response: IrohRemoteHandshakeResponse;
-}
-
-export interface IrohRemoteClientReadHandshakeResponseOptions extends IrohRemoteHandshakeLineReadOptions {
-	expectedHostNodeId?: string;
 }
 
 function createConversationHandshakeMetadata(
@@ -742,84 +709,6 @@ export class IrohRemoteHostEngine {
 					error instanceof Error ? error.message : String(error)
 				}`,
 			);
-		}
-	}
-}
-
-export class IrohRemoteClientEngine {
-	private readonly auditLogger: IrohRemoteAuditLogger;
-	private readonly clientLabel: string | undefined;
-	private readonly clientNodeId: string | undefined;
-	private readonly now: () => number;
-
-	constructor(options: IrohRemoteClientEngineOptions = {}) {
-		this.auditLogger = options.auditLogger ?? new IrohRemoteAuditLogger();
-		this.clientLabel = options.clientLabel;
-		this.clientNodeId = options.clientNodeId;
-		this.now = options.now ?? Date.now;
-	}
-
-	async createHelloFromTicket(ticket: string): Promise<IrohRemoteClientTicketHello> {
-		const payload = decodeIrohRemoteTicketPayload(ticket);
-		assertIrohRemoteTicketNotExpired(payload, this.now());
-		const hello = this.createHello(payload);
-		await this.log({
-			type: "ticket_loaded",
-			workspace: payload.workspace,
-			details: { nodeId: payload.nodeId, relayMode: payload.relayMode },
-		});
-		return { hello, payload };
-	}
-
-	createHello(payload: IrohRemoteTicketPayload): IrohRemoteHello {
-		return {
-			type: "volt_iroh_hello",
-			protocol: IROH_REMOTE_ALPN,
-			workspace: payload.workspace,
-			secret: payload.secret,
-			clientLabel: this.clientLabel,
-			clientNodeId: this.clientNodeId,
-			mode: "conversation",
-			conversation: { target: "last" },
-		};
-	}
-
-	async writeHello(stream: IrohBiStreamLike, payload: IrohRemoteTicketPayload): Promise<IrohRemoteHello> {
-		const hello = this.createHello(payload);
-		await writeIrohRemoteHello(stream.send, hello);
-		await this.log({
-			type: "hello_sent",
-			workspace: payload.workspace,
-			details: { nodeId: payload.nodeId },
-		});
-		return hello;
-	}
-
-	async readHandshakeResponse(
-		recv: IrohRecvStreamLike,
-		options: IrohRemoteClientReadHandshakeResponseOptions = {},
-	): Promise<IrohRemoteClientHandshakeResponseResult> {
-		const handshake = await readIrohRemoteHandshakeLine(recv, options);
-		if (handshake.line === undefined) {
-			throw new Error("missing handshake response");
-		}
-		const response = parseIrohRemoteHandshakeResponseLine(handshake.line);
-		assertIrohRemoteHandshakeHostIdentity(response, options.expectedHostNodeId);
-		await this.log({
-			type: "handshake_response_received",
-			workspace: response.success ? response.workspace : undefined,
-			success: response.success,
-			error: response.success ? undefined : response.error,
-			details: response.success ? undefined : { outcome: response.outcome },
-		});
-		return { initialInput: handshake.rest, response };
-	}
-
-	private async log(event: IrohRemoteAuditEventInput): Promise<void> {
-		try {
-			await this.auditLogger.log(event);
-		} catch {
-			// Client-side protocol progress should not fail after audit I/O fails.
 		}
 	}
 }
