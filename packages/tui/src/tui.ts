@@ -36,6 +36,22 @@ import { TuiProfile, tuiProfiles } from "./tui-profile.ts";
 import { extractSegments, normalizeTerminalOutput, sliceByColumn, sliceWithWidth, visibleWidth } from "./utils.ts";
 import { type WorkingDirectoryContext, workingDirectorySequence } from "./working-directory.ts";
 
+/** A mouse event as a component receives it. Coordinates are terminal cells, counted from 0. */
+export interface MouseEvent {
+	kind: "down" | "up" | "move";
+	/** The button pressed, released, or held during a move. */
+	button: "left" | "middle" | "right" | "none";
+	/** Column within the component. */
+	x: number;
+	/** Line of the component, as `render` returned it; for a `ScrollView` or `VirtualList`, the row of its viewport. */
+	y: number;
+	screenX: number;
+	screenY: number;
+	shift: boolean;
+	ctrl: boolean;
+	alt: boolean;
+}
+
 /**
  * Component interface - all components must implement this
  */
@@ -51,6 +67,22 @@ export interface Component {
 	 * Optional handler for keyboard input when component has focus
 	 */
 	handleInput?(data: string): void;
+
+	/**
+	 * Optional handler for mouse events over the component, in fullscreen mode only. Return true to stop the event;
+	 * otherwise it goes on to the component this one is laid out in.
+	 *
+	 * Only a component with a layout box of its own gets events: the layout root, and what `VStack`, `HStack` and
+	 * `ScrollView` place under it. Children of a `Container`, rows of a `VirtualList`, and components added with
+	 * `tui.addChild()` get none. While an overlay is visible, no component does.
+	 *
+	 * Act on `down`: `up` goes to whatever is under the pointer by then. A `down` that no component handles starts a
+	 * text selection, which keeps the mouse until the release. Nothing needed may depend on hover: there is no leave
+	 * event, and moves without a button do not arrive under tmux, screen or Zellij.
+	 *
+	 * A handled `down` or `up` renders. After a `move` the component requests a render itself.
+	 */
+	handleMouse?(event: MouseEvent): boolean | undefined;
 
 	/**
 	 * If true, component receives key release events (Kitty protocol).

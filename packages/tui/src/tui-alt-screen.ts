@@ -14,6 +14,7 @@ import {
 	getScrollbarGeometry,
 	getScrollerBox,
 	getScrollersAt,
+	hitTestBox,
 	type LayoutBox,
 	type LayoutFrame,
 	renderLayoutFrame,
@@ -38,6 +39,7 @@ import {
 	type Component,
 	CURSOR_MARKER,
 	compositeTuiLine,
+	type MouseEvent,
 	type OverlayHandle,
 	TuiBase,
 	type TuiStopOptions,
@@ -968,7 +970,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 			if (this.handleRightClickPaste(mouseEvent)) return { consume: true };
 			const handled = this.handleScrollbarMouseEvent(mouseEvent);
 			if (!this.scrollbarDrag) this.updateScrollbarHover(mouseEvent.x, mouseEvent.y);
-			if (!handled) this.handleSelectionMouseEvent(mouseEvent);
+			if (!handled && !this.dispatchMouseEvent(mouseEvent)) this.handleSelectionMouseEvent(mouseEvent);
 			return { consume: true };
 		}
 		if (this.isMouseSequence(data)) return { consume: true };
@@ -1180,15 +1182,7 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 		if (event.release || (event.button & 32) !== 0 || (event.button & 3) !== 0) return false;
 		const target = this.getScrollbarTargetAt(event.x, event.y);
 		if (!target) return false;
-		this.stopSelectionAutoScroll();
-		this.selectionPressActive = false;
-		this.selectionAnchor = undefined;
-		this.selectionFocus = undefined;
-		this.selectionGranularity = "character";
-		this.selectionInitialRange = undefined;
-		this.lastClick = undefined;
-		this.pressedUrl = undefined;
-		this.selectionDragged = false;
+		this.clearSelection();
 		this.setScrollbarHover(target.scroller);
 		this.scrollbarDrag = {
 			scroller: target.scroller,
@@ -1199,6 +1193,47 @@ export class TuiAltScreen extends TuiBase implements ViewportTUI {
 
 	private stopScrollbarDrag(): void {
 		this.scrollbarDrag = undefined;
+	}
+
+	/** Offer a mouse event to the component under the pointer, then to its parents, until one handles it. */
+	private dispatchMouseEvent(event: SgrMouseEvent): boolean {
+		// A selection in progress keeps the mouse. Buttons from 64 on are wheel steps and extra buttons.
+		if (this.selectionPressActive || event.button >= 64 || this.hasOverlay() || !this.currentLayout) return false;
+		const kind = event.release ? "up" : (event.button & 32) !== 0 ? "move" : "down";
+		const shared: Omit<MouseEvent, "x" | "y"> = {
+			kind,
+			button: (["left", "middle", "right", "none"] as const)[event.button & 3]!,
+			screenX: event.x,
+			screenY: event.y,
+			shift: (event.button & 4) !== 0,
+			alt: (event.button & 8) !== 0,
+			ctrl: (event.button & 16) !== 0,
+		};
+		// Follow the parents rather than the other hits, which can include boxes covered by a higher layer.
+		let box: LayoutBox | undefined = hitTestBox(this.currentLayout.root, event.x, event.y)[0];
+		for (; box; box = box.parent) {
+			// A list's offset counts from its first visible row, not from its own first line.
+			const lineOffset = box.list ? 0 : (box.lineOffset ?? 0);
+			const x = event.x - box.rect.x;
+			const y = event.y - box.rect.y + lineOffset;
+			if (box.component.handleMouse?.({ ...shared, x, y }) !== true) continue;
+			if (kind === "down") this.clearSelection();
+			if (kind !== "move") this.requestRender();
+			return true;
+		}
+		return false;
+	}
+
+	private clearSelection(): void {
+		this.stopSelectionAutoScroll();
+		this.selectionPressActive = false;
+		this.selectionAnchor = undefined;
+		this.selectionFocus = undefined;
+		this.selectionGranularity = "character";
+		this.selectionInitialRange = undefined;
+		this.lastClick = undefined;
+		this.pressedUrl = undefined;
+		this.selectionDragged = false;
 	}
 
 	private getScrollSelectionPoint(scroller: Scrollable, x: number, y: number): SelectionPoint | undefined {

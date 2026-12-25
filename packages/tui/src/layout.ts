@@ -545,16 +545,22 @@ export function getScrollerBox(frame: LayoutFrame, scroller: Scrollable): Layout
 	return visit(frame.root);
 }
 
-/** The scroll views and lists under a cell, innermost first. */
-export function getScrollersAt(frame: LayoutFrame, x: number, y: number): Scrollable[] {
-	const result: Array<{ scroller: Scrollable; depth: number }> = [];
+/** The boxes whose visible part covers a cell: highest layer first, then deepest first. */
+export function hitTestBox(root: LayoutBox, x: number, y: number): LayoutBox[] {
+	const hits: Array<{ box: LayoutBox; depth: number }> = [];
 	const visit = (box: LayoutBox, depth: number): void => {
 		if (!containsPoint(box.clip, x, y)) return;
-		const scroller = getBoxScroller(box);
-		if (scroller && containsPoint(box.rect, x, y)) result.push({ scroller, depth });
+		hits.push({ box, depth });
 		for (const child of box.children) visit(child, depth + 1);
 	};
-	visit(frame.root, 0);
-	result.sort((a, b) => b.depth - a.depth);
-	return result.map((entry) => entry.scroller);
+	visit(root, 0);
+	hits.sort((a, b) => b.box.layer - a.box.layer || b.depth - a.depth);
+	return hits.map((hit) => hit.box);
+}
+
+/** The scroll views and lists under a cell, innermost first. */
+export function getScrollersAt(frame: LayoutFrame, x: number, y: number): Scrollable[] {
+	return hitTestBox(frame.root, x, y)
+		.map(getBoxScroller)
+		.filter((scroller) => scroller !== undefined);
 }
