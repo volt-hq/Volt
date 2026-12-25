@@ -134,7 +134,7 @@ import { DEFAULT_PLANNING_STATE, type PlanningState, type PlanPhase, type PlanSt
 import { resolveConversationProject } from "../../core/project-trust.ts";
 import { describeFastModeChange } from "../../core/protocol/intents/state.ts";
 import { BEDROCK_PROVIDER_ID } from "../../core/provider-auth.ts";
-import { planReady, runOutcome } from "../../core/run-outcome.ts";
+import { type GoalEnd, goalEnd, planReady, runOutcome } from "../../core/run-outcome.ts";
 import { formatMissingSessionCwdPrompt } from "../../core/session-cwd.ts";
 import { SettingsManager } from "../../core/settings-manager.ts";
 import { BUILTIN_SLASH_COMMANDS } from "../../core/slash-commands.ts";
@@ -735,6 +735,8 @@ export class InteractiveMode {
 	// Shutdown state
 	private shutdownRequested = false;
 	private turnDoneAlertTimer: ReturnType<typeof setTimeout> | undefined = undefined;
+	/** The goal last active in the shown conversation, until its end was taken account of ({@link followGoal}). */
+	private followedGoal: string | undefined;
 
 	/** The conversation the TUI shows lost its log, and the TUI is exiting. */
 	private endingLostSession = false;
@@ -2491,6 +2493,8 @@ export class InteractiveMode {
 		// A conversation the TUI moved to is a fresh presentation, so a ready plan is offered again.
 		this.readyPlanFocusKey = undefined;
 		this.revealedCompletedPlanId = undefined;
+		// A goal that ended before this conversation showed, or in the one it was copied from, is no news.
+		this.followedGoal = undefined;
 		this.shownFold = this.store.state;
 		this.refreshPlanningUi();
 		this.syncStatus();
@@ -2733,13 +2737,16 @@ export class InteractiveMode {
 		this.turnDoneAlertTimer = undefined;
 	}
 
-	/** A run ended: alert once the conversation is idle, unless the run was aborted. */
-	private scheduleTurnDoneAlert(aborted: boolean): void {
+	/**
+	 * A run ended or, as `goal` says, the goal it belonged to: alert once the conversation is idle, unless `silent`,
+	 * when the user stopped it or the goal goes on.
+	 */
+	private scheduleTurnDoneAlert(silent: boolean, goal?: GoalEnd): void {
 		this.clearTurnDoneAlertTimer();
-		if (this.settingsManager.getTurnDoneAlert() === "off" || aborted || this.shutdownRequested) {
+		if (this.settingsManager.getTurnDoneAlert() === "off" || silent || this.shutdownRequested) {
 			return;
 		}
-		this.scheduleTurnDoneAlertTimer(0);
+		this.scheduleTurnDoneAlertTimer(0, goal);
 	}
 
 	private clearPromptCacheAlertTimer(): void {
@@ -2808,7 +2815,7 @@ export class InteractiveMode {
 		}, WORK_SUMMARY_IDLE_MS);
 	}
 
-	private scheduleTurnDoneAlertTimer(delayMs: number): void {
+	private scheduleTurnDoneAlertTimer(delayMs: number, goal: GoalEnd | undefined): void {
 		this.turnDoneAlertTimer = setTimeout(() => {
 			this.turnDoneAlertTimer = undefined;
 			if (this.settingsManager.getTurnDoneAlert() === "off" || this.shutdownRequested || this.isShuttingDown) {
@@ -2816,7 +2823,7 @@ export class InteractiveMode {
 			}
 			const phase = this.store.phase;
 			if (phase?.run !== undefined || phase?.compaction !== undefined || phase?.retry !== undefined) {
-				this.scheduleTurnDoneAlertTimer(TURN_DONE_ALERT_BUSY_RETRY_MS);
+				this.scheduleTurnDoneAlertTimer(TURN_DONE_ALERT_BUSY_RETRY_MS, goal);
 				return;
 			}
 
@@ -2829,7 +2836,12 @@ export class InteractiveMode {
 
 			if (this.settingsManager.getTurnDoneAlert() === "notify") {
 				const dir = path.basename(this.catalogs.conversationInfo?.cwd ?? "");
-				const status = planReady(this.planning()) ? "Plan ready for approval" : "Finished responding";
+				const status =
+					goal !== undefined
+						? `Goal ${goal}`
+						: planReady(this.planning())
+							? "Plan ready for approval"
+							: "Finished responding";
 				this.ui.terminal.notify("Volt", `${status} · ${dir}`);
 			} else {
 				this.ui.terminal.alert();
@@ -4067,8 +4079,9 @@ export class InteractiveMode {
 	/**
 	 * Follow the store in the TUI's status: the working, retry, and compaction
 	 * indicators, the turn-done alert, the work summary, and settlement from
-	 * the run phase; the prompt-cache alert from the live prompt-cache value;
-	 * and the plan, title, and editor border from the client fold.
+	 * the run phase and the goal; the prompt-cache alert from the live
+	 * prompt-cache value; and the plan, title, and editor border from the
+	 * client fold.
 	 * While the store shows no conversation (its client moves), nothing shows.
 	 */
 	private syncStatus(): void {
@@ -4092,7 +4105,9 @@ export class InteractiveMode {
 		const wasRun = previous?.run;
 		if (run !== undefined && run.startedAt !== wasRun?.startedAt) this.runStarted(run.startedAt);
 		if ((phase?.compaction === undefined) !== (previous?.compaction === undefined)) this.compactionChanged();
-		if (run === undefined && wasRun !== undefined) this.runEnded(showing);
+		const goal = showing ? this.followGoal(run !== undefined) : undefined;
+		if (run === undefined && wasRun !== undefined) this.runEnded(showing, goal);
+		else if (goal !== undefined) this.goalEndedBetweenTurns(goal);
 		this.showPhaseIndicator(phase);
 		this.syncProgramStatus();
 		if (showing && previous?.busy === true && phase?.busy !== true) void this.settled();
@@ -4101,11 +4116,12 @@ export class InteractiveMode {
 	/**
 	 * Report the TUI's status to the terminal: blocked while a host request
 	 * waits on the user, else, from the shown conversation, working (a run,
-	 * compaction, or work is active), how its last run or work ended, or
-	 * idle. While none shows (the client moves or reconnects), the last status
-	 * stands. It goes out as OSC 7501 when
-	 * `terminal.programStatus` is on, and as its OSC 9;4 progress state when
-	 * `terminal.showTerminalProgress` is on; the terminal title marks it either way.
+	 * compaction, work, or a goal is active), how its last run or work ended,
+	 * or idle. A goal counts between its turns too, since `done` is an alert to
+	 * the terminal. While none shows (the client moves or reconnects), the last
+	 * status stands. It goes out as OSC 7501 when `terminal.programStatus` is
+	 * on, and as its OSC 9;4 progress state when `terminal.showTerminalProgress`
+	 * is on; the terminal title marks it either way.
 	 */
 	private syncProgramStatus(): void {
 		if (this.programStatusFinal) return;
@@ -4125,7 +4141,11 @@ export class InteractiveMode {
 			conversation === undefined
 				? undefined
 				: {
-						working: phase?.run !== undefined || phase?.compaction !== undefined || workRunning,
+						working:
+							phase?.run !== undefined ||
+							phase?.compaction !== undefined ||
+							workRunning ||
+							this.input.goalActive(),
 						outcome: this.runOutcome,
 					};
 		if (shown !== undefined) this.heldProgramStatus = programStatus({ blocked: [], shown, held: undefined });
@@ -4224,16 +4244,47 @@ export class InteractiveMode {
 		this.updateEditorBorderColor(true);
 	}
 
-	/** A run ended; `showing`: in the conversation the TUI shows, rather than one it left. */
-	private runEnded(showing: boolean): void {
+	/**
+	 * How the goal that was active ended, told once and only while no run is on: the turn a goal ended in goes on with
+	 * the report. Undefined while the goal is active, and without one.
+	 */
+	private followGoal(running: boolean): GoalEnd | undefined {
+		const planning = this.planning();
+		const ended = running || this.followedGoal === undefined ? undefined : goalEnd(planning, this.followedGoal);
+		if (planning.goal?.status === "active") this.followedGoal = planning.goal.id;
+		else if (!running) this.followedGoal = undefined;
+		return ended;
+	}
+
+	/**
+	 * A goal ended while no run was on whose end would say so. How its last turn ended says nothing about it: an
+	 * extension can abort a turn and leave the goal active.
+	 */
+	private goalEndedBetweenTurns(goal: GoalEnd): void {
+		if (goal === "stopped") {
+			this.runOutcome = undefined;
+			return;
+		}
+		this.runOutcome ??= "done";
+		this.scheduleTurnDoneAlert(false, goal);
+	}
+
+	/**
+	 * A run ended; `showing`: in the conversation the TUI shows, rather than one it left; `goal`: how the goal that was
+	 * active ended meanwhile, if it did.
+	 */
+	private runEnded(showing: boolean, goal: GoalEnd | undefined): void {
 		this.stopWorkingElapsedTicker();
 		this.turnStartedAt = undefined;
 		if (showing) {
 			const stopReason = this.lastAssistantStopReason();
-			this.runOutcome = programStatusOutcome(stopReason);
 			const aborted = runOutcome(stopReason) === "aborted";
 			if (this.workSummary) this.workSummary.aborted = aborted;
-			this.scheduleTurnDoneAlert(aborted);
+			// A stop that ends the wait for a retry leaves a failed response, so the goal says that the user did it.
+			const interrupted = aborted || goal === "stopped";
+			this.runOutcome = interrupted ? undefined : programStatusOutcome(stopReason);
+			// An active goal goes on with another turn: its end alerts.
+			this.scheduleTurnDoneAlert(interrupted || this.input.goalActive(), goal);
 		}
 		this.updateEditorBorderColor(false);
 	}
@@ -4874,7 +4925,7 @@ export class InteractiveMode {
 		}
 	}
 
-	/** The composer's border and label: its mode (shell, Plan, Build), thinking level, and a ready plan's cue. */
+	/** The composer's border and label: its mode (shell, Plan, Build), thinking level, goal, and a ready plan's cue. */
 	private updateEditorBorderColor(streaming = this.runActive()): void {
 		const planning = this.planning();
 		this.editor.borderColor = this.isBashMode
@@ -4892,6 +4943,7 @@ export class InteractiveMode {
 				planReady: planning.plan?.phase === "ready",
 				planChooserFocused: focused !== null && (focused === this.planInspector || focused === this.planDetails),
 				planHasNoRoom: this.planHasNoRoom,
+				goal: planning.goal,
 			}),
 		);
 		this.ui.requestRender();

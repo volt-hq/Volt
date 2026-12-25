@@ -7,7 +7,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import type { GoalItemStatus, GoalState } from "@hansjm10/volt-protocol";
+import type { JsonValue } from "@hansjm10/volt-ai";
+import type { GoalItemStatus, GoalState, PlanningState } from "@hansjm10/volt-protocol";
 import { RPC_GOAL_OBJECTIVE_MAX_CHARS } from "@hansjm10/volt-protocol/wire-limits";
 import type { CustomMessage } from "./messages.ts";
 import { ToolRejectionError } from "./tool-rejection.ts";
@@ -227,9 +228,25 @@ export function formatGoalList(goal: Pick<GoalState, "items" | "assumptions">): 
 	].join("\n\n");
 }
 
-/** A host message about the goal. The user sees those that start, resume, or end one. */
-export function createGoalMessage(content: string, display = true): CustomMessage {
-	return { role: "custom", customType: GOAL_CUSTOM_TYPE, content, display, timestamp: Date.now() };
+/** How many of the goal's outcomes are done, as `2/5`; undefined while it has none. */
+export function goalProgress({ items }: Pick<GoalState, "items">): string | undefined {
+	return items.length === 0 ? undefined : `${items.filter((item) => item.status === "done").length}/${items.length}`;
+}
+
+/**
+ * A host message about the goal. One that starts, resumes, or ends a goal carries it as it is then: the user sees that
+ * goal's card, and the model reads `content`. Without a goal only the model gets the message.
+ */
+export function createGoalMessage(content: string, goal?: GoalState): CustomMessage {
+	const details = goal && ({ mode: "build", plan: null, goal: cloneGoalState(goal) } satisfies PlanningState);
+	return {
+		role: "custom",
+		customType: GOAL_CUSTOM_TYPE,
+		content,
+		display: goal !== undefined,
+		...(details === undefined ? {} : { details: details as unknown as JsonValue }),
+		timestamp: Date.now(),
+	};
 }
 
 /** What the user and the model read when the host stopped or ended a goal: `what` happened, and how it goes on. */

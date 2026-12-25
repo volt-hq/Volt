@@ -297,8 +297,11 @@ describe("TUI model, mode, and settings commands", () => {
 	};
 
 	/** What the composer of a branch in `state` shows. */
-	const composerLabel = ({ mode, plan }: PlanningState): string =>
-		plan ? "PLAN READY" : mode === "plan" ? "PLAN · READ-ONLY" : "ASK VOLT · BUILD";
+	const composerLabel = ({ mode, plan, goal }: PlanningState): string => {
+		if (plan) return "PLAN READY";
+		if (goal) return `GOAL · ${goal.status} · /goal resumes`;
+		return mode === "plan" ? "PLAN · READ-ONLY" : "ASK VOLT · BUILD";
+	};
 
 	/** What a change could alter of the branch the session is on. */
 	const onBranch = ({ sessionManager, planningState }: AgentSession) => ({
@@ -475,12 +478,19 @@ describe("TUI model, mode, and settings commands", () => {
 		await turn.started;
 		// The host, and not the terminal, knows which branch it was asked for on.
 		expect(intent.mock.calls).toEqual([["start_goal", { objective }]]);
-		await waitForScreen(tui, ...objective.split("\n"));
+		const shown = await waitForScreen(tui, ...objective.split("\n"), "─ GOAL ─");
+		// The message is the model's checkpoint; the user sees the goal it carries.
+		expect(shown).not.toContain("VOLT GOAL CHECKPOINT");
+		expect(shown).not.toContain("No outcomes yet");
 		expect(session.planningState.goal).toMatchObject({ objective, status: "active" });
 		expect(access.defaultEditor.getText()).toBe("");
+		access.defaultEditor.setText("Also");
+		await waitForScreen(tui, "─ STEER · ");
+		access.defaultEditor.setText("");
+		await waitForScreen(tui, "─ GOAL ─");
 
 		tui.terminal.sendInput(ESC);
-		await waitForScreen(tui, GOAL_STOPPED);
+		await waitForScreen(tui, GOAL_STOPPED, "─ GOAL · stopped · /goal resumes ─");
 		expect(session.planningState.goal?.status).toBe("stopped");
 		intent.mockClear();
 		const resumed = heldTurn("Never");
@@ -489,6 +499,7 @@ describe("TUI model, mode, and settings commands", () => {
 		await resumed.started;
 		expect(intent.mock.calls).toEqual([["start_goal", {}]]);
 		expect(session.planningState.goal).toMatchObject({ objective, status: "active" });
+		await waitForScreen(tui, "─ GOAL ─");
 		await tui.store.client.intent("abort", {});
 	});
 
@@ -514,6 +525,7 @@ describe("TUI model, mode, and settings commands", () => {
 
 	it("stops a goal between its turns with Escape, but a shell command first", async () => {
 		const { tui, session, intent } = await withGoal("active");
+		await waitForScreen(tui, "─ GOAL · waiting · Escape stop ─");
 		void tui.submit("!sleep 5");
 		await vi.waitFor(() => expect(tui.store.value("bash")).toMatchObject({ command: "sleep 5" }));
 		tui.terminal.sendInput(ESC);

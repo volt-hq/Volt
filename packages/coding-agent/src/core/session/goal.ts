@@ -156,7 +156,9 @@ export class SessionGoal {
 				run.goal = planning.current.goal;
 				this.host.activityChanged();
 				committed.resolve(state);
-				return this.run === run && state.goal ? createGoalMessage(formatGoalCheckpoint(state.goal)) : undefined;
+				return this.run === run && state.goal
+					? createGoalMessage(formatGoalCheckpoint(state.goal), state.goal)
+					: undefined;
 			});
 		})();
 		void this.follow(run, turn);
@@ -293,7 +295,7 @@ export class SessionGoal {
 					typeof message.content === "string" &&
 					isCheckpointOfObjective(message.content, goal.objective),
 			);
-			return given ? createGoalMessage(GOAL_CONTINUE_TEXT, false) : createGoalMessage(formatGoalCheckpoint(goal));
+			return given ? createGoalMessage(GOAL_CONTINUE_TEXT) : createGoalMessage(formatGoalCheckpoint(goal), goal);
 		});
 		void this.follow(run, turn);
 	}
@@ -330,9 +332,9 @@ export class SessionGoal {
 		);
 		try {
 			const { goal } = await this.host.planning().endGoalIncomplete(reason);
-			if (goal?.id !== run.goal?.id) return;
+			if (goal === undefined || goal.id !== run.goal?.id) return;
 			const text = formatGoalEnd(`The goal ended as incomplete: ${reason}${/[.!?…]$/.test(reason) ? "" : "."}`);
-			await this.host.prompting().sendCustomMessage(createGoalMessage(text), undefined, false);
+			await this.host.prompting().sendCustomMessage(createGoalMessage(text, goal), undefined, false);
 		} catch {
 			// The session closed or its branch moved, so the goal is no longer this run's to end.
 		}
