@@ -7376,14 +7376,13 @@ export class InteractiveMode {
 
 	private async handleShareCommand(): Promise<void> {
 		// Check if gh is available and logged in
-		try {
-			const authResult = spawnSync(programPath("gh"), ["auth", "status"], { encoding: "utf-8" });
-			if (authResult.status !== 0) {
-				this.showError("GitHub CLI is not logged in. Run 'gh auth login' first.");
-				return;
-			}
-		} catch {
+		const authResult = spawnSync(programPath("gh"), ["auth", "status"], { encoding: "utf-8" });
+		if (authResult.error) {
 			this.showError("GitHub CLI (gh) is not installed. Install it from https://cli.github.com/");
+			return;
+		}
+		if (authResult.status !== 0) {
+			this.showError("GitHub CLI is not logged in. Run 'gh auth login' first.");
 			return;
 		}
 
