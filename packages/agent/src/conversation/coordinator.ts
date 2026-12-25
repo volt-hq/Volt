@@ -17,7 +17,7 @@ export type ConversationActivityKind = "bash" | "extension_command" | "backgroun
 
 const ACTIVITY_KINDS: readonly ConversationActivityKind[] = ["bash", "extension_command", "background"];
 
-/** Abort authority of one operation. Sealing makes a late abort request a no-op. */
+/** Abort authority of one operation. While it is sealed, an abort request is a no-op. */
 export class OperationAbortGate {
 	private readonly controller = new AbortController();
 	private sealed = false;
@@ -34,6 +34,10 @@ export class OperationAbortGate {
 		if (this.sealed) return false;
 		this.sealed = true;
 		return true;
+	}
+
+	unseal(): void {
+		this.sealed = false;
 	}
 
 	request(): boolean {
@@ -260,6 +264,13 @@ export class OperationCoordinator<TKind extends string> {
 		if (!lease.abortGate.seal()) return false;
 		lease.stage = "terminalizing";
 		return true;
+	}
+
+	/** Take back `sealTerminal` for an operation that goes on after all: it executes and can be aborted again. */
+	unsealTerminal(lease: OperationLease<TKind>): void {
+		if (this.active !== lease || lease.stage !== "terminalizing") return;
+		lease.abortGate.unseal();
+		lease.stage = "executing";
 	}
 
 	beginNotifications(lease: OperationLease<TKind>): void {

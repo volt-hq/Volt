@@ -306,6 +306,40 @@ describe("Conversation retry", () => {
 		expect((await readLog(log)).filter((entry) => entry.type === "message")).toHaveLength(4);
 	});
 
+	it("counts failures in a row and ends each series as soon as its retried request succeeds", async () => {
+		const retry = vi.fn<NonNullable<ConversationPolicy["retry"]>>((_error, attempt) =>
+			attempt <= 1 ? 0 : undefined,
+		);
+		const { conversation, faux, events } = await openConversation({ policy: { retry } });
+		conversation.setTools([calculateTool]);
+		const failure = () =>
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "overloaded", retryable: true, message: "overloaded" },
+			});
+		faux.setResponses([
+			failure,
+			toolCall("call-1"),
+			failure,
+			toolCall("call-2"),
+			failure,
+			toolCall("call-3"),
+			failure,
+			fauxAssistantMessage("done"),
+		]);
+		await promptAndSettle(conversation, "work");
+
+		expect(retry.mock.calls.map(([, attempt]) => attempt)).toEqual([1, 1, 1, 1]);
+		const order = events.flatMap((event) => {
+			if (event.type === "retry_start") return [`retry_start ${event.attempt}`];
+			if (event.type === "retry_end") return [`retry_end ${event.attempt} ${event.success}`];
+			return event.type === "message_end" && event.message.role === "assistant" ? [event.message.stopReason] : [];
+		});
+		const series = ["error", "retry_start 1", "retry_end 1 true"];
+		expect(order).toEqual([...series, "toolUse", ...series, "toolUse", ...series, "toolUse", ...series, "stop"]);
+		expect(textOf(lastAssistant(conversation)!)).toBe("done");
+	});
+
 	it("cancels the backoff on abort", async () => {
 		const { conversation, faux, events } = await openConversation({ policy: { retry: () => 60_000 } });
 		faux.setResponses([
@@ -586,6 +620,33 @@ describe("Conversation compaction", () => {
 			"turn",
 			null,
 		]);
+	});
+
+	it("recovers from another overflow once a request succeeded after the last one", async () => {
+		const calls: string[] = [];
+		const { conversation, faux } = await openConversation({
+			summarizer: compactingSummarizer(calls),
+			policy: { compaction: (_usage, cause) => (cause === "overflow" ? {} : undefined) },
+		});
+		conversation.setTools([calculateTool]);
+		const overflow = () =>
+			fauxAssistantMessage("", {
+				stopReason: "error",
+				error: { kind: "context_overflow", retryable: false, message: "too long" },
+			});
+		faux.setResponses([
+			toolCall("call-1"),
+			overflow,
+			toolCall("call-2"),
+			toolCall("call-3"),
+			overflow,
+			fauxAssistantMessage("done"),
+		]);
+		await promptAndSettle(conversation, "work");
+
+		expect(calls).toEqual(["overflow", "overflow"]);
+		expect(faux.state.callCount).toBe(6);
+		expect(textOf(lastAssistant(conversation)!)).toBe("done");
 	});
 
 	it("compacts between requests when policy asks and resumes the turn", async () => {

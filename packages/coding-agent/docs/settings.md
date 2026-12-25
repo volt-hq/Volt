@@ -256,13 +256,13 @@ Compaction runs at the next safe turn boundary when usage reaches the configured
 | Setting | Type | Default | Description |
 |---------|------|---------|-------------|
 | `retry.enabled` | boolean | `true` | Enable automatic agent-level retry on transient errors, rejected tool calls, and empty replies after tool results |
-| `retry.maxRetries` | number | `6` | Maximum agent-level retry attempts |
+| `retry.maxRetries` | number | `6` | Maximum agent-level retry attempts for failures in a row; a successful response starts the count again |
 | `retry.baseDelayMs` | number | `2000` | Base delay for agent-level exponential backoff (2s, 4s, 8s, 16s, 32s, 64s by default) |
 | `retry.provider.timeoutMs` | number | SDK default | Provider/SDK request timeout in milliseconds |
 | `retry.provider.maxRetries` | number | `0` | Provider-level retries of a rejected request, before any response streams |
 | `retry.provider.maxRetryDelayMs` | number | `60000` | Max provider-level retry delay; a longer server-requested delay fails immediately (60s) |
 
-With the defaults, agent-level retries wait for up to 126 seconds in total across six attempts. In interactive mode, press the configured interrupt key (Escape by default) during the retry countdown to stop retrying.
+With the defaults, agent-level retries wait for up to 126 seconds in total across the six attempts of one series of failures. A successful response ends the series: the next failure starts at the first attempt and the base delay again, however long the run. In interactive mode, press the configured interrupt key (Escape by default) during the retry countdown to stop retrying.
 
 When a response is rejected because its tool-call arguments are not complete, valid JSON (for example, an unclosed string or object), none of its tools run. Volt retries immediately, without backoff, and tells the model why the call was rejected. These retries count toward `retry.maxRetries`. Raw tabs and line breaks inside strings do not cause a rejection on their own: Volt escapes them and runs the call.
 
