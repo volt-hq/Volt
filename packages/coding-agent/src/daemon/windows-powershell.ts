@@ -25,9 +25,9 @@ export function windowsPowerShellPath(): string {
 }
 
 /**
- * What to give Windows PowerShell as its environment: a copy of `environment` without `PSModulePath`. The value
- * PowerShell 7 sets, which a Volt started from it inherits, points 5.1 at modules it cannot load; without one, 5.1 uses
- * its own.
+ * What to give Windows PowerShell as its environment: a copy of `environment` without `PSModulePath`. With the value
+ * PowerShell 7 sets, which a Volt started from it inherits, 5.1 finds PowerShell 7's modules before its own, and some
+ * commands are missing or fail to load; without one, 5.1 uses its own.
  */
 export function windowsPowerShellEnvironment(environment: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
 	return Object.fromEntries(Object.entries(environment).filter(([name]) => name.toLowerCase() !== "psmodulepath"));

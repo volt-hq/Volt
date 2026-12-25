@@ -1,6 +1,6 @@
 /**
  * PowerShell 7 puts its own module folders first in `PSModulePath`, and every program started from it inherits that.
- * Windows PowerShell 5.1 finds those modules first and cannot load them, so Volt starts it without the variable (#1766).
+ * Windows PowerShell 5.1 then finds those modules before its own, so Volt starts it without the variable (#1766).
  *
  * The first cases run everywhere, with every process faked. Those of the script that keeps the computer awake need a
  * real PowerShell, of either kind. The last ones run on Windows, from an environment as PowerShell 7 hands it on.
@@ -20,7 +20,11 @@ import { getBinDir } from "../../../src/config.ts";
 import type { WorkerSpawnSpec } from "../../../src/daemon/control-protocol.ts";
 import { KeepAwakeController, type KeepAwakeStatus } from "../../../src/daemon/keep-awake.ts";
 import { verifyPidfileProcess } from "../../../src/daemon/process-identity.ts";
-import { runWindowsPowerShell, windowsPowerShellPath } from "../../../src/daemon/windows-powershell.ts";
+import {
+	runWindowsPowerShell,
+	windowsPowerShellEnvironment,
+	windowsPowerShellPath,
+} from "../../../src/daemon/windows-powershell.ts";
 import { copyToClipboard, readClipboardText } from "../../../src/utils/clipboard.ts";
 import { readClipboardImage } from "../../../src/utils/clipboard-image.ts";
 import { conversationEnvironment, withConversationEnvironment } from "../../../src/utils/conversation-environment.ts";
@@ -286,16 +290,25 @@ describe.runIf(onWindows)("#1766 Volt that was started from PowerShell 7", () =>
 	const runScript = (script: string, env: Record<string, string> = {}) =>
 		runWindowsPowerShell(`$ErrorActionPreference = 'Stop'; ${script}`, { env, timeoutMs: POWERSHELL_LIMIT_MS });
 
-	// Could it load them, none of the cases below would show anything.
+	// Most commands of these modules, `Add-Type` among them, are in a DLL that Windows PowerShell has too, and work even
+	// here. It has `Get-FileHash` only in the script of its own module: with the inherited value it finds the module of
+	// PowerShell 7 instead and misses the command, and without the variable it has it.
 	it(
-		"has an environment in which Windows PowerShell cannot load its modules",
+		"has an environment in which Windows PowerShell misses a command of its own, unless PSModulePath is left out",
 		() => {
-			const script = "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Windows.Forms";
-			const result = spawnSync(windowsPowerShellPath(), ["-NoProfile", "-NonInteractive", "-Command", script], {
-				encoding: "utf8",
-				timeout: POWERSHELL_LIMIT_MS,
+			const script = "$ErrorActionPreference = 'Stop'; Get-FileHash -LiteralPath $PSHOME\\powershell.exe";
+			const hashFile = (env: NodeJS.ProcessEnv) =>
+				spawnSync(windowsPowerShellPath(), ["-NoProfile", "-NonInteractive", "-Command", script], {
+					env,
+					encoding: "utf8",
+					timeout: POWERSHELL_LIMIT_MS,
+				});
+			expect(hashFile(process.env)).toMatchObject({
+				status: 1,
+				stderr: expect.stringContaining("Get-FileHash"),
 			});
-			expect(result).toMatchObject({ status: 1, stderr: expect.stringContaining("Add-Type") });
+			const without = hashFile(windowsPowerShellEnvironment());
+			expect(without.status, without.stderr).toBe(0);
 		},
 		TEST_LIMIT_MS,
 	);
