@@ -854,6 +854,7 @@ export class InteractiveMode {
 						1,
 						0,
 					).render(width),
+				headerFinal: () => !this.canAnimateStartupHeader(),
 			},
 		);
 		this.pendingMessagesContainer = new Container();
@@ -1248,10 +1249,7 @@ export class InteractiveMode {
 				expanded: this.getStartupExpansionState(),
 				getTerminalRows: () => this.ui.terminal.rows,
 				requestRender: () => this.ui.requestRender(),
-				shouldAnimate: () =>
-					this.activeView === this.conversationView &&
-					this.chatContainer.children.length === 0 &&
-					!this.chatContainer.hasScrollback,
+				shouldAnimate: () => this.activeView === this.conversationView && this.canAnimateStartupHeader(),
 			});
 
 			// Setup UI layout
@@ -5596,6 +5594,17 @@ export class InteractiveMode {
 			}
 		}
 		this.ui.requestRender(forceRender);
+	}
+
+	/** Whether the Braille startup header is eligible to stay live and animate on an empty session. */
+	private canAnimateStartupHeader(): boolean {
+		return (
+			this.builtInHeader instanceof StartupHeaderComponent &&
+			!this.builtInHeader.isReducedMotion &&
+			!this.toolOutputExpanded &&
+			this.store.transcript().length === 0 &&
+			!this.chatContainer.hasScrollback
+		);
 	}
 
 	// =========================================================================

@@ -160,7 +160,7 @@ describe("StartupHeaderComponent", () => {
 		for (const line of lockup) {
 			expect(line).toMatch(/^[ \u2801-\u28ff]+( {2}v1\.2\.3)?$/);
 		}
-		expect(lockup[lockup.length - 1]).toContain("v1.2.3");
+		expect(lockup[lockup.length - 1]).toMatch(/[\u2801-\u28ff] {2}v1\.2\.3$/);
 		expect(plain.join("\n")).not.toMatch(/[▀▄█]/);
 		expect(plain[BRAILLE_LOCKUP_ROWS + 1]?.trim()).toMatch(/^─+$/);
 		for (const line of lines) expect(visibleWidth(line)).toBeLessThanOrEqual(120);
