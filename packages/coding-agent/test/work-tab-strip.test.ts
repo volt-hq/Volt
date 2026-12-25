@@ -130,9 +130,9 @@ function probe({ strip, onSelect, onOpenInspector }: ReturnType<typeof createStr
 	return tabs;
 }
 
-/** The bracketed parts of a row, with their first and last column. */
+/** The bracketed parts of a row, with their first and last column; the terminal's edge can cut off the last one. */
 function bracketed(row: string): { text: string; first: number; last: number }[] {
-	return [...row.matchAll(/\[[^\]]*\]/g)].map((match) => {
+	return [...row.matchAll(/\[[^\]]*\]?/g)].map((match) => {
 		const first = visibleWidth(row.slice(0, match.index));
 		return { text: match[0], first, last: first + visibleWidth(match[0]) - 1 };
 	});
@@ -153,8 +153,8 @@ describe("work tab strip content", () => {
 			ended(work("job-0", 2, { title: "npm ci", seconds: 60 })),
 		]);
 		expect(row()).toBe(
-			"[ Main ] [ ⠋ Subagent: scout: inspect auth 12s ] [ ◌ Job: npm test 3s ] [ ⠋ Review: Review changes 3m 4s ]" +
-				" [ ? Action: Install rust-analyzer ] [ ‖ Work: Swarm review ]",
+			"[ Main ] [ ⠋ Subagent: scout: inspect auth 12s ] [ ⢎⡱ Job: npm test 3s ] [ ⠋ Review: Review changes 3m 4s ]" +
+				" [ ? Action: Install rust-analyzer ] [ ⡇⢸ Work: Swarm review ]",
 		);
 	});
 
@@ -193,22 +193,28 @@ describe("work tab strip content", () => {
 		const strip = createStrip([job()], "job-1");
 		expect(strip.row()).toBe("[ Main ] [ ⠋ Job: Investigate the scroll ]");
 		strip.state.views = [ended(agent(1)), ended(job())];
-		expect(strip.row()).toBe("[ Main ] [ ✓ Subagent: Investigate the scroll ]");
+		expect(strip.row()).toBe("[ Main ] [ ⢾⡷ Subagent: Investigate the scroll ]");
 		expect(probe(strip, 200).map(({ id }) => id)).toEqual(["main", "agent-1"]);
 	});
 
 	it("keeps the active pill, in its place, after its work ended until another tab is active", () => {
 		const first = work("job-1", 1, { title: "npm ci", seconds: 20 });
 		const second = work("job-2", 2, { title: "npm test", seconds: 10 });
-		const { row, state } = createStrip([second, first], "job-1");
+		const strip = createStrip([second, first], "job-1");
+		const { row, state } = strip;
 		expect(row()).toBe("[ Main ] [ ⠋ Job: npm ci 20s ] [ ⠋ Job: npm test 10s ]");
 		state.views = [second, ended(first)];
-		expect(row()).toBe("[ Main ] [ ✓ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
+		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
+		expect(probe(strip, 200)).toEqual([
+			{ id: "main", first: 0, last: 7 },
+			{ id: "job-1", first: 9, last: 31 },
+			{ id: "job-2", first: 33, last: 55 },
+		]);
 		// The client keeps only the newest finished work.
 		state.views = [second];
-		expect(row()).toBe("[ Main ] [ ✓ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
+		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ] [ ⠋ Job: npm test 10s ]");
 		state.views = [];
-		expect(row()).toBe("[ Main ] [ ✓ Job: npm ci 5.0s ]");
+		expect(row()).toBe("[ Main ] [ ⢾⡷ Job: npm ci 5.0s ]");
 		state.activeTab = MAIN_WORK_TAB;
 		expect(row()).toBeUndefined();
 		state.activeTab = "job-1";
@@ -287,13 +293,21 @@ describe("work tab strip width", () => {
 		"修复终端中的滚动问题 🚀 然后部署",
 		"👩‍💻 pair",
 	];
+	const STATES: readonly Parameters<typeof work>[2][] = [
+		{ state: "cancelling" },
+		{ state: "running" },
+		{ suspended: true },
+		{ state: "awaiting_approval" },
+	];
 
-	it("fits one row at every width, with every pill either shown or counted", () => {
+	it.each(["", "1"])("fits one row at every width, with every pill either shown or counted (%j)", (reduceMotion) => {
+		vi.stubEnv("REDUCE_MOTION", reduceMotion);
 		for (const count of [0, 1, 3, 12]) {
 			const items = Array.from({ length: count }, (_, index) =>
 				work(`work-${index}`, index + 1, {
 					kind: KINDS[index % KINDS.length]!,
 					title: TITLES[index % TITLES.length]!,
+					...STATES[index % STATES.length],
 					...(index % 3 === 0 ? {} : { seconds: index * 50 }),
 				}),
 			).reverse();
@@ -310,16 +324,13 @@ describe("work tab strip width", () => {
 					}
 					expect(visibleWidth(row!), where).toBeLessThanOrEqual(width);
 					// Every tab drawn is clickable, over the columns it is drawn in.
-					expect(row!.split("[").length - 1, where).toBe(tabs.length);
-					const whole = bracketed(row!);
-					expect(tabs.slice(0, whole.length), where).toMatchObject(
-						whole.map(({ first, last }) => ({ first, last })),
-					);
+					const drawn = bracketed(row!);
+					expect(tabs, where).toMatchObject(drawn.map(({ first, last }) => ({ first, last })));
 					const hidden = count - tabs.filter(({ id }) => id.startsWith("work-")).length;
 					const badge = tabs.some(({ id }) => id === BADGE);
 					expect(row!.includes("+"), where).toBe(badge);
-					if (badge) expect(whole.at(-1)?.text, where).toBe(`[ +${hidden} ]`);
-					else if (width >= 22) expect(hidden, where).toBe(0);
+					if (badge) expect(drawn.at(-1)?.text, where).toBe(`[ +${hidden} ]`);
+					else if (width >= 23) expect(hidden, where).toBe(0);
 					if (width !== 80 && width !== 160) continue;
 					expect(tabs[0]?.id, where).toBe(MAIN_WORK_TAB);
 					const active = tabs.find(({ id }) => id === activeTab);
@@ -400,7 +411,7 @@ describe("work tab strip spinner", () => {
 		for (let step = 0; step <= LOADER_FRAMES.length; step++) {
 			vi.setSystemTime(NOW + step * LOADER_INTERVAL_MS);
 			const frame = LOADER_FRAMES[step % LOADER_FRAMES.length];
-			const expected = `[ Main ] [ ✓ Job: ended ] [ ${frame} Job: runs ] [ ? Job: asks ]`;
+			const expected = `[ Main ] [ ⢾⡷ Job: ended ] [ ${frame} Job: runs ] [ ? Job: asks ]`;
 			expect(row()).toBe(expected);
 			expect(row()).toBe(expected);
 			vi.setSystemTime(NOW + (step + 1) * LOADER_INTERVAL_MS - 1);
@@ -473,13 +484,13 @@ describe("work tab strip spinner", () => {
 	it("draws running work still, without a timer, when motion is reduced", () => {
 		vi.stubEnv("REDUCE_MOTION", "1");
 		const { row } = createStrip([work("job-1", 1, { title: "npm test" })]);
-		expect(row()).toBe("[ Main ] [ ● Job: npm test ]");
+		expect(row()).toBe("[ Main ] [ ⠊⠱ Job: npm test ]");
 		expect(vi.getTimerCount()).toBe(0);
 	});
 });
 
 describe("work tab strip mouse", () => {
-	const WIDTH = 120;
+	const WIDTH = 124;
 	const TITLES = ["npm test", "🚀 deploy 👩‍💻 now", "修复终端中的滚动问题", "ascii again", "hidden one", "hidden two"];
 
 	/** The strip between a transcript and an editor, as entries of the layout root. */
@@ -521,10 +532,10 @@ describe("work tab strip mouse", () => {
 		const { tabs, send, onSelect, onOpenInspector, copied, terminal } = await mount();
 		expect(tabs.map(({ text }) => text)).toEqual([
 			"[ Main ]",
-			"[ ● Job: npm test ]",
-			"[ ● Subagent: 🚀 deploy 👩‍💻 … ]",
-			"[ ● Job: 修复终端中的… ]",
-			"[ ● Subagent: ascii again ]",
+			"[ ⠊⠱ Job: npm test ]",
+			"[ ⠊⠱ Subagent: 🚀 deploy 👩‍💻 … ]",
+			"[ ⠊⠱ Job: 修复终端中的… ]",
+			"[ ⠊⠱ Subagent: ascii again ]",
 			"[ +2 ]",
 		]);
 		for (const [index, { text, first, last }] of tabs.entries()) {
@@ -551,7 +562,7 @@ describe("work tab strip mouse", () => {
 		send(32, tabs[1]!.last, "M");
 		send(0, tabs[1]!.last, "m");
 		await terminal.waitForRender();
-		expect(copied.map((text) => text.trim())).toEqual(["[ ● Job: npm test ]"]);
+		expect(copied.map((text) => text.trim())).toEqual(["[ ⠊⠱ Job: npm test ]"]);
 		expect(onSelect).not.toHaveBeenCalled();
 		expect(onOpenInspector).not.toHaveBeenCalled();
 	});
