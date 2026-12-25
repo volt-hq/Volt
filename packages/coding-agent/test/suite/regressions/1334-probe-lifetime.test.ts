@@ -4,6 +4,7 @@ import { issueReviewOrigin, prepareProbeAdmission } from "../../../src/core/revi
 import { ProbeRun } from "../../../src/core/review-probe/run.ts";
 import { getReviewRun } from "../../../src/core/review-state.ts";
 import { reviewWorkInput } from "../../../src/core/review-work.ts";
+import { supportsProbeGit } from "../../utilities/probe-host.ts";
 import { probeFixture } from "../probe-fixture.ts";
 
 async function active(f: Awaited<ReturnType<typeof probeFixture>>, runId: string) {
@@ -133,7 +134,7 @@ it("binds to the frozen revisions, and disposal prevents subsequent use", async 
 	expect(run.attached()).toBe(false);
 });
 
-it.each(["disconnect", "revoked", "workspace_unregistered"] as const)(
+it.runIf(supportsProbeGit).each(["disconnect", "revoked", "workspace_unregistered"] as const)(
 	"handles %s while a direct remote review is in flight",
 	async (reason) => {
 		const f = await probeFixture("remote");

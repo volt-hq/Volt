@@ -1,6 +1,6 @@
 import { Conversation, type ConversationLogAppend } from "@hansjm10/volt-agent-core";
 import { fauxAssistantMessage, fauxToolCall } from "@hansjm10/volt-ai";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import { AgentSession } from "../../../src/core/agent-session.ts";
 import * as review from "../../../src/core/review.ts";
 import {
@@ -11,7 +11,11 @@ import {
 } from "../../../src/core/review-state.ts";
 import { ReviewUsageCollector } from "../../../src/core/review-usage.ts";
 import { lose } from "../../utilities/faulty-log.ts";
+import { supportsProbeGit } from "../../utilities/probe-host.ts";
 import { probeFixture } from "../probe-fixture.ts";
+
+/** A review gets its native probe only on a Git that knows `--no-lazy-fetch`. */
+const it = test.runIf(supportsProbeGit);
 
 type Fixture = Awaited<ReturnType<typeof probeFixture>>;
 
@@ -319,7 +323,7 @@ it("guards a finding transition queued after a committed review", async () => {
 	expect(getReviewRun(f.source.session.sessionManager, prior)?.result?.findings[0].status).toBe("open");
 });
 
-it("does not substitute a cancellation for a rollback or a lost commit acknowledgment", async () => {
+test("does not substitute a cancellation for a rollback or a lost commit acknowledgment", async () => {
 	for (const fault of ["rolled_back" as const, lose("uncertain_commit", { committed: true })]) {
 		const f = await probeFixture();
 		const held = f.log.holdNext(terminal);

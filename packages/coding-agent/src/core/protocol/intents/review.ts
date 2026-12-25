@@ -29,7 +29,7 @@ import {
 	ReviewDiscussionRequestConflictError,
 	type ReviewDiscussionService,
 } from "../../review-discussions.ts";
-import { ReviewEngineParametersError, resolveReviewEngineParameters } from "../../review-engine.ts";
+import { ReviewStartError } from "../../review-engine.ts";
 import { ReviewSourceUnavailableError } from "../../review-links.ts";
 import { publishReviewRun } from "../../review-publish.ts";
 import {
@@ -121,83 +121,17 @@ function reviewStartAvailability(view: IntentView, input?: ReviewControlsInput):
 }
 
 /**
- * The auxiliary tools a local client named for a review: the tools of the
- * conversation that a review's own sessions can be given, any other name
- * being refused. With any, the passes run in a disposable checkout of the
- * reviewed head; a command-capable tool such as `bash` is otherwise
- * unrestricted, and sees what the review's prompts carry (a pull request's
- * text included). The immutable snapshot tools are always on.
+ * What the client asked for, which the review's start checks (`checkReviewStart`). Remote reviews confirm before they
+ * start, require project trust, get no tools and so no setup, and sanitize failures.
  */
-function reviewTools(ctx: IntentContext, tools: readonly string[] | undefined): readonly string[] | undefined {
-	if (tools === undefined) return undefined;
-	const available = new Set(targetOf(ctx).session.reviewableToolNames());
-	const refused = tools.filter((name) => !available.has(name));
-	if (refused.length > 0) {
-		throw new IntentRejectedError("invalid_input", `Not available to reviews: ${refused.join(", ")}`);
-	}
-	return tools;
-}
-
-/**
- * The extension engine a review start names, or none for the built-in pipeline. The conversation must have the
- * engine, it must review the target, and a remote device may start only an engine that allows it. Auxiliary tools
- * reach an engine as they do the built-in pipeline.
- */
-function reviewEngineOf(ctx: IntentContext, input: ReviewControlsInput, target: ReviewTarget): string | undefined {
-	if (input.engine === undefined || input.engine === STANDARD_REVIEW_ENGINE) {
-		const params = input.engineParams;
-		if (params !== undefined) {
-			if (!Object.hasOwn(params, "streamlined") || Object.keys(params).length !== 1) {
-				throw new IntentRejectedError("invalid_input", "Unknown standard review option; expected streamlined");
-			}
-			if (typeof params.streamlined !== "boolean") {
-				throw new IntentRejectedError("invalid_input", "streamlined must be a boolean");
-			}
-			if (params.streamlined && !targetOf(ctx).session.settingsManager.isProjectTrusted()) {
-				throw new IntentRejectedError("not_allowed", "Streamlined verification requires a trusted project.");
-			}
-		}
-		return undefined;
-	}
-	const engine = targetOf(ctx).session.reviewEngines.get(input.engine);
-	if (!engine) throw new IntentRejectedError("invalid_input", `Unknown review engine: ${input.engine}`);
-	if (!engine.targets.includes(target.kind)) {
-		throw new IntentRejectedError(
-			"invalid_input",
-			`The ${engine.label} engine does not review a ${target.kind} target`,
-		);
-	}
-	if (ctx.profile.name === "remote" && !engine.remoteSafe) {
-		throw new IntentRejectedError("not_allowed", `The ${engine.label} engine is not available to remote clients`);
-	}
-	try {
-		// Checked here to refuse early and by name; the run checks them again against the engine it runs.
-		resolveReviewEngineParameters(engine, input.engineParams, { remote: ctx.profile.name === "remote" });
-		return engine.id;
-	} catch (error) {
-		if (error instanceof ReviewEngineParametersError) {
-			throw new IntentRejectedError(error.reason === "local_only" ? "not_allowed" : "invalid_input", error.message);
-		}
-		throw error;
-	}
-}
-
-/** Remote reviews confirm before they start, require project trust, and sanitize failures. */
-function reviewOptions(ctx: IntentContext, input: ReviewControlsInput, engine?: string): IntentReviewOptions {
+function reviewOptions(ctx: IntentContext, input: ReviewControlsInput): IntentReviewOptions {
 	const remote = ctx.profile.name === "remote";
-	const tools = remote ? undefined : reviewTools(ctx, input.tools);
+	const tools = remote ? undefined : input.tools;
 	const setup = remote ? undefined : input.setup;
-	// A setup prepares the checkout auxiliary tools run in: without them there is none.
-	if (setup !== undefined && (tools === undefined || tools.length === 0)) {
-		throw new IntentRejectedError(
-			"invalid_input",
-			"A review's setup applies with auxiliary tools: name them in tools",
-		);
-	}
 	return {
 		remote,
 		requireConfirmation: remote,
-		...(engine === undefined ? {} : { engine }),
+		...(input.engine === undefined || input.engine === STANDARD_REVIEW_ENGINE ? {} : { engine: input.engine }),
 		...(input.engineParams === undefined ? {} : { engineParams: input.engineParams }),
 		...(tools === undefined ? {} : { tools }),
 		...(setup === undefined ? {} : { setup }),
@@ -218,11 +152,16 @@ function reviewOptions(ctx: IntentContext, input: ReviewControlsInput, engine?: 
 	};
 }
 
-function runReview(ctx: IntentContext, target: ReviewTarget, options: IntentReviewOptions) {
+async function runReview(ctx: IntentContext, target: ReviewTarget, options: IntentReviewOptions) {
 	targetOf(ctx);
 	const run = ctx.services.runReview;
 	if (!run) throw new Error("Review actions are not available in this host");
-	return run(target, options);
+	try {
+		return await run(target, options);
+	} catch (error) {
+		if (error instanceof ReviewStartError) throw new IntentRejectedError(error.code, error.message);
+		throw error;
+	}
 }
 
 /** A started review answers its work id; a review a host runs to completion answers nothing. */
@@ -489,10 +428,7 @@ export const reviewIntent = defineIntent({
 				return [];
 		}
 	},
-	run: (ctx, input) => {
-		const target = reviewTargetOf(input);
-		return runReview(ctx, target, reviewOptions(ctx, input, reviewEngineOf(ctx, input, target)));
-	},
+	run: (ctx, input) => runReview(ctx, reviewTargetOf(input), reviewOptions(ctx, input)),
 });
 
 async function durableReviewRun(ctx: IntentContext, runId: string) {

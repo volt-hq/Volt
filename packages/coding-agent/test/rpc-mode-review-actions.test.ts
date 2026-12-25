@@ -818,6 +818,9 @@ describe("durable review intents over protocol frames", () => {
 
 	test("starts an extension engine's review from the review intent and reports its run to clients", async () => {
 		const { source, client } = await setup();
+		const actual = await vi.importActual<typeof import("../src/core/review.ts")>("../src/core/review.ts");
+		reviewMocks.prepareReviewWorkflow.mockImplementationOnce(actual.prepareReviewWorkflow as never);
+		reviewMocks.executeReviewWorkflow.mockImplementationOnce(actual.executeReviewWorkflow as never);
 		const git = (...args: string[]): void => {
 			const result = spawnSync("git", args, { cwd: source.cwd, encoding: "utf8" });
 			if (result.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
@@ -856,9 +859,11 @@ describe("durable review intents over protocol frames", () => {
 		const started = await client.intent("review", { target: "uncommitted", engine: id });
 		const workId = (started as { result: { workId: string } }).result.workId;
 		await vi.waitFor(() => expect(runOf(source, workId)?.status).toBe("completed"));
-		// The host ran it: neither of the built-in pipeline's stages did.
-		expect(reviewMocks.prepareReviewWorkflow).not.toHaveBeenCalled();
-		expect(reviewMocks.executeReviewWorkflow).not.toHaveBeenCalled();
+		// It takes the path of every review, with its engine.
+		expect(reviewMocks.prepareReviewWorkflow).toHaveBeenCalledExactlyOnceWith(
+			expect.objectContaining({ target: { kind: "uncommitted" }, engine: { id, label: "Swarm" } }),
+		);
+		expect(reviewMocks.executeReviewWorkflow).toHaveBeenCalledOnce();
 		const list = await client.query("review.runs", {});
 		expect(list.runs[0]).toMatchObject({ runId: workId, engine: id, completionStatus: "complete" });
 		// The record is written before the work's executor returns.

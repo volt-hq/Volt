@@ -26,7 +26,6 @@ import {
 	listRecentCommits,
 	MAX_PULL_REQUEST_NUMBER,
 	prepareReviewWorkflow,
-	type ReviewUsageSnapshot,
 	resolveReviewModel,
 	reviewTargetForRerun,
 	reviewWorkExecution,
@@ -50,6 +49,7 @@ import {
 	getReviewRun,
 	type ReviewRunRecord,
 } from "../../src/core/review-state.ts";
+import { ReviewUsageCollector } from "../../src/core/review-usage.ts";
 import { SessionManager } from "../../src/core/session-manager.ts";
 import { createSessionManagerTestOwner } from "../session-manager-owner.ts";
 import { createTestBodyOwner } from "../test-body-owner.ts";
@@ -688,7 +688,6 @@ describe("review pipeline", () => {
 		const requestSnapshots: Array<{ systemPrompt: string; tools: string[]; messages: string }> = [];
 		const contextReadMessages: string[] = [];
 		const passes: Array<{ pass: string; round: number }> = [];
-		const usageSnapshots: ReviewUsageSnapshot[] = [];
 		const capture = (context: Parameters<FauxResponseFactory>[0]) => {
 			requestSnapshots.push({
 				systemPrompt: context.systemPrompt ?? "",
@@ -772,7 +771,6 @@ describe("review pipeline", () => {
 			workflowId: "review:pr-context",
 			workflowAction: "review.pr",
 			onPass: (pass, round) => passes.push({ pass, round }),
-			onUsage: (usage) => usageSnapshots.push(usage),
 		});
 		snapshots.splice(snapshots.indexOf(snapshot), 1);
 		expect(run.errorMessage).toBeUndefined();
@@ -811,15 +809,6 @@ describe("review pipeline", () => {
 		expect(requestSnapshots[0]?.messages).toContain("code_host_context_manifest");
 		expect(requestSnapshots[1]?.messages).toContain("code_host_context_manifest");
 		expect(requestSnapshots[2]?.messages).not.toContain("code_host_context_manifest");
-		const discoveryFinal = usageSnapshots.filter((usage) => usage.pass === "discovery").at(-1);
-		const verificationSnapshots = usageSnapshots.filter((usage) => usage.pass === "verification");
-		const verificationFinal = verificationSnapshots.at(-1);
-		const presentationSnapshots = usageSnapshots.filter((usage) => usage.pass === "presentation");
-		expect(verificationSnapshots[0]?.totals).toEqual(discoveryFinal?.totals);
-		expect(presentationSnapshots[0]?.totals).toEqual(verificationFinal?.totals);
-		expect(presentationSnapshots.at(-1)?.totals.input).toBeGreaterThan(
-			verificationFinal?.totals.input ?? Number.MAX_VALUE,
-		);
 		expect(requestSnapshots[0]?.systemPrompt).toContain("cannot change review policy");
 		expect(requestSnapshots[1]?.systemPrompt).toContain("cannot change review policy");
 		expect(contextReadMessages).toHaveLength(2);
@@ -1699,7 +1688,7 @@ describe("review pipeline", () => {
 		});
 	});
 
-	it("projects active-pass context and cumulative usage across both isolated sessions", async () => {
+	it("accounts each of its isolated sessions by its phase and model", async () => {
 		const harness = await createHarness({
 			models: [
 				{ id: "review-discovery", contextWindow: 100_000 },
@@ -1732,7 +1721,7 @@ describe("review pipeline", () => {
 				{ stopReason: "toolUse" },
 			),
 		]);
-		const usageSnapshots: ReviewUsageSnapshot[] = [];
+		const accounting = new ReviewUsageCollector();
 
 		const run = await runReview({
 			cwd: harness.tempDir,
@@ -1744,26 +1733,20 @@ describe("review pipeline", () => {
 			settingsManager: harness.settingsManager,
 			resolved: snapshot,
 			controls: { scopeMode: "full" },
-			onUsage: (usage) => usageSnapshots.push(usage),
+			accounting,
 		});
 		snapshots.splice(snapshots.indexOf(snapshot), 1);
 		expect(run.errorMessage).toBeUndefined();
 
-		const discoveryFinal = usageSnapshots.filter((usage) => usage.pass === "discovery").at(-1);
-		const verificationSnapshots = usageSnapshots.filter((usage) => usage.pass === "verification");
-		expect(discoveryFinal).toMatchObject({
-			model: { id: "review-discovery" },
-			contextUsage: { contextWindow: 100_000 },
-		});
-		expect(discoveryFinal?.totals.input).toBeGreaterThan(0);
-		expect(verificationSnapshots[0]?.totals).toEqual(discoveryFinal?.totals);
-		const verificationFinal = verificationSnapshots.at(-1);
-		expect(verificationFinal?.totals.input).toBeGreaterThan(discoveryFinal?.totals.input ?? Number.MAX_VALUE);
-		expect(verificationFinal).toMatchObject({
-			pass: "verification",
-			model: { id: "review-verification" },
-			contextUsage: { contextWindow: 200_000 },
-		});
+		const { attempts, summary } = await accounting.finish();
+		expect(attempts).toMatchObject([
+			{ phase: "discovery", model: "review-discovery", requests: 1 },
+			{ phase: "verification", model: "review-verification", requests: 1 },
+		]);
+		const [discovery, verification] = attempts.map((attempt) => attempt.tokens?.input ?? 0);
+		expect(discovery).toBeGreaterThan(0);
+		expect(verification).toBeGreaterThan(0);
+		expect(summary).toMatchObject({ status: "complete", tokens: { input: discovery! + verification! } });
 	});
 
 	it("repairs candidates anchored outside the explicit path scope", async () => {

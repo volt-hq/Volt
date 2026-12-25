@@ -27,7 +27,7 @@ import {
 	type ReviewTarget,
 } from "../review.ts";
 import { REVIEW_DISCUSSION_SOURCE_ACTION_MESSAGE } from "../review-discussion-policy.ts";
-import type { ReviewEngineRegistry } from "../review-engine.ts";
+import { type ReviewEngineRegistry, ReviewStartError } from "../review-engine.ts";
 import { projectReviewRun } from "../review-projection.ts";
 import { publishReviewRun } from "../review-publish.ts";
 import type { ConversationReviewOptions, StartedConversationReview } from "../review-start.ts";
@@ -82,8 +82,6 @@ export interface ExtensionReviewRunsHost {
 	sessionWriter(): SessionWriter;
 	work(): WorkRegistry;
 	reviewEngines(): ReviewEngineRegistry;
-	/** The names of the conversation's tools a review can be given: a start that names any other is refused. */
-	reviewableToolNames(): readonly string[];
 	/** Whether `workId` is work of a kind the extension `owner` registered. */
 	ownsKindWork(owner: string, workId: string): boolean;
 	startReview(target: ReviewTarget, options: ConversationReviewOptions): Promise<StartedConversationReview>;
@@ -239,6 +237,8 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 					`ctx.reviews.start: extension ${owner} was disabled or reloaded while the review started; it was cancelled`,
 				);
 			}
+		} catch (error) {
+			throw error instanceof ReviewStartError ? invalid(error.message) : error;
 		} finally {
 			starting.delete(start);
 			if (starting.size === 0 && this.starting.get(owner) === starting) this.starting.delete(owner);
@@ -407,7 +407,7 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 		}
 	}
 
-	/** Check an extension's review start: what it reviews, on which engine, with which options. */
+	/** Check the shape of what an extension's review start names; the start itself checks the rest. */
 	private check(
 		owner: string,
 		options: ExtensionReviewStartOptions,
@@ -420,26 +420,12 @@ export class ExtensionReviewRuns implements ExtensionReviewsHandler {
 		const engine = options.engine === undefined ? undefined : optionalText(options.engine, "engine");
 		const extensionEngine = engine === STANDARD_REVIEW_ENGINE ? undefined : engine;
 		const params = engineParameters(options.params);
-		if (params !== undefined && extensionEngine === undefined) {
-			// The standard review's only option, as `/review --streamlined` sends it.
-			const { streamlined, ...unknown } = params;
-			if (Object.keys(unknown).length > 0) throw invalid("the standard review's only parameter is streamlined");
-			if (typeof streamlined !== "boolean") throw invalid("streamlined must be true or false");
-		}
 		const previousRunId = optionalText(options.previousRunId, "previousRunId");
 		if (options.followUps !== undefined && typeof options.followUps !== "boolean") {
 			throw invalid("followUps must be true or false");
 		}
 		const tools = textList(options.tools, "tools");
 		const setup = checkoutSetup(options.setup);
-		if (setup !== undefined && (tools === undefined || tools.length === 0)) {
-			throw invalid("setup applies to a review whose passes run tools in a checkout: name them in tools");
-		}
-		if (tools !== undefined) {
-			const available = new Set(this.host.reviewableToolNames());
-			const refused = tools.filter((name) => !available.has(name));
-			if (refused.length > 0) throw invalid(`tools not available to reviews: ${refused.join(", ")}`);
-		}
 		const { parentWorkId } = options;
 		if (
 			parentWorkId !== undefined &&

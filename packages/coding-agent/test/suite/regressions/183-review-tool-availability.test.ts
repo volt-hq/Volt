@@ -333,7 +333,7 @@ describe("a review started with tools it cannot use", () => {
 		await expect(
 			extension.reviews.start({ target: { kind: "uncommitted" }, tools: ["bash", ...refused] }),
 		).rejects.toMatchObject({
-			message: `ctx.reviews.start: tools not available to reviews: ${refused.join(", ")}`,
+			message: `ctx.reviews.start: Not available to reviews: ${refused.join(", ")}`,
 		});
 		expect(reviews()).toEqual([]);
 	});

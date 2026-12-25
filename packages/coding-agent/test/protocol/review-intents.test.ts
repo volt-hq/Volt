@@ -11,6 +11,7 @@ import { createIrohRemoteRpcGrant } from "../../src/core/remote/iroh/access-gran
 import type { ReviewWorkflowResult } from "../../src/core/review.ts";
 import { type ReviewEngineDeclaration, ReviewEngineRegistry } from "../../src/core/review-engine.ts";
 import type { ParsedReview } from "../../src/core/review-report.ts";
+import { checkReviewStart, type ReviewStartSession } from "../../src/core/review-start.ts";
 import {
 	acknowledgeReviewRun,
 	appendReviewRun,
@@ -230,15 +231,22 @@ describe("review intent with an engine", () => {
 			status: "accepted",
 			workId: "review:engine",
 		}));
+		const session = {
+			reviewEngines,
+			settingsManager: { isProjectTrusted: () => trusted },
+			reviewableToolNames: () => ["bash"],
+		};
 		const ctx = {
 			...contextOf(
 				manager,
-				{ runReview },
 				{
-					reviewEngines,
-					settingsManager: { isProjectTrusted: () => trusted },
-					reviewableToolNames: () => ["bash"],
+					// As the host's service does: the start checks what was asked for before anything runs.
+					runReview: async (target, options) => {
+						checkReviewStart(session as unknown as ReviewStartSession, target, options);
+						return await runReview(target, options);
+					},
 				},
+				session,
 			),
 			...(remote
 				? { profile: { name: "remote" as const, grant: createIrohRemoteRpcGrant(["conversation.control.v1"]) } }
@@ -413,7 +421,7 @@ describe("review intent with an engine", () => {
 		});
 		expect(remote.runReview).toHaveBeenCalledWith(
 			{ kind: "uncommitted" },
-			// The run checks them again against the engine it runs, and fills in the defaults.
+			// The start fills in the defaults.
 			expect.objectContaining({ engineParams: { workers: 4 } }),
 		);
 		remote.runReview.mockClear();
